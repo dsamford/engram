@@ -97,7 +97,8 @@ jobs:
       #     cargo test -p engram-graph --test review_fence_hammer
       #
       # Remove this skip if CI ever moves to a runner with more cores.
-      - run: cargo test --workspace -- --skip four_writers_txn_batches_maintenance
+      # Every failure is reported, not the first test file's alone.
+      - run: cargo test --workspace --no-fail-fast -- --skip four_writers_txn_batches_maintenance
       # The tests that keep every CPU busy, ignored in the run above so they
       # slow no other test, each run alone after it. `cargo xtask hygiene`
       # fails a tree whose workflow drops this step.

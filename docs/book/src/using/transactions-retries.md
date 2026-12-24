@@ -100,7 +100,7 @@ async function withRetry(driver, work, attempts = 10) {
       const retry = error.code?.startsWith('Neo.TransientError.')
         && error.code !== 'Neo.TransientError.Transaction.Terminated'
       if (!retry || attempt === attempts) throw error
-      const wait = Math.min(1000, 10 * 2 ** attempt) * (0.5 + Math.random() / 2)
+      const wait = Math.min(250, 10 * 2 ** attempt) * (0.5 + Math.random() / 2)
       await new Promise(resolve => setTimeout(resolve, wait))
     } finally {
       await session.close()
@@ -108,6 +108,15 @@ async function withRetry(driver, work, attempts = 10) {
   }
 }
 ```
+
+**When many sessions write to the same records**, a driver's managed transaction can be a poor fit. The driver waits
+longer after each loss, up to several seconds, and gives up with the `TransientError` when its retry time ends. Two
+things work better:
+
+- **Send the write as one statement on its own**, with `session.run`, outside any transaction. The
+  server runs it again itself, with no wait in the driver.
+- **Use the loop above.** It waits about 20 ms first, doubles that each time, and never waits more than a quarter of a
+  second. Raise `attempts` if you must not give up.
 
 Three rules make a retry safe:
 

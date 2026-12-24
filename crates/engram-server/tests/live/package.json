@@ -1,0 +1,9 @@
+{
+  "name": "engram-live-driver",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The official JavaScript driver the server's live-driver test runs. package-lock.json pins it and every package it pulls in, each with its digest; CI installs it with npm ci --ignore-scripts.",
+  "dependencies": {
+    "neo4j-driver": "6.2.0"
+  }
+}

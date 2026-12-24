@@ -113,6 +113,12 @@ const ALLOW: &[Allow] = &[
     Allow::File("xtask/counters-owed.txt"),
     // The SNB statements two of engram-bench's tests compile in.
     Allow::File("snb-statements.json"),
+    // The made-up profile of engram-bench's restart test, and the live driver's
+    // script and lock file that CI installs.
+    Allow::File("crates/engram-bench/profiles/restartscale-sample.json"),
+    Allow::File("crates/engram-server/tests/live/absent-bookmark.mjs"),
+    Allow::File("crates/engram-server/tests/live/package.json"),
+    Allow::File("crates/engram-server/tests/live/package-lock.json"),
     // Neo4j's verdicts on generated statements, which the type check's test compiles in.
     Allow::File("crates/engram-cypher/tests/fixtures/neo4j-5.26.27-compile-verdicts.tsv"),
     // The fuzzing lane: targets, manifest and lockfile. Its own workspace, so

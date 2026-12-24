@@ -1,0 +1,28 @@
+{
+  "labels": [
+    {"name": "L1", "nodes": 4000, "range": ["key", "p1", "p2"], "composite": [["c0a", "c0b"]],
+     "fulltext": 1, "vector": 1, "wide_bytes": 128},
+    {"name": "L2", "nodes": 2500, "range": ["key", "p1"]},
+    {"name": "L3", "nodes": 1500, "range": ["key"], "wide_bytes": 512},
+    {"name": "L4", "nodes": 800},
+    {"name": "L5", "nodes": 0, "range": ["key"]}
+  ],
+  "empty_label_indexes": 2,
+  "rel_types": [
+    {"name": "R1", "rels": 6000, "from": "L1", "to": "L2"},
+    {"name": "R2", "rels": 3000, "from": "L2", "to": "L3"},
+    {"name": "R3", "rels": 2000},
+    {"name": "R4", "rels": 0, "from": "L3", "to": "L1"}
+  ],
+  "write_mix": [
+    {"shape": "upsert_node", "label": "L2", "weight": 30, "set_props": 3, "create_share": 0.2},
+    {"shape": "upsert_node", "label": "L4", "weight": 5, "set_props": 2, "create_share": 1.0},
+    {"shape": "upsert_rel", "type": "R1", "weight": 20, "set_props": 1, "create_share": 0.1},
+    {"shape": "set_props", "label": "L1", "weight": 15, "set_props": 4},
+    {"shape": "upsert_node_add_labels", "label": "L3", "add": ["L9", "L11"], "weight": 5, "set_props": 1, "create_share": 0.5},
+    {"shape": "label_sweep", "label": "L1", "by": "p1", "count_type": "R1", "weight": 2},
+    {"shape": "expand_limit_set", "label": "L2", "type": "R2", "to": "L3", "limit": 10, "weight": 3},
+    {"shape": "batched_rel_creates", "type": "R4", "from": "L3", "to": "L1", "batch": 20, "weight": 1}
+  ],
+  "units_per_hour": 36000
+}

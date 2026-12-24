@@ -29,13 +29,6 @@ It copies an **allow-list** into a new directory. A file nobody listed stays beh
 
 Everything else stays behind, the rest of `measurements/` included.
 
-**Some files that the tree's own checks read are not on the list.** Without them, these fail in a published tree:
-
-| not published | what fails without it |
-|---|---|
-| `crates/engram-bench/profiles/restartscale-sample.json` | the test `the_restart_scale_profile_loads_and_writes` |
-| `crates/engram-server/tests/live/` | the live JavaScript driver's step in CI |
-
 The gate fails when:
 
 - a tracked file has uncommitted changes, since it copies a directory and not a commit. An *untracked* file does not count,

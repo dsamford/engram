@@ -188,6 +188,7 @@ bare pattern used as a value to be refused, and Engram accepts it. The fourth di
 | Durations have no order | `<` between two is null, and `ORDER BY` leaves them as ties. Sort by a number that fits your data, such as `d.days` |
 | A value built at run time may nest 128 deep | Refused by `MAX_VALUE_DEPTH` |
 | When one side of an `AND` or `OR` decides it, the other side is still evaluated unless it contains a subquery | An error about its value is ignored, so `true OR 1/0 = 1` is true. Any other error still ends the statement. See [A condition can guard its neighbour](using/cypher-support-types.md#a-condition-can-guard-its-neighbour) |
+| A managed transaction that keeps losing to other writers of the same records can give up | It ends with a `TransientError` when the driver's retry time is over. Send the write as one statement, or use a [shorter retry loop](./using/transactions-retries.md#a-retry-loop) |
 | Not every condition a transaction reads is protected against new matching rows | Two transactions that each check that a row is absent, then create it, can both commit for some forms. Use a uniqueness constraint. [The forms](./using/transactions-isolation.md#conditions-that-are-recorded) |
 | A transaction beside a busy writer builds some of what it reads | Large reads cost more there. A graph keeps at most 16 past views. [Detail](./known-limits-engine.md#transactions-beside-a-busy-writer) |
 
