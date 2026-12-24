@@ -143,33 +143,34 @@ impl Subsystem for BlobLayer {
             .gate(
                 Gate::new(
                     "UNKNOWN aborts the sweep, never skips",
-                    Canary::new("skip unknowns and assert the partitioned tenant's blob lands in the delete list"),
+                    Canary::new("d3-a-sweep-skips-an-unknown-blob"),
                 ),
             )
             .gate(
                 Gate::new(
                     "every crash window leaks, none dangles",
-                    Canary::new("unlink before the resurrect re-check and assert a re-added blob dangles"),
+                    Canary::new("d3-a-tombstone-is-unlinked-without-its-re-check"),
                 )
-                .and_canary(Canary::new("crash between decrement and tombstone and assert the mark scan still finds the leak")),
+                .and_canary(Canary::new("d3-a-blob-is-tombstoned-before-its-decrement")),
             )
             .gate(
                 Gate::new(
                     "a chunk is immovable and a truncation is loud",
-                    Canary::new("drop the position from the binding and assert two swapped chunks open"),
+                    Canary::new("g6-a-chunks-binding-leaves-out-its-position"),
                 )
-                .and_canary(Canary::new("drop the count from the binding and assert a truncated blob reads clean")),
+                .and_canary(Canary::new("g6-a-chunks-binding-leaves-out-the-count"))
+                .and_canary(Canary::new("g6-a-chunks-binding-leaves-out-its-blob")),
             )
             .gate(
                 Gate::new(
                     "liveness includes the lease",
-                    Canary::new("ignore leases in remove_ref and assert an in-flight blob is tombstoned"),
+                    Canary::new("d3-a-leased-blob-is-tombstoned"),
                 ),
             )
             .gate(
                 Gate::new(
                     "a restore requires an empty target",
-                    Canary::new("skip the emptiness precondition and assert a restore into a live store reads as success"),
+                    Canary::new("d3-a-restore-into-a-live-store-is-taken"),
                 ),
             )
     }

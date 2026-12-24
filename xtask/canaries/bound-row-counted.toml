@@ -1,0 +1,25 @@
+# A bound node no table measures counts its row from its keys, once a
+# statement, and its hop is driven from the end its map seeks (ledger
+# L-2683), under the gate of the bound-end seek (L-2635). The change counts
+# every such row as empty, so the walk is kept, as it was where no table was
+# resident.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-bound-node-no-table-measures-never-seeks-its-end"
+gate = "D3"
+what = "a hop from a bound node no resident table measures walks every relationship of the node and reads each node it reaches, for every row, where the end its map seeks names a few"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let n = usize::try_from(graph.count_adjacent(node, side, tokens)).unwrap_or(usize::MAX);
+'''
+new = '''
+    let n = usize::try_from(graph.count_adjacent(node, side, tokens)).unwrap_or(usize::MAX).min(0);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_bound_node_no_table_measures_counts_its_row_and_seeks_its_end"
+fn = "a_bound_node_no_table_measures_counts_its_row_once_and_seeks_its_end"
+expect = "a hop from a bound node no table measures was not driven from the end its map seeks"

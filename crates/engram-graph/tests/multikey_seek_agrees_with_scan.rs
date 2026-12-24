@@ -145,6 +145,10 @@ fn the_lever_actually_switches_the_plan() {
 
     let g2 = graph();
     g2.set_pattern_map_seek(false);
+    // The scan arm stays a scan of the label: since ledger L-2325 a walked
+    // start's candidates are tested by its map from the label's columns,
+    // which would leave it one candidate to read.
+    g2.set_writer_column_filter(false);
     seeded(&g2);
     let (_, off) = engram_observe::with_trace(|| run(&g2, write));
     assert_eq!(
@@ -192,33 +196,51 @@ fn the_lever_actually_switches_the_plan() {
     );
 }
 
-/// An UNDECLARED key is never probed. `index_probe_eq` builds an index on first
-/// use, so probing an undeclared property would let a plan incur a
-/// whole-partition build the operator never asked for.
+/// With nothing declared, only the map's FIRST key's undeclared index is
+/// probed, the one a read of the same map seeks (ledger L-2480), and only
+/// while its lever is on: `index_probe_eq` builds an index on first use, so
+/// the second key's would be a build no seek of the map ever reads. Off, the
+/// start walks its label and the decline is recorded.
 #[test]
-fn an_undeclared_key_is_never_probed() {
-    let g = graph();
-    g.set_pattern_map_seek(true);
-    // No CREATE INDEX at all.
-    for i in 0..600i64 {
-        let nonce = i % 7;
-        run(&g, &format!("CREATE (:Churn {{id: {i}, nonce: {nonce}}})"));
+fn only_the_first_undeclared_key_is_probed_and_only_under_its_lever() {
+    for on in [true, false] {
+        let g = graph();
+        g.set_pattern_map_seek(true);
+        g.set_undeclared_map_seek(on);
+        // No CREATE INDEX at all.
+        for i in 0..600i64 {
+            let nonce = i % 7;
+            run(&g, &format!("CREATE (:Churn {{id: {i}, nonce: {nonce}}})"));
+        }
+        // A WRITE, so this exercises `anchored_start_candidate_ids` rather than
+        // the columnar projection planner (see `the_lever_actually_switches_the_plan`).
+        let (_, t) = engram_observe::with_trace(|| {
+            run(&g, "MATCH (n:Churn {id: 17, nonce: 3}) SET n.touched = 1");
+        });
+        assert_eq!(
+            count(&t, "interp.pattern map seeks"),
+            0,
+            "with nothing declared no declared index is probed, counters: {:?}",
+            t.counters()
+        );
+        let sought = count(&t, "interp.pattern map sought its first undeclared key's index");
+        let declined = count(&t, "interp.pattern map seeks declined");
+        // The one index held is the first key's: the second key's was never
+        // asked for, and with the lever off none is.
+        let held = g.memory_report().range_indexes;
+        if on {
+            assert_eq!((sought, declined), (1, 0), "on: the first key's index answers, counters: {:?}", t.counters());
+            assert_eq!(held, 1, "on: the first key's index alone is held");
+        } else {
+            assert_eq!((sought, declined), (0, 1), "off: the walk, and the decline RECORDED, counters: {:?}", t.counters());
+            assert_eq!(held, 0, "off: no index is built");
+        }
+        assert_eq!(
+            rows(&g, "MATCH (n:Churn) WHERE n.touched = 1 RETURN n.id"),
+            vec![vec![Value::Int(17)]],
+            "on {on}: the one node the map names was written"
+        );
     }
-    // A WRITE, so this exercises `anchored_start_candidate_ids` rather than
-    // the columnar projection planner (see `the_lever_actually_switches_the_plan`).
-    let (_, t) = engram_observe::with_trace(|| {
-        run(&g, "MATCH (n:Churn {id: 17, nonce: 3}) SET n.touched = 1");
-    });
-    assert_eq!(
-        count(&t, "interp.pattern map seeks"),
-        0,
-        "with nothing declared there is no index to probe, counters: {:?}",
-        t.counters()
-    );
-    assert!(
-        count(&t, "interp.pattern map seeks declined") >= 1,
-        "and the decline must be RECORDED, not silent"
-    );
 }
 
 /// A declared index on a DIFFERENT label must not answer this pattern.

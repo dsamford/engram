@@ -6,9 +6,9 @@
 //! is tested at the far end.
 //!
 //! The production shape (2026-09-04, v98 traced on the pod): `MATCH
-//! (o:MarketOrchestrator) WHERE $ticker IN o.watchlist OR EXISTS { MATCH
-//! (o)-[:WATCHES]->(wt:Ticker) MATCH (wc:Company {primaryTicker:
-//! wt.symbol})-[:SUPPLIES*1..2]-(c:Company {primaryTicker: $ticker}) } …`
+//! (o:Ember) WHERE $ticker IN o.watchlist OR EXISTS { MATCH
+//! (o)-[:ROOTS_IN]->(wt:Nettle) MATCH (wc:Company {chestnutEbb:
+//! wt.symbol})-[:GRAFTS_ONTO*1..2]-(c:Company {chestnutEbb: $ticker}) } …`
 //! seeded `wc` 29 times per row and expanded SUPPLIES two hops from each —
 //! 3,050 projected node reads to test an end that names zero companies
 //! (12.6 ms against Neo4j's 1.8).
@@ -53,7 +53,7 @@ fn count_of(c: &BTreeMap<String, u64>, key: &str) -> u64 {
 
 const REVERSED: &str = "interp.subquery path reversed to its constant end";
 
-/// 600 `:Co {primaryTicker: T<i>}` in a SUPPLIES chain (i → i+1), 3
+/// 600 `:Co {chestnutEbb: T<i>}` in a SUPPLIES chain (i → i+1), 3
 /// `:Orch {id}` each WATCHING ten `:Tk {symbol}`: Orch k watches T<10k>..T<10k+9>.
 /// With `$t = T5`, `SUPPLIES*1..2` (undirected) from Co5 reaches Co3, Co4,
 /// Co6 and Co7 — never Co5 itself, since a two-hop path back to its start
@@ -65,17 +65,17 @@ fn corpus(declare: bool) -> Graph {
     if declare {
         ddl(
             &g,
-            "CREATE INDEX co_ticker IF NOT EXISTS FOR (n:Co) ON (n.primaryTicker)",
+            "CREATE INDEX co_ticker IF NOT EXISTS FOR (n:Co) ON (n.chestnutEbb)",
         );
     }
     let mut cos = Vec::with_capacity(600);
     for i in 0..600i64 {
         let mut m = BTreeMap::new();
-        m.insert("primaryTicker".to_string(), Value::Str(format!("T{i}")));
+        m.insert("chestnutEbb".to_string(), Value::Str(format!("T{i}")));
         cos.push(g.create_node(&["Co".into()], &m).expect("co"));
     }
     for i in 0..599usize {
-        g.create_rel(cos[i], "SUPPLIES", cos[i + 1], &BTreeMap::new())
+        g.create_rel(cos[i], "GRAFTS_ONTO", cos[i + 1], &BTreeMap::new())
             .expect("supplies");
     }
     for k in 0..3i64 {
@@ -86,20 +86,20 @@ fn corpus(declare: bool) -> Graph {
             let mut t = BTreeMap::new();
             t.insert("symbol".to_string(), Value::Str(format!("T{}", 10 * k + j)));
             let tk = g.create_node(&["Tk".into()], &t).expect("tk");
-            g.create_rel(o, "WATCHES", tk, &BTreeMap::new())
+            g.create_rel(o, "ROOTS_IN", tk, &BTreeMap::new())
                 .expect("watches");
         }
     }
     g
 }
 
-const TWO_CLAUSE: &str = "MATCH (o:Orch) WHERE EXISTS { MATCH (o)-[:WATCHES]->(wt:Tk) MATCH (wc:Co {primaryTicker: wt.symbol})-[:SUPPLIES*1..2]-(c:Co {primaryTicker: $t}) } RETURN o.id AS id ORDER BY id";
-const PATTERN_BODY: &str = "MATCH (o:Orch)-[:WATCHES]->(wt:Tk) WHERE EXISTS { (wc:Co {primaryTicker: wt.symbol})-[:SUPPLIES*1..2]-(c:Co {primaryTicker: $t}) } RETURN count(*) AS n";
-const BOUND_END: &str = "MATCH (c:Co {primaryTicker: $t}) MATCH (o:Orch)-[:WATCHES]->(wt:Tk) WHERE EXISTS { (wc:Co {primaryTicker: wt.symbol})-[:SUPPLIES*1..2]-(c) } RETURN count(*) AS n";
-const COUNT_FORM: &str = "MATCH (o:Orch) RETURN o.id AS id, COUNT { MATCH (o)-[:WATCHES]->(wt:Tk) MATCH (wc:Co {primaryTicker: wt.symbol})-[:SUPPLIES*1..2]-(c:Co {primaryTicker: $t}) } AS n ORDER BY id";
+const TWO_CLAUSE: &str = "MATCH (o:Orch) WHERE EXISTS { MATCH (o)-[:ROOTS_IN]->(wt:Tk) MATCH (wc:Co {chestnutEbb: wt.symbol})-[:GRAFTS_ONTO*1..2]-(c:Co {chestnutEbb: $t}) } RETURN o.id AS id ORDER BY id";
+const PATTERN_BODY: &str = "MATCH (o:Orch)-[:ROOTS_IN]->(wt:Tk) WHERE EXISTS { (wc:Co {chestnutEbb: wt.symbol})-[:GRAFTS_ONTO*1..2]-(c:Co {chestnutEbb: $t}) } RETURN count(*) AS n";
+const BOUND_END: &str = "MATCH (c:Co {chestnutEbb: $t}) MATCH (o:Orch)-[:ROOTS_IN]->(wt:Tk) WHERE EXISTS { (wc:Co {chestnutEbb: wt.symbol})-[:GRAFTS_ONTO*1..2]-(c) } RETURN count(*) AS n";
+const COUNT_FORM: &str = "MATCH (o:Orch) RETURN o.id AS id, COUNT { MATCH (o)-[:ROOTS_IN]->(wt:Tk) MATCH (wc:Co {chestnutEbb: wt.symbol})-[:GRAFTS_ONTO*1..2]-(c:Co {chestnutEbb: $t}) } AS n ORDER BY id";
 /// CONTROL: the start carries a constant declared seek of its own — kept as
 /// written (the author's order is the tie-break), the correlated map at the end.
-const CONSTANT_START: &str = "MATCH (o:Orch)-[:WATCHES]->(wt:Tk) WHERE EXISTS { (wc:Co {primaryTicker: $t})-[:SUPPLIES*1..2]-(c:Co {primaryTicker: wt.symbol}) } RETURN count(*) AS n";
+const CONSTANT_START: &str = "MATCH (o:Orch)-[:ROOTS_IN]->(wt:Tk) WHERE EXISTS { (wc:Co {chestnutEbb: $t})-[:GRAFTS_ONTO*1..2]-(c:Co {chestnutEbb: wt.symbol}) } RETURN count(*) AS n";
 
 #[test]
 fn a_correlated_start_and_a_constant_declared_end_reverse_and_agree() {
@@ -176,7 +176,7 @@ fn a_constant_start_is_kept_as_written() {
     let (got, c) = traced(&g, CONSTANT_START);
     assert_eq!(got, vec![vec![Value::Int(4)]]); // the same four tickers, from the other end
     assert_eq!(count_of(&c, REVERSED), 0, "{c:?}");
-    let named = "MATCH (o:Orch)-[:WATCHES]->(wt:Tk) WHERE EXISTS { p = (wc:Co {primaryTicker: wt.symbol})-[:SUPPLIES*1..2]-(c:Co {primaryTicker: $t}) } RETURN count(*) AS n";
+    let named = "MATCH (o:Orch)-[:ROOTS_IN]->(wt:Tk) WHERE EXISTS { p = (wc:Co {chestnutEbb: wt.symbol})-[:GRAFTS_ONTO*1..2]-(c:Co {chestnutEbb: $t}) } RETURN count(*) AS n";
     let (got, c) = traced(&g, named);
     assert_eq!(got, vec![vec![Value::Int(4)]]);
     assert_eq!(

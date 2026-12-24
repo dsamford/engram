@@ -1,0 +1,208 @@
+# A fold's two roads, under a gate of GraphLayer's (ledger L-2626).
+#
+# A fold of a cached property column nothing held was merged under the
+# cache's lock, every entry moved: on a label of 1.23 million nodes every
+# short read of the graph waited a second or more. A fold of up to 256 nodes,
+# each one the column holds or one past its last, is now written where the
+# column lies, in O(k), its aligned copy patched there and taught only the
+# members the label's own membership holds; any other fold of a reader of the
+# whole label copies the column with the lock let go, and a seek, a hop or a
+# part declines it. Only an align is left under the lock.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-fold-writes-past-the-columns-room"
+gate = "D3"
+what = "road I appends past the room its column was given, so the vector would grow, and move the whole column, under the cache's lock"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+    if slots.iter().filter(|s| s.is_none()).count() > room {
+"""
+new = """
+    if slots.iter().filter(|s| s.is_none()).count() > room.max(slots.len()) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "road_tests::a_full_column_is_copied_with_the_lock_let_go_and_given_its_room"
+expect = "road I appends only into the column's room"
+
+[[canary]]
+name = "d3-road-one-takes-past-its-count"
+gate = "D3"
+what = "road I writes more than 256 nodes under the cache's lock, its hold growing with the fold"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+    if ids.len() > IN_PLACE_MAX {
+"""
+new = """
+    if ids.len() > IN_PLACE_MAX * 2 {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "road_tests::more_than_256_nodes_are_copied_and_256_written_in_place"
+expect = "road I writes at most IN_PLACE_MAX nodes"
+
+[[canary]]
+name = "d3-a-removal-is-written-in-place"
+gate = "D3"
+what = "road I takes a node whose value went as one it holds, writing nothing there, so the column serves the removed value"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+            (true, false) => return Err(CopyWhy::Removed),
+"""
+new = """
+            (true, false) => slots.push(Some(c)),
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "road_tests::an_insertion_and_a_removal_are_copied"
+expect = "a removed value was served"
+
+[[canary]]
+name = "d3-the-copy-is-taught-without-asking-the-label"
+gate = "D3"
+what = "a fold teaches the aligned copy every noted node past its last member without asking the label's membership, so a node that joined and left is taught, the copy's members differ from the label's, and it is aligned afresh under the lock at the next read"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                    Some(ids.iter().copied().filter(|id| view.contains(*id)).collect())
+"""
+new = """
+                    Some(ids.iter().copied().filter(|id| view.contains(*id) || *id > 0).collect())
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "road_tests::only_the_labels_own_members_are_taught_to_its_aligned_copy"
+expect = "a node its label does not hold was taught to it"
+
+[[canary]]
+name = "d3-the-copy-is-taught-a-member-without-its-value"
+gate = "D3"
+what = "a member taught to the aligned copy goes into its member list without its value, so every value past it is one member out and the answer comes out wrong"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+            members.push(id);
+            values.push(value);
+            gained += heap;
+"""
+new = """
+            members.push(id);
+            gained += heap;
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "road_tests::a_node_that_joins_is_written_past_the_columns_last_and_taught_to_the_copy"
+expect = "the copy for the members now is not the column aligned afresh"
+
+[[canary]]
+name = "d3-a-held-copy-is-kept-unpatched"
+gate = "D3"
+what = "a fold written in place keeps an aligned copy a statement holds in its entry, unpatched, where it would let it go: the next read is served values from before the fold"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                left.let_go = Some(copy);
+"""
+new = """
+                e.aligned = Some(copy);
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "road_tests::with_only_its_aligned_copy_held_a_column_is_written_in_place_and_the_copy_let_go"
+expect = "an aligned copy's charge is not what it holds"
+
+[[canary]]
+name = "d3-a-seek-may-copy-a-column"
+gate = "D3"
+what = "a seek folds as a reader of the whole label, and copies a column road I cannot take, so thirty key reads beside a held column each copy it, charged to no statement"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                    match self.fold_prop_column((lt, pt, only_presence), prop, ColumnReader::Seek, false) {
+"""
+new = """
+                    let _ = ColumnReader::Seek;
+                    match self.fold_prop_column((lt, pt, only_presence), prop, ColumnReader::Whole, true) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "road_tests::thirty_seeks_beside_a_held_column_copy_nothing"
+expect = "a seek copied the column"
+
+[[canary]]
+name = "d3-a-copys-landing-drops-the-notes-landed-during-it"
+gate = "D3"
+what = "a landing lets go of every pending note, those a commit added while the fold read or copied among them, so that commit's values are never folded"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+    e.pending.drain(..taken.len());
+"""
+new = """
+    e.pending.clear();
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "road_tests::notes_a_commit_adds_while_a_copy_is_made_stay_pending_for_the_next_fold"
+expect = "the second fold did not take the notes"
+
+[[canary]]
+name = "d3-a-merge-may-run-under-the-columns-lock"
+gate = "D3"
+what = "a merge of a column is let pass under the cache's lock, so a road that merged there would hold every short read of the graph for it and no test would say so"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align"];
+"""
+new = """
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align", "merge_folded"];
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_merge_panics_under_the_lock"
+expect = "a column was merged under the cache's lock without a panic"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::only_an_align_is_left_under_the_lock"
+expect = "work the size of a column is let pass under the cache's lock"
+
+[[canary]]
+name = "d3-a-fold-into-may-run-under-the-columns-lock"
+gate = "D3"
+what = "a fold into a column is let pass under the cache's lock, so a road that folded there would hold every short read of the graph for it and no test would say so"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align"];
+"""
+new = """
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align", "fold_into"];
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_fold_into_a_column_panics_under_the_lock"
+expect = "a fold merged into a column under the cache's lock without a panic"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::only_an_align_is_left_under_the_lock"
+expect = "work the size of a column is let pass under the cache's lock"

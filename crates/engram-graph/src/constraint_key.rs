@@ -13,31 +13,46 @@
 //! # Canonical tuple encoding
 //!
 //! The digest is over a canonical byte encoding whose equality matches
-//! [`Value::eq3`] over the storable property domain:
+//! [`Value::eq3`] over the storable property domain, but for a zoned
+//! temporal (below):
 //!
 //! - numerics normalise: an integral, exactly-representable float encodes as
 //!   its integer (`1` and `1.0` are one value; `-0.0` is `0`); `NaN` is
 //!   never `eq3`-equal to anything, so a NaN-bearing tuple writes NO marker
 //!   (it cannot violate uniqueness);
-//! - `Time` encodes offset-normalised, `DateTime` by instant (the offset is
-//!   presentation), `Duration` componentwise — exactly `eq3`'s rules;
+//! - `Time` and `DateTime` encode every field `eq3` compares, as Neo4j's
+//!   constraint holds one instant under two offsets or zones as two values
+//!   (ledger L-2254); at offset zero with no zone the encoding is the one a
+//!   datetime's instant and a time's UTC time had, so a marker written
+//!   before keeps its key there (the instant's form, [`instant_tuple`], is
+//!   what the others were kept under); `Duration` encodes componentwise, as
+//!   `eq3` compares it;
 //! - lists encode recursively; a `null` inside a list makes the tuple's
 //!   equality `Unknown` for ever, so it too writes no marker.
 //!
-//! **Documented divergence:** `eq3` compares `Int` to `Float` through an
-//! `as f64` cast, which is not injective above 2^53 — `Int(2^53)` and
-//! `Int(2^53 + 1)` are both `eq3`-equal to `Float(9007199254740992.0)` but
-//! not to each other, so NO total encoding can match `eq3` there (`eq3` is
-//! not transitive). The canonical encoding is exact for integers up to
-//! ±2^53 and treats larger integers by their exact value; this canonical
-//! equality IS the constraint's definition of equality, property-tested in
-//! `tests/constraint_markers.rs`.
+//! **Integers and floats are one number line.** `eq3` compares an `Int` and
+//! a `Float` by their values ([`Value::int_against_float`]): an integral
+//! float is the integer it is, `2^63` saturating to `i64::MAX` as Neo4j's
+//! cast does, and a float with a fraction equals no integer. The encoding
+//! is that relation: an integral float in the integers' range encodes as
+//! its integer, any other float by its bits, so two numbers share an
+//! encoding exactly when `eq3` holds of them, past 2^53 as below it (ledger
+//! L-2459). This equality IS the constraint's definition of equality,
+//! tested in `tests/constraint_markers.rs`.
 //!
-//! **The digest is unkeyed, deliberately.** The values it digests sit in
-//! PLAINTEXT records in the same partition — an attacker with raw store
-//! bytes reads the properties themselves before dictionary-testing digests.
-//! A keyed digest without a key-management story would be theatre; when
-//! protected kinds grow constrained labels, the marker rows seal with them.
+//! **The digest is keyed wherever the records are sealed.** On a store that
+//! does not seal at rest the values it digests sit in plaintext records in
+//! the same partition, so a keyed digest would protect nothing, and these
+//! functions are what the keys are made of. Once records are sealed, an
+//! unkeyed digest of a constrained value in a KEY is a dictionary test for
+//! whoever holds the disk — a national ID confirmed by guessing — so every
+//! graph on a store that seals keys its markers under its namespace's own key
+//! (remediation plan NEW-3), the keyed schema dictionary's, whichever form
+//! its dictionary took (`Graph::con_digest`, `Graph::marker_key`). A
+//! directory encrypted after its markers were written keeps them under these
+//! functions' digests until the graph's keying step moves them
+//! (`Graph::key_constraint_markers`, remediation plan M23); until it records
+//! that it is done, enforcement reads both forms.
 
 use engram_cypher::Value;
 
@@ -58,15 +73,33 @@ pub(crate) fn constraint_digest(name: &str) -> [u8; 8] {
 /// The full marker row body: `'U' ‖ constraint digest (8) ‖ tuple digest
 /// (16)` — 25 bytes, no user value bytes in the key.
 pub(crate) fn marker_body(con: &[u8; 8], canonical_tuple: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(25);
+    v.push(MARKER_TAG);
+    v.extend_from_slice(con);
+    v.extend_from_slice(&tuple_digest(canonical_tuple));
+    v
+}
+
+/// The 16-byte digest of one complete tuple's canonical encoding that its
+/// marker row is keyed by: two tuples the markers hold to be one are two
+/// with this digest.
+pub(crate) fn tuple_digest(canonical_tuple: &[u8]) -> [u8; 16] {
     let mut h = blake3::Hasher::new();
     h.update(b"tuple:");
     h.update(canonical_tuple);
     let d = h.finalize();
-    let mut v = Vec::with_capacity(25);
-    v.push(MARKER_TAG);
-    v.extend_from_slice(con);
-    v.extend_from_slice(&d.as_bytes()[..16]);
-    v
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d.as_bytes()[..16]);
+    out
+}
+
+/// Whether `a` and `b` are ONE VALUE TO A UNIQUENESS CONSTRAINT: what the
+/// canonical encoding below gives one key, which is `eq3`'s equality (ledger
+/// L-2254, step 2: a datetime by every field, as Neo4j's constraint holds
+/// it). A marker found by a write is asked this of its owner's tuple, and a
+/// population walk asks it of every member.
+pub(crate) fn one_value(a: &Value, b: &Value) -> bool {
+    a.eq3(b) == engram_cypher::Truth::True
 }
 
 /// The canonical encoding of one complete tuple, or `None` when the tuple
@@ -77,12 +110,28 @@ pub(crate) fn marker_body(con: &[u8; 8], canonical_tuple: &[u8]) -> Vec<u8> {
 pub(crate) fn canonical_tuple(values: &[&Value]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(values.len() * 12);
     for v in values {
-        encode_value(v, &mut out)?;
+        encode_value(v, &mut out, false)?;
     }
     Some(out)
 }
 
-fn encode_value(v: &Value, out: &mut Vec<u8>) -> Option<()> {
+/// The encoding `values` had while a constraint held a datetime by its
+/// instant and a time by its UTC time (ledger L-2254, before its step 2),
+/// where it differs from [`canonical_tuple`]: a marker written then for a
+/// value under an offset other than zero, or in a named zone, is kept under
+/// it. `None` where the two are one (no such value in the tuple), or the
+/// tuple is not encodable.
+pub(crate) fn instant_tuple(values: &[&Value]) -> Option<Vec<u8>> {
+    let mut old = Vec::with_capacity(values.len() * 12);
+    for v in values {
+        encode_value(v, &mut old, true)?;
+    }
+    (canonical_tuple(values)? != old).then_some(old)
+}
+
+/// `v`'s canonical encoding, appended to `out`; `by_instant`, the form a
+/// datetime and a time had before every field was held ([`instant_tuple`]).
+fn encode_value(v: &Value, out: &mut Vec<u8>, by_instant: bool) -> Option<()> {
     match v {
         // A null tuple COMPONENT is exempted upstream (Neo4j's rule); a null
         // reaching here sits inside a list, where it poisons equality to
@@ -126,24 +175,53 @@ fn encode_value(v: &Value, out: &mut Vec<u8>) -> Option<()> {
             out.push(0x06);
             out.extend_from_slice(&n.to_be_bytes());
         }
+        // At offset zero (and, for a datetime, with no zone), and in the
+        // instant's form: the UTC time, and the instant, as before.
         Value::Time {
             nanos,
             offset_seconds,
-        } => {
-            // Offset-normalised, exactly as eq3 compares.
+        } if by_instant || *offset_seconds == 0 => {
             let utc = nanos - i64::from(*offset_seconds) * 1_000_000_000;
             out.push(0x07);
             out.extend_from_slice(&utc.to_be_bytes());
         }
+        // Under any other offset, every field (ledger L-2254, step 2).
+        Value::Time {
+            nanos,
+            offset_seconds,
+        } => {
+            out.push(0x0D);
+            out.extend_from_slice(&nanos.to_be_bytes());
+            out.extend_from_slice(&offset_seconds.to_be_bytes());
+        }
         Value::DateTime {
             epoch_seconds,
             nanos,
-            ..
-        } => {
-            // By INSTANT — offset and zone are presentation.
+            offset_seconds,
+            zone,
+        } if by_instant || (*offset_seconds == 0 && zone.is_none()) => {
             out.push(0x08);
             out.extend_from_slice(&epoch_seconds.to_be_bytes());
             out.extend_from_slice(&nanos.to_be_bytes());
+        }
+        Value::DateTime {
+            epoch_seconds,
+            nanos,
+            offset_seconds,
+            zone,
+        } => {
+            out.push(0x0E);
+            out.extend_from_slice(&epoch_seconds.to_be_bytes());
+            out.extend_from_slice(&nanos.to_be_bytes());
+            out.extend_from_slice(&offset_seconds.to_be_bytes());
+            match zone.as_deref() {
+                Some(z) => {
+                    out.push(1);
+                    out.extend_from_slice(&(z.len() as u32).to_be_bytes());
+                    out.extend_from_slice(z.as_bytes());
+                }
+                None => out.push(0),
+            }
         }
         Value::LocalDateTime {
             epoch_seconds,
@@ -170,12 +248,20 @@ fn encode_value(v: &Value, out: &mut Vec<u8>) -> Option<()> {
             out.push(0x0B);
             out.extend_from_slice(&(items.len() as u32).to_be_bytes());
             for item in (items).iter() {
-                encode_value(item, out)?;
+                encode_value(item, out, by_instant)?;
             }
         }
         // Not storable as property values; the caller falls back to the
         // walk, which enforces whatever equality eq3 gives these.
-        Value::Path(_) | Value::Map(_) | Value::Node { .. } | Value::Rel { .. } => return None,
+        // A VECTOR too: a constraint over one is walk-enforced, by eq3.
+        Value::Path(_)
+        | Value::Map(_)
+        | Value::Node { .. }
+        | Value::Rel { .. }
+        | Value::Peer { .. }
+        | Value::Vector(_)
+        | Value::Matrix(_)
+        | Value::Sparse(_) => return None,
     }
     Some(())
 }

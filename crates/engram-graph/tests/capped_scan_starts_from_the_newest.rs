@@ -3,10 +3,10 @@
 //! visits its chunks from both ends, the newest first. Ids are minted in
 //! creation order, so a label's newest members sit at the end of id order,
 //! and the listings that cap without ordering are recency-filtered: the
-//! NewsStory topic listing (`primaryTopic = $t AND status <> 'stale' AND
-//! lastUpdatedAt > $cutoff … LIMIT 5`) met its fifth match after the whole
+//! Brook topic listing (`chestnutLoam = $t AND status <> 'stale' AND
+//! acornHue > $cutoff … LIMIT 5`) met its fifth match after the whole
 //! label on the mirror (8 ms, every chunk evaluated) where Neo4j's scan of
-//! the storyId index meets matches spread at random through UUID order in
+//! the chestnutBark index meets matches spread at random through UUID order in
 //! under 2. A bare LIMIT wants ANY k matches: the k found come back in id
 //! order, every one a row the unlimited statement answers.
 
@@ -65,9 +65,9 @@ fn corpus() -> Graph {
     let n = 5000i64;
     for i in 0..n {
         let mut m = BTreeMap::new();
-        m.insert("storyId".to_string(), Value::Str(format!("s-{i:05}")));
+        m.insert("chestnutBark".to_string(), Value::Str(format!("s-{i:05}")));
         m.insert(
-            "primaryTopic".to_string(),
+            "chestnutLoam".to_string(),
             Value::Str(if i % 50 == 0 {
                 "Sports".into()
             } else {
@@ -84,7 +84,7 @@ fn corpus() -> Graph {
         );
         let recent = i >= n - n / 12 || i % 97 == 0;
         m.insert(
-            "lastUpdatedAt".to_string(),
+            "acornHue".to_string(),
             Value::Str(if recent {
                 format!(
                     "2026-09-0{}T{:02}:{:02}:00.000Z",
@@ -103,12 +103,12 @@ fn corpus() -> Graph {
             }),
         );
         m.insert("title".to_string(), Value::Str(format!("Story {i}")));
-        g.create_node(&["NewsStory".into()], &m).expect("story");
+        g.create_node(&["Brook".into()], &m).expect("story");
     }
     g
 }
 
-const PRED: &str = "s.primaryTopic = $t AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff";
+const PRED: &str = "s.chestnutLoam = $t AND s.status <> 'stale' AND s.acornHue > $cutoff";
 
 fn story_id(r: &[Value]) -> String {
     match &r[0] {
@@ -122,7 +122,7 @@ fn story_id(r: &[Value]) -> String {
 #[test]
 fn a_a_bare_limit_takes_its_matches_from_the_newest_chunk() {
     let g = corpus();
-    let src = format!("MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId LIMIT 5");
+    let src = format!("MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark LIMIT 5");
     let all = general(&g, &src.replace(" LIMIT 5", ""));
     assert!(all.len() > 300, "fixture: {} matches", all.len());
     let _ = rows(&g, &src); // the first run assembles the columns
@@ -152,7 +152,7 @@ fn a_a_bare_limit_takes_its_matches_from_the_newest_chunk() {
 fn b_skip_and_limit_page_the_newest_matches() {
     let g = corpus();
     let src =
-        format!("MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId SKIP 3 LIMIT 4");
+        format!("MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark SKIP 3 LIMIT 4");
     let all = general(&g, &src.replace(" SKIP 3 LIMIT 4", ""));
     let _ = rows(&g, &src);
     let (got, c) = traced(&g, &src);
@@ -169,7 +169,7 @@ fn b_skip_and_limit_page_the_newest_matches() {
 fn c_a_cap_above_the_matches_answers_them_all_in_id_order() {
     let g = corpus();
     // No equality to seek by: the recent, non-stale stories (a few hundred).
-    let src = "MATCH (s:NewsStory) WHERE s.status <> 'stale' AND s.lastUpdatedAt > $cutoff RETURN s.storyId AS storyId LIMIT 5000";
+    let src = "MATCH (s:Brook) WHERE s.status <> 'stale' AND s.acornHue > $cutoff RETURN s.chestnutBark AS chestnutBark LIMIT 5000";
     let want = general(&g, src);
     assert!((300..600).contains(&want.len()), "fixture: {}", want.len());
     let _ = rows(&g, src);
@@ -186,10 +186,10 @@ fn d_an_ordered_limit_and_an_uncapped_scan_keep_the_forward_walk() {
     let g = corpus();
     for src in [
         format!(
-            "MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId ORDER BY s.lastUpdatedAt DESC, storyId LIMIT 5"
+            "MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark ORDER BY s.acornHue DESC, chestnutBark LIMIT 5"
         ),
-        format!("MATCH (s:NewsStory) WHERE {PRED} RETURN DISTINCT s.status AS st"),
-        format!("MATCH (s:NewsStory) WHERE {PRED} RETURN count(s) AS n"),
+        format!("MATCH (s:Brook) WHERE {PRED} RETURN DISTINCT s.status AS st"),
+        format!("MATCH (s:Brook) WHERE {PRED} RETURN count(s) AS n"),
     ] {
         let want = general(&g, &src);
         let _ = rows(&g, &src);
@@ -206,23 +206,23 @@ fn e_a_single_chunk_label_scans_forward() {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     for i in 0..3000i64 {
         let mut m = BTreeMap::new();
-        m.insert("storyId".to_string(), Value::Str(format!("s-{i:05}")));
+        m.insert("chestnutBark".to_string(), Value::Str(format!("s-{i:05}")));
         m.insert(
-            "primaryTopic".to_string(),
+            "chestnutLoam".to_string(),
             Value::Str("Business and Finance".into()),
         );
         m.insert("status".to_string(), Value::Str("active".into()));
         m.insert(
-            "lastUpdatedAt".to_string(),
+            "acornHue".to_string(),
             Value::Str(if i % 7 == 0 {
                 "2026-09-02T00:00:00.000Z".into()
             } else {
                 "2026-03-01T00:00:00.000Z".into()
             }),
         );
-        g.create_node(&["NewsStory".into()], &m).expect("story");
+        g.create_node(&["Brook".into()], &m).expect("story");
     }
-    let src = format!("MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId LIMIT 5");
+    let src = format!("MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark LIMIT 5");
     let want = general(&g, &src);
     assert_eq!(want.len(), 5, "fixture");
     let _ = rows(&g, &src);

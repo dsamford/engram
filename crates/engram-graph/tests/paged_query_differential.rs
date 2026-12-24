@@ -18,6 +18,35 @@ use engram_graph::{Graph, run_query};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
 
+/// A test's own directory, unique to its process and to the test: every tree
+/// and every agent on the machine shares the system temp directory, and a
+/// fixed name there was one directory for every run of this binary at once,
+/// so one run's `into_paged` wrote segments that another run's removed
+/// (ledger L-1529). Declared first in each test, so it is removed after the
+/// store whose segment files are open in it.
+struct TmpDir(std::path::PathBuf);
+
+impl TmpDir {
+    fn new(tag: &str) -> TmpDir {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "engram-paged-query-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("mkdir");
+        TmpDir(d)
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn rows(g: &Graph, src: &str) -> Vec<Vec<Value>> {
     let q = parse_statement(src).unwrap_or_else(|e| panic!("parse {src}: {e}"));
     run_query(g, &q, BTreeMap::new())
@@ -46,7 +75,7 @@ const QUERIES: &[&str] = &[
     "MATCH (a:Person {id: 3})-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person) WHERE NOT (a)-[:KNOWS]->(c) RETURN c.id ORDER BY c.id",
     // The shape families the production corpus caught AFTER the differentials
     // passed (v109–v111): a subquery / comprehension written from the INNER
-    // variable's side (the bound var on the right — the KMWorkItem listing
+    // variable's side (the bound var on the right — the Anvil listing
     // scanned its label per row, and the columnar stages evaluated the
     // EXISTS hook-less), a comprehension beside a carried node after a top-k
     // WITH (the revival pick decoded every candidate in full), a labelled
@@ -88,6 +117,7 @@ fn build_resident() -> (Store, Realm, Namespace) {
 
 #[test]
 fn paged_query_results_equal_resident() {
+    let dir = TmpDir::new("equal-resident");
     let (store, realm, ns) = build_resident();
 
     // Resident answers.
@@ -112,9 +142,7 @@ fn paged_query_results_equal_resident() {
     resident.set_columnar_scans(true);
 
     // Convert the SHARED store to paged with a cache far smaller than the graph.
-    let dir = std::env::temp_dir().join("engram_m1_paged_query");
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let _cache = store.into_paged(&dir, 8 * 1024).expect("into_paged");
+    let _cache = store.into_paged(&dir.0, 8 * 1024).expect("into_paged");
 
     // A FRESH graph over the paged store — cold caches, so reads hit disk.
     let paged = Graph::new(store.clone(), realm, ns);
@@ -129,8 +157,6 @@ fn paged_query_results_equal_resident() {
         trace.counters().get("paged.pread").copied().unwrap_or(0) > 0,
         "no paged pread happened — the query did not actually hit the paged store"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -139,6 +165,8 @@ fn persisted_index_is_loaded_at_open_and_served_without_rebuild() {
     // (`idx-<realm><ns>-<token>.idx`)
     // is loaded when the store is reopened and served to the first query WITHOUT
     // a rebuild — while remaining byte-identical to the from-scratch answer.
+    let tmp = TmpDir::new("index-at-seal");
+    let dir = &tmp.0;
     let (store, realm, ns) = build_resident();
 
     // Resident answers for two property-seek queries (the shapes that drive the
@@ -152,20 +180,16 @@ fn persisted_index_is_loaded_at_open_and_served_without_rebuild() {
     assert!(!want_id.is_empty() && !want_age.is_empty(), "seeks vacuous");
     drop(resident);
 
-    let dir = std::env::temp_dir().join("engram_index_at_seal");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-
     // Page the store to disk, then persist the two seek indexes beside it.
-    let _ = store.into_paged(&dir, 1024 * 1024).expect("into_paged");
+    let _ = store.into_paged(dir, 1024 * 1024).expect("into_paged");
     let g = Graph::new(store.clone(), realm, ns);
     let written = g
-        .persist_indexes(&dir, &["id", "age"])
+        .persist_indexes(dir, &["id", "age"])
         .expect("persist_indexes");
     assert_eq!(written, 2, "both minted properties should persist");
     // Sidecars are actually on disk.
     for token_file in ["id", "age"] {
-        let any = std::fs::read_dir(&dir)
+        let any = std::fs::read_dir(dir)
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_string_lossy().starts_with("idx-"));
@@ -176,7 +200,7 @@ fn persisted_index_is_loaded_at_open_and_served_without_rebuild() {
 
     // Reopen from disk. The load itself must pick up the persisted indexes.
     let ((reopened, _cache), open_trace) = engram_observe::with_trace(|| {
-        engram_store::Store::open_paged_dir(&dir, 8 * 1024).expect("open_paged_dir")
+        engram_store::Store::open_paged_dir(dir, 8 * 1024).expect("open_paged_dir")
     });
     assert!(
         open_trace
@@ -209,8 +233,6 @@ fn persisted_index_is_loaded_at_open_and_served_without_rebuild() {
         "no index was served from disk (served={served})"
     );
     assert_eq!(built, 0, "an index was rebuilt despite a valid sidecar");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -219,18 +241,17 @@ fn persisted_index_is_discarded_after_a_write_advances_the_clock() {
     // write advances `now_ts` past that vintage, the on-disk index predates rows
     // it would have to cover, so it MUST be discarded and rebuilt — never served
     // stale. The result stays correct either way; this pins the rebuild.
+    let tmp = TmpDir::new("index-at-seal-stale");
+    let dir = &tmp.0;
     let (store, realm, ns) = build_resident();
-    let dir = std::env::temp_dir().join("engram_index_at_seal_stale");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let _ = store.into_paged(&dir, 1024 * 1024).expect("into_paged");
+    let _ = store.into_paged(dir, 1024 * 1024).expect("into_paged");
     let g = Graph::new(store.clone(), realm, ns);
-    assert_eq!(g.persist_indexes(&dir, &["id"]).expect("persist"), 1);
+    assert_eq!(g.persist_indexes(dir, &["id"]).expect("persist"), 1);
     drop(g);
     drop(store);
 
     let (reopened, _cache) =
-        engram_store::Store::open_paged_dir(&dir, 8 * 1024).expect("open_paged_dir");
+        engram_store::Store::open_paged_dir(dir, 8 * 1024).expect("open_paged_dir");
     let g = Graph::new(reopened, realm, ns);
 
     // A write advances the commit clock past the sidecar's vintage.
@@ -275,8 +296,6 @@ fn persisted_index_is_discarded_after_a_write_advances_the_clock() {
         !seen.is_empty(),
         "rebuilt index did not cover the new write"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -286,19 +305,18 @@ fn open_paged_dir_graph_has_correct_counts_and_no_cross_product() {
     // treated as pre-populated and rebuilt — else label counts read 0,
     // property-seek declines, and an anchored top-k chain fans out to a
     // cross-product (the M3 durable-open bug the pod proof surfaced).
+    let tmp = TmpDir::new("open-paged-graph");
+    let dir = &tmp.0;
     let (store, realm, ns) = build_resident();
-    let dir = std::env::temp_dir().join("engram_open_paged_graph_regression");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
     // Persist to disk, then drop everything resident.
     let _ = store
-        .into_paged(&dir, 1024 * 1024)
+        .into_paged(dir, 1024 * 1024)
         .expect("into_paged writes files");
     drop(store);
 
     // Fresh graph over a store OPENED FROM DISK (empty log).
     let (paged_store, _cache) =
-        engram_store::Store::open_paged_dir(&dir, 8 * 1024).expect("open_paged_dir");
+        engram_store::Store::open_paged_dir(dir, 8 * 1024).expect("open_paged_dir");
     let g = Graph::new(paged_store, realm, ns);
 
     // Label counts must be correct (the crux — this read 0 before the fix).
@@ -322,6 +340,4 @@ fn open_paged_dir_graph_has_correct_counts_and_no_cross_product() {
         "expected a small bounded result, got {}",
         rows.len()
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

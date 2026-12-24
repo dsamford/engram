@@ -2,9 +2,9 @@
 //! Fix 83: a hop whose start fans out to a large share of the far end's
 //! label bound every end from a projected record read whenever the label's
 //! columns were not cached — nothing had read the label whole. The
-//! conversation listing (`MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]
-//! ->(c:AssistantConversation) OPTIONAL MATCH (c)-[:HAS_BRANCH]->()-[:HAS_MESSAGE]
-//! ->(m) WITH c, count(m) AS messageCount RETURN c.conversationId, c.title, …
+//! conversation listing (`MATCH (u:User {userId: $userId})-[:POLLINATES]
+//! ->(c:Kingfisher) OPTIONAL MATCH (c)-[:NESTS_IN]->()-[:HOVERS_OVER]
+//! ->(m) WITH c, count(m) AS messageCount RETURN c.chestnutBloom, c.title, …
 //! ORDER BY c.updatedAt DESC SKIP … LIMIT …`) paid 1,123 projected gets for
 //! one user's 1,122 conversations of the label's ~1,300 (20.8 ms on the
 //! mirror against Neo4j's 4.8). Now, before such a start's adjacency is
@@ -77,7 +77,7 @@ fn corpus() -> Graph {
     for i in 0..1300i64 {
         let mut m = BTreeMap::new();
         m.insert(
-            "conversationId".to_string(),
+            "chestnutBloom".to_string(),
             Value::Str(format!("conv-{i:05}")),
         );
         m.insert("title".to_string(), Value::Str(format!("Title {i}")));
@@ -96,7 +96,7 @@ fn corpus() -> Graph {
         );
         m.insert("blob".to_string(), Value::Str("b".repeat(400)));
         let c = g
-            .create_node(&["AssistantConversation".into()], &m)
+            .create_node(&["Kingfisher".into()], &m)
             .expect("conv");
         // The rest: forty to user-0 (under fix 87's sixty-four-miss floor),
         // the others to user-2.
@@ -107,22 +107,22 @@ fn corpus() -> Graph {
         } else {
             users[2]
         };
-        g.create_rel(owner, "HAS_CONVERSATION", c, &BTreeMap::new())
+        g.create_rel(owner, "POLLINATES", c, &BTreeMap::new())
             .expect("has");
         if i % 4 == 0 {
             let b = g
                 .create_node(&["AssistantBranch".into()], &BTreeMap::new())
                 .expect("branch");
-            g.create_rel(c, "HAS_BRANCH", b, &BTreeMap::new())
+            g.create_rel(c, "NESTS_IN", b, &BTreeMap::new())
                 .expect("hb");
             for j in 0..3i64 {
                 let mut mm = BTreeMap::new();
                 mm.insert("content".to_string(), Value::Str(format!("m{j}")));
                 mm.insert("timestamp".to_string(), Value::Int(j));
                 let msg = g
-                    .create_node(&["AssistantMessage".into()], &mm)
+                    .create_node(&["Wren".into()], &mm)
                     .expect("msg");
-                g.create_rel(b, "HAS_MESSAGE", msg, &BTreeMap::new())
+                g.create_rel(b, "HOVERS_OVER", msg, &BTreeMap::new())
                     .expect("hm");
             }
         }
@@ -130,16 +130,16 @@ fn corpus() -> Graph {
     g
 }
 
-const LISTING: &str = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-    OPTIONAL MATCH (c)-[:HAS_BRANCH]->()-[:HAS_MESSAGE]->(m) WITH c, count(m) AS messageCount \
-    RETURN c.conversationId AS conversationId, c.title AS title, c.createdAt AS createdAt, c.updatedAt AS updatedAt, messageCount \
+const LISTING: &str = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+    OPTIONAL MATCH (c)-[:NESTS_IN]->()-[:HOVERS_OVER]->(m) WITH c, count(m) AS messageCount \
+    RETURN c.chestnutBloom AS chestnutBloom, c.title AS title, c.createdAt AS createdAt, c.updatedAt AS updatedAt, messageCount \
     ORDER BY c.updatedAt DESC SKIP toInteger($offset) LIMIT toInteger($limit)";
 
-const LAST_CONTENT: &str = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
+const LAST_CONTENT: &str = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
     WITH c ORDER BY c.updatedAt DESC LIMIT toInteger($limit) \
-    OPTIONAL MATCH (c)-[:HAS_BRANCH]->()-[:HAS_MESSAGE]->(m:AssistantMessage) \
+    OPTIONAL MATCH (c)-[:NESTS_IN]->()-[:HOVERS_OVER]->(m:Wren) \
     WITH c, m ORDER BY m.timestamp DESC WITH c, head(collect(m.content)) AS lastContent \
-    RETURN c.conversationId AS conversationId, c.title AS title, c.updatedAt AS updatedAt, lastContent ORDER BY c.updatedAt DESC";
+    RETURN c.chestnutBloom AS chestnutBloom, c.title AS title, c.updatedAt AS updatedAt, lastContent ORDER BY c.updatedAt DESC";
 
 /// The wide user's listing warms the label's four columns on its FIRST run
 /// and binds every conversation from them — no projected read per end.
@@ -208,7 +208,7 @@ fn d_a_fan_out_under_an_eighth_of_a_big_label_is_not_warmed_for_its_fan_out() {
     for i in 0..10_000i64 {
         let mut m = BTreeMap::new();
         m.insert(
-            "conversationId".to_string(),
+            "chestnutBloom".to_string(),
             Value::Str(format!("conv-{i:05}")),
         );
         m.insert("title".to_string(), Value::Str(format!("Title {i}")));
@@ -221,10 +221,10 @@ fn d_a_fan_out_under_an_eighth_of_a_big_label_is_not_warmed_for_its_fan_out() {
             Value::Str(format!("2026-09-01T00:{:02}:{:02}Z", (i / 60) % 60, i % 60)),
         );
         let c = g
-            .create_node(&["AssistantConversation".into()], &m)
+            .create_node(&["Kingfisher".into()], &m)
             .expect("conv");
         if i % 100 == 0 {
-            g.create_rel(u, "HAS_CONVERSATION", c, &BTreeMap::new())
+            g.create_rel(u, "POLLINATES", c, &BTreeMap::new())
                 .expect("has");
         }
     }

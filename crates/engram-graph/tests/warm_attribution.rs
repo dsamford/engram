@@ -9,8 +9,8 @@
 
 use std::collections::BTreeMap;
 
-use engram_cypher::Value;
-use engram_graph::{Graph, WarmReport};
+use engram_cypher::{Value, parse_any};
+use engram_graph::{Graph, WarmDirection, WarmReport, WarmWalk, WarmWalkEnd, run_stmt};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
 
@@ -102,4 +102,80 @@ fn the_report_grows_with_the_corpus_so_it_is_read_not_fixed() {
         small.table_bytes
     );
     assert!(large.table_capacity_bytes > large.table_bytes / 2);
+}
+
+fn run(g: &Graph, src: &str) {
+    run_stmt(g, &parse_any(src).expect("parse"), BTreeMap::new()).unwrap_or_else(|e| panic!("`{src}`: {e:?}"));
+}
+
+/// THE WARM'S TIME BY PHASE, AND WHAT EACH PHASE DID (ledger L-2225): each
+/// phase is timed by the clock the warm's caller gives it, so a clock that
+/// moves one millisecond at each read gives every phase one. A first warm
+/// builds the three range indexes two declarations name — a composite's
+/// properties are each warmed alone, and the composite beside them — and
+/// both adjacency directions, an untyped and a typed table each, by a walk
+/// each for want of an untyped table (ledger L-2523); a second keeps every
+/// one of them with no walk, and builds nothing.
+#[test]
+fn a_warm_says_what_each_phase_did_and_how_long_it_took() {
+    let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    run(&g, "UNWIND range(0, 999) AS i CREATE (:Pallet {weight: i})-[:HOLDS]->(:Crate {code: i % 500, weight: i * 2})");
+    run(&g, "CREATE INDEX pallet_weight FOR (p:Pallet) ON (p.weight)");
+    run(&g, "CREATE INDEX crate_code_weight FOR (c:Crate) ON (c.code, c.weight)");
+    let ticks = std::cell::Cell::new(0u64);
+    let clock = || {
+        ticks.set(ticks.get() + 1);
+        ticks.get()
+    };
+
+    let first = g.warm_timed(&clock).phases;
+    assert_eq!(first.memberships, 2, "{first:?}");
+    assert_eq!((first.range_adopted, first.range_adopted_older, first.range_built), (0, 0, 3), "{first:?}");
+    assert_eq!(first.composite, 1, "{first:?}");
+    let built = WarmDirection {
+        rebuilt: 2,
+        ms: 1,
+        walk: Some((WarmWalk::UntypedMissing, WarmWalkEnd::Built)),
+        ..WarmDirection::default()
+    };
+    assert_eq!((first.adjacency_out, first.adjacency_in), (built, built), "{first:?}");
+    let each = [
+        first.memberships_ms,
+        first.counts_ms,
+        first.range_ms,
+        first.composite_ms,
+        first.trigram_ms,
+        first.fulltext_ms,
+        first.vector_ms,
+        first.sparse_ms,
+    ];
+    assert_eq!(each, [1; 8], "a phase not timed by its caller's clock, or timed twice: {first:?}");
+    assert_eq!((first.columns, first.columns_wanted, first.columns_ms), (0, 0, 0), "the working set is the server's step");
+    let said = first.to_string();
+    assert!(said.contains("range 0 adopted (0 over an older set, caught up) and 3 built in 1 ms"), "{said}");
+    assert!(
+        said.contains(
+            "adjacency out 0 kept, 0 repaired, 0 retracted and 2 rebuilt in 1 ms (walked: no untyped table), \
+             adjacency in 0 kept, 0 repaired, 0 retracted and 2 rebuilt in 1 ms (walked: no untyped table)"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains('\n'), "the phases are said on one line: {said}");
+
+    let second = g.warm_timed(&clock).phases;
+    assert_eq!((second.range_adopted, second.range_built), (0, 0), "{second:?}");
+    let kept = WarmDirection { kept: 2, ms: 1, ..WarmDirection::default() };
+    assert_eq!((second.adjacency_out, second.adjacency_in), (kept, kept), "{second:?}");
+    let said = second.to_string();
+    assert!(
+        said.contains(
+            "adjacency out 2 kept, 0 repaired, 0 retracted and 0 rebuilt in 1 ms, \
+             adjacency in 2 kept, 0 repaired, 0 retracted and 0 rebuilt in 1 ms, property"
+        ),
+        "a direction kept with no walk says no walk: {said}"
+    );
+
+    // Untimed, every phase takes 0 ms by its clock.
+    let untimed = g.warm().phases;
+    assert_eq!((untimed.range_ms, untimed.adjacency_out.ms, untimed.memberships_ms), (0, 0, 0), "{untimed:?}");
 }

@@ -157,7 +157,7 @@ fn prefix(at: NodeAt) -> KeyPrefix {
 }
 
 fn decode_chunk(bytes: &[u8], chunk: u32) -> Result<Vec<PeerRef>, AdjacencyError> {
-    if bytes.len() % PeerRef::LEN != 0 {
+    if !bytes.len().is_multiple_of(PeerRef::LEN) {
         return Err(AdjacencyError::CorruptChunk { chunk });
     }
     let mut peers = Vec::with_capacity(bytes.len() / PeerRef::LEN);

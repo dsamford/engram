@@ -133,6 +133,67 @@ fn setup() -> (Arc<Graph>, Vec<u64>, u32, u64) {
     (Arc::new(g), persons, tok, probe_message)
 }
 
+/// How many of a reader's adjacency visits a table served, from its trace:
+/// the engine's own count of them (`graph.adjacency visit served by a
+/// table`), beside which every other visit is a walk of the store.
+///
+/// Not the outcomes of finding a table — reused, repaired, built, built by
+/// another worker — which this hammer once added up and held to half its
+/// reads. A table that is stale but has not moved the row a single-node
+/// reader wants serves that row as it is (`stale table served an unmoved
+/// node`), and none of those four counts it. Beside a GPU bench arm the
+/// four added up to 37% and 15% of the reads, and the hammer failed;
+/// with the writers and the refresh slowed against the readers here, every
+/// visit was a table's while the four came to 56% of the reads (ledger
+/// L-1733).
+fn table_visits(trace: &engram_observe::Trace) -> u64 {
+    trace
+        .counters()
+        .get("graph.adjacency visit served by a table")
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Run `f` under a trace of its own, add that trace's counters into `into`,
+/// and answer `f`'s result and how many adjacency visits a table served in
+/// it ([`table_visits`]). A reader traces each of its visits apart, so the
+/// table path is counted for the visit whose bounds it checks, not summed
+/// with the probe's beside it.
+fn traced<T>(into: &mut BTreeMap<String, u64>, f: impl FnOnce() -> T) -> (T, u64) {
+    let (out, trace) = engram_observe::with_trace(f);
+    for (name, n) in trace.counters() {
+        match into.get_mut(name) {
+            Some(total) => *total += n,
+            None => {
+                into.insert(name.clone(), *n);
+            }
+        }
+    }
+    (out, table_visits(&trace))
+}
+
+/// A table that a write made stale, asked for a row the write did not move,
+/// serves it: a visit of the table path, which the hammer's count of it
+/// holds ([`table_visits`]).
+#[test]
+fn a_stale_table_serving_an_unmoved_row_is_counted_as_the_table_path() {
+    let (g, persons, tok, _) = setup();
+    // The write: a message by person 0, which leaves the table stale.
+    let m = g.create_node(&["Message".to_string()], &BTreeMap::new()).expect("message");
+    g.create_rel(m, "HAS_CREATOR", persons[0], &BTreeMap::new()).expect("has_creator");
+    // Person 1's row, which the write did not move.
+    let (row, trace) = engram_observe::with_trace(|| g.adjacent_slim(persons[1], Dir::In, &Some(vec![tok])));
+    assert_eq!(row.len() as u64, SEED_MESSAGES / PERSONS as u64, "person 1's row");
+    let stale = trace.counters().get("graph.adjacency stale table served an unmoved node").copied().unwrap_or(0);
+    assert_eq!(stale, 1, "the premise: the stale table served the unmoved row: {:?}", trace.counters());
+    assert_eq!(
+        table_visits(&trace),
+        1,
+        "the one visit a table served is not counted as the table path: {:?}",
+        trace.counters()
+    );
+}
+
 fn key(v: &[SlimAdj]) -> Vec<(u64, u64)> {
     let mut s: Vec<(u64, u64)> = v.iter().map(|e| (e.peer, e.rel)).collect();
     s.sort_unstable();
@@ -198,7 +259,7 @@ fn hammer(deletes: bool, txn_batches: bool) {
                             i += 1;
                             continue;
                         }
-                        let batch = if txn_batches && i % 16 == 0 { 8 } else { 1 };
+                        let batch = if txn_batches && i.is_multiple_of(16) { 8 } else { 1 };
                         let targets: Vec<usize> = (0..batch)
                             .map(|k| ((i + k) as usize * 7 + w * 13 + (x as usize % 3)) % PERSONS)
                             .collect();
@@ -254,37 +315,46 @@ fn hammer(deletes: bool, txn_batches: bool) {
                 let mut violations = 0u64;
                 let mut first: Option<String> = None;
                 let mut x = 0x9E37_79B9u64.wrapping_add(r as u64);
-                let (_, trace) = engram_observe::with_trace(|| {
-                    while !stop.load(Ordering::Relaxed) {
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        let p = (x % PERSONS as u64) as usize;
-                        let before = book.person_before(p);
-                        let got =
-                            g.adjacent_slim(persons[p], Dir::In, &Some(vec![tok])).len() as u64;
-                        let (lo, hi) = book.person_bounds(p, before);
-                        if !(lo <= got && got <= hi) {
-                            violations += 1;
-                            first.get_or_insert_with(|| {
-                                format!("person {p} in-row {got} outside [{lo}, {hi}]")
-                            });
-                        }
-                        let before = book.nodes_before();
-                        let got = g.members(Some("Message")).expect("members").len() as u64;
-                        let (lo, hi) = book.nodes_bounds(before);
-                        if !(lo <= got && got <= hi) {
-                            violations += 1;
-                            first.get_or_insert_with(|| {
-                                format!(":Message membership {got} outside [{lo}, {hi}]")
-                            });
-                        }
-                        // Keep the OUT table alive and racing too.
-                        let _ = g.adjacent_slim(probe_message, Dir::Out, &Some(vec![tok]));
-                        reads += 1;
+                // Every counter of the reader's visits, and the table path
+                // taken by its person rows and by the probe's, apart.
+                let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+                let (mut person_tables, mut probe_tables) = (0u64, 0u64);
+                while !stop.load(Ordering::Relaxed) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let p = (x % PERSONS as u64) as usize;
+                    let before = book.person_before(p);
+                    let (got, served) = traced(&mut counts, || {
+                        g.adjacent_slim(persons[p], Dir::In, &Some(vec![tok])).len() as u64
+                    });
+                    person_tables += served;
+                    let (lo, hi) = book.person_bounds(p, before);
+                    if !(lo <= got && got <= hi) {
+                        violations += 1;
+                        first.get_or_insert_with(|| {
+                            format!("person {p} in-row {got} outside [{lo}, {hi}]")
+                        });
                     }
-                });
-                (reads, violations, first, trace)
+                    let before = book.nodes_before();
+                    let (got, _) = traced(&mut counts, || {
+                        g.members(Some("Message")).expect("members").len() as u64
+                    });
+                    let (lo, hi) = book.nodes_bounds(before);
+                    if !(lo <= got && got <= hi) {
+                        violations += 1;
+                        first.get_or_insert_with(|| {
+                            format!(":Message membership {got} outside [{lo}, {hi}]")
+                        });
+                    }
+                    // Keep the OUT table alive and racing too.
+                    let (_, served) = traced(&mut counts, || {
+                        g.adjacent_slim(probe_message, Dir::Out, &Some(vec![tok]))
+                    });
+                    probe_tables += served;
+                    reads += 1;
+                }
+                (reads, violations, first, counts, person_tables, probe_tables)
             })
         })
         .collect();
@@ -305,44 +375,36 @@ fn hammer(deletes: bool, txn_batches: bool) {
     let (runs, maint_trace) = maint.join().expect("maintenance");
     let mut reads = 0u64;
     let mut violations = 0u64;
-    let mut table_path = 0u64;
+    let mut person_table = 0u64;
+    let mut probe_table = 0u64;
     let mut direct = 0u64;
+    let mut declined = 0u64;
     let mut fenced = maint_trace
         .counters()
         .get("graph.publish stamp fenced below an in-flight writer")
         .copied()
         .unwrap_or(0);
     for r in readers {
-        let (n, v, first, trace) = r.join().expect("reader");
+        let (n, v, first, c, person, probe) = r.join().expect("reader");
         if let Some(f) = first {
             eprintln!("[hammer deletes={deletes} txn={txn_batches}] first violation: {f}");
         }
         reads += n;
         violations += v;
-        let c = trace.counters();
-        table_path += c.get("graph.adjacency tables reused").copied().unwrap_or(0)
-            + c.get("graph.adjacency tables repaired")
-                .copied()
-                .unwrap_or(0)
-            + c.get("graph.adjacency tables built").copied().unwrap_or(0)
-            + c.get("graph.adjacency tables built by another worker")
-                .copied()
-                .unwrap_or(0);
-        direct += c
-            .get("graph.adjacency table declined by the entry budget")
-            .copied()
-            .unwrap_or(0);
-        fenced += c
-            .get("graph.publish stamp fenced below an in-flight writer")
-            .copied()
-            .unwrap_or(0);
+        person_table += person;
+        probe_table += probe;
+        let count = |name: &str| c.get(name).copied().unwrap_or(0);
+        direct += count("graph.adjacency table declined by the entry budget");
+        declined += count("graph.adjacency stale table declined to a single-node reader")
+            + count("graph.adjacency repair declined by cost");
+        fenced += count("graph.publish stamp fenced below an in-flight writer");
     }
     let poisoned =
         engram_graph::counters::DERIVED_LOG_POISONED.load(Ordering::Relaxed) - poisoned_before;
     eprintln!(
-        "[hammer deletes={deletes} txn={txn_batches}] reads={reads} table_path={table_path} direct={direct} \
-         violations={violations} refresh_runs={runs} fenced={fenced} txn_replays={txn_replays} poisoned={poisoned} \
-         live_rels={}",
+        "[hammer deletes={deletes} txn={txn_batches}] reads={reads} person_table={person_table} \
+         probe_table={probe_table} direct={direct} declined={declined} violations={violations} refresh_runs={runs} \
+         fenced={fenced} txn_replays={txn_replays} poisoned={poisoned} live_rels={}",
         all_mine.len()
     );
 
@@ -431,9 +493,19 @@ fn hammer(deletes: bool, txn_batches: bool) {
         reads >= 500,
         "too few reads to have raced anything: {reads}"
     );
+    // Each read makes two visits: its person's IN row, whose bounds it
+    // checks, and the probe's OUT row, which no writer moves, so that a
+    // stale table serves it whenever there is one. Held together to half
+    // the reads, the probe's met the bar alone, and every person row could
+    // have been a walk of the store, the bounds checked on no table. So the
+    // person rows a table served are counted apart and held to half the
+    // reads; the probe's are reported beside them (ledger L-1733).
     assert!(
-        table_path >= reads / 2,
-        "readers did not take the table path"
+        person_table >= reads / 2,
+        "readers did not take the table path: a table served {person_table} of their {reads} person rows \
+         ({:.1}%), whose bounds they check ({declined} stale tables or repairs declined to a walk), and \
+         {probe_table} of the probe's rows",
+        person_table as f64 * 100.0 / reads.max(1) as f64
     );
     assert_eq!(direct, 0, "a reader fell back to the direct walk");
     assert!(

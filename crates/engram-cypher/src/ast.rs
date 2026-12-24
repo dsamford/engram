@@ -190,6 +190,128 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Join `terms` by one of the three associative connectives — pass
+    /// `Expr::And`, `Expr::Or` or `Expr::Xor` as `node` — keeping them in
+    /// order. `None` for no terms; the term itself for one.
+    ///
+    /// **Every pass that builds a connective chain from a list of operands
+    /// must build it through this**, never by folding the list with
+    /// `reduce`. A fold makes a LEFT-DEEP tree, one level per operand, and
+    /// everything that walks an expression recurses once per level — the
+    /// evaluator, the planner's passes, `Clone`, `Drop`. The parser builds a
+    /// long chain balanced for exactly that reason (the `stack` module: 109
+    /// operators in a row overflowed the declared 4 MiB stack unoptimised),
+    /// and a pass that flattened a 5,000-term `WHERE`, dropped one constant
+    /// conjunct and folded the rest back together rebuilt the 5,000 levels
+    /// the parser had avoided: a statement that parsed, was estimated
+    /// shallow, and killed the process.
+    ///
+    /// The tree is BALANCED at every length — `⌈log2 n⌉` levels for `n`
+    /// operands, thirteen for 5,000 — built by the pairing the parser builds
+    /// a long chain with (`Parser::join`), so it is the parser's own tree for
+    /// any chain past its spine. It is not the left-deep tree the parser
+    /// keeps for a SHORT chain, and on purpose: the parser charges that
+    /// spine to the statement's stack budget a level per operator, and a pass
+    /// has no budget to charge. What a pass builds must be as shallow as a
+    /// tree of those operands can be, because nothing counted it — thirty-two
+    /// levels for the thirty-three keys of a property map were thirty-two the
+    /// budget never saw. (No recogniser reads the grouping: every one takes a
+    /// chain apart through both operands, as [`Expr::conjuncts`] does.)
+    ///
+    /// Sound only for the three connectives: three-valued `AND`, `OR` and
+    /// `XOR` are associative, the operands keep their left-to-right order,
+    /// and the evaluator reads them in that order from either tree. Nothing
+    /// that is not associative (arithmetic, string concatenation) may be
+    /// joined this way.
+    pub fn join(
+        terms: impl IntoIterator<Item = Expr>,
+        node: fn(Box<Expr>, Box<Expr>) -> Expr,
+    ) -> Option<Expr> {
+        crate::stack::join_chain(terms.into_iter().collect(), 0, |l, r| {
+            node(Box::new(l), Box::new(r))
+        })
+    }
+
+    /// The operands of the `AND` chain this expression is the root of, in
+    /// order — the expression itself when it is not an `AND`. Chains nested
+    /// in either operand are flattened into the one list, however they were
+    /// grouped.
+    ///
+    /// Walked with a list of work, not by recursion: the chain may be as long
+    /// as a statement is, and a left-deep one would otherwise cost a frame
+    /// per operand.
+    pub fn conjuncts(&self) -> Vec<&Expr> {
+        self.operands(|e| match e {
+            Expr::And(a, b) => Some((a, b)),
+            _ => None,
+        })
+    }
+
+    /// As [`Expr::conjuncts`], for an `OR` chain.
+    pub fn disjuncts(&self) -> Vec<&Expr> {
+        self.operands(|e| match e {
+            Expr::Or(a, b) => Some((a, b)),
+            _ => None,
+        })
+    }
+
+    /// The leaves of the tree of nodes `split` takes apart, left to right.
+    fn operands<'a>(
+        &'a self,
+        split: impl Fn(&'a Expr) -> Option<(&'a Expr, &'a Expr)>,
+    ) -> Vec<&'a Expr> {
+        let mut out = Vec::new();
+        let mut pending = vec![self];
+        while let Some(e) = pending.pop() {
+            match split(e) {
+                Some((left, right)) => {
+                    // The right operand waits while the left is taken apart.
+                    pending.push(right);
+                    pending.push(left);
+                }
+                None => out.push(e),
+            }
+        }
+        out
+    }
+
+    /// This expression as the long ARITHMETIC CHAIN it is, when it is one.
+    ///
+    /// A chain of more than ten arithmetic operators — `a + b - c + …` — is
+    /// not built as the tree of [`Expr::Bin`] nodes a short one is, a level
+    /// per operator: it is built flat, as one [`Expr::Call`] of a function
+    /// only the parser can name, whose arguments are the operators and then
+    /// the operands (`Parser::fold` says why). That keeps a long chain
+    /// shallow, and every pass that walks a call's arguments finds the
+    /// chain's operands there without being taught anything.
+    ///
+    /// But it is arithmetic, not a function call, and a pass that asks WHAT
+    /// an expression is — rather than what it reads — must ask this too,
+    /// wherever it asks for `Expr::Bin`: a check that refuses `1 + 1` as a
+    /// DELETE target has to refuse the same sum with twelve terms. `None`
+    /// for everything else, including a call of that name that is not
+    /// well-formed (the parser builds none).
+    pub fn as_fold(&self) -> Option<Fold<'_>> {
+        let Expr::Call {
+            name,
+            distinct: false,
+            args,
+            star: false,
+        } = self
+        else {
+            return None;
+        };
+        if name != crate::stack::FOLD_FN {
+            return None;
+        }
+        let (Expr::Str(operators), operands) = args.split_first()? else {
+            return None;
+        };
+        let well_formed = operands.len() == operators.len() + 1
+            && operators.chars().all(|c| crate::stack::fold_operator_of(c).is_some());
+        well_formed.then_some(Fold { operators, operands })
+    }
+
     /// Whether the tree holds a GRAPH-DEPENDENT shape anywhere — a subquery
     /// (`EXISTS { … }`, `COUNT { … }`), a bare pattern predicate or a
     /// pattern comprehension. The scalar evaluator cannot answer one without
@@ -260,6 +382,112 @@ impl Expr {
             | Expr::Param(_)
             | Expr::Var(_) => false,
         }
+    }
+
+    /// Whether the tree calls a function whose every call answers anew —
+    /// `rand()` or `randomUUID()` — anywhere outside a subquery: a CASE, a
+    /// comprehension, a quantifier or a map projection included. Such an
+    /// expression is evaluated where it is written, once per row: never
+    /// folded to one value for a statement, hoisted out of its row or pushed
+    /// into a walk that could evaluate it twice (ledger L-2192). Exhaustive on
+    /// purpose, as [`Expr::has_subquery`] is: a new variant must say whether
+    /// it can hold a call.
+    pub fn calls_nondeterministic(&self) -> bool {
+        match self {
+            Expr::Call { name, args, .. } => {
+                matches!(name.as_str(), "rand" | "randomuuid") || args.iter().any(Expr::calls_nondeterministic)
+            }
+            Expr::List(args) => args.iter().any(Expr::calls_nondeterministic),
+            Expr::Map(entries) => entries.iter().any(|(_, v)| v.calls_nondeterministic()),
+            Expr::Bin(_, a, b)
+            | Expr::And(a, b)
+            | Expr::Or(a, b)
+            | Expr::Xor(a, b)
+            | Expr::In(a, b)
+            | Expr::Index(a, b) => a.calls_nondeterministic() || b.calls_nondeterministic(),
+            Expr::Not(a) | Expr::Neg(a) | Expr::Prop(a, _) => a.calls_nondeterministic(),
+            Expr::IsNull { of, .. } | Expr::HasLabels { of, .. } => of.calls_nondeterministic(),
+            Expr::Slice { of, from, to } => {
+                of.calls_nondeterministic()
+                    || from.as_deref().is_some_and(Expr::calls_nondeterministic)
+                    || to.as_deref().is_some_and(Expr::calls_nondeterministic)
+            }
+            Expr::Case {
+                subject,
+                arms,
+                otherwise,
+            } => {
+                subject.as_deref().is_some_and(Expr::calls_nondeterministic)
+                    || arms
+                        .iter()
+                        .any(|(w, t)| w.calls_nondeterministic() || t.calls_nondeterministic())
+                    || otherwise.as_deref().is_some_and(Expr::calls_nondeterministic)
+            }
+            Expr::ListComp {
+                source,
+                filter,
+                map,
+                ..
+            } => {
+                source.calls_nondeterministic()
+                    || filter.as_deref().is_some_and(Expr::calls_nondeterministic)
+                    || map.as_deref().is_some_and(Expr::calls_nondeterministic)
+            }
+            Expr::Reduce {
+                init, source, step, ..
+            } => init.calls_nondeterministic() || source.calls_nondeterministic() || step.calls_nondeterministic(),
+            Expr::ListPredicate { source, filter, .. } => {
+                source.calls_nondeterministic() || filter.calls_nondeterministic()
+            }
+            Expr::MapProjection { of, items } => {
+                of.calls_nondeterministic()
+                    || items
+                        .iter()
+                        .any(|it| matches!(it, MapProjectionItem::Entry(_, x) if x.calls_nondeterministic()))
+            }
+            // A subquery or a pattern is judged where it runs, by its own
+            // clauses; as an expression here it is graph-dependent already
+            // (`has_subquery`), and nothing folds, hoists or pushes it.
+            Expr::ExistsSub(_) | Expr::CountSub(_) | Expr::PatternPredicate(_) | Expr::PatternComp { .. } => false,
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::Param(_)
+            | Expr::Var(_) => false,
+        }
+    }
+}
+
+/// A long arithmetic chain, read back from the flat form the parser builds
+/// it in — see [`Expr::as_fold`].
+#[derive(Debug, Clone, Copy)]
+pub struct Fold<'a> {
+    /// One character per operator, in order.
+    operators: &'a str,
+    /// The operands, in order: one more than there are operators.
+    operands: &'a [Expr],
+}
+
+impl<'a> Fold<'a> {
+    /// The chain's first operand: what the first operator's left side is.
+    pub fn first(&self) -> &'a Expr {
+        &self.operands[0]
+    }
+
+    /// Each operator with the operand on its right, left to right. The chain
+    /// is `first() op1 operand1 op2 operand2 …`, applied in that order.
+    pub fn steps(&self) -> impl Iterator<Item = (BinOp, &'a Expr)> + 'a {
+        let operators = self.operators.chars().map(|c| {
+            crate::stack::fold_operator_of(c).expect("`as_fold` admits only arithmetic operators")
+        });
+        operators.zip(&self.operands[1..])
+    }
+
+    /// Every operand, in order.
+    pub fn operands(&self) -> &'a [Expr] {
+        self.operands
     }
 }
 

@@ -1,28 +1,32 @@
-//! The converged harness — four engines, two workloads, one implementation.
+//! The converged harness — four engines, every workload family, one
+//! implementation.
+//!
+//! A summary; `usage()` below is the complete text and what the binary prints.
 //!
 //! ```text
-//! harness catalogue --dump <path>
-//! harness plan --profile <p> --clients <n> --ops <m> --out <plan.jsonl>
-//!              [--seed N] [--dataset synthetic|snb|snb-platform] [--keys N] [--nonce N]
-//! harness lsqb <addr> --rig RIG --thread-cap N --cache-mb N
-//!              [--engine bolt|pg] [--pg-user U --pg-db D]
-//!              [--corpus sf1] [--queries q1,q3] [--timeout-secs N] [--json OUT]
+//! harness catalogue --dump <path> [--family NAME]
+//! harness family --list | <name> --list | <name> --query Q --dialect D
+//! harness plan --profile <p> --clients <n> --seconds <s> --out <plan.jsonl>
+//!              [--ops m] [--rate ops/s/client] [--seed N] [--dataset D] [--keys N]
+//! harness snb-bi|snb-interactive|finbench <addr> --params FILE
+//!              --rig RIG --thread-cap N --cache-mb N [--dialect D] [--json OUT] …
+//! harness lsqb <addr> --rig RIG --thread-cap N --cache-mb N [--json OUT] …
 //! harness stress <addr> <profile|all> <clients-csv> <seconds> --writes single|multi
-//!              --rig RIG --thread-cap N --cache-mb N
-//!              [--engine bolt|pg] [--plan PLAN] [--seed N] [--keys N]
-//!              [--dataset D] [--json OUT]
+//!              --rig RIG --thread-cap N --cache-mb N [--plan PLAN] [--json OUT] …
 //! harness report <result.json> [<result.json> …]
+//!              [--baseline BASE.json [--max-regression PCT]
+//!               [--min-regression-ms MS] [--reproduce]]
 //! ```
 //!
-//! # Two lanes, and `--rig`
+//! # Rigs, and `--rig`
 //!
-//! Numbers are taken on two machines that are not comparable in either
-//! direction — a pod under a 6-CPU quota on a shared node, and a dedicated
-//! bench node with no quota — and both lanes are permanent. So `--rig` is
-//! REQUIRED on both workloads, with no default and no inference, and
-//! [`engram_bench::report::compare`] refuses a table whose documents disagree
-//! about it. `harness report` exits non-zero on that refusal, because a
-//! refusal that exits 0 gets redirected into a file and pasted.
+//! Numbers taken on two machines are not comparable in either direction, and
+//! this project has used more than one: a pod under a 6-CPU quota on a shared
+//! node (retired), and the comparison lane on the dedicated bench node. So
+//! `--rig` is REQUIRED on every workload, with no default and no inference,
+//! and [`engram_bench::report::compare`] refuses a table whose documents
+//! disagree about it. `harness report` exits non-zero on that refusal, because
+//! a refusal that exits 0 gets redirected into a file and pasted.
 //!
 //! # `--thread-cap` and `--cache-mb`, and why they lost their defaults
 //!
@@ -73,8 +77,20 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+// THE ALLOCATOR THE SERVER RUNS ON (ledger L-1637). The benchmark machine runs this
+// binary built for musl, whose system allocator is a single arena: every
+// allocating thread queues on its one lock, and multi-GB churn collapses it
+// (engram-server's Cargo.toml). Here a client timing statements from its lanes
+// (`--thread-cap`) on it times that lock too, into every latency it records.
+// engram-server installs mimalloc there, and so does every binary the pod's
+// build makes (`measurements/pod/build-v12-pod.sh` refuses one that does not).
+// musl-only; on every other target this compiles away.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -397,7 +413,9 @@ struct Stamps {
 /// spawn arm would have kept the old shape.
 #[derive(Clone)]
 enum Target {
-    Bolt(String),
+    /// A Bolt server, reached as `target` says: over TLS with `--tls`, and
+    /// as a tenant's account with `--auth` (`engram_bench::floor::TARGET_FLAGS`).
+    Bolt { addr: String, target: engram_bench::floor::Target },
     Pg {
         addr: String,
         user: String,
@@ -413,7 +431,7 @@ enum Target {
 impl Target {
     fn open(&self) -> Result<Box<dyn Backend>, OpError> {
         match self {
-            Target::Bolt(addr) => Ok(Box::new(BoltBackend::connect(addr)?)),
+            Target::Bolt { target, .. } => Ok(Box::new(BoltBackend::connect_to(target.clone())?)),
             Target::Pg {
                 addr,
                 user,
@@ -429,7 +447,7 @@ impl Target {
     }
     fn addr(&self) -> &str {
         match self {
-            Target::Bolt(a) => a,
+            Target::Bolt { addr, .. } => addr,
             Target::Pg { addr, .. } => addr,
         }
     }
@@ -1512,6 +1530,17 @@ fn refusal_kind(msg: &str) -> String {
     }
 }
 
+/// A stress client counted ready for its level's release once this is
+/// dropped: by hand, connected and logged on, or on any way out before that,
+/// a panic included, so a level never waits for a client that will not come.
+struct Ready(Arc<AtomicU64>);
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_level(
     target: &Target,
@@ -1580,23 +1609,39 @@ fn run_level(
         None
     };
 
-    // ── Release the clients ────────────────────────────────────────────────
+    // ── Connect the clients, then release them ─────────────────────────────
+    //
+    // Every client's connection is made and logged on before the clock
+    // starts, one at a time, as `boltfloor` and `engram_bench::floor::round`
+    // make theirs (ledger L-1755). Made from the clients' own threads all at
+    // once, after the clock had started, each handshake and logon was timed
+    // into the level's window; and a secured server holds each source to a
+    // few connections not yet logged on (`[auth] unauthenticated_per_source`,
+    // 8 by default), so from this one address the ninth was refused while
+    // the first eight were still handshaking, counted as the server dropping
+    // a connection, and retried inside the window. A client that cannot
+    // connect and log on stops the level with nothing timed.
     let stop = Arc::new(AtomicBool::new(false));
     let ticker = Arc::new(AtomicU64::new(0));
+    let ready = Arc::new(AtomicU64::new(0));
+    let refused: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let connecting = Arc::new(Mutex::new(()));
+    // The clock, handed to every client as it starts. They wait for it
+    // asleep, not spinning on the CPUs the server's handshakes and logons
+    // need while the rest connect.
+    let release: Arc<(Mutex<Option<Instant>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
     let mut handles = Vec::with_capacity(clients);
     // The level's identity for the slow-statement log, printed once so a
     // reader of the log can bracket the level without the JSON.
     let level_tag: Arc<String> = Arc::new(format!("{}@{clients}", prof.name));
-    let started_unix_ms = unix_ms();
-    eprintln!(
-        "[harness] level {}@{clients} started t={started_unix_ms} (level_index {level_index}, \
-         id offset {lo})",
-        prof.name
-    );
-    let t_zero = Instant::now();
+    let connecting_since = Instant::now();
     for cid in 0..clients {
         let stop = Arc::clone(&stop);
         let ticker = Arc::clone(&ticker);
+        let ready = Arc::clone(&ready);
+        let refused = Arc::clone(&refused);
+        let connecting = Arc::clone(&connecting);
+        let release = Arc::clone(&release);
         let level_tag = Arc::clone(&level_tag);
         let prof = *prof;
         let ops: Result<Option<Vec<PlanOp>>, String> = match plan {
@@ -1611,6 +1656,7 @@ fn run_level(
         let family = family.to_string();
         handles.push(std::thread::spawn(move || {
             let mut s = Samples::default();
+            let ready = Ready(ready);
             let cat = match Catalogue::parse(cat_src) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1636,15 +1682,21 @@ fn run_level(
                     at: 0,
                 },
             };
-            let mut conn = match target_c.open() {
+            let made = {
+                let _one = connecting.lock().unwrap_or_else(|e| e.into_inner());
+                target_c.open()
+            };
+            let mut conn = match made {
                 Ok(b) => Some(b),
-                Err(_) => {
-                    s.errors += 1;
+                Err(e) => {
+                    let mut slot = refused.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.get_or_insert_with(|| format!("client {cid} could not connect and log on: {e}"));
                     None
                 }
             };
             // The per-worker churn anchor, made ONCE: a retried CREATE could
-            // mint two anchors and double every later create.
+            // mint two anchors and double every later create. Made before
+            // the clock too, as the connection is.
             if prof.write_kind == engram_bench::workload::WriteKind::DeleteChurn {
                 let (op, params) = bind_churn_anchor(cid, spec.nonce);
                 let pairs = bindings(&params);
@@ -1663,6 +1715,17 @@ fn run_level(
                     }
                 }
             }
+            drop(ready);
+            let t_zero = {
+                let (at, started) = &*release;
+                let mut at = at.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(t) = *at {
+                        break t;
+                    }
+                    at = started.wait(at).unwrap_or_else(|e| e.into_inner());
+                }
+            };
             while !stop.load(Ordering::Relaxed) {
                 let op = match src.next_op() {
                     Ok(op) => op,
@@ -1739,12 +1802,43 @@ fn run_level(
             s
         }));
     }
+    while ready.load(Ordering::Acquire) < clients as u64 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let failed = refused.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(why) = &failed {
+        // Released only to stop: no client runs a statement.
+        stop.store(true, Ordering::Relaxed);
+        eprintln!("[harness] level {}@{clients} not started: {why}; nothing was timed", prof.name);
+    } else {
+        eprintln!(
+            "[harness] level {}@{clients}: {clients} client(s) connected and logged on, one at a time, in {} ms, \
+             before its clock",
+            prof.name,
+            connecting_since.elapsed().as_millis()
+        );
+    }
+    let started_unix_ms = unix_ms();
+    if failed.is_none() {
+        eprintln!(
+            "[harness] level {}@{clients} started t={started_unix_ms} (level_index {level_index}, \
+             id offset {lo})",
+            prof.name
+        );
+    }
+    let t_zero = Instant::now();
+    {
+        let (at, started) = &*release;
+        *at.lock().unwrap_or_else(|e| e.into_inner()) = Some(t_zero);
+        started.notify_all();
+    }
 
     // Sample throughput each second so collapse and drift are visible.
     let start = Instant::now();
     let mut per_sec = Vec::with_capacity(seconds as usize);
     let mut last = 0u64;
-    for _ in 0..seconds {
+    let timed = if failed.is_none() { seconds } else { 0 };
+    for _ in 0..timed {
         std::thread::sleep(Duration::from_secs(1));
         let now = ticker.load(Ordering::Relaxed);
         per_sec.push(now - last);
@@ -1792,6 +1886,12 @@ fn run_level(
         integrity.push(format!(
             "{} @ {clients} clients: only {joined} of {clients} client(s) reported — \
              the level's totals are short and its rate is not a rate",
+            prof.name
+        ));
+    }
+    if let Some(why) = failed {
+        integrity.push(format!(
+            "{} @ {clients} clients: {why} before the clock started, so the level timed nothing",
             prof.name
         ));
     }
@@ -2121,17 +2221,20 @@ fn usage() -> ! {
   harness snb-bi|snb-interactive|finbench <addr> --params FILE
                --rig RIG --thread-cap N --cache-mb N
                [--engine bolt|pg] [--pg-user U] [--pg-db D]
+               [--tls CA.pem [--tls-name NAME]] [--auth basic:USER:PASSWORD-FILE]
                [--corpus sf3] [--queries bi1,bi4] [--variant 16a]
                [--dialect cypher|cypher_engram|cypher_ladybug|sql]
                [--timeout-secs N] [--continue-after-timeout]
                [--show-rows N] [--allow-fairness-mismatch] [--json OUT]
   harness lsqb <addr> --rig RIG --thread-cap N --cache-mb N
                [--engine bolt|pg] [--pg-user U] [--pg-db D]
+               [--tls CA.pem [--tls-name NAME]] [--auth basic:USER:PASSWORD-FILE]
                [--corpus sf1] [--queries q1,q3] [--timeout-secs N]
                [--allow-fairness-mismatch] [--json OUT]
   harness stress <addr> <profile|all> <clients-csv> <seconds> --writes single|multi
                --rig RIG --thread-cap N --cache-mb N
                [--engine bolt|pg] [--pg-user U] [--pg-db D] [--plan PLAN]
+               [--tls CA.pem [--tls-name NAME]] [--auth basic:USER:PASSWORD-FILE]
                [--seed N] [--keys N] [--dataset D]
                [--plan-rate ops/s/client] [--continue-after-plan-exhaustion]
                [--allow-rig-mismatch] [--allow-fairness-mismatch]
@@ -2142,7 +2245,10 @@ fn usage() -> ! {
                (--reproduce: every result named is a repetition of ONE
                candidate, and a key regresses only when all of them regress
                it; --min-regression-ms: a millisecond key must also be slower
-               by more than MS)
+               by more than MS. Exit 0 clean, 4 a regression, 3 not
+               comparable. When the family's catalogue digest has moved since
+               the baseline, the gate compares each timed key's recorded
+               statement instead, and runs only if none changed)
 
 families: every family now has an EXECUTION lane. `harness family` still
   selects and renders statements WITHOUT connecting to an engine, which is the
@@ -2170,6 +2276,7 @@ plan sizing: a plan must hold `rate x seconds` ops per client or the fastest
   arm runs out mid-level and EVERY level of the sweep is refused. `--seconds`
   is required so the emitter can do that arithmetic; `--ops` defaults to it and
   is REFUSED when it is below it. The default rate is
+  {ASSUMED_PEAK_OPS_PER_CLIENT_SEC} ops/s per client.
 
 fairness (--thread-cap and --cache-mb are REQUIRED on BOTH workloads, with no
   defaults, and are CHECKED against the engine wherever it will answer:
@@ -2183,7 +2290,6 @@ fairness (--thread-cap and --cache-mb are REQUIRED on BOTH workloads, with no
 rigs (--rig is REQUIRED, and is CHECKED against the machine at run time;
       the reporter REFUSES a table across two of them):"
     );
-    eprintln!("   {ASSUMED_PEAK_OPS_PER_CLIENT_SEC} ops/s per client.\n");
     for r in KNOWN_RIGS {
         eprintln!(
             "   {:<16} {} cores{}, {} MiB — {}",
@@ -3431,13 +3537,27 @@ like."
                     // the candidates, so with one candidate its REFUSED line
                     // is about the table, never about the baseline pair it
                     // seemed to name.
-                    if let Err(why) = engram_bench::report::compare(&[&baseline, candidate]) {
-                        eprintln!("[harness] REFUSED — {}: {why}", paths[i]);
-                        eprintln!(
-                            "[harness] the baseline and the candidate are NOT comparable; \
-                             no regression verdict was reached."
-                        );
-                        std::process::exit(3);
+                    // `gate_compare`, not `compare`: one engine against
+                    // itself, so when a family's digest has moved the
+                    // question "same statements?" is asked key by key and
+                    // the answer is printed, never assumed.
+                    match engram_bench::report::gate_compare(&baseline, candidate) {
+                        Ok(engram_bench::report::SameQuestions::Digest) => {}
+                        Ok(engram_bench::report::SameQuestions::Statements { digests, keys }) => {
+                            eprintln!("[harness] {}: {digests}.", paths[i]);
+                            eprintln!(
+                                "[harness] asked key by key instead: all {keys} statement(s) \
+                                 the baseline timed were issued unchanged, so the gate runs."
+                            );
+                        }
+                        Err(why) => {
+                            eprintln!("[harness] REFUSED — {}: {why}", paths[i]);
+                            eprintln!(
+                                "[harness] the baseline and the candidate are NOT comparable; \
+                                 no regression verdict was reached."
+                            );
+                            std::process::exit(3);
+                        }
                     }
                     // The same key under different BOUND PARAMETERS is a
                     // different question: no verdict, for any key, until the
@@ -3500,15 +3620,37 @@ like."
 /// default — which is one flag, two readers, and exactly the shape that lets
 /// the number a document RECORDS drift from the number a session RUNS under.
 /// One resolution, passed down.
+///
+/// A Bolt server is reached as `boltfloor`, `lsqb` and `snbload` reach one
+/// (`engram_bench::floor::target_from_args`): `--tls CA.pem` over TLS,
+/// trusting the authority in that file alone and checking the server's
+/// certificate against `--tls-name` (`localhost` by default), and `--auth
+/// basic:<user>:<password-file>` logged on as that account, its password read
+/// from the file. A file that cannot be read refuses the run, and so do a
+/// password login off this host without `--tls`, a `--tls-name` without
+/// `--tls`, and any of them with an engine they cannot reach.
 fn build_target(args: &[String], addr: &str, thread_cap: u32) -> Target {
-    match flag(args, "--engine").unwrap_or("bolt") {
+    let engine = flag(args, "--engine").unwrap_or("bolt");
+    if matches!(engine, "pg" | "postgres") {
+        if let Some(f) = engram_bench::floor::TARGET_FLAGS.iter().find(|f| args.iter().any(|a| a == *f)) {
+            eprintln!("[harness] {f} reaches a Bolt server; --engine {engine} is not one");
+            std::process::exit(2);
+        }
+    }
+    match engine {
         "pg" | "postgres" => Target::Pg {
             addr: addr.to_string(),
             user: flag(args, "--pg-user").unwrap_or("postgres").to_string(),
             database: flag(args, "--pg-db").unwrap_or("postgres").to_string(),
             thread_cap,
         },
-        _ => Target::Bolt(addr.to_string()),
+        _ => Target::Bolt {
+            addr: addr.to_string(),
+            target: engram_bench::floor::target_from_args(addr, args).unwrap_or_else(|e| {
+                eprintln!("[harness] {e}");
+                std::process::exit(2);
+            }),
+        },
     }
 }
 

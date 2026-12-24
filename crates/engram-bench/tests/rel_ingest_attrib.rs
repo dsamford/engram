@@ -117,7 +117,6 @@ const FAMILY: &[&str] = &[
     "graph.adjacency tables built",
     "graph.adjacency tables repaired",
     "graph.count fast paths",
-    "derived.change log touched",
     "derived.change log pruned",
     "derived.change log overflowed",
     "derived.snapshot published",

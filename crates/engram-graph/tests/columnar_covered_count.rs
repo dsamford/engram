@@ -3,7 +3,7 @@
 //! equality is on a key with a DECLARED index for `L` is answered from the
 //! indexes' intersection — no record read, no label scan.
 //!
-//! The production shape (2026-09-04): `MATCH (n:UserDataNode {nodeType: 'email',
+//! The production shape (2026-09-04): `MATCH (n:Alder {nodeType: 'email',
 //! userId: $u}) RETURN count(n)` — 18k of 38k members match, so neither key
 //! alone is selective enough to seek and the engine read 18k records (1.2 s on
 //! the paged mirror). Neo4j answered from its composite index in 4 ms. This is

@@ -2,7 +2,7 @@
 //! Fix 41: a LEAN start population — a seed the demand analysis binds by a
 //! few properties — is bound from the label's columns in one read instead
 //! of a projected store get per seed. The inbox listing (`MATCH
-//! (n:UserDataNode {nodeType, userId}) WHERE … WITH n ORDER BY n.createdAt
+//! (n:Alder {nodeType, userId}) WHERE … WITH n ORDER BY n.createdAt
 //! DESC SKIP … LIMIT 1000 …`) seeded 18,111 emails through the column filter
 //! and then read every one of them back (18,111 projected gets, 9,787 of
 //! them block-cache misses — the records are fat) to bind one sort key:
@@ -58,12 +58,12 @@ const PROJECTED: &str = "graph.projected node materialisations";
 const FULL: &str = "graph.nodes materialised in full";
 
 /// 4,000 emails over 8 users (500 each) with 3 KB bodies, a DECLARED
-/// `userId` index; a third of each user's emails carry an EmailAsk.
+/// `userId` index; a third of each user's emails carry an Saffron.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     ddl(
         &g,
-        "CREATE INDEX udn_user FOR (n:UserDataNode) ON (n.userId)",
+        "CREATE INDEX udn_user FOR (n:Alder) ON (n.userId)",
     );
     let body: String = "b".repeat(3072);
     for i in 0..4000i64 {
@@ -73,7 +73,7 @@ fn corpus() -> Graph {
         m.insert("classified".to_string(), Value::Bool(i % 5 != 0));
         if i % 4 == 0 {
             m.insert(
-                "abuseStatus".to_string(),
+                "cedarFrond".to_string(),
                 Value::Str(if i % 8 == 0 {
                     "clean".into()
                 } else {
@@ -93,7 +93,7 @@ fn corpus() -> Graph {
             )),
         );
         m.insert("rawData".to_string(), Value::Str(body.clone()));
-        let n = g.create_node(&["UserDataNode".into()], &m).expect("email");
+        let n = g.create_node(&["Alder".into()], &m).expect("email");
         if i % 3 == 0 {
             let mut a = BTreeMap::new();
             a.insert("resolved".to_string(), Value::Bool(i % 6 == 0));
@@ -101,23 +101,23 @@ fn corpus() -> Graph {
                 "deadline".to_string(),
                 Value::Str(format!("2026-10-{:02}", 1 + (i % 28))),
             );
-            let ask = g.create_node(&["EmailAsk".into()], &a).expect("ask");
-            g.create_rel(n, "HAS_ASK", ask, &BTreeMap::new())
+            let ask = g.create_node(&["Saffron".into()], &a).expect("ask");
+            g.create_rel(n, "SPROUTS_FROM", ask, &BTreeMap::new())
                 .expect("has ask");
         }
     }
     g
 }
 
-const PAGE: &str = "MATCH (n:UserDataNode {nodeType: 'email', userId: $u}) \
-    WHERE n.classified = true AND (n.abuseStatus IS NULL OR n.abuseStatus IN ['clean', 'approved']) \
+const PAGE: &str = "MATCH (n:Alder {nodeType: 'email', userId: $u}) \
+    WHERE n.classified = true AND (n.cedarFrond IS NULL OR n.cedarFrond IN ['clean', 'approved']) \
     WITH n ORDER BY n.createdAt DESC SKIP toInteger($skip) LIMIT toInteger($pageSize) \
     RETURN n.nodeId AS nodeId";
 
-const PAGE_WITH_ASKS: &str = "MATCH (n:UserDataNode {nodeType: 'email', userId: $u}) \
-    WHERE n.classified = true AND (n.abuseStatus IS NULL OR n.abuseStatus IN ['clean', 'approved']) \
+const PAGE_WITH_ASKS: &str = "MATCH (n:Alder {nodeType: 'email', userId: $u}) \
+    WHERE n.classified = true AND (n.cedarFrond IS NULL OR n.cedarFrond IN ['clean', 'approved']) \
     WITH n ORDER BY n.createdAt DESC SKIP toInteger($skip) LIMIT toInteger($pageSize) \
-    OPTIONAL MATCH (n)-[:HAS_ASK]->(a:EmailAsk) \
+    OPTIONAL MATCH (n)-[:SPROUTS_FROM]->(a:Saffron) \
     WITH n, count(CASE WHEN a IS NOT NULL AND coalesce(a.resolved, false) = false THEN a END) AS openAskCount, \
          min(CASE WHEN a IS NOT NULL AND coalesce(a.resolved, false) = false THEN a.deadline END) AS askDeadline \
     RETURN n.nodeId AS nodeId, coalesce(n.sentAt, n.createdAt) AS createdAt, askDeadline, openAskCount";
@@ -147,7 +147,7 @@ fn a_lean_seed_population_is_bound_from_the_label_column() {
 #[test]
 fn the_map_and_the_residual_where_are_judged_on_the_lean_binding() {
     let g = corpus();
-    let src = "MATCH (n:UserDataNode {nodeType: 'email', userId: $u}) \
+    let src = "MATCH (n:Alder {nodeType: 'email', userId: $u}) \
         WHERE n.classified = true AND toUpper(n.nodeId) STARTS WITH 'MAIL-00' \
         RETURN n.nodeId AS nodeId ORDER BY nodeId";
     let want = general(&g, src);
@@ -161,7 +161,7 @@ fn the_map_and_the_residual_where_are_judged_on_the_lean_binding() {
 #[test]
 fn a_small_population_keeps_the_per_id_read() {
     let g = corpus();
-    let src = "MATCH (n:UserDataNode {nodeType: 'email', userId: $u}) \
+    let src = "MATCH (n:Alder {nodeType: 'email', userId: $u}) \
         WHERE n.classified = true AND n.nodeId IN ['mail-00001', 'mail-00009', 'mail-00017', 'mail-00033', 'mail-00041', 'mail-00049'] \
         WITH n ORDER BY n.createdAt DESC LIMIT 5 RETURN n.nodeId AS nodeId";
     let want = general(&g, src);

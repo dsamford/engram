@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 //! The production list-column count on a PAGED store: `MATCH
-//! (g:GeopoliticalEvent) WHERE g.startAt IS NOT NULL AND $a IN
-//! coalesce(g.affectedCountries, []) RETURN count(g)` stayed at 15 ms against
+//! (g:Crag) WHERE g.startAt IS NOT NULL AND $a IN
+//! coalesce(g.cedarBark, []) RETURN count(g)` stayed at 15 ms against
 //! Neo4j's 6.3 on v99, with the borrowed/aligned columns built for it: the
 //! trace showed one column served from the cache and one re-read on EVERY
 //! run, never the column-at-a-time count. The presence-only count of the

@@ -9,30 +9,45 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use engram_bolt::client::Client;
 use engram_graph::Graph;
 use engram_key::{Namespace, Realm};
+use engram_server::ServerConfig;
+use engram_server::config::SecurityConfig;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
 
+/// A server on four engine workers, with authentication off and the
+/// harness's TLS.
 fn start() -> (String, Graph) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
     let store = Store::new();
     let server_store = store.clone();
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
+    let cfg = ServerConfig {
+        security: Some(Arc::new(sec)),
+        workers: 4,
+        ..ServerConfig::default()
+    };
     std::thread::spawn(move || {
-        let _ = engram_server::run_server_with_workers(
-            listener,
-            move || (server_store, Realm(1), Namespace(1)),
-            4,
-        );
+        let _ = engram_server::run_server_with_config(listener, move || (server_store, Realm(1), Namespace(1)), cfg);
     });
     let g = Graph::new(store, Realm(1), Namespace(1));
     (addr, g)
 }
 
+/// What `verify_constraint_markers` finds of `g`, read under its graph's own
+/// key view: once the server's boot completes its store refuses a read with
+/// no view, a check's as much as a forgotten thread's.
+fn fsck(g: &Graph) -> Vec<String> {
+    g.under_maintenance_view(|| g.verify_constraint_markers())
+        .expect("the graph's view")
+        .expect("fsck")
+}
+
 fn connect(addr: &str) -> Client {
     for _ in 0..50 {
-        if let Ok(c) = Client::connect(addr) {
+        if let Ok(c) = engram_test_tls::connect(addr) {
             return c;
         }
     }
@@ -90,7 +105,7 @@ fn racing_creates_of_one_value_admit_exactly_one() {
         );
     }
     assert_eq!(
-        g.verify_constraint_markers().expect("fsck"),
+        fsck(&g),
         Vec::<String>::new()
     );
 }
@@ -102,8 +117,11 @@ fn racing_merges_of_one_value_converge_on_one_node() {
     setup
         .run("CREATE CONSTRAINT mu FOR (n:M) REQUIRE n.u IS UNIQUE")
         .expect("constraint");
+    // The constraint's own index covers its schema, and a second one is made
+    // no more, as Neo4j makes none (ledger L-2167): IF NOT EXISTS is answered
+    // with nothing, and the MERGE is answered from the constraint's markers.
     setup
-        .run("CREATE INDEX m_u FOR (n:M) ON (n.u)")
+        .run("CREATE INDEX m_u IF NOT EXISTS FOR (n:M) ON (n.u)")
         .expect("index");
     const THREADS: usize = 8;
     const ROUNDS: u64 = 10;
@@ -131,7 +149,7 @@ fn racing_merges_of_one_value_converge_on_one_node() {
         );
     }
     assert_eq!(
-        g.verify_constraint_markers().expect("fsck"),
+        fsck(&g),
         Vec::<String>::new()
     );
 }

@@ -1,240 +1,126 @@
 # Indexes
 
-Five kinds, and one thing they share: **every one is a
-[derived structure](./derived-structures.md)** — a cache of rows, rebuildable
-from them, never authoritative.
+An index finds rows by value without reading a whole label. This page lists the kinds Engram has, what each
+one answers, where it lives and how it is kept current. Read it to choose an index, or to find the page that
+explains one. [Schema, indexes and constraints](../using/schema.md) shows the statements that create them.
 
-Nothing here is stored in a way that could disagree with the store. The worst a
-lost or stale index can do is cost time.
+## The kinds
 
-## Range indexes
+| Index | Answers | Declared with | Kept across a restart |
+|---|---|---|---|
+| [Range](./indexes-range.md) | `=`, `IN`, `<`, `>`, `STARTS WITH`, ordering | `CREATE INDEX` on one property | yes, in paged mode |
+| [Composite](./indexes-range.md#composite-indexes) | `=` on several string properties at once | `CREATE INDEX` on two or more | no, joined again from the range indexes |
+| [Vector](./indexes-vector.md) | nearest neighbours of an embedding | `CREATE VECTOR INDEX` | yes, in paged mode |
+| [Full-text](./indexes-text.md#full-text-indexes) | words, ranked by relevance | `CREATE FULLTEXT INDEX` | no |
+| [Trigram](./indexes-text.md#trigram-indexes) | `CONTAINS`, `ENDS WITH`, `=~` | `CREATE TRIGRAM INDEX` | no |
+| [Sparse](./indexes-text.md#sparse-indexes) | learned sparse vectors, a weight for each term | `CREATE SPARSE INDEX` | no |
+| [Constraint markers](#constraint-markers) | `=` on a constraint's properties | `CREATE CONSTRAINT ... IS UNIQUE` or `NODE KEY` | they are rows of the store |
 
-The workhorse: a sorted structure over property values, serving equality,
-prefix, range and `IN`.
+Adjacency tables and label memberships are not declared, but work the same way and are used the most. They are
+in [the catalogue](./derived-structures-catalogue.md).
 
-### The representation
+## What they share
 
-A shared immutable **base** plus a small **overlay**, folded into a new base at
-a threshold — the same shape every derived structure here uses, so a delta costs
-O(delta) rather than O(base).
+**Every index is computed from the rows and never decides what is true.** Losing one costs time. The only
+exception is the constraint markers, which are rows themselves.
 
-| constant | value | |
-|---|---|---|
-| `RangeIndex::FOLD_AT` | 4,096 | overlay size before a fold |
-| `RangeIndex::RECENT_CAP` | 256 | removals kept in a small sorted bucket |
+They live in memory and follow [one mechanism](./derived-structures.md):
 
-Three counters distinguish the paths, and the distinction is the point:
+The diagram shows an index from its declaration to a query:
 
-| counter | cost |
-|---|---|
-| `idx_builds` | a **full** build — O(group) |
-| `idx_catchups` | clones and re-sorts the added set |
-| `idx_folds` | a fold — O(base) |
-
-Divide by the read count and you get per-read frequency; frequency times a known
-cost turns a correlation into a mechanism.
-
-### Label scoping
-
-An index is scoped to its label by default, so `Person.id` and `Company.id` are
-separate.
-
-Unscoped, they share one index keyed by property name alone — and a per-label
-integer `id` then collides across every label family, with **every collision
-fully materialised and then discarded**. That lands on relationship ingest
-hardest, where every `MATCH` that anchors an endpoint by `id` pays for the
-collisions from every other label before the write path does any work.
-
-`--no-label-scoped-indexes` restores the unscoped behaviour as the control.
-
-### Seek admission
-
-An anchored `MATCH` seeks only when the seek is likely to win:
-
-| gate | value |
-|---|---|
-| `PROPERTY_SEEK_MIN_LABEL` | 512 nodes |
-| `PROPERTY_SEEK_SELECTIVITY` | 16× |
-| `PROPERTY_SEEK_MAX_PROBE` | 2,048 |
-
-Below those, the label scan is faster and the planner takes it. **The label scan
-stays available at runtime and wins whenever it is the smaller candidate set** —
-so a bad estimate costs a comparison, not a query.
-
-This is the usual reason an index appears unused.
-
-### Composite indexes
-
-A declared range index over two or more properties of one label is a
-**composite**, and it is derived rather than stored: the component single-key
-indexes' live entries are joined by body into tuple keys. No record is read —
-each component is served however any probe serves it, from its slot, from disk,
-or caught up over its change log — so a composite costs no store read and
-inherits each component's overlay resolution. It is published in a `Slot` at a
-fenced stamp like every other derived structure, and the stamp is read *before*
-the components are taken, so a row written after it is re-derived on the next
-read rather than missed.
-
-It is **string-only**. A component key that is not a string contributes no
-tuple and is counted as **left out**, added to the components' own unindexable
-counts — the honest floor a range index is allowed to report, rather than a
-guess at an ordering for a value the tuple encoding does not have.
-
-Where a seek's keys are covered by more than one declared composite, the
-**widest** one is chosen, so a three-key seek uses the three-key index rather
-than leaving a key to re-verification. Two composites of equal width resolve
-deterministically from the sorted catalogue.
-
-### Sidecars
-
-Declared range indexes are written to sidecar files on a quiescent paged tick,
-so a restart adopts rather than rebuilds. Only **declared** indexes are
-persisted — one an ad-hoc query happened to build would otherwise become a
-permanent cost at every tick — and the reader discards a sidecar whose vintage
-has moved, so a stale file costs a rebuild, never a wrong answer. The growth
-interval that paces rewrites belongs to the derived sidecar, not to these; see
-[Paged mode](./paged-mode.md#sidecars).
-
-## Vector indexes
-
-Two paths, chosen by size.
-
-### Exact scan
-
-Below 2,048 vectors, a scan answers. It is **int8-quantised** with an f32
-rescore over an oversampled candidate set:
-
-```text
-scan int8 → keep k × OVERSAMPLE (2) candidates → rescore in f32 → top k
+```mermaid
+flowchart LR
+    C["CREATE INDEX"] -->|records the definition| D["catalogue"]
+    D --> B["build: at the next start, or at first use"]
+    B --> S["snapshot in memory"]
+    W["writes"] --> L["change log"] --> S
+    S --> Q["seek proposes candidates"]
+    Q --> V["the predicate is tested again"]
 ```
 
-The quantised scan narrows, the exact rescore decides. The one place the pair
-can part from an exact search is a near-tie closer than the int8 quantisation
-error, where the scan may keep either twin.
+- **`CREATE INDEX` returns at once.** It records the definition. The first query that needs the index builds
+  it, on its own thread. A server start builds every declared index as far as memory allows: full-text indexes
+  once it accepts connections, all others before.
+- **A write costs one log entry**, and the index catches up when it is next used.
+- **Most indexes only propose candidates.** The query still tests each candidate, so an index can make an
+  answer faster and not different.
+- **Each index is held to memory limits.** When a build does not fit, the query scans instead and gives the
+  same answer. See [Indexes and memory](./indexes-memory.md).
 
-### HNSW
+## The detail pages
 
-Above the crossover, a hierarchical navigable small-world graph.
-
-| parameter | value |
+| Page | Answers |
 |---|---|
-| `M` | 24 connections per node above level 0 |
-| `M0` | 48 at level 0 |
-| `EF_CONSTRUCTION` | 200 |
-| `EF_SEARCH_MIN` | 400, effective beam `max(400, 4k)` |
-| `LEVEL_NORM` | 1 / ln(M) |
-
-**It is deterministic.** Level assignment comes from a SplitMix64 stream seeded
-by the node's external id, not from a thread-local RNG — so the same data builds
-the same graph, and a vector search is reproducible in the simulation. That is
-unusual for an HNSW and it is a direct consequence of D1.
-
-### Maintenance
-
-Pending ids accumulate to `VECTOR_DELTA_CAP` (4,096) before a rebuild; a bloat
-ratio of 0.25 also triggers one. The metric is **cosine**, normalised at insert.
-
-The dimension is **inferred from the data**. `OPTIONS { … }` in the DDL is
-parsed and ignored — see [Schema](../using/schema.md).
-
-## Full-text indexes
-
-An inverted index over tokenised text.
-
-**Scoring is Okapi BM25 with Lucene's parameters** — k1 = 1.2, b = 0.75, and
-BM25's own idf — for any index created now.
-
-The scoring is stamped into the index's catalogue row **at create** and read
-back from it, never consulted at query time. A lever would mean two servers
-configured differently ranked the same index differently, and a rolling upgrade
-re-ranked mid-query-set. A row with **no** scoring key means term frequency, so
-every index written before BM25 existed keeps the scoring it has always had —
-which is what makes adding BM25 a change no existing deployment notices. A
-scoring this build has never heard of, from a newer one, skips the row rather
-than guessing a formula.
-
-Two arms, and they answer different questions. `--no-bm25` stops a BM25 index
-serving a query at all; the scan then computes the same scores the slow way, so
-it prices the **index**, not the formula. `--no-bm25-by-default` stamps newly
-created indexes `Tf` and leaves existing ones alone.
-
-The tokenizer splits on non-alphanumerics and lowercases. No stemming, no
-stopwords, no configurable analyzer, and k1 and b are compiled in with no lever.
-`SHOW INDEXES` reports `FULLTEXT` for both scorings, so the listing does not say
-which an index uses.
-
-## Trigram indexes
-
-What makes `=~`, `CONTAINS` and `ENDS WITH` seekable instead of scans. Four
-rules set it apart from every other index on this page:
-
-- **Nodes only, one label and one property.** There is no relationship form.
-- **Never persisted.** It lives in a bounded slot cache — `TRIGRAM_CACHE_MAX` is
-  **16** slots against the range cache's 256, because a trigram index holds one
-  entry per three-character window of every value and is an order of magnitude
-  larger per row than a range index over the same property.
-- **Built lazily**, on the first probe that needs it rather than at create, on
-  the reader's thread and behind the same `SingleFlight` guard every other
-  derived structure uses.
-- **One non-string value under the indexed property disables it outright.** This
-  is the one place it diverges from the range index, and the reason is the shape
-  of the answer: a range index that skips an untyped row returns an honest floor
-  and says so, while a trigram index returns a *candidate set*, and a candidate
-  set that is a floor is simply a wrong answer — the row it omitted might have
-  matched.
-
-Every id it returns is re-verified by running the actual predicate, so the
-answer is a superset and never an oracle. Every decline path returns "cannot
-serve — scan instead" rather than a partial answer.
-
-`--no-trigram-indexes` is the arm: the predicates scan their label.
-[The trigram index](../reference/trigram-index.md) carries the thresholds.
-
-## Adjacency and membership
-
-Not user-declared, but the same machinery and by far the hottest.
-
-**Adjacency tables** are CSR — a sorted contiguous neighbour array with a row
-directory — one per `(relationship type, direction)`.
-
-The row directory is **sparse**, and that was a fix. A dense one costs O(ids)
-*per table*, so across many relationship types the offsets grow with types × ids
-while the entries grow only with the relationships. The sparse form is a bitmap
-plus a rank directory.
-
-**Membership views** are an immutable base plus added/removed overlays, with an
-optional presence bitmap past 4,096 probes and a materialised flat form on
-demand.
-
-**Degree tables** are built only after `--degree-table-after` (1,024) direct
-probes in an epoch — and the counter resets on the *global* adjacency epoch, so
-under a write stream it may never reach the threshold and a table for an
-untouched type is never built. `0` admits immediately, as the A/B arm.
+| [Range and composite indexes](./indexes-range.md) | How is one built, updated and folded? What is a composite made of? |
+| [Seeks](./indexes-seeks.md) | Why was my index not used? Which predicates can use one? |
+| [Vector indexes](./indexes-vector.md) | How is a search answered? What do quantization and filters do? |
+| [Text and sparse indexes](./indexes-text.md) | How is text split and scored? When does a trigram index decline? |
+| [Indexes and memory](./indexes-memory.md) | When is a build declined? What is let go of when memory is short? |
 
 ## Constraint markers
 
-Not an index exactly, but the same idea used for enforcement: a uniqueness
-constraint writes a **marker row** whose key encodes the constrained tuple.
+A uniqueness or node key constraint is enforced by the key space, and not by a lookup that could race. Each
+constrained value writes a **marker row**, whose key holds a digest of the value and whose content names the
+owner. Two transactions that create the same value write the same key, and
+[one of them loses at commit](./write-path-commit.md#what-validation-checks).
 
-Two concurrent creates of the same value write the same key and one loses at
-commit. **The enforcement is the keyspace**, not a check that could race.
+The marker is also an index. A lookup on **exactly** the constraint's properties is one point read of the
+marker, then a read of the node it names:
+
+```cypher
+CREATE CONSTRAINT book_isbn FOR (b:Book) REQUIRE b.isbn IS UNIQUE;
+MATCH (b:Book {isbn: '978-0'}) RETURN b.title;
+```
+
+You do not need another index on `isbn` for this. The lookup sees the transaction's own writes.
+`engram_seeks_served_by_a_constraints_markers_total` counts these seeks.
+
+A list works the same way when the constraint has one property. Each value costs one point read:
+
+```cypher
+MATCH (b:Book) WHERE b.isbn IN $isbns AND b.status IN ['new', 'used'] RETURN b.title;
+```
+
+With a range index on `status`, this reads the books in `$isbns`, not every new or used book.
+
+- **A statement that reads** keeps a range index on `isbn` itself when its seek would use that index and the index
+  can answer without being built.
+- **A statement that writes** takes the markers either way. It records every value in the list as a condition,
+  also those that no node holds.
+
+A value that comes from the row, as in `UNWIND $isbns AS i MATCH (b:Book) WHERE b.status = 'new' AND b.isbn = i`,
+is looked up by the marker wherever it stands in the `WHERE`.
+
+A constraint is not used this way while it is still being built, because a missing marker then proves nothing.
+Neither is one over an encrypted property, nor a value no marker is written for, such as a null or a NaN.
+
+**The key holds a digest and not the value.** In a store encrypted at rest the digest is keyed with the
+graph's own key. Someone with a copy of the files cannot test a guessed value against it. In a store that is
+not encrypted, the value is readable in the record beside it anyway. A directory that is
+[encrypted later](../using/encryption-migration.md#turning-it-on-for-an-existing-directory) moves its markers
+to the keyed digest before it serves a statement on that graph, and each start moves those of the graphs
+nobody opens.
 
 ## What does not exist
 
-- **No composite index spanning two labels**, and **no composite over non-string
-  keys** — a composite is derived from one label's single-key indexes and joins
-  string keys only.
-- **No partial or filtered indexes.**
-- **No index hints** — you cannot force a plan.
-- **No online build ladder** — creation builds immediately, holding up writes to
-  that label. The exception is a trigram index, which is built on the reader's
-  thread at the first probe that needs it.
-- **No configurable full-text analyzer**, and no lever on k1 or b.
+- **No composite index over two labels**, and none over values that are not strings. A node with another type
+  in one of the properties is left out of the composite.
+- **No partial index**, that is, an index over only the rows that match a condition. A vector index's
+  [filter properties](./indexes-vector.md#filtered-search) limit a search and not what the index holds.
+- **Hints do not force a plan.** A hint is checked and never changes the plan. A hint that names an index the
+  graph does not have is refused.
+- **No build when an index is created.** `CREATE INDEX` does not wait for one.
+- **No choice of full-text analyzer**, and no setting for BM25's parameters.
+- **No full-text index over relationships.** Vector indexes over relationships do exist.
 
 See [Roadmap](../roadmap.md).
 
-## Next
+## In the source
 
-- [Schema, indexes and constraints](../using/schema.md) — creating them.
-- [Derived structures](./derived-structures.md) — the machinery underneath.
-- [The planner](./planner.md) — when a seek is chosen.
+| What | Where |
+|---|---|
+| Definitions and the statements behind them | [`crates/engram-graph/src/schema.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/schema.rs) (`IndexDef`) |
+| Range, trigram and full-text structures | [`crates/engram-store/src/index.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/src/index.rs), [`crates/engram-store/src/trigram.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/src/trigram.rs), [`crates/engram-store/src/term.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/src/term.rs) |
+| Vector and sparse structures | [`crates/engram-graph/src/vector_index.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/vector_index.rs), [`crates/engram-graph/src/sparse_index.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/sparse_index.rs) |
+| Constraint markers | [`crates/engram-graph/src/constraint_key.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/constraint_key.rs) (`marker_body`, `tuple_digest`) |
+| Tests | [`crates/engram-graph/tests/constraint_markers.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/tests/constraint_markers.rs), [`crates/engram-graph/tests/a_list_on_a_constraints_key_is_sought_by_its_markers.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/tests/a_list_on_a_constraints_key_is_sought_by_its_markers.rs), [`crates/engram-graph/tests/a_small_label_is_sought_by_its_uniqueness_constraints_markers.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/tests/a_small_label_is_sought_by_its_uniqueness_constraints_markers.rs), [`crates/engram-graph/tests/unique_markers_are_keyed_once_the_directory_is_encrypted.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/tests/unique_markers_are_keyed_once_the_directory_is_encrypted.rs) |

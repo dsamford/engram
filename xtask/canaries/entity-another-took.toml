@@ -1,0 +1,265 @@
+# A statement that meets an entity another's commit took ends as the conflict, or
+# is run again where it only reads, under a gate of GraphLayer's (ledger L-2704).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2704-an-entity-another-took-is-a-missing-node"
+gate = "D3"
+what = "a statement of a transaction that can write, whose node another's commit deleted after it matched it, ends with \"node N does not exist\", which no driver and no autocommit runs again"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        RunError::Graph(GraphError::Missing(what, id)) if graph.validates_reads() && graph.not_its_own(what, id) => {
+'''
+new = '''
+        RunError::Graph(GraphError::Missing(what, id)) if graph.validates_reads() && !graph.not_its_own(what, id) && id == 0 => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_statement_beside_a_delete_never_says_a_node_does_not_exist"
+fn = "a_write_of_a_node_two_others_made_and_took_is_the_conflict"
+expect = "a write whose node two others made and took ended"
+
+[[canary]]
+name = "d3-l2704-an-entity-of-its-own-is-anothers"
+gate = "D3"
+what = "a node the transaction deleted itself is taken for one another's commit took, and a statement that can never succeed is run again to its bound"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        ACTIVE_TXN.with(|t| t.borrow().as_ref().is_some_and(|txn| txn.peek(prefix, &id.to_be_bytes()).is_none()))
+'''
+new = '''
+        ACTIVE_TXN.with(|t| t.borrow().as_ref().is_some_and(|txn| txn.peek(prefix, &id.to_be_bytes()).is_none_or(|b| b.is_none())))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_statement_beside_a_delete_never_says_a_node_does_not_exist"
+fn = "a_node_the_transaction_deleted_itself_is_still_refused_as_gone"
+expect = "a node its own transaction deleted ended"
+
+[[canary]]
+name = "d3-l2704-a-read-beside-a-delete-is-refused"
+gate = "D3"
+what = "a read that meets a node deleted beside it is not run again"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if !read {
+        return run_checked(graph, query, &params);
+    }
+'''
+new = '''
+    if !read || READS_AGAIN > 0 {
+        return run_checked(graph, query, &params);
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_statement_beside_a_delete_never_says_a_node_does_not_exist"
+fn = "a_read_beside_a_delete_is_answered_wherever_the_delete_lands"
+expect = "a read beside one delete ended in an error"
+
+[[canary]]
+name = "d3-l2704-an-entity-gone-in-a-subquery-is-its-error"
+gate = "D3"
+what = "a node gone inside a subquery of an expression leaves it as the subquery's error by its text, so the statement is neither run again nor answered the conflict"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        RunError::Graph(GraphError::Missing(what, id)) => EvalError::Gone { what, id },
+'''
+new = '''
+        RunError::Graph(GraphError::Missing(what, 0)) => EvalError::Gone { what, id: 0 },
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_statement_beside_a_delete_never_says_a_node_does_not_exist"
+fn = "a_node_gone_inside_a_subquery_is_the_statements"
+expect = "a node gone inside a subquery ended"
+
+[[canary]]
+name = "d3-l2704-a-batch-that-met-one-is-not-run-again"
+gate = "D3"
+what = "a batch of CALL IN TRANSACTIONS whose node another's commit took ends the statement instead of running again"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                            let e = taken_by_another(graph, e.lifted());
+'''
+new = '''
+                            let e = e.lifted();
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_write_that_cannot_see_its_node_is_run_again_or_answered_as_a_retryable_conflict"
+fn = "a_batch_whose_node_another_session_took_is_run_again"
+expect = "the batch whose node another session took was not run again and answered"
+
+[[canary]]
+name = "d3-l2704-a-batch-whose-row-is-gone-is-run-to-its-bound"
+gate = "D3"
+what = "a batch of CALL IN TRANSACTIONS whose outer row holds a node another's commit took is run again to its bound, though no attempt can find it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                            let met_again = gone.is_some() && gone == gone_before;
+'''
+new = '''
+                            let met_again = gone.is_none() && gone != gone_before;
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_write_that_cannot_see_its_node_is_run_again_or_answered_as_a_retryable_conflict"
+fn = "a_batch_whose_outer_row_is_gone_is_not_run_to_its_bound"
+expect = "a batch no attempt can finish was run again"
+
+[[canary]]
+name = "d3-l2704-a-lost-entity-is-a-race"
+gate = "D3"
+what = "a node the store has lost, which a relationship's row still names, is answered as a conflict a driver retries at every run, and the damage is never said"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            g.again >= LOST_AFTER
+'''
+new = '''
+            g.again >= LOST_AFTER && g.id == u64::MAX
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "lost_entity_tests::a_lost_node_is_answered_by_its_id_and_never_as_a_race"
+expect = "a read of a lost node was answered"
+
+[[canary]]
+name = "d3-l2704-a-race-is-a-lost-entity"
+gate = "D3"
+what = "sessions that had all matched one node before another deleted it take it for lost, and the third is answered an error no driver runs again"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let after = began.notes >= g.note && began.reads_at >= g.seen_at;
+'''
+new = '''
+            let after = (began.notes >= g.note && began.reads_at >= g.seen_at) || g.seen_at > 0;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "lost_entity_tests::runs_that_began_before_the_entity_went_are_never_evidence"
+expect = "begun before the delete, took it for lost"
+
+[[canary]]
+name = "d3-l2704-a-run-in-a-deletes-gap-is-evidence"
+gate = "D3"
+what = "runs begun while a delete was visible and not yet recorded, which an index or a table handed the node all the same, take it for lost: the clock stands still there, and only the note's number tells them from runs begun after"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let after = began.notes >= g.note && began.reads_at >= g.seen_at;
+'''
+new = '''
+            let after = (began.notes >= g.note || g.note > 0) && began.reads_at >= g.seen_at;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "lost_entity_tests::a_delete_held_before_its_record_is_never_a_lost_entity"
+expect = "begun while the delete was unrecorded, took the node for lost"
+
+[[canary]]
+name = "d3-l2704-an-old-transactions-statement-is-evidence"
+gate = "D3"
+what = "statements of a transaction opened before a delete, which read at its snapshot and match the node there, take it for lost"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let after = began.notes >= g.note && began.reads_at >= g.seen_at;
+'''
+new = '''
+            let after = began.notes >= g.note && (began.reads_at >= g.seen_at || g.seen_at > 0);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "lost_entity_tests::a_statement_of_a_transaction_older_than_the_delete_is_never_evidence"
+expect = "statements of a transaction opened before the delete took the node for lost"
+
+[[canary]]
+name = "d3-l2704-a-lost-entity-needs-no-time"
+gate = "D3"
+what = "an entity is taken for lost as soon as two runs meet it, where something of the graph may only lag"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+now.saturating_sub(noted) >= LOST_AFTER_MS);
+'''
+new = '''
+now.saturating_sub(noted) >= LOST_AFTER_MS.min(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "lost_entity_tests::a_lost_node_is_answered_by_its_id_and_never_as_a_race"
+expect = "ms after a node was found gone took it for lost"
+
+[[canary]]
+name = "d3-l2704-a-gone-entity-is-noted-behind-a-stalled-writer"
+gate = "D3"
+what = "an entity is noted while the commit that deleted it has yet to record it, so runs an index still hands it to count as begun after"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if !self.settle_writers_visible_now() {
+            return false;
+        }
+        let mut gone = self.entities_gone.lock().unwrap_or_else(|e| e.into_inner());
+'''
+new = '''
+        let _ = self.settle_writers_visible_now();
+        let mut gone = self.entities_gone.lock().unwrap_or_else(|e| e.into_inner());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "lost_entity_tests::a_delete_held_before_its_record_is_never_a_lost_entity"
+expect = "was not recorded was taken for lost"
+
+[[canary]]
+name = "d3-l2704-a-clients-transaction-is-told-of-a-lost-entity"
+gate = "D3"
+what = "a client's own transaction that meets a lost node is answered an error its driver never runs again"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if lost && !graph.in_explicit_txn() {
+'''
+new = '''
+            if lost {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "lost_entity_tests::a_clients_transaction_is_answered_the_conflict_and_the_lost_node_is_counted"
+expect = "a client's transaction was told of a lost node"
+
+[[canary]]
+name = "d3-l2704-a-follower-stands-still-and-is-not-told"
+gate = "D3"
+what = "a follower whose replay meets a node the store has lost runs it again for ever, answered in the words of a lost race, and nothing says that it stands still"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                crate::follower::note_replay_lost(what, id);
+'''
+new = '''
+                crate::follower::note_replay_lost(what, id);
+                let _ = crate::follower::take_replay_lost();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_follower_replay_applies_once"
+fn = "a_replay_that_meets_a_lost_node_is_told_it_stands_still_on_it"
+expect = "a replay on a lost node was not told it stands still"

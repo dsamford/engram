@@ -77,7 +77,10 @@ fn winner_hook(u: i64) -> MergeRaceHook {
 fn a_the_loser_binds_the_winner_by_id() {
     let g = graph();
     ddl(&g, "CREATE CONSTRAINT mu FOR (n:M) REQUIRE n.u IS UNIQUE");
-    ddl(&g, "CREATE INDEX m_u FOR (n:M) ON (n.u)");
+    // The constraint's own index covers its schema, and a second one is made
+    // no more, as Neo4j makes none (ledger L-2167): IF NOT EXISTS is answered
+    // with nothing, and the MERGE is answered from the constraint's markers.
+    ddl(&g, "CREATE INDEX m_u IF NOT EXISTS FOR (n:M) ON (n.u)");
     g.set_merge_race_hook_for_test(Some(winner_hook(7)));
     let (got, trace) =
         engram_observe::with_trace(|| rows(&g, "MERGE (n:M {u: 7}) RETURN n.u AS u"));
@@ -141,7 +144,10 @@ fn c_a_refusal_the_pattern_cannot_match_stays_a_violation() {
 fn d_forty_rounds_of_eight_racing_merges_all_succeed() {
     let g = Arc::new(graph());
     ddl(&g, "CREATE CONSTRAINT mu FOR (n:M) REQUIRE n.u IS UNIQUE");
-    ddl(&g, "CREATE INDEX m_u FOR (n:M) ON (n.u)");
+    // The constraint's own index covers its schema, and a second one is made
+    // no more, as Neo4j makes none (ledger L-2167): IF NOT EXISTS is answered
+    // with nothing, and the MERGE is answered from the constraint's markers.
+    ddl(&g, "CREATE INDEX m_u IF NOT EXISTS FOR (n:M) ON (n.u)");
     for round in 0..40i64 {
         let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let handles: Vec<_> = (0..8)

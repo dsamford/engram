@@ -1,0 +1,34 @@
+# H1, under gate G4: a connection that never authenticates gives its
+# unauthenticated slot back however it ends.
+#
+# The slot is released by the owner's drop: a refused TLS handshake, the
+# login deadline, a close, a failed send or a panic in the reader all end
+# with the reader letting go of it. Without that, eight refused handshakes
+# from one address locked the address out, and sixty-four every new
+# connection (the posture review's H1).
+
+[[canary]]
+name = "g4-a-refused-handshake-keeps-its-slot"
+gate = "G4"
+what = "a connection that ends before it authenticates keeps its unauthenticated slot, so refused handshakes lock new connections out"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+impl Drop for PreAuthSlot {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_failed_tls_handshake_frees_its_unauthenticated_slot"
+fn = "a_failed_tls_handshake_frees_its_unauthenticated_slot"
+expect = "locked out"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_failed_tls_handshake_frees_its_unauthenticated_slot"
+fn = "seventy_refused_handshakes_leave_the_server_accepting"
+expect = "locked out every new connection"

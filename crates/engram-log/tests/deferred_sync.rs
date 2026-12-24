@@ -15,6 +15,7 @@ use engram_log::{CommitLog, Op, RoutingHeader, Wal};
 
 fn header(ts: u64) -> RoutingHeader {
     RoutingHeader {
+        continues: false,
         realm: Realm(1),
         namespace: Namespace(1),
         kind: Kind::NODE,

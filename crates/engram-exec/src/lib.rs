@@ -301,7 +301,7 @@ impl Subsystem for ExecOperators {
 
     fn register() -> Registration {
         Registration::new()
-            .crash_point("exec.before_mask_apply")
+            .no_crash_points("its operators run over rows in memory: nothing they do is durable")
             .sometimes("exec.mask removed every candidate")
             .sometimes("exec.expand reached outside the group")
             .sometimes("exec.pipeline skipped a stage")
@@ -311,20 +311,20 @@ impl Subsystem for ExecOperators {
             .gate(
                 Gate::new(
                     "a mask never widens and never invents a row",
-                    Canary::new("OR instead of AND and assert the output is a subset of the input"),
+                    Canary::new("d3-a-semi-mask-is-an-or"),
                 )
-                .and_canary(Canary::new("accept a capacity mismatch and assert offsets keep their identity")),
+                .and_canary(Canary::new("d3-a-mask-over-another-group-is-taken")),
             )
             .gate(Gate::new(
                 "scope is a measurement, not an estimate",
-                Canary::new("report masked_out from a stored selectivity estimate instead of the counts"),
+                Canary::new("d3-a-masks-report-is-an-estimate"),
             ))
             .gate(
                 Gate::new(
                     "a stage that never ran is reported, never silent",
-                    Canary::new("drop the Skipped report on the empty path and assert the report names every stage"),
+                    Canary::new("d3-a-skipped-mask-is-left-out-of-the-report"),
                 )
-                .and_canary(Canary::new("leave the universe behind on an empty expand and assert downstream refuses")),
+                .and_canary(Canary::new("d3-a-skipped-expand-leaves-the-universe-behind")),
             )
     }
 }

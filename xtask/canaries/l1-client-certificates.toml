@@ -1,0 +1,258 @@
+# L1, a client certificate is held to its revocation lists and its notAfter
+# for the whole of its session (remediation plan L1, ledger L-976), under a
+# gate of BoltWire's: a list past its nextUpdate decides nothing, a session
+# ends at the earliest notAfter on the path its chain verified through, a
+# list reloaded since names it revoked at its next statement, a TLS session
+# resumed from its ticket is held to all of it as a new handshake is, and
+# the boot reports a list already past its nextUpdate.
+#
+# The tests in engram-server's bolt_over_tls.rs were written with their
+# code, and the permission system refused the lane that wrote them the
+# temporary edits that would have shown each failing without its code. These
+# entries are those edits, made in the runner's copy.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-stale-revocation-list-decides-a-handshake"
+gate = "D3"
+what = "the handshake's verifier and the path the server names a chain by take a revocation list past its nextUpdate as deciding, so a certificate only a list nobody refreshes decides is admitted on what that list last said"
+file = "crates/engram-server/src/tls.rs"
+old = '''
+            .with_crls(crls.iter().cloned())
+            .enforce_revocation_expiration();
+'''
+new = '''
+            .with_crls(crls.iter().cloned());
+'''
+
+[[canary.edit]]
+file = "crates/engram-server/src/tls.rs"
+old = '''
+                .with_expiration_policy(webpki::ExpirationPolicy::Enforce)
+'''
+new = '''
+                .with_expiration_policy(webpki::ExpirationPolicy::Ignore)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "bolt_over_tls"
+fn = "a_stale_crl_refuses_the_handshake"
+expect = "a revocation list past its nextUpdate admitted a handshake"
+
+[[canary]]
+name = "d3-a-certificate-principal-never-expires"
+gate = "D3"
+what = "a principal a client certificate claims carries no expiry, so its session runs on past the certificate's notAfter, and past an intermediate's on the path it verified through"
+file = "crates/engram-authz/src/authn.rs"
+old = '''
+            expires_at_ms: c.not_after_ms.map(|t| t.saturating_add(1)),
+'''
+new = '''
+            expires_at_ms: None,
+'''
+
+# Over the wire the session still ends at the notAfter without this: the
+# connection's own client certificate is checked at every statement as well
+# (`a_connection_whose_client_certificate_has_expired_runs_nothing_whatever_it_logged_on_with`),
+# at the same instant. That check is asked after the principal's expiry,
+# and says so in words of its own, so bolt_over_tls's
+# `a_certificate_session_ends_at_its_not_after` holds the principal's
+# expiry by what the refusal says (ledger L-1661).
+[[canary.must_fail]]
+package = "engram-authz"
+test = "authenticators"
+fn = "a_certificate_principal_expires_after_its_chains_not_after"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "bolt_over_tls"
+fn = "a_certificate_session_ends_at_its_not_after"
+expect = "the session was ended by its connection's certificate"
+
+[[canary]]
+name = "d3-a-reloaded-revocation-list-revokes-nothing"
+gate = "D3"
+what = "a session asking whether its client certificate is revoked is always told no, so a certificate a reloaded list revokes keeps its session and runs its statements"
+file = "crates/engram-server/src/tls.rs"
+old = '''
+    Arc::new(move |peer: &PeerCert| serving.get().is_some_and(|t| t.load().revokes(peer)))
+'''
+new = '''
+    Arc::new(move |peer: &PeerCert| {
+        let _ = (&serving, peer);
+        false
+    })
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "bolt_over_tls"
+fn = "a_certificate_revoked_by_a_reloaded_crl_is_refused_at_its_next_statement"
+
+[[canary]]
+name = "d3-a-resumed-chain-is-admitted-unverified"
+gate = "D3"
+what = "a connection's client chain is named after its handshake without being verified against the configuration's authorities and lists again, so a TLS session resumed from its ticket, of which rustls verifies nothing, is admitted after its list went stale or its certificate expired"
+file = "crates/engram-server/src/tls.rs"
+old = '''
+        self.admit(chain).map(Some).map_err(|why| {
+'''
+new = '''
+        self.peer(chain).ok_or(ChainRefused::Unreadable).map(Some).map_err(|why| {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "bolt_over_tls"
+fn = "a_resumed_tls_session_is_refused_once_its_revocation_list_is_stale"
+
+# A connection past the connection cap is negotiated by the thread that
+# refuses it, not by a served connection's reader, so the reader's admission
+# of the chain (the entry above) does not reach it. Ledger L-1701.
+[[canary]]
+name = "d3-the-refuser-tells-an-unadmitted-chain-the-server-is-full"
+gate = "D3"
+what = "a connection past the connection cap whose client chain admits none is not held to its chain once its handshake is done, so it is told by name that the server is full, and nothing records that its chain admitted none"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                Ok(true) => match serving.admit_connection(&tls.conn, &source) {
+'''
+new = '''
+                Ok(true) => match Ok::<(), &'static str>(()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "bolt_over_tls"
+fn = "a_chain_refused_after_its_handshake_at_the_connection_cap_is_audited_with_its_cause"
+expect = "past the cap, a connection whose chain admits none was negotiated, to be told the server is full"
+
+[[canary]]
+name = "d3-an-intermediates-serial-is-left-off-the-path"
+gate = "D3"
+what = "a client certificate is named without the serials of the intermediates its chain verified through, so a reloaded list revoking an intermediate on the path leaves the session running"
+file = "crates/engram-server/src/tls.rs"
+old = '''
+    cert.chain_serials.extend(path.intermediates);
+'''
+new = '''
+    let _ = path.intermediates;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "bolt_over_tls"
+fn = "a_peer_certificate_ends_and_is_revoked_along_the_path_it_verified_through"
+
+[[canary]]
+name = "d3-the-boot-reports-no-stale-revocation-list"
+gate = "D3"
+what = "the boot does not report a revocation list already past its nextUpdate, so an operator learns of it only from the handshakes it refuses"
+file = "crates/engram-server/src/tls.rs"
+old = '''
+    let mut reported = std::collections::BTreeSet::new();
+    report_stale_lists(&shared.load(), &mut reported);
+'''
+new = '''
+    let mut reported = std::collections::BTreeSet::new();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "bolt_over_tls"
+fn = "a_stale_crl_refuses_the_handshake"
+expect = "the boot did not report the revocation list past its nextUpdate"
+
+# A running statement stops at its connection's certificate's notAfter,
+# whatever its session logged on with (ledger L-1743), and a principal's
+# unpulled results end there when it comes before the credential's expiry
+# (ledger L-1744). Their tests were written with their code; these entries
+# show each failing without it (ledger L-1788).
+[[canary]]
+name = "d3-a-running-statement-outlives-its-connections-certificate"
+gate = "D3"
+what = "the statement watchdog asks only whether a connection's certificate was revoked, so a statement whose session logged on with a password or a token, or does not authenticate, runs on past its connection's certificate's notAfter"
+file = "crates/engram-bolt/src/statements.rs"
+old = '''
+                let why = why.or_else(|| {
+                    let last = now.certificate.as_deref()?.not_after_ms?;
+                    (wall_ms > last).then_some(StopReason::CertificateExpired)
+                });
+'''
+new = '''
+                // The certificate's notAfter is not asked.
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+lib = true
+fn = "statements::tests::the_watchdog_stops_a_statement_at_its_connections_certificate_not_after"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "bolt_over_tls"
+fn = "a_statement_running_past_its_connections_certificate_not_after_is_stopped_whatever_its_session_logged_on_with"
+
+[[canary]]
+name = "d3-unpulled-results-outlive-their-connections-certificate"
+gate = "D3"
+what = "the result sweep holds a session that logged on with a password or a token to its credential alone, so its unpulled results stay past its connection's certificate's notAfter, and drain from the credential's expiry rather than the certificate's"
+file = "crates/engram-bolt/src/results.rs"
+old = '''
+                            let earlier = certificate_expires(o)
+                                .filter(|c| standing.expires_at_ms().is_some_and(|e| *c < e));
+                            if let Some(expires) = earlier {
+                                return Some((*id, CERTIFICATE_EXPIRED, wall_ms.saturating_sub(drain_ms) >= expires));
+                            }
+'''
+new = '''
+                            // The certificate's notAfter is not asked.
+'''
+
+[[canary.edit]]
+file = "crates/engram-bolt/src/results.rs"
+old = '''
+                            // an expired credential's (ledger L-1744).
+                            let expires = certificate_expires(o)?;
+                            (wall_ms >= expires)
+                                .then(|| (*id, CERTIFICATE_EXPIRED, wall_ms.saturating_sub(drain_ms) >= expires))
+                        }
+'''
+new = '''
+                            // an expired credential's (ledger L-1744).
+                            None
+                        }
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+lib = true
+fn = "results::tests::the_sweep_ends_a_principals_result_at_its_connections_certificate_not_after_when_that_comes_first"
+
+# The PULL's own check of the certificate (BoltServer::streams_expire), the
+# other half of L-1744: bolt_over_tls's
+# a_password_sessions_unpulled_results_end_at_its_connections_certificate_not_after
+# is answered by either half, so neither canary names it; this one is held by
+# the test that runs no sweep.
+[[canary]]
+name = "d3-a-pull-past-its-connections-certificate-reads-on"
+gate = "D3"
+what = "a PULL or DISCARD asks only its session's credential when its streams expire, so a session that logged on with a password or a token reads its unpulled results past its connection's certificate's notAfter until a sweep lets them go"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        match (policy.standing().expires_at_ms(), self.peer.as_deref().and_then(certificate)) {
+            (Some(credential), Some(presented)) if presented < credential => Some((presented, true)),
+            (Some(credential), _) => Some((credential, false)),
+            (None, presented) => presented.map(|at| (at, true)),
+        }
+'''
+new = '''
+        policy.standing().expires_at_ms().map(|credential| (credential, false))
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_pull_past_its_connections_certificate_not_after_is_refused_whatever_the_session_logged_on_with"

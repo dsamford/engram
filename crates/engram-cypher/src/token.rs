@@ -16,6 +16,11 @@ pub struct Token {
     pub kind: TokenKind,
     /// Byte offset of the token's first character in the source.
     pub at: usize,
+    /// Byte offset just past the token's last character: where what follows
+    /// it begins, before any space or comment. A projection's column takes
+    /// its text from `at` of its first token to `end` of its last, so a
+    /// comment after the expression is not part of its name.
+    pub end: usize,
 }
 
 /// The token kinds.
@@ -196,6 +201,30 @@ pub enum LexError {
     },
 }
 
+impl LexError {
+    /// The byte offset the refusal names: everything before it lexed.
+    pub fn at(&self) -> usize {
+        match self {
+            LexError::Unterminated { at, .. }
+            | LexError::BadNumber { at, .. }
+            | LexError::BadChar { at, .. }
+            | LexError::EmptyParam { at } => *at,
+        }
+    }
+}
+
+/// `text` made safe to write into a log line: every control character, every
+/// character that reorders a line, and the backslash written as an escape.
+/// It is `engram_observe::escape_for_log`, re-exported for the crates that
+/// name a statement's parts in a line.
+///
+/// A statement is the client's text: a `\r` in it rewrites the line an
+/// operator's terminal shows, and an escape sequence recolours or clears it
+/// (remediation gate G9). So is every name a client chose, so the escape is
+/// the observability crate's, which every crate depends on: one escape for
+/// the parser, the wire, the engine, the server and the audit trail.
+pub use engram_observe::escape_for_log;
+
 impl std::fmt::Display for LexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -310,9 +339,26 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                                     }
                                 }
                             }
-                            other => {
+                            other if other.is_ascii() => {
                                 s.push('\\');
                                 s.push(other as char);
+                            }
+                            // Verbatim means the whole CHARACTER after the
+                            // backslash, not its first byte. A byte cast of a
+                            // UTF-8 lead byte is the wrong character, and a
+                            // two-byte step lands inside the next one — where the
+                            // re-slice below panicked (found by the fuzzing lane).
+                            // `i + 1` follows an ASCII backslash, so it is a
+                            // character boundary of `src`.
+                            _ => {
+                                let ch = src[i + 1..]
+                                    .chars()
+                                    .next()
+                                    .expect("a byte follows the backslash, so a character does");
+                                s.push('\\');
+                                s.push(ch);
+                                i += 1 + ch.len_utf8();
+                                continue;
                             }
                         }
                         i += 2;
@@ -329,28 +375,41 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     kind: TokenKind::Str(s),
                     at,
+                    end: i,
                 });
             }
             b'`' => {
+                // A quoted name, to its closing backtick; a doubled backtick
+                // inside it is one backtick of the name, as Neo4j reads
+                // `a``b` as a`b (ledger L-2387).
                 let open = i;
                 i += 1;
-                let start = i;
-                while i < b.len() && b[i] != b'`' {
+                let mut name = String::new();
+                let mut start = i;
+                loop {
+                    while i < b.len() && b[i] != b'`' {
+                        i += 1;
+                    }
+                    if i >= b.len() {
+                        return Err(LexError::Unterminated {
+                            what: "backtick identifier",
+                            at: open,
+                        });
+                    }
+                    name.push_str(std::str::from_utf8(&b[start..i]).expect("source was a str"));
+                    if b.get(i + 1) == Some(&b'`') {
+                        name.push('`');
+                        i += 2;
+                        start = i;
+                        continue;
+                    }
                     i += 1;
+                    break;
                 }
-                if i >= b.len() {
-                    return Err(LexError::Unterminated {
-                        what: "backtick identifier",
-                        at: open,
-                    });
-                }
-                let name = std::str::from_utf8(&b[start..i])
-                    .expect("source was a str")
-                    .to_string();
-                i += 1;
                 out.push(Token {
                     kind: TokenKind::Ident(name),
                     at,
+                    end: i,
                 });
             }
             b'$' => {
@@ -368,16 +427,17 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     kind: TokenKind::Param(name),
                     at,
+                    end: i,
                 });
             }
             b'0'..=b'9' => {
                 let (kind, next) = lex_number(src, i)?;
-                out.push(Token { kind, at });
+                out.push(Token { kind, at, end: next });
                 i = next;
             }
             b'.' if b.get(i + 1).is_some_and(u8::is_ascii_digit) => {
                 let (kind, next) = lex_number(src, i)?;
-                out.push(Token { kind, at });
+                out.push(Token { kind, at, end: next });
                 i = next;
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
@@ -391,10 +451,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     Some(k) => out.push(Token {
                         kind: TokenKind::Keyword(k),
                         at,
+                        end: i,
                     }),
                     None => out.push(Token {
                         kind: TokenKind::Ident(word.to_string()),
                         at,
+                        end: i,
                     }),
                 }
             }
@@ -436,7 +498,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                         });
                     }
                 };
-                out.push(Token { kind, at });
+                out.push(Token { kind, at, end: i + len });
                 i += len;
             }
         }
@@ -444,8 +506,146 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
     out.push(Token {
         kind: TokenKind::Eof,
         at: b.len(),
+        end: b.len(),
     });
     Ok(out)
+}
+
+/// The parameters a statement's text names: every `$name` outside a comment,
+/// a string and a backtick identifier, as it stands, once for each time it
+/// is named. They are the [`TokenKind::Param`] tokens of [`tokenize`], in
+/// their order, without a token being made (ledger L-2288).
+///
+/// A server asks this of every statement it is sent, to refuse one that
+/// names a parameter its client did not send before any of it runs. The
+/// statement it asks of is parsed already, most often by a cache that kept
+/// the statement and no token, and a statement's parameters are a property
+/// of its text: whatever of it a run would evaluate.
+///
+/// What it skips is what [`tokenize`] reads as one token or as none: a
+/// line comment to its line's end, a block comment to its `*/`, a string to
+/// its closing quote with a backslash taking the byte after it, a backtick
+/// identifier to its closing backtick (a doubled one inside it passed over).
+/// Nothing else `tokenize` reads holds a
+/// `$`, a quote, a backtick or a `/`, so everything else is passed a byte
+/// at a time.
+///
+/// Of a text [`tokenize`] refuses it answers the names that stand before
+/// the fault and ends there: such a statement is refused for its syntax, and
+/// nobody asks. It reads bytes, slices only at ASCII, and does not panic
+/// whatever it is given.
+#[must_use]
+pub fn parameter_names(src: &str) -> ParameterNames<'_> {
+    ParameterNames { src, at: 0 }
+}
+
+/// The iterator [`parameter_names`] answers with.
+#[derive(Debug, Clone)]
+pub struct ParameterNames<'a> {
+    src: &'a str,
+    /// The byte the next name is looked for from; the text's length once it
+    /// has ended.
+    at: usize,
+}
+
+impl<'a> Iterator for ParameterNames<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let src = self.src;
+        let b = src.as_bytes();
+        let mut i = self.at;
+        while i < b.len() {
+            match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => {
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    loop {
+                        if i + 1 >= b.len() {
+                            // Unterminated: `tokenize` refuses the text.
+                            self.at = b.len();
+                            return None;
+                        }
+                        if b[i] == b'*' && b[i + 1] == b'/' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                quote @ (b'\'' | b'"') => {
+                    i += 1;
+                    loop {
+                        match b.get(i) {
+                            // Unterminated.
+                            None => {
+                                self.at = b.len();
+                                return None;
+                            }
+                            Some(&c) if c == quote => {
+                                i += 1;
+                                break;
+                            }
+                            // An escape: the backslash and the byte after
+                            // it. `tokenize` takes more where the escape is
+                            // longer (`\uXXXX`, a character of several
+                            // bytes), and what it takes more of is hex
+                            // digits or the later bytes of one character,
+                            // none of which closes a string or opens an
+                            // escape, so passing them a byte at a time ends
+                            // at the same quote.
+                            Some(b'\\') => i += 2,
+                            Some(_) => i += 1,
+                        }
+                    }
+                }
+                b'`' => {
+                    // To the closing backtick, a doubled one inside the name
+                    // passed over, as `tokenize` reads it (ledger L-2387).
+                    i += 1;
+                    loop {
+                        while i < b.len() && b[i] != b'`' {
+                            i += 1;
+                        }
+                        if i >= b.len() {
+                            // Unterminated.
+                            self.at = b.len();
+                            return None;
+                        }
+                        if b.get(i + 1) == Some(&b'`') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                }
+                b'$' => {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+                        end += 1;
+                    }
+                    if end == start {
+                        // A `$` with no name: `tokenize` refuses the text.
+                        self.at = b.len();
+                        return None;
+                    }
+                    self.at = end;
+                    // `$` and the name's bytes are ASCII: both ends are
+                    // character boundaries.
+                    return Some(&src[start..end]);
+                }
+                _ => i += 1,
+            }
+        }
+        self.at = b.len();
+        None
+    }
 }
 
 /// Lex a number starting at `start`. Handles ints, floats, exponents, hex

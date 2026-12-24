@@ -1,0 +1,482 @@
+# A label's cold columns are gathered once, in turn, under a bound (ledger
+# L-2708): a gate of GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2708-every-statement-gathers-a-cold-column"
+gate = "D3"
+what = "two statements that want one cold column of a label each read every record of the label for it"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+            anothers = if the_warms { warms } else { statements.filter(|_| wait && !stays) };
+'''
+new = '''
+            anothers = if the_warms { warms } else { statements.filter(|_| wait && !stays && bytes == u64::MAX) };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::two_statements_that_want_one_cold_column_gather_it_once"
+expect = "the second statement gathered the column again"
+
+[[canary]]
+name = "d3-l2708-a-waiter-does-not-hear-its-stop"
+gate = "D3"
+what = "a statement stopped as it waits for another's gather waits until that gather ends"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+        if stopped() {
+            counted!("graph.a statement stopped while it waited for its turn to gather");
+'''
+new = '''
+        if stopped() && bytes == u64::MAX {
+            counted!("graph.a statement stopped while it waited for its turn to gather");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_statement_stopped_as_it_waits_ends_there"
+expect = "a statement stopped as it waited for a gather was answered"
+
+[[canary]]
+name = "d3-l2708-gathers-hold-together-what-they-like"
+gate = "D3"
+what = "as many whole-label gathers run at once as there are workers, whatever they hold together"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+            let room = small || (first && (before == 0 || before.saturating_add(bytes) <= bound));
+'''
+new = '''
+            let room = small || (first && (before == 0 || before.saturating_add(bytes) <= u64::MAX.max(bound)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::gathers_in_flight_hold_no_more_than_their_bound"
+expect = "a gather ran beside one that left it no room"
+
+[[canary]]
+name = "d3-l2708-a-waiter-waits-for-every-gather-of-its-column"
+gate = "D3"
+what = "a column too large for the cache to keep is waited for by every statement that wants it, one after another, and each gathers it all the same"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+                r.graph == graph && r.keys.iter().any(|k| keys.contains(k) && !g.unkept.contains(&(graph, *k)))
+'''
+new = '''
+                r.graph == graph && r.keys.iter().any(|k| keys.contains(k) && g.unkept.len() <= UNKEPT)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_waiter_whose_gather_kept_nothing_gathers_for_itself"
+expect = "a gather of a column the cache does not keep was waited for"
+
+[[canary]]
+name = "d3-l2708-a-refused-gather-reads-its-label-to-the-end"
+gate = "D3"
+what = "a gather refused for memory or stopped reads every record left of its label, for nothing"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            (!over.get()).then(|| id.to_be_bytes())
+'''
+new = '''
+            (!over.get() || k < usize::MAX).then(|| id.to_be_bytes())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_stopped_gather_reads_no_further_but_in_its_turn"
+expect = "a gather stopped after a mebibyte read on"
+
+[[canary]]
+name = "d3-l2708-a-gather-whose-client-left-keeps-nothing"
+gate = "D3"
+what = "a gather others wait for ends as its own client leaves, nothing of it kept, and the next try begins the label again"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+            && self.server_stops.as_ref().is_some_and(|s| !s.load(Ordering::Acquire))
+'''
+new = '''
+            && self.server_stops.as_ref().is_none_or(|s| s.load(Ordering::Acquire))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_stopped_gather_reads_no_further_but_in_its_turn"
+expect = "a gather in its turn whose client had gone kept nothing"
+
+[[canary]]
+name = "d3-l2708-a-whole-label-gather-turns-the-block-cache-over"
+gate = "D3"
+what = "a run of records read once goes through a full block cache as point reads do, each of its blocks turning another out"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        self.gather_at(prefix, bodies, u64::MAX, Some(props), true, f);
+'''
+new = '''
+        self.gather_at(prefix, bodies, u64::MAX, Some(props), false, f);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "paged::tests::a_run_read_once_turns_no_block_out_of_a_full_cache"
+expect = "a run read once turned blocks out of the cache"
+
+[[canary]]
+name = "d3-l2708-a-gather-reads-on-through-its-servers-stop"
+gate = "D3"
+what = "a gather whose client has gone reads its label to the end while its server stops, and the stop waits for it"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+            && self.server_stops.as_ref().is_some_and(|s| !s.load(Ordering::Acquire))
+'''
+new = '''
+            && self.server_stops.is_some()
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_gather_in_turn_leaves_workers_and_ends_at_a_stop"
+fn = "a_server_that_stops_ends_a_gather_that_reads_on"
+expect = "a gather read on through its server's stop"
+
+[[canary]]
+name = "d3-l2708-the-workers-do-not-say-their-server-stops"
+gate = "D3"
+what = "a server's workers do not tell the engine of its stop, so no gather whose client has gone keeps its column"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            engram_graph::on_a_servers_worker(worker_ctl.stop_flag());
+'''
+new = '''
+            let _ = worker_ctl.stop_flag();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_gather_in_turn_leaves_workers_and_ends_at_a_stop"
+fn = "a_gather_whose_client_has_gone_keeps_its_column"
+expect = "a gather whose client had gone kept nothing"
+
+[[canary]]
+name = "d3-l2708-every-worker-waits-for-one-gather"
+gate = "D3"
+what = "every worker of a server sleeps waiting for one gather, and a one-row seek is answered by nobody until it ends"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+                place = crate::waits::place_within(may_wait);
+'''
+new = '''
+                place = crate::waits::place_within(may_wait.max(1_000));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_gather_in_turn_leaves_workers_and_ends_at_a_stop"
+fn = "a_seek_is_answered_while_more_statements_than_workers_want_one_cold_column"
+expect = "a one-row seek was not answered"
+
+[[canary]]
+name = "d3-l2708-a-waiter-looks-only-when-it-is-woken"
+gate = "D3"
+what = "a statement stopped as it waits for a gather that reads nothing, as one that joins its columns or whose thread is held, hears nothing"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+const LOOKS_EVERY_MS: u64 = 250;
+'''
+new = '''
+const LOOKS_EVERY_MS: u64 = 3_600_000;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_statement_stopped_as_it_waits_ends_there"
+expect = "a statement stopped as it waited for a gather was answered"
+
+[[canary]]
+name = "d3-l2708-a-small-gather-waits-behind-a-large-one"
+gate = "D3"
+what = "a gather of a small label sleeps until one of a large label it has nothing to do with has ended"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+            let small = bytes <= bound / SMALL_PART;
+'''
+new = '''
+            let small = bytes <= bound / SMALL_PART && bytes == u64::MAX;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_small_gather_and_one_past_the_waiters_bound_wait_for_nothing"
+expect = "a small gather waited for room behind a large one"
+
+[[canary]]
+name = "d3-l2708-an-orphan-gathers-what-another-does"
+gate = "D3"
+what = "a gather whose client has gone reads a label on for a column another statement gathers beside it"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+        let twice = its.keys.iter().all(another);
+'''
+new = '''
+        let twice = its.keys.iter().all(another) && turn == 0;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::an_orphan_reads_on_only_where_no_other_gathers_its_columns"
+expect = "an orphan read on where another gathers its column"
+
+[[canary]]
+name = "d3-l2708-two-orphans-of-a-column-both-end"
+gate = "D3"
+what = "two gathers of one column whose clients have both gone each end for the other's sake, and the column is kept by neither"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+                r.turn < turn && r.graph == its.graph && !r.ends && r.keys.contains(k)
+'''
+new = '''
+                r.turn != turn && r.graph == its.graph && r.keys.contains(k)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::an_orphan_reads_on_only_where_no_other_gathers_its_columns"
+expect = "two orphans of one column both ended"
+
+[[canary]]
+name = "d3-l2708-an-orphan-yields-to-one-begun-later"
+gate = "D3"
+what = "a gather whose client has gone ends for a retry's of the same column, begun after it, so a column longer to read than a statement may run is had by none while retries come"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+                r.turn < turn && r.graph == its.graph && !r.ends && r.keys.contains(k)
+'''
+new = '''
+                r.turn != turn && r.graph == its.graph && !r.ends && r.keys.contains(k)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::an_orphan_gives_way_to_no_gather_begun_after_it"
+expect = "a gather gave way to one begun after it"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_stopped_gathers_column_is_kept_beside_a_retry_begun_after_it"
+expect = "a stopped gather gave way to one begun after it"
+
+[[canary]]
+name = "d3-l2708-an-orphan-reads-on-at-the-refusal-line"
+gate = "D3"
+what = "a gather whose client has gone reads on while statements are refused for memory"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+    let at_the_line = at_the_refusal_line();
+'''
+new = '''
+    let at_the_line = at_the_refusal_line() && turn == 0;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gather_whose_statement_was_stopped_ends_at_the_refusal_line"
+fn = "an_orphan_ends_where_statements_are_refused_and_not_at_the_reclaims_line"
+expect = "an orphan read on at the line statements are refused at"
+
+[[canary]]
+name = "d3-l2708-the-gathers-sum-is-not-told"
+gate = "D3"
+what = "what the gathers in flight hold together is in no metric"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+    GATHERS_HOLD_BYTES_MAX.fetch_max(held, Ordering::Relaxed);
+'''
+new = '''
+    GATHERS_HOLD_BYTES_MAX.fetch_max(held.min(1), Ordering::Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::gathers_in_flight_hold_no_more_than_their_bound"
+expect = "what the gathers in flight hold was not told"
+
+[[canary]]
+name = "d3-l2708-a-gather-past-its-estimate-is-not-said"
+gate = "D3"
+what = "a gather that held ten times its estimate, which the bound let in as a tenth of itself, is said nowhere"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+    if bound == u64::MAX || held <= bound / SMALL_PART || held.saturating_mul(2) <= estimate.saturating_mul(3) {
+'''
+new = '''
+    if bound == u64::MAX || held <= bound / SMALL_PART || held.saturating_mul(2) <= estimate.saturating_mul(3_000) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gather_whose_statement_was_stopped_ends_at_the_refusal_line"
+fn = "a_gather_far_past_its_estimate_is_noted"
+expect = "was not told from one within it"
+
+[[canary]]
+name = "d3-l2710-room-goes-to-whoever-looks-first"
+gate = "D3"
+what = "room for a gather goes to whoever looks first, and a large one is passed over by smaller ones until its client leaves"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+            let first = !g.line.iter().any(|w| *w < mine);
+'''
+new = '''
+            let first = !g.line.iter().any(|w| *w < mine && bytes == u64::MAX);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_gather_that_waits_for_room_is_not_passed_over_again_and_again"
+expect = "was passed over"
+
+[[canary]]
+name = "d3-l2710-what-passed-a-gather-holds-it-back"
+gate = "D3"
+what = "a gather that waits for room waits for those as well that asked later and passed it, one after another without end"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+            let before = g.running.iter().filter(|r| r.asked < mine).fold(0u64, |a, r| a.saturating_add(r.bytes));
+'''
+new = '''
+            let before = g.running.iter().filter(|r| r.asked != mine).fold(0u64, |a, r| a.saturating_add(r.bytes));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_gather_larger_than_the_bound_runs_once_those_before_it_have_ended"
+expect = "was held back by one that had passed it"
+
+[[canary]]
+name = "d3-l2710-one-that-waits-no-more-stands-in-the-line"
+gate = "D3"
+what = "a statement stopped as it waits for room keeps its place in the line, and every gather after it waits for ever"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+        g.line.retain(|w| *w != mine);
+'''
+new = '''
+        g.line.retain(|w| *w != mine || mine > 0);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::one_that_ends_as_it_waits_leaves_the_line_to_the_next"
+expect = "held back the next"
+
+[[canary]]
+name = "d3-l2710-a-walk-is-numbered-at-its-first-ask"
+gate = "D3"
+what = "a walk that waits for another's column has its number from then, and goes beside every gather begun meanwhile, past the bound"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+    let ended = g.ended;
+'''
+new = '''
+    let ended = g.ended;
+    g.asks += u64::from(warm.asked.is_none());
+    warm.asked = warm.asked.or(Some(g.asks));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_walk_that_waited_for_a_column_counts_what_was_begun_meanwhile"
+expect = "went beside a gather begun meanwhile"
+
+[[canary]]
+name = "d3-l2710-a-walk-leaves-the-line-for-a-column-again-and-again"
+gate = "D3"
+what = "a walk that waits for room leaves the line for every gather of its column by one that waits for nothing, and comes back at its end each time"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+                    warm.left_the_line |= !the_warms;
+'''
+new = '''
+                    warm.left_the_line |= !the_warms && bytes == u64::MAX;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_walk_leaves_the_line_for_a_column_once_at_most"
+expect = "a walk left the line for a column"
+
+[[canary]]
+name = "d3-l2721-a-graph-takes-turns-unasked"
+gate = "D3"
+what = "a statement of a graph nobody asked to have its gathers take turns waits for another statement's gather of its column"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            gathers_in_turn: BoolCell::new(false),
+'''
+new = '''
+            gathers_in_turn: BoolCell::new(true),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::by_default_a_statement_waits_for_no_gather"
+expect = "a statement waited for another's gather"
+
+[[canary]]
+name = "d3-l2721-a-gather-in-no-turn-hears-its-stop"
+gate = "D3"
+what = "where gathers take no turns, one ends with its client and keeps nothing, and a label too long for a client is begun again by each and had by none"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+            hears_its_stop: in_turns,
+'''
+new = '''
+            hears_its_stop: in_turns || !warming,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::by_default_a_stopped_gather_of_little_reads_to_the_end"
+expect = "ended at its statement's stop"
+
+[[canary]]
+name = "d3-l2721-a-server-takes-turns-unasked"
+gate = "D3"
+what = "a server started with no flag has its statements wait for one another's gathers"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            gathers_in_turn: false,
+'''
+new = '''
+            gathers_in_turn: true,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_gather_in_turn_leaves_workers_and_ends_at_a_stop"
+fn = "a_server_told_nothing_has_its_statements_wait_for_no_other"
+expect = "a statement waited for another's gather"

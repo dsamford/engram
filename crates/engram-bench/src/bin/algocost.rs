@@ -261,16 +261,16 @@ fn time(g: &Graph, alg: &str, iters: usize) -> f64 {
 fn time_mode(g: &Graph, mode: &str, iters: usize) -> f64 {
     g.set_algo_work_ceiling(u64::MAX);
     let src = match mode {
-        "stream" => "CALL engram.algo.degree.stream({nodeLabels: ['N'],              relationshipTypes: ['R']}) YIELD degree RETURN count(degree)"
+        "stream" => "CALL engram.algo.degree.stream({nodeLabels: ['N'], relationshipTypes: ['R']}) YIELD degree RETURN count(degree)"
             .to_string(),
-        "stats" => "CALL engram.algo.degree.stats({nodeLabels: ['N'],              relationshipTypes: ['R']}) YIELD nodeCount RETURN nodeCount"
+        "stats" => "CALL engram.algo.degree.stats({nodeLabels: ['N'], relationshipTypes: ['R']}) YIELD nodeCount RETURN nodeCount"
             .to_string(),
         // A VARYING key would grow the cache without bound across iterations;
         // a fixed one overwrites in place, which is the steady state a caller
         // re-running one named measurement is actually in.
-        "mutate" => "CALL engram.algo.degree.mutate({nodeLabels: ['N'],              relationshipTypes: ['R'], mutateKey: 'bench'}) YIELD mutateKey RETURN mutateKey"
+        "mutate" => "CALL engram.algo.degree.mutate({nodeLabels: ['N'], relationshipTypes: ['R'], mutateKey: 'bench'}) YIELD mutateKey RETURN mutateKey"
             .to_string(),
-        _ => "CALL engram.algo.degree.write({nodeLabels: ['N'],              relationshipTypes: ['R'], writeProperty: 'bench'})              YIELD nodesWritten RETURN nodesWritten"
+        _ => "CALL engram.algo.degree.write({nodeLabels: ['N'], relationshipTypes: ['R'], writeProperty: 'bench'}) YIELD nodesWritten RETURN nodesWritten"
             .to_string(),
     };
     let stmt = parse_statement(&src).expect("parses");

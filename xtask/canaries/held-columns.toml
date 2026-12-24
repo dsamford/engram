@@ -1,0 +1,58 @@
+# A property column the cache does not hold is told so with no lock, under a
+# gate of GraphLayer's (ledger L-2672).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2672-a-column-not-held-is-asked-for-under-the-lock"
+gate = "D3"
+what = "a read that asks for a property column the cache does not hold takes the cache's lock to be told so, twice, at every end of a hop over a label past the whole-read ceiling"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if !self.columns_held.may_hold(key) {
+'''
+new = '''
+        if false && !self.columns_held.may_hold(key) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "held_columns_tests::a_hops_ends_ask_for_a_column_not_held_without_the_lock"
+expect = "the cache's lock was taken in proportion to a hop's ends"
+
+[[canary]]
+name = "d3-l2672-a-column-let-go-of-keeps-its-slot"
+gate = "D3"
+what = "a column let go of is not counted out of its slot, so its key and every other in the slot are asked for under the lock for as long as the graph lives"
+file = "crates/engram-graph/src/held_columns.rs"
+old = '''
+        let before = self.slots.0[self.at].fetch_sub(1, Relaxed);
+'''
+new = '''
+        let before = self.slots.0[self.at].fetch_add(0, Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "held_columns_tests::the_slots_count_the_columns_held_whatever_lets_go_of_them"
+expect = "the slots do not count the columns held after"
+
+[[canary]]
+name = "d3-l2675-a-held-column-is-looked-at-and-served-in-two-holds"
+gate = "D3"
+what = "a held, current column with nothing pending is looked at for notes under one hold of the cache's lock and served under another, so every ask waits on the lock twice"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let ready = cache.budget != 0
+'''
+new = '''
+            let ready = false && cache.budget != 0
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "held_columns_tests::a_held_column_with_nothing_pending_is_served_under_one_hold"
+expect = "a held column with nothing pending took more than one hold"

@@ -5,13 +5,15 @@
 //! With `--data-dir DIR` the store is WAL-backed: every acknowledged write is
 //! `fsync`'d before the acknowledgement, and a restart replays the log. Without
 //! it the store is in-memory and **a restart loses everything** — which is a
-//! legitimate mode for tests and for shadow-read comparison runs, but is a
+//! legitimate mode for tests and for comparison comparison runs, but is a
 //! footgun as a silent default, so it is announced loudly at startup.
 //!
 //! The engine has had a durable WAL and eight recovery tests for a long time;
 //! what did not exist was any way for an operator to reach it. `run_server`
 //! already took a `make_store` closure, so this is the closure finally being
 //! given something other than `Store::new()`.
+
+#![forbid(unsafe_code)]
 
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -26,188 +28,496 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use engram_key::{Namespace, Realm};
 use engram_server::ServerConfig;
+use engram_server::command_line::Takes;
 use engram_store::Store;
+use engram_store::dirlock::DirLock;
 
 const USAGE: &str = "\
 engram-server — a Bolt-protocol graph database server
 
 USAGE:
     engram-server [ADDR] [OPTIONS]
+    engram-server audit verify DIR [--config FILE] [--data-dir DATA] [--beacons FILE]
+    engram-server audit quarantine DIR [--config FILE] [--data-dir DATA] [--beacons FILE]
+    engram-server keystore init --config FILE [--split K/N --share-dir DIR]
+                                [--data-dir DATA] [--wal-dir LOG]
+    engram-server keystore init --keystore FILE (--split K/N --share-dir DIR | --unlock SOURCE)
+                                [--data-dir DATA] [--wal-dir LOG]
+    engram-server keystore rotate-root --config FILE [--data-dir DATA] [--wal-dir LOG]
+    engram-server keystore change-unlock --config FILE (--to split K/N --share-dir DIR | --to SOURCE)
+                                [--data-dir DATA] [--wal-dir LOG]
 
 ARGS:
     ADDR                    Listen address           [default: 127.0.0.1:7687]
+                            (it must be the first argument)
 
 OPTIONS:
+        --config FILE       The configuration file (TOML): TLS and client
+                            certificates, the namespaces served, and every
+                            other security setting. Security settings are read
+                            from the file only, never from flags. Without it the
+                            server runs the secure defaults: plaintext refused
+                            off loopback, only the default namespace served, an
+                            audit trail kept beside the data directory.
     -d, --data-dir DIR      Store data durably in DIR. Without this the server
-                            is IN-MEMORY and a restart loses everything.
-        --paged-dir DIR     Serve PAGED from seg files in DIR (bigger-than-RAM):
-                            sealed segments spill to disk, and DIR/engram.wal
-                            fronts the unsealed tail — every acknowledged write
-                            is fsync'd before it is acknowledged and replayed on
-                            open, exactly as under --data-dir; a spill checkpoints
-                            the WAL behind the segments it wrote. Mutually
-                            exclusive with --data-dir (two layouts, one durability).
+                            is in-memory and a restart loses everything.
+        --paged-dir DIR     Serve paged from segment files in DIR (bigger than
+                            RAM): sealed segments spill to disk, and
+                            DIR/engram.wal fronts the unsealed tail, so every
+                            acknowledged write is fsync'd before it is
+                            acknowledged and replayed on open, exactly as under
+                            --data-dir; a spill checkpoints the WAL behind the
+                            segments it wrote. Mutually exclusive with
+                            --data-dir (two layouts, one durability).
         --paged-cache-mb N  Block-cache budget for --paged-dir, MiB [default: 4096]
-        --workers N         Engine worker threads    [default: 1]
+        --wal-dir DIR       Keep --paged-dir's write-ahead log in DIR, apart
+                            from its segments, so the log's sync, which every
+                            commit waits on, does not wait behind the
+                            segments' and sidecars' writes when DIR is on a
+                            device of its own [default: beside the segments].
+                            The paged directory records it: a start without
+                            it, or with another DIR, is refused.
+        --accept-lost-log   For one start: take --paged-dir's segments alone
+                            when its log does not stand on the point they
+                            were checkpointed at (another store's, a copy
+                            from before or after, or none). Every write after
+                            that point not in a segment is LOST; the log
+                            found is set aside, and the start is recorded.
+        --workers N         Engine worker threads    [default: one per CPU
+                            available to the process]. Whichever worker is
+                            idle serves the next session waiting; while more
+                            than one tenant's realm is served, each realm's
+                            sessions run on at most its share of them at once
+                            (N-1 with two realms, less with more), so the long
+                            statements of every tenant but one never hold
+                            every worker.
+                            (Sessions served at once; not the width of one
+                            statement, which is --query-parallelism)
+        --standby-workers N Standby engine workers [default: as many as
+                            --workers]. While a turn has run 3 ms with a
+                            session waiting and no worker idle, one is called
+                            to the queue, and it stands down after a turn that
+                            leaves nothing waiting; none while the memory
+                            governor narrows. 0: none
+        --query-parallelism N  Threads one statement may use. Below 2, every
+                            statement runs on one thread. Overrides
+                            ENGRAM_QUERY_PARALLELISM [default: that variable,
+                            else every CPU available to the process, its
+                            container's quota included]
+        --auth-threads N    Threads that verify LOGON credentials, off the
+                            engine workers [default: 2]. Requests to identity
+                            providers are held to N-1 at once, and at least
+                            one, so a provider that stops answering leaves a
+                            thread for passwords and certificates. 0 verifies
+                            on the engine workers: the A/B arm, never a
+                            deployment
+        --auth-queue N      LOGONs that may wait for an authentication thread
+                            [default: 64]; one more is refused at once with a
+                            transient error, never made to wait for room
         --max-connections N Concurrent connections   [default: 512]
+        --resident-graphs N Graphs held open that no session is using, one
+                            per coordinate; past it the least recently used
+                            is dropped with its caches and reopened when next
+                            named. A graph in use is never dropped. Under a
+                            security configuration it is divided among the
+                            tenants' realms served, at least one each, and a
+                            realm drops only its own  [default: 1024]
         --row-budget N      Max rows one query may materialise, 0 = unlimited
-                            [default: derived from this process's memory limit
-                            (cgroup, else MemTotal): ceiling / 4 / 96 B per row,
-                            clamped to 1M..4G. Printed at startup. An explicit
-                            value wins and is what a reproducible run should pin]
-        --read-timeout-secs N  Reap a connection quiet for N seconds, 0 = never.
-                            A client waiting on a long analytic query is quiet —
-                            raise or disable this to serve queries past 5 min
-                            [default: 300]
+                            [default: derived from the memory this process may
+                            use, or from --memory-max-mb where that is lower:
+                            ceiling / 4 / 96 B per row, clamped to 1M..4G.
+                            Printed at startup. An explicit value wins and is
+                            what a reproducible run should pin]
+        --read-timeout-secs N  Close a connection that has sent nothing for N
+                            seconds with nothing of its running, 0 = never.
+                            A statement running keeps its connection open;
+                            the statement timeout bounds it [default: 300]
         --adj-overlay-fold N  Overlay rows a repaired adjacency table may
-                            carry before folding [default: 4096]. `slice` is
-                            the hottest read in the engine and pays a BTreeMap
-                            descent per hop while an overlay is present; 0
-                            folds every repair.
-        --memory-max-mb N   Resident memory ceiling. Above 90% of it new
-                            statements QUEUE (and are refused only after
-                            waiting 30 s); below 80% they are admitted again.
+                            carry before folding [default: 4096]. While a
+                            table carries an overlay, every hop through it
+                            pays a map lookup. 0 folds on every repair.
+        --memory-max-mb N   Memory ceiling, on the memory the platform holds
+                            against the process (the resident set on Linux,
+                            the private commit on Windows, the physical
+                            footprint on macOS). Above 90% of it new
+                            statements are refused at once (Neo.TransientError.
+                            General.MemoryPoolOutOfMemoryError, retry_after_ms
+                            1000); below 80% they are admitted again.
                             0 disables the ceiling entirely, leaving the OOM
-                            killer as the only limit. Default: the container's
-                            own memory limit, so the process uses the machine
-                            it was given.
+                            killer as the only limit. Default: the memory
+                            this process may use: on Linux the cgroup limit
+                            or MemTotal, whichever is lower; on Windows the
+                            memory limit of the job the process is in directly
+                            (Windows reports none of a job enclosing it), else
+                            the physical memory; on macOS the physical memory
+                            (hw.memsize). Printed at startup with its source.
+                            A ceiling below the default also sizes the row,
+                            adjacency and statement-cache budgets, so under
+                            an enclosing job's lower limit name it here.
         --degree-table-after N  Direct adjacency probes tolerated in one
-                            epoch before a table may be BUILT [default: 1024].
-                            The counter resets on the GLOBAL adjacency epoch, so
-                            under a write stream it may never reach N and a
-                            table for an untouched type is never built. 0 admits
-                            immediately — the A/B arm.
+                            epoch before a table may be built [default: 1024].
+                            The counter restarts on every relationship write
+                            of any type, so under a write stream it may never
+                            reach N and the table is never built. 0 builds on
+                            the first probe, which exists for comparison.
         --no-algo-parallel  A graph algorithm runs its fixpoint on one thread
-                            even when ENGRAM_QUERY_PARALLELISM installed a
-                            pool. The scores are bit-identical either way; this
-                            measures the split's cost.
+                            even where a query pool is installed (a query
+                            parallelism of 2 or more). The scores are
+                            bit-identical either way; the flag exists to
+                            measure what the split costs.
         --no-trigram-indexes
                             `=~`, CONTAINS, STARTS WITH and ENDS WITH scan the
                             label instead of seeking a declared trigram index.
         --no-bm25           A BM25 fulltext index is answered by a scan rather
-                            than by its term index. The SCORES are unchanged;
-                            only the path is.
+                            than by its term index. The scores are the same;
+                            only the path differs.
         --no-bm25-by-default
                             A newly created fulltext index is stamped for
                             term-frequency scoring rather than BM25. Existing
                             indexes are unaffected either way.
         --no-property-seek  An anchored MATCH scans its label instead of
-                            seeking a property range index. A/B arm for the
-                            index-churn interference on mixed profiles.
-        --no-label-scoped-indexes  A property index covers the whole partition.
-        --no-lazy-stale-serve  A single-node reader REPAIRS the whole change
-                            set instead of asking whether its own node moved.
-                            A/B arm for the mixed-profile interference (§8).
+                            seeking a property range index. Exists for
+                            comparison against the seek.
+        --no-label-scoped-indexes  A property index covers the whole partition
+                            rather than the label it is declared on.
+        --no-lazy-stale-serve  A single-node reader that finds its adjacency
+                            table stale repairs the whole change set instead
+                            of asking whether its own node changed. Exists
+                            for comparison.
+        --no-writer-column-filter  A statement that writes reads every
+                            member of a label its MATCH walks and leaves each
+                            to its WHERE, instead of testing the members from
+                            the label's property columns first. Exists for
+                            comparison.
+        --no-writer-clause-scan  A writing clause that joins a label to its
+                            rows by an equality tests the label from its
+                            columns once a row, instead of reading it once
+                            and having each row look its members up. Exists
+                            for comparison.
+        --no-bound-end-seek  A hop whose one end its row binds, in a
+                            transaction that can write, walks every
+                            relationship of that node, instead of reading the
+                            pairs of the nodes a seek names at its other end
+                            where they are fewer. Exists for comparison.
+        --no-undeclared-map-seek  A writing statement's start whose map
+                            has several keys, none of them declared, walks
+                            its label instead of seeking its first key's
+                            undeclared index. Exists for comparison.
+        --seal-wide-records-in-chunks  A node or relationship record wider
+                            than 16 KiB is sealed at rest in chunks of 8 KiB,
+                            its property directory in the first, as segment
+                            files are written: a read of a few of its
+                            properties opens the chunks that hold them, not
+                            the record. Off by default. Every build from this
+                            one reads such a record either way; a build from
+                            before it does not, so turn it on once no build a
+                            deployment may roll back to predates it.
+        --no-hop-from-relationships  A hop whose start has no label and no
+                            seek walks the labels its WHERE implies, or
+                            every node, instead of the relationships of its
+                            types where those are the smallest population.
+                            Exists for comparison.
+        --no-rel-seed-table-ask  A statement that reads every relationship
+                            of named types reads the store's whole out side
+                            for them unless a table of the types happens to
+                            be held, instead of asking for that table.
+                            Exists for comparison.
+        --no-windowed-expansion  A fixed hop that reads only its adjacency
+                            pushes a frame for every entry of it before it
+                            completes one, instead of expanding an adjacency
+                            of more than 4,096 entries a window at a time.
+                            Exists for comparison.
+        --no-bind-at-the-breaker  A stage binds everything its start is
+                            read for at its seed, for every candidate,
+                            instead of binding what only its breaker and the
+                            stages after it read for the rows that reach the
+                            breaker. Exists for comparison.
+        --no-seed-filter-by-conjunct  A read's seed, and a start whose label
+                            a MATCH walks, is filtered from the label's
+                            columns by every conjunct of its WHERE over the
+                            start or by none, instead of by the conjuncts the
+                            column evaluator takes. Exists for comparison.
+        --no-staged-conjuncts  A predicate judged from a label's property
+                            columns has every conjunct evaluated over every
+                            member, instead of each later conjunct only over
+                            the members the earlier ones left. Exists for
+                            comparison.
         --no-adj-change-filter  Answer that per-node question under the change
                             log's lock instead of with one atomic load.
-        --no-single-node-stale-walk  A reader whose node moved repairs the
-                            table rather than walking its own span. A/B arm;
-                            the ON default trades O(change set) for O(degree),
-                            so this is the arm for a high-degree corpus.
-        --single-flight-repair  Readers queue on the build guard so a stale
-                            table is repaired once between them. Measured 40%
-                            SLOWER; present as the control, not a setting.
-        --no-subquery-end-gather  A label past the whole-label read ceiling
-                            falls to one projected record read per subquery
-                            hop end, as before fix 121. A/B arm.
+        --no-single-node-stale-walk  A reader whose node changed repairs the
+                            table rather than reading its own node from the
+                            store. Exists for comparison: the default pays the
+                            node's degree instead of the size of the change
+                            set, so this is the position to try on a
+                            high-degree corpus.
+        --single-flight-repair  Readers queue on the table's build guard so a
+                            stale table is repaired once between them, instead
+                            of each repairing it on its own thread. Off by
+                            default: it removes duplicated repair work and
+                            makes readers wait on one lock instead. Exists
+                            for comparison, not as a setting.
+        --no-subquery-end-gather  A subquery hop over a label past the
+                            whole-label read ceiling reads one projected
+                            record per end node, instead of gathering just
+                            the nodes the hop reaches. Exists for comparison.
         --whole-label-read-max N  The label size past which a whole-label
-                            column read is declined (fix 118's ceiling)
-                            [default: 262144]. 0 keeps the built-in.
+                            column read is declined [default: 262144]. 0
+                            keeps the default.
         --match-start-chunk N  How many start candidates a writing
                             statement's matcher carries through a path's
                             hops at once, testing its WHERE as rows finish
-                            [default: 4096]. 0 is the A/B arm: every
-                            candidate at once, the WHERE after collection.
+                            [default: 4096]. 0 carries every candidate at
+                            once and tests the WHERE after collection, which
+                            holds every candidate row in memory; it exists
+                            for comparison.
+        --max-message-mb N  The largest single message a client that has
+                            logged on may send, 1 to 1024 [default: 64]. A
+                            node whose properties together are larger is
+                            written in one statement only under a larger N.
+                            Before a LOGON a message is held to 64 KiB
+                            whatever this says.
+        --wide-column-mb N  What a label's column of one property may hold,
+                            read whole, before a page of at most 1,024 rows
+                            reads the property for its rows alone [default:
+                            64]. 0 counts every column wide; it exists for
+                            comparison.
+        --prop-column-round-members N  A read of a cached property column
+                            that finds a commit publishing after its wait
+                            and its folds waits again once for every N of
+                            the column's members, at most four times, before
+                            it walks the label [default: 65536]. 0 makes
+                            every read wait once and walk.
         --no-split-maintenance  The derived refresh runs at the tail of the
                             storage thread's loop instead of on its own
                             thread, so it cannot start until a spill or a
-                            compaction returns. A/B arm: on the pod, with 99
-                            segments on disk, that froze refresh_runs at 20
-                            for a whole 70 s window.
-        --range-fold-at N   Overlay size past which a range-index catch-up
-                            folds. A READER is the only thing that folds a
-                            range index, and `folded()` is O(base) whatever it
-                            collapses — so a larger N gives proportionally
-                            FEWER folds at the same cost each, paid back on
-                            ordinary reads that merge a bigger overlay. The
-                            SNB balanced SF10 stall is one such fold, 3.7 s
-                            inside a p95 of 1.25 ms [default: 4096]. 0 keeps
-                            the built-in.
+                            compaction returns. Exists for comparison.
+        --range-fold-at N   Overlay size past which a range index's overlay
+                            is folded into a new base off the readers'
+                            threads, by the range-fold thread, or under
+                            --no-range-fold-thread by the maintenance refresh
+                            a step a pass [default: 4096]; a reader folds
+                            only past 16 times N. A fold is one pass over the
+                            whole index whatever it collapses, so a larger N
+                            gives proportionally fewer folds at the same cost
+                            each, paid for by catch-ups and range reads over
+                            a bigger overlay. 0 keeps the default.
+        --term-cache-max N  Fulltext term indexes held at once, per graph.
+                            At it the least recently asked is let go of and
+                            rebuilt on its next query [default: 0, every
+                            fulltext index the graph declares].
+        --statement-cache N Parsed statements cached per tenant (realm and
+                            namespace) on each engine worker, so a RUN of
+                            text that tenant has run before skips the parser.
+                            Least recently used out first, within 8 MiB of
+                            text per tenant [default: 1024]. 0 turns the
+                            cache off.
+        --statement-growth-report MODE
+                            Whether a statement that grows the process's
+                            memory by 32 MiB or more names itself in the log,
+                            and how that is found out: `gated` asks a
+                            statement only if it ran a millisecond or more,
+                            from a sample at most 100 ms old; `exact` reads
+                            the memory before and after every statement,
+                            which is precise and costs two reads a
+                            statement; `off` reports nothing [default:
+                            gated]. The memory is the figure
+                            --memory-max-mb is held to; where the process
+                            cannot read it, nothing is read or reported.
+        --no-parallel-group-fold
+                            Fold every columnar group-by serially. By default
+                            a group-by folds across the query pool when its
+                            aggregates merge exactly (count, DISTINCT count,
+                            collect, min, max); the answer is the serial
+                            fold's.
+        --parallel-group-fold
+                            Names the default and changes nothing. Refused
+                            beside --no-parallel-group-fold.
+        --no-planner-statistics
+                            Price inline property maps in MATCH patterns as
+                            point lookups. By default they are priced by
+                            per-property sketches (distinct values, most
+                            common values, histograms) when ordering paths;
+                            changes plans, never answers.
+        --planner-statistics
+                            Names the default and changes nothing. Refused
+                            beside --no-planner-statistics.
+        --range-sidecar-every-secs N
+                            With --paged-dir: write each declared range
+                            index's file again once it is N seconds old, also
+                            while its graph is written to, so that a start
+                            after a kill adopts it [default: 3600]; 0 writes
+                            them only while a graph is at rest.
+        --metrics-addr ADDR Serve Prometheus metrics at http://ADDR/metrics
+                            (and /healthz), e.g. 127.0.0.1:9464. Off by
+                            default. Bind it to loopback or a private
+                            interface: the endpoint is plaintext and has no
+                            authentication.
+        --service           Windows only: run as a service the service
+                            control manager started. A service stop is then
+                            a stop like a termination signal's, and beacons
+                            the audit trail. Refused anywhere else.
+        --embed-provider SPEC  An embedding provider for ai.text.embed, repeatable:
+                            name=N,url=https://HOST/v1,space=S,model=M[,ca=PEM]
+                            [,key=FILE|secret=FILE,label=L|bearer=FILE][,timeout-ms=,batch=,
+                            inflight=,rate=]. Refused at boot if it cannot be used
         --no-deferred-reader-fold
-                            A READER's adjacency repair folds its overlay into
-                            a fresh base on the query thread — one pass over
-                            every row of the table, 50-100 MB on SF1, once per
-                            stale table per multi-node statement under a write
-                            stream. Fix 83's A/B arm.
+                            A reader's adjacency repair folds its overlay into
+                            a new base on the query thread, one pass over
+                            every row of the table, instead of leaving the
+                            fold to the maintenance refresh. Exists for
+                            comparison.
+        --no-deferred-members-fold
+                            A reader's membership catch-up folds its overlay
+                            into a new base on the query thread, a copy of
+                            every id of the label, instead of leaving the
+                            fold to the maintenance refresh. Exists for
+                            comparison.
+        --no-deferred-range-fold
+                            A reader's range-index catch-up folds its overlay
+                            into a new base on the query thread, one pass over
+                            every entry of the index, instead of leaving the
+                            fold to the range-fold thread (to the maintenance
+                            refresh under --no-range-fold-thread). Exists
+                            for comparison.
+        --index-build-thread
+                            A statement that seeks a property no index
+                            declares waits for a thread of the server's to
+                            build one, which goes on where the statement is
+                            stopped, instead of building it on its own thread
+                            and throwing it away then. Off by default.
+        --gathers-in-turn   A statement that would read a whole label for
+                            columns no cache holds waits for another's reading
+                            of one of them, and for room beside the readings in
+                            flight, instead of reading the label for itself at
+                            once. Off by default.
+        --no-adjacency-build-thread
+                            A reader builds or rebuilds an adjacency table on
+                            its query thread, and other readers of the table
+                            wait for it, instead of asking a thread of its own
+                            and reading from the store meanwhile. Exists for
+                            comparison.
+        --no-range-fold-thread
+                            The maintenance refresh takes a range-index fold
+                            one bounded step a pass, instead of a thread of
+                            its own taking the steps one after another. Exists
+                            for comparison.
         --no-unmetered-members-catch-up
                             A membership catch-up the label's log covers is
-                            metered against the pass's row budget at one row
-                            per entry and deferred when it does not fit —
-                            until the log overflows and the pass REBUILDS the
-                            whole label. Fix 82's A/B arm.
+                            charged against the refresh pass's row budget at
+                            one row per entry and deferred when it does not
+                            fit; a label deferred until its log overflows is
+                            rebuilt whole. Exists for comparison.
+        --no-catch-up-allowance
+                            While graphs of more than one realm are held,
+                            each realm's refresh pass takes every catch-up
+                            its labels' logs cover, instead of at most four
+                            whole logs' entries a pass. Exists for
+                            comparison.
+        --no-realm-worker-share
+                            While more than one tenant's realm is served,
+                            the engine workers take sessions by arrival
+                            alone, instead of each realm's on at most its
+                            share of them, so one tenant's sessions can hold
+                            every worker. The arm the share is measured
+                            against: said at startup as a weakened default,
+                            and refused by the production profile.
+        --realm-worker-reserve N
+                            The reserve-based share of the engine workers,
+                            under measurement: while two or more tenants'
+                            realms and no more than the workers are served, a
+                            realm runs on any worker that leaves one free for
+                            each other realm with nothing running, up to N of
+                            them, instead of on at most its uniform share.
+                            Said at startup as a weakened default, refused by
+                            the production profile, and refused at 0 or
+                            beside --no-realm-worker-share.
+        --no-audit-aggregation
+                            The audit trail takes every refusal a client
+                            repeats as a record of its own and charges no
+                            record to its session's share, instead of counting
+                            the repeats into one record an interval. The arm
+                            the counting is measured against: said at startup
+                            as a weakened default, and refused by the
+                            production profile.
+        --no-adjacency-takes-unneeded-membership-half
+                            The refresh pass's adjacency repairs take half of
+                            a graph's rows even when no membership snapshot
+                            needs the other half, which then goes unspent.
+                            Exists for comparison.
         --no-cheap-repair-pricing  The maintenance refresh prices each stale
-                            table's repair by WALKING its whole change set
-                            and building a set of every changed node, once
-                            per table, instead of reading the logs' lengths.
-                            A/B arm: the walk is what fix 76 multiplied by the
-                            stale-table count, and the 320 -> 920 ms median.
-        --amortised-reader-repair  A single-node reader repairs up to the
-                            change log's capacity instead of declining at 8,192
-                            rows and walking its own span. A/B arm: the decline
-                            is cached per snapshot, so every reader behind it
-                            walks too — at SF10 one query pays ~1,000 store-wide
-                            prefix scans and takes 194-316 s.
-        --no-bounded-derived-repair  The maintenance refresh races for its row
-                            budget first-come-first-served and takes ONE
-                            unbounded repair, instead of sharing the budget
-                            max-min across every stale table and bounding each
-                            repair to its slice. A/B arm: same window, same
-                            binary, the OFF arm's worst refresh was 12,344 ms
-                            against the ON arm's 1,772.
+                            table's repair by walking its whole change set
+                            and collecting every changed node, once per
+                            table, instead of reading the logs' lengths.
+                            Exists for comparison.
+        --amortised-reader-repair  A single-node reader repairs a stale table
+                            up to the change log's capacity instead of
+                            declining at 8,192 rows and reading its own node
+                            from the store. Off by default. Exists for
+                            comparison: a decline is remembered for the
+                            table's snapshot, so every reader behind it reads
+                            from the store too.
+        --no-bounded-derived-repair  The maintenance refresh hands out its row
+                            budget first come, first served and takes one
+                            repair whole however large, instead of sharing
+                            the budget across every stale table and stopping
+                            each repair at its share. Exists for comparison.
         --members-bitmap-after N  Base probes before a membership base is
                             answered from a presence bitmap [default: 4096].
                             0 never builds one.
         --no-hop-membership-contains  A hop's label filter materialises the
                             whole label per published snapshot and binary-
                             searches it, instead of asking the membership view.
-                            A/B arm.
+                            Exists for comparison.
         --no-hop-count-memo  Every labelled cardinality estimate walks the
-                            smaller label again — 2M nodes for (:Comment) at
-                            SF1, ~16 walks per LSQB q2 statement. A/B arm.
-        --no-agg-topk       An ORDER BY + LIMIT over groups projects EVERY
-                            group and then truncates. A/B arm.
+                            smaller label again instead of reusing the count
+                            kept on the graph. Exists for comparison.
+        --no-agg-topk       An ORDER BY + LIMIT over groups projects every
+                            group and then truncates, instead of projecting
+                            only the groups that survive. Exists for
+                            comparison.
         --no-const-projection-fold  `MATCH … RETURN <constants> [LIMIT]`
-                            enumerates the pattern as written. A/B arm.
-        --no-directed-bound-probe  A directed fold close reads the level var
-                            row — a different CSR line every call. A/B arm.
+                            enumerates the pattern as written instead of
+                            being answered from the match count. Exists for
+                            comparison.
+        --no-directed-bound-probe  A directed fold close reads the row of the
+                            node being enumerated, a different row every call,
+                            instead of the bound endpoint's row. Exists for
+                            comparison.
         --no-adj-snap-memo  Every adjacency probe rebuilds its (tag, types)
                             map key (a heap allocation for a typed hop) and
-                            walks the table map, once per row. A/B arm.
+                            walks the table map, once per row. Exists for
+                            comparison.
         --no-count-fold     A count(*) over a chain expands every hop instead
                             of folding its unmaterialised suffix into a
-                            weight. Server-unreachable until v187. A/B arm.
+                            weight. Exists for comparison.
         --no-count-fold-memo  A var's level is recomputed per visit even when
-                            it is a pure function of the node id. A/B arm.
+                            it is a pure function of the node id. Exists for
+                            comparison.
         --no-fold-child-order  A var's folded children run in pattern order
-                            rather than semijoin-first. A/B arm.
+                            rather than semijoin-first. Exists for comparison.
         --no-count-only-reorder  A count(*) pattern's hops run in the order
-                            written. A/B arm.
-        --no-fold-hoisted-close  A fold CLOSE probes the adjacency table per
-                            probe instead of a hoisted, peer-sorted copy of
-                            the bound node's row (fix 84). A/B arm.
+                            written. Exists for comparison.
+        --no-fold-hoisted-close  A fold close probes the adjacency table on
+                            every probe instead of a copy of the bound node's
+                            row, read once per binding and sorted by peer.
+                            Exists for comparison.
         --fold-hoist-after N  Probes a binding of a close's bound node answers
                             through the table before its row is hoisted
-                            (default 8; 0 hoists on the first probe). A hoist
-                            costs the row; a probe costs a lookup.
+                            [default: 8]. 0 hoists on the first probe. A
+                            hoist costs the row; a probe costs a lookup.
         --no-fold-symmetry-breaking  A count fold enumerates every order of
                             an interchangeable var set instead of one order
-                            times its size factorial (fix 90). A/B arm.
+                            times the factorial of the set's size. Exists for
+                            comparison.
         --expand-truncation          Follow only `truncationLimit` edges out of
                                      each node on a variable-length hop (LDBC
-                                     FinBench). CHANGES ANSWERS by design.
-        --path-estimate              Price a both-ends-bound multi-hop path
-                                     from a measured first hop (off: use the
-                                     written order).
+                                     FinBench). Off by default: it changes
+                                     answers by design.
+        --path-estimate              Choose which end of a both-ends-bound path
+                                     of three or more hops to start from by an
+                                     estimate of the whole path. Off by
+                                     default, which compares the two ends'
+                                     first hops.
         --no-rel-predicate-pushdown  Filter variable-length paths after
                                      enumerating them, instead of refusing an
                                      edge the path predicate already rejects.
@@ -215,93 +525,953 @@ OPTIONS:
                                      streaming pipeline refuses as a whole (a
                                      procedure CALL mid-statement) on the
                                      materialising loop, instead of streaming
-                                     its prefix. A/B arm.
+                                     its prefix. Exists for comparison.
+        --no-exists-semi-seek        Answer a correlated EXISTS on a clause
+                                     WHERE's AND spine through the general
+                                     matcher a row, instead of the semi-seek
+                                     planned once for the clause. Exists for
+                                     comparison.
+        --no-ordered-range-seek      Judge a range on a declared key whose
+                                     bound is an integer or a float row by row
+                                     over the label, instead of seeking the
+                                     index within the bound's class. Exists
+                                     for comparison.
+        --no-range-bound-window      Probe each bound of a key bounded two or
+                                     more times alone, instead of the one
+                                     window the bounds leave. Exists for
+                                     comparison.
+        --no-sought-rows-from-columns
+                                     Read a record for each id a seek finds,
+                                     instead of its row from the label's
+                                     cached columns where they are current.
+                                     Exists for comparison.
+        --no-block-returns           Keep no sampled record of the blocks
+                                     the block cache lets go of and reads
+                                     again. What the cache keeps is the
+                                     same.
         --no-prop-column-epoch-currency  Any commit anywhere retires every
                             cached property column, instead of only a commit
                             that moved the column's own label or property
-                            epoch (fix 124). A/B arm — the one that says what
-                            the column cache is worth under a write stream.
+                            epoch. Exists for comparison: it shows what the
+                            column cache is worth under a write stream.
         --prop-column-restamp  A commit that touched neither a cached
                             property column's label nor its property advances
-                            that column's stamp instead of retiring it, giving
-                            currency to properties with NO change log (fix 93,
-                            strategy O4). OFF by default: it is the one
-                            currency lever that can revive a stale column if a
-                            write path is unaccounted for.
+                            that column's stamp instead of retiring it, which
+                            keeps columns of properties with no change log
+                            current. Off by default: it is the one currency
+                            setting that can revive a stale column if a write
+                            path does not report what it wrote.
+        --no-prop-column-fold  A commit that touched a cached property
+                            column's label or property retires the column,
+                            instead of noting the nodes it changed for the
+                            column to read again. Exists for comparison; the
+                            fold acts only with --prop-column-restamp.
         --prop-column-budget-mb N  The property-column cache's byte budget in
-                            MiB [default: 512]. 0 turns the cache OFF — the
-                            arm that prices the whole columnar family against
-                            no cache at all; a small value exercises eviction.
-        --no-order-peak-search  The count-only reorder keeps its greedy, which
-                            scores only the immediate step. A/B arm.
-        --no-derived-refresh  Do NOT refresh derived structures from the
-                            maintenance thread; the next reader rebuilds instead.
-                            A/B arm for the write-stall this refresh can cause.
-        --refresh-after-writes N  Commit-clock STAMPS between refreshes (a Bolt
+                            MiB [default: 512]. 0 turns the cache off, which
+                            exists to compare the cache against none; a small
+                            value exercises eviction.
+        --walk-note-age-ms N  How long a note of a walk that gave up at its
+                            statement's share stands, in milliseconds
+                            [default: 600000]. 0 keeps no note, so every
+                            statement walks it and gives up; exists to
+                            compare the decline against none.
+        --no-order-peak-search  The count-only reorder keeps its greedy order,
+                            which scores only the immediate step. Exists for
+                            comparison.
+        --no-derived-refresh  Do not refresh derived structures from the
+                            maintenance thread; the next reader that needs
+                            one brings it up to date instead. Exists for
+                            comparison.
+        --refresh-after-writes N  Commit-clock stamps between refreshes (a Bolt
                             write statement is ~3), 0 = tick only [default: 8192]
-        --maintenance-tick-secs N  Maintenance thread tick [default: 5]
-        --refresh-pass-rows N  Rows ONE refresh pass may re-read before
+        --maintenance-tick-secs N  Maintenance thread tick, in seconds
+                            [default: 5]
+        --refresh-pass-rows N  Rows one refresh pass may re-read before
                             deferring the rest, 0 = unbounded [default: 250000]
-        --no-group-commit   fsync once per WRITE instead of once per batch of
+        --no-group-commit   fsync once per write instead of once per batch of
                             requests. Slower under concurrent writers; exists
-                            for A/B measurement, not for production.
+                            for comparison, not for production.
         --id-reservation N  Ids a session reserves per counter write, 0/1 = one
                             durable counter write per entity. The allocator
                             holds a global mutex across that write, so a
                             reservation removes it from N-1 of every N
                             allocations. Ids stay dense within a run; a restart
                             abandons the unused tail as a gap [default: 256]
+        --cdc-retain N      Keep the last N in-memory commit-log entries when
+                            the log is released at a seal, so a change-feed
+                            consumer (db.cdc.query) can resume from up to N
+                            entries back. ~150 B each [default: 0, release
+                            everything durable]. --keep-full-log keeps all.
+        --autocommit-retries N
+                            Re-run a serialisable autocommit statement that
+                            lost a race up to N times before answering it
+                            Neo.TransientError.Transaction.Outdated, which
+                            drivers retry. A bound against livelock
+                            [default: 4096]
         --keep-full-log     Retain the whole in-memory commit log instead of
-                            releasing it at a seal. ~150 B per version and
-                            grows with the corpus (the term that put a paged
-                            SF1 load at ~17 GB). Needed only by a log_tail
-                            (CDC/replication) consumer.
-        --no-guard-exemption  Make two relationship writes touching ONE node
-                            abort each other again (they PUT the same guard
-                            row). A/B arm for RC1, which is worth 3.7x on the
-                            shared-endpoint shape. Not a production setting.
+                            releasing it at a seal. ~150 B per version, and
+                            it grows with the corpus. Needed only by a
+                            change-feed (db.cdc.query) or replication consumer
+                            that reads further back than the last seal.
+        --no-guard-exemption  Two relationship writes touching one node abort
+                            each other (they put the same guard row). Exists
+                            for comparison; not a production setting.
         --no-constraint-epoch-cache  Re-probe the schema-epoch key on every
                             constrained write instead of registering it from a
-                            cache hit. The key is ABSENT until the first
+                            cache hit. The key is absent until the first
                             constraint DDL and the sparse index cannot reject
                             it, so the probe descends every sealed segment.
-                            A/B arm; not a production setting.
+                            Exists for comparison; not a production setting.
         --seal-after N      Seal the write tail into an immutable, lock-free
                             segment once it holds N versions [default: 65536]
         --compact-after N   Compact the sealed segments into one once there
-                            are N of them (on a maintenance thread) [default: 8]
-        --no-tail-copyout   Restore the old span-read path, which holds every
-                            tail shard latch for the whole merge and so
-                            EXCLUDES every writer for its duration. The A/B arm
-                            for the copy-out; on by default.
-        --precision-locking Validate each transaction's node-pattern PREDICATES
-                            against the rows committed since its snapshot,
-                            closing phantoms (S7). An isolation UPGRADE and a
-                            behaviour change: it aborts statements that
-                            currently commit. Off by default.
-        --compact-every S   PAGED only: never go longer than S seconds between
-                            full compactions while more than one segment
-                            exists. Off by default. A paged compaction EMITS
-                            the adjacency CSRs and membership bases (S5.2), so
-                            this puts a floor under how often those refresh
-                            that does not depend on write volume.
-        --bulk-ingest       Serve in BULK-INGEST mode for a corpus load: writes
-                            skip the commit log (durability by re-ingest, not by
-                            replay) and ids reserve in ranges. Not with
-                            --data-dir. Restart without it to serve normally.
+                            are N of them (on a background thread) [default: 8]
+        --no-tail-copyout   A span read holds every tail shard latch for each
+                            window's merge, which excludes every writer for
+                            its duration, instead of copying the window's tail
+                            rows out one shard at a time. Exists for
+                            comparison.
+        --measurement-build Serve a build compiled with a measurement switch
+                            that changes what it runs, asked for on cargo's
+                            command line (every cancellation checkpoint
+                            compiled out, say: no statement can be stopped).
+                            Without it such a build refuses to start, naming
+                            the switch; with it, it serves, said at startup
+                            and in the audit trail as a weakened default. The
+                            production profile refuses it. A release's build
+                            holds no switch, and this changes nothing in it.
+        --no-precision-locking
+                            Stop validating each transaction's node-pattern
+                            predicates, and the relationships its hops
+                            walked, against the rows committed since its
+                            snapshot. On by default, that validation closes
+                            phantoms and aborts, for a retry, a statement
+                            that would otherwise commit over one; off, the
+                            isolation is read committed with read-set
+                            validation.
+        --precision-locking Names the default and changes nothing. Refused
+                            beside --no-precision-locking.
+        --background-write-mb-per-sec N
+                            Paged only: hold a spilled segment, a compacted
+                            segment and the derived sidecar a compaction
+                            persists to N MB/s [default: 64; 0 = unpaced].
+                            Unpaced, those writes can saturate the volume the
+                            WAL shares, and commits stall behind them. A close
+                            stops the wait.
+        --background-sync-mb N
+                            Paged only: sync a bulk background write (a
+                            compacted segment, a persisted sidecar) every N
+                            MiB [default: 32; 0 = only at the end of each
+                            file], so the WAL's sync, which every commit waits
+                            on, never queues behind more than N MiB of it. A
+                            spilled segment is synced once, at its end.
+                            Smaller is a shorter worst pause and slower
+                            commits while a compaction runs.
+        --backup-dir DIR    Paged only, with authentication on: back the
+                            store up on a schedule, as BACKUP STORE does,
+                            each backup into DIR/engram-<UTC moment>. DIR is
+                            absolute, and neither inside --paged-dir nor
+                            beside the WAL. A round that finds a backup
+                            running is skipped; once a round's backup
+                            finishes, older backups past --backup-keep, and
+                            incomplete ones older than the newest complete,
+                            are deleted; a failed round deletes only its
+                            own partial copy. Nothing else in DIR is
+                            touched. Backups are readable by the server's
+                            user alone [default: no schedule]
+        --backup-every SECS With --backup-dir: seconds from one round to the
+                            next, the first due that long after the newest
+                            complete backup in DIR, at once with none
+                            [default: 86400; at least 60]
+        --backup-keep N     With --backup-dir: the complete backups kept,
+                            newest first [default: 2; at least 1]
+        --backup-reserve-mb N
+                            With --backup-dir: MiB DIR's volume keeps free
+                            after a round's copy (segments, WAL and a tenth
+                            of the segments); a round without room for both
+                            is not begun. Rounds run before they prune, so
+                            the volume holds --backup-keep + 1 copies at its
+                            peak [default: 5% of the volume, at least
+                            20 GiB]
+        --no-background-compaction
+                            Paged only: run a compaction on the maintenance
+                            thread, so nothing spills until it returns.
+                            Exists for comparison; by default it runs on its
+                            own thread and spills continue beside it.
+        --compact-every S   Paged only: never go longer than S seconds between
+                            compactions while more than one segment exists.
+                            Off by default. It asks for what the segment count
+                            asks for: a young merge or a fold, by
+                            --compact-fold-percent.
+        --compact-fold-percent P
+                            Paged only: while the segments sealed after the
+                            last full compaction's output (the base) hold under
+                            P% of its bytes, a compaction merges them alone and
+                            leaves the base as it is; past P% it folds them and
+                            the base into a new base. A history purge and
+                            tombstone density fold whatever the share. 0 folds
+                            at every compaction. Default 25.
+        --bulk-ingest       Serve in bulk-ingest mode for a corpus load: writes
+                            skip the commit log (durability by re-ingest, not
+                            by replay), ids reserve in ranges, and autocommit
+                            is not serialisable. Not with --data-dir. Restart
+                            without it to serve normally.
+        --verify-keystore-backup FILE
+                            Prove a backed-up keystore (and the key table beside
+                            it) recovers every key the LIVE table holds — the
+                            one [keys] in --config names, or with no [keys] the
+                            keystore generated beside --data-dir — opened with
+                            the live unlock material, rows OpenBao wraps
+                            unwrapped through OpenBao, without starting a
+                            server, then exit. The live keystore itself is
+                            refused. Only a complete proof is recorded.
+        --hash-password     Read a password from standard input and print its
+                            argon2id verifier, for a local account in the
+                            configuration file, then exit.
     -h, --help              Print this help
     -V, --version           Print version
+
+    An argument the server does not take, or one the audit, open-export,
+    backup, verify-backup, restore, export or import command does not, is
+    refused with exit status 2 before anything is read, locked, bound or
+    written: a flag not listed (the closest one named), a value given after
+    `=`, a number that does not parse, a flag given twice, and an ADDR, DIR
+    or FILE anywhere but first.
+
+COMMANDS:
+    audit verify DIR        Verify the audit chain in DIR (DIR/audit.wal)
+                            without changing a byte of it: every record's
+                            hash, the chain against its latest beacon, that
+                            beacon's MAC under the audit key, and where the
+                            chain starts. The beacons and the audit key are
+                            where the configuration places them: give the
+                            --config the server boots with (none for the
+                            built-in defaults). With --beacons FILE alone the
+                            chain is compared against FILE without the key,
+                            and a compared beacon could have been forged for
+                            a cut chain. A missing DIR/audit.wal is reported
+                            as missing. Exits 0 when the chain stands under
+                            the audit key; 1 when it does not, or there is no
+                            chain file; 2 for a usage error (a DIR that is not
+                            a directory among them), a configuration that
+                            does not load or an audit key that cannot be
+                            read; 3 when it stands against beacons compared
+                            without the key (--beacons alone).
+    audit quarantine DIR    Set a chain the server refuses aside, byte for
+                            byte, as DIR/audit.wal.quarantined-<ms>, and
+                            start a new chain whose first record names it and
+                            the last hash that verified. A chain deleted from
+                            under its beacons is quarantined with nothing set
+                            aside. Give the --config the server boots with
+                            (none for the built-in defaults); its audit trail
+                            must be DIR. The act is itself recorded. Exits 0
+                            when done, 1 when not, 2 for a usage error.
+    --data-dir DATA         For either command, when the configuration names
+                            no [audit] dir or no [keys]: the data directory
+                            the chain belongs to, whose generated keystore
+                            holds the audit key [default: DIR without its
+                            .audit suffix — the default chain of DATA is
+                            DATA.audit]
+    --beacons FILE          For either command: the chain's beacon file
+                            [default: where the configuration places it]
+    keystore init          Create the keystore that the --config names
+                            under [keys], or the file named by --keystore,
+                            before any server boots. Given a split K/N and a
+                            share directory DIR, its unlock key is dealt into
+                            N shares, any K of which open it, each written to
+                            a file of its own (DIR/share-1 ...) and never
+                            printed. It is the only way a keystore unlocked
+                            by shares is made: a boot never deals shares.
+                            Given an unlock SOURCE (file:PATH, env:NAME,
+                            passphrase:file:PATH or passphrase:env:NAME), or
+                            the configuration's own, it creates what a first
+                            boot would. It refuses to overwrite a keystore or
+                            a share; given a data directory it refuses an
+                            unlock file on the data's filesystem, and given
+                            the log directory a paged store keeps apart
+                            (--wal-dir LOG), one on the log's filesystem.
+    keystore rotate-root    With the server stopped, give the keystore the
+                            configuration names a new root, rewrap every key
+                            row under it and forget the old root. Recorded in
+                            the audit trail of DATA (--data-dir) or of [audit]
+                            dir. Given DATA or LOG, it refuses unlock material
+                            on the data's or the log's filesystem, as a boot
+                            does, unless allow_colocated_unlock accepts it.
+    keystore change-unlock  With the server stopped, move the keystore to new
+                            unlock material, shares dealt to files as keystore
+                            init deals them or another SOURCE, retire the old,
+                            and rotate the root, recorded as rotate-root is.
+                            Given DATA or LOG, new material on the data's or
+                            the log's filesystem (a SOURCE file, or the
+                            shares' DIR) is refused before the keystore is
+                            opened, unless allow_colocated_unlock accepts it;
+                            the current material there is not, since the
+                            change is how it is moved off.
+    engram-server backup --data-dir DIR --out FILE [--config FILE]
+                            Copy DIR's write-ahead log to FILE, with a
+                            manifest beside it (FILE.manifest.json) holding
+                            the record count and the chain head. Safe while
+                            the server runs: the live log is read, never
+                            opened for writing. For a directory encrypted at
+                            rest the manifest carries a MAC under the store's
+                            keys — those of --config's [keys], else the
+                            keystore generated beside DIR — and with neither
+                            the backup is refused, nothing written.
+        --out FILE          Where to write the backup.
+    engram-server verify-backup FILE [--config FILE] [--data-dir DATA]
+                            Check a backup's chain and its manifest; exit 1 if
+                            either disagrees (a truncated backup is caught by
+                            the head). With the keys (--config's [keys], or
+                            those generated beside DATA) a sealed backup's
+                            manifest MAC is checked too; without them the
+                            report says it was not authenticated. A sealed
+                            backup whose manifest carries no MAC is refused.
+    engram-server restore --from FILE --data-dir DIR [--as-of TS] [--config FILE]
+    engram-server restore --from BACKUP --paged-dir NEWDIR [--wal-dir DIR] [--as-of TS] [--config FILE]
+                            Restore a backup into the empty directory DIR, and
+                            verify the result by opening it as the server would.
+                            A backup of a directory encrypted at rest is opened
+                            under its keys — --config's [keys], else the
+                            keystore generated beside DIR — and DIR is marked
+                            encrypted; without them it is refused, and nothing
+                            is written. A refused restore leaves DIR as it was.
+        --from FILE         The backup to restore.
+        --as-of TS          Restore only what was committed at or before commit
+                            timestamp TS — never half a transaction.
+    engram-server export --data-dir DIR --label L --out FILE [--props a,b]
+                         [--as-of TS] [--format parquet|arrow] [--config FILE]
+                            Write the nodes of label L as a Parquet (default)
+                            or Arrow IPC file: one row per node, a column per
+                            property, an embedding as FixedSizeList<Float32>.
+                            Reads DIR's log without opening it for writing, so
+                            it is safe beside a running server; --as-of exports
+                            the graph as it stood at a commit timestamp. With
+                            --config, a DIR encrypted at rest is opened with
+                            the keys the file names (its [keys], else the
+                            keystore generated beside DIR) and exported in the
+                            clear to a new FILE only its owner may read, on
+                            the file's audit trail first; it holds the key
+                            table while it runs, so stop the server serving
+                            these keys first. Without --config such a DIR is
+                            refused. A DIR whose marker is gone is refused
+                            either way, told by the key table or its files.
+        --label L           The label whose nodes are exported or imported.
+        --props a,b         Export only these properties.
+        --format F          parquet or arrow.
+    engram-server open-export FILE [--config FILE] [--data-dir DATA] [--out OUT]
+                            Open a sealed export a server wrote
+                            (engram.export.file) under the keys it was sealed
+                            with — --config's [keys], or the keystore
+                            generated beside DATA — and print it, one JSON
+                            object per line: its header, every node (or
+                            relationship), and the end that counts them.
+                            With --out, write it to OUT instead, a new file
+                            outside DATA that only its owner may read; a
+                            Parquet export is written so, never printed. A
+                            file cut short, changed or put together from
+                            another is refused. The opening is recorded in
+                            the audit trail before a line is printed or
+                            written, and holds the key table while it runs:
+                            stop the server serving these keys first.
+    engram-server import --data-dir DIR --label L --in FILE [--plaintext]
+                         [--config FILE]
+                            Load a Parquet or Arrow file as nodes of label L,
+                            durably, one committed transaction per batch.
+                            Refuses while a server holds DIR. With --config,
+                            a DIR encrypted at rest takes the nodes sealed
+                            under the keys the file names, and a DIR holding
+                            no data is encrypted at rest first, as a server's
+                            first boot would; without it a DIR encrypted at
+                            rest is refused, judged as export judges it.
+        --in FILE           The dataset file to load.
+        --plaintext         Accept that a DIR holding no data is written in
+                            the clear and stays unencrypted at rest (a server
+                            would encrypt it; an import writes in the clear).
 
 ENVIRONMENT:
     ENGRAM_SERVER_WORKERS   Default for --workers
 
 SECURITY:
-    This server has NO AUTHENTICATION and NO TLS. Do not bind it to a public
-    interface. See SECURITY.md.
+    Authentication, TLS and mutual TLS are configured in the file given to
+    --config. Clients authenticate by default; a server bound to anything but
+    loopback refuses to start in plaintext, or with authentication off, unless
+    the file says so. See SECURITY.md.
 ";
+
+/// The value after `flag` in `args`.
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {
+    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1))
+}
+
+/// Print a refusal and exit 1: a failed backup or restore must not look like
+/// a success to a script.
+fn refuse(what: &str, e: &dyn std::fmt::Display) -> ! {
+    eprintln!("[engram-server] {what} refused: {e}");
+    exit(1)
+}
+
+/// `engram-server export --data-dir DIR --label L --out FILE [--props a,b]
+/// [--as-of TS] [--format parquet|arrow] [--config FILE]`.
+fn export_command(args: &[String]) -> std::io::Result<()> {
+    refuse_what_is_not_taken("`export`", args, 2, &[], EXPORT_FLAGS);
+    let (Some(dir), Some(label), Some(out)) = (
+        flag_value(args, "--data-dir"),
+        flag_value(args, "--label"),
+        flag_value(args, "--out"),
+    ) else {
+        refuse("export", &"it needs --data-dir DIR, --label L and --out FILE");
+    };
+    let props: Option<Vec<String>> = flag_value(args, "--props")
+        .map(|p| p.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
+    let as_of = match flag_value(args, "--as-of") {
+        None => None,
+        Some(v) => match v.parse::<u64>() {
+            Ok(ts) => Some(ts),
+            Err(_) => refuse("export", &format!("--as-of takes a commit timestamp, got `{v}`")),
+        },
+    };
+    let format = match flag_value(args, "--format") {
+        None => engram_server::dataset::Format::Parquet,
+        Some(f) => match engram_server::dataset::Format::parse(f) {
+            Some(f) => f,
+            None => refuse("export", &format!("--format is parquet or arrow, got `{f}`")),
+        },
+    };
+    let (dir_path, out_path) = (std::path::Path::new(dir), std::path::Path::new(out));
+    // With `--config`, the key holder's tool (the owner's rule that a key
+    // holder keeps a cleartext export; ledger L-1578), as the library's and
+    // the C API's are: a directory encrypted at rest is opened with the keys
+    // the file names and exported in the clear, on its audit trail first.
+    // Without it the keys generated beside the directory only judge it —
+    // their key table says, of a directory whose at-rest marker is gone,
+    // whether it was encrypted — and a sealed directory is refused.
+    let exported = match configured(args, "export") {
+        Some(sec) => engram_server::dataset::export_keyed(dir_path, out_path, label, props.as_deref(), as_of, format, &sec),
+        None => {
+            let keys = operator_keys(args, "export", Some(dir_path));
+            engram_server::dataset::export_with(dir_path, out_path, label, props.as_deref(), as_of, format, keys.as_ref())
+        }
+    };
+    match exported {
+        Ok(r) => {
+            println!(
+                "[engram-server] exported {} {label} node(s) as of commit ts {} to {out}: {}",
+                r.rows,
+                r.as_of,
+                r.columns.join(", ")
+            );
+            Ok(())
+        }
+        Err(e) => refuse("export", &e),
+    }
+}
+
+/// `engram-server import --data-dir DIR --label L --in FILE [--plaintext]
+/// [--config FILE]`.
+fn import_command(args: &[String]) -> std::io::Result<()> {
+    refuse_what_is_not_taken("`import`", args, 2, &[], IMPORT_FLAGS);
+    let (Some(dir), Some(label), Some(input)) = (
+        flag_value(args, "--data-dir"),
+        flag_value(args, "--label"),
+        flag_value(args, "--in"),
+    ) else {
+        refuse("import", &"it needs --data-dir DIR, --label L and --in FILE");
+    };
+    let plaintext = args.iter().any(|a| a == "--plaintext");
+    let (dir_path, input_path) = (std::path::Path::new(dir), std::path::Path::new(input));
+    // With `--config`, what is loaded is sealed under the keys the file names
+    // where a server serving the directory with it would seal it (ledger
+    // L-1578); without it a sealed directory is refused, as export refuses it.
+    let imported = match configured(args, "import") {
+        Some(sec) => engram_server::dataset::import_keyed(dir_path, input_path, label, plaintext, &sec),
+        None => {
+            let keys = operator_keys(args, "import", Some(dir_path));
+            engram_server::dataset::import_with(dir_path, input_path, label, plaintext, keys.as_ref())
+        }
+    };
+    match imported {
+        Ok(r) => {
+            println!(
+                "[engram-server] imported {} {label} node(s) in {} committed batch(es): {}",
+                r.rows,
+                r.batches,
+                r.columns.join(", ")
+            );
+            Ok(())
+        }
+        Err(e) => refuse("import", &e),
+    }
+}
+
+/// The security configuration `--config` names, read as a boot reads it: a
+/// file that does not load refuses `what`. `None` without `--config`.
+fn configured(args: &[String], what: &str) -> Option<engram_server::config::SecurityConfig> {
+    flag_value(args, "--config").map(|path| {
+        engram_server::config::SecurityConfig::load(std::path::Path::new(path)).unwrap_or_else(|e| refuse(what, &e))
+    })
+}
+
+/// The keys an operator's backup tool opens a sealed backup with, and whose
+/// key table the dataset tool asks whether a directory was encrypted: the
+/// `[keys]` of the `--config` given, or — with no file, or none in it — the
+/// keystore generated beside `beside` (`DIR.keys`), where a server with no
+/// `[keys]` keeps it, when that keystore is there. `None`: no keys, and the
+/// tool says what that means for what it did.
+fn operator_keys(args: &[String], what: &str, beside: Option<&std::path::Path>) -> Option<engram_server::config::KeySettings> {
+    let configured = flag_value(args, "--config").and_then(|path| {
+        match engram_server::config::SecurityConfig::load(std::path::Path::new(path)) {
+            Ok(s) => s.keys,
+            Err(e) => refuse(what, &e),
+        }
+    });
+    configured.or_else(|| {
+        beside
+            .map(engram_server::at_rest::default_keys)
+            .filter(|k| k.keystore.exists())
+    })
+}
+
+/// `engram-server backup --data-dir DIR --out FILE [--config FILE]`.
+fn backup_command(args: &[String]) -> std::io::Result<()> {
+    refuse_what_is_not_taken("`backup`", args, 2, &[], BACKUP_FLAGS);
+    let (Some(dir), Some(out)) = (flag_value(args, "--data-dir"), flag_value(args, "--out")) else {
+        refuse("backup", &"it needs --data-dir DIR and --out FILE");
+    };
+    let keys = operator_keys(args, "backup", Some(std::path::Path::new(dir)));
+    match engram_server::backup::backup_with(std::path::Path::new(dir), std::path::Path::new(out), keys.as_ref()) {
+        Ok(m) => {
+            println!(
+                "[engram-server] backed up {} record(s), commit ts {}..{}, head {}, to {out}{}",
+                m.entries,
+                m.first_ts.unwrap_or(0),
+                m.last_ts.unwrap_or(0),
+                m.head,
+                // A sealed directory's backup is authenticated, or refused.
+                if m.sealed {
+                    "; encrypted at rest, its manifest authenticated under the store's keys"
+                } else {
+                    "; a plaintext directory, so its manifest carries no MAC"
+                }
+            );
+            Ok(())
+        }
+        Err(e) => refuse("backup", &e),
+    }
+}
+
+/// `engram-server verify-backup FILE [--config FILE] [--data-dir DATA]`.
+fn verify_backup_command(args: &[String]) -> std::io::Result<()> {
+    refuse_what_is_not_taken("`verify-backup`", args, 2, &["FILE"], VERIFY_BACKUP_FLAGS);
+    // A first argument that is a flag is no FILE: the check above takes a
+    // command line with FILE left out, and the backup is not looked for
+    // under a flag's name.
+    let Some(file) = args.first().filter(|a| !a.starts_with('-')) else {
+        refuse("verify-backup", &"it needs the backup FILE");
+    };
+    let keys = operator_keys(args, "verify-backup", flag_value(args, "--data-dir").map(std::path::Path::new));
+    match engram_server::backup::verify_backup_with(std::path::Path::new(file), keys.as_ref()) {
+        Ok(v) => {
+            println!(
+                "[engram-server] {file} is whole: {} record(s), commit ts {}..{}, head {}; {}",
+                v.manifest.entries,
+                v.manifest.first_ts.unwrap_or(0),
+                v.manifest.last_ts.unwrap_or(0),
+                v.manifest.head,
+                v.mac.describe()
+            );
+            Ok(())
+        }
+        Err(e) => refuse("verify-backup", &e),
+    }
+}
+
+/// `engram-server restore --from FILE --data-dir DIR [--as-of TS] [--config FILE]`.
+fn restore_command(args: &[String]) -> std::io::Result<()> {
+    refuse_what_is_not_taken("`restore`", args, 2, &[], RESTORE_FLAGS);
+    // A paged store's backup — a directory `BACKUP STORE TO` wrote (ledger
+    // L-2180) — restored into a new paged directory, its log beside it or,
+    // with `--wal-dir`, in the log directory the server will be given.
+    if let Some(paged) = flag_value(args, "--paged-dir") {
+        if flag_value(args, "--data-dir").is_some() {
+            refuse("restore", &"--paged-dir or --data-dir, not both: a paged backup restores into a paged directory");
+        }
+        let Some(from) = flag_value(args, "--from") else {
+            refuse("restore", &"it needs --from BACKUP, the directory BACKUP STORE wrote");
+        };
+        let as_of = match flag_value(args, "--as-of") {
+            None => None,
+            Some(v) => match v.parse::<u64>() {
+                Ok(ts) => Some(ts),
+                Err(_) => refuse("restore", &format!("--as-of takes a commit timestamp, got `{v}`")),
+            },
+        };
+        let at_rest = match operator_keys(args, "restore", None) {
+            Some(k) => match engram_server::paged_backup::keys_from(&k) {
+                Ok(ar) => Some(ar),
+                Err(e) => refuse("restore", &e),
+            },
+            None => None,
+        };
+        let wal_dir = flag_value(args, "--wal-dir");
+        match engram_server::paged_backup::restore_paged_to(
+            std::path::Path::new(from),
+            std::path::Path::new(paged),
+            wal_dir.map(std::path::Path::new),
+            at_rest,
+            as_of,
+        ) {
+            Ok(r) => {
+                let start = match wal_dir {
+                    Some(w) => format!("--paged-dir {paged} --wal-dir {w}"),
+                    None => format!("--paged-dir {paged}"),
+                };
+                println!(
+                    "[engram-server] restored {} segment(s) and {} log record(s) (last commit ts {}) into {paged}, \
+                     the log at {}; verified and opened as the server opens it. Start the server with {start}.",
+                    r.segments,
+                    r.entries,
+                    r.last_ts.unwrap_or(0),
+                    r.wal.display()
+                );
+                return Ok(());
+            }
+            Err(e) => refuse("restore", &e),
+        }
+    }
+    if flag_value(args, "--wal-dir").is_some() {
+        refuse(
+            "restore",
+            &"--wal-dir places a paged backup's log (with --paged-dir): a --data-dir restore writes its log beside the data",
+        );
+    }
+    let (Some(from), Some(dir)) = (flag_value(args, "--from"), flag_value(args, "--data-dir")) else {
+        refuse("restore", &"it needs --from FILE and --data-dir DIR");
+    };
+    let as_of = match flag_value(args, "--as-of") {
+        None => None,
+        Some(v) => match v.parse::<u64>() {
+            Ok(ts) => Some(ts),
+            Err(_) => refuse("restore", &format!("--as-of takes a commit timestamp, got `{v}`")),
+        },
+    };
+    let keys = operator_keys(args, "restore", Some(std::path::Path::new(dir)));
+    match engram_server::backup::restore_with(std::path::Path::new(from), std::path::Path::new(dir), as_of, keys.as_ref()) {
+        Ok(r) => {
+            println!(
+                "[engram-server] restored {} record(s) (last commit ts {}) into {}; verified \
+                 faithful{}; {}. Start the server with --data-dir {dir}{}.",
+                r.entries,
+                r.last_ts.unwrap_or(0),
+                r.wal.display(),
+                if r.sealed { ", opened under its keys, and marked encrypted at rest" } else { "" },
+                r.mac.describe(),
+                if r.sealed { " and the same keys" } else { "" }
+            );
+            Ok(())
+        }
+        Err(e) => refuse("restore", &e),
+    }
+}
+
+/// Refuse the boot once the data directory's lock is held: the lock is let go
+/// first, and so is the lock on a paged store's log directory (`wal_lock`,
+/// with `--wal-dir`). `std::process::exit` runs no destructors, so a refusal
+/// that exited holding one would leave a LOCK record naming a process that
+/// never served, which the next start would take over and report as left by
+/// a holder that died. Nothing has been served and nothing writes yet, so
+/// letting go is safe.
+fn refuse_unlocking(lock: Option<DirLock>, wal_lock: Option<DirLock>, code: i32) -> ! {
+    drop(wal_lock);
+    drop(lock);
+    exit(code)
+}
+
+/// Serve `make_store`'s database on `listener` until a termination signal,
+/// or a write-ahead log that refused a write, stops it — then exit, the data
+/// directory's `lock` and a paged store's log directory's `wal_lock`
+/// released together once nothing that could write is running, and kept
+/// together otherwise (`engram_server::process::serve_until_stopped`, which
+/// holds both on every path out, a boot that fails included).
+fn serve(
+    listener: TcpListener,
+    make_store: impl FnOnce() -> (Store, Realm, Namespace) + Send + 'static,
+    cfg: ServerConfig,
+    lock: Option<DirLock>,
+    wal_lock: Option<DirLock>,
+) -> std::io::Result<()> {
+    let opts = engram_server::host::HostOptions {
+        // A durability failure ends the process, so a restart recovers the
+        // durable prefix — by the stop, which releases the lock.
+        fatal: engram_server::control::FatalPolicy::Abort,
+        serve_on: Some(listener.local_addr()?),
+        // The binary honours the ENGRAM_* variables, as it always has.
+        read_environment: true,
+        ..engram_server::host::HostOptions::default()
+    };
+    let locks = lock.into_iter().chain(wal_lock);
+    let stopped = match engram_server::process::serve_until_stopped(listener, make_store, cfg, opts, locks) {
+        Ok(stopped) => stopped,
+        // The production profile's refusal of a --data-dir log that keeps
+        // plaintext from before its switch to encryption at rest, which only
+        // the boot can find, once the store has read its log (ledger L-798):
+        // refused as every setting the profile refuses is, said as they are
+        // and with exit status 2. The boot let go of the locks with its
+        // error, having stopped what it started.
+        Err(e) if e.get_ref().is_some_and(|inner| inner.is::<engram_server::at_rest::PlaintextLogRefused>()) => {
+            eprintln!("[engram-server] {e}");
+            exit(2)
+        }
+        Err(e) => return Err(e),
+    };
+    exit(stopped.exit_code())
+}
+
+/// End the process with status `code` — and first, run as a Windows service,
+/// say the service has stopped with it ([`engram_server::process::service_stopped`]):
+/// the service control manager then hears the service stop, whether it
+/// served or was refused before it could, rather than see its process end
+/// and take that for a failure to recover from. Every exit this file makes
+/// is made here; the stop a signal, a console event or a service control
+/// asks for says the same before it exits
+/// (`engram_server::stop_on_termination_signals`).
+fn exit(code: i32) -> ! {
+    engram_server::process::service_stopped(code);
+    std::process::exit(code)
+}
+
+/// A lever that is on by default: `off_flag` turns it off, `on_flag` (the
+/// flag from when it was opt-in) keeps it on, and both together are refused
+/// rather than resolved by position. Both are LITERALS at every call site,
+/// so the docs gate, which reads the flags this file parses, sees them.
+fn on_unless_refused(args: &[String], on_flag: &str, off_flag: &str, default: bool) -> bool {
+    let on = args.iter().any(|a| a == on_flag);
+    let off = args.iter().any(|a| a == off_flag);
+    if on && off {
+        eprintln!("[engram-server] {on_flag} and {off_flag} contradict each other; give one");
+        exit(2);
+    }
+    !off && (on || default)
+}
+
+/// Every flag the server takes when it serves, and what each takes.
+///
+/// The parser below looks for each flag it knows, and so passed over every
+/// other argument in silence: before the binary had `--no-realm-worker-share`
+/// the switch was accepted and ignored, and a comparison run with a switch
+/// misspelt, a value written `--flag=value` or a number that did not parse
+/// timed the default arm and said nothing (ledger L-1685). Now an argument
+/// that is not one of these is refused by name before anything is read,
+/// locked or bound ([`refuse_what_is_not_taken`]). The docs gate holds each
+/// flag table to the flags its own command reads (this one to `main` and
+/// what it calls, short of another command), both ways: a flag cannot be
+/// taken here and ignored, nor read and refused. So each command's flags are
+/// LITERALS where it reads them, in a function that names its table or one
+/// that function calls.
+const SERVE_FLAGS: &[(&str, Takes)] = &[
+    ("--service", Takes::Nothing),
+    ("--hash-password", Takes::Nothing),
+    ("--config", Takes::Value),
+    ("-d", Takes::Value),
+    ("--data-dir", Takes::Value),
+    ("--paged-dir", Takes::Value),
+    ("--paged-cache-mb", Takes::Number),
+    ("--wal-dir", Takes::Value),
+    ("--accept-lost-log", Takes::Nothing),
+    ("--measurement-build", Takes::Nothing),
+    ("--workers", Takes::Number),
+    ("--standby-workers", Takes::Number),
+    ("--query-parallelism", Takes::Number),
+    ("--auth-threads", Takes::Number),
+    ("--auth-queue", Takes::Number),
+    ("--max-connections", Takes::Number),
+    ("--resident-graphs", Takes::Number),
+    ("--memory-max-mb", Takes::Number),
+    ("--row-budget", Takes::Number),
+    ("--max-message-mb", Takes::Number),
+    ("--read-timeout-secs", Takes::Number),
+    ("--seal-after", Takes::Number),
+    ("--compact-after", Takes::Number),
+    ("--verify-keystore-backup", Takes::Value),
+    ("--no-realm-worker-share", Takes::Nothing),
+    ("--realm-worker-reserve", Takes::Number),
+    ("--no-audit-aggregation", Takes::Nothing),
+    ("--no-tail-copyout", Takes::Nothing),
+    ("--no-lazy-stale-serve", Takes::Nothing),
+    ("--no-writer-column-filter", Takes::Nothing),
+    ("--no-writer-clause-scan", Takes::Nothing),
+    ("--no-bound-end-seek", Takes::Nothing),
+    ("--no-undeclared-map-seek", Takes::Nothing),
+    ("--seal-wide-records-in-chunks", Takes::Nothing),
+    ("--no-hop-from-relationships", Takes::Nothing),
+    ("--no-bind-at-the-breaker", Takes::Nothing),
+    ("--no-seed-filter-by-conjunct", Takes::Nothing),
+    ("--no-windowed-expansion", Takes::Nothing),
+    ("--no-rel-seed-table-ask", Takes::Nothing),
+    ("--no-staged-conjuncts", Takes::Nothing),
+    ("--no-adj-change-filter", Takes::Nothing),
+    ("--no-single-node-stale-walk", Takes::Nothing),
+    ("--single-flight-repair", Takes::Nothing),
+    ("--no-subquery-end-gather", Takes::Nothing),
+    ("--whole-label-read-max", Takes::Number),
+    ("--match-start-chunk", Takes::Number),
+    ("--wide-column-mb", Takes::Number),
+    ("--prop-column-round-members", Takes::Number),
+    ("--no-split-maintenance", Takes::Nothing),
+    ("--range-fold-at", Takes::Number),
+    ("--range-sidecar-every-secs", Takes::Number),
+    ("--metrics-addr", Takes::Value),
+    ("--embed-provider", Takes::Values),
+    ("--term-cache-max", Takes::Number),
+    ("--statement-cache", Takes::Number),
+    ("--statement-growth-report", Takes::Value),
+    ("--parallel-group-fold", Takes::Nothing),
+    ("--no-parallel-group-fold", Takes::Nothing),
+    ("--planner-statistics", Takes::Nothing),
+    ("--no-planner-statistics", Takes::Nothing),
+    ("--no-deferred-members-fold", Takes::Nothing),
+    ("--no-deferred-range-fold", Takes::Nothing),
+    ("--no-adjacency-build-thread", Takes::Nothing),
+    ("--index-build-thread", Takes::Nothing),
+    ("--gathers-in-turn", Takes::Nothing),
+    ("--no-range-fold-thread", Takes::Nothing),
+    ("--no-deferred-reader-fold", Takes::Nothing),
+    ("--no-unmetered-members-catch-up", Takes::Nothing),
+    ("--no-catch-up-allowance", Takes::Nothing),
+    ("--no-adjacency-takes-unneeded-membership-half", Takes::Nothing),
+    ("--no-cheap-repair-pricing", Takes::Nothing),
+    ("--amortised-reader-repair", Takes::Nothing),
+    ("--no-bounded-derived-repair", Takes::Nothing),
+    ("--no-hop-membership-contains", Takes::Nothing),
+    ("--no-hop-count-memo", Takes::Nothing),
+    ("--no-agg-topk", Takes::Nothing),
+    ("--no-const-projection-fold", Takes::Nothing),
+    ("--no-directed-bound-probe", Takes::Nothing),
+    ("--no-adj-snap-memo", Takes::Nothing),
+    ("--no-count-fold", Takes::Nothing),
+    ("--no-count-fold-memo", Takes::Nothing),
+    ("--no-fold-child-order", Takes::Nothing),
+    ("--no-count-only-reorder", Takes::Nothing),
+    ("--fold-hoist-after", Takes::Number),
+    ("--no-fold-hoisted-close", Takes::Nothing),
+    ("--no-fold-symmetry-breaking", Takes::Nothing),
+    ("--no-rel-predicate-pushdown", Takes::Nothing),
+    ("--path-estimate", Takes::Nothing),
+    ("--expand-truncation", Takes::Nothing),
+    ("--no-prefix-streaming", Takes::Nothing),
+    ("--no-exists-semi-seek", Takes::Nothing),
+    ("--no-ordered-range-seek", Takes::Nothing),
+    ("--no-range-bound-window", Takes::Nothing),
+    ("--no-sought-rows-from-columns", Takes::Nothing),
+    ("--no-block-returns", Takes::Nothing),
+    ("--no-prop-column-epoch-currency", Takes::Nothing),
+    ("--prop-column-restamp", Takes::Nothing),
+    ("--no-prop-column-fold", Takes::Nothing),
+    ("--prop-column-budget-mb", Takes::Number),
+    ("--walk-note-age-ms", Takes::Number),
+    ("--no-order-peak-search", Takes::Nothing),
+    ("--members-bitmap-after", Takes::Number),
+    ("--adj-overlay-fold", Takes::Number),
+    ("--degree-table-after", Takes::Number),
+    ("--no-algo-parallel", Takes::Nothing),
+    ("--no-trigram-indexes", Takes::Nothing),
+    ("--no-bm25", Takes::Nothing),
+    ("--no-bm25-by-default", Takes::Nothing),
+    ("--no-property-seek", Takes::Nothing),
+    ("--no-label-scoped-indexes", Takes::Nothing),
+    ("--precision-locking", Takes::Nothing),
+    ("--no-precision-locking", Takes::Nothing),
+    ("--no-background-compaction", Takes::Nothing),
+    ("--background-write-mb-per-sec", Takes::Number),
+    ("--background-sync-mb", Takes::Number),
+    ("--backup-dir", Takes::Value),
+    ("--backup-every", Takes::Number),
+    ("--backup-keep", Takes::Number),
+    ("--backup-reserve-mb", Takes::Number),
+    ("--compact-every", Takes::Number),
+    ("--compact-fold-percent", Takes::Number),
+    ("--no-derived-refresh", Takes::Nothing),
+    ("--refresh-after-writes", Takes::Number),
+    ("--refresh-pass-rows", Takes::Number),
+    ("--maintenance-tick-secs", Takes::Number),
+    ("--id-reservation", Takes::Number),
+    ("--cdc-retain", Takes::Number),
+    ("--autocommit-retries", Takes::Number),
+    ("--keep-full-log", Takes::Nothing),
+    ("--no-guard-exemption", Takes::Nothing),
+    ("--no-constraint-epoch-cache", Takes::Nothing),
+    ("--no-group-commit", Takes::Nothing),
+    ("--bulk-ingest", Takes::Nothing),
+];
+
+/// The flags of `engram-server export`. `--as-of` is checked by the command,
+/// which says what a commit timestamp is.
+const EXPORT_FLAGS: &[(&str, Takes)] = &[
+    ("--data-dir", Takes::Value),
+    ("--label", Takes::Value),
+    ("--out", Takes::Value),
+    ("--props", Takes::Value),
+    ("--as-of", Takes::Value),
+    ("--format", Takes::Value),
+    ("--config", Takes::Value),
+];
+
+/// The flags of `engram-server import`.
+const IMPORT_FLAGS: &[(&str, Takes)] = &[
+    ("--data-dir", Takes::Value),
+    ("--label", Takes::Value),
+    ("--in", Takes::Value),
+    ("--plaintext", Takes::Nothing),
+    ("--config", Takes::Value),
+];
+
+/// The flags of `engram-server backup`.
+const BACKUP_FLAGS: &[(&str, Takes)] =
+    &[("--data-dir", Takes::Value), ("--out", Takes::Value), ("--config", Takes::Value)];
+
+/// The flags of `engram-server verify-backup FILE`.
+const VERIFY_BACKUP_FLAGS: &[(&str, Takes)] = &[("--config", Takes::Value), ("--data-dir", Takes::Value)];
+
+/// The flags of `engram-server restore`. `--as-of` is checked by the
+/// command, as export's is.
+const RESTORE_FLAGS: &[(&str, Takes)] = &[
+    ("--from", Takes::Value),
+    ("--data-dir", Takes::Value),
+    ("--paged-dir", Takes::Value),
+    ("--wal-dir", Takes::Value),
+    ("--as-of", Takes::Value),
+    ("--config", Takes::Value),
+];
+
+/// Refuse `what`'s command line, by name and with exit status 2, unless each
+/// of `args` after its `leading` positional arguments (each named, as
+/// `ADDR`) is one of `flags`, given once (`Takes::Values` aside) and
+/// followed by what it takes (ledger L-1685;
+/// [`engram_server::command_line::arguments_taken`], which the audit trail's
+/// commands and `open-export` hold their own command lines to). `first` is
+/// where `args[0]` stands on the command line, the program not counted, so
+/// an argument the refusal does not repeat is named by its place. Asked
+/// before anything is read, locked, bound or written.
+fn refuse_what_is_not_taken(what: &str, args: &[String], first: usize, leading: &[&str], flags: &[(&str, Takes)]) {
+    if let Err(e) = engram_server::command_line::arguments_taken(what, args, first, leading, flags) {
+        eprintln!("[engram-server] {e} (--help lists what it takes)");
+        exit(2);
+    }
+}
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Started by the service control manager as a Windows service: the main
+    // thread is the manager's dispatcher's, and this function runs again on
+    // the service's own thread, where a service stop is a stop like a
+    // termination signal's. Refused by name anywhere else.
+    if args.iter().any(|a| a == "--service") && !engram_server::process::running_as_service() {
+        if let Err(e) = engram_server::process::run_as_service(main) {
+            eprintln!("[engram-server] {e}");
+            exit(2);
+        }
+        return Ok(());
+    }
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}");
@@ -311,13 +1481,61 @@ fn main() -> std::io::Result<()> {
         println!("engram-server {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // The audit trail's operator tools, before any server flag is read:
+    // they start no server.
+    if args.first().is_some_and(|a| a == "audit") {
+        exit(engram_server::audit::command(&args[1..]));
+    }
+    // The keystore ceremony, likewise: the one way a split keystore is made,
+    // since a boot never deals shares (they would reach its log).
+    if args.first().is_some_and(|a| a == "keystore") {
+        exit(engram_server::keystore::command(&args[1..]));
+    }
+    // A sealed export, opened by a key holder: printed, or written to the
+    // new file --out names.
+    if args.first().is_some_and(|a| a == "open-export") {
+        exit(engram_server::export::command_open(&args[1..]));
+    }
+    match args.first().map(String::as_str) {
+        Some("export") => return export_command(&args[1..]),
+        Some("import") => return import_command(&args[1..]),
+        Some("backup") => return backup_command(&args[1..]),
+        Some("verify-backup") => return verify_backup_command(&args[1..]),
+        Some("restore") => return restore_command(&args[1..]),
+        _ => {}
+    }
+    // Every argument the server is given, held to the flags it takes before
+    // any is read: one it does not take is refused by name, not passed over
+    // (ledger L-1685).
+    refuse_what_is_not_taken("the server", &args, 1, &["ADDR"], SERVE_FLAGS);
+    // A local account's verifier, for `[[auth.local]]`. The password is read
+    // from standard input, never from the command line, where every local user
+    // could read it; the argon2id verifier printed is what the configuration
+    // references.
+    if args.iter().any(|a| a == "--hash-password") {
+        let mut pw = String::new();
+        std::io::stdin().read_line(&mut pw)?;
+        let pw = pw.trim_end_matches(['\n', '\r']);
+        if pw.is_empty() {
+            eprintln!("[engram-server] --hash-password reads a password from standard input; none was given");
+            exit(2);
+        }
+        match engram_authz::hash_password(pw, &engram_crypto::SystemKeyRng::new(), engram_authz::authn::LOCAL_KDF) {
+            Ok(phc) => {
+                println!("{phc}");
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("[engram-server] could not hash the password: {e}");
+                exit(1);
+            }
+        }
+    }
 
-
-    // A hand-rolled parser, deliberately: this crate has no dependencies today
-    // and the flag set is small. When the full configuration surface lands
-    // (config file, precedence, completions) it brings an argument parser with
-    // it — adding one for five flags would be the wrong trade now, and adding
-    // it later is not a breaking change.
+    // A hand-rolled parser, deliberately: no argument-parsing crate is used.
+    // It looks for each flag it knows; that every argument is one of them,
+    // followed by what it takes, was asked above (`SERVE_FLAGS`), so a value
+    // read here is there and a number parses.
     let value_of = |names: [&str; 2]| -> Option<String> {
         args.iter()
             .position(|a| a == names[0] || a == names[1])
@@ -348,7 +1566,7 @@ fn main() -> std::io::Result<()> {
         // fsyncs every acknowledged write; the paged dir persists only at seal
         // boundaries. A server claiming both would honour neither.
         eprintln!("[engram-server] --data-dir and --paged-dir are mutually exclusive: pick one.");
-        std::process::exit(1);
+        exit(1);
     }
 
     // ── --data-dir over a PAGED directory is the one wrong-answer case ──────
@@ -370,19 +1588,51 @@ fn main() -> std::io::Result<()> {
     // is the same argument for the case where nothing is unreadable and the
     // answer is still wrong.
     //
-    // IT LIVES HERE, with the other argument checks, and NOT at the open site,
-    // for a reason worth stating: `std::process::exit` does not run
-    // destructors, so a refusal raised after `DirLock::acquire` would leave a
-    // stale LOCK behind and the next start would report a lock held by a pid
-    // that never ran. Argument validation belongs before anything is acquired —
-    // before the lock, and before the listener binds.
+    // IT LIVES HERE, with the other argument checks, and NOT at the open site:
+    // argument validation belongs before anything is acquired — before the
+    // lock, and before the listener binds. `std::process::exit` does not run
+    // destructors, so every refusal raised after `DirLock::acquire` lets go of
+    // the lock first (`refuse_unlocking`), or the next start would take over
+    // a LOCK record left by a process that never served, and report it as a
+    // holder that died.
     //
     // An unreadable directory is deliberately NOT this check's business; the
     // open reports that properly with the OS error attached, so a failed
     // `read_dir` falls through rather than inventing a second diagnostic for
     // one fault.
-    // One `if let` over a pair rather than a let chain: the MSRV (1.85)
-    // predates let chains.
+    // `--wal-dir` keeps a PAGED store's log apart from its segments; there is
+    // nothing else to keep it apart from. Checked here, with the arguments,
+    // for the reason below: nothing has been acquired yet.
+    let wal_dir: Option<PathBuf> = value_of(["--wal-dir", "--wal-dir"]).map(PathBuf::from);
+    if wal_dir.is_some() && paged_dir.is_none() {
+        eprintln!(
+            "[engram-server] --wal-dir keeps a paged store's write-ahead log apart from its segments: it needs --paged-dir"
+        );
+        exit(2);
+    }
+    // `--accept-lost-log` (ledger L-2188): a recovery act, for this start
+    // alone, never a setting of the configuration file. A paged store whose
+    // log does not stand on the point its segments were checkpointed at is
+    // refused; with this flag the segments are taken alone, every write
+    // after that point is lost, the log found is set aside, and the boot
+    // says so and puts it on the audit trail.
+    let accept_lost_log = args.iter().any(|a| a == "--accept-lost-log");
+    if accept_lost_log && paged_dir.is_none() {
+        eprintln!("[engram-server] --accept-lost-log takes a paged store's segments without their log: it needs --paged-dir");
+        exit(2);
+    }
+    // A directory whose log was kept apart is a paged store's, whether or not
+    // it has spilled yet: opened resident it would read an empty log beside
+    // the data and serve nothing of what the kept log holds.
+    if let Some(dir) = data_dir.as_ref().filter(|d| d.join(engram_log::WAL_DIR_MARKER).exists()) {
+        eprintln!(
+            "[engram-server] --data-dir was given a PAGED directory: {} keeps its write-ahead log apart ({}). \
+             Refusing to start. Use --paged-dir for this directory, with the --wal-dir it names.",
+            dir.display(),
+            engram_log::WAL_DIR_MARKER
+        );
+        exit(1);
+    }
     if let Some((dir, Ok(rd))) = data_dir.as_ref().map(|d| (d, std::fs::read_dir(d))) {
         let mut segs: Vec<String> = rd
             .filter_map(|e| e.ok())
@@ -404,13 +1654,52 @@ fn main() -> std::io::Result<()> {
                 segs[..shown].join(", "),
                 if segs.len() > shown { ", …" } else { "" }
             );
-            std::process::exit(1);
+            exit(1);
         }
     }
 
     let mut cfg = ServerConfig::from_env();
+    cfg.wal_dir = wal_dir.as_ref().map(|w| w.display().to_string());
+    // A measurement build — compiled with a switch asked for on its own
+    // command line, its statements unstoppable, say — serves only when this
+    // command line says it serves a measurement. Refused here, before the
+    // data directory is locked or anything is written; the boot asks again,
+    // under the configuration's profile, as an embedding's does (ledger
+    // L-1218).
+    cfg.measurement_build = args.iter().any(|a| a == "--measurement-build");
+    if let Err(e) =
+        engram_server::measurement_build_admitted(&engram_graph::measurement_build(), cfg.measurement_build, None)
+    {
+        eprintln!("[engram-server] {e}");
+        exit(2);
+    }
+    // Engine workers scale to the compute this process has: one for each CPU
+    // it may use — its affinity mask and its container's CPU quota, a
+    // cgroup's on Linux and a job object's CPU rate cap on Windows. A
+    // number that was given wins: `ENGRAM_SERVER_WORKERS`, and over it
+    // `--workers`.
+    let mut workers_from = "ENGRAM_SERVER_WORKERS";
+    if std::env::var_os("ENGRAM_SERVER_WORKERS").is_none() {
+        cfg.workers = engram_server::available_cpus();
+        workers_from = "one per CPU available to the process";
+    }
     if let Some(w) = num_of(["--workers", "--workers"]) {
         cfg.workers = w.max(1);
+        workers_from = "--workers";
+    }
+    eprintln!("[engram-server] engine workers: {} ({workers_from})", cfg.workers);
+    if let Some(n) = num_of(["--standby-workers", "--standby-workers"]) {
+        cfg.standby_workers = Some(n);
+    }
+    eprintln!(
+        "[engram-server] standby workers: {} (called past {} us of a turn while a session waits)",
+        cfg.standby_workers.unwrap_or(cfg.workers),
+        cfg.standby_after_us
+    );
+    // Before anything reads the width: the serving hint below and the
+    // executor the server installs both go through the one reader.
+    if let Some(w) = num_of(["--query-parallelism", "--query-parallelism"]) {
+        engram_server::set_query_parallelism(w);
     }
     // ── What this server ANSWERS about the knobs a benchmark compares it on ─
     //
@@ -442,15 +1731,34 @@ fn main() -> std::io::Result<()> {
         thread_cap: u32::try_from(engram_server::installed_query_parallelism()).ok(),
         workers: u32::try_from(cfg.workers).ok(),
     });
+    if let Some(n) = num_of(["--auth-threads", "--auth-threads"]) {
+        cfg.auth_threads = n;
+    }
+    if let Some(n) = num_of(["--auth-queue", "--auth-queue"]) {
+        cfg.auth_queue = n;
+    }
+    // `--auth-threads 0` is a weakened default the boot logs and puts on the
+    // audit record (`engram_server::auth_threads_weakened`), as it does for
+    // the setting reached any other way.
     if let Some(m) = num_of(["--max-connections", "--max-connections"]) {
         cfg.max_connections = m.max(1);
+    }
+    if let Some(n) = num_of(["--resident-graphs", "--resident-graphs"]) {
+        cfg.resident_graphs = n;
     }
     // ONE call, both arms, in library code a test can reach. This used to be
     // an if/else here in `main`, where nothing in the suite could see it: the
     // budget arithmetic had four tests and the decision that consumes it had
     // none, so a server could announce one budget and enforce another — which
     // it did, at SF10, for q7.
-    let (resolved, why) = engram_server::resolve_row_budget(num_of(["--row-budget", "--row-budget"]));
+    //
+    // A memory ceiling named below what the platform reports sizes the row
+    // budget, and the adjacency and statement-cache budgets `serve` derives,
+    // as well as the governor's ceiling below: the governor admits
+    // statements, and only a budget bounds one that is running (L-1550).
+    cfg.memory_max_mb = num_of(["--memory-max-mb", "--memory-max-mb"]);
+    let (resolved, why) =
+        engram_server::resolve_row_budget(num_of(["--row-budget", "--row-budget"]), cfg.memory_max_mb);
     cfg.row_budget = resolved;
     eprintln!("[engram-server] row budget: {why}");
 
@@ -458,19 +1766,31 @@ fn main() -> std::io::Result<()> {
     // above. The row budget bounds one statement's materialisation between
     // samples; this bounds the PROCESS over time, by measuring the resident
     // set rather than multiplying a row count by an assumed 96 bytes. Over the
-    // ceiling, new statements QUEUE — they are refused only after waiting the
-    // whole deadline, because a peak that drains should cost latency and not
-    // an error.
-    let (mem_ceiling, mem_why) =
-        engram_server::resolve_memory_max(num_of(["--memory-max-mb", "--memory-max-mb"]));
-    eprintln!("[engram-server] memory ceiling: {mem_why}");
-    engram_server::spawn_memory_governor(mem_ceiling, engram_server::memory_queue_wait_ms());
+    // ceiling, new statements are REFUSED AT ONCE, with a retry time, rather
+    // than queued: a statement waiting for memory waits on its worker, and
+    // every session pinned to that worker would wait behind it. The refusal
+    // is transient, so the client retries on its own thread while the worker
+    // goes on serving everyone else.
+    let (mem_ceiling, mem_why) = engram_server::resolve_memory_max(cfg.memory_max_mb);
+    // No ceiling by an explicit `0`, or a ceiling this process cannot read
+    // its memory to enforce (a platform other than Linux, Windows and macOS
+    // with no /proc/self/statm): either is a weakened default the boot logs
+    // and puts on the audit record (`engram_server::memory_ceiling_weakened`),
+    // and the production profile refuses either below. One call, in library
+    // code a test reaches with a reader that reads nothing.
+    engram_server::govern_memory(&mut cfg, mem_ceiling);
+    // Said once the governor has started, or found it cannot.
+    eprintln!("[engram-server] memory ceiling: {}", engram_server::memory_ceiling_said(&mem_why, &cfg));
+    if let Some(secs) = num_of(["--range-sidecar-every-secs", "--range-sidecar-every-secs"]) {
+        cfg.range_sidecar_every = (secs > 0).then(|| std::time::Duration::from_secs(secs as u64));
+    }
     if let Some(secs) = num_of(["--read-timeout-secs", "--read-timeout-secs"]) {
         // The read timeout reaps a socket that has SENT nothing — which is
         // exactly what a client waiting on a long analytic query looks like.
         // The default (300 s) silently killed every LSQB query past five
         // minutes: the client saw EOF mid-response ("failed to fill whole
-        // buffer") and nothing was logged server-side. 0 disables.
+        // buffer") and nothing was logged server-side. 0 disables: a weakened
+        // default the boot says and records (`connection_timeouts_weakened`).
         cfg.read_timeout = if secs == 0 {
             None
         } else {
@@ -483,48 +1803,258 @@ fn main() -> std::io::Result<()> {
     if let Some(n) = num_of(["--compact-after", "--compact-after"]) {
         cfg.compact_after_segments = n.max(2);
     }
-    // A weakened default is said out loud at boot (security plan §1.1). The
-    // permission itself is read where the sessions are built.
+    // The security configuration: the file's, or the secure defaults. Always
+    // set on the binary's path, so no network-facing server runs the
+    // embedding's permissive `None`.
+    let security = match value_of(["--config", "--config"]) {
+        Some(path) => match engram_server::config::SecurityConfig::load(std::path::Path::new(&path))
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[engram-server] {e}");
+                exit(2);
+            }
+        },
+        // With no file there is no [tls], and a bootstrap token would be
+        // refused over plaintext: none is minted (ledger L-944), and the boot
+        // says so below.
+        None => engram_server::auth::without_a_configuration_file(),
+    };
+    // Where the data lives, so unlock material beside it is refused.
+    let mut security = security;
+    security.data_dir = data_dir.clone().or_else(|| paged_dir.clone());
+    // A filesystem root is refused before it is locked: its keystore and its
+    // audit trail are kept beside it, and there is no beside.
+    if let Err(e) = security.check_data_dir() {
+        eprintln!("[engram-server] {e}");
+        exit(2);
+    }
+    // The trace-marker permission moved into the file (`[trace] marker`): a
+    // security setting is not read from the environment. Said, not silently
+    // dropped — ignoring it is the SAFE direction, but an operator who set it
+    // is owed the reason their traces stopped.
     if std::env::var_os("ENGRAM_TRACE_MARKER").is_some() {
         eprintln!(
-            "[engram-server] per-statement trace marker HONOURED (ENGRAM_TRACE_MARKER is set): any client may trace its own statements, at a traced statement's cost, into this log"
+            "[engram-server] ENGRAM_TRACE_MARKER is ignored: the trace-marker permission is \
+             `marker = true` under [trace] in the configuration file"
         );
     }
+    // The diagnostics the `ENGRAM_TRACE_*` variables once switched on write
+    // statements into this log, so under a configuration file they are the
+    // file's (`[diagnostics]`) and the variables are ignored — said, for the
+    // same reason as the marker's. With no file they still work, and are
+    // reported with the weakened defaults below.
+    for notice in security.adopt_diagnostic_variables(|v| std::env::var_os(v).is_some()) {
+        eprintln!("[engram-server] {notice}");
+    }
+    // A keystore backup, verified without starting a server: the keystore
+    // file given and the key table beside it, against the LIVE keys they must
+    // cover (remediation plan M21) — the configuration's [keys], or with
+    // none the keystore generated beside --data-dir — and opened with the
+    // live keys' unlock material.
+    if let Some(backup) = value_of(["--verify-keystore-backup", "--verify-keystore-backup"]) {
+        let backup = std::path::PathBuf::from(backup);
+        let keys = match (&security.keys, &security.data_dir) {
+            (Some(k), _) => k.clone(),
+            (None, Some(d)) => engram_server::at_rest::default_keys(d),
+            (None, None) => {
+                eprintln!(
+                    "[engram-server] the keystore backup did NOT verify: a backup is proven against the live \
+                     keys it must recover, and none are named — give --config with [keys], or --data-dir \
+                     DATA for the keystore generated beside it"
+                );
+                exit(1);
+            }
+        };
+        match engram_server::at_rest::verify_backup(&backup, &keys) {
+            Ok(r) => {
+                println!(
+                    "verified: {} live key(s) in {} realm(s) unwrap from {}{}; {} destroyed",
+                    r.live,
+                    r.realms,
+                    backup.display(),
+                    if r.remote > 0 {
+                        format!(", {} of them through OpenBao", r.remote)
+                    } else {
+                        String::new()
+                    },
+                    r.destroyed
+                );
+                // Only now, after every live key was found and recovered:
+                // the stamp is what silences the boot's reminder.
+                let stamp = engram_server::at_rest::backup_stamp(&keys.keystore);
+                if let Err(e) = std::fs::write(&stamp, engram_server::unix_ms().to_string()) {
+                    eprintln!(
+                        "[engram-server] could not record the verification at {}: {e}",
+                        stamp.display()
+                    );
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("[engram-server] the keystore backup did NOT verify: {e}");
+                exit(1);
+            }
+        }
+    }
+    // A split keystore is made by `keystore init`, never by a boot (H9).
+    // Refused here, before the data directory's lock and the listener, so the
+    // operator runs the ceremony and boots again without a stale lock.
+    if let Some(Err(e)) = security.keys.as_ref().map(engram_server::audit::no_split_keystore_at_boot) {
+        eprintln!("[engram-server] {e}");
+        exit(2);
+    }
+    // What the production profile refuses that the file's reading cannot
+    // see, held to the profile here, before the data directory is locked and
+    // the port bound, and refused as the profile refuses a setting of the
+    // file's: by name, with status 2. The boot holds a configuration made in
+    // code to each again. A production server with nowhere to keep its audit
+    // trail, found from the data directory as well as the file; the bounds
+    // on what one statement may take of the process (ledger L-759), which
+    // are this command line's — the row budget and the memory ceiling above;
+    // and no authentication threads (`--auth-threads 0`, ledger L-1373).
+    //
+    // And the realm share of the engine workers off: `--no-realm-worker-share`
+    // is the lever `realm_worker_share = false` a library sets by name, the
+    // arm the share is measured against (ledger L-1473). The boot says it as
+    // a weakened default, from its one list, so nothing is said of it here.
+    if args.iter().any(|a| a == "--no-realm-worker-share") {
+        cfg.realm_worker_share = false;
+    }
+    // Two more levers a library sets by name, with their switches here
+    // (ledger L-1686): audit aggregation off, the arm M28's counting is
+    // measured against, and the reserve-based share of the engine workers,
+    // under measurement (ledger L-1367). Each is said at boot from the one
+    // list. A reserve that keeps no worker for anyone, `0` or beside the
+    // share off, is refused under any profile, here as the boot refuses it.
+    if args.iter().any(|a| a == "--no-audit-aggregation") {
+        cfg.audit_aggregation = false;
+    }
+    if let Some(n) = num_of(["--realm-worker-reserve", "--realm-worker-reserve"]) {
+        cfg.realm_worker_reserve = Some(n);
+    }
+    if let Err(e) = engram_server::realm_worker_reserve_admitted(cfg.realm_worker_reserve, cfg.realm_worker_share) {
+        eprintln!("[engram-server] {e}");
+        exit(2);
+    }
+    if let Err(e) = engram_server::audit_trail_under_the_profile(&security)
+        .and_then(|()| engram_server::bounds_under_the_profile(&security, &cfg))
+        .and_then(|()| engram_server::auth_threads_under_the_profile(&security, cfg.auth_threads))
+        .and_then(|()| engram_server::realm_worker_share_under_the_profile(&security, cfg.realm_worker_share))
+        .and_then(|()| engram_server::audit_aggregation_under_the_profile(&security, cfg.audit_aggregation))
+        .and_then(|()| engram_server::realm_worker_reserve_under_the_profile(&security, cfg.realm_worker_reserve))
+    {
+        eprintln!("[engram-server] {e}");
+        exit(2);
+    }
+    // What bootstrapping needs, said where a token would have been minted.
+    if security.source.is_none() {
+        eprintln!("[engram-server] {}", engram_server::auth::NO_CONFIGURATION_FILE_NO_TOKEN);
+    }
+    let security = std::sync::Arc::new(security);
+    cfg.security = Some(std::sync::Arc::clone(&security));
     if args.iter().any(|a| a == "--no-tail-copyout") {
         cfg.tail_span_copyout = false;
         eprintln!(
-            "[engram-server] tail span copy-out OFF: span reads hold every tail \
-             shard latch for the whole merge, excluding writers (the A/B arm)"
+            "[engram-server] --no-tail-copyout: a span read holds every tail shard \
+             latch for the whole merge, which excludes every writer for its \
+             duration (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-lazy-stale-serve") {
         cfg.lazy_stale_serve = false;
         eprintln!(
-            "[engram-server] lazy stale serve OFF: a single-node reader repairs the whole change set rather than asking whether its own node moved (the A/B arm)"
+            "[engram-server] --no-lazy-stale-serve: a single-node reader that finds its adjacency table stale repairs the whole change set instead of asking whether its own node changed (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-writer-column-filter") {
+        cfg.writer_column_filter = false;
+        eprintln!(
+            "[engram-server] --no-writer-column-filter: a statement that writes reads every member of a label its MATCH walks instead of testing the members from the label's property columns first (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-rel-seed-table-ask") {
+        cfg.rel_seed_table_ask = false;
+        eprintln!(
+            "[engram-server] --no-rel-seed-table-ask: a statement that reads every relationship of named types reads the store's whole out side for them unless a table of the types happens to be held, instead of asking for that table (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-windowed-expansion") {
+        cfg.windowed_expansion = false;
+        eprintln!(
+            "[engram-server] --no-windowed-expansion: a fixed hop that reads only its adjacency pushes a frame for every entry of it before it completes one, instead of expanding an adjacency of more than 4,096 entries a window at a time (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-bind-at-the-breaker") {
+        cfg.bind_at_the_breaker = false;
+        eprintln!(
+            "[engram-server] --no-bind-at-the-breaker: a stage binds everything its start is read for at its seed, for every candidate, instead of binding what only its breaker and the stages after it read for the rows that reach the breaker"
+        );
+    }
+    if args.iter().any(|a| a == "--no-seed-filter-by-conjunct") {
+        cfg.seed_filter_by_conjunct = false;
+        eprintln!(
+            "[engram-server] --no-seed-filter-by-conjunct: a read's seed is filtered from its label's columns by every conjunct of its WHERE over the start or by none, instead of by the conjuncts the column evaluator takes (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-hop-from-relationships") {
+        cfg.hop_from_relationships = false;
+        eprintln!(
+            "[engram-server] --no-hop-from-relationships: a hop whose start has no label and no seek walks the labels its WHERE implies, or every node, instead of the relationships of its types where those are the smallest population (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-writer-clause-scan") {
+        cfg.writer_clause_scan = false;
+        eprintln!(
+            "[engram-server] --no-writer-clause-scan: a writing clause that joins a label to its rows by an equality tests the label from its columns once a row instead of reading it once for the clause (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-bound-end-seek") {
+        cfg.bound_end_seek = false;
+        eprintln!(
+            "[engram-server] --no-bound-end-seek: a hop whose one end its row binds, in a transaction that can write, walks every relationship of that node instead of reading the pairs of the nodes a seek names at its other end (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-undeclared-map-seek") {
+        cfg.undeclared_map_seek = false;
+        eprintln!(
+            "[engram-server] --no-undeclared-map-seek: a writing statement's start whose map has several keys, none of them declared, walks its label instead of seeking its first key's undeclared index (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--seal-wide-records-in-chunks") {
+        cfg.seal_wide_records_in_chunks = true;
+        eprintln!(
+            "[engram-server] --seal-wide-records-in-chunks: a node or relationship record wider than 16 KiB is sealed at rest in chunks as segment files are written, so a read of a few of its properties opens only the chunks that hold them"
+        );
+    }
+    if args.iter().any(|a| a == "--no-staged-conjuncts") {
+        cfg.staged_conjuncts = false;
+        eprintln!(
+            "[engram-server] --no-staged-conjuncts: a predicate judged from a label's property columns has every conjunct evaluated over every member instead of each later conjunct only over the members the earlier ones left (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-adj-change-filter") {
         cfg.adj_change_filter = false;
         eprintln!(
-            "[engram-server] adjacency change filter OFF: the per-node staleness question goes under the change log's lock (the A/B arm)"
+            "[engram-server] --no-adj-change-filter: the per-node staleness question is answered under the change log's lock instead of with one atomic load (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-single-node-stale-walk") {
         cfg.single_node_stale_walk = false;
         eprintln!(
-            "[engram-server] single-node stale walk OFF: a reader whose node moved repairs the table instead of walking its own span (the A/B arm)"
+            "[engram-server] --no-single-node-stale-walk: a reader whose node changed repairs the table instead of reading its own node from the store (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--single-flight-repair") {
         cfg.single_flight_repair = true;
         eprintln!(
-            "[engram-server] single-flight repair ON: readers queue on the build guard to repair once between them — MEASURED 40% SLOWER, kept as a control"
+            "[engram-server] --single-flight-repair: readers queue on the table's build guard so a stale table is repaired once between them, and wait on one lock instead of repairing in parallel (exists for comparison, not as a setting)"
         );
     }
     if args.iter().any(|a| a == "--no-subquery-end-gather") {
         cfg.subquery_end_gather = false;
         eprintln!(
-            "[engram-server] subquery end gather OFF: a label past the whole-label read ceiling falls to one projected record read per end, as before fix 121 (the A/B arm)"
+            "[engram-server] --no-subquery-end-gather: a subquery hop over a label past the whole-label read ceiling reads one projected record per end node (exists for comparison)"
         );
     }
     if let Some(n) = num_of(["--whole-label-read-max", "--whole-label-read-max"]) {
@@ -535,14 +2065,36 @@ fn main() -> std::io::Result<()> {
         cfg.match_start_chunk = Some(n);
         if n == 0 {
             eprintln!(
-                "[engram-server] match start chunking OFF: a writing statement binds every start candidate at once and filters its WHERE after collecting every row (the A/B arm)"
+                "[engram-server] --match-start-chunk 0: a writing statement binds every start candidate at once and tests its WHERE after collecting every row, which holds every candidate row in memory (exists for comparison)"
             );
         }
+    }
+    if let Some(mb) = num_of(["--max-message-mb", "--max-message-mb"]) {
+        // One value is stored up to a GiB (`engram_store::MAX_RECORD_BYTES`): a
+        // larger message could carry nothing more that a write would take.
+        if !(1..=1024).contains(&mb) {
+            eprintln!("[engram-server] --max-message-mb {mb}: the largest message a client may send is 1 to 1024 MiB");
+            exit(2);
+        }
+        cfg.max_message_bytes = mb << 20;
+        eprintln!(
+            "[engram-server] a client that has logged on may send a message of {mb} MiB (before its LOGON 64 KiB, as ever)"
+        );
+    }
+    if let Some(mb) = num_of(["--wide-column-mb", "--wide-column-mb"]) {
+        // 0 is a setting, not an absence: every column counts as wide.
+        cfg.wide_column_mb = Some(mb);
+        eprintln!("[engram-server] a page reads a property for its rows alone past a column of {mb} MiB (0 = every column)");
+    }
+    if let Some(n) = num_of(["--prop-column-round-members", "--prop-column-round-members"]) {
+        // 0 is a setting, not an absence: one wait, then the walk.
+        cfg.prop_column_round_members = Some(n);
+        eprintln!("[engram-server] a read of a cached property column waits a round more for every {n} of its members (0 = one wait)");
     }
     if args.iter().any(|a| a == "--no-split-maintenance") {
         cfg.split_maintenance = false;
         eprintln!(
-            "[engram-server] split maintenance OFF: the derived refresh runs at the tail of the storage thread's loop and cannot start until a spill or compaction returns — the arm in which refresh_runs froze at 20 through a 70 s window on a 99-segment paged store (the A/B arm)"
+            "[engram-server] --no-split-maintenance: the derived refresh runs at the tail of the storage thread's loop and cannot start until a spill or a compaction returns (exists for comparison)"
         );
     }
     if let Some(n) = args
@@ -554,112 +2106,253 @@ fn main() -> std::io::Result<()> {
         cfg.range_fold_at = n;
         eprintln!("[engram-server] range-index fold threshold: {n} (0 = built-in 4096)");
     }
+    if let Some(addr) = args
+        .iter()
+        .position(|a| a == "--metrics-addr")
+        .and_then(|i| args.get(i + 1))
+    {
+        // Held to the plaintext rule here, before the data directory is
+        // locked; the boot holds it to the rule again and reports what it
+        // allows.
+        if let Err(e) = engram_server::metrics_weakened(addr, Some(&*security)) {
+            eprintln!("[engram-server] {e}");
+            exit(2);
+        }
+        cfg.metrics_addr = Some(addr.clone());
+    }
+    // Every `--embed-provider SPEC`: built now, so one that cannot be used
+    // refuses the boot rather than failing the first query that asks.
+    for (i, a) in args.iter().enumerate() {
+        if a != "--embed-provider" {
+            continue;
+        }
+        let Some(spec) = args.get(i + 1) else {
+            eprintln!("[engram-server] --embed-provider needs a SPEC");
+            exit(2);
+        };
+        match engram_server::embed::provider_from_spec(spec) {
+            Ok((name, p)) => {
+                eprintln!("[engram-server] embedding provider `{name}` configured");
+                cfg.embedders.push((name, std::sync::Arc::new(p)));
+            }
+            Err(e) => {
+                eprintln!("[engram-server] --embed-provider: {e}");
+                exit(2);
+            }
+        }
+    }
+    if let Some(n) = args
+        .iter()
+        .position(|a| a == "--term-cache-max")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        cfg.term_cache_max = n;
+        eprintln!("[engram-server] fulltext term indexes held: {n} (0 = every one a graph declares)");
+    }
+    if let Some(n) = args
+        .iter()
+        .position(|a| a == "--statement-cache")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        cfg.statement_cache = n;
+        eprintln!(
+            "[engram-server] statement cache: {n} parsed statements per tenant on each engine worker (0 = off)"
+        );
+    }
+    if let Some(mode) = args
+        .iter()
+        .position(|a| a == "--statement-growth-report")
+        .and_then(|i| args.get(i + 1))
+    {
+        (cfg.statement_growth_report, cfg.statement_growth_exact) = match mode.as_str() {
+            "gated" => (true, false),
+            "exact" => (true, true),
+            "off" => (false, false),
+            other => {
+                eprintln!("[engram-server] --statement-growth-report takes gated, exact or off, not `{other}`");
+                exit(2);
+            }
+        };
+        eprintln!("[engram-server] statement growth report: {mode}");
+    }
+    cfg.parallel_group_fold = on_unless_refused(
+        &args,
+        "--parallel-group-fold",
+        "--no-parallel-group-fold",
+        cfg.parallel_group_fold,
+    );
+    if !cfg.parallel_group_fold {
+        eprintln!(
+            "[engram-server] --no-parallel-group-fold: every columnar group-by folds on one thread"
+        );
+    }
+    cfg.planner_statistics = on_unless_refused(
+        &args,
+        "--planner-statistics",
+        "--no-planner-statistics",
+        cfg.planner_statistics,
+    );
+    if !cfg.planner_statistics {
+        eprintln!(
+            "[engram-server] --no-planner-statistics: inline property maps are priced as point lookups"
+        );
+    }
+    if args.iter().any(|a| a == "--no-deferred-members-fold") {
+        cfg.deferred_members_fold = false;
+        eprintln!(
+            "[engram-server] --no-deferred-members-fold: a reader's membership catch-up folds its overlay into a new base on the query thread, a copy of every id of the label (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-deferred-range-fold") {
+        cfg.deferred_range_fold = false;
+        eprintln!(
+            "[engram-server] --no-deferred-range-fold: a reader's range-index catch-up folds its overlay into a new base on the query thread, one pass over every entry of the index (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--index-build-thread") {
+        cfg.index_build_thread = true;
+        eprintln!(
+            "[engram-server] --index-build-thread: a thread of the server's builds the undeclared indexes statements seek, and goes on where the statement is stopped"
+        );
+    }
+    if args.iter().any(|a| a == "--gathers-in-turn") {
+        cfg.gathers_in_turn = true;
+        eprintln!(
+            "[engram-server] --gathers-in-turn: a statement waits for another's reading of a column no cache holds, and for room beside the readings in flight, half the workers at most"
+        );
+    }
+    if args.iter().any(|a| a == "--no-adjacency-build-thread") {
+        cfg.adjacency_build_thread = false;
+        eprintln!(
+            "[engram-server] --no-adjacency-build-thread: a reader builds an adjacency table on its query thread and other readers wait for it (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-range-fold-thread") {
+        cfg.range_fold_thread = false;
+        eprintln!(
+            "[engram-server] --no-range-fold-thread: the maintenance refresh takes a range-index fold one step a pass (exists for comparison)"
+        );
+    }
     if args.iter().any(|a| a == "--no-deferred-reader-fold") {
         cfg.deferred_reader_fold = false;
         eprintln!(
-            "[engram-server] reader folds ON: a reader's adjacency repair folds its overlay into a fresh base on the query thread, once per stale table per multi-node statement (the A/B arm)"
+            "[engram-server] --no-deferred-reader-fold: a reader's adjacency repair folds its overlay into a new base on the query thread, one pass over every row of the table (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-unmetered-members-catch-up") {
         cfg.members_unmetered_catch_up = false;
         eprintln!(
-            "[engram-server] membership catch-ups METERED: a covered catch-up over the membership half of the row budget is deferred, and a deferred label rebuilds once its log overflows (the A/B arm)"
+            "[engram-server] --no-unmetered-members-catch-up: a membership catch-up the label's log covers is charged against the refresh pass's row budget and deferred when it does not fit, and a label deferred until its log overflows is rebuilt whole (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-catch-up-allowance") {
+        cfg.catch_up_allowance = false;
+        eprintln!(
+            "[engram-server] --no-catch-up-allowance: while graphs of more than one realm are held, each realm's refresh pass takes every catch-up its labels' logs cover, and a realm of many namespaces holds a maintenance thread for all of them (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-adjacency-takes-unneeded-membership-half") {
+        cfg.adjacency_takes_unneeded_membership_half = false;
+        eprintln!(
+            "[engram-server] --no-adjacency-takes-unneeded-membership-half: the refresh pass's adjacency repairs take half of a graph's rows even when no membership snapshot needs the other half, which then goes unspent (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-cheap-repair-pricing") {
         cfg.cheap_repair_pricing = false;
         eprintln!(
-            "[engram-server] cheap repair pricing OFF: every stale table's repair is priced by walking its whole change set under the writers' lock, once per table — the arm behind fix 76's 320 -> 920 ms median (the A/B arm)"
+            "[engram-server] --no-cheap-repair-pricing: the maintenance refresh prices each stale table's repair by walking its whole change set under the writers' lock, once per table (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--amortised-reader-repair") {
         cfg.amortised_reader_repair = true;
         eprintln!(
-            "[engram-server] amortised reader repair ON: a single-node reader repairs up to the change log's capacity instead of declining at 8,192 rows and walking its own span (the A/B arm for the SF10 write-path collapse)"
+            "[engram-server] --amortised-reader-repair: a single-node reader repairs a stale table up to the change log's capacity instead of declining at 8,192 rows and reading its own node from the store (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-bounded-derived-repair") {
         cfg.bounded_derived_repair = false;
         eprintln!(
-            "[engram-server] bounded derived repair OFF: the maintenance pass races for its row budget first-come-first-served and takes ONE UNBOUNDED repair — the arm that produced 109 refreshes totalling 82.7 s, the longest 9.9 s, on a 400 s sweep (the A/B arm)"
+            "[engram-server] --no-bounded-derived-repair: the maintenance refresh hands out its row budget first come, first served and takes one repair whole however large (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-hop-membership-contains") {
         cfg.hop_membership_contains = false;
         eprintln!(
-            "[engram-server] hop membership contains OFF: a hop's label filter materialises the whole label per published snapshot, then binary-searches it (the A/B arm)"
+            "[engram-server] --no-hop-membership-contains: a hop's label filter materialises the whole label per published snapshot, then binary-searches it (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-hop-count-memo") {
         cfg.hop_count_memo = false;
         eprintln!(
-            "[engram-server] hop-count memo OFF: every labelled cardinality estimate walks the smaller label again — 2M nodes for (:Comment) at SF1, ~16 walks per LSQB q2 statement (the A/B arm)"
+            "[engram-server] --no-hop-count-memo: every labelled cardinality estimate walks the smaller label again (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-agg-topk") {
         cfg.agg_topk_before_project = false;
         eprintln!(
-            "[engram-server] aggregate top-k-before-projection OFF: an ORDER BY + LIMIT over groups projects EVERY group, then truncates (the A/B arm)"
+            "[engram-server] --no-agg-topk: an ORDER BY + LIMIT over groups projects every group, then truncates (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-const-projection-fold") {
         cfg.const_projection_fold = false;
         eprintln!(
-            "[engram-server] constant-projection-over-count OFF: `MATCH … RETURN <constants> [LIMIT]` enumerates the pattern as written (the A/B arm)"
+            "[engram-server] --no-const-projection-fold: `MATCH … RETURN <constants> [LIMIT]` enumerates the pattern as written (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-directed-bound-probe") {
         cfg.directed_bound_probe = false;
         eprintln!(
-            "[engram-server] directed bound-side probe OFF: a directed fold close reads the level var row, a different CSR line every call (the A/B arm)"
+            "[engram-server] --no-directed-bound-probe: a directed fold close reads the row of the node being enumerated, a different row every call (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-adj-snap-memo") {
         cfg.adj_snap_memo = false;
         eprintln!(
-            "[engram-server] adjacency snapshot memo OFF: every probe rebuilds its (tag, types) map key — a heap allocation for a typed hop — and walks the table map, once per row (the A/B arm)"
+            "[engram-server] --no-adj-snap-memo: every adjacency probe rebuilds its (tag, types) map key — a heap allocation for a typed hop — and walks the table map, once per row (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-count-fold") {
         cfg.count_fold = false;
         eprintln!(
-            "[engram-server] count fold OFF: a count(*) over a chain expands every hop instead of folding its unmaterialised suffix into a weight (the A/B arm — the first time this mechanism can be run both ways on one binary)"
+            "[engram-server] --no-count-fold: a count(*) over a chain expands every hop instead of folding its unmaterialised suffix into a weight (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-count-fold-memo") {
         cfg.count_fold_memo = false;
         eprintln!(
-            "[engram-server] count fold memo OFF: a var's level is recomputed per visit even when it is a pure function of the node id (the A/B arm)"
+            "[engram-server] --no-count-fold-memo: a var's level is recomputed per visit even when it is a pure function of the node id (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-fold-child-order") {
         cfg.fold_child_order = false;
         eprintln!(
-            "[engram-server] fold child order OFF: a var's folded children run in pattern order rather than semijoin-first, as before fix 120 (the A/B arm)"
+            "[engram-server] --no-fold-child-order: a var's folded children run in pattern order rather than semijoin-first (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-count-only-reorder") {
         cfg.count_only_reorder = false;
         eprintln!(
-            "[engram-server] count-only reorder OFF: a count(*) pattern's hops run in the order written, as before v55 (the A/B arm)"
+            "[engram-server] --no-count-only-reorder: a count(*) pattern's hops run in the order written (exists for comparison)"
         );
     }
     if let Some(n) = num_of(["--fold-hoist-after", "--fold-hoist-after"]) {
         cfg.fold_hoist_after = n;
         eprintln!(
-            "[engram-server] fold hoist after {n} probe(s): a close's bound row is read only once a binding has been probed that many times through the table (fix 84)"
+            "[engram-server] fold hoist after {n} probe(s): a close's bound row is hoisted once a binding has answered that many probes through the table (0 = on the first probe)"
         );
     }
     if args.iter().any(|a| a == "--no-fold-hoisted-close") {
         cfg.fold_hoisted_close = false;
         eprintln!(
-            "[engram-server] hoisted close OFF: every fold close probes the adjacency table through edges_to_peer_slim, as before fix 84 (the A/B arm)"
+            "[engram-server] --no-fold-hoisted-close: every fold close probes the adjacency table instead of a copy of the bound node's row (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-fold-symmetry-breaking") {
         cfg.fold_symmetry_breaking = false;
         eprintln!(
-            "[engram-server] fold symmetry breaking OFF: a count fold enumerates every order of a symmetric var set and multiplies nothing, as before fix 90 (the A/B arm)"
+            "[engram-server] --no-fold-symmetry-breaking: a count fold enumerates every order of an interchangeable var set and multiplies nothing (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-rel-predicate-pushdown") {
@@ -674,19 +2367,55 @@ fn main() -> std::io::Result<()> {
     if args.iter().any(|a| a == "--no-prefix-streaming") {
         cfg.prefix_streaming = false;
         eprintln!(
-            "[engram-server] prefix streaming OFF: a statement the pipeline refuses as a whole runs every clause on the materialising loop (the A/B arm)"
+            "[engram-server] --no-prefix-streaming: a statement the streaming pipeline refuses as a whole runs every clause on the materialising loop (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-exists-semi-seek") {
+        cfg.exists_semi_seek = false;
+        eprintln!(
+            "[engram-server] --no-exists-semi-seek: a correlated EXISTS on a clause WHERE's AND spine runs the general matcher a row (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-ordered-range-seek") {
+        cfg.ordered_range_seek = false;
+        eprintln!(
+            "[engram-server] --no-ordered-range-seek: a range on a declared key with an integer or a float bound is judged row by row over the label (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-range-bound-window") {
+        cfg.range_bound_window = false;
+        eprintln!(
+            "[engram-server] --no-range-bound-window: each bound of a key bounded two or more times is probed alone (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-sought-rows-from-columns") {
+        cfg.sought_rows_from_columns = false;
+        eprintln!(
+            "[engram-server] --no-sought-rows-from-columns: a record is read for each id a seek finds (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-block-returns") {
+        cfg.block_returns = false;
+        eprintln!(
+            "[engram-server] --no-block-returns: the block cache keeps no sampled record of the blocks it lets go of and reads again"
         );
     }
     if args.iter().any(|a| a == "--no-prop-column-epoch-currency") {
         cfg.prop_column_epoch_currency = false;
         eprintln!(
-            "[engram-server] property column epoch currency OFF: any commit retires every cached column, as before fix 124 (the A/B arm — first reachable from the server in fix 91)"
+            "[engram-server] --no-prop-column-epoch-currency: any commit retires every cached property column (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--prop-column-restamp") {
         cfg.prop_column_restamp = true;
         eprintln!(
-            "[engram-server] property column re-stamp ON (fix 93 / O4): a commit that touched neither a column's label nor its property advances its stamp instead of retiring it"
+            "[engram-server] --prop-column-restamp: a commit that touched neither a cached property column's label nor its property advances that column's stamp instead of retiring it"
+        );
+    }
+    if args.iter().any(|a| a == "--no-prop-column-fold") {
+        cfg.prop_column_fold = false;
+        eprintln!(
+            "[engram-server] --no-prop-column-fold: a commit that touched a cached property column's label or property retires the column (exists for comparison)"
         );
     }
     if let Some(mb) = num_of(["--prop-column-budget-mb", "--prop-column-budget-mb"]) {
@@ -694,10 +2423,15 @@ fn main() -> std::io::Result<()> {
         cfg.prop_column_budget_mb = Some(mb);
         eprintln!("[engram-server] property column cache budget: {mb} MiB (0 = off)");
     }
+    if let Some(ms) = num_of(["--walk-note-age-ms", "--walk-note-age-ms"]) {
+        // 0 is a setting, not an absence: no note is kept.
+        cfg.walk_note_age_ms = Some(ms as u64);
+        eprintln!("[engram-server] walk note age: {ms} ms (0 = no note kept)");
+    }
     if args.iter().any(|a| a == "--no-order-peak-search") {
         cfg.order_peak_search = false;
         eprintln!(
-            "[engram-server] ordering peak search OFF: the count-only reorder keeps its greedy, which scores the immediate step (the A/B arm)"
+            "[engram-server] --no-order-peak-search: the count-only reorder keeps its greedy order, which scores only the immediate step (exists for comparison)"
         );
     }
     if let Some(n) = num_of(["--members-bitmap-after", "--members-bitmap-after"]) {
@@ -719,46 +2453,120 @@ fn main() -> std::io::Result<()> {
     if args.iter().any(|a| a == "--no-algo-parallel") {
         cfg.algo_parallel = false;
         eprintln!(
-            "[engram-server] algorithm parallelism OFF: every fixpoint runs on the calling thread (the A/B arm; the answers are bit-identical either way)"
+            "[engram-server] --no-algo-parallel: every graph algorithm runs its fixpoint on the calling thread; the scores are bit-identical either way (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-trigram-indexes") {
         cfg.trigram_indexes = false;
         eprintln!(
-            "[engram-server] trigram indexes OFF: `=~`, CONTAINS, STARTS WITH and ENDS WITH scan their label (the A/B arm for the text seek)"
+            "[engram-server] --no-trigram-indexes: `=~`, CONTAINS, STARTS WITH and ENDS WITH scan their label instead of seeking a declared trigram index (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-bm25") {
         cfg.bm25_scoring = false;
         eprintln!(
-            "[engram-server] BM25 term index OFF: a fulltext query is scored the same way by a scan (the A/B arm for the index, not for the scoring)"
+            "[engram-server] --no-bm25: a BM25 fulltext index is answered by a scan that computes the same scores, not by its term index (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-bm25-by-default") {
         cfg.bm25_by_default = false;
         eprintln!(
-            "[engram-server] new fulltext indexes will be stamped `tf`: existing indexes keep whatever their catalogue row says"
+            "[engram-server] --no-bm25-by-default: a newly created fulltext index is stamped for term-frequency scoring; existing indexes keep the scoring in their catalogue row"
         );
     }
     if args.iter().any(|a| a == "--no-property-seek") {
         cfg.property_seek = false;
         eprintln!(
-            "[engram-server] property seek OFF: an anchored MATCH scans its label instead of seeking a range index (the A/B arm for index-churn interference)"
+            "[engram-server] --no-property-seek: an anchored MATCH scans its label instead of seeking a property range index (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-label-scoped-indexes") {
         cfg.label_scoped_indexes = false;
         eprintln!(
-            "[engram-server] label-scoped indexes OFF: a property index covers the whole partition (the A/B arm)"
+            "[engram-server] --no-label-scoped-indexes: a property index covers the whole partition rather than the label it is declared on (exists for comparison)"
         );
     }
-    if args.iter().any(|a| a == "--precision-locking") {
-        cfg.precision_locking = true;
+    cfg.precision_locking = on_unless_refused(
+        &args,
+        "--precision-locking",
+        "--no-precision-locking",
+        cfg.precision_locking,
+    );
+    if !cfg.precision_locking {
         eprintln!(
-            "[engram-server] precision locking ON: phantoms are closed, and \
-             statements that would previously have committed over one now abort \
-             and retry"
+            "[engram-server] --no-precision-locking: isolation is read committed \
+             with read-set validation; a phantom is not detected"
         );
+    }
+    if args.iter().any(|a| a == "--no-background-compaction") {
+        cfg.background_compaction = false;
+        eprintln!(
+            "[engram-server] --no-background-compaction: a paged compaction runs on the \
+             maintenance thread, and nothing spills until it returns (exists for comparison)"
+        );
+    }
+    if let Some(n) = num_of(["--background-write-mb-per-sec", "--background-write-mb-per-sec"]) {
+        cfg.background_write_mb_per_sec = u32::try_from(n).unwrap_or(u32::MAX);
+        if n == 0 {
+            eprintln!(
+                "[engram-server] --background-write-mb-per-sec 0: a spilled segment, a compacted segment and the derived sidecar a compaction persists are written unpaced, at the volume's full rate"
+            );
+        }
+    }
+    if let Some(n) = num_of(["--background-sync-mb", "--background-sync-mb"]) {
+        cfg.background_sync_mb = u32::try_from(n).unwrap_or(u32::MAX);
+        if n == 0 {
+            eprintln!(
+                "[engram-server] --background-sync-mb 0: a compacted segment and a persisted sidecar are synced only at their end, and the WAL's sync can queue behind all of one"
+            );
+        }
+    }
+    // Backups of the paged store on a schedule (ledger L-2377). Refused
+    // here, with the other arguments, before anything is locked or bound: a
+    // period under a minute, none kept, a directory that is not absolute or
+    // lies inside the store's directory or beside its log, no paged store,
+    // or no authentication, whose administration the schedule runs under.
+    // `BACKUP STORE` refuses such a place at each backup, and a round would
+    // find it only once it ran. The boot asks the same again, and says the
+    // schedule it starts, with when its first round is due.
+    let backup_dir: Option<PathBuf> = value_of(["--backup-dir", "--backup-dir"]).map(PathBuf::from);
+    let backup_every = num_of(["--backup-every", "--backup-every"]);
+    let backup_keep = num_of(["--backup-keep", "--backup-keep"]);
+    let backup_reserve = num_of(["--backup-reserve-mb", "--backup-reserve-mb"]);
+    if backup_dir.is_none() && (backup_every.is_some() || backup_keep.is_some() || backup_reserve.is_some()) {
+        eprintln!(
+            "[engram-server] --backup-every, --backup-keep and --backup-reserve-mb shape the backup schedule --backup-dir starts: they need --backup-dir"
+        );
+        exit(2);
+    }
+    if let Some(dir) = backup_dir {
+        if let Some(n) = backup_every {
+            cfg.backup_every_secs = n as u64;
+        }
+        if let Some(n) = backup_keep {
+            cfg.backup_keep = u32::try_from(n).unwrap_or(u32::MAX);
+        }
+        if let Some(n) = backup_reserve {
+            cfg.backup_reserve_mb = Some(n as u64);
+        }
+        if let Err(e) = engram_server::backup_schedule_admitted(
+            Some(dir.as_path()),
+            cfg.backup_every_secs,
+            cfg.backup_keep,
+            paged_dir.as_deref(),
+            wal_dir.as_deref(),
+            Some(&*security),
+        ) {
+            eprintln!("[engram-server] {e}");
+            exit(2);
+        }
+        cfg.backup_dir = Some(dir);
+    }
+    if let Some(n) = num_of(["--compact-fold-percent", "--compact-fold-percent"]) {
+        cfg.compact_fold_percent = u32::try_from(n).unwrap_or(u32::MAX);
+        if n == 0 {
+            eprintln!("[engram-server] --compact-fold-percent 0: every paged compaction rewrites the whole store");
+        }
     }
     if let Some(n) = num_of(["--compact-every", "--compact-every"]) {
         // Every lever gets a flag the day it lands. `set_guard_put_put_exempt`
@@ -778,8 +2586,9 @@ fn main() -> std::io::Result<()> {
         // spare. Off, the next reader pays the rebuild instead.
         cfg.derived_refresh = false;
         eprintln!(
-            "[engram-server] derived refresh OFF: readers pay their own rebuild — \
-             this is the A/B baseline, not a production setting"
+            "[engram-server] --no-derived-refresh: the maintenance thread refreshes no \
+             derived structure; the next reader that needs one brings it up to date \
+             (exists for comparison, not for production)"
         );
     }
     if let Some(n) = num_of(["--refresh-after-writes", "--refresh-after-writes"]) {
@@ -800,16 +2609,34 @@ fn main() -> std::io::Result<()> {
         // held across a durable put once per N ids instead of once per id.
         cfg.id_reservation = n;
     }
+    if let Some(n) = args
+        .iter()
+        .position(|a| a == "--cdc-retain")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        cfg.cdc_retain = n;
+        eprintln!("[engram-server] change feed window: the last {n} commit-log entries stay in memory across a seal");
+    }
+    if let Some(n) = num_of(["--autocommit-retries", "--autocommit-retries"]) {
+        // A whole number, as every number here is: one past what the field
+        // holds is as many re-runs as it holds, not passed over.
+        cfg.autocommit_retries = u32::try_from(n).unwrap_or(u32::MAX);
+    }
     if args.iter().any(|a| a == "--keep-full-log") {
         // The in-memory commit log is retained for the process lifetime unless
         // the maintenance thread releases it at a seal. Keep it whole when a
-        // pull-style `Store::log_tail` consumer (CDC, replication) needs the
-        // history, since the server cannot know such a consumer's position.
+        // consumer of it needs history further back than the change feed's
+        // window (`--cdc-retain`) — the change feed's procedures, reading it
+        // through `Store::log_range_of` and `Store::log_range`, or a
+        // replication read (`Store::log_tail`) — since the server cannot know
+        // such a consumer's position.
         cfg.truncate_log_at_seal = false;
         eprintln!(
-            "[engram-server] in-memory commit log RETAINED in full: ~150 B per \
-             version, growing with the corpus — required only for a log_tail \
-             consumer"
+            "[engram-server] --keep-full-log: the whole in-memory commit log is \
+             retained, ~150 B per version and growing with the corpus; needed only \
+             by a change-feed (db.cdc.query) or replication consumer that reads \
+             further back than the last seal"
         );
     }
     if args.iter().any(|a| a == "--no-guard-exemption") {
@@ -821,24 +2648,25 @@ fn main() -> std::io::Result<()> {
         // off to see what it cost.
         cfg.guard_put_put_exempt = false;
         eprintln!(
-            "[engram-server] guard put-vs-put exemption OFF: two relationship \
-             writes touching one node abort each other — this is the A/B \
-             baseline, not a production setting"
+            "[engram-server] --no-guard-exemption: two relationship writes \
+             touching one node abort each other (exists for comparison, not for \
+             production)"
         );
     }
     if args.iter().any(|a| a == "--no-constraint-epoch-cache") {
         cfg.constraint_epoch_cache = false;
         eprintln!(
-            "[engram-server] constraint epoch cache OFF: every constrained \
-             write re-probes an always-absent KV key across every sealed \
-             segment — this is the A/B baseline, not a production setting"
+            "[engram-server] --no-constraint-epoch-cache: every constrained write \
+             re-probes the schema-epoch key, which is absent until the first \
+             constraint DDL, across every sealed segment (exists for comparison, \
+             not for production)"
         );
     }
     if args.iter().any(|a| a == "--no-group-commit") {
         cfg.group_commit = false;
         eprintln!(
-            "[engram-server] group commit OFF: one fsync per write — this is the \
-             A/B baseline, not a production setting"
+            "[engram-server] --no-group-commit: one fsync per write instead of one \
+             per batch of requests (exists for comparison, not for production)"
         );
     }
     if args.iter().any(|a| a == "--bulk-ingest") {
@@ -847,7 +2675,7 @@ fn main() -> std::io::Result<()> {
             // write; bulk writes never reach the log, so a WAL directory
             // served in bulk mode would replay to a partial database.
             eprintln!("[engram-server] --bulk-ingest cannot be combined with --data-dir.");
-            std::process::exit(1);
+            exit(1);
         }
         // The commit log is retained in memory for the process lifetime and
         // never truncated by the server; under a load it is ~150 B per
@@ -884,31 +2712,157 @@ fn main() -> std::io::Result<()> {
     // legitimately holds the data — which during a restart race is exactly when
     // it happens, and turns a clean refusal into an outage.
     //
-    // Held for the process lifetime. Bound to `_lock`, never `_`: `_` drops it
-    // immediately and locks nothing.
+    // Held until the process stops: handed to the serve, which releases it
+    // once the database it served has stopped and nothing that could write
+    // is running. Every refusal before that releases it as it exits
+    // (`refuse_unlocking`); a return or an unwind drops it.
     //
     // The paged dir is locked for the same reasons: two spillers write the
     // same `seg-<seq>.seg` names over each other's files.
-    let _lock = match data_dir.as_ref().or(paged_dir.as_ref()) {
+    let lock = match data_dir.as_ref().or(paged_dir.as_ref()) {
         Some(dir) => match engram_store::dirlock::DirLock::acquire(
             dir,
             &format!("pid {}", std::process::id()),
         ) {
-            Ok(l) => Some(l),
+            Ok(l) => {
+                // Taken over from a holder that died: the kernel had let go
+                // of its lock, which only a process's end does.
+                if let Some(prev) = l.replaced() {
+                    eprintln!(
+                        "[engram-server] NOTICE: the data directory's lock left by {prev} was taken over: that \
+                         process ended without letting go, and holds it no longer"
+                    );
+                }
+                Some(l)
+            }
             Err(e) => {
                 eprintln!("[engram-server] {e}");
-                std::process::exit(1);
+                exit(1);
             }
         },
         // No data directory means no durable state to protect.
         None => None,
     };
+    // A paged store's write-ahead log, placed before anything is served. A
+    // log directory apart from the segments is locked as they are: two
+    // databases logging into one directory would replay each other's
+    // records, and held, as the data directory's lock is, until the serve
+    // releases it. Then `place_wal` refuses an open that would leave the log
+    // behind or take another database's (see `engram_log::placement`). A
+    // refusal releases the locks first: `exit` runs no destructors.
+    let (wal_lock, paged_wal) = match paged_dir.as_ref() {
+        Some(dir) => {
+            let apart = wal_dir.as_ref().filter(|w| {
+                let _ = std::fs::create_dir_all(w);
+                match (std::fs::canonicalize(w), std::fs::canonicalize(dir)) {
+                    (Ok(a), Ok(b)) => a != b,
+                    _ => true,
+                }
+            });
+            let wal_lock = match apart {
+                Some(w) => match engram_store::dirlock::DirLock::acquire(w, &format!("pid {}", std::process::id())) {
+                    Ok(l) => {
+                        // Said as the data directory's is: a process ended
+                        // without letting its log directory go.
+                        if let Some(prev) = l.replaced() {
+                            eprintln!(
+                                "[engram-server] NOTICE: the log directory's lock left by {prev} was taken over: \
+                                 that process ended without letting go, and holds it no longer"
+                            );
+                        }
+                        Some(l)
+                    }
+                    Err(e) => {
+                        eprintln!("[engram-server] the log directory: {e}");
+                        refuse_unlocking(lock, None, 1);
+                    }
+                },
+                None => None,
+            };
+            match engram_log::place_wal(dir, wal_dir.as_deref()) {
+                Ok(p) => (wal_lock, Some(p)),
+                Err(e) => {
+                    eprintln!("[engram-server] {e}");
+                    refuse_unlocking(lock, wal_lock, 1);
+                }
+            }
+        }
+        None => (None, None),
+    };
 
     let listener = TcpListener::bind(&addr)?;
+    let local = listener.local_addr()?;
+    // Refused BEFORE anything is served: plaintext off loopback, unless the
+    // file allowed it.
+    if let Err(e) = security.check_bind(local) {
+        eprintln!("[engram-server] {e}");
+        refuse_unlocking(lock, wal_lock, 2);
+    }
+    // A stop by signal closes the audit trail first, so its last records are
+    // beaconed: installed before the trail opens, and before anything is
+    // served.
+    if let Err(e) = engram_server::stop_on_termination_signals() {
+        eprintln!(
+            "[engram-server] WARNING: termination signals cannot be caught ({e}): a stop by SIGTERM or \
+             SIGINT ends the process where it stands, and publishes no last audit beacon"
+        );
+    }
+    // `listening on` is said once the boot is done and the listener accepts
+    // (`engram_server::process::serve_until_stopped`, ledger L-1631), not
+    // here: a script that waits for the line takes the server to be ready,
+    // and a boot refused below must not have said it.
+    //
+    // The effective configuration, said at boot: where it came from, its
+    // profile and digest (security plan §1.1). Every default it weakens is
+    // said by the boot, from the one list its audit record carries
+    // (remediation plan M33): the configuration's own, and what the boot
+    // finds — the keys, the beacons, the row budget, the read timeout.
     eprintln!(
-        "[engram-server] listening on bolt://{}",
-        listener.local_addr()?
+        "[engram-server] configuration: {} (profile {}, digest {})",
+        security
+            .source
+            .as_ref()
+            .map_or("built-in secure defaults".to_string(), |p| p.display().to_string()),
+        security.profile.name(),
+        security.digest()
     );
+
+    // ENCRYPTION AT REST, decided before any store opens: the key ring must
+    // exist before the first value is replayed or written. A directory that
+    // was encrypted and is now asked to serve in plaintext is refused here.
+    let at_rest = match data_dir.as_ref().or(paged_dir.as_ref()) {
+        None => None,
+        Some(dir) => {
+            std::fs::create_dir_all(dir)?;
+            // With the log directory, whose filesystem unlock material is
+            // refused on as the data's is; a --data-dir directory's log,
+            // which is never checkpointed, as its own (ledger L-798).
+            let decided = if data_dir.is_some() {
+                engram_server::at_rest::prepare_resident(&security, dir)
+            } else {
+                engram_server::at_rest::prepare_with_log_dir(&security, dir, wal_dir.as_deref())
+            };
+            match decided {
+                Ok(d) => {
+                    for n in &d.notices {
+                        eprintln!("[engram-server] NOTICE: {n}");
+                    }
+                    if d.at_rest.is_some() && !d.held_plaintext {
+                        eprintln!(
+                            "[engram-server] encryption at rest: ON for {} — every value is sealed \
+                             in the WAL and in every segment file",
+                            dir.display()
+                        );
+                    }
+                    d.at_rest
+                }
+                Err(e) => {
+                    eprintln!("[engram-server] {e}");
+                    refuse_unlocking(lock, wal_lock, 2);
+                }
+            }
+        }
+    };
 
     if let Some(dir) = paged_dir {
         // `open_paged_dir` read_dirs the directory, so it must exist. The lock
@@ -925,11 +2879,24 @@ fn main() -> std::io::Result<()> {
         // resident `--data-dir` mode alone: capacity and durability were
         // two modes. `DIR/engram.wal` now fronts the tail: replayed on open,
         // appended and fsync'd before every acknowledgement, checkpointed
-        // behind every spill.
-        let wal = dir.join("engram.wal");
-        let (store, cache) = match Store::open_paged_dir_with_wal(&dir, paged_cache_mb << 20, &wal)
-        {
+        // behind every spill. With `--wal-dir` it is kept there instead,
+        // placed above.
+        let wal = paged_wal.clone().unwrap_or_else(|| dir.join(engram_log::WAL_FILE));
+        let (store, cache) = match Store::open_paged_dir_with_wal_opts(
+            &dir,
+            paged_cache_mb << 20,
+            &wal,
+            at_rest,
+            engram_store::PagedLogOpen { accept_lost_log },
+        ) {
             Ok(v) => v,
+            // Said whole, and nothing served: the log the segments stand on
+            // is not the one found (ledger L-2188).
+            Err(e @ (engram_store::OpenPagedWalError::LogNotTheSegments(_)
+            | engram_store::OpenPagedWalError::Point(_))) => {
+                eprintln!("[engram-server] REFUSED: {e}");
+                refuse_unlocking(lock, wal_lock, 1);
+            }
             Err(e) => panic!(
                 "cannot open the paged directory: {e}\n\
                      Refusing to start empty over a paged directory that was requested — \
@@ -937,13 +2904,61 @@ fn main() -> std::io::Result<()> {
                      failed open."
             ),
         };
+        match store.lost_log() {
+            Some(lost) => eprintln!(
+                "[engram-server] WARNING: --accept-lost-log: the segments of {} were taken ALONE. Every write \
+                 committed after commit time {} and not in a segment is LOST (the lost log held record {} on). {}",
+                dir.display(),
+                lost.point.segments_upto,
+                lost.point.anchor.first_seq,
+                match &lost.set_aside {
+                    Some(p) => format!(
+                        "The log found in its place ({} record(s) from record {}) is kept as {}.",
+                        lost.found_records,
+                        lost.found_first_seq,
+                        p.display()
+                    ),
+                    None => "No log was found in its place.".to_string(),
+                }
+            ),
+            None if accept_lost_log => eprintln!(
+                "[engram-server] --accept-lost-log was given and not needed: the log stands on the point the \
+                 segments were checkpointed at, and was taken whole. Start without it."
+            ),
+            None => {}
+        }
+        // The range-index files stamped above the clock the replay recovered,
+        // removed before anything is committed (ledger L-2225): the server's
+        // open is a writable one, and a later start must not adopt one over
+        // the commits this process stamps at or below it.
+        store.remove_index_files_ahead_of_its_clock();
+        // What the open did with the range-index sidecars it found (ledger
+        // L-2225): a file not loaded here is one no warm adopts or refuses.
+        let sidecars = store.index_sidecars_at_open();
+        if sidecars.found > 0 {
+            eprintln!("[engram-server] range-index sidecars at the open: {sidecars}");
+        }
+        // An opt-in is complete once the store has adopted what the directory
+        // held: only now is the one-way marker written (remediation plan M20).
+        if let Some(ar) = store.at_rest() {
+            if let Err(e) = engram_server::at_rest::complete_opt_in(&dir, ar) {
+                eprintln!("[engram-server] {e}");
+                // The store is closed before the lock goes: nothing writes
+                // under a released lock.
+                drop(store);
+                refuse_unlocking(lock, wal_lock, 2);
+            }
+        }
+        // What the open replayed, and what is on disk: an open that moved
+        // the clock past an earlier build's file seals what it replayed,
+        // which then is neither in the tail nor on disk (ledger L-1948).
         eprintln!(
             "[engram-server] paged: {} — cache {paged_cache_mb} MiB, {} segment(s) on disk; \
              durable: {} fronts the tail ({} version(s) replayed).",
             dir.display(),
-            store.segment_count(),
+            store.segment_count() - store.resident_segment_count(),
             wal.display(),
-            store.tail_versions()
+            store.records_replayed_at_open()
         );
         cfg.paged_dir = Some(dir);
         // Fix 85 (instrument): a statement's resident-set growth report names
@@ -951,11 +2966,7 @@ fn main() -> std::io::Result<()> {
         let probe_cache = std::sync::Arc::clone(&cache);
         engram_bolt::set_resident_cache_probe(Box::new(move || probe_cache.resident_bytes()));
         cfg.paged_spill_cache = Some(cache);
-        return engram_server::run_server_with_config(
-            listener,
-            move || (store, Realm(1), Namespace(1)),
-            cfg,
-        );
+        return serve(listener, move || (store, Realm(1), Namespace(1)), cfg, lock, wal_lock);
     }
 
     match data_dir {
@@ -963,16 +2974,26 @@ fn main() -> std::io::Result<()> {
             // The directory is already locked, above, before the bind.
             //
             let wal = dir.join("engram.wal");
+            let marked = dir.clone();
             eprintln!("[engram-server] durable: {}", wal.display());
-            // The store is built ON the engine thread (it is deliberately not
-            // `Send`), so the open — and any refusal — happens there. A refusal
-            // must take the process down rather than silently fall back to
-            // memory: "your data directory was unreadable so we started
-            // empty" is how a restore gets overwritten.
-            engram_server::run_server_with_config(
+            // The store is opened by the boot, so the open — and any refusal —
+            // happens there. A refusal must take the process down rather than
+            // silently fall back to memory: "your data directory was
+            // unreadable so we started empty" is how a restore gets
+            // overwritten. It unwinds through the serve, which drops the lock.
+            serve(
                 listener,
-                move || match Store::open_wal(&wal) {
-                    Ok(s) => (s, Realm(1), Namespace(1)),
+                move || match Store::open_wal_with(&wal, at_rest) {
+                    Ok(s) => {
+                        // An opt-in is complete once the store has adopted what
+                        // the directory held: only now is the marker written.
+                        if let Some(ar) = s.at_rest() {
+                            if let Err(e) = engram_server::at_rest::complete_opt_in(&marked, ar) {
+                                panic!("cannot finish opting {} in to encryption at rest: {e}", marked.display());
+                            }
+                        }
+                        (s, Realm(1), Namespace(1))
+                    }
                     Err(e) => panic!(
                         "cannot open the data directory: {e}\n\
                          Refusing to start in-memory over a data directory that was requested — \
@@ -981,6 +3002,8 @@ fn main() -> std::io::Result<()> {
                     ),
                 },
                 cfg,
+                lock,
+                wal_lock,
             )
         }
         None => {
@@ -988,11 +3011,7 @@ fn main() -> std::io::Result<()> {
                 "[engram-server] WARNING: in-memory only — a restart LOSES ALL DATA. \
                  Pass --data-dir DIR for durability."
             );
-            engram_server::run_server_with_config(
-                listener,
-                || (Store::new(), Realm(1), Namespace(1)),
-                cfg,
-            )
+            serve(listener, || (Store::new(), Realm(1), Namespace(1)), cfg, lock, wal_lock)
         }
     }
 }

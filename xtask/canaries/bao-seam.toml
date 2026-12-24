@@ -1,0 +1,103 @@
+# The gates of engram-bao's `BaoSeam` subsystem, the OpenBao custodian: an
+# unreachable or refusing OpenBao is unavailable and never a destroyed key, a
+# wrapping moved to another key identity does not unwrap, trust in OpenBao is
+# configured and never assumed, and a certificate's private key never leaves
+# the process. None is one of the plan's twelve gates, so each entry names D3.
+# The tests run against the mock OpenBao in crates/engram-bao/tests/support.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-refused-decrypt-reads-as-a-destroyed-key"
+gate = "D3"
+what = "OpenBao's refusal of a decrypt, a 403, is taken for a destroyed key, so a customer who revokes its key for an hour finds its tenant shredded"
+file = "crates/engram-bao/src/transit.rs"
+old = '''
+                Some(json!({ "ciphertext": ct, "associated_data": Self::binding(id) })),
+            )
+            .map_err(key_error)?;
+'''
+new = '''
+                Some(json!({ "ciphertext": ct, "associated_data": Self::binding(id) })),
+            )
+            .map_err(|e| if matches!(e, BaoError::Denied(_)) { KeyError::Destroyed(id) } else { key_error(e) })?;
+'''
+
+[[canary.must_fail]]
+package = "engram-bao"
+test = "openbao"
+fn = "an_unreachable_or_refusing_openbao_is_unavailable_never_a_destroyed_key"
+expect = "a 403: unavailable"
+
+[[canary]]
+name = "d3-a-transit-wrapping-carries-no-binding"
+gate = "D3"
+what = "a key is wrapped and unwrapped by Transit without its identity as associated data, so realm 8's row holding realm 7's wrapped key unwraps as realm 8's"
+file = "crates/engram-bao/src/transit.rs"
+old = '''
+                Some(json!({ "plaintext": plaintext.as_str(), "associated_data": Self::binding(id) })),
+'''
+new = '''
+                Some(json!({ "plaintext": plaintext.as_str() })),
+'''
+
+[[canary.edit]]
+file = "crates/engram-bao/src/transit.rs"
+old = '''
+                Some(json!({ "ciphertext": ct, "associated_data": Self::binding(id) })),
+'''
+new = '''
+                Some(json!({ "ciphertext": ct })),
+'''
+
+# Both of its calls are gone, so the function is allowed to be dead, and the
+# change builds under CI's `-D warnings`.
+[[canary.edit]]
+file = "crates/engram-bao/src/transit.rs"
+old = '''
+    fn binding(id: KeyId) -> String {
+'''
+new = '''
+    #[allow(dead_code)]
+    fn binding(id: KeyId) -> String {
+'''
+
+[[canary.must_fail]]
+package = "engram-bao"
+test = "openbao"
+fn = "transit_wraps_a_tenant_key_bound_to_its_identity"
+
+[[canary]]
+name = "d3-plain-http-to-openbao-is-taken-off-loopback"
+gate = "D3"
+what = "the client takes a plain http address off loopback, so the key manager's tokens and every wrapped key cross the network in the clear"
+file = "crates/engram-bao/src/client.rs"
+old = '''
+        if !https && !loopback_http(&base) {
+'''
+new = '''
+        if !https && !loopback_http(&base) && base.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-bao"
+test = "openbao"
+fn = "trust_in_openbao_is_configured_never_assumed"
+expect = "http://10.0.0.1:8200"
+
+[[canary]]
+name = "d3-a-certificate-is-issued-by-openbao"
+gate = "D3"
+what = "a certificate is asked of pki/issue instead of pki/sign with a request for a key made here, so OpenBao generates the private key and sends it back over the wire"
+file = "crates/engram-bao/src/pki.rs"
+old = '''
+    let v = client.request("POST", &format!("{}/sign/{}", req.mount, req.role), Some(body))?;
+'''
+new = '''
+    let v = client.request("POST", &format!("{}/issue/{}", req.mount, req.role), Some(body))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-bao"
+test = "openbao"
+fn = "a_certificate_is_signed_for_a_key_that_never_leaves_the_process"

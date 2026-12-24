@@ -54,6 +54,38 @@ pub enum PackError {
     /// A value that cannot be REPRESENTED on the wire (should be unreachable
     /// from the engine's own values; kept for the encoder's totality).
     Unrepresentable(String),
+    /// A structure a client sent where only a value may be: a node,
+    /// relationship or path — an entity whose id, labels and endpoints the
+    /// client chose — or a structure with no value mapping at all. See
+    /// [`decode_client_value`]. The message around it was read whole, so the
+    /// stream is intact and a server answers it as a failed request.
+    NotAParameter {
+        /// The structure's tag.
+        tag: u8,
+    },
+    /// A temporal structure with a field no calendar or clock has: a DATE
+    /// past the years a date has, an offset past 18:00, a zone id that
+    /// names no zone (ledger L-2271). The message around it was read whole,
+    /// so the stream is intact and a server answers it as a failed request,
+    /// with the code the same value gets when its constructor refuses it.
+    OutOfBounds {
+        /// The structure's tag.
+        tag: u8,
+        /// The field, by Bolt's name for it.
+        field: &'static str,
+        /// What it is, and what it may be.
+        detail: String,
+    },
+    /// More values than the decoder was allowed to build
+    /// ([`Decoder::with_value_cap`]). Refused as the next value is reached,
+    /// before it is built. The message around it was read whole, so the
+    /// stream is intact.
+    TooManyValues {
+        /// The cap.
+        limit: usize,
+        /// Offset of the first value past it.
+        at: usize,
+    },
 }
 
 impl std::fmt::Display for PackError {
@@ -71,6 +103,29 @@ impl std::fmt::Display for PackError {
             }
             PackError::BadUtf8 { at } => write!(f, "invalid UTF-8 at byte {at}"),
             PackError::Unrepresentable(d) => write!(f, "unrepresentable on the wire: {d}"),
+            PackError::NotAParameter { tag } if ENTITY_TAGS.contains(tag) => write!(
+                f,
+                "a node, relationship or path cannot be passed as a parameter (structure \
+                 0x{tag:02X}); name an entity by its elementId() instead"
+            ),
+            PackError::NotAParameter { tag } => write!(
+                f,
+                "structure 0x{tag:02X} has no value here and cannot be passed as a parameter"
+            ),
+            PackError::TooManyValues { limit, at } => {
+                write!(f, "more than {limit} values in one message, at byte {at}")
+            }
+            PackError::OutOfBounds { tag, field, detail } => {
+                let what = match *tag {
+                    SIG_DATE => "a Date",
+                    SIG_TIME => "a Time",
+                    SIG_LOCAL_TIME => "a LocalTime",
+                    SIG_LOCAL_DATETIME => "a LocalDateTime",
+                    SIG_DURATION => "a Duration",
+                    _ => "a DateTime",
+                };
+                write!(f, "{what} (structure 0x{tag:02X}) is out of a temporal's bounds: its `{field}` {detail}")
+            }
         }
     }
 }
@@ -108,9 +163,8 @@ pub const SIG_POINT_3D: u8 = 0x59;
 /// `Vector` (Bolt 6.0): `(type_marker, data)` — a homogeneous numeric vector
 /// whose elements are packed big-endian in `data` at the width `type_marker`
 /// names (`C8`/`C9`/`CA`/`CB` int8..int64, `C6` float32, `C1` float64; the
-/// marker is not repeated in `data`). Decoded into a plain list of numbers:
-/// the engine has no vector-typed VALUE, and a list is what every vector
-/// function and index here already consumes.
+/// marker is not repeated in `data`). Decoded into a VECTOR value of that
+/// coordinate type, and a VECTOR is sent back as one to a 6.0 peer.
 pub const SIG_VECTOR: u8 = 0x56;
 /// `UnsupportedType` (Bolt 6.0): `(name, minimum_protocol_major,
 /// minimum_protocol_minor, extra{message})` — what a server sends in place
@@ -118,6 +172,24 @@ pub const SIG_VECTOR: u8 = 0x56;
 /// of this crate can recognise it; this server never has cause to emit it
 /// (every value it holds has a 5.0 encoding).
 pub const SIG_UNSUPPORTED_TYPE: u8 = 0x3F;
+
+/// The structures that carry an entity's identity. A client that sends one
+/// names an entity by an id it chose; see [`decode_client_value`].
+const ENTITY_TAGS: [u8; 4] = [SIG_NODE, SIG_RELATIONSHIP, SIG_UNBOUND_REL, SIG_PATH];
+
+/// The structures a client may send as a value: the temporal set and
+/// vectors. An allow-list, so a tag added to [`decode_value`] later is not a
+/// parameter until someone decides it should be.
+const CLIENT_VALUE_TAGS: [u8; 8] = [
+    SIG_DATE,
+    SIG_TIME,
+    SIG_LOCAL_TIME,
+    SIG_DATETIME_OFFSET,
+    SIG_DATETIME_ZONE_ID,
+    SIG_LOCAL_DATETIME,
+    SIG_DURATION,
+    SIG_VECTOR,
+];
 
 /// A decoded PackStream item: a value, or a structure (message or graph
 /// type) with its tag and fields.
@@ -157,9 +229,44 @@ impl Pack {
 
 // ─── Encoding ───────────────────────────────────────────────────────────────
 
-/// Encode one value.
+/// Encode one value, for a Bolt 6.0 peer (a VECTOR as the `Vector` struct).
 pub fn encode_value(v: &Value, out: &mut Vec<u8>) -> Result<(), PackError> {
+    encode_in(v, out, true)
+}
+
+/// Encode one value for a peer that negotiated Bolt `major`: 6 and above
+/// receive a VECTOR as the `Vector` struct, with its coordinate type; an
+/// older peer, which cannot decode that struct, receives its coordinates as
+/// a list of numbers — what this server sent before it had the type. (Neo4j
+/// sends such a peer a placeholder map instead; a list keeps the numbers.)
+pub fn encode_value_for(v: &Value, out: &mut Vec<u8>, major: u8) -> Result<(), PackError> {
+    encode_in(v, out, major >= 6)
+}
+
+fn encode_in(v: &Value, out: &mut Vec<u8>, bolt6: bool) -> Result<(), PackError> {
     match v {
+        // Bolt has no matrix type: an Engram MATRIX travels as its rows,
+        // decoded, a list of lists of floats.
+        Value::Matrix(m) => encode_in(&engram_cypher::eval::matrix_as_list(m), out, bolt6)?,
+        // Nor a sparse type: a SPARSE travels as its {term: weight} map.
+        Value::Sparse(s) => encode_in(&s.to_map(), out, bolt6)?,
+        Value::Vector(x) => {
+            if !bolt6 {
+                return encode_in(&Value::List(x.to_values().into()), out, bolt6);
+            }
+            use engram_cypher::VectorValue as V;
+            let (marker, data): (u8, Vec<u8>) = match &**x {
+                V::I8(c) => (0xC8, c.iter().map(|x| *x as u8).collect()),
+                V::I16(c) => (0xC9, c.iter().flat_map(|x| x.to_be_bytes()).collect()),
+                V::I32(c) => (0xCA, c.iter().flat_map(|x| x.to_be_bytes()).collect()),
+                V::I64(c) => (0xCB, c.iter().flat_map(|x| x.to_be_bytes()).collect()),
+                V::F32(c) => (0xC6, c.iter().flat_map(|x| x.to_be_bytes()).collect()),
+                V::F64(c) => (0xC1, c.iter().flat_map(|x| x.to_be_bytes()).collect()),
+            };
+            encode_struct_header(SIG_VECTOR, 2, out);
+            encode_bytes(&[marker], out);
+            encode_bytes(&data, out);
+        }
         Value::Null => out.push(0xC0),
         Value::Bool(false) => out.push(0xC2),
         Value::Bool(true) => out.push(0xC3),
@@ -172,7 +279,7 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) -> Result<(), PackError> {
         Value::List(items) => {
             encode_size(items.len(), 0x90, 0xD4, out);
             for item in (items).iter() {
-                encode_value(item, out)?;
+                encode_in(item, out, bolt6)?;
             }
         }
         // A PATH is packed as its `[node, rel, node, …]` trail list for now — a
@@ -182,26 +289,27 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) -> Result<(), PackError> {
         Value::Path(items) => {
             encode_size(items.len(), 0x90, 0xD4, out);
             for item in (items).iter() {
-                encode_value(item, out)?;
+                encode_in(item, out, bolt6)?;
             }
         }
-        Value::Map(entries) => encode_map(entries, out)?,
-        Value::Node { id, labels, props } => {
-            let iid = i64::try_from(*id)
-                .map_err(|_| PackError::Unrepresentable("node id past i64".into()))?;
-            encode_struct_header(SIG_NODE, 4, out);
-            encode_int(iid, out);
-            encode_size(labels.len(), 0x90, 0xD4, out);
-            for l in labels {
-                encode_string(l, out);
+        Value::Map(entries) => encode_map(entries, out, bolt6)?,
+        Value::Node { id, labels, props } => encode_node(*id, labels, props, None, out, bolt6)?,
+        // An entity read from another namespace goes out as the structure it
+        // is, with element ids that name its namespace: `n:<ns>:<id>`, never
+        // the local `n:<id>` a driver would take for another entity.
+        Value::Peer { ns, value, .. } => match value.as_ref() {
+            Value::Node { id, labels, props } => {
+                encode_node(*id, labels, props, Some(*ns), out, bolt6)?
             }
-            // Fix 88: the properties are encoded IN PLACE. Wrapping them in a
-            // `Value::Map(props.clone())` deep-copied every property string of
-            // every node and relationship on the wire — 1,144 fat projects per
-            // project listing, each cloned to be written once and dropped.
-            encode_map(props, out)?;
-            encode_string(&format!("n:{id}"), out);
-        }
+            Value::Rel {
+                id,
+                src,
+                dst,
+                rel_type,
+                props,
+            } => encode_rel(*id, *src, *dst, rel_type, props, Some(*ns), out, bolt6)?,
+            other => encode_in(other, out, bolt6)?,
+        },
         Value::Date(days) => {
             encode_struct_header(SIG_DATE, 1, out);
             encode_int(*days, out);
@@ -263,21 +371,113 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) -> Result<(), PackError> {
             dst,
             rel_type,
             props,
-        } => {
-            let as_i = |v: u64, what: &str| {
-                i64::try_from(v).map_err(|_| PackError::Unrepresentable(format!("{what} past i64")))
-            };
-            encode_struct_header(SIG_RELATIONSHIP, 8, out);
-            encode_int(as_i(*id, "rel id")?, out);
-            encode_int(as_i(*src, "src id")?, out);
-            encode_int(as_i(*dst, "dst id")?, out);
-            encode_string(rel_type, out);
-            encode_map(props, out)?;
-            encode_string(&format!("r:{id}"), out);
-            encode_string(&format!("n:{src}"), out);
-            encode_string(&format!("n:{dst}"), out);
+        } => encode_rel(*id, *src, *dst, rel_type, props, None, out, bolt6)?,
+    }
+    Ok(())
+}
+
+/// An element id: `n:<id>` for this namespace, `n:<ns>:<id>` for another's.
+fn element_id(kind: char, ns: Option<u32>, id: u64) -> String {
+    match ns {
+        None => format!("{kind}:{id}"),
+        Some(ns) => format!("{kind}:{ns}:{id}"),
+    }
+}
+
+/// How the record being encoded learns a node's imported identity (ledger
+/// L-2348): asked of the session's graph, which alone knows.
+pub type NodeIdentityResolver = Box<dyn Fn(u64) -> Option<String>>;
+
+thread_local! {
+    /// While a server encodes a session's records, the imported identity a
+    /// node of the session's own graph carries in place of `n:<id>`
+    /// ([`NodeIdentities::install`]). Unset: every node is `n:<id>`.
+    static NODE_IDENTITIES: std::cell::RefCell<Option<NodeIdentityResolver>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Installs a [`NodeIdentityResolver`] for the records encoded while it
+/// lives, and takes it away when dropped, however the encoding ends.
+pub struct NodeIdentities(());
+
+impl NodeIdentities {
+    /// `None` (a graph with no imported identities) installs nothing, and
+    /// encoding is exactly what it was.
+    pub fn install(resolver: Option<NodeIdentityResolver>) -> Self {
+        if let Some(r) = resolver {
+            NODE_IDENTITIES.with(|cell| *cell.borrow_mut() = Some(r));
+        }
+        NodeIdentities(())
+    }
+}
+
+impl Drop for NodeIdentities {
+    fn drop(&mut self) {
+        NODE_IDENTITIES.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+/// A node's element id on the wire: its imported identity where the installed
+/// resolver knows one (this namespace's nodes only; another namespace's keep
+/// `n:<ns>:<id>`), else `n:<id>`.
+fn node_element_id(ns: Option<u32>, id: u64) -> String {
+    if ns.is_none() {
+        let imported = NODE_IDENTITIES.with(|cell| cell.borrow().as_ref().and_then(|r| r(id)));
+        if let Some(imported) = imported {
+            return imported;
         }
     }
+    element_id('n', ns, id)
+}
+
+fn encode_node(
+    id: u64,
+    labels: &[String],
+    props: &BTreeMap<String, Value>,
+    ns: Option<u32>,
+    out: &mut Vec<u8>,
+    bolt6: bool,
+) -> Result<(), PackError> {
+    let iid = i64::try_from(id).map_err(|_| PackError::Unrepresentable("node id past i64".into()))?;
+    encode_struct_header(SIG_NODE, 4, out);
+    encode_int(iid, out);
+    encode_size(labels.len(), 0x90, 0xD4, out);
+    for l in labels {
+        encode_string(l, out);
+    }
+    // Fix 88: the properties are encoded IN PLACE. Wrapping them in a
+    // `Value::Map(props.clone())` deep-copied every property string of
+    // every node and relationship on the wire — 1,144 fat projects per
+    // project listing, each cloned to be written once and dropped.
+    encode_map(props, out, bolt6)?;
+    encode_string(&node_element_id(ns, id), out);
+    Ok(())
+}
+
+// Eight, where clippy's default is seven: the three ids and the type are the
+// relationship's own fields, and bundling them would only rename them.
+#[allow(clippy::too_many_arguments)]
+fn encode_rel(
+    id: u64,
+    src: u64,
+    dst: u64,
+    rel_type: &str,
+    props: &BTreeMap<String, Value>,
+    ns: Option<u32>,
+    out: &mut Vec<u8>,
+    bolt6: bool,
+) -> Result<(), PackError> {
+    let as_i = |v: u64, what: &str| {
+        i64::try_from(v).map_err(|_| PackError::Unrepresentable(format!("{what} past i64")))
+    };
+    encode_struct_header(SIG_RELATIONSHIP, 8, out);
+    encode_int(as_i(id, "rel id")?, out);
+    encode_int(as_i(src, "src id")?, out);
+    encode_int(as_i(dst, "dst id")?, out);
+    encode_string(rel_type, out);
+    encode_map(props, out, bolt6)?;
+    encode_string(&element_id('r', ns, id), out);
+    encode_string(&node_element_id(ns, src), out);
+    encode_string(&node_element_id(ns, dst), out);
     Ok(())
 }
 
@@ -343,11 +543,15 @@ fn encode_bytes(b: &[u8], out: &mut Vec<u8>) {
 
 /// A map's entries, keys as strings, values recursively — the properties of
 /// a node or relationship encode through here without a copy (fix 88).
-fn encode_map(entries: &BTreeMap<String, Value>, out: &mut Vec<u8>) -> Result<(), PackError> {
+fn encode_map(
+    entries: &BTreeMap<String, Value>,
+    out: &mut Vec<u8>,
+    bolt6: bool,
+) -> Result<(), PackError> {
     encode_size(entries.len(), 0xA0, 0xD8, out);
     for (k, val) in entries {
         encode_string(k, out);
-        encode_value(val, out)?;
+        encode_in(val, out, bolt6)?;
     }
     Ok(())
 }
@@ -405,16 +609,51 @@ pub struct Decoder<'a> {
     at: usize,
     /// Containers currently open. See [`MAX_DEPTH`].
     depth: u32,
+    /// How an item of a list or map becomes a value — they are mapped as
+    /// they are read, so this is where a structure nested in one is decided.
+    item: fn(Pack) -> Result<Value, PackError>,
+    /// The values it may still build, under a cap, and the cap. See
+    /// [`Decoder::with_value_cap`].
+    values_left: Option<(usize, usize)>,
 }
 
 impl<'a> Decoder<'a> {
-    /// Over `buf`.
+    /// Over `buf`, mapping every structure a value can be — nodes,
+    /// relationships and paths included — as a driver reading a server's
+    /// results does ([`decode_value`]).
     pub fn new(buf: &'a [u8]) -> Decoder<'a> {
         Decoder {
             buf,
             at: 0,
             depth: 0,
+            item: decode_value,
+            values_left: None,
         }
+    }
+
+    /// Over `buf`, which a CLIENT sent: an item of a list or map is mapped by
+    /// [`decode_client_value`], so a node, relationship or path at any depth
+    /// fails the decode with [`PackError::NotAParameter`]. A server decodes
+    /// every message it reads with this one.
+    pub fn client_input(buf: &'a [u8]) -> Decoder<'a> {
+        Decoder {
+            item: decode_client_value,
+            ..Decoder::new(buf)
+        }
+    }
+
+    /// Build at most `cap` values — every item counts, a structure, list or
+    /// map and each field, element, key and value inside it — refusing the
+    /// next with [`PackError::TooManyValues`] before it is built.
+    ///
+    /// The message cap bounds a message's BYTES, and one byte is a value: a
+    /// list of one-byte integers is a value a byte, each tens of bytes once
+    /// built, so a message's bytes alone do not bound what decoding it
+    /// costs. A server holds a peer that has not authenticated to a small
+    /// cap of both (remediation plan M6).
+    pub fn with_value_cap(mut self, cap: usize) -> Decoder<'a> {
+        self.values_left = Some((cap, cap));
+        self
     }
 
     /// Run `f` one level deeper, refusing past [`MAX_DEPTH`].
@@ -465,6 +704,12 @@ impl<'a> Decoder<'a> {
     /// Decode one item.
     pub fn decode(&mut self) -> Result<Pack, PackError> {
         let at = self.at;
+        if let Some((left, limit)) = self.values_left.as_mut() {
+            if *left == 0 {
+                return Err(PackError::TooManyValues { limit: *limit, at });
+            }
+            *left -= 1;
+        }
         let marker = self.byte()?;
         Ok(match marker {
             0xC0 => Pack::Value(Value::Null),
@@ -572,7 +817,7 @@ impl<'a> Decoder<'a> {
                 // Entity structures nest inside record rows and lists — a list
                 // element decodes through the STRUCTURE mapping, not just the
                 // scalar path.
-                items.push(decode_value(d.decode()?)?);
+                items.push((d.item)(d.decode()?)?);
             }
             Ok(Pack::Value(Value::List((items).into())))
         })
@@ -591,16 +836,45 @@ impl<'a> Decoder<'a> {
                         )));
                     }
                 };
-                entries.insert(k, decode_value(d.decode()?)?);
+                entries.insert(k, (d.item)(d.decode()?)?);
             }
             Ok(Pack::Value(Value::Map(entries)))
         })
     }
 }
 
-/// Decode a full graph value — structures for Node/Relationship/Path decode
-/// into [`Value`]; other structures refuse by tag (a DRIVER decodes those; a
-/// server receiving one in parameters refuses).
+/// Decode a value a CLIENT sent: RUN's parameters, and every extras map.
+///
+/// [`decode_value`] maps Node and Relationship structures to entity values,
+/// because a driver reads them in results. From a client, the same mapping
+/// hands the engine an entity whose id, labels and endpoints the client chose,
+/// and nothing the engine did bound it: `endNode($r)` fetched whatever node
+/// the id named, past the session's scope (the posture review's H2). So this
+/// maps only what a client can mean by a value — plain values, byte arrays,
+/// the temporal set and vectors — and refuses every other structure by tag,
+/// with [`PackError::NotAParameter`]: a node, relationship, unbound
+/// relationship or path, and any tag it does not know. Neo4j refuses them as
+/// parameters too. A client names an entity by its `elementId()`, a string.
+///
+/// "At any depth" is the [`Decoder::client_input`]'s half: lists and maps are
+/// mapped as they are read, through here. A [`Pack`] from [`Decoder::new`]
+/// has already mapped its nested entities, which is why a server never makes
+/// one (`cargo xtask hygiene` holds it to that).
+pub fn decode_client_value(pack: Pack) -> Result<Value, PackError> {
+    match pack {
+        Pack::Struct { tag, .. } if !CLIENT_VALUE_TAGS.contains(&tag) => {
+            Err(PackError::NotAParameter { tag })
+        }
+        // An allowed structure's fields are integers, strings and bytes;
+        // anything else in one is refused by `decode_value` as malformed.
+        other => decode_value(other),
+    }
+}
+
+/// Decode a full graph value — structures for Node/Relationship decode into
+/// [`Value`]; other structures refuse by tag. This is a DRIVER's mapping, for
+/// a server's results: what a server reads from a client goes through
+/// [`decode_client_value`] instead.
 pub fn decode_value(pack: Pack) -> Result<Value, PackError> {
     match pack {
         Pack::Value(v) => Ok(v),
@@ -651,18 +925,27 @@ pub fn decode_value(pack: Pack) -> Result<Value, PackError> {
                     ),
                 });
             }
-            let elements = data
-                .chunks_exact(width)
-                .map(|c| match marker {
-                    0xC8 => Value::Int(i64::from(c[0] as i8)),
-                    0xC9 => Value::Int(i64::from(i16::from_be_bytes([c[0], c[1]]))),
-                    0xCA => Value::Int(i64::from(i32::from_be_bytes([c[0], c[1], c[2], c[3]]))),
-                    0xCB => Value::Int(i64::from_be_bytes(c.try_into().expect("8"))),
-                    0xC6 => Value::Float(f64::from(f32::from_be_bytes([c[0], c[1], c[2], c[3]]))),
-                    _ => Value::Float(f64::from_be_bytes(c.try_into().expect("8"))),
-                })
-                .collect::<Vec<_>>().into();
-            Ok(Value::List(elements))
+            use engram_cypher::VectorValue as V;
+            let chunks = data.chunks_exact(width);
+            let vector = match marker {
+                0xC8 => V::I8(chunks.map(|c| c[0] as i8).collect()),
+                0xC9 => V::I16(chunks.map(|c| i16::from_be_bytes([c[0], c[1]])).collect()),
+                0xCA => V::I32(chunks.map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect()),
+                0xCB => V::I64(chunks.map(|c| i64::from_be_bytes(c.try_into().expect("8"))).collect()),
+                0xC6 => V::F32(chunks.map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect()),
+                _ => V::F64(chunks.map(|c| f64::from_be_bytes(c.try_into().expect("8"))).collect()),
+            };
+            // A VECTOR is never empty, and its floats are finite: Neo4j's
+            // rules for the value, so a parameter cannot smuggle in one the
+            // engine could not have built.
+            if vector.is_empty() || vector.to_f64().iter().any(|x| !x.is_finite()) {
+                return Err(PackError::BadStructure {
+                    tag: SIG_VECTOR,
+                    detail: "a vector has at least one coordinate, and every float is finite"
+                        .into(),
+                });
+            }
+            Ok(Value::Vector(std::sync::Arc::new(vector)))
         }
         Pack::Struct {
             tag: SIG_NODE,
@@ -744,36 +1027,42 @@ pub fn decode_value(pack: Pack) -> Result<Value, PackError> {
             fields,
         } => {
             let [days] = take_fields::<1>(SIG_DATE, fields)?;
-            Ok(Value::Date(field_int(days, SIG_DATE, "days")?))
+            in_bounds(SIG_DATE, Value::Date(field_int(days, SIG_DATE, "days")?))
         }
         Pack::Struct {
             tag: SIG_TIME,
             fields,
         } => {
             let [nanos, offset] = take_fields::<2>(SIG_TIME, fields)?;
-            Ok(Value::Time {
-                nanos: field_int(nanos, SIG_TIME, "nanos")?,
-                offset_seconds: field_int(offset, SIG_TIME, "offset")? as i32,
-            })
+            in_bounds(
+                SIG_TIME,
+                Value::Time {
+                    nanos: field_int(nanos, SIG_TIME, "nanos")?,
+                    offset_seconds: offset_of(field_int(offset, SIG_TIME, "offset")?, SIG_TIME)?,
+                },
+            )
         }
         Pack::Struct {
             tag: SIG_LOCAL_TIME,
             fields,
         } => {
             let [nanos] = take_fields::<1>(SIG_LOCAL_TIME, fields)?;
-            Ok(Value::LocalTime(field_int(nanos, SIG_LOCAL_TIME, "nanos")?))
+            in_bounds(SIG_LOCAL_TIME, Value::LocalTime(field_int(nanos, SIG_LOCAL_TIME, "nanos")?))
         }
         Pack::Struct {
             tag: SIG_DATETIME_OFFSET,
             fields,
         } => {
             let [secs, nanos, offset] = take_fields::<3>(SIG_DATETIME_OFFSET, fields)?;
-            Ok(Value::DateTime {
-                epoch_seconds: field_int(secs, SIG_DATETIME_OFFSET, "seconds")?,
-                nanos: field_int(nanos, SIG_DATETIME_OFFSET, "nanos")? as u32,
-                offset_seconds: field_int(offset, SIG_DATETIME_OFFSET, "offset")? as i32,
-                zone: None,
-            })
+            in_bounds(
+                SIG_DATETIME_OFFSET,
+                Value::DateTime {
+                    epoch_seconds: field_int(secs, SIG_DATETIME_OFFSET, "seconds")?,
+                    nanos: nanos_of(field_int(nanos, SIG_DATETIME_OFFSET, "nanos")?, SIG_DATETIME_OFFSET)?,
+                    offset_seconds: offset_of(field_int(offset, SIG_DATETIME_OFFSET, "offset")?, SIG_DATETIME_OFFSET)?,
+                    zone: None,
+                },
+            )
         }
         Pack::Struct {
             tag: SIG_DATETIME_ZONE_ID,
@@ -786,33 +1075,94 @@ pub fn decode_value(pack: Pack) -> Result<Value, PackError> {
                     detail: "zone id".into(),
                 });
             };
-            Ok(Value::DateTime {
-                epoch_seconds: field_int(secs, SIG_DATETIME_ZONE_ID, "seconds")?,
-                nanos: field_int(nanos, SIG_DATETIME_ZONE_ID, "nanos")? as u32,
-                offset_seconds: 0,
-                zone: Some(z),
-            })
+            let epoch_seconds = field_int(secs, SIG_DATETIME_ZONE_ID, "seconds")?;
+            let nanos = nanos_of(field_int(nanos, SIG_DATETIME_ZONE_ID, "nanos")?, SIG_DATETIME_ZONE_ID)?;
+            // The instant and its nanoseconds first, by their own bounds.
+            in_bounds(
+                SIG_DATETIME_ZONE_ID,
+                Value::DateTime {
+                    epoch_seconds,
+                    nanos,
+                    offset_seconds: 0,
+                    zone: None,
+                },
+            )?;
+            // THE ZONE IS RESOLVED HERE (ledger L-2271). The structure
+            // carries a UTC instant and a zone's id, and the value holds the
+            // zone's offset at that instant beside the id, as the engine's
+            // own constructor builds it. It was decoded with offset 0: a
+            // zoned DateTime parameter read back at the UTC wall clock
+            // ("09:00:00Z[Europe/Paris]" for 10:00 in Paris). An id written
+            // as an offset is an offset; an id that names no zone is
+            // refused, as Neo4j refuses one.
+            // The id in the table's spelling (it is matched without regard
+            // to case, and held as the table spells it); an offset's
+            // spelling, as written or once spelled (`z`), is an offset.
+            let spelled = engram_cypher::eval::zone_spelling(&z);
+            let (offset_seconds, zone) = match engram_cypher::temporal::parse_zone(spelled.unwrap_or(&z)) {
+                Some((Some(offset), None, "")) => (offset, None),
+                _ => match spelled {
+                    Some(id) => match engram_cypher::eval::zone_offset_at_instant(id, epoch_seconds) {
+                        Some(offset) => (offset, Some(id.to_string())),
+                        // A zone the table holds, whose rules do not reach
+                        // the instant, is the instant's fault, not the id's.
+                        None => {
+                            return Err(PackError::OutOfBounds {
+                                tag: SIG_DATETIME_ZONE_ID,
+                                field: "seconds",
+                                detail: format!("is {epoch_seconds}: past what the zone's rules reach"),
+                            });
+                        }
+                    },
+                    None => {
+                        return Err(PackError::OutOfBounds {
+                            tag: SIG_DATETIME_ZONE_ID,
+                            field: "tz_id",
+                            detail: format!("is `{}`, which names no time zone this server knows", shown(&z)),
+                        });
+                    }
+                },
+            };
+            in_bounds(
+                SIG_DATETIME_ZONE_ID,
+                Value::DateTime {
+                    epoch_seconds,
+                    nanos,
+                    offset_seconds,
+                    zone,
+                },
+            )
         }
         Pack::Struct {
             tag: SIG_LOCAL_DATETIME,
             fields,
         } => {
             let [secs, nanos] = take_fields::<2>(SIG_LOCAL_DATETIME, fields)?;
-            Ok(Value::LocalDateTime {
-                epoch_seconds: field_int(secs, SIG_LOCAL_DATETIME, "seconds")?,
-                nanos: field_int(nanos, SIG_LOCAL_DATETIME, "nanos")? as u32,
-            })
+            in_bounds(
+                SIG_LOCAL_DATETIME,
+                Value::LocalDateTime {
+                    epoch_seconds: field_int(secs, SIG_LOCAL_DATETIME, "seconds")?,
+                    nanos: nanos_of(field_int(nanos, SIG_LOCAL_DATETIME, "nanos")?, SIG_LOCAL_DATETIME)?,
+                },
+            )
         }
         Pack::Struct {
             tag: SIG_DURATION,
             fields,
         } => {
             let [months, days, seconds, nanos] = take_fields::<4>(SIG_DURATION, fields)?;
-            Ok(Value::Duration {
-                months: field_int(months, SIG_DURATION, "months")?,
-                days: field_int(days, SIG_DURATION, "days")?,
-                seconds: field_int(seconds, SIG_DURATION, "seconds")?,
-                nanos: field_int(nanos, SIG_DURATION, "nanos")? as i32,
+            // The nanoseconds are the 64 bits the wire carries, carried into
+            // the seconds: cast to 32 bits, 5,000,000,000 was 705,032,704.
+            engram_cypher::temporal::duration_of(
+                field_int(months, SIG_DURATION, "months")?,
+                field_int(days, SIG_DURATION, "days")?,
+                field_int(seconds, SIG_DURATION, "seconds")?,
+                field_int(nanos, SIG_DURATION, "nanos")?,
+            )
+            .map_err(|e| PackError::OutOfBounds {
+                tag: SIG_DURATION,
+                field: e.field,
+                detail: e.why,
             })
         }
         Pack::Struct { tag, .. } => Err(PackError::BadStructure {
@@ -820,6 +1170,50 @@ pub fn decode_value(pack: Pack) -> Result<Value, PackError> {
             detail: "no value mapping for this structure".into(),
         }),
     }
+}
+
+/// A temporal a structure's fields made, held to the bounds a calendar and
+/// a clock have (`engram_cypher::temporal::check`, ledger L-2271): the one
+/// function text and a map are held to as well.
+fn in_bounds(tag: u8, v: Value) -> Result<Value, PackError> {
+    match engram_cypher::temporal::check(&v) {
+        Ok(()) => Ok(v),
+        Err(e) => Err(PackError::OutOfBounds {
+            tag,
+            field: e.field,
+            detail: e.why,
+        }),
+    }
+}
+
+/// A structure's `tz_offset_seconds`, in the 32 bits an offset is held in:
+/// a cast wrapped any 64-bit count into one.
+fn offset_of(seconds: i64, tag: u8) -> Result<i32, PackError> {
+    i32::try_from(seconds).map_err(|_| PackError::OutOfBounds {
+        tag,
+        field: "tz_offset_seconds",
+        detail: format!("is {seconds}: an offset is within 18:00 of UTC, 64800 seconds either way"),
+    })
+}
+
+/// A structure's nanoseconds of a second, in the 32 bits they are held in:
+/// a cast wrapped a negative count, or one past them, into a count no
+/// instant has.
+fn nanos_of(nanos: i64, tag: u8) -> Result<u32, PackError> {
+    u32::try_from(nanos).map_err(|_| PackError::OutOfBounds {
+        tag,
+        field: "nanoseconds",
+        detail: format!("is {nanos}: the nanoseconds of a second are 0 to 999999999"),
+    })
+}
+
+/// A client's zone id as its own FAILURE shows it: the characters a zone
+/// id is made of, anything else a `?`, and no more than 64 of them.
+fn shown(id: &str) -> String {
+    id.chars()
+        .take(64)
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '+' | '-' | ':') { c } else { '?' })
+        .collect()
 }
 
 fn field_int(p: Pack, tag: u8, what: &str) -> Result<i64, PackError> {

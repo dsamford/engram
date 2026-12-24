@@ -131,7 +131,7 @@ fn a_span_within_the_budget_is_served_exactly_as_before() {
 
 /// The walk is bounded in BYTES held as well as rows visited: a wide label
 /// whose row budget is generous still cannot fill the override map with
-/// gigabytes of records before declining. The production NewsArticle
+/// gigabytes of records before declining. The production Basin
 /// enrichment count held 2–3.8 GB per execution this way (reported by the
 /// Bolt layer's rss-growth line) and was the transient that OOM-killed the
 /// 12Gi pod. Same decline, same `None`, reached on bytes.

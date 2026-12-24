@@ -1,0 +1,315 @@
+# M26, a remote custodian is asked only at a statement's, a commit's or a
+# pass's start (remediation plan M26; ledger L-970 and L-376), and M25's
+# root rotation, under gates of KeyRingSeam's and the Store's.
+#
+# A key manager is a network away: asked in the middle of a statement or a
+# pass, it is waited on under whatever latch the work holds, and every other
+# tenant waiting on that latch waits with it. So every statement, COMMIT and
+# pass over every realm resolves the remote keys it may meet at its start,
+# carries them for its length, and is refused one it misses as pending.
+#
+# The changes are those the M26 review fixes were proved by (scratchpad
+# m26_mutate.py, re-sited where the code has moved since), the canaries the
+# R3 record wrote as prose for M26's second run (a COMMIT that does not
+# resolve, a graph's pass that makes keys), M25's: a key wrapped while
+# the root rotates is left under the root the rotation forgets, and the
+# review of L-1409's: a column key an administrative statement makes is not
+# held from its making, which only a refusal of the namespace's own Transit
+# key, the one that wraps it, can show.
+#
+# Each change builds without a warning, as CI builds.
+
+# ─── KeyRingSeam: a remote realm's keys at the boundary ─────────────────────
+
+[[canary]]
+name = "d3-a-pass-verifies-each-remote-realm-again"
+gate = "D3"
+what = "a pass over every realm verifies each remote realm afresh, as a statement's start does, so a compaction or a spill asks a tenant's key manager that is down, and waits out its timeout, at every run"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+    fn pass_keys(&self, realm: Realm, fetch: bool, now_ms: u64, keys: &mut Vec<(KeyId, Arc<Dek>)>) -> Result<bool, KeyError> {
+        let bound_remote = self.custodian_for_realm(realm).is_remote();
+        let listing = self.listed(realm)?;
+        if !bound_remote && !listing.remote {
+            return Ok(true);
+        }
+'''
+new = '''
+    fn pass_keys(&self, realm: Realm, fetch: bool, now_ms: u64, keys: &mut Vec<(KeyId, Arc<Dek>)>) -> Result<bool, KeyError> {
+        let bound_remote = self.custodian_for_realm(realm).is_remote();
+        let listing = self.listed(realm)?;
+        if !bound_remote && !listing.remote {
+            return Ok(true);
+        }
+        let _ = self.prepare(realm, now_ms);
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_pass_over_every_realm_resolves_each_remote_realms_keys_at_its_start"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_key_miss_never_waits_under_a_store_lock"
+fn = "a_pass_over_every_realm_never_waits_on_a_tenants_key_manager_that_is_down"
+
+[[canary]]
+name = "d3-a-pass-inside-a-statement-fetches"
+gate = "D3"
+what = "a pass run inside a statement, which holds remote unwraps already, fetches the keys it misses anyway, so a checkpoint's spill asks a remote key manager in the middle of the statement"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        let fetch = !remote_unwraps_held();
+'''
+new = '''
+        let fetch = true;
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_pass_inside_a_statement_asks_no_custodian_and_carries_what_is_resident"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_key_miss_never_waits_under_a_store_lock"
+fn = "a_spill_inside_a_statement_asks_no_remote_key_manager"
+
+[[canary]]
+name = "d3-a-pass-stops-at-its-first-unresolved-realm"
+gate = "D3"
+what = "a pass over every realm stops resolving at the first realm whose custodian does not answer, so every tenant after it in the key table is met with nothing carried and refused as pending"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+                Ok(false) | Err(_) => counted!("keyring.realms an every-realm pass left unresolved at its start"),
+'''
+new = '''
+                Ok(false) | Err(_) => {
+                    counted!("keyring.realms an every-realm pass left unresolved at its start");
+                    break;
+                }
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_pass_over_every_realm_resolves_each_remote_realms_keys_at_its_start"
+expect = "the realm after one whose custodian did not answer was left out"
+
+[[canary]]
+name = "d3-a-key-a-remote-custodian-makes-is-not-held"
+gate = "D3"
+what = "a key a remote custodian makes is not held resident, so the statement or pass that made it, which resolved only the keys that existed at its start, is refused its own new key as pending"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            if remote || self.kept.read().unwrap_or_else(|e| e.into_inner()).contains(&id.realm) {
+'''
+new = '''
+            if (remote && false) || self.kept.read().unwrap_or_else(|e| e.into_inner()).contains(&id.realm) {
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_key_made_inside_a_statement_is_served_to_it_at_once"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_key_miss_never_waits_under_a_store_lock"
+fn = "a_paged_directory_holding_plaintext_opts_in_under_a_remote_key_manager"
+
+[[canary]]
+name = "d3-a-column-key-a-statement-makes-is-not-held"
+gate = "D3"
+what = "a column key a remote custodian makes is not held resident, so its first use after the statement that made it, an ENCRYPT's backfill or a write under a rotation's new generation, is refused while the namespace's Transit key that wrapped it is withdrawn (ledger L-1409)"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            if remote || self.kept.read().unwrap_or_else(|e| e.into_inner()).contains(&id.realm) {
+'''
+new = '''
+            if (remote && !id.is_column()) || self.kept.read().unwrap_or_else(|e| e.into_inner()).contains(&id.realm) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "openbao_end_to_end"
+fn = "a_custodian_refusal_inside_a_statement_names_no_custodian_path"
+expect = "ALTER PROPERTY ssn ON GRAPH 7/1 ENCRYPT WITH KEY k"
+
+[[canary]]
+name = "d3-a-commit-starts-without-resolving-its-keys"
+gate = "D3"
+what = "a session's COMMIT resolves no remote key at its start, so after a rotation between a transaction's statement and its COMMIT the COMMIT meets the new generation with nothing carried, and is refused as keys unavailable"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if let Some(at_rest) = graph.at_rest() {
+            if let Err(e) = at_rest.resolve(&view) {
+                graph.rollback_owned(txn);
+                return Err((
+'''
+new = '''
+        if let Some(at_rest) = graph.at_rest().filter(|_| false) {
+            if let Err(e) = at_rest.resolve(&view) {
+                graph.rollback_owned(txn);
+                return Err((
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_sessions_commit_resolves_its_remote_keys_when_it_starts"
+expect = "a COMMIT after a rotation of its remote realm was refused"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_in_process_statement_asks_a_remote_key_manager_only_at_its_start"
+fn = "an_in_process_statement_and_commit_ask_a_remote_key_manager_only_at_their_start"
+expect = "a COMMIT in-process after its remote realm rotated"
+
+[[canary]]
+name = "d3-a-graph-pass-makes-keys"
+gate = "D3"
+what = "a graph's maintenance pass makes the keys it resolves, so opening a tenant's graph — a reader logging on, the server starting — makes the realm's first key and its namespace's key at the tenant's key manager, met by no statement"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        self.resolve_keys(realm, namespaces, now_ms, false)
+'''
+new = '''
+        self.resolve_keys(realm, namespaces, now_ms, true)
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_graph_pass_makes_no_key_a_statements_start_makes_them"
+expect = "a pass resolved keys of a realm that has none"
+
+# ─── KeyRingSeam: the resident cache ────────────────────────────────────────
+
+[[canary]]
+name = "d3-a-pass-evicts-a-serving-tenants-key"
+gate = "D3"
+what = "what a pass fetches at its start is admitted to the resident cache as a statement's key is, evicting for it, so a compaction over many tenants pushes out the keys the tenants it serves are using"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        if !self.admit_spare(id, Arc::clone(&dek), remote) {
+'''
+new = '''
+        if !(self.admit(id, Arc::clone(&dek), remote) || (false && self.admit_spare(id, Arc::clone(&dek), remote))) {
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_pass_over_every_realm_evicts_no_key_to_hold_its_own"
+expect = "a pass's start evicted a serving tenant's key for its own"
+
+# ─── KeyRingSeam: the root rotation (M25) ───────────────────────────────────
+
+[[canary]]
+name = "d3-a-key-is-wrapped-while-the-root-rotates"
+gate = "D3"
+what = "a new key's wrap is not held off a root rotation, so a key wrapped under the old root as the rotation begins is put in the table after the rotation rewrapped every row, left under a root the keystore has forgotten"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        let wrapping = self.wrapping.read().unwrap_or_else(|e| e.into_inner());
+        let wrapped = custodian.wrap(id, &material)?;
+'''
+new = '''
+        let wrapped = custodian.wrap(id, &material)?;
+        let wrapping = self.wrapping.read().unwrap_or_else(|e| e.into_inner());
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_key_made_while_the_root_rotates_is_never_left_under_a_forgotten_root"
+expect = "was left under root"
+
+# ─── KeyRingSeam: a change of the key table's custodian ─────────────────────
+
+[[canary]]
+name = "d3-a-custodian-change-writes-a-row-the-new-custodian-does-not-open"
+gate = "D3"
+what = "a change of the key table's custodian writes each row as the new custodian wrapped it without opening it again, so a custodian whose wrapping opens to another key leaves every value under the row unreadable"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+                if !to.unwrap(id, &moved)?.same_as(&material) {
+'''
+new = '''
+                if false && !to.unwrap(id, &moved)?.same_as(&material) {
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_wrapping_the_new_custodian_does_not_open_to_its_key_stops_the_change_before_anything_is_written"
+expect = "a change whose wrapping does not open to its key was made"
+
+# ─── Store: a pass over every realm ─────────────────────────────────────────
+
+[[canary]]
+name = "d3-every-realm-pass-resolves-nothing-at-its-start"
+gate = "D3"
+what = "the view a pass over every realm runs under is handed out without its start's resolve, so a replica's batch, a spill or a directory's opening meets each remote key it needs with nothing carried and is refused it as pending"
+file = "crates/engram-store/src/key_view.rs"
+old = '''
+    if let Some(at_rest) = at_rest {
+        at_rest.resolve_pass(&view, may_meet);
+    }
+'''
+new = '''
+    if let Some(at_rest) = at_rest.filter(|_| false) {
+        at_rest.resolve_pass(&view, may_meet);
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_key_miss_never_waits_under_a_store_lock"
+fn = "every_pass_over_a_cold_ring_resolves_its_remote_keys_at_its_start"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_key_miss_never_waits_under_a_store_lock"
+fn = "a_replica_applying_a_stream_never_asks_a_remote_key_manager_inline"
+
+[[canary]]
+name = "d3-a-spill-resolves-every-remote-realm"
+gate = "D3"
+what = "a spill resolves at its start every remote realm the key table knows, not only the realms whose rows its segments hold, so writing one tenant's rows asks every other tenant's key manager"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let _all = key_view::install(key_view::every_realm_pass(self.inner.at_rest.as_deref(), |realm| {
+            segments_hold_realm(&plan, realm)
+        }));
+'''
+new = '''
+        let _all = key_view::install(key_view::every_realm_pass(self.inner.at_rest.as_deref(), |_| true));
+        let _ = &plan;
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_key_miss_never_waits_under_a_store_lock"
+fn = "a_spill_asks_no_key_manager_of_a_tenant_whose_rows_it_does_not_write"
+
+[[canary]]
+name = "d3-a-spill-installs-a-bare-every-realm-view"
+gate = "D3"
+what = "a spill installs every realm's view directly instead of beginning its pass, so it runs with no remote key resolved at its start, and the hygiene rule that holds every such view to the passes no longer sees it begun"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let _all = key_view::install(key_view::every_realm_pass(self.inner.at_rest.as_deref(), |realm| {
+            segments_hold_realm(&plan, realm)
+        }));
+'''
+new = '''
+        let _all = key_view::install(key_view::MaintenanceView::all_realms());
+        let _ = &plan;
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = "spill_sealed_into_report"

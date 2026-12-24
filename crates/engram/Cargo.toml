@@ -1,0 +1,62 @@
+[package]
+name = "engram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Engram as a library: open a database in-process, run statements, use typed graph operations, administer it, and start and stop its Bolt server."
+# NOT PUBLISHED YET, and the reason is the name: `engram` is taken on
+# crates.io by an unrelated crate, and a published name is permanent. The
+# package name is the owner's decision (docs/library-plan.md, D1); the LIBRARY
+# name — what a program writes `use` against — is `engram` either way.
+publish = false
+
+[lib]
+name = "engram"
+
+[features]
+default = ["server"]
+# `Database::serve`: a Bolt listener over the same database, started and
+# stopped from the program that embeds it. Off, the API is absent; the
+# engine a database runs on is the same one either way.
+server = []
+
+[dependencies]
+engram-server.workspace = true
+engram-bolt.workspace = true
+engram-graph.workspace = true
+engram-cypher.workspace = true
+engram-store.workspace = true
+engram-log.workspace = true
+engram-key.workspace = true
+engram-observe.workspace = true
+# Password verifiers for local accounts (`tools::hash_password`): the same
+# argon2id the server's `--hash-password` prints.
+engram-authz.workspace = true
+engram-crypto.workspace = true
+
+[dev-dependencies]
+# The audit chain's records, opened by the tests that check what an
+# in-process session put on the trail.
+engram-audit.workspace = true
+# The tests' TLS (crates/engram-test-tls): the authority each test binary
+# mints, the [tls] a served database is opened with, and the clients that
+# verify it, which every test reaching a listener connects through. By path
+# and without a version, so `cargo publish` leaves it out of the published
+# crate.
+engram-test-tls = { path = "../engram-test-tls" }
+# The seam that has a build report a measurement switch it was not compiled
+# with, for the test that an open refuses a measurement build before it
+# touches its directory (ledger L-1218). Tests only: the hygiene fence holds
+# `race-hooks-for-test` out of every build that serves. A test build unifies
+# it with the [dependencies] entry, so the tests link one engram-graph.
+engram-graph = { workspace = true, features = ["race-hooks-for-test"] }
+
+# The listener is the `server` feature: without it there is nothing for this
+# test to serve. Every other test is discovered as usual.
+[[test]]
+name = "a_database_is_served_over_bolt_and_stops_being_served"
+required-features = ["server"]
+
+[lints]
+workspace = true

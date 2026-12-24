@@ -1,173 +1,224 @@
 # Security posture
 
-**This release has no authentication and no TLS.**
+This page says what an Engram server protects, what it does not, and who can
+read what. Read it before you expose a server to a network, and use its links
+to assess any one control in detail.
 
-`LOGON` accepts credentials and does not verify them, and the Bolt listener
-speaks plaintext. Any client that can reach the port can run any statement.
-There is no user model, no roles and no authorization check to bypass — there
-is nothing there yet.
+**The short version.**
 
-Authentication (OIDC), namespace-aware authorization and TLS are the **named
-next milestone** — see [Roadmap](../roadmap.md). Until they land, the
-deployment boundary is the only boundary, and this page is about making that
-boundary real.
+- **Clients authenticate by default.** A server refuses every `LOGON` until its
+  [configuration file](../reference/configuration-auth.md#auth) names local
+  accounts, client certificates or a single sign-on issuer.
+- **The server decides which tenant a session is in.** What a client claims is
+  bound only if its identity belongs there. Each statement is then authorized
+  by what it does.
+- **Off loopback, TLS, authentication and an audit trail are required.** A
+  server refuses to start without any of them unless its configuration file
+  allows it by name, and it reports each such weakening at every boot.
+- **Administration is separate from data.** Administrators use
+  [statements](./administration.md), over TLS and after a step-up. An
+  administrator of the server reads no tenant's data. What cannot be undone
+  waits for a second administrator.
+- **Data files are encrypted at rest** by default in a new data directory. A
+  default install keeps its unlock material on the data's disk, so **a stolen
+  disk carries both**: see [Deployment checklist](#deployment-checklist).
+- **Keep the server inside a network boundary you control.** No tenant has a
+  memory pool of its own, and no release has been signed yet.
 
-## How to deploy it safely today
+A *realm* is a tenant. A *namespace* is one graph of a realm, written `7/1` for
+namespace 1 of realm 7.
 
-Because the database has no boundary of its own, everything below is about the
-one you put around it.
+## Trust boundaries
 
-- **Bind to loopback** unless you have a specific reason not to.
-  `engram-server 127.0.0.1:7687` is the default for exactly this reason;
-  `0.0.0.0:7687` publishes an unauthenticated database.
-- **Put it inside a network boundary you control** — a private subnet, a
-  container network, a WireGuard interface. Treat reachability as equivalent to
-  full access, because it is.
-- **Do not rely on obscurity.** An unpublished address, a non-standard port and
-  the absence of a DNS record are not controls.
-- **Terminate TLS in front of it** if traffic must cross a network — a
-  reverse proxy or an mTLS sidecar. Bolt is a TCP protocol and proxies fine.
-- **Give it its own host or container.** There is no per-tenant isolation to
-  rely on inside one server.
-- **Assume every statement is trusted**, and make sure the only things that can
-  send one are things you trust.
+The diagram shows what each side of the server is trusted with. Everything
+outside the server process is untrusted, except where the table below says what
+it holds.
 
-## What *is* hardened
+```mermaid
+flowchart LR
+    client["Client"] -->|"TLS, LOGON"| gate["Authentication"]
+    idp["Identity provider"] -->|"signing keys"| gate
+    gate --> authz["Authorization per statement"]
+    authz --> engine["Engine: one graph per session"]
+    authz --> trail["Audit trail"]
+    engine -->|"sealed values"| files["Data files"]
+    keys["Keystore or OpenBao"] -->|"unwrapped keys"| engine
+    trail --> chain["Chain"]
+    trail --> beacons["Beacons, kept elsewhere"]
+```
 
-"We hardened it" is not a claim anyone should accept unenumerated, so here is
-the list. Each of these was a way an unauthenticated client could previously
-harm the process.
+| boundary | what crosses it | what holds it |
+|---|---|---|
+| client to server | credentials, statements, results | TLS off loopback, a login deadline, bounded messages, [authentication](./security-access.md) |
+| session to graph | reads, writes, procedure calls, exports | [grants](./administration-grants.md), checked for each statement and at `COMMIT` |
+| tenant to tenant | nothing but [shared namespaces](./shared-namespaces.md) a tenant is granted | the realm in every key, a key per namespace, [per-tenant shares](./security-tenancy.md) |
+| server to disk | sealed values, and the graph's shape in the clear | [encryption at rest](./encryption.md), keyed hashes and beacons |
+| administrator to server | roles, grants, keys | TLS, a step-up, separate duties, [a second approval](./administration-dual-control.md) |
 
-| | |
+## Who can read what
+
+| someone who has… | what they read |
 |---|---|
-| PackStream nesting | bounded (`MAX_DEPTH`, 64); an unbounded recursion used to abort the process |
-| Cypher expression nesting | bounded (64), with a declared minimum parser stack (4 MiB) so the bound is reachable rather than academic — and the server's engine and morsel workers run on that stack. They once ran on the platform default, where the deepest statement the parser accepted overflowed a worker and aborted the process |
-| Message size | bounded — `MAX_MESSAGE_BYTES`, 64 MiB |
-| Per-connection queued bytes | bounded, with real backpressure: the reader parks rather than growing an unbounded queue |
-| Concurrent connections | bounded (`--max-connections`, default 512), because each costs two OS threads |
-| Idle and write timeouts | set (`--read-timeout-secs`, default 300), so a silent peer cannot hold a thread pair — the slowloris shape |
-| Query row budget | set by the server (`--row-budget`, default 20M), not left unbounded |
-| A panic in one session | contained; it no longer kills the worker and silently strands every connection pinned to it |
-| Per-statement tracing | honoured only when the server runs with `ENGRAM_TRACE_MARKER=1`; any client could previously switch it on with a comment, making its own statements up to an order of magnitude slower and writing their text into the server log |
-| Re-authenticating a connection | `LOGOFF` drops every open result stream and rolls back an open transaction, as `RESET` does, so a connection re-used for another user cannot hand the next user the previous one's rows or writes |
+| network access and no identity | nothing: every statement needs a login, and plaintext is refused off loopback |
+| a login to one tenant | what its grants allow in that tenant's graphs, and in [shared namespaces](./shared-namespaces.md) it is granted. Never another tenant's data, and never another tenant's activity from a bookmark |
+| a login, without `DECRYPT` on an encrypted column | everything else it is granted. The column reads as absent, and any use of its value is refused |
+| an administrative role | what its duty lists: roles and grants, namespaces, pending requests, which properties are encrypted. No tenant data: no built-in role reads any, and a session holding a server role takes none from any other role it holds |
+| a copied data directory, a backup of it or a replica's files, without the keys | the graph's [shape](./encryption-guarantees.md#what-is-not-encrypted), which includes the ids that exist and connect, and no value |
+| a stolen disk | the same, when the unlock material is elsewhere, as `profile = "production"` requires. **Everything** on a default install, whose generated keystore and unlock file share the data's disk |
+| only the tenant keys, handed to a replica, backup or change-data-capture operator | every value **but the encrypted columns**. Rarely a real deployment: column keys share the key table and custodian with the tenant keys, so whoever holds the keystore or the OpenBao access holds both |
+| root on the running server | everything: keys are in its memory |
+| the host of a [confidential virtual machine](./security-deployment.md#the-running-server-and-its-host), under every condition set there | at most the graph's shape, plus the timing and size of the machine's disk and network traffic. A host that can change the server's binary, its configuration or a file the configuration names gets past the attestation, and reads everything |
 
-Note the fourth and last rows in particular: both were cases where one
-misbehaving connection could degrade or kill service for every other connection
-on the same worker.
+[Encryption](./encryption-guarantees.md#who-can-read-what) sets out the rows about files
+and keys in full.
 
-## What is still absent
+## What is not protected
 
-Load-bearing for an exposed deployment, and not present:
+- **The running server's memory.** Nothing protects against root on the
+  running server, or anything that takes over its process.
+- **Rollback and deletion of files.** Someone who can write the data files but
+  holds no key cannot make the server accept a value, row, index or grant it
+  did not write. They can still delete rows or files, or put an older copy
+  back. Nothing inside a data directory can prove it is the newest copy. The
+  [audit trail](./security-audit.md), with its beacons kept elsewhere, is the
+  evidence.
+- **The graph's shape.** Ids, connections, sizes and times are not encrypted.
+- **Memory between tenants, in part.** Some budgets are divided and some
+  results are capped, but [no tenant has a pool of its own](./security-tenancy.md#what-is-not-isolated).
+- **Tenants' speed.** Tenants share one process, one store and its write path,
+  so one can slow another with legitimate work within its limits.
+- **Column keys apart from tenant keys.** Both live in one key table, under one
+  custodian.
+- **The origin of a release.** No release carries a signature, an attestation
+  or an SBOM yet. See [Verifying a release](#verifying-a-release).
+- **A database that authenticates nobody.** One opened inside a program through
+  the library has security off unless the program turns it on. See
+  [Embedded databases](./security-access.md#embedded-databases).
 
-- **Authentication.** Credentials are accepted, not verified.
-- **TLS.** Traffic is plaintext, including those unverified credentials.
-- **Authorization.** No users, no roles, no grants.
-- **Rate limiting.** The row budget bounds one query's materialisation; it does
-  not make the engine fair between clients.
-- **An audit log.** Session lifecycle, authentication attempts, DDL and
-  authorization denials are **not recorded anywhere**. If you need to know who
-  did what, that record does not exist to be recovered.
+[Known limits](../known-limits.md#security) lists every known absence.
 
-## What the engine does protect
+## Deployment checklist
 
-Two things are enforced at a level that does not depend on the query layer, and
-they are worth knowing because they will still hold when authorization arrives.
+Set [`profile = "production"`](../reference/configuration-profiles.md#profile). It
+refuses to boot on most of the mistakes below. Then, in this order:
 
-**The keyspace is the gate, not the planner.** Property values that must never
-appear in plaintext are addressed by a *protected* KIND, and the storage layer
-refuses a plaintext write to a protected KIND unconditionally — including KINDs
-this build has never heard of, because the check is a range check rather than a
-list. There is no flag to disable it and no privileged caller.
+1. Turn on TLS, and give clients certificates or single sign-on tokens.
+2. Name the first administrator, and give administrators a certificate
+   authority of their own or a second factor.
+3. Keep the unlock material off the data's disk: split unlock, a passphrase,
+   OpenBao, or an unlock file on another volume.
+4. Keep the audit trail's beacons on persistent storage on another disk, and
+   export the trail to your collector.
+5. Grant no more than each role needs.
+6. Keep the server inside a network boundary you control. An unpublished
+   address, a non-standard port or a missing DNS record is not a control.
 
-**A user property value can never become a key component.** An LSM sorts by
-key, so a plaintext value in a key *is* order-preserving encryption, sorting
-attack included. This is enforced by a sealed trait, so the mistake is
-unrepresentable rather than reviewed for — and `cargo xtask hygiene` compiles a
-deliberately violating program and requires the build to fail *for the seal's
-reason*, then compiles a legitimate one and requires it to pass. One direction
-alone would certify the rule on the strength of an unrelated build error.
+[Deploying securely](./security-deployment.md) has a complete configuration
+file and the reason for each step.
 
-## Tenancy, honestly
+## The detail pages
 
-Every key begins with a realm and a namespace, so scans are tenant-local **by
-construction** and a per-tenant key can be derived from the prefix with no key
-table to keep consistent. That is real, and it is why the layout was frozen
-early.
+| page | answers |
+|---|---|
+| [Deploying securely](./security-deployment.md) | How do I configure a production server, and protect it from its own host? |
+| [Access](./security-access.md) | How is a client authenticated, what may it do, and when does a revocation bite? |
+| [Tenancy and limits](./security-tenancy.md) | What keeps tenants apart, and what may one identity or tenant take? |
+| [The audit trail](./security-audit.md) | What is recorded, what can the trail prove, and what do I do when it is refused? |
+| [Hardening](./security-hardening.md) | How does the server hold up against hostile bytes, files and dependencies? |
+| [Administration](./administration.md) | Which statements manage roles, grants, tenants, holds and approvals? |
+| [Encryption](./encryption.md) | What is encrypted, under which keys, and how are keys kept, rotated and destroyed? |
 
-But it is a *layout* property, not an access-control one. With no
-authentication, there is no identity to bind a realm to, so today the tenancy
-machinery isolates data rather than users. It isolates data only where every
-structure is keyed by the tenant as well as the key layout is: persisted index
-sidecars were once named by property token alone, and tokens repeat across
-graphs, so a restart could serve one namespace's index to another. They are now
-keyed by realm and namespace, and a sidecar in the old form is adopted by no
-one. Cross-tenant reports become meaningful when authentication exists — which
-is exactly how the [security policy](#reporting-a-vulnerability) scopes them.
+## Verifying a release
 
-## Memory safety and the supply chain
+**No release has been signed or attested yet.** The first signed release will
+be the first one the release workflow builds; until then, no asset has a
+signature or an attestation to verify. From that release on, each release's
+assets will be signed by the release workflow, with no key to lose: the
+signature binds each file to the repository, the workflow and the tag that
+built it. With
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
 
-- **No `unsafe`.** The workspace denies it, and there is none. A memory-safety
-  fault would therefore be in a dependency or in the compiler, and either is
-  worth knowing about.
-- **44 dependencies**, gated by `cargo deny check`: an allow-list of licences,
-  a deny-list of specific crates, and advisory checks. All permissive, no
-  copyleft. It was 39 until the regex engine arrived: `regex`, `regex-syntax`,
-  `regex-automata`, `aho-corasick` and `memchr` are what `=~` and the trigram
-  index rest on, and they are the only crates added since that count was taken.
-  Count them yourself — they are the `name =` entries in `Cargo.lock` that are
-  not workspace members.
-- **`ring` is the only cryptographic dependency.** `aws-lc-rs` and `aws-lc-sys`
-  are banned by name, and `deny.toml` records what that costs — they are
-  FIPS-validated and `ring` is not.
-- **One `cc` invocation, at most**, for any native dependency. No cmake, no
-  bindgen, no external shared library, no build-time process. Enforced by
-  `cargo xtask c-deps`, which keys on `links`/build-script presence rather than
-  on crate names.
+```sh
+cosign verify-blob engram-server-x86_64-unknown-linux-gnu.tar.gz \
+  --bundle engram-server-x86_64-unknown-linux-gnu.tar.gz.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/dsamford/engram/.github/workflows/release.yml@refs/tags/<tag>
+```
+
+Type the command from this page. Releases are built, signed and tagged in
+`dsamford/engram` and nowhere else, so the identity names it; fill in `<tag>`
+yourself, from what you knew before you downloaded anything: the tag of the
+release you downloaded, such as `v0.3.0`. `cargo xtask docs` fails unless this
+page and `SECURITY.md` name that repository, exactly, in every verification
+command they give.
+
+Take neither the command nor the tag from anything that came with the assets,
+and run no command or script that did. Whoever could replace an asset could
+replace a file beside it too, and a check they wrote would report whatever they
+liked. The release workflow is written to run this same command on every asset
+before it publishes any, and to publish no script of its own.
+
+**Never use a regular expression for the identity.** A pattern that matches the
+workflow's path also matches a workflow of that name in any other repository,
+and anyone can make one of those sign an asset that passes. `cargo xtask docs`
+refuses a pattern in this book, in `SECURITY.md` and in the workflows.
+
+The SBOM, `engram-server.cdx.json`, will be verified the same way, and lists
+every crate compiled into the binary with its version and licence.
+
+Each asset will also carry a build-provenance attestation, made by the same
+workflow in the same run and kept by GitHub against the asset's digest. The
+signature says the release workflow signed the file; the attestation says
+which repository, workflow, commit and run built it. Check it with the
+[GitHub CLI](https://cli.github.com/), logged in to GitHub:
+
+```sh
+gh attestation verify engram-server-x86_64-unknown-linux-gnu.tar.gz \
+  --repo dsamford/engram \
+  --cert-identity https://github.com/dsamford/engram/.github/workflows/release.yml@refs/tags/<tag>
+```
+
+Fill in `<tag>` as for cosign, from what you knew before you downloaded
+anything, and check the SBOM the same way. Name the signer with
+`--cert-identity`, which must match exactly. The CLI's `--signer-workflow`
+matches as a prefix, so it also passes that workflow at another ref, a branch
+included; `--signer-repo` accepts any workflow of the repository, and
+`--owner` any repository of the owner. Pass no `--custom-trusted-root`: a
+root that came with the assets certifies whatever identity its maker chose,
+the exact one included. Give no flag but these: `--repo` (`-R`),
+`--cert-identity`, `--bundle` (`-b`), `--deny-self-hosted-runners`,
+`--predicate-type`, `--source-ref`, `--source-digest`, `--signer-digest`,
+`--digest-alg` (`-d`), `--format`, `--jq`, `--template`, `--limit` (`-L`) and
+`--no-public-good`, each of which narrows the check or shapes what it prints.
+Another, such as `--hostname` or `--cert-oidc-issuer`, may widen what the
+exact signer is trusted under. `cargo xtask docs` refuses every flag not on
+that list, a regular expression among them, in this book, in `SECURITY.md`
+and in the workflows, whether the command is spelled `gh attestation verify`
+or `gh at verify`. The release workflow is written to run this check on every
+asset before it publishes any, and `cargo xtask pinned-actions` refuses a
+release job without it, or without the signature's check, or with either able
+to be skipped.
 
 ## Reporting a vulnerability
 
 Open a **private security advisory** through the repository's GitHub Security
-tab. Please do not open a public issue for an unfixed vulnerability.
+tab. Do not open a public issue for an unfixed vulnerability.
+[`SECURITY.md`](https://github.com/dsamford/engram/blob/main/SECURITY.md) says
+what to include, how soon to expect an answer and what is in scope.
 
-Include what you need to reproduce it: the version or commit, the statement or
-byte sequence, and what you observed. A crash is useful even without an
-analysis.
+## In the source
 
-### What to expect
-
-The project has **one maintainer**, and these commitments are deliberately
-modest so that they can actually be met — an unmet published SLA is worse than
-a small one.
-
-- **Acknowledgement within 7 days.** If you have not heard back, assume the
-  report was lost and send it again.
-- **An assessment within 30 days**, saying whether it is accepted and, if so, a
-  rough severity and intended timeline.
-- **No bounty programme.** Credit in the advisory and changelog if you want it,
-  none if you would rather not.
-
-There is no embargo policy yet, because there is no release cadence to
-coordinate with. If a fix will take longer than you are willing to wait, say so
-and a date can be agreed rather than left to drift.
-
-### Scope
-
-**In scope:** the engine, the Cypher implementation, the Bolt protocol
-handling, the storage and WAL formats, and the server.
-
-**Out of scope for now**, because they are documented absences rather than
-defects:
-
-- Anything an unauthenticated client can do. "An unauthenticated client can
-  read data" is the documented state. Reports of what an *authenticated* user
-  could do to another tenant become in scope when authentication exists.
-- Plaintext traffic. There is no TLS.
-- Denial of service through legitimate expensive queries. The row budget bounds
-  one query's materialisation; it does not make the engine fair.
+| What | Where |
+|---|---|
+| Authenticators, grants, the compiled policy of a session | [`crates/engram-authz/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-authz/src/lib.rs) |
+| Statement authorization, `LOGON`, administrative preconditions | [`crates/engram-bolt/src/server.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/server.rs): `authorize`, `finish_logon`, `run_admin` |
+| Refusals at boot, the production profile, weakened defaults | [`crates/engram-server/src/config.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/config.rs): `SecurityConfig::check_bind`, `check_profile`, `weakened` |
+| Labels, types and properties below a statement | [`crates/engram-graph/src/access.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/access.rs): `AccessScope`, `WriteScope` |
+| The release workflow, its signatures and attestations | [`.github/workflows/release.yml`](https://github.com/dsamford/engram/blob/main/.github/workflows/release.yml) |
+| The check on this page's verification commands | [`xtask/src/docs.rs`](https://github.com/dsamford/engram/blob/main/xtask/src/docs.rs): `release_verification` |
 
 ## Next
 
-- [Known limits](../known-limits.md) — the absences, in one place.
-- [Roadmap](../roadmap.md) — what is planned, and what is already built but not
-  yet a product.
-- [Operations](./operations.md) — running it day to day.
+- [Known limits](../known-limits.md): the absences, in one place.
+- [Roadmap](../roadmap.md): what is planned.
+- [Operations](./operations.md): running the server day to day.

@@ -5,9 +5,9 @@
 //! walked from that end — so the general path never scans the label and
 //! never materialises a member the probe rules out.
 //!
-//! The production KM listing `MATCH (w:KMWorkItem) WHERE true AND EXISTS {
-//! (w)-[:BELONGS_TO_PROJECT]->(:KMProject {id: $projectId}) } RETURN
-//! properties(w), [(w)-[:BELONGS_TO_PROJECT]->(p:KMProject) | p.id][0] …
+//! The production KM listing `MATCH (w:Anvil) WHERE true AND EXISTS {
+//! (w)-[:FORAGES_IN]->(:Aster {id: $projectId}) } RETURN
+//! properties(w), [(w)-[:FORAGES_IN]->(p:Aster) | p.id][0] …
 //! ORDER BY w.sortOrder SKIP … LIMIT …` materialised all 15.5k work items in
 //! full and opened a visitor scan per item for the 63 the project's incoming
 //! edges name — 1.8–2.0 s against Neo4j's 13 ms.
@@ -93,7 +93,7 @@ fn corpus() -> Graph {
             Value::Str(if (i / 30) % 5 == 0 { "done" } else { "open" }.to_string()),
         );
         let w = g.create_node(&["Item".into()], &m).expect("item");
-        g.create_rel(w, "BELONGS_TO", projs[(i % 30) as usize], &BTreeMap::new())
+        g.create_rel(w, "LEANS_ON", projs[(i % 30) as usize], &BTreeMap::new())
             .expect("belongs");
     }
     g
@@ -105,29 +105,29 @@ fn the_listing_is_seeded_from_the_projects_incoming_edges() {
     for (written, from_end) in [
         (
             // The production shape: a bare `properties(w)`, a comprehension, an ordered page.
-            "MATCH (w:Item) WHERE true AND EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } RETURN properties(w) AS w, [(w)-[:BELONGS_TO]->(p:Proj) | p.id][0] AS pid ORDER BY w.sortOrder ASC, w.itemId SKIP toInteger($offset) LIMIT toInteger($limit)",
-            "MATCH (p:Proj {id: $pid})<-[:BELONGS_TO]-(w:Item) RETURN properties(w) AS w, [(w)-[:BELONGS_TO]->(p2:Proj) | p2.id][0] AS pid ORDER BY w.sortOrder ASC, w.itemId SKIP toInteger($offset) LIMIT toInteger($limit)",
+            "MATCH (w:Item) WHERE true AND EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } RETURN properties(w) AS w, [(w)-[:LEANS_ON]->(p:Proj) | p.id][0] AS pid ORDER BY w.sortOrder ASC, w.itemId SKIP toInteger($offset) LIMIT toInteger($limit)",
+            "MATCH (p:Proj {id: $pid})<-[:LEANS_ON]-(w:Item) RETURN properties(w) AS w, [(w)-[:LEANS_ON]->(p2:Proj) | p2.id][0] AS pid ORDER BY w.sortOrder ASC, w.itemId SKIP toInteger($offset) LIMIT toInteger($limit)",
         ),
         (
             // The bare pattern-predicate spelling, unordered page.
-            "MATCH (w:Item) WHERE (w)-[:BELONGS_TO]->(:Proj {id: $pid}) RETURN w.itemId AS id ORDER BY id",
-            "MATCH (p:Proj {id: $pid})<-[:BELONGS_TO]-(w:Item) RETURN w.itemId AS id ORDER BY id",
+            "MATCH (w:Item) WHERE (w)-[:LEANS_ON]->(:Proj {id: $pid}) RETURN w.itemId AS id ORDER BY id",
+            "MATCH (p:Proj {id: $pid})<-[:LEANS_ON]-(w:Item) RETURN w.itemId AS id ORDER BY id",
         ),
         (
             // A further conjunct on the seed and a property projection.
-            "MATCH (w:Item) WHERE w.status = 'open' AND EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } RETURN w.itemId AS id, w.sortOrder AS s ORDER BY s, id",
-            "MATCH (p:Proj {id: $pid})<-[:BELONGS_TO]-(w:Item) WHERE w.status = 'open' RETURN w.itemId AS id, w.sortOrder AS s ORDER BY s, id",
+            "MATCH (w:Item) WHERE w.status = 'open' AND EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } RETURN w.itemId AS id, w.sortOrder AS s ORDER BY s, id",
+            "MATCH (p:Proj {id: $pid})<-[:LEANS_ON]-(w:Item) WHERE w.status = 'open' RETURN w.itemId AS id, w.sortOrder AS s ORDER BY s, id",
         ),
         (
             // The count, on the general path (the columnar aggregate is off in `general`).
-            "MATCH (w:Item) WHERE EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } RETURN count(w) AS n",
-            "MATCH (p:Proj {id: $pid})<-[:BELONGS_TO]-(w:Item) RETURN count(w) AS n",
+            "MATCH (w:Item) WHERE EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } RETURN count(w) AS n",
+            "MATCH (p:Proj {id: $pid})<-[:LEANS_ON]-(w:Item) RETURN count(w) AS n",
         ),
         (
             // An inline map on an UNDECLARED key does not pre-empt the probe:
             // that seek would probe an unscoped index and lose to the label.
-            "MATCH (w:Item {status: 'done'}) WHERE EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } RETURN count(w) AS n",
-            "MATCH (p:Proj {id: $pid})<-[:BELONGS_TO]-(w:Item {status: 'done'}) RETURN count(w) AS n",
+            "MATCH (w:Item {status: 'done'}) WHERE EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } RETURN count(w) AS n",
+            "MATCH (p:Proj {id: $pid})<-[:LEANS_ON]-(w:Item {status: 'done'}) RETURN count(w) AS n",
         ),
     ] {
         let want = general(&g, from_end);
@@ -162,12 +162,12 @@ fn the_listing_is_seeded_from_the_projects_incoming_edges() {
 fn negations_disjunctions_undeclared_ends_and_seekable_starts_are_left_alone() {
     let g = corpus();
     for src in [
-        "MATCH (w:Item) WHERE NOT EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } RETURN count(w) AS n",
-        "MATCH (w:Item) WHERE EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } OR w.sortOrder < 3 RETURN count(w) AS n",
-        "MATCH (w:Item) WHERE EXISTS { (w)-[:BELONGS_TO]->(:Proj {name: 'project 7'}) } RETURN count(w) AS n",
-        "MATCH (w:Item {itemId: 'item-0007'}) WHERE EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } RETURN count(w) AS n",
-        "MATCH (w:Item) WHERE w.itemId = 'item-0007' AND EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } RETURN count(w) AS n",
-        "MATCH (w:Item) WHERE EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) WHERE w.status = 'open' } RETURN count(w) AS n",
+        "MATCH (w:Item) WHERE NOT EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } RETURN count(w) AS n",
+        "MATCH (w:Item) WHERE EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } OR w.sortOrder < 3 RETURN count(w) AS n",
+        "MATCH (w:Item) WHERE EXISTS { (w)-[:LEANS_ON]->(:Proj {name: 'project 7'}) } RETURN count(w) AS n",
+        "MATCH (w:Item {itemId: 'item-0007'}) WHERE EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } RETURN count(w) AS n",
+        "MATCH (w:Item) WHERE w.itemId = 'item-0007' AND EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } RETURN count(w) AS n",
+        "MATCH (w:Item) WHERE EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) WHERE w.status = 'open' } RETURN count(w) AS n",
     ] {
         let want = general(&g, src);
         g.set_columnar_scans(false);
@@ -187,7 +187,7 @@ fn the_seed_never_answers_by_itself() {
     let mut p = params();
     p.insert("pid".to_string(), Value::Str("proj-99".to_string()));
     let q = parse_statement(
-        "MATCH (w:Item) WHERE EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } RETURN w.itemId AS id ORDER BY id",
+        "MATCH (w:Item) WHERE EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } RETURN w.itemId AS id ORDER BY id",
     )
     .expect("parse");
     g.set_columnar_scans(false);
@@ -198,7 +198,7 @@ fn the_seed_never_answers_by_itself() {
     // Every item of proj-07 is 'open' or 'done'; the status conjunct prunes.
     let open = general(
         &g,
-        "MATCH (w:Item) WHERE EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } AND w.status = 'done' RETURN count(w) AS n",
+        "MATCH (w:Item) WHERE EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } AND w.status = 'done' RETURN count(w) AS n",
     );
     assert_eq!(
         open,
@@ -208,7 +208,7 @@ fn the_seed_never_answers_by_itself() {
     g.set_columnar_scans(false);
     let got = rows(
         &g,
-        "MATCH (w:Item) WHERE EXISTS { (w)-[:BELONGS_TO]->(:Proj {id: $pid}) } AND w.status = 'done' RETURN count(w) AS n",
+        "MATCH (w:Item) WHERE EXISTS { (w)-[:LEANS_ON]->(:Proj {id: $pid}) } AND w.status = 'done' RETURN count(w) AS n",
     );
     g.set_columnar_scans(true);
     assert_eq!(got, open);

@@ -32,40 +32,16 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use engram_cypher::{Value, parse_any, parse_statement};
-use engram_graph::{Graph, ScopedExec, SerialExec, run_query, run_stmt};
+use engram_graph::{Graph, SerialExec, run_query, run_stmt};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
 
-/// The test-lane threaded executor — the same shape as the server's
-/// production implementor (tests may spawn; the engine may not).
-struct TestExec(usize);
+#[path = "support/morsel_exec.rs"]
+mod morsel_exec;
 
-impl ScopedExec for TestExec {
-    fn width(&self) -> usize {
-        self.0
-    }
-
-    fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
-        let threads = self.0.min(n).max(1);
-        let cursor = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    loop {
-                        let i = cursor.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        f(i);
-                    }
-                });
-            }
-        });
-    }
-}
+use morsel_exec::TestExec;
 
 fn ddl(g: &Graph, q: &str) {
     let s = parse_any(q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));
@@ -387,4 +363,68 @@ fn a_few_seeds_walking_several_hops_split_below_the_floor() {
     assert_eq!(split_light, serial_light);
     assert!(fired(&th), "a multi-hop path's few seeds must split");
     assert!(!fired(&tl), "a one-hop path's few seeds stay under the floor");
+}
+
+/// A `LIMIT` past a `WHERE` the seed cap does not take (it takes a plain
+/// `LIMIT` over one label alone) leaves the scan split, and the split stops at
+/// the window that fills the limit (ledger L-2400). Its drain turned the
+/// sink's `Saturated` into `Ok`, so every later window ran: each of the 6,000
+/// seeds tested and discarded for five rows. The first window is 64 seeds a
+/// worker, 256 here, and a window after one whose rows were cheap grows.
+///
+/// Each shape's WHERE tests the start's identity, which the seed's column
+/// filter does not take: a WHERE testing a property is answered from the
+/// label's columns before the drive, and what it keeps is driven on one
+/// thread here, never split. The unlabelled shape's seeds are each read by id
+/// (`drive_seed_ids`); the labelled shape's are bound from the label's
+/// columns (`drive_seeds`), reading no node on any tree, so its windows are
+/// its measure.
+///
+/// What the drive did is read first: no window grew past the first, and the
+/// unlabelled shape read the first window's nodes and no more (and its five
+/// seeks). Then the counter that names the stop. Both shapes' figures are
+/// gathered and printed before any is asserted.
+#[test]
+fn a_limit_past_a_filter_stops_the_split_scan_at_its_window() {
+    let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    ddl(&g, "UNWIND range(0, 5999) AS i CREATE (:Q {id: i})");
+    let shapes = [
+        (
+            "MATCH (s) WHERE NOT elementId(s) STARTS WITH 'x' WITH elementId(s) AS x LIMIT 5 \
+             MATCH (n) WHERE elementId(n) = x RETURN x",
+            true,
+        ),
+        ("MATCH (s:Q) WHERE NOT elementId(s) STARTS WITH 'x' WITH s.id AS k LIMIT 5 RETURN k", false),
+    ];
+    let mut figures = Vec::new();
+    for (q, by_id) in shapes {
+        let out = agree(&g, q);
+        g.set_parallel_min_rows(2);
+        g.set_exec(Some(Arc::new(TestExec(4))));
+        let (_, trace) = engram_observe::with_trace(|| rows(&g, q));
+        g.set_exec(None);
+        let c = |k: &str| trace.counters().get(k).copied().unwrap_or(0);
+        let f = (
+            out.len(),
+            c("interp.seed scan driven in parallel"),
+            c("interp.seed window grew: its rows were cheap"),
+            c("graph.projected node materialisations"),
+            c("interp.seed drive stopped: its sink was full"),
+        );
+        println!(
+            "L-2400 figures: rows {}, split {}, windows grown {}, nodes read {}, stopped {}: {q}",
+            f.0, f.1, f.2, f.3, f.4
+        );
+        figures.push((q, by_id, f));
+    }
+    for (q, by_id, (answered, split, grew, read, stopped)) in figures {
+        let said = format!("rows {answered}, split {split}, windows grown {grew}, nodes read {read}, stopped {stopped}: {q}");
+        assert_eq!(answered, 5, "{said}");
+        assert!(split >= 1, "the split must engage: {said}");
+        assert_eq!(grew, 0, "a window past the first ran: {said}");
+        if by_id {
+            assert!((256..=256 + 5).contains(&read), "nodes read past the first window: {said}");
+        }
+        assert_eq!(stopped, 1, "{said}");
+    }
 }

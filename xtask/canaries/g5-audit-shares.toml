@@ -1,0 +1,135 @@
+# Gate G5, the audit trail fails closed per source, not globally: a flood of
+# auditable refusals fills its own share of the trail, never another
+# tenant's (remediation plan M28). The mechanism is engram-server's
+# src/audit.rs — the channel shared out among the shares that fill it, and
+# a refusal that repeats counted rather than taken each time — with the
+# share each record is charged to named by the session that makes it.
+#
+# The M28+G5 fix stage could not run these: the permission system refused
+# its mutation runs. Each entry takes one part of the mechanism away.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g5-every-share-is-one-queue"
+gate = "G5"
+what = "every share may fill the whole channel, as one bounded queue for everybody, so a flood of failed logins from enough addresses leaves no room for a tenant's denial"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+    if lazy {
+        held.saturating_mul(2) < due
+            && total.saturating_mul(2) < limit
+            // Taken, the member is one of `members` holding records.
+            && fits(held + 1, total + 1, members, room, false)
+    } else {
+        held < due && total < limit
+    }
+'''
+new = '''
+    let _ = (held, due, limit);
+    if lazy {
+        total.saturating_mul(2) < room
+    } else {
+        total < room
+    }
+'''
+
+[[canary.edit]]
+file = "crates/engram-server/src/audit.rs"
+old = '''
+        let members = self.active.load(Ordering::Acquire) + usize::from(u.queued() == 0);
+        (self.queue / (members + 1)).max(1) + usize::from(u.placed)
+'''
+new = '''
+        let _ = (self.active.load(Ordering::Acquire), u.queued(), u.placed);
+        self.queue
+'''
+
+# And a source group's part of the unauthenticated share is the whole of
+# that share (remediation plan M31's fixed bound): left in, it caps every
+# group below the queue on its own, and the flood leaves room for realm 7
+# whether the shares are shared out or not.
+[[canary.edit]]
+file = "crates/engram-server/src/audit.rs"
+old = '''
+    fn group_room(&self, room: usize) -> usize {
+        (room / (usize::from(self.groups) + 1)).max(1)
+    }
+'''
+new = '''
+    fn group_room(&self, room: usize) -> usize {
+        room
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_flood_of_failed_logins_cannot_make_the_trail_refuse_another_tenant"
+fn = "a_flood_of_failed_logins_cannot_make_the_trail_refuse_another_tenant"
+expect = "the flood used realm 7's share"
+
+[[canary]]
+name = "g5-every-repetition-is-a-first"
+gate = "G5"
+what = "a refusal repeated within its interval is taken as a record of its own however many came before it, so every throttled login is a durable record and a flood of them fills its share as fast as it is refused"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+                if t.taken {
+'''
+new = '''
+                if t.taken && false {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "throttled_logins_are_recorded_once_per_interval_with_their_count"
+fn = "throttled_logins_are_recorded_once_per_interval_with_their_count"
+expect = "throttled logins from one source in one interval are not one record of the first and one counting the rest"
+
+[[canary]]
+name = "g5-a-denial-is-charged-to-the-realm-it-names"
+gate = "G5"
+what = "a record is charged to the realm it is filed under instead of the share its session names, so one tenant's refusals naming another tenant's realm use up that tenant's share of the trail"
+file = "crates/engram-server/src/auth.rs"
+old = '''
+        h.ticketed_charged(
+            charge,
+            realm,
+'''
+new = '''
+        h.ticketed_charged(
+            Charge {
+                share: AuditShare::Realm(realm),
+                ..charge
+            },
+            realm,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::denied_statements_naming_another_realm_do_not_use_its_audit_quota"
+expect = "they used up realm 2's share of the trail"
+
+# A share's own record that nobody waits for may not refuse its next one
+# (L-1936): a connection's opening took the last room of its client's part,
+# and the connection's LOGON was refused until the trail had written it.
+[[canary]]
+name = "g5-a-record-nobody-waits-for-takes-the-last-room"
+gate = "G5"
+what = "a record nobody waits for may take the last room its share has, so a connection's opening leaves its own LOGON no room for the failure it may have to record"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+            && total.saturating_mul(2) < limit
+            // Taken, the member is one of `members` holding records.
+            && fits(held + 1, total + 1, members, room, false)
+'''
+new = '''
+            && total.saturating_mul(2) < limit
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_record_nobody_waits_for_never_takes_the_last_room_its_share_has"
+expect = "left a client's part of the share no room for the failure its LOGON may have to record"

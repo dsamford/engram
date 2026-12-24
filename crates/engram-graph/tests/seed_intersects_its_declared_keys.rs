@@ -80,7 +80,7 @@ fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     ddl(
         &g,
-        "CREATE INDEX commitment_user_status FOR (n:Commitment) ON (n.userId, n.status)",
+        "CREATE INDEX commitment_user_status FOR (n:Vetch) ON (n.userId, n.status)",
     );
     for i in 0..2000i64 {
         let user = i % 50;
@@ -100,13 +100,13 @@ fn corpus() -> Graph {
                 i % 60
             )),
         );
-        g.create_node(&["Commitment".into()], &m)
+        g.create_node(&["Vetch".into()], &m)
             .expect("commitment");
     }
     g
 }
 
-const ORIG: &str = "MATCH (c:Commitment {userId: $userId, status: 'open'}) \
+const ORIG: &str = "MATCH (c:Vetch {userId: $userId, status: 'open'}) \
     RETURN properties(c) AS c ORDER BY c.dueAt ASC LIMIT 200";
 
 #[test]
@@ -150,7 +150,7 @@ fn b_the_intersection_keeps_exactly_the_survivors() {
 #[test]
 fn c_the_where_spelling_and_a_single_key() {
     let g = corpus();
-    let where_form = "MATCH (c:Commitment {userId: $userId}) WHERE c.status = 'open' \
+    let where_form = "MATCH (c:Vetch {userId: $userId}) WHERE c.status = 'open' \
         RETURN properties(c) AS c ORDER BY c.dueAt ASC LIMIT 200";
     let want = scanned(&g, where_form, "u1");
     assert_eq!(want.len(), 10);
@@ -159,7 +159,7 @@ fn c_the_where_spelling_and_a_single_key() {
     assert_eq!(got, want);
     assert_eq!(narrowed_to_both_keys(&c), 1, "{c:?}");
 
-    let single = "MATCH (c:Commitment {userId: $userId}) RETURN count(c) AS n";
+    let single = "MATCH (c:Vetch {userId: $userId}) RETURN count(c) AS n";
     let want = scanned(&g, single, "u30");
     let _ = rows(&g, single, "u30");
     let (got, c) = traced(&g, single, "u30");
@@ -180,11 +180,11 @@ fn d_two_single_key_indexes_still_intersect() {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     ddl(
         &g,
-        "CREATE INDEX commitment_user FOR (n:Commitment) ON (n.userId)",
+        "CREATE INDEX commitment_user FOR (n:Vetch) ON (n.userId)",
     );
     ddl(
         &g,
-        "CREATE INDEX commitment_status FOR (n:Commitment) ON (n.status)",
+        "CREATE INDEX commitment_status FOR (n:Vetch) ON (n.status)",
     );
     for i in 0..2000i64 {
         let user = i % 50;
@@ -202,7 +202,7 @@ fn d_two_single_key_indexes_still_intersect() {
                 i % 60
             )),
         );
-        g.create_node(&["Commitment".into()], &m)
+        g.create_node(&["Vetch".into()], &m)
             .expect("commitment");
     }
     // u30 has 40 commitments, none open.

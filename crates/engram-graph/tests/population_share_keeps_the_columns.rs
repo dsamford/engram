@@ -4,10 +4,10 @@
 //! column cache keeps — and restricts them to the population, so the next
 //! statement over that label reads nothing.
 //!
-//! The production email classification listing (`MATCH (n:UserDataNode
+//! The production email classification listing (`MATCH (n:Alder
 //! {userId: $userId, nodeType: 'email'}) WHERE n.classified = true AND
-//! (n.abuseStatus IS NULL OR n.abuseStatus IN ['clean', 'approved']) RETURN
-//! n.sentimentLabel AS sentiment, … n.semanticLabels AS semanticLabels`)
+//! (n.cedarFrond IS NULL OR n.cedarFrond IN ['clean', 'approved']) RETURN
+//! n.chestnutSeed AS sentiment, … n.chestnutBud AS chestnutBud`)
 //! projects eight properties over 18k of the 38k emails: a population read
 //! is never kept, so every run gathered 18k records (1,005 ms against
 //! Neo4j's 207 on the mirror) and the next run gathered them again.
@@ -73,7 +73,7 @@ fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     ddl(
         &g,
-        "CREATE INDEX udn_user_type FOR (n:UserDataNode) ON (n.userId, n.nodeType)",
+        "CREATE INDEX udn_user_type FOR (n:Alder) ON (n.userId, n.nodeType)",
     );
     for i in 0..4_000i64 {
         let big = i < 2_000;
@@ -87,36 +87,36 @@ fn corpus() -> Graph {
         m.insert("classified".into(), Value::Bool(i % 25 != 0));
         if i % 7 == 0 {
             m.insert(
-                "abuseStatus".into(),
+                "cedarFrond".into(),
                 s(if i % 14 == 0 { "clean" } else { "flagged" }),
             );
         }
         m.insert(
-            "sentimentLabel".into(),
+            "chestnutSeed".into(),
             s(["neutral", "positive", "negative"][(i % 3) as usize]),
         );
-        m.insert("sentimentTone".into(), s("automated"));
-        m.insert("urgencyScore".into(), Value::Int(i % 5));
+        m.insert("chestnutPod".into(), s("automated"));
+        m.insert("chestnutKnot".into(), Value::Int(i % 5));
         m.insert("contentType".into(), s("newsletter"));
         m.insert("senderType".into(), s("marketing"));
         m.insert("priority".into(), s("informational"));
         m.insert("actionRequired".into(), Value::Bool(i % 9 == 0));
         m.insert(
-            "semanticLabels".into(),
+            "chestnutBud".into(),
             Value::List((vec![s("newsletter"), s("promotional")]).into()),
         );
         m.insert("subject".into(), s(&format!("Subject line {i}")));
         m.insert("content".into(), s(&"email body text ".repeat(40)));
-        g.create_node(&["UserDataNode".into()], &m).expect("node");
+        g.create_node(&["Alder".into()], &m).expect("node");
     }
     g
 }
 
-const LISTING: &str = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'}) \
-    WHERE n.classified = true AND (n.abuseStatus IS NULL OR n.abuseStatus IN ['clean', 'approved']) \
-    RETURN n.sentimentLabel AS sentiment, n.sentimentTone AS tone, n.urgencyScore AS urgency, \
+const LISTING: &str = "MATCH (n:Alder {userId: $userId, nodeType: 'email'}) \
+    WHERE n.classified = true AND (n.cedarFrond IS NULL OR n.cedarFrond IN ['clean', 'approved']) \
+    RETURN n.chestnutSeed AS sentiment, n.chestnutPod AS tone, n.chestnutKnot AS urgency, \
     n.contentType AS contentType, n.senderType AS senderType, n.priority AS priority, \
-    n.actionRequired AS actionRequired, n.semanticLabels AS semanticLabels";
+    n.actionRequired AS actionRequired, n.chestnutBud AS chestnutBud";
 
 /// The first run reads the label whole and keeps its eight columns; the
 /// second is served from the cache and touches no record and no column
@@ -167,9 +167,9 @@ fn b_a_small_population_is_not_read_whole() {
     let g = corpus();
     // Nine notes of the other user: 100 of 4,000 nodes are notes, 50 of
     // them the other user's — well under an eighth of the label.
-    let small = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'note'}) \
+    let small = "MATCH (n:Alder {userId: $userId, nodeType: 'note'}) \
         WHERE n.classified = true \
-        RETURN n.sentimentLabel AS sentiment, n.priority AS priority";
+        RETURN n.chestnutSeed AS sentiment, n.priority AS priority";
     let want = control(&g, small, "u-other");
     assert!(!want.is_empty() && want.len() < 100, "{}", want.len());
     let (got, c) = traced(&g, small, "u-other");
@@ -182,8 +182,8 @@ fn b_a_small_population_is_not_read_whole() {
 #[test]
 fn c_presence_columns_are_kept_too() {
     let g = corpus();
-    let src = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'}) \
-        RETURN n.nodeId AS id, n.abuseStatus IS NOT NULL AS flagged";
+    let src = "MATCH (n:Alder {userId: $userId, nodeType: 'email'}) \
+        RETURN n.nodeId AS id, n.cedarFrond IS NOT NULL AS flagged";
     let want = control(&g, src, "u-big");
     assert_eq!(want.len(), 1_900);
     let (first, c1) = traced(&g, src, "u-big");

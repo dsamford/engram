@@ -16,15 +16,26 @@
 //! real server. Anything the parser accepts, the server must answer, and must
 //! still be serving afterwards.
 
-use engram_bolt::client::Client;
-use engram_key::{Namespace, Realm};
-use engram_store::Store;
+use std::sync::Arc;
 
+use engram_key::{Namespace, Realm};
+use engram_server::ServerConfig;
+use engram_server::config::SecurityConfig;
+use engram_store::Store;
+use engram_test_tls::pki;
+
+/// A server with authentication off and the harness's TLS, as a deployment's
+/// is configured.
 fn start_server() -> std::net::SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
+    let cfg = ServerConfig {
+        security: Some(Arc::new(sec)),
+        ..ServerConfig::from_env()
+    };
     std::thread::spawn(move || {
-        let _ = engram_server::run_server(listener, || (Store::new(), Realm(1), Namespace(1)));
+        let _ = engram_server::run_server_with_config(listener, || (Store::new(), Realm(1), Namespace(1)), cfg);
     });
     addr
 }
@@ -82,7 +93,7 @@ fn cases(d: usize) -> String {
 #[test]
 fn the_deepest_accepted_statement_of_every_shape_is_answered() {
     let addr = start_server();
-    let mut c = Client::connect(addr).expect("connect");
+    let mut c = engram_test_tls::connect(addr).expect("connect");
     for (name, shape) in [
         ("lists", lists as fn(usize) -> String),
         ("parenthesised arithmetic", parens),
@@ -98,6 +109,6 @@ fn the_deepest_accepted_statement_of_every_shape_is_answered() {
         assert_eq!(rows.len(), 1, "{name} at depth {depth}: one row");
     }
     // Still serving: the process did not abort under any of the above.
-    let mut again = Client::connect(addr).expect("the server is still accepting");
+    let mut again = engram_test_tls::connect(addr).expect("the server is still accepting");
     assert_eq!(again.run("RETURN 1 AS one").expect("still answering"), 1);
 }

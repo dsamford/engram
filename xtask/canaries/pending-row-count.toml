@@ -1,0 +1,40 @@
+# What a transaction's writes change of a count is kept and folded forward,
+# under a gate of GraphLayer's (ledger L-2680).
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2680-a-count-reads-every-row-its-transaction-made"
+gate = "D3"
+what = "a count inside a transaction reads every row the transaction has buffered again, so each row of a batch MERGE, which asks for its label's size, reads every row before it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                if c[at].clock != clock {
+'''
+new = '''
+                if c[at].clock != clock || c[at].mark > 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_merges_rows_do_not_read_the_rows_before_them"
+fn = "a_batch_merge_reads_as_much_a_row_whatever_its_rows"
+expect = "a MERGE's row reads the rows before it"
+
+[[canary]]
+name = "d3-l2680-a-row-written-twice-is-counted-twice"
+gate = "D3"
+what = "a row a transaction writes again counts beside what its first write counted, so a node made and deleted in one transaction stays in its label's count"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        self.delta += now - before;
+'''
+new = '''
+        self.delta += now - before * 0;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_merges_rows_do_not_read_the_rows_before_them"
+fn = "a_count_between_a_transactions_writes_is_what_its_rows_say"
+expect = "after `"

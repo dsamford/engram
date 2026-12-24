@@ -8,11 +8,129 @@ description = "The out-of-envelope TCP adapter: bolt:// over std::net, one engin
 
 [dependencies]
 engram-bolt.workspace = true
+# `export` and `import`: datasets as Parquet or Arrow IPC. In the server too:
+# `engram.export.file`'s Parquet form, encoded from decrypted values before it
+# is sealed, and `open-export`'s read of an opened Parquet export's footer.
+parquet.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-ipc.workspace = true
 engram-cypher.workspace = true
 engram-graph.workspace = true
+# The embedding providers' transport (D6): the same `ureq` over `rustls` with
+# `ring` the OpenBao client below uses (`rustls`, `ring` and `blake3` are
+# declared with it); `ring` also signs the capability token's HMAC, and
+# `blake3` is the audit digest of an embedded text.
+ureq.workspace = true
+serde_json.workspace = true
 engram-key.workspace = true
 engram-observe.workspace = true
 engram-store.workspace = true
+# The procedure catalogue, so a grant or deny on a procedure names one the
+# server has. Pure data.
+engram-proc.workspace = true
+# The WAL's logical length, to tell a fresh data directory from one that
+# already holds plaintext before encryption at rest is decided; its
+# read-only reader and writer, for backup and restore; and its process-wide
+# fsync counter, which `tests/group_commit_fsyncs.rs` reads to prove batching
+# happens by sharing fsyncs, not by skipping them.
+engram-log.workspace = true
+# The audit chain, the key ring that seals it, and the keystore that custodies
+# the ring's root keys (security milestone §5.1, §6.1).
+engram-audit.workspace = true
+engram-authz.workspace = true
+engram-crypto.workspace = true
+engram-keystore.workspace = true
+# OpenBao: Transit as the key custodian, customer-held keys, `bao:` secret
+# references and PKI certificates (security milestone §6.1–§6.2).
+engram-bao.workspace = true
+zeroize.workspace = true
+# OpenID Connect: bearer tokens from Zitadel or any provider (§4.3).
+engram-oidc.workspace = true
+# The configuration file and TLS (security milestone §4.1): see the root
+# manifest for what each is trusted with.
+rustls.workspace = true
+rustls-webpki.workspace = true
+x509-cert.workspace = true
+toml.workspace = true
+serde.workspace = true
+# SHA-256 of a client certificate's public key — its identity across reissues.
+ring = "0.17"
+# The effective configuration's digest, reported at boot.
+blake3 = "1"
+# The TLS configuration and the namespace registry are swapped whole, so a
+# handshake or a HELLO reads a consistent snapshot without a lock.
+arc-swap = "1"
+# The stop. SIGTERM (a Kubernetes pod stop, `systemctl stop`) and SIGINT
+# (Ctrl-C) are caught, so the audit trail publishes its last beacon before the
+# process exits — without it a routine stop leaves the last minute of the
+# chain unattested. Trusted with one thing: installing a handler that stores
+# `true` in an atomic flag, which needs `unsafe` this workspace denies and std
+# does not offer. Pure Rust over `libc`, already in the tree; its one `cc` use
+# is behind a feature not taken, and default features are off, so there is no
+# iterator and no thread of its own — the server's stop thread polls the flag.
+signal-hook = { version = "0.4", default-features = false }
+# The free space of the volume a paged store lives on, read before a full
+# compaction, which writes the whole store again before it lets its inputs
+# go: one the volume has no room for is declined (ledger L-2128; the owner,
+# 2026-11-05: "Yes, take the dependency"). std has no safe reading of it, and
+# this workspace writes no `unsafe` for it. Trusted with one call,
+# `fs4::available_space`: statvfs through `rustix` on Linux and macOS (pure
+# Rust, its own system-call layer on Linux, so no C), and GetDiskFreeSpaceExW
+# through `windows-sys`, already in the tree, on Windows. Default features
+# off: nothing of its file locks or async runtimes is taken.
+fs4 = { version = "1.1", default-features = false }
+
+# The stop on Windows' console close, logoff and shutdown, which end the
+# process as soon as a handler of theirs returns, or about five seconds on: a
+# handler that holds the process until the audit trail's last beacon is
+# published (R4 audit-ops, under decision D5).
+# Microsoft's own bindings to the Win32 API, pure Rust: its imports are
+# `raw-dylib`, so there is no build script, no C and no import library
+# (`cargo xtask c-deps`). Trusted with twelve calls: registering that handler
+# (SetConsoleCtrlHandler); for the memory governor (ledger L-1462), asking
+# how much memory the system has committed to this process
+# (GetCurrentProcess and K32GetProcessMemoryInfo); for its default ceiling
+# (ledger L-1463), asking how much memory the process may use: the memory
+# limit of the job object it is in (QueryInformationJobObject), else the
+# machine's physical memory (GlobalMemoryStatusEx), and whether it is in a
+# job at all (IsProcessInJob), where a job enclosing that one may set a
+# lower limit Windows does not report (ledger L-1550); and, run as a service
+# (the owner's decision of 2026-10-17, item 40), handing the main thread to
+# the service control manager's dispatcher (StartServiceCtrlDispatcherW),
+# registering the handler of its controls (RegisterServiceCtrlHandlerExW)
+# and saying the service's state (SetServiceStatus); and, for the CPUs the
+# server sizes its engine workers and its query width to (ledger L-1725),
+# asking what confines the process to fewer than the machine has: its
+# affinity mask (GetProcessAffinityMask), the CPU rate cap of the job object
+# it is in (QueryInformationJobObject again) and the machine's processors in
+# every group (GetActiveProcessorCount), which the standard library's count
+# reads on Linux and not on Windows. The version is the one the keystore
+# already takes, so the lock file gains no crate. The calls are in
+# src/console.rs, src/process_cpus_windows.rs, src/process_memory_windows.rs
+# and src/service.rs, the four files of this crate `unsafe` is written in on
+# Windows (`cargo xtask unsafe-fence`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+# The memory governor's reading on macOS (ledger L-1462): how much physical
+# memory the system holds against this process (proc_pid_rusage), and, for
+# its default ceiling (ledger L-1463), how much the machine has
+# (sysctlbyname "hw.memsize"). `libc` is the Rust project's own bindings to
+# the C library, already in the tree through `signal-hook`, so the lock file
+# gains no crate; it declares the C library's functions and compiles no C.
+# Trusted with those two calls, in src/process_memory_macos.rs, the one file
+# of this crate `unsafe` is written in on macOS (`cargo xtask unsafe-fence`).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 # The multi-worker server (ENGRAM_SERVER_WORKERS>1) shares one heap across worker
 # threads. musl's `mallocng` — like every SINGLE-ARENA allocator — serialises
@@ -33,6 +151,84 @@ workspace = true
 
 [dev-dependencies]
 engram-observe.workspace = true
-# For `tests/group_commit_fsyncs.rs`, which reads the WAL's process-wide fsync
-# counter to prove batching happens by sharing fsyncs, not by skipping them.
-engram-log.workspace = true
+# The tests' TLS (crates/engram-test-tls): the authority each test binary
+# mints, the server certificate a test's server presents, and the clients
+# that verify it, which every test reaching a server connects through. By
+# path and without a version, so `cargo publish` leaves it out of the
+# published crate.
+engram-test-tls = { path = "../engram-test-tls" }
+# Test certificates, minted per run so no private key is ever checked in.
+# `ring`, never `aws-lc-rs`: the same ban holds for dev-dependencies.
+rcgen = { workspace = true, features = ["x509-parser"] }
+# The OpenBao stand-in the tests share with `engram-bao` (by path): its
+# bodies, its base64, and its seconds-long certificates.
+serde_json.workspace = true
+base64.workspace = true
+time = { version = "0.3", default-features = false, features = ["std"] }
+# The OpenID Connect stand-in the tests share with `engram-oidc`: it signs.
+# Against a real Zitadel it signs the machine users' jwt-bearer assertions too,
+# posted over the same HTTPS client and platform roots the server trusts.
+jsonwebtoken.workspace = true
+ureq.workspace = true
+rustls-native-certs.workspace = true
+# The Zitadel stand-in (`engram-oidc/tests/support/zitadel.rs`, ledger
+# L-1175) makes its RSA keys per run, so no private key is checked in: `ring`
+# signs with an RSA key but makes none, so each is two primes searched for
+# with this crate's arithmetic. Pure Rust, no `links` and no build script
+# (`cargo xtask c-deps` clears it), and already in the tree under
+# `jsonwebtoken`'s `simple_asn1` and `rcgen`'s `der-parser`. Trusted with
+# test keys only: a dev-dependency.
+num-bigint = "0.4"
+# The OpenBao stand-in, and a bookmark sealed by hand under an older
+# generation, seal outside the key ring (remediation plan L6). The seeded
+# key generator mints the subjects the subject table's measurement holds
+# (tests/what_the_subject_table_holds_at_ten_thousand_tenants.rs), each run
+# the same ones.
+engram-crypto = { workspace = true, features = ["sealers-for-test", "deterministic-keys"] }
+# The column-rewrite and schema-declare hooks, for the tests that stand an
+# administrator's change inside a column rewrite or a declaration (the NEW-7
+# review), the refresh-pass hook, for the tests that watch one realm's
+# maintenance pass beside another's (ledger L-1521), and the seam that has a
+# build report a measurement switch it was not compiled with, for the test
+# that the boot refuses one (ledger L-1218).
+# Tests only: the hygiene fence holds `race-hooks-for-test` out of
+# every build that serves. A test build unifies it with the [dependencies]
+# entry, so the tests link one engram-graph, the hooks' build.
+engram-graph = { workspace = true, features = ["race-hooks-for-test"] }
+# Gate G4's stall seam (ledger L-1731): a session's RUN and LOGON pass it with
+# the realm they act in, so the gate's canaries can slow one realm's alone.
+# It does nothing as built. Tests only, held out of every serving build by the
+# hygiene fence, as `race-hooks-for-test` is.
+engram-bolt = { workspace = true, features = ["stall-seam-for-test"] }
+# The seam that names a block cache's floor, for the test that a transient past
+# the memory ceiling's high-water mark does not refuse for ever (ledger
+# L-1976): its cache of a few megabytes is otherwise held whole by the 64 MiB
+# the floor never goes under. And the seam that gives a store 10,000 tenants'
+# index copies, for the reclaim's take timed at that scale (owner item 48).
+# Tests only, held out of every serving build by the hygiene fence.
+engram-store = { workspace = true, features = ["fault-hooks-for-test"] }
+
+# For gate G4's harness (tests/no_tenant_can_stall_or_lock_out_another.rs):
+# binds a client socket's SOURCE address, so one tenant's logons and another's
+# come from different loopback addresses (127.0.0.2 to 127.0.0.5). The
+# standard library has no source-bind-then-connect; `socket2` is the thin,
+# pure-Rust winsock/`libc` wrapper the ecosystem uses for it (no `links`, no
+# build script, no native toolchain — `cargo xtask c-deps` clears it). A
+# dev-dependency only: nothing in the shipped crate uses it.
+socket2 = "0.6"
+
+# The default memory ceiling's tests on Windows (ledgers L-1463 and L-1550,
+# src/process_memory_windows.rs), and the CPU count's (ledger L-1725,
+# src/process_cpus_windows.rs): they make job objects with memory limits,
+# one nested in another too, or with CPU rate caps and affinity limits, put
+# a child process in them, and close them (CreateJobObjectW,
+# SetInformationJobObject, AssignProcessToJobObject, CloseHandle), so the
+# child reads limits real jobs set. The same crate and version as the
+# [dependencies] entry, with the features those calls need: tests only.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

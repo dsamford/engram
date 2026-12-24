@@ -1,0 +1,86 @@
+# A paged store's seal holds every writer and every reader of the write tail
+# out, so it moves the tail's shards into the segment as they stand (ledger
+# L-2690): the segment looks for a key in the shard its first bytes pick,
+# walks a span over several shards in key order, and takes the measure the
+# tail kept as its versions arrived. None is one of the plan's twelve gates,
+# so each entry names D3.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-paged-stores-seal-merges-under-its-latches"
+gate = "D3"
+what = "a paged store's seal merges the tail's shards key by key with every latch held, so every writer waits for as long as the tail is large"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let segment = if self.inner.paged.load(std::sync::atomic::Ordering::Acquire) {
+'''
+new = '''
+        let segment = if self.inner.paged.load(std::sync::atomic::Ordering::Acquire) && seq == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_paged_stores_seal_moves_its_tail_whole"
+fn = "a_tail_sealed_and_not_yet_spilled_answers_a_writer_a_reader_and_a_crash"
+expect = "a paged store's seal merged the tail under its latches"
+
+[[canary]]
+name = "d3-a-sealed-tails-shards-are-walked-out-of-order"
+gate = "D3"
+what = "a walk of a span over several of a sealed tail's shards takes the greatest of their next keys, not the least, so a merge with the other segments misses rows"
+file = "crates/engram-store/src/segment.rs"
+old = '''
+        self.key.cmp(other.key)
+'''
+new = '''
+        other.key.cmp(self.key)
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "segment::sealed_shards_tests::a_tails_shards_sealed_as_they_stood_answer_as_the_merged_tail_does"
+expect = "or out of key order"
+
+[[canary]]
+name = "d3-a-span-over-shards-is-read-from-one"
+gate = "D3"
+what = "a span that begins at one node's rows and ends past them is read from that node's shard alone, so the rows of every other shard are missing"
+file = "crates/engram-store/src/tail.rs"
+old = '''
+            (Some(past), Some(hi)) => hi <= past.as_slice(),
+'''
+new = '''
+            (Some(past), Some(hi)) => hi <= past.as_slice() || hi > lo,
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "segment::sealed_shards_tests::a_tails_shards_sealed_as_they_stood_answer_as_the_merged_tail_does"
+expect = "two nodes' rows"
+
+[[canary]]
+name = "d3-a-tail-does-not-measure-its-versions"
+gate = "D3"
+what = "the tail measures none of its versions as they arrive, so the sealed segment says its newest commit is 0, and a validation that asks the segments passes over a commit it holds"
+file = "crates/engram-store/src/tail.rs"
+old = '''
+        self.shape.version(&v);
+'''
+new = '''
+        self.shape.version(&Version { commit_ts: 0, value: None, sealed: false, at_rest: false });
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_paged_stores_seal_moves_its_tail_whole"
+fn = "a_tail_sealed_and_not_yet_spilled_answers_a_writer_a_reader_and_a_crash"
+expect = "a commit the sealed tail holds was passed over"
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "segment::sealed_shards_tests::a_tail_measures_its_versions_as_they_arrive_as_a_walk_of_them_does"
+expect = "the newest commit"

@@ -9,10 +9,22 @@ description = "M7 — the Cypher front end: tokenizer, Pratt expression parser, 
 [dependencies]
 engram-observe.workspace = true
 engram-proc.workspace = true
+getrandom.workspace = true
 regex.workspace = true
 regex-syntax.workspace = true
 tz-rs.workspace = true
 tzdb.workspace = true
+
+[features]
+# MEASUREMENT ONLY (remediation plan V12, RP3's two-build arm): every
+# cancellation checkpoint compiled to nothing — `cancel::cancel_requested` a
+# constant `false` — so what the checkpoints cost is measured against none.
+# A build with it runs statements nothing can stop: not a timeout, not a
+# RESET, not a client going away. Asked for on the command line by a
+# measurement build; the hygiene gate refuses it in any dependency table, as
+# a default, and in the features of any crate but this one, engram-graph and
+# engram-bench.
+no-cancel-checkpoints = []
 
 [lints]
 workspace = true

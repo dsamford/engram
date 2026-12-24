@@ -1,6 +1,6 @@
 //! WITH's sub-clauses AFTER its WHERE (`WITH v WHERE v < 4 ORDER BY v DESC LIMIT 2`)
-//! -- the Neo4j-accepted order the platform's story-tracker query uses, and the
-//! first read the shadow instrument ever refused with a parse error.
+//! -- the Neo4j-accepted order a production read uses, and the
+//! first read a comparison run ever refused with a parse error.
 //!
 //! Every expected answer below was taken from Neo4j 5.26.27 on 2026-09-04 with the
 //! identical statement. The two orders are NOT the same query: the canonical
@@ -86,18 +86,18 @@ fn distinct_then_where_then_order_by() {
 }
 
 #[test]
-fn the_story_tracker_shape_runs_end_to_end() {
+fn the_where_first_ranked_count_runs_end_to_end() {
     // The production statement's shape: an aggregate over a pattern, a WHERE on
     // it, then ORDER BY / LIMIT, then RETURN of the carried variable's properties.
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let setup = "CREATE (a:Article {id: 'a'}), (e1:Entity), (e2:Entity), (e3:Entity), \
                  (x1:Article {id: 'x1'}), (x2:Article {id: 'x2'}), \
                  (s1:Story {id: 's1', status: 'live'}), (s2:Story {id: 's2', status: 'live'}), \
-                 (a)-[:MENTIONS]->(e1), (a)-[:MENTIONS]->(e2), (a)-[:MENTIONS]->(e3), \
-                 (x1)-[:MENTIONS]->(e1), (x1)-[:PART_OF]->(s1), \
-                 (x2)-[:MENTIONS]->(e1), (x2)-[:MENTIONS]->(e2), (x2)-[:PART_OF]->(s2)";
+                 (a)-[:DRIFTS_TO]->(e1), (a)-[:DRIFTS_TO]->(e2), (a)-[:DRIFTS_TO]->(e3), \
+                 (x1)-[:DRIFTS_TO]->(e1), (x1)-[:ANCHORS_WINTERS_IN]->(s1), \
+                 (x2)-[:DRIFTS_TO]->(e1), (x2)-[:DRIFTS_TO]->(e2), (x2)-[:ANCHORS_WINTERS_IN]->(s2)";
     run_query(&g, &parse_statement(setup).unwrap(), BTreeMap::new()).unwrap();
-    let src = "MATCH (a:Article {id: 'a'})-[:MENTIONS]->(e:Entity)<-[:MENTIONS]-(x:Article)-[:PART_OF]->(s:Story) \
+    let src = "MATCH (a:Article {id: 'a'})-[:DRIFTS_TO]->(e:Entity)<-[:DRIFTS_TO]-(x:Article)-[:ANCHORS_WINTERS_IN]->(s:Story) \
                WHERE s.status <> 'stale' \
                WITH s, count(DISTINCT e) AS shared WHERE shared >= 1 \
                ORDER BY shared DESC LIMIT 5 \
@@ -128,14 +128,14 @@ fn order_by_after_the_where_sees_only_the_projected_names() {
 }
 
 #[test]
-fn the_story_tracker_shape_over_zero_rows_returns_no_rows_and_no_error() {
+fn the_where_first_ranked_count_over_zero_rows_returns_no_rows_and_no_error() {
     // The common production case: no story matches, the aggregating WITH yields
     // zero rows, and the desugared `WITH *` has nothing to expand. It must be
     // an empty result, not "a projection needs at least one item" (the
     // streaming projector refused an empty star where `project()` did not;
     // the first musl build of this fix failed exactly here over Bolt).
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
-    let src = "MATCH (a:Article {id: 'nope'})-[:MENTIONS]->(e:Entity)<-[:MENTIONS]-(x:Article)-[:PART_OF]->(s:Story) \
+    let src = "MATCH (a:Article {id: 'nope'})-[:DRIFTS_TO]->(e:Entity)<-[:DRIFTS_TO]-(x:Article)-[:ANCHORS_WINTERS_IN]->(s:Story) \
                WHERE s.status <> 'stale' AND s.updatedAt > $cutoff \
                WITH s, count(DISTINCT e) AS shared WHERE shared >= 1 \
                ORDER BY shared DESC LIMIT 5 \

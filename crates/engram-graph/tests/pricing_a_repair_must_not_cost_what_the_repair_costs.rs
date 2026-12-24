@@ -12,7 +12,7 @@
 //!
 //! Fix 76 turned that from once per pass into once PER STALE TABLE: its shared
 //! max-min budget prices every stale table before it serves any of them. On the
-//! bench pod that is the half of the story the peak measurement did not show —
+//! benchmark machine that is the half of the story the peak measurement did not show —
 //! the worst refresh fell 12,344 -> 1,772 ms while the MEDIAN rose 320 -> 920,
 //! and two separate 400 s A/Bs each spent 86-95 s of themselves inside refresh
 //! passes on BOTH arms.

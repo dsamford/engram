@@ -3,7 +3,7 @@
 //! table ONCE for every driving row and walks each row's CSR slice in place,
 //! instead of the single-node accessor's per-visit epoch / gate / overlay /
 //! memo bookkeeping (~400 ns a row around a ~20 ns lookup). The production
-//! `MATCH (n:UserDataNode {userId: $u})-[r:REPLIED_TO]->(t:UserDataNode)
+//! `MATCH (n:Alder {userId: $u})-[r:SOWS]->(t:Alder)
 //! RETURN count(r)` expanded a 38k-email seed for 0 edges in 14–18 ms on
 //! the mirror against Neo4j's 1.6–1.9.
 //!
@@ -53,14 +53,14 @@ fn count_of(c: &BTreeMap<String, u64>, key: &str) -> u64 {
 }
 
 /// 6,000 emails of one user (a DECLARED `userId` index seeds them), 2,000 of
-/// another; a handful of REPLIED_TO edges among them, MENTIONS edges to a
+/// another; a handful of SOWS edges among them, MENTIONS edges to a
 /// few entities, and one self-loop so the undirected control has a dedupe
 /// to keep.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     ddl(
         &g,
-        "CREATE INDEX udn_user FOR (n:UserDataNode) ON (n.userId)",
+        "CREATE INDEX udn_user FOR (n:Alder) ON (n.userId)",
     );
     let mut mails = Vec::new();
     for i in 0..8000i64 {
@@ -71,7 +71,7 @@ fn corpus() -> Graph {
             Value::Str(if i % 4 == 3 { "u2".into() } else { "u1".into() }),
         );
         m.insert("nodeId".to_string(), Value::Str(format!("mail-{i:05}")));
-        mails.push(g.create_node(&["UserDataNode".into()], &m).expect("email"));
+        mails.push(g.create_node(&["Alder".into()], &m).expect("email"));
     }
     let mut ents = Vec::new();
     for k in 0..12i64 {
@@ -82,16 +82,16 @@ fn corpus() -> Graph {
     for i in (0..8000usize).step_by(997) {
         g.create_rel(
             mails[i],
-            "REPLIED_TO",
+            "SOWS",
             mails[(i * 7 + 13) % 8000],
             &BTreeMap::new(),
         )
         .expect("reply");
     }
-    g.create_rel(mails[40], "REPLIED_TO", mails[40], &BTreeMap::new())
+    g.create_rel(mails[40], "SOWS", mails[40], &BTreeMap::new())
         .expect("self reply");
     for i in (0..8000usize).step_by(53) {
-        g.create_rel(mails[i], "MENTIONS", ents[i % 12], &BTreeMap::new())
+        g.create_rel(mails[i], "DRIFTS_TO", ents[i % 12], &BTreeMap::new())
             .expect("mention");
     }
     g
@@ -100,7 +100,7 @@ fn corpus() -> Graph {
 #[test]
 fn a_directed_hop_from_a_wide_seed_borrows_the_table_once() {
     let g = corpus();
-    let src = "MATCH (n:UserDataNode {userId: $u})-[r:REPLIED_TO]->(t:UserDataNode) RETURN count(r) AS cnt, count(DISTINCT t.nodeId) AS unique";
+    let src = "MATCH (n:Alder {userId: $u})-[r:SOWS]->(t:Alder) RETURN count(r) AS cnt, count(DISTINCT t.nodeId) AS unique";
     let want = general(&g, src);
     let _ = rows(&g, src); // the first run may build the table
     let (got, c) = traced(&g, src);
@@ -120,11 +120,11 @@ fn a_reverse_hop_and_a_projection_keep_their_order() {
     let g = corpus();
     let mut borrowed = 0u64;
     for src in [
-        "MATCH (n:UserDataNode {userId: $u})<-[:REPLIED_TO]-(t:UserDataNode) RETURN count(*) AS c",
-        "MATCH (n:UserDataNode {userId: $u})<-[:REPLIED_TO]-(t:UserDataNode) RETURN n.nodeId AS a, t.nodeId AS b ORDER BY a, b",
-        "MATCH (n:UserDataNode {userId: $u})-[:MENTIONS]->(e:Entity) RETURN e.name AS name, count(*) AS c ORDER BY name",
-        "MATCH (n:UserDataNode {userId: $u})-[:MENTIONS]->(e:Entity) RETURN n.nodeId AS id, e.name AS name LIMIT 20",
-        "MATCH (n:UserDataNode {userId: $u})-[:MENTIONS]->(e:Entity) RETURN n.nodeId AS id, e.name AS name ORDER BY id DESC, name LIMIT 20",
+        "MATCH (n:Alder {userId: $u})<-[:SOWS]-(t:Alder) RETURN count(*) AS c",
+        "MATCH (n:Alder {userId: $u})<-[:SOWS]-(t:Alder) RETURN n.nodeId AS a, t.nodeId AS b ORDER BY a, b",
+        "MATCH (n:Alder {userId: $u})-[:DRIFTS_TO]->(e:Entity) RETURN e.name AS name, count(*) AS c ORDER BY name",
+        "MATCH (n:Alder {userId: $u})-[:DRIFTS_TO]->(e:Entity) RETURN n.nodeId AS id, e.name AS name LIMIT 20",
+        "MATCH (n:Alder {userId: $u})-[:DRIFTS_TO]->(e:Entity) RETURN n.nodeId AS id, e.name AS name ORDER BY id DESC, name LIMIT 20",
     ] {
         let want = general(&g, src);
         let _ = rows(&g, src);
@@ -143,7 +143,7 @@ fn a_reverse_hop_and_a_projection_keep_their_order() {
 #[test]
 fn an_undirected_hop_keeps_the_per_row_accessor() {
     let g = corpus();
-    let src = "MATCH (n:UserDataNode {userId: $u})-[r:REPLIED_TO]-(t:UserDataNode) RETURN count(r) AS cnt";
+    let src = "MATCH (n:Alder {userId: $u})-[r:SOWS]-(t:Alder) RETURN count(r) AS cnt";
     let want = general(&g, src);
     let _ = rows(&g, src);
     let (got, c) = traced(&g, src);

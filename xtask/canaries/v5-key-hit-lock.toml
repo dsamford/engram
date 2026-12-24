@@ -1,0 +1,117 @@
+# V5, under gate G4: a sealed read's key hit takes no lock (security plan
+# P4, remediation plan V5).
+#
+# Every read of a value sealed at rest asks the key ring for its key. A lock
+# on the hit path is a lock every sealed read waits on: a writer of the
+# resident cache — one tenant's miss, an eviction, a shred forgetting its
+# keys — holds up every other tenant's sealed reads, and at a morsel pool's
+# width the readers queue on it. The cache is a snapshot a hit loads with no
+# lock, and its writers take a lock of their own.
+#
+# The first change below makes a hit take the writers' lock. The two tests in
+# crates/engram-crypto/src/keyring.rs that hold the cache as its writers do
+# must fail.
+#
+# A mutex that only hits take — taken by no writer — holds up no reader while
+# no other thread holds it, so no test of blocking can see it. The second
+# change is one, and a measurement sees it: twelve threads hitting a resident
+# key, and doing nothing else, must make three times the hits one thread
+# does. In a debug build, in three runs of lane-b's (Windows, 2026-10-12,
+# ledger L-1076), lock-free they made x9.00, x9.26 and x10.22 as many, and
+# under the mutex x0.39, x0.40 and x0.38. The test is ignored by default, two
+# seconds of timing a loaded machine bends.
+#
+# The release gate of the same change is the ring shape of the sealed read
+# arms (crates/engram-bench/src/sealedread.rs, the test
+# what_a_lock_free_key_hit_costs_a_sealed_read): at width 12 sealed opens must
+# keep half the reads a second of opens under a key held outside the ring.
+# Each figure is one run's: in lane-b's runs (Windows, 2026-10-12, ledger
+# L-1076, each the median of seven interleaved rounds) the lock-free hit kept
+# x0.978 in one and x0.909 in the other, and the mutex x0.157; in this entry's
+# executed run (ledger L-1078) the mutex kept x0.185. A debug build's open costs ten
+# times what it does in release and hides the lock (under the mutex lane-b's
+# debug run kept x0.833, over the floor), so the entry runs that test in
+# release (`release = true`, ledger L-1078).
+#
+# A hit that writes the use clock is a cache line every sealed read of every
+# tenant writes, however many keys there are. The third change puts that
+# write back, and the test that counts what hits write must fail.
+
+[[canary]]
+name = "g4-a-key-hit-takes-the-caches-writer-lock"
+gate = "G4"
+what = "a sealed read's key hit takes the resident key cache's writer lock, so one tenant's key miss, an eviction or a shred holds up every other tenant's sealed reads"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+    fn hit<'m>(&self, resident: &'m BTreeMap<KeyId, Arc<Resident>>, id: KeyId) -> Option<&'m Resident> {
+        let r = resident.get(&id)?;
+'''
+new = '''
+    fn hit<'m>(&self, resident: &'m BTreeMap<KeyId, Arc<Resident>>, id: KeyId) -> Option<&'m Resident> {
+        let _writer = self.resident_writer.lock().unwrap_or_else(|e| e.into_inner());
+        let r = resident.get(&id)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+lib = true
+fn = "keyring::tests::a_resident_key_is_served_while_the_cache_is_being_written"
+expect = "the hit path waits on the cache's lock"
+
+[[canary.must_fail]]
+package = "engram-crypto"
+lib = true
+fn = "keyring::tests::a_sealed_read_at_width_twelve_takes_no_lock_on_a_key_hit"
+expect = "a key hit waits on the cache's lock"
+
+[[canary]]
+name = "g4-a-key-hit-takes-a-mutex-of-its-own"
+gate = "G4"
+what = "every sealed read's key hit takes one process-wide mutex that no writer takes, so at a morsel pool's width every tenant's readers queue on it"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+    fn hit<'m>(&self, resident: &'m BTreeMap<KeyId, Arc<Resident>>, id: KeyId) -> Option<&'m Resident> {
+        let r = resident.get(&id)?;
+'''
+new = '''
+    fn hit<'m>(&self, resident: &'m BTreeMap<KeyId, Arc<Resident>>, id: KeyId) -> Option<&'m Resident> {
+        static M: Mutex<()> = Mutex::new(());
+        let _hit = M.lock().unwrap_or_else(|e| e.into_inner());
+        let r = resident.get(&id)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+lib = true
+fn = "keyring::tests::twelve_readers_make_several_times_the_key_hits_one_does"
+expect = "the hit path serialises its readers on a lock every hit takes"
+ignored = true
+
+[[canary.must_fail]]
+package = "engram-bench"
+test = "what_a_sealed_read_costs_at_width_six_and_twelve"
+fn = "what_a_lock_free_key_hit_costs_a_sealed_read"
+expect = "the key ring's hit path is where the readers queue"
+ignored = true
+release = true
+
+[[canary]]
+name = "g4-a-key-hit-moves-the-shared-use-clock"
+gate = "G4"
+what = "every key hit moves the resident cache's use clock, one cache line that every sealed read of every tenant writes"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        let now = self.use_clock.load(Ordering::Relaxed);
+        if r.last_used.load(Ordering::Relaxed) < now {
+            r.last_used.fetch_max(now, Ordering::Relaxed);
+        }
+'''
+new = '''
+        r.last_used.store(self.use_clock.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+lib = true
+fn = "keyring::tests::a_key_hit_writes_nothing_shared_while_its_key_is_in_steady_use"
+expect = "every hit writes one shared cache line"

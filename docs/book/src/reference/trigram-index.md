@@ -1,153 +1,86 @@
 # Trigram index
 
+A trigram index speeds up text searches inside a string: `CONTAINS`, `ENDS WITH`, `STARTS WITH` and `=~`.
+Create one on a string property that you search this way on a large label.
+
 ```cypher
-CREATE TRIGRAM INDEX file_content FOR (f:File) ON (f.content)
+CREATE TRIGRAM INDEX file_content FOR (f:File) ON (f.content);
+CREATE (:File {name: 'parser.rs', content: 'pub fn parse_line(text: &str) {}'}),
+       (:File {name: 'lexer.rs', content: 'fn next_token() {}'});
+MATCH (f:File) WHERE f.content CONTAINS 'parse_line' RETURN f.name;
 ```
 
-A trigram index makes four predicates seekable that were previously full scans:
+Your queries do not change. The planner uses the index when it helps.
 
-| predicate | before | after |
+| predicate | without the index | with it |
 |---|---|---|
-| `f.content =~ 'fn parse_.*'` | scan | seek |
-| `f.content CONTAINS 'RowDirectory'` | scan | seek |
+| `f.content CONTAINS 'parse_line'` | scan of the label | seek |
 | `f.content ENDS WITH '.rs'` | scan | seek |
-| `f.content STARTS WITH 'pub '` | range index, if declared | seek, when no range index is |
+| `f.content =~ '.*fn parse_.*'` | scan | seek |
+| `f.content STARTS WITH 'pub '` | a range index, if there is one | seek, if there is no range index |
 
-`CONTAINS` and `ENDS WITH` are the ones that matter most, because a range index
-cannot answer either at any price: neither is a contiguous span of any sort
-order.
+For whole words ranked by relevance, use a [full-text index](./procedures-search.md#full-text-search).
 
-## How it works, and why the answer is a superset
+## How it answers
 
-Every indexed value contributes the set of three-character windows it contains.
-A query is turned into a boolean condition over those windows — `foo.*bar`
-requires the trigrams of `foo` **and** those of `bar` — and whatever satisfies
-the condition is a **candidate**. The real predicate is then run against every
-candidate.
+```mermaid
+flowchart LR
+    Q["CONTAINS 'parse'"] --> T["trigrams: par, ars, rse"]
+    T --> I[nodes holding all three]
+    I --> V[run the real predicate on each]
+    V --> R[rows]
+```
 
-That asymmetry is the whole design, and it is worth stating plainly:
+The index stores, for each value, every run of three characters in it. A search becomes a condition over those
+trigrams: `foo.*bar` needs those of `foo` and those of `bar`. The nodes that satisfy it are **candidates**, and
+the real predicate then checks each one. The diagram shows this for one search.
 
-- A condition **wider** than necessary costs time. Extra candidates are read,
-  the predicate rejects them, the answer is right.
-- A condition **narrower** than necessary loses rows, silently, with nothing
-  anywhere looking wrong.
+The condition may let extra candidates through, which costs time. It never leaves a match out: whenever the
+analysis is unsure, it scans instead.
 
-So every rule in the analysis returns "I cannot constrain this, scan instead"
-the moment it is unsure, and the property is tested by generating thousands of
-pattern-and-string pairs and requiring that *every genuine match satisfies the
-derived condition* — rather than by checking that the conditions look plausible.
-The analysis runs over the same parsed pattern the matcher itself uses, so the
-index and the matcher cannot disagree about what a pattern means.
+**What is stored.** Every character, punctuation and spaces included, lowercased. There is no splitting into
+words. This makes `->foo`, `foo(bar` and `::baz` searchable. Each value is also marked at its start and end, so
+`ENDS WITH 'y'` can use the index with a single character.
 
-## What it indexes
+## When it scans instead
 
-The raw character sequence, **including punctuation and whitespace**, folded to
-lowercase. There is no tokenisation, no camelCase splitting and no stemming.
+- The condition requires no trigram: `=~ '.*'`, a `CONTAINS` of fewer than three characters, or an alternation
+  with an open branch such as `(foo|.*)`.
+- Scanning the label would be cheaper than reading the candidates.
+- The search text comes from another row: `f.content CONTAINS other.name`.
+- The property has no trigram index, or is encrypted.
+- **Any indexed node holds a value that is not a string.** One such value turns the index off for the property,
+  because it could not account for that node.
 
-That is the difference from the [full-text index](./procedures.md), and it is
-deliberate: it is what makes `->foo`, `foo(bar` and `::baz` searchable at all.
-A word-oriented analyzer throws exactly those characters away.
-
-Values are padded with sentinels — two before, two after — so that anchoring
-becomes an ordinary trigram requirement. That is what lets `ENDS WITH 'y'` be
-indexed on a single character.
-
-## When it declines
-
-The index answers `None` — "scan instead" — rather than a partial answer, when:
-
-- **The condition constrains nothing.** `f.content =~ '.*'` requires no trigram,
-  and neither does a `CONTAINS` needle under three characters (no trigram is
-  implied by two characters). An alternation with an unconstrained branch —
-  `(foo|.*)` — constrains nothing either, because that branch matches anything.
-- **The label scan is smaller.** The candidate count is compared against the
-  label's size exactly as a property seek's is; the scan wins when it is
-  cheaper, and no special case protects the index.
-- **The pattern carries a variable.** `f.content CONTAINS other.name` is
-  per-row, and a seek is chosen once for the clause.
-- **The property is not declared.** An index nobody asked for is not built on
-  the strength of one query.
-- **Any indexed row holds a non-string.** This one differs from the range
-  index, which reports an honest *floor* over the rows it could order and lets
-  the caller decide. Here the answer is a candidate set, and a candidate set
-  that is a floor is simply a wrong answer — the row it skipped might have
-  matched. So one non-string value disables the index, and the scan answers.
+`--no-trigram-indexes` turns every trigram index off, to compare the two paths.
 
 ## Cost
 
-One entry per distinct three-character window per value, so a trigram index is
-substantially larger per row than a range index over the same property. It is
-maintained incrementally from the same change log the range index uses — for a
-string property, the logged value *is* what the index needs — so a write costs
-no additional read.
+- **Size.** One entry for each distinct trigram of each value. This is much larger than a range index on the
+  same property. A graph keeps at most 16 trigram indexes in memory.
+- **Writes.** A write to the property needs no extra read to maintain the index.
+- **Reads after writes.** Changes collect beside the index. Once they pass 4,096 entries, the next read that
+  uses the index merges them, and is slower for it. An entry is one trigram, so a few dozen rewrites of
+  ordinary text are enough to cause a merge.
+- **Labels.** When a node gains or loses the label, the next read builds the index again.
+- **Restarts.** The index is not saved. A declared one is built at the server's start, before it accepts
+  connections, unless warming is off. Otherwise the first query that needs it builds it. Either way it reads
+  the whole label.
 
-Sixteen indexes are held in memory at once, against the range cache's 256, for
-the size reason above.
+The merge threshold is a constant. A larger one would make every read after a write copy more, and make each
+merge larger when it came.
 
-### The overlay and its fold
+## Limits
 
-Writes accumulate in an overlay that is folded into a new base once it grows
-past 4,096 entries. The fold rebuilds the base, and it runs on the thread of
-whichever **reader** next finds the index stale — so its cost is a read
-latency, not a background one.
+- Nodes only, one label and one property.
+- No case-sensitive mode. The index lowercases, and the predicate then checks the exact case.
 
-That threshold invites an obvious criticism, and the criticism is correct: it
-was copied from the range index, where one write contributes one overlay
-entry, so 4,096 means 4,096 writes. Here one rewritten body contributes one
-entry per distinct trigram, so the threshold arrives after a few dozen writes
-of an ordinary body, and each fold shows up as a read whose latency is far
-above the median.
+## In the source
 
-**The obvious repair does not work.** Folding less often — at a larger fixed
-threshold, or at a fraction of the base, so that O(base) work buys O(base)
-insertions — is the textbook amortisation, and it fails here for two reasons.
-A catch-up begins by cloning the index, so the overlay is copied in full on
-every stale read; enlarging it charges the frequent operation to spare the
-rare one, and every read gets slower. And a larger threshold does not make the
-fold cheaper, only rarer: the spike is postponed, not amortised, and lands
-larger when it comes.
-
-**What fixed it was making the fold cheap rather than rare**, which is what
-the amortisation argument was reaching for by the wrong route. The fold merges
-its two already-ordered inputs instead of re-sorting their concatenation, and a
-document's store key is shared by all of its entries behind an `Arc` — so
-rebuilding the base is a refcount bump per entry rather than a heap allocation
-per entry, and the index holds one key per document instead of one per trigram.
-That removes work rather than moving it, which is why it improved the median,
-the tail and throughput together where the threshold changes only traded one
-for another. The fold that remains is the O(base) rebuild itself; taking it off
-the reader's thread altogether would need a maintenance pass, and is the next
-move if it ever matters.
-
-Trigram indexing is **on by default**, so a declared `CREATE TRIGRAM INDEX` is
-consulted on a stock server. `--no-trigram-indexes` turns the whole mechanism
-off: every predicate above falls back to the scan that answered it before.
-That is the switch the differential tests use to require both paths to return
-identical rows.
-
-## What it does not do
-
-- **No relationship indexes.** Nodes only.
-- **No multi-property index.** One label, one property. A fulltext index spans
-  labels times properties and pays for it in its write hook; this one does not
-  need to.
-- **No persistence.** The index is neither loaded from a sidecar nor built at
-  open. It is built lazily, behind a single-flight guard, on the thread of the
-  first query that needs it — the same discipline the overlay fold above
-  follows. Building is O(label), so the first text predicate after a restart
-  pays for it and the restart itself does not; the structure is a cache of data
-  the store already holds.
-- **No case-sensitive mode.** Values and patterns are both folded to lowercase
-  — one scalar to one scalar, no locale. That is *lowercasing*, not the case
-  folding `=~`'s own `(?i)` does, and the rule is written out twice, once on
-  each side of the crate boundary, because `engram-store` cannot reach up to
-  `engram-cypher`. The two copies must agree, and nothing asserts that they do:
-  the source names a Basic-Multilingual-Plane agreement test in `engram-graph`
-  and no such test exists. What protects the answer meanwhile is the superset
-  discipline above — every rule that is unsure widens to a scan.
-
-## Next
-
-- [Regular expressions](./regex.md) — the operator this index seeks for.
-- [Schema, indexes and constraints](../using/schema.md) — declaring one.
-- [Known limits](../known-limits.md) — where this sits among the rest.
+| What | Where |
+|---|---|
+| the index, its merge and its answers | [`crates/engram-store/src/trigram.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/src/trigram.rs): `TrigramIndex`, `trigrams_of_value`, `FOLD_AT` |
+| turning a predicate into trigrams | [`crates/engram-cypher/src/regex/prefilter.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-cypher/src/regex/prefilter.rs): `TrigramQuery`, `query_for_regex` |
+| when a query uses it | [`crates/engram-graph/src/interp.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/interp.rs): `text_seek_candidate`, `text_query_for` |
+| building and keeping it | [`crates/engram-graph/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/lib.rs): `ensure_trigram_index_scoped`, `TRIGRAM_CACHE_MAX` |
+| tests | [`a_trigram_query_is_never_narrower_than_the_regex.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-cypher/tests/a_trigram_query_is_never_narrower_than_the_regex.rs), [`a_trigram_seeded_regex_returns_the_same_rows_as_a_scan.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/tests/a_trigram_seeded_regex_returns_the_same_rows_as_a_scan.rs), [`the_trigram_index_and_the_query_fold_every_character_alike.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/tests/the_trigram_index_and_the_query_fold_every_character_alike.rs) |

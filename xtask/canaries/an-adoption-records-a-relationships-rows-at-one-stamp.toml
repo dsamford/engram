@@ -1,0 +1,32 @@
+# A start that adopted its derived file over relationships its open replayed
+# records each relationship once, both its sides at the later stamp of its
+# rows, as its write recorded it (ledger L-2663).
+#
+# A direct write puts a relationship's outgoing row and then its incoming one,
+# each at a stamp of its own, and records both sides' change logs at the
+# later; the epoch the two raise is one for both sides. The adoption read
+# each row's own stamp, so the outgoing log stood below the epoch, and the
+# outgoing table of every type was repaired to a stamp behind it, for good:
+# the derived file the start owes was declined for it, and the start's counts
+# were taken off the incoming table. The change below records the outgoing
+# side below the incoming one again.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-adoption-records-a-relationships-rows-at-their-own-stamps"
+gate = "D3"
+what = "a start after a kill records a replayed relationship's outgoing side below its incoming one, under the epoch both sides share, so the outgoing table of every type stays behind its epoch after the warm"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                changes.push((ts, b'O', ty, start));
+'''
+new = '''
+                changes.push((ts.saturating_sub(1), b'O', ty, start));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_start_owes_its_derived_file_and_a_kill_before_it_leaves_the_old_one_adopted"
+fn = "a_start_owes_its_file_and_a_kill_before_it_is_written_leaves_the_one_it_adopted"
+expect = "a table stands behind its epoch after the warm (L-2663)"

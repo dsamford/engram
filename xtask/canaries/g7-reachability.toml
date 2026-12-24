@@ -1,0 +1,75 @@
+# Gate G7, reachability: every capability the book names is reached from a
+# statement, a configuration key, a subcommand, a command-like flag or a
+# procedure, and tested through it (remediation plan G7, M35; ledger L-297).
+# `cargo xtask docs` reads the docs-to-surface register, xtask/surfaces.txt,
+# and fails on a capability the book names that no row holds, and on a row
+# that names no surface.
+#
+# The first two changes below were run by hand in lane-a when the register
+# was built (M35+G7+L11+L12/G7), and each refused: a row whose surface is
+# taken out, and a statement the book names whose row is deleted. The last two
+# hold the rules on a row's test (ledger L-1619, L-1620): a row moved onto an
+# engine crate's test, and one moved onto a server's test that drives the
+# engine's own API with no server between them.
+
+[[canary]]
+name = "g7-a-capability-names-no-surface"
+gate = "G7"
+what = "the register's row for ERASE SUBJECT names no surface, so the book promises a capability nothing in the register says the server reaches"
+file = "xtask/surfaces.txt"
+old = '''
+ERASE SUBJECT | statement | crates/engram-server/tests/an_erasure_by_statement_pseudonymises_its_subject_and_the_chain_verifies.rs::an_erasure_by_statement_pseudonymises_its_subject_and_the_chain_verifies
+'''
+new = '''
+ERASE SUBJECT |  | crates/engram-server/tests/an_erasure_by_statement_pseudonymises_its_subject_and_the_chain_verifies.rs::an_erasure_by_statement_pseudonymises_its_subject_and_the_chain_verifies
+'''
+
+[[canary.must_fail]]
+xtask = "docs"
+expect = "`ERASE SUBJECT` names no surface"
+
+[[canary]]
+name = "g7-a-statement-the-book-names-has-no-row"
+gate = "G7"
+what = "the register loses its row for SET LEGAL HOLD ON REALM, so the book names a statement no row says is reached and tested over the wire"
+file = "xtask/surfaces.txt"
+old = '''
+SET LEGAL HOLD ON REALM | statement | crates/engram-server/tests/administration_over_the_wire.rs::a_legal_hold_set_by_statement_stops_rotation_for_its_realm
+'''
+new = ""
+
+[[canary.must_fail]]
+xtask = "docs"
+expect = "which no row of xtask/surfaces.txt holds"
+
+[[canary]]
+name = "g7-a-row-is-held-by-an-engine-crates-test"
+gate = "G7"
+what = "the register's row for engram.algo.result.list names an engine crate's test, which calls the engine's own API with no session, principal or grant between it and the procedure"
+file = "xtask/surfaces.txt"
+old = '''
+engram.algo.result.list | procedure | crates/engram-server/tests/an_algorithm_write_mode_is_reachable_over_bolt.rs::mutate_and_its_result_surface_are_reachable_over_bolt
+'''
+new = '''
+engram.algo.result.list | procedure | crates/engram-graph/tests/an_algorithm_procedure_reports_the_snapshot_it_computed_at.rs::an_algorithm_procedure_reveals_no_other_realms_commits
+'''
+
+[[canary.must_fail]]
+xtask = "docs"
+expect = "is a test of neither the server nor the library"
+
+[[canary]]
+name = "g7-a-servers-test-drives-the-engine-directly"
+gate = "G7"
+what = "the register's row for ai.text.embedBatch names a server's test that runs the procedure with run_stmt on a graph it made, reaching neither the server nor the library"
+file = "xtask/surfaces.txt"
+old = '''
+ai.text.embedBatch | procedure | crates/engram-server/tests/an_embedding_provider_speaks_the_openai_shape_with_capability_tokens.rs::a_served_provider_answers_a_batch_sent_over_bolt
+'''
+new = '''
+ai.text.embedBatch | procedure | crates/engram-server/tests/an_embedding_provider_speaks_the_openai_shape_with_capability_tokens.rs::a_provider_batches_with_a_fresh_token_each_and_answers_through_the_graph
+'''
+
+[[canary.must_fail]]
+xtask = "docs"
+expect = "reaches neither the server nor the library, nor does a helper it calls there, and it calls the engine's own `run_stmt`"

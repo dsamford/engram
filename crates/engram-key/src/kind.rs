@@ -85,11 +85,71 @@ impl Kind {
     /// domain (4 KiB – 1 MiB; the CRDT-snapshot tier).
     pub const BLOB_T1: Kind = Kind(0x0A);
 
+    // ── Core block: the security catalogue (security milestone §4.6) ────
+    //
+    // Allocated together so nothing collides. Grants and bindings are POLICY,
+    // not secrets — the policy compiler reads them on every LOGON with no key
+    // in scope — so they are core, not protected.
+    /// A role and its flags.
+    pub const ROLE_DEF: Kind = Kind(0x0B);
+    /// One grant or deny, with provenance.
+    pub const GRANT: Kind = Kind(0x0C);
+    /// A subject's role bindings.
+    pub const SUBJECT_ROLE: Kind = Kind(0x0D);
+    /// An identity-provider organisation bound to a realm.
+    pub const ORG_BINDING: Kind = Kind(0x0E);
+    /// An encrypted column's mode and key id (policy, not a secret).
+    pub const ENCRYPTED_PROPERTY: Kind = Kind(0x0F);
+    /// Audit chain routing kinds — the class of an audit event. They appear
+    /// ONLY in the audit chain's routing headers, never as store rows.
+    pub const AUDIT_SESSION: Kind = Kind(0x10);
+    /// Authentication.
+    pub const AUDIT_AUTH: Kind = Kind(0x11);
+    /// Administrative DDL.
+    pub const AUDIT_DDL: Kind = Kind(0x12);
+    /// An authorization denial.
+    pub const AUDIT_DENIAL: Kind = Kind(0x13);
+    /// Key lifecycle.
+    pub const AUDIT_KEY: Kind = Kind(0x14);
+    /// The effective configuration and its changes.
+    pub const AUDIT_CONFIG: Kind = Kind(0x15);
+    /// Privileged operations.
+    pub const AUDIT_PRIVILEGED: Kind = Kind(0x16);
+    /// Opt-in data access.
+    pub const AUDIT_DATA_ACCESS: Kind = Kind(0x17);
+    /// A pending dual-control request: an irreversible operation one
+    /// principal asked for and a second must approve (security plan §4.7).
+    pub const ADMIN_REQUEST: Kind = Kind(0x18);
+    /// `REVOKE SESSIONS FOR USER …`: every session of the subject that
+    /// authenticated before the recorded moment is refused.
+    pub const SUBJECT_REVOCATION: Kind = Kind(0x19);
+    /// `CREATE NAMESPACE … AS SYSTEM | AS OVERLAY FOR REALM r`: a namespace
+    /// declared by statement, replayed into the registry at every boot
+    /// (security plan §4.6, §7).
+    pub const NAMESPACE_DECL: Kind = Kind(0x1A);
+    /// A keyed beacon in a sealed store's write-ahead log (remediation plan
+    /// NEW-4): appended by the log as it makes a batch of records durable,
+    /// carrying a MAC of the chain before it. It appears ONLY in log routing
+    /// headers, under a coordinate no graph has, never as a store row.
+    pub const LOG_BEACON: Kind = Kind(0x1B);
+    /// `SET LEGAL HOLD ON REALM r`: a realm whose audit records the trail
+    /// keeps past their retention, read at every boot that keeps a trail and
+    /// handed to it before its first rotation (remediation plan M35).
+    pub const LEGAL_HOLD: Kind = Kind(0x1C);
+
     // ── Protected block ─────────────────────────────────────────────────
     /// A protected property. Plaintext puts to this KIND are refused.
     pub const PROTECTED_PROPERTY: Kind = Kind(0x80);
-    /// A protected index entry.
+    /// A protected index entry — the blind-index tag slot.
     pub const PROTECTED_INDEX_ENTRY: Kind = Kind(0x81);
+    /// A wrapped tenant key, one per `(realm, epoch)`.
+    pub const REALM_KEY: Kind = Kind(0x82);
+    /// A wrapped column key.
+    pub const COLUMN_KEY: Kind = Kind(0x83);
+    /// A local credential verifier, and the bootstrap token's hash. Not
+    /// `PROTECTED_PROPERTY`: a KIND meaning "a user's protected property"
+    /// must not also mean "an operator's password verifier".
+    pub const LOCAL_CREDENTIAL: Kind = Kind(0x84);
 
     /// Wrap a raw byte. Any byte is representable — a decoder must be able to
     /// name what it found, including a kind this build does not know.
@@ -135,6 +195,42 @@ impl Kind {
     pub const fn is_valid(self) -> bool {
         !matches!(self.block(), KindBlock::Invalid)
     }
+
+    /// How a value of this KIND is protected in a store that seals at rest —
+    /// the register the store's refusal of a value in the clear reads
+    /// (remediation plan M20). A range check, for the reason
+    /// [`Kind::is_protected`] is one.
+    ///
+    /// Every KIND is sealable: no KIND is exempt as a kind, because the rows
+    /// that hold nothing — adjacency, label membership, a guard, a marker —
+    /// are spread over several KINDs beside rows that hold values. What is
+    /// exempt is the EMPTY value of such a structural row: it has nothing to
+    /// seal, so it is written in the clear, and the store's keyed hashes and
+    /// the log's keyed beacons authenticate it instead (remediation plan
+    /// NEW-4). A value with something in it, read back from a sealed store's
+    /// files without the seal its class names, was not written by that store.
+    pub const fn at_rest_class(self) -> AtRestClass {
+        if self.is_protected() {
+            AtRestClass::SealedByItsWriter
+        } else {
+            AtRestClass::SealedByTheStore
+        }
+    }
+}
+
+/// What seals a KIND's values in a store that seals at rest
+/// ([`Kind::at_rest_class`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtRestClass {
+    /// The protected block: its writer seals every value under a key of its
+    /// own (a column key) before the store sees it, and its reader opens it
+    /// under that key, refusing one that does not authenticate. The store
+    /// keeps it as it was given.
+    SealedByItsWriter,
+    /// Every other KIND: the store seals each value with something in it
+    /// under its realm's key where it reaches a file, and opens it where it
+    /// comes back.
+    SealedByTheStore,
 }
 
 // ─── FC-2: KIND-dispatched body decoding ────────────────────────────────────

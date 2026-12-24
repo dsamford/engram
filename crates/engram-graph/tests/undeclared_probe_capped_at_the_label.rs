@@ -2,8 +2,8 @@
 //! Fix 71: an UNDECLARED key's seek probes the PARTITION-WIDE index, and its
 //! answer only wins when it is no wider than the label — yet the fallback
 //! probe ran UNCAPPED and extracted every id before the label won. The
-//! production UserTrack listing (`MATCH (n:UserTrack {userId: $userId})
-//! OPTIONAL MATCH (n)-[:PERFORMED_BY]->(a:UserArtist) RETURN properties(n)
+//! production Rapids listing (`MATCH (n:Rapids {userId: $userId})
+//! OPTIONAL MATCH (n)-[:OVERHANGS]->(a:Azalea) RETURN properties(n)
 //! …`, no index on either engine) pulled the user's ~20k ids across every
 //! label out of the `userId` index to keep none of them for an 834-member
 //! label: 1.8 ms against Neo4j's 0.5 for 0 rows. The probe is now capped
@@ -57,13 +57,13 @@ const GETS: &str = "store.gets";
 
 /// 800 tracks over users u0..u3 (200 each) and 20,000 `Other` nodes over
 /// the same users (5,000 each) — the partition-wide `userId` index answers
-/// 5,200 ids for u1, the UserTrack label holds 800. User u9 owns three
+/// 5,200 ids for u1, the Rapids label holds 800. User u9 owns three
 /// tracks and nothing else. No index is declared anywhere.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let mut am = BTreeMap::new();
     am.insert("title".into(), s("The Artist"));
-    let artist = g.create_node(&["UserArtist".into()], &am).expect("artist");
+    let artist = g.create_node(&["Azalea".into()], &am).expect("artist");
     for i in 0..800i64 {
         let mut m = BTreeMap::new();
         m.insert("id".into(), s(&format!("track-{i}")));
@@ -77,9 +77,9 @@ fn corpus() -> Graph {
                 i % 60
             )),
         );
-        let t = g.create_node(&["UserTrack".into()], &m).expect("track");
+        let t = g.create_node(&["Rapids".into()], &m).expect("track");
         if i % 3 == 0 {
-            g.create_rel(t, "PERFORMED_BY", artist, &BTreeMap::new())
+            g.create_rel(t, "OVERHANGS", artist, &BTreeMap::new())
                 .expect("performed");
         }
     }
@@ -88,7 +88,7 @@ fn corpus() -> Graph {
         m.insert("id".into(), s(&format!("track-u9-{i}")));
         m.insert("userId".into(), s("u9"));
         m.insert("createdAt".into(), s(&format!("2026-09-01T00:00:0{i}Z")));
-        g.create_node(&["UserTrack".into()], &m).expect("track");
+        g.create_node(&["Rapids".into()], &m).expect("track");
     }
     for i in 0..20_000i64 {
         let mut m = BTreeMap::new();
@@ -99,8 +99,8 @@ fn corpus() -> Graph {
     g
 }
 
-const ORIG: &str = "MATCH (n:UserTrack {userId: $userId}) \
-    OPTIONAL MATCH (n)-[:PERFORMED_BY]->(a:UserArtist) \
+const ORIG: &str = "MATCH (n:Rapids {userId: $userId}) \
+    OPTIONAL MATCH (n)-[:OVERHANGS]->(a:Azalea) \
     RETURN properties(n) AS n, a.title AS artist ORDER BY n.createdAt DESC";
 
 #[test]
@@ -108,7 +108,11 @@ fn a_a_probe_wider_than_the_label_is_capped_and_the_label_scans() {
     let g = corpus();
     let want = scanned(&g, ORIG, "u1");
     assert_eq!(want.len(), 200);
-    // The partition-wide index is built on the first probe; count the second run.
+    // The partition-wide index, built as an unlabelled seek builds it: a
+    // labelled seek takes the partition's index it finds held (ledger
+    // L-2204), and its probe is the one capped at the label. Count the
+    // second run.
+    let _ = g.index_probe_eq("userId", &Value::Str("u1".into()), None).expect("the partition's index");
     let _ = rows(&g, ORIG, "u1");
     let (got, c) = traced(&g, ORIG, "u1");
     assert_eq!(got, want);

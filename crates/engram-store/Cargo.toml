@@ -12,6 +12,11 @@ description = "The storage tail: record layer, MVCC (READ COMMITTED + entity wri
 engram-key.workspace = true
 engram-observe.workspace = true
 engram-log.workspace = true
+# The admission token for a sealed value: `StoredValue::Sealed` takes only
+# bytes `engram-crypto` sealed, so the protected-KIND check certifies a fact
+# (security plan §2.1). No clock, no thread, no network — `ring` is already on
+# the c-deps allow-list.
+engram-crypto.workspace = true
 # Lock-free atomic `Arc` swap for the immutable sealed segments: readers load the
 # sealed snapshot with no lock (the D2-revision read-scaling refactor), so a
 # single RwLock no longer serialises every scan. Pure Rust, no build script.
@@ -21,8 +26,52 @@ arc-swap = "1"
 # cache/read-unit (block) granularity. Pure Rust, no build script.
 blake3 = "1"
 
+[features]
+# MEASUREMENT ONLY (remediation plan V12, RP8): the `levers` module, whose
+# per-thread lever decodes a sealed store's blocks without refusing a value in
+# the clear, for a same-binary A/B against the refusal. Off until a test pulls
+# it, so this crate's own tests build with it; a pulled one serves what a
+# writer with the integrity key and no seal wrote. The hygiene gate refuses it
+# anywhere else.
+plaintext-refusal-lever = []
+# Tests only: the fault hook that presents each sealed value a closure opens at
+# a key too short to name a realm — a fault no path makes, every stored key
+# being composed from a whole prefix — so the simulation can hold the
+# refusal's answer; the seam that names a block cache's floor, so the
+# server's memory-reclaim test can lower a cache of a few megabytes (ledger
+# L-1976); the seam that admits a block a cache counts at the size it is
+# told, so the tests of what a statement's sizing takes from the cache stand
+# a cache of hundreds of megabytes with no real blocks (ledger L-2534); the
+# seam that gives a store the index copies 10,000 tenants'
+# sidecars would, so the reclaim's take is timed at that scale; and the seam
+# that holds the store's log latch while a test's closure runs, so a test
+# proves a share step does not wait on it (ledger L-2032); and the seams that
+# lower the point reads one commit's validation makes of rows deleted under
+# its range reads, and raise the retired floor above a range's read point
+# (ledger L-2522). The hygiene fence holds it to this crate and engram-sim.
+fault-hooks-for-test = []
+
 [dev-dependencies]
 engram-runtime.workspace = true
+# The sealers a test makes outside the key ring (remediation plan L6): its
+# own keys, sealed and opened with no ring around them. And the seeded key
+# generator, so the fuzz lane's seeds (tests/fuzz_seeds.rs) are sealed under a
+# ring its targets rebuild key for key from the same seed. Never a serving
+# build's.
+engram-crypto = { workspace = true, features = ["sealers-for-test", "deterministic-keys"] }
+# This crate itself, with the plaintext refusal's lever, for the arm identity
+# of its A/B.
+engram-store = { workspace = true, features = ["plaintext-refusal-lever"] }
+
+# The allocator the server runs on, in the measurements the benchmark machine runs
+# from this crate's test binaries built for musl (measurements/pod/
+# build-v12-pod.sh, which refuses one built without it): musl's own allocator
+# is a single arena whose lock concurrent allocation contends on
+# (engram-server's Cargo.toml), so a figure taken on it would not be the
+# server's. Trusted with those test binaries' heap; a C library, allow-listed
+# in xtask's c-deps gate as `libmimalloc-sys`, and already beneath the server.
+[target.'cfg(target_env = "musl")'.dev-dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [lints]
 workspace = true

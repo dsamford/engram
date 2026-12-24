@@ -50,7 +50,8 @@ fn executor_source_or_skip() -> Option<String> {
         Ok(src) => Some(src),
         Err(_) if !root.join("scrub-rules.txt").is_file() => {
             println!(
-                "skipping: no docs/bench/ladybug-conc.py -- this is a published snapshot, \
+                "skipping, and so passing without checking anything: no \
+                 docs/bench/ladybug-conc.py -- this is a published snapshot, \
                  which does not carry the engineering record"
             );
             None
@@ -116,7 +117,7 @@ fn python_causes(src: &str) -> Vec<(String, String)> {
 }
 
 #[test]
-fn the_python_executor_and_the_reporter_agree_on_every_threshold() {
+fn the_python_executor_and_the_reporter_agree_on_every_threshold_in_the_source_tree() {
     let Some(src) = executor_source_or_skip() else {
         return;
     };
@@ -149,7 +150,7 @@ fn the_python_executor_and_the_reporter_agree_on_every_threshold() {
 }
 
 #[test]
-fn the_python_executor_and_the_reporter_agree_on_the_cause_taxonomy() {
+fn the_python_executor_and_the_reporter_agree_on_the_cause_taxonomy_in_the_source_tree() {
     let Some(src) = executor_source_or_skip() else {
         return;
     };
@@ -239,7 +240,7 @@ fn every_rust_refusal_declares_its_kind_in_the_shared_table() {
 }
 
 #[test]
-fn the_comparison_would_actually_notice_a_drift() {
+fn the_comparison_would_actually_notice_a_drift_in_the_source_tree() {
     // THE GUARD OBSERVED FAILING. A check that has never been seen to fail is
     // not known to be a check — and these are hand parsers over text, which is
     // exactly the kind that can quietly match nothing and pass. So the same
@@ -278,7 +279,7 @@ fn the_comparison_would_actually_notice_a_drift() {
 }
 
 #[test]
-fn the_python_still_calls_the_rules_it_declares() {
+fn the_python_still_calls_the_rules_it_declares_in_the_source_tree() {
     // The thresholds could agree perfectly and be unread. Both new rules and
     // the two incumbent shape rules have to appear in the executor's decision
     // code, not merely in its constants — a constant nothing branches on is a

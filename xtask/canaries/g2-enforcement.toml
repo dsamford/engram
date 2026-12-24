@@ -1,0 +1,544 @@
+# Gate G2, the enforcement matrix: every (action, resource) pair a grant can
+# name is either enforced end to end or refused at GRANT time.
+#
+# These are the mutations H3-B's failing-first evidence made by hand, one fix
+# reverted at a time (remediation/evidence/h3b_evidence.py), each now applied
+# in a copy of the tree by `cargo xtask canaries`. Each names the test the
+# evidence saw fail; the G2 matrix test, every_pair_the_matrix_takes_is_
+# enforced_and_every_other_is_refused, is named where its own cases catch the
+# change. Where a fix's removal would leave a type or function unused, and so
+# not build under `-D warnings`, the entry keeps the code and skips it.
+
+# ─── The write choke point, below the statement ─────────────────────────────
+
+[[canary]]
+name = "g2-set-prop-skips-the-write-choke-point"
+gate = "G2"
+what = "setting a property does not ask the write choke point, so a write the session's grants deny below the graph lands"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if access::writes_checked() {
+            let target = self.write_target(is_node, &rec)?;
+            access::authorize_write(access::WriteOp::SetProp { target: &target, key }, self)?;
+        }
+'''
+new = '''
+        if access::writes_checked() {
+            let target = self.write_target(is_node, &rec)?;
+            let _ = access::WriteOp::SetProp { target: &target, key };
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_deny_on_write_below_the_graph_is_enforced"
+expect = "was answered"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "every_write_is_held_to_the_write_scope"
+fn = "every_mutation_primitive_is_held_to_the_write_scope"
+expect = "was written"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "authorization_below_the_statement"
+fn = "a_restricted_session_cannot_write_to_a_hidden_node_by_id"
+expect = "the choke point let a restricted session"
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = "the mutation primitive `set_prop_counted`"
+
+[[canary]]
+name = "g2-a-scope-without-delete-deletes"
+gate = "G2"
+what = "the write choke point lets a delete through a write scope that may not delete"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+            if let Some(w) = s.write {
+                if !w.may_delete {
+                    return Err(no_delete());
+                }
+                if let Some(why) = denied {
+'''
+new = '''
+            if let Some(w) = s.write {
+                if false && !w.may_delete {
+                    return Err(no_delete());
+                }
+                if let Some(why) = denied {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "every_write_is_held_to_the_write_scope"
+fn = "a_scope_without_delete_deletes_nothing"
+expect = "was written"
+
+[[canary]]
+name = "g2-a-detach-takes-relationships-it-may-not-delete"
+gate = "G2"
+what = "DETACH DELETE deletes a node's relationships without first asking the choke point for each, so a refusal part-way leaves some deleted"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                if access::writes_checked() {
+                    for r in &rel_ids {
+                        if let Some(rel) = self.rel(*r)? {
+                            let target = self.rel_target(&rel)?;
+                            access::authorize_write(access::WriteOp::Delete { target: &target }, self)?;
+                        }
+                    }
+                }
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "every_write_is_held_to_the_write_scope"
+fn = "every_mutation_primitive_is_held_to_the_write_scope"
+expect = "nothing was written"
+
+[[canary]]
+name = "g2-a-restricted-session-writes-a-node-it-cannot-see"
+gate = "G2"
+what = "the write choke point holds a write's target to the write scope only, so a session whose reads hide a node writes to it by id"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+let s = Scopes { read: read.as_deref().filter(|s| s.rows_restricted()), write: write.as_deref() };
+'''
+new = '''
+let s = Scopes { read: read.as_deref().filter(|_| false), write: write.as_deref() };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "authorization_below_the_statement"
+fn = "a_restricted_session_cannot_write_to_a_hidden_node_by_id"
+expect = "the choke point let a restricted session"
+
+[[canary]]
+name = "g2-the-choke-points-verdict-ignores-what-a-grant-names"
+gate = "G2"
+what = "the choke point's verdict by token passes an entity a grant on some labels does not name, where the rule by name refuses it"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+    bits & hides == 0 && (v.only.is_none() || bits & names != 0)
+'''
+new = '''
+    let _ = (v, names);
+    bits & hides == 0
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "access::tests::the_choke_point_decides_by_token_what_the_rule_decides_by_name"
+
+# ─── Deletes ────────────────────────────────────────────────────────────────
+
+[[canary]]
+name = "g2-a-deleting-statement-is-not-asked-for-delete"
+gate = "G2"
+what = "a statement that deletes is not held to DELETE on its graph"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                if effects.deletes {
+'''
+new = '''
+                if false && effects.deletes {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_delete_needs_delete_and_a_deny_of_it_bites"
+expect = "MATCH (n:Nobody) DETACH DELETE n was answered"
+
+[[canary]]
+name = "g2-write-does-not-imply-delete"
+gate = "G2"
+what = "WRITE on a graph no longer implies DELETE on it, so a session granted WRITE is refused its deletes"
+file = "crates/engram-authz/src/policy.rs"
+old = '''
+            Action::Delete => &[Action::Write, Action::Delete],
+'''
+new = '''
+            Action::Delete => &[Action::Delete],
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_delete_needs_delete_and_a_deny_of_it_bites"
+expect = "not permitted to delete from this graph"
+
+[[canary]]
+name = "g2-a-deny-of-write-does-not-forbid-a-delete"
+gate = "G2"
+what = "a DENY WRITE no longer forbids a delete, so a WRITE grant's implied DELETE outlives a deny of the WRITE"
+file = "crates/engram-authz/src/policy.rs"
+old = '''
+            Action::Delete => &[Action::Delete, Action::Write],
+'''
+new = '''
+            Action::Delete => &[Action::Delete],
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_delete_needs_delete_and_a_deny_of_it_bites"
+expect = "was answered"
+
+# ─── Writes below the graph ─────────────────────────────────────────────────
+
+[[canary]]
+name = "g2-a-grant-below-the-graph-admits-no-write"
+gate = "G2"
+what = "a WRITE grant on labels or types below the graph admits no write at all, so the matrix's enforced pair grants nothing"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            WriteNeed::Write => policy.may(Action::Write, &graph) || policy.write_scope(realm, ns).writes_anything(),
+'''
+new = '''
+            WriteNeed::Write => policy.may(Action::Write, &graph),
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_deny_on_write_below_the_graph_is_enforced"
+
+[[canary]]
+name = "g2-a-write-procedure-runs-on-a-grant-below-the-graph"
+gate = "G2"
+what = "a write-mode procedure, whose writes no label or type bounds, runs on a WRITE grant below the graph instead of WRITE on the whole graph"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                                    session may not write to as a whole",
+                                    sig.display
+                                ),
+                                policy.may(Action::Write, &graph),
+'''
+new = '''
+                                    session may not write to as a whole",
+                                    sig.display
+                                ),
+                                has(WriteNeed::Write),
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_procedure_needs_execute"
+expect = "was answered"
+
+# ─── Procedures ─────────────────────────────────────────────────────────────
+
+[[canary]]
+name = "g2-a-nested-call-is-not-read"
+gate = "G2"
+what = "what a statement does is read without the body of a CALL subquery, so a procedure nested in one is held to no grant"
+file = "crates/engram-cypher/src/stmt.rs"
+old = '''
+            Clause::CallSubquery { query, .. } => self.query(query),
+'''
+new = '''
+            Clause::CallSubquery { .. } => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "what_a_statement_does_is_read_at_every_nesting"
+fn = "every_procedure_call_is_found_however_deeply_it_is_nested"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_procedure_needs_execute"
+expect = "was answered"
+
+[[canary]]
+name = "g2-checkpoint-is-a-graphs-procedure"
+gate = "G2"
+what = "engram.checkpoint, which spills every tenant's data, is scoped to a graph, so a tenant's WRITE on its graph runs it"
+file = "crates/engram-proc/src/lib.rs"
+old = '''
+        mode: ProcMode::Write,
+        scope: Scope::Server,
+'''
+new = '''
+        mode: ProcMode::Write,
+        scope: Scope::Graph,
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_procedure_needs_execute"
+expect = "CALL engram.checkpoint() was answered"
+
+[[canary.must_fail]]
+package = "engram-proc"
+test = "a_procedure_catalogue_entry_is_sorted_and_has_outputs"
+fn = "the_store_wide_procedures_are_server_scoped_and_no_other_is"
+
+[[canary]]
+name = "g2-a-deny-of-execute-is-ignored"
+gate = "G2"
+what = "DENY EXECUTE on a procedure is not consulted, so the procedure runs"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+if policy.denied_by(Action::Execute, &Resource::Procedure(name.clone())).is_some() {
+'''
+new = '''
+if false && policy.denied_by(Action::Execute, &Resource::Procedure(name.clone())).is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_procedure_needs_execute"
+expect = "was answered"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "every_pair_the_matrix_takes_is_enforced_and_every_other_is_refused"
+expect = "was answered"
+
+# The server's administration path lower-cases a procedure's name itself
+# before it makes the grant, so a_deny_of_execute_names_a_procedure_the_server_
+# has, which denies by statement, passes with this change. The G2 test makes
+# its grants through the model, as the configuration file does, and fails.
+[[canary]]
+name = "g2-a-procedure-deny-keeps-its-written-case"
+gate = "G2"
+what = "a procedure named in a grant keeps the case it was written in, so a deny spelled otherwise than the call never matches it"
+file = "crates/engram-authz/src/model.rs"
+old = '''
+            Resource::Procedure(p) => Resource::Procedure(p.to_lowercase()),
+'''
+new = '''
+            Resource::Procedure(p) => Resource::Procedure(p),
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_procedure_needs_execute"
+expect = "was answered"
+
+[[canary]]
+name = "g2-a-deny-of-an-unknown-procedure-is-taken"
+gate = "G2"
+what = "DENY EXECUTE naming a procedure the server does not have is taken, so a misspelt deny forbids nothing and says so nowhere"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        Resource::Procedure(p) if engram_proc::lookup(&p.to_lowercase()).is_none() => Some(format!(
+'''
+new = '''
+        Resource::Procedure(p) if false && engram_proc::lookup(&p.to_lowercase()).is_none() => Some(format!(
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_unenforced_grant_is_refused_when_it_is_made"
+fn = "a_deny_of_execute_names_a_procedure_the_server_has"
+
+# ─── Conditions ─────────────────────────────────────────────────────────────
+
+[[canary]]
+name = "g2-a-conditioned-allow-never-applies"
+gate = "G2"
+what = "a grant conditioned on the principal's attributes is not evaluated, and its allow grants nothing"
+file = "crates/engram-authz/src/policy.rs"
+old = '''
+            let applies = g.applies_to(p, now_ms);
+'''
+new = '''
+            let applies = if !g.condition().is_empty() && g.effect() == Effect::Allow { false } else { g.applies_to(p, now_ms) };
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_conditioned_grant_admits_only_matching_principals"
+
+[[canary]]
+name = "g2-an-attribute-past-its-bound-compiles-a-policy"
+gate = "G2"
+what = "a principal carrying an attribute past its bound compiles a policy, so a condition is decided on the part of the attribute that fits"
+file = "crates/engram-authz/src/policy.rs"
+old = '''
+        if p.attrs_over_bounds() {
+            sometimes!("authz.a principal with an attribute past its bound compiled no policy", true);
+            return Err(CompileError::AttributesOverBounds);
+        }
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "an_oversized_attribute_refuses_the_logon"
+expect = "logged on past an attribute's bound"
+
+# The condition is read and thrown away, so the statement parses and the
+# grant is made without it: the change fails open. Skipping the read instead
+# leaves WHERE unparsed, and every conditioned grant is refused as a syntax
+# error, which fails closed and is not the change named here.
+[[canary]]
+name = "g2-a-grant-condition-is-dropped-by-the-parser"
+gate = "G2"
+what = "GRANT ... WHERE is parsed without its condition, so a conditioned grant is taken as an unconditioned one"
+file = "crates/engram-cypher/src/admin.rs"
+old = '''
+            let condition = self.grant_condition()?;
+'''
+new = '''
+            let condition = { let _ = self.grant_condition()?; Vec::new() };
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "administrative_statements"
+fn = "a_grant_conditioned_on_the_principals_attributes_parses_to_its_terms"
+expect = "condition: []"
+
+# The server takes each conditioned grant with no condition, so the one past
+# the grammar's bound on terms reaches the model with none and is answered,
+# before SHOW PRIVILEGES would list the others with none.
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_unenforced_grant_is_refused_when_it_is_made"
+fn = "a_conditioned_grant_is_taken_and_listed_with_its_condition"
+expect = "= 'v' was answered"
+
+# The same change where a condition is evaluated: a term the principal's
+# attributes do not satisfy is passed over, so a conditioned allow lets in
+# a principal it does not match.
+[[canary]]
+name = "g2-a-condition-that-does-not-hold-is-passed-over"
+gate = "G2"
+what = "a term of a grant's condition that the principal's attributes do not satisfy is passed over, so a conditioned allow admits a principal it does not match"
+file = "crates/engram-authz/src/model.rs"
+old = '''
+                Truth::False => return false,
+'''
+new = '''
+                Truth::False => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_conditioned_grant_admits_only_matching_principals"
+expect = "the condition does not hold, so nothing is granted and no graph opens"
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_policy_model"
+fn = "a_conditioned_grant_is_decided_on_the_principals_whole_attributes"
+expect = "the allow's condition does not hold, and it grants nothing"
+
+# ─── The matrix ─────────────────────────────────────────────────────────────
+
+[[canary]]
+name = "g2-write-below-the-graph-is-marked-unenforced"
+gate = "G2"
+what = "the matrix marks WRITE on a label, a type and a property unenforced, as it was before H3-B, while the choke point enforces them"
+file = "crates/engram-authz/src/model.rs"
+old = '''
+        (Action::Write,       [Ref,   Yes,   Yes,   Yes,   Yes,    Deny,    Ref]),
+'''
+new = '''
+        (Action::Write,       [Ref,   Yes,   Yes,   No,    No,     No,      Ref]),
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+lib = true
+fn = "model::tests::the_pairs_this_release_enforces_are_the_ones_its_checks_ask"
+expect = "Write on Label, which the write choke point asks"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "every_pair_the_matrix_takes_is_enforced_and_every_other_is_refused"
+expect = "Write on Label has a case but is not enforced"
+
+[[canary]]
+name = "g2-an-unenforced-pair-is-marked-enforced"
+gate = "G2"
+what = "the matrix marks DELETE on a label enforced, which no check asks, so GRANT takes a pair that grants and forbids nothing"
+file = "crates/engram-authz/src/model.rs"
+old = '''
+        (Action::Delete,      [Ref,   Yes,   Yes,   No,    No,     No,      Ref]),
+'''
+new = '''
+        (Action::Delete,      [Ref,   Yes,   Yes,   Yes,   No,     No,      Ref]),
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+lib = true
+fn = "model::tests::the_pairs_this_release_enforces_are_the_ones_its_checks_ask"
+expect = "Delete on Label is asked by nothing"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "every_pair_the_matrix_takes_is_enforced_and_every_other_is_refused"
+expect = "Delete on Label is marked Enforced and has no behaviour case"
+
+[[canary]]
+name = "g2-a-deny-of-trace-loses-to-the-built-in-right"
+gate = "G2"
+what = "DENY TRACE does not beat the server administrator's built-in right to trace, so the matrix's enforced deny forbids nothing"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                engram_authz::Decision::Deny(engram_authz::Denial::ExplicitDeny { .. }) => false,
+'''
+new = '''
+                engram_authz::Decision::Deny(engram_authz::Denial::ExplicitDeny { .. }) => p.has_right(engram_authz::AdminRight::Trace),
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "every_pair_the_matrix_takes_is_enforced_and_every_other_is_refused"
+expect = "and the server administrator's own right"
+
+[[canary]]
+name = "g2-a-commit-whose-grants-lost-delete-publishes-its-deletes"
+gate = "G2"
+what = "a COMMIT whose session lost DELETE after its transaction deleted a node and a relationship is not refused for them: the COMMIT re-check (L-1163) lets a buffered delete through a write scope that may not delete"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+            Change::NodeDeleted { labels } => {
+                if !w.may_delete {
+'''
+new = '''
+            Change::NodeDeleted { labels } => {
+                if false && !w.may_delete {
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/access.rs"
+old = '''
+            Change::RelDeleted { rel_type } => {
+                if !w.may_delete {
+'''
+new = '''
+            Change::RelDeleted { rel_type } => {
+                if false && !w.may_delete {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_commit_decides_again_what_its_buffered_writes_change"
+fn = "a_transaction_whose_grants_narrow_between_its_write_and_its_commit_is_refused_at_commit_by_name"
+expect = "a scope narrowed on may not delete"

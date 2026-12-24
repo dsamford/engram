@@ -3,10 +3,10 @@
 //! on the MOST SELECTIVE equality — not the partition-wide index on whichever
 //! equality the WHERE (or the pattern map) happened to name first.
 //!
-//! The production shape (2026-09-04): `MATCH (n:UserDataNode {nodeType: 'email',
+//! The production shape (2026-09-04): `MATCH (n:Alder {nodeType: 'email',
 //! userId: $u}) RETURN count(n)` took the first conjunct, `nodeType`, probed the
 //! partition-wide index for it (18k of 38k ids, over the cap) and scanned the
-//! label — while the operator had declared `FOR (n:UserDataNode) ON (n.userId)`
+//! label — while the operator had declared `FOR (n:Alder) ON (n.userId)`
 //! exactly so that shape would seek. Neo4j answered from its index in 4 ms.
 //!
 //! The contract: with a declared index on the selective key, the seek FIRES via

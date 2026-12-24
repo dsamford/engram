@@ -3,7 +3,7 @@
 //! top-k carry, fix 41's lean starts) must never read the whole PARTITION.
 //! The retired "candidate batch" path scanned every property column and
 //! the label-set column over the entire store, filtered to the label's
-//! members — admitted by a share gate that let the 15k-member KMWorkItem
+//! members — admitted by a share gate that let the 15k-member Anvil
 //! label through on the paged mirror, so the visibility listing walked the
 //! 5M-record store six times per run (96 s against Neo4j's 112 ms, +9 GB).
 //! The seed now binds lean from the label's OWN columns, kept in the
@@ -77,13 +77,13 @@ fn corpus() -> Graph {
             );
             w.insert("userId".to_string(), Value::Str(format!("u{}", n % 9)));
             w.insert("content".to_string(), Value::Str(body.clone()));
-            g.create_node(&["KMWorkItem".into()], &w).expect("item");
+            g.create_node(&["Anvil".into()], &w).expect("item");
         }
     }
     g
 }
 
-const LISTING: &str = "MATCH (w:KMWorkItem) \
+const LISTING: &str = "MATCH (w:Anvil) \
     WHERE (w.userId = $viewerId OR w.assigneeId = $assigneeId) AND NOT w.status IN ['done', 'cancelled'] \
     RETURN properties(w) AS w ORDER BY w.updatedAt DESC LIMIT toInteger($limit)";
 

@@ -181,3 +181,25 @@ fn ordinary_syntax_errors_are_unaffected() {
         );
     });
 }
+
+/// A 100,000-character role name parses, or is refused, promptly — and an
+/// administrative statement never parses inside a query (security milestone
+/// §10). The catalogue caps the name (`MAX_ROLE_NAME`); the parser only has
+/// to survive it.
+#[test]
+#[allow(clippy::disallowed_methods)] // a wall-clock bound on the parser, measured in the test
+fn a_hundred_thousand_character_role_name_is_parsed_promptly_and_administration_never_hides_in_a_query() {
+    let name = "r".repeat(100_000);
+    let started = std::time::Instant::now();
+    let parsed = parse_any(&format!("CREATE ROLE {name}"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(parsed.is_ok(), "a long name is a name: {parsed:?}");
+    for q in [
+        "CALL { CREATE ROLE x } RETURN 1",
+        "MATCH (n) WITH n GRANT READ ON REALM 1 TO x",
+        "RETURN 1 UNION CREATE ROLE x",
+        "MATCH (n) CALL { DESTROY KEYS FOR REALM 1 } RETURN n",
+    ] {
+        assert!(parse_any(q).map(|s| !matches!(s, engram_cypher::Stmt::Admin(_))).unwrap_or(true), "{q}");
+    }
+}

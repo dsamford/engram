@@ -31,7 +31,9 @@ pub struct ProjectionKey {
 /// the ascent is CHECKED rather than assumed.
 #[derive(Debug, Clone)]
 pub struct AlgoGraph {
-    /// The snapshot this describes. Carried to every result row.
+    /// The snapshot this describes, as its graph's own commit sequence
+    /// ([`Graph::commit_seq`]) — never the store's clock, which counts every
+    /// tenant's commits. Carried to every result row.
     pub as_of: u64,
     /// Dense offset to node id, ascending.
     pub ids: Vec<u64>,
@@ -189,6 +191,11 @@ impl AlgoProjection {
         })
     }
 
+    /// Whether a kernel has built the reverse ([`AlgoProjection::reversed`]).
+    pub(crate) fn reversed_built(&self) -> bool {
+        self.reversed.get().is_some()
+    }
+
     /// The bytes the forward arrays hold (the reverse holds as many again
     /// once built).
     pub(crate) fn bytes(&self) -> u64 {
@@ -208,15 +215,20 @@ impl std::ops::Deref for AlgoProjection {
     }
 }
 
-/// One projection kept between statements: graph `graph_id`'s, built at
-/// commit clock `at` for `key` ([`Graph::algo_graph`]).
-type KeptProjection = (u64, u64, ProjectionKey, AlgoProjection);
+/// One projection kept between statements: built at its graph's vintage `at`
+/// (`Graph::cache_vintage`) for `key` ([`Graph::algo_graph`]).
+type KeptProjection = (u64, ProjectionKey, AlgoProjection);
+
+/// One graph's kept projections, under a lock of its own.
+type KeptSlot = std::sync::Arc<std::sync::Mutex<Vec<KeptProjection>>>;
 
 /// How many projections a graph keeps between statements: an unweighted one
 /// and a weighted one serve a Graphalytics graph's six kernels.
 const KEPT_PROJECTIONS: usize = 2;
 
-/// The projections kept between statements, of every graph in the process.
+/// The projections kept between statements, of every graph in the process:
+/// each graph's under a lock of its own, found through a map read without a
+/// lock.
 ///
 /// PROCESS-WIDE AND KEYED BY `graph_id` (never reused, unlike an address)
 /// rather than a field of `Graph`. The first build held them in a field, and
@@ -225,20 +237,89 @@ const KEPT_PROJECTIONS: usize = 2;
 /// 585-611 ms against 461-510 on the builds before and after it; chain117 at
 /// SF10 1,997 against 1,633), while every other statement measured the same.
 /// A graph's entries go when it does (`Drop for Graph`).
-static KEPT: std::sync::Mutex<Vec<KeptProjection>> = std::sync::Mutex::new(Vec::new());
-/// How many entries are kept, so a graph that never kept one does not take
-/// the lock to forget them when it is dropped.
-static KEPT_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+///
+/// ONE LOCK PER GRAPH, NOT ONE FOR THE PROCESS. They were one list behind one
+/// mutex: once any graph kept a projection, every tenant's algorithm call
+/// took it to look for its own, and every graph's drop and every ENCRYPT took
+/// it to run a retain over every tenant's entries, so its hold time grew with
+/// all of them.
+///
+/// IN [`KEPT_SHARDS`] PARTS, BY GRAPH ID. A part is swapped whole when a graph
+/// of it keeps its first projection or goes: a copy of one entry per graph of
+/// the part that keeps any. As one map it was a copy of every graph's, and
+/// arrivals at once retried their copies against each other: with 10,000
+/// graphs keeping, a first keep cost 76.8 µs an operation on one thread and,
+/// from eight at once, up to 256 ms; a graph's drop, up to 524 ms. In parts,
+/// 2.5 µs and 1.1 µs, the slowest of either 1.5 ms (the review of the
+/// follow-up L-1168; `what_a_kept_projections_arrival_and_departure_cost_at_ten_thousand_graphs`).
+static KEPT: std::sync::LazyLock<[arc_swap::ArcSwap<BTreeMap<u64, KeptSlot>>; KEPT_SHARDS]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| arc_swap::ArcSwap::from_pointee(BTreeMap::new())));
+
+/// How many parts the kept projections' map is in ([`KEPT`]). Graph ids are
+/// handed out in turn, so consecutive graphs land in different parts.
+const KEPT_SHARDS: usize = 64;
+
+/// The part of [`KEPT`] graph `graph_id`'s projections are kept in.
+fn kept_shard(graph_id: u64) -> &'static arc_swap::ArcSwap<BTreeMap<u64, KeptSlot>> {
+    &KEPT[(graph_id % KEPT_SHARDS as u64) as usize]
+}
+
+/// Graph `graph_id`'s kept projections, if it keeps any.
+fn kept_slot(graph_id: u64) -> Option<KeptSlot> {
+    kept_shard(graph_id).load().get(&graph_id).cloned()
+}
+
+/// Graph `graph_id`'s kept projections, made empty if it keeps none.
+fn kept_slot_made(graph_id: u64) -> KeptSlot {
+    if let Some(slot) = kept_slot(graph_id) {
+        return slot;
+    }
+    let fresh = KeptSlot::default();
+    let mut mine = None;
+    kept_shard(graph_id).rcu(|m| match m.get(&graph_id) {
+        Some(slot) => {
+            mine = Some(std::sync::Arc::clone(slot));
+            std::sync::Arc::clone(m)
+        }
+        None => {
+            counted!("algo.kept projections' map entries copied", m.len() as u64);
+            let mut n = (**m).clone();
+            n.insert(graph_id, std::sync::Arc::clone(&fresh));
+            mine = Some(std::sync::Arc::clone(&fresh));
+            std::sync::Arc::new(n)
+        }
+    });
+    mine.unwrap_or(fresh)
+}
 
 /// Forget graph `graph_id`'s kept projections: its `Drop`.
 pub(crate) fn forget_kept_projections(graph_id: u64) {
-    if KEPT_LIVE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+    let shard = kept_shard(graph_id);
+    if !shard.load().contains_key(&graph_id) {
         return;
     }
-    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    kept.retain(|(g, ..)| *g != graph_id);
-    KEPT_LIVE.store(kept.len(), std::sync::atomic::Ordering::Release);
+    shard.rcu(|m| {
+        counted!("algo.kept projections' map entries copied", m.len() as u64);
+        let mut n = (**m).clone();
+        n.remove(&graph_id);
+        n
+    });
 }
+
+/// Forget graph `graph_id`'s kept projections weighted by property `name`:
+/// it has just been encrypted, and their weights are its plaintext. Under the
+/// graph's lock, which a projection is kept under after its build checks the
+/// weight again, so none weighted by it is kept after this.
+pub(crate) fn forget_kept_projections_weighted_by(graph_id: u64, name: &str) {
+    if let Some(slot) = kept_slot(graph_id) {
+        let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|(_, k, _)| k.weight.as_deref() != Some(name));
+    }
+}
+
+/// The projection a statement built last: `(statement generation, graph_id,
+/// key, built)`.
+type StatementProjection = (u64, u64, ProjectionKey, AlgoProjection);
 
 thread_local! {
     // The projection built for the CURRENT statement, if any.
@@ -256,110 +337,381 @@ thread_local! {
     // stale inside it — which is a far narrower claim than a cross-statement
     // cache would need, and it is the whole win for a query that calls an
     // algorithm in a loop. (The cross-statement keep, `Graph::algo_graph`,
-    // makes the wider claim on the commit clock.)
+    // makes the wider claim on the graph's commit sequence.)
     //
     // A statement that WRITES is excluded: its own buffered writes could
     // change the projection under the next call.
-    static STATEMENT_PROJECTION: std::cell::RefCell<Option<(u64, ProjectionKey, AlgoProjection)>> =
+    //
+    // And it is keyed by the GRAPH too, because a statement is not one graph:
+    // a `CALL { USE NAMESPACE n ... }` body runs on namespace n's graph under
+    // the same generation, and the same call there was handed the statement's
+    // own graph's projection (or the reverse), answering one namespace's node
+    // ids and scores as the other's.
+    static STATEMENT_PROJECTION: std::cell::RefCell<Option<StatementProjection>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Projections built from ROWS by `engram.algo.project`, keyed by the
-/// creating statement's generation and the caller's name.
-///
-/// PROCESS-WIDE AND LOCKED, not thread-local: the algorithm that reads one may
-/// run on a WORKER thread of the same statement, and a worker's own statement
-/// generation is 0. So a reader names a projection by its HANDLE —
-/// `name#generation`, which `engram.algo.project` YIELDs — and any thread can
-/// resolve it. Generations are unique across the process, so two concurrent
-/// statements that both call theirs `q15` never see each other's.
-///
-/// STATEMENT-SCOPED: the creating thread's outermost `StatementScope` removes
-/// its entries when it ends. Nothing outlives its statement, so this is not
-/// the graph catalogue `proc.rs` declines to promise by refusing `gds.*`
-/// names.
-type NamedEntry = (std::sync::Arc<AlgoGraph>, u64);
-static NAMED_PROJECTIONS: std::sync::Mutex<BTreeMap<(u64, String), NamedEntry>> =
-    std::sync::Mutex::new(BTreeMap::new());
-/// How many entries are live, so a statement that built none never takes the
-/// lock to release them — this runs at the end of EVERY statement.
-static NAMED_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Let go of the projection this thread's statement built, when that
+/// statement's outermost scope ends: no later statement can read it, and it
+/// stayed until this thread's next algorithm call built another — holding a
+/// graph's structure and, weighted, its values, past even a shred of its
+/// realm (the R3 review of NEW-8+L10).
+pub(crate) fn release_statement_projection() {
+    let _ = STATEMENT_PROJECTION.try_with(|c| c.borrow_mut().take());
+}
 
-/// Drop every projection built by statement `generation`; called when that
-/// statement's outermost scope ends.
-pub(crate) fn release_named_projections(generation: u64) {
-    if NAMED_LIVE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+/// The projections ONE statement built from ROWS by `engram.algo.project`,
+/// keyed by the graph that built each and the caller's name.
+///
+/// THE STATEMENT'S, NOT THE PROCESS'S. The algorithm that reads one may run
+/// on a WORKER thread of the same statement, so the holder is shared rather
+/// than thread-local: the statement's own thread keeps it (`STATEMENT_NAMED`)
+/// and the morsel executor hands it to every worker
+/// (`interp::CarryStatement`). Its lock is that statement's alone. The
+/// registry was one map behind one process-wide mutex, and its release ran at
+/// the end of every statement once a projection was live anywhere: while one
+/// tenant held a projection, every tenant's statement took the shared lock as
+/// it ended.
+///
+/// OPENED ONLY WHERE IT WAS BUILT (H5). This was keyed `(generation, name)`
+/// and resolved `name#generation` from any thread, so the handle of a
+/// statement still running in ANOTHER tenant opened from anywhere and handed
+/// over its node ids and weights — and the generation, a process-wide
+/// sequence, told every caller how many statements the process had run. Now
+/// resolution takes the calling graph and the calling statement's holder,
+/// never a number from the handle, and the handle's `#k` is only the
+/// projection's index within its own statement.
+///
+/// The byte budget is the REALM's, across its statements and its namespaces'
+/// graphs: each realm keeps an account of the bytes its live projections hold
+/// (`realm_projection_bytes`), charged when one is built and refunded when it
+/// goes. So the budget is neither a field of `Graph` — a realm's graphs (one
+/// per namespace) are separate `Graph`s, and a field moves `Graph`'s layout,
+/// which `KEPT` above measured costing an unrelated query ~22% — nor a sum
+/// over every tenant's projections under one lock.
+///
+/// The realm charged is the BUILDING STATEMENT's, not the graph's. Tenants
+/// share a corpus (realm 0) and build over it through `USE NAMESPACE`, and
+/// charging the corpus's realm put every one of them on a single budget: one
+/// tenant holding a projection got another's refused, and the refusal counted
+/// the holder's bytes.
+///
+/// STATEMENT-SCOPED: the creating thread's outermost `StatementScope` empties
+/// it when it ends. Nothing outlives its statement, so this is not the graph
+/// catalogue `proc.rs` declines to promise by refusing `gds.*` names.
+#[derive(Default)]
+pub(crate) struct StatementProjections {
+    /// `(graph_id, name)` → the projection.
+    named: std::sync::Mutex<BTreeMap<(u64, String), NamedEntry>>,
+    /// Whether the statement writes nothing (ledger L-2679), as it began:
+    /// only such a statement holds a composite for all its rows.
+    reads_only: bool,
+    /// The declared composites a statement that writes nothing answers its
+    /// rows from (ledger L-2679), by graph and composite key: each as its
+    /// first probe brought it current, after the statement began.
+    composites: std::sync::Mutex<BTreeMap<(u64, Vec<u32>), HeldComposite>>,
+}
+
+/// A composite a statement holds (ledger L-2679), its bytes counted as
+/// statements' for as long as it is held
+/// ([`crate::counters::COMPOSITE_BYTES_HELD_BY_STATEMENTS`]): one its slot no
+/// longer holds, or the memory reclaim would let go of, is in memory until
+/// its statement ends, and is seen there.
+struct HeldComposite {
+    index: std::sync::Arc<engram_store::RangeIndex>,
+    bytes: u64,
+}
+
+impl HeldComposite {
+    fn new(index: std::sync::Arc<engram_store::RangeIndex>) -> Self {
+        let bytes = index.approx_bytes() as u64;
+        crate::counters::COMPOSITE_BYTES_HELD_BY_STATEMENTS.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        HeldComposite { index, bytes }
+    }
+}
+
+impl Drop for HeldComposite {
+    fn drop(&mut self) {
+        crate::counters::COMPOSITE_BYTES_HELD_BY_STATEMENTS.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl StatementProjections {
+    /// The composite graph `graph_id`'s probe of this statement reads for
+    /// `key` (ledger L-2679): for a statement that writes nothing, the one it
+    /// holds, or the one `make` brings current now, held from here on; for
+    /// any other, `make`'s, held nowhere. The second is whether this call
+    /// began the hold.
+    pub(crate) fn composite(
+        &self,
+        graph_id: u64,
+        key: &[u32],
+        make: impl FnOnce() -> Option<std::sync::Arc<engram_store::RangeIndex>>,
+    ) -> (Option<std::sync::Arc<engram_store::RangeIndex>>, bool) {
+        if !self.reads_only {
+            return (make(), false);
+        }
+        let k = (graph_id, key.to_vec());
+        if let Some(held) = self.composites.lock().unwrap_or_else(|p| p.into_inner()).get(&k) {
+            counted!("graph.composite index served from its statement's hold");
+            crate::counters::COMPOSITES_SERVED_FROM_A_STATEMENTS_HOLD
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return (Some(std::sync::Arc::clone(&held.index)), false);
+        }
+        // Made outside the lock: a derivation reads its label.
+        let Some(made) = make() else {
+            return (None, false);
+        };
+        let mut held = self.composites.lock().unwrap_or_else(|p| p.into_inner());
+        let began = !held.contains_key(&k);
+        let index = std::sync::Arc::clone(
+            &held.entry(k).or_insert_with(|| HeldComposite::new(std::sync::Arc::clone(&made))).index,
+        );
+        if began {
+            counted!("graph.composite index held for its statement");
+        }
+        (Some(index), began)
+    }
+
+    /// Let go of the composites the statement held.
+    fn let_go_of_composites(&self) {
+        let gone = std::mem::take(&mut *self.composites.lock().unwrap_or_else(|p| p.into_inner()));
+        drop(gone);
+    }
+}
+
+struct NamedEntry {
+    graph: std::sync::Arc<AlgoGraph>,
+    bytes: u64,
+    /// The account its bytes are charged to, and refunded to when it goes:
+    /// the building statement's realm's (`federation::primary_realm`), which
+    /// a shared corpus's graph is not.
+    account: RealmBytes,
+    /// Whose account that is: `(store instance, realm)`.
+    charged: (u64, u32),
+    /// Its index within the statement that built it: the `k` of `name#k`.
+    index: u64,
+}
+
+impl Drop for NamedEntry {
+    fn drop(&mut self) {
+        // However it goes — its statement's end, or its thread's — its bytes
+        // stop counting against the realm.
+        self.account.fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// One realm's account of the bytes its live row-built projections hold.
+type RealmBytes = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+/// Each realm's account of the bytes its live row-built projections hold, by
+/// the store it is held in ([`engram_store::Store::instance`]) and the realm,
+/// as `interp::realm_statements` keys a realm's count: one database's realm 1
+/// is not another's. Held weakly, by the projections charged to it, so a
+/// realm holding none keeps no entry.
+///
+/// The lock is taken to find an account when a statement first builds one,
+/// for a map lookup, and by nothing else: never while a projection is priced,
+/// read or let go of.
+static REALM_PROJECTION_BYTES: std::sync::Mutex<
+    BTreeMap<(u64, u32), std::sync::Weak<std::sync::atomic::AtomicU64>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// The account of the bytes realm `realm`'s live row-built projections hold
+/// in the store `store` identifies.
+fn realm_projection_bytes(store: u64, realm: u32) -> RealmBytes {
+    let mut accounts = REALM_PROJECTION_BYTES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(account) = accounts.get(&(store, realm)).and_then(std::sync::Weak::upgrade) {
+        return account;
+    }
+    // Only when an entry is made: the map is then bounded by the realms
+    // holding a projection, not by every realm that ever built one.
+    accounts.retain(|_, w| w.strong_count() > 0);
+    let account = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    accounts.insert((store, realm), std::sync::Arc::downgrade(&account));
+    account
+}
+
+thread_local! {
+    /// The holder of the row-built projections of the statement this thread
+    /// is running, made when the statement first needs one.
+    static STATEMENT_NAMED: std::cell::RefCell<Option<std::sync::Arc<StatementProjections>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Whether this thread's statement has built a row projection, so a
+    /// statement that built none lets go of its holder without taking even
+    /// its own lock.
+    static BUILT_NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The holder of the row-built projections of the statement this thread is
+/// running — made now, when `make` and it has none yet. Only a statement's
+/// own thread has one; a morsel worker is handed its statement's
+/// (`interp::projection_statement`).
+pub(crate) fn own_projections(make: bool) -> Option<std::sync::Arc<StatementProjections>> {
+    STATEMENT_NAMED
+        .try_with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_none() && make {
+                *c = Some(std::sync::Arc::new(StatementProjections {
+                    reads_only: crate::interp::statement_reads_only(),
+                    ..StatementProjections::default()
+                }));
+            }
+            c.clone()
+        })
+        .ok()
+        .flatten()
+}
+
+/// Drop every projection this thread's statement built; called when that
+/// statement's outermost scope ends. A statement that built none takes no
+/// lock at all.
+pub(crate) fn release_named_projections() {
+    let held = STATEMENT_NAMED.try_with(|c| c.borrow_mut().take()).ok().flatten();
+    // The composites it held go with it (ledger L-2679), whoever still
+    // holds the holder.
+    if let Some(h) = &held {
+        h.let_go_of_composites();
+    }
+    if !BUILT_NAMED.try_with(|b| b.replace(false)).unwrap_or(false) {
         return;
     }
-    let mut m = NAMED_PROJECTIONS.lock().unwrap_or_else(|p| p.into_inner());
-    let before = m.len();
-    m.retain(|(g, _), _| *g != generation);
-    let dropped = before - m.len();
-    if dropped > 0 {
-        NAMED_LIVE.fetch_sub(dropped, std::sync::atomic::Ordering::AcqRel);
+    let Some(held) = held else {
+        return;
+    };
+    // Emptied, not only let go of: a worker's executor may still hold the
+    // holder, and nothing of the statement's may be opened through it.
+    let gone = std::mem::take(&mut *held.named.lock().unwrap_or_else(|p| p.into_inner()));
+    if !gone.is_empty() {
         counted!("algo.row projection released with its statement");
     }
+    // Freed, and refunded to their realms, outside the lock.
+    drop(gone);
 }
 
-/// Publish a row-built projection under `(generation, name)`, within a byte
-/// budget shared by every live one. Returns the handle a reader passes back.
-pub(crate) fn register_named_projection(
-    generation: u64,
-    name: &str,
-    graph: AlgoGraph,
-    bytes: u64,
-    budget: u64,
-) -> Result<String, String> {
-    let mut m = NAMED_PROJECTIONS.lock().unwrap_or_else(|p| p.into_inner());
-    let key = (generation, name.to_string());
-    let others: u64 = m
-        .iter()
-        .filter(|(k, _)| **k != key)
-        .map(|(_, (_, b))| *b)
-        .sum();
-    if others.saturating_add(bytes) > budget {
-        return Err(Refusal {
-            algorithm: "engram.algo.project".to_string(),
-            what: "bytes of live row-built projections",
-            measured: others.saturating_add(bytes),
-            ceiling: budget,
-            lever: "ENGRAM_ALGO_BYTE_CEILING",
-        }
-        .to_string());
-    }
-    if m.insert(key, (std::sync::Arc::new(graph), bytes)).is_none() {
-        NAMED_LIVE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    }
-    Ok(format!("{name}#{generation}"))
-}
-
-/// Resolve a handle (`name#generation`), or a bare name on the thread that
-/// built it.
-pub(crate) fn named_projection(handle: &str) -> Result<std::sync::Arc<AlgoGraph>, String> {
-    let parsed = handle
-        .rsplit_once('#')
-        .and_then(|(n, g)| g.parse::<u64>().ok().map(|g| (g, n.to_string())));
-    let key = match parsed {
-        Some(k) => k,
-        None => {
-            let generation = crate::interp::statement_gen();
-            if generation == 0 {
-                return Err(format!(
-                    "projection `{handle}`: pass the `projection` value engram.algo.project \
-                     YIELDed. A bare name resolves only on the thread that built it, and \
-                     this call is running on a worker of the statement."
-                ));
+impl Graph {
+    /// Publish a row-built projection of this graph's as `name`, held by
+    /// statement `generation` (this thread's own, or it is refused by name),
+    /// within a byte budget shared by the live ones of the calling
+    /// statement's REALM alone — another tenant's projections are not this
+    /// one's to pay for, over this graph or any other. Returns the handle a
+    /// reader passes back.
+    pub(crate) fn register_named_projection(
+        &self,
+        generation: u64,
+        name: &str,
+        graph: AlgoGraph,
+        bytes: u64,
+        budget: u64,
+    ) -> Result<String, String> {
+        // Held by the statement, so built on its own thread: a worker's
+        // statement is not its to hold a projection for.
+        let held = (generation != 0 && generation == crate::interp::statement_gen())
+            .then(|| own_projections(true))
+            .flatten()
+            .ok_or_else(|| {
+                "`engram.algo.project` must run on its statement's own thread: a row-built \
+                 projection is held by the statement that built it"
+                    .to_string()
+            })?;
+        // The caller's realm, which this graph's is not when the statement
+        // reads a shared corpus through `USE NAMESPACE`.
+        let realm = crate::federation::primary_realm()
+            .unwrap_or(self.realm())
+            .0;
+        let charged = (self.store.instance(), realm);
+        let mut named = held.named.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (self.graph_id, name.to_string());
+        // An account this statement already charges is used as it stands:
+        // the realms' lock is taken once per statement, not per build.
+        let account = named
+            .values()
+            .find(|e| e.charged == charged)
+            .map(|e| std::sync::Arc::clone(&e.account))
+            .unwrap_or_else(|| realm_projection_bytes(charged.0, charged.1));
+        // Re-projecting a name replaces its bytes in the realm's sum.
+        let replaced = named
+            .get(&key)
+            .filter(|e| std::sync::Arc::ptr_eq(&e.account, &account))
+            .map_or(0, |e| e.bytes);
+        let charge = account.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |sum| {
+                let want = sum.saturating_sub(replaced).saturating_add(bytes);
+                (want <= budget).then_some(want)
+            },
+        );
+        if let Err(sum) = charge {
+            return Err(Refusal {
+                algorithm: "engram.algo.project".to_string(),
+                what: "bytes of live row-built projections",
+                measured: sum.saturating_sub(replaced).saturating_add(bytes),
+                ceiling: budget,
+                lever: "ENGRAM_ALGO_BYTE_CEILING",
             }
-            (generation, handle.to_string())
+            .to_string());
         }
-    };
-    let m = NAMED_PROJECTIONS.lock().unwrap_or_else(|p| p.into_inner());
-    m.get(&key).map(|(g, _)| std::sync::Arc::clone(g)).ok_or_else(|| {
-        format!(
-            "no projection `{handle}` in this statement. A projection built by \
-             engram.algo.project lives only until the statement that built it ends."
-        )
-    })
+        let graph = std::sync::Arc::new(graph);
+        // Re-projecting a name keeps its index; a new name takes the next.
+        let index = match named.get_mut(&key) {
+            // Charged to the same account: the entry takes the new bytes in
+            // place, as the account just did.
+            Some(e) if std::sync::Arc::ptr_eq(&e.account, &account) => {
+                e.graph = graph;
+                e.bytes = bytes;
+                e.index
+            }
+            found => {
+                let index = match found {
+                    Some(e) => e.index,
+                    None => 1 + named.keys().filter(|(g, _)| *g == self.graph_id).count() as u64,
+                };
+                // Another account's entry it replaces is refunded there as
+                // it drops.
+                named.insert(
+                    key,
+                    NamedEntry {
+                        graph,
+                        bytes,
+                        account,
+                        charged,
+                        index,
+                    },
+                );
+                index
+            }
+        };
+        BUILT_NAMED.with(|b| b.set(true));
+        Ok(format!("{name}#{index}"))
+    }
+
+    /// Resolve a handle (`name#k`) or a bare name — in this graph, and in the
+    /// statement this thread is running or working for. Nowhere else: the
+    /// handle names a projection, it does not locate one.
+    pub(crate) fn named_projection(&self, handle: &str) -> Result<std::sync::Arc<AlgoGraph>, String> {
+        let (name, index) = match handle.rsplit_once('#') {
+            Some((n, k)) => match k.parse::<u64>() {
+                Ok(k) => (n, Some(k)),
+                Err(_) => (handle, None),
+            },
+            None => (handle, None),
+        };
+        let found = crate::interp::projection_statement(false).and_then(|held| {
+            let named = held.named.lock().unwrap_or_else(|p| p.into_inner());
+            named
+                .get(&(self.graph_id, name.to_string()))
+                .filter(|e| index.is_none_or(|k| k == e.index))
+                .map(|e| std::sync::Arc::clone(&e.graph))
+        });
+        found.ok_or_else(|| {
+            format!(
+                "no projection `{handle}` in this statement. A projection built by \
+                 engram.algo.project opens only in the statement that built it, and lives \
+                 only until that statement ends."
+            )
+        })
+    }
 }
 
 /// The bytes a row-built projection holds: ids and offsets per vertex,
@@ -470,7 +822,7 @@ impl Graph {
         }
         counted!("algo.graph built from rows");
         Ok(AlgoGraph {
-            as_of: self.store.now_ts(),
+            as_of: self.commit_seq(),
             ids,
             offsets,
             targets,
@@ -645,9 +997,12 @@ impl Graph {
     pub(crate) fn algo_graph(&self, key: &ProjectionKey) -> Result<AlgoProjection, GraphError> {
         let stmt_gen = crate::interp::statement_gen();
         let memoable = stmt_gen != 0 && !self.in_txn_with_writes();
+        let graph_id = self.graph_id;
         if memoable {
             let hit = STATEMENT_PROJECTION.with(|c| match &*c.borrow() {
-                Some((g, k, built)) if *g == stmt_gen && k == key => Some(built.clone()),
+                Some((g, gid, k, built)) if *g == stmt_gen && *gid == graph_id && k == key => {
+                    Some(built.clone())
+                }
                 _ => None,
             });
             if let Some(built) = hit {
@@ -655,35 +1010,46 @@ impl Graph {
                 return Ok(built);
             }
         }
-        // KEPT BETWEEN STATEMENTS WHILE NOTHING COMMITS.
+        // KEPT BETWEEN STATEMENTS WHILE THIS GRAPH COMMITS NOTHING.
         //
         // The projection is a pure function of committed state, so one built
-        // at commit clock `t` is exact for every statement that runs while the
-        // clock still reads `t`: the rule the relationship memo keeps its
-        // values by (`RelPropMemo`), coarse and needing no change log. It was
-        // rebuilt by every statement. On LDBC Graphalytics that put the build
-        // in every timed repetition: SSSP on datagen-7_5-fb (34,185,747 edges)
-        // read 163-190 s a call, the weights one full relationship record per
-        // edge, against a Dijkstra of seconds, and a warm-up call made before
-        // the repetitions could not take the build out of them. The clock is
-        // read BEFORE the build, so a commit that lands during it leaves the
-        // kept projection already stale. A transaction with buffered writes
-        // neither reads nor keeps one.
-        let clock = self.store.now_ts();
-        let keep = !self.in_txn_with_writes();
-        let graph_id = self.graph_id;
-        if keep && KEPT_LIVE.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        // at vintage `v` is exact for every statement that runs while the
+        // graph's vintage still reads `v`: the rule the relationship memo
+        // keeps its values by (`RelPropMemo`), coarse and needing no change
+        // log. It was rebuilt by every statement. On LDBC Graphalytics that
+        // put the build in every timed repetition: SSSP on datagen-7_5-fb
+        // (34,185,747 edges) read 163-190 s a call, the weights one full
+        // relationship record per edge, against a Dijkstra of seconds, and a
+        // warm-up call made before the repetitions could not take the build
+        // out of them. The vintage is read BEFORE the build, so a commit that
+        // lands during it leaves the kept projection already stale; while a
+        // commit is publishing there is none, and nothing is kept or served.
+        // It is the graph's OWN commit sequence (`Graph::cache_vintage`), not
+        // the store's clock, which every tenant's commit moved: one tenant's
+        // write threw away every other tenant's projection, and the rebuild
+        // was a clock they could time (remediation plan M39). A transaction
+        // with buffered writes neither reads nor keeps one.
+        let vintage = self.cache_vintage();
+        // Nor is one weighted by an encrypted property (remediation plan
+        // H13): its weights are what the session that built it could
+        // decrypt, and the key says nothing of who that was. The statement
+        // that asks is held to its own grants before it gets here
+        // (`access::hold_call`); this keeps a projection built from values
+        // one session may open from ever serving another.
+        let keep = !self.in_txn_with_writes()
+            && !key.weight.as_deref().is_some_and(|p| self.is_encrypted_property(p));
+        let kept_at = vintage.filter(|_| keep);
+        if let Some((clock, slot)) = kept_at.and_then(|clock| kept_slot(graph_id).map(|slot| (clock, slot))) {
             let hit = {
-                let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-                kept.iter()
-                    .find(|(g, at, k, _)| *g == graph_id && *at == clock && k == key)
-                    .map(|(_, _, _, built)| built.clone())
+                let kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+                kept.iter().find(|(at, k, _)| *at == clock && k == key).map(|(_, _, built)| built.clone())
             };
             if let Some(built) = hit {
                 counted!("algo.graph reused across statements: nothing committed since its build");
                 if memoable {
-                    STATEMENT_PROJECTION
-                        .with(|c| *c.borrow_mut() = Some((stmt_gen, key.clone(), built.clone())));
+                    STATEMENT_PROJECTION.with(|c| {
+                        *c.borrow_mut() = Some((stmt_gen, graph_id, key.clone(), built.clone()));
+                    });
                 }
                 return Ok(built);
             }
@@ -720,6 +1086,11 @@ impl Graph {
         };
         let mut outside = 0u64;
         for (v, id) in ids.iter().enumerate() {
+            // A statement told to stop leaves its projection unbuilt: one
+            // missing edges is never kept for the next (`crate::cancel`).
+            if crate::cancel::every(v as u32) && crate::cancel::cancel_requested() {
+                return Err(GraphError::Cancelled);
+            }
             let row = &mut rows[v];
             let mut rel_row = rel_rows.get_mut(v);
             self.adjacent_slim_for_each(*id, key.dir, &type_tokens, |adj| {
@@ -775,7 +1146,9 @@ impl Graph {
         }
         counted!("algo.graph built");
         let built = AlgoProjection::new(std::sync::Arc::new(AlgoGraph {
-            as_of: self.store.now_ts(),
+            // The graph's own sequence, for the client; the kept copy is
+            // validated by the same sequence, read before the build.
+            as_of: self.commit_seq(),
             ids,
             offsets,
             targets,
@@ -783,32 +1156,43 @@ impl Graph {
             outside,
         }));
         if memoable {
-            STATEMENT_PROJECTION
-                .with(|c| *c.borrow_mut() = Some((stmt_gen, key.clone(), built.clone())));
+            STATEMENT_PROJECTION.with(|c| {
+                *c.borrow_mut() = Some((stmt_gen, graph_id, key.clone(), built.clone()));
+            });
         }
-        if keep {
+        // Built while the statement's key view refused a read (remediation
+        // plan NEW-1), the projection is missing the edges it was not shown:
+        // it serves this statement's failure, and is never kept for the next,
+        // which would run on it with no read and so meet no refusal. The
+        // misroute suite found `degree.stream` answering every degree as zero
+        // from a projection a refused `pageRank.stream` had kept.
+        let refused = crate::statement_view::view_refusal().is_some();
+        if keep && refused {
+            counted!("algo.graph not kept: a read under its view was refused");
+        }
+        if let Some(clock) = kept_at.filter(|_| !refused) {
             // A graph keeps at most `KEPT_PROJECTIONS`, within its algorithm
             // byte ceiling twice over (a projection and its reverse); one from
-            // an older clock can never be read again. Other graphs' entries
+            // an older vintage can never be read again. Other graphs' entries
             // are theirs.
             let ceiling = self.algo_byte_ceiling().saturating_mul(2);
-            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-            kept.retain(|(g, at, k, _)| *g != graph_id || (*at == clock && k != key));
-            let mut mine: Vec<usize> = (0..kept.len()).filter(|&i| kept[i].0 == graph_id).collect();
-            let mut total: u64 = mine.iter().map(|&i| kept[i].3.bytes() * 2).sum();
-            while let Some(&oldest) = mine.first() {
-                if mine.len() < KEPT_PROJECTIONS && total + built.bytes() * 2 <= ceiling {
-                    break;
+            let slot = kept_slot_made(graph_id);
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            // Its weight encrypted during the build, it is kept no more: an
+            // ENCRYPT drops what is kept weighted by the property under this
+            // lock (`forget_kept_projections_weighted_by`), after it installs.
+            if !key.weight.as_deref().is_some_and(|p| self.is_encrypted_property(p)) {
+                kept.retain(|(at, k, _)| *at == clock && k != key);
+                let mut total: u64 = kept.iter().map(|(_, _, p)| p.bytes() * 2).sum();
+                while !kept.is_empty() && (kept.len() >= KEPT_PROJECTIONS || total + built.bytes() * 2 > ceiling) {
+                    let (_, _, gone) = kept.remove(0);
+                    total -= gone.bytes() * 2;
                 }
-                let (_, _, _, gone) = kept.remove(oldest);
-                total -= gone.bytes() * 2;
-                mine = (0..kept.len()).filter(|&i| kept[i].0 == graph_id).collect();
+                if built.bytes() * 2 <= ceiling {
+                    kept.push((clock, key.clone(), built.clone()));
+                    counted!("algo.graph kept for the next statement");
+                }
             }
-            if built.bytes() * 2 <= ceiling {
-                kept.push((graph_id, clock, key.clone(), built.clone()));
-                counted!("algo.graph kept for the next statement");
-            }
-            KEPT_LIVE.store(kept.len(), std::sync::atomic::Ordering::Release);
         }
         Ok(built)
     }
@@ -880,5 +1264,283 @@ impl Graph {
             counted!("algo.weights defaulted");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real pool: every index on a thread of its own.
+    struct Threads;
+
+    impl crate::ScopedExec for Threads {
+        fn width(&self) -> usize {
+            3
+        }
+
+        #[allow(clippy::disallowed_methods)]
+        fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+            std::thread::scope(|s| {
+                for i in 0..n {
+                    s.spawn(move || f(i));
+                }
+            });
+        }
+    }
+
+    /// The statement rides to its morsel workers (`CarryStatement`), so a
+    /// worker opens the statement's row-built projection as its own thread
+    /// does — and a thread the statement handed nothing opens none of it.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_statements_workers_open_its_projection_and_no_other_thread_does() {
+        let g = Graph::new(
+            engram_store::Store::new(),
+            engram_key::Realm(1),
+            engram_key::Namespace(1),
+        );
+        g.set_exec(Some(std::sync::Arc::new(Threads)));
+        let _statement = crate::interp::StatementScope::enter();
+        let empty = AlgoGraph {
+            as_of: 0,
+            ids: Vec::new(),
+            offsets: vec![0],
+            targets: Vec::new(),
+            weights: None,
+            outside: 0,
+        };
+        let handle = g
+            .register_named_projection(crate::interp::statement_gen(), "g", empty, 0, u64::MAX)
+            .expect("registered");
+        assert_eq!(handle, "g#1");
+        let here = std::thread::current().id();
+        let opened = std::sync::Mutex::new(Vec::new());
+        g.exec().expect("installed").for_each(4, &|_| {
+            let ok = g.named_projection(&handle).is_ok();
+            opened
+                .lock()
+                .expect("opened")
+                .push((std::thread::current().id() != here, ok));
+        });
+        let opened = opened.into_inner().expect("opened");
+        assert_eq!(opened.len(), 4);
+        assert!(opened.iter().all(|(elsewhere, _)| *elsewhere), "the pool ran nothing on a worker");
+        assert!(opened.iter().all(|(_, ok)| *ok), "a worker of the statement could not open it");
+        let stray = std::thread::scope(|s| {
+            s.spawn(|| g.named_projection(&handle).is_ok())
+                .join()
+                .expect("stray")
+        });
+        assert!(!stray, "a thread outside the statement opened its projection");
+    }
+
+    /// Run `f` holding the lock this thread's statement's row-built
+    /// projections are held under.
+    fn holding_this_statements_projections<R>(f: impl FnOnce() -> R) -> R {
+        let held = own_projections(false).expect("this statement holds a projection");
+        let _held = held.named.lock().unwrap_or_else(|p| p.into_inner());
+        f()
+    }
+
+    /// A statement that built no projection ends without the lock another
+    /// realm's live projection is held under. The registry was one map behind
+    /// one process-wide mutex, and its release ran at the end of EVERY
+    /// statement once a projection was live anywhere: while one tenant held a
+    /// projection, every tenant's statement took the shared lock as it ended.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_statement_of_another_realm_ends_without_the_lock_a_live_projection_is_held_under() {
+        let store = engram_store::Store::new();
+        let one = Graph::new(store.clone(), engram_key::Realm(1), engram_key::Namespace(1));
+        let two = std::sync::Arc::new(Graph::new(store, engram_key::Realm(2), engram_key::Namespace(1)));
+        let _statement = crate::interp::StatementScope::enter();
+        let empty = AlgoGraph {
+            as_of: 0,
+            ids: Vec::new(),
+            offsets: vec![0],
+            targets: Vec::new(),
+            weights: None,
+            outside: 0,
+        };
+        one.register_named_projection(crate::interp::statement_gen(), "g", empty, 0, u64::MAX)
+            .expect("registered");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ended = holding_this_statements_projections(|| {
+            // Their own thread, so statements of their own, start to end: one
+            // that builds nothing, and one that builds and holds its own.
+            std::thread::spawn(move || {
+                for q in [
+                    "RETURN 1",
+                    "CALL engram.algo.project({name: 'g', nodeLabels: ['P'], edges: []}) \
+                     YIELD projection RETURN projection",
+                ] {
+                    let s = engram_cypher::parse_statement(q).expect("parses");
+                    let ran = crate::run_query(&two, &s, BTreeMap::new());
+                    let _ = tx.send(ran.map(|_| ()).map_err(|e| e.to_string()));
+                }
+            });
+            let wait = std::time::Duration::from_secs(10);
+            (rx.recv_timeout(wait), rx.recv_timeout(wait))
+        });
+        assert_eq!(
+            ended.0,
+            Ok(Ok(())),
+            "realm 2's statement waited, at its end, on the lock realm 1's live projection is held under"
+        );
+        assert_eq!(
+            ended.1,
+            Ok(Ok(())),
+            "realm 2's statement building its own projection waited on the lock realm 1's is held under"
+        );
+    }
+
+    /// Run `f` holding the lock graph `graph_id`'s kept projections are held
+    /// under.
+    fn holding_kept_projections_of<R>(graph_id: u64, f: impl FnOnce() -> R) -> R {
+        let slot = kept_slot(graph_id).expect("the graph keeps a projection");
+        let _held = slot.lock().unwrap_or_else(|p| p.into_inner());
+        f()
+    }
+
+    /// A graph of another realm is dropped, and runs an algorithm, without
+    /// the lock a realm's kept projection is held under. The projections kept
+    /// between statements were one process-wide list behind one mutex: once
+    /// any graph kept one, every tenant's algorithm call and every graph's
+    /// drop took it, and each ran a retain over every tenant's entries.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_graph_dropped_in_one_realm_takes_no_lock_another_realms_kept_projection_is_held_under() {
+        let store = engram_store::Store::new();
+        let one = Graph::new(store.clone(), engram_key::Realm(1), engram_key::Namespace(1));
+        let wcc = engram_cypher::parse_statement("CALL engram.algo.wcc.stream({}) YIELD nodeId RETURN count(nodeId)").expect("parses");
+        let load = engram_cypher::parse_statement("UNWIND range(1, 3) AS i CREATE (:P {i: i})").expect("parses");
+        crate::run_query(&one, &load, BTreeMap::new()).expect("load");
+        crate::run_query(&one, &wcc, BTreeMap::new()).expect("realm 1 keeps a projection");
+        let kept = |g: &Graph| {
+            let ((), trace) = engram_observe::with_trace(|| {
+                crate::run_query(g, &wcc, BTreeMap::new()).expect("wcc");
+            });
+            trace.counters().get("algo.graph reused across statements: nothing committed since its build").copied().unwrap_or(0) > 0
+        };
+        assert!(kept(&one), "realm 1's projection was kept");
+        let two = Graph::new(store, engram_key::Realm(2), engram_key::Namespace(1));
+        crate::run_query(&two, &load, BTreeMap::new()).expect("load");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let its_wcc = wcc.clone();
+        let done = holding_kept_projections_of(one.graph_id, || {
+            std::thread::spawn(move || {
+                // An algorithm call, which keeps a projection of its own; and
+                // the graph's drop, which forgets it.
+                let ran = crate::run_query(&two, &its_wcc, BTreeMap::new()).map(|_| ()).map_err(|e| e.to_string());
+                let _ = tx.send(ran);
+                drop(two);
+                let _ = tx.send(Ok(()));
+            });
+            let wait = std::time::Duration::from_secs(10);
+            (rx.recv_timeout(wait), rx.recv_timeout(wait))
+        });
+        assert_eq!(done.0, Ok(Ok(())), "realm 2's algorithm call waited on the lock realm 1's kept projection is held under");
+        assert_eq!(done.1, Ok(Ok(())), "realm 2's graph drop waited on the lock realm 1's kept projection is held under");
+        assert!(kept(&one), "realm 1's projection is still kept");
+    }
+
+    /// Graph ids no `Graph` of this process takes: the tests below make
+    /// their graphs' slots by id, with no graph behind them.
+    fn far_ids(from: u64, n: u64) -> std::ops::Range<u64> {
+        let base = u64::MAX / 2 + from;
+        base..base + n
+    }
+
+    /// A graph's first kept projection, and its graph's drop, copy one part
+    /// of the map the kept projections are found through, not all of it, with
+    /// 10,000 graphs keeping projections (the owner's direction, item 48);
+    /// and a graph whose kept projections are held under its lock keeps none
+    /// of the 10,000 waiting (the review of the follow-up L-1168). As one map,
+    /// each copied every graph's entry, so 10,000 arrivals copied about fifty
+    /// million.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_first_kept_projection_copies_one_part_of_the_map_at_ten_thousand_graphs() {
+        const N: u64 = 10_000;
+        const COPIED: &str = "algo.kept projections' map entries copied";
+        let held = far_ids(0, 1).start;
+        let slot = kept_slot_made(held);
+        let ids: Vec<u64> = far_ids(1, N).collect();
+        let _held = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut most = 0u64;
+            for op in [kept_slot_made as fn(u64) -> KeptSlot, |id| {
+                forget_kept_projections(id);
+                KeptSlot::default()
+            }] {
+                for id in &ids {
+                    let (_, t) = engram_observe::with_trace(|| op(*id));
+                    most = most.max(t.counters().get(COPIED).copied().unwrap_or(0));
+                }
+            }
+            let _ = tx.send(most);
+        });
+        let most = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("10,000 graphs' first kept projections and drops waited on one graph's lock");
+        // A part's graphs — some 160 — and room for other tests' graphs in
+        // it, far below the 10,000 a copy of the whole map holds.
+        assert!(most <= N / 16, "one arrival or departure copied {most} entries of the 10,000 graphs keeping projections");
+        drop(_held);
+        forget_kept_projections(held);
+    }
+
+    /// What a graph's first kept projection, and its graph's drop, cost with
+    /// 10,000 graphs keeping projections (the owner's direction, item 48:
+    /// per-tenant structures are tested at thousands of tenants). Arrivals
+    /// and departures from one thread, then from eight at once; per
+    /// operation, the mean and the slowest. A measurement, not a gate: run
+    /// in release with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement: run in release with --ignored --nocapture"]
+    #[allow(clippy::disallowed_methods)]
+    fn what_a_kept_projections_arrival_and_departure_cost_at_ten_thousand_graphs() {
+        const N: u64 = 10_000;
+        let time = |what: &str, ids: Vec<u64>, threads: usize, f: fn(u64)| {
+            let per = ids.len().div_ceil(threads);
+            let t = std::time::Instant::now();
+            let slowest: Vec<std::time::Duration> = std::thread::scope(|s| {
+                let handles: Vec<_> = ids
+                    .chunks(per)
+                    .map(|part| {
+                        s.spawn(move || {
+                            part.iter()
+                                .map(|id| {
+                                    let t = std::time::Instant::now();
+                                    f(*id);
+                                    t.elapsed()
+                                })
+                                .max()
+                                .unwrap_or_default()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("joined")).collect()
+            });
+            let total = t.elapsed();
+            println!(
+                "{what:44} {threads} thread(s): {:8.1} ms in all, {:6.2} µs an operation, the slowest {:8.1} µs",
+                total.as_secs_f64() * 1e3,
+                total.as_secs_f64() * 1e6 / ids.len() as f64,
+                slowest.iter().max().copied().unwrap_or_default().as_secs_f64() * 1e6
+            );
+        };
+        for threads in [1, 8] {
+            let ids: Vec<u64> = far_ids(threads as u64 * 4 * N, N).collect();
+            time("first kept projection of each of 10,000 graphs", ids.clone(), threads, |id| {
+                kept_slot_made(id);
+            });
+            time("a kept projection, 10,000 graphs keeping", ids.clone(), threads, |id| {
+                kept_slot_made(id);
+            });
+            time("drop of each of 10,000 graphs keeping", ids, threads, forget_kept_projections);
+        }
     }
 }

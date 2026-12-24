@@ -16,7 +16,10 @@
 //! made visible to the planner.
 //!
 //! What it deliberately does NOT model: WHERE selectivity, downstream clauses,
-//! and degree SKEW (a supernode is averaged in). It answers the STRUCTURAL
+//! and degree SKEW (a supernode is averaged in). An inline property map
+//! (`(n:L {k: v})`) is priced by the property sketches (`statistics.rs`)
+//! when the planner reads them (`Graph::set_planner_statistics`), and
+//! otherwise as a point lookup at the start and not at all further along. It answers the STRUCTURAL
 //! cardinality the join orderer (L2) ranks candidates by; when two orderings
 //! tie, the planner must break the tie on source position, never on a
 //! float-equal cost, or the determinism digest destabilises.
@@ -89,9 +92,14 @@ impl Graph {
         let mut card = if start.var.as_ref().is_some_and(|v| bound.contains(v)) {
             // The incoming row already fixes this node: one seed.
             1.0
-        } else if start.props.is_some() {
-            // A pattern-map equality is a range-index seek — a point lookup.
-            1.0
+        } else if let Some(props) = &start.props {
+            // A pattern-map equality: its share of the label by the property
+            // sketches when the planner reads them, else a range-index seek's
+            // point lookup.
+            match self.pattern_selectivity(&start.labels, props) {
+                Some(sel) => start_count(self, &start.labels) as f64 * sel,
+                None => 1.0,
+            }
         } else {
             start_count(self, &start.labels) as f64
         };
@@ -114,6 +122,14 @@ impl Graph {
                     (min..=max).map(|k| f.powi(k as i32)).sum::<f64>()
                 }
             };
+            // A property map on the far node filters what the hop reaches.
+            if let Some(sel) = node
+                .props
+                .as_ref()
+                .and_then(|p| self.pattern_selectivity(&node.labels, p))
+            {
+                card *= sel;
+            }
             cur = &node.labels;
         }
         card

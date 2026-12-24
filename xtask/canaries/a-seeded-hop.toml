@@ -1,0 +1,40 @@
+# A hop's fold from a sought start holds one end at a time in two of its passes: what they
+# are given names no other end, in a subquery either (ledger L-2738).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2738-the-far-ends-degree-is-asked-of-the-start-alone"
+gate = "D3"
+what = "a count of the far end's relationships is taken for the start's alone, asked where only the start is held, and the statement refused"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                .partition(|c| reads_alone(c, std::slice::from_ref(av)));
+'''
+new = '''
+                .partition(|c| reads_only(c, std::slice::from_ref(av)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "hop_aggregate_seeds_its_sought_end"
+fn = "a_subquery_of_either_end_is_answered_from_the_sought_start"
+expect = "a sum as key: the seeded hop and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2738-the-starts-degree-is-asked-of-the-far-end-alone"
+gate = "D3"
+what = "a count of the start's relationships as key, beside a test of the far end, is taken for the far end's alone, asked where only the far end is held, and the statement refused"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        .all(|it| reads_alone(&it.expr, &b_only))
+'''
+new = '''
+        .all(|it| reads_only(&it.expr, &b_only))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "hop_aggregate_seeds_its_sought_end"
+fn = "a_subquery_of_either_end_is_answered_from_the_sought_start"
+expect = "the start's as key beside the far end's: the seeded hop and the general plan answer apart"

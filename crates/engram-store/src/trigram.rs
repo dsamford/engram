@@ -158,8 +158,8 @@ pub struct Trigram(pub char, pub char, pub char);
 /// side has its own copy of this function. The two must agree for every
 /// character in existence, or a query asks for trigrams that were never
 /// stored — a silent narrowing. That agreement is not assumed: it is asserted
-/// over the whole Basic Multilingual Plane by a test in `engram-graph`, which
-/// is the one crate that can see both.
+/// over every Unicode scalar value by a test in `engram-graph`, which sees
+/// both (`tests/the_trigram_index_and_the_query_fold_every_character_alike.rs`).
 #[must_use]
 pub fn fold_scalar(c: char) -> char {
     if c.is_ascii() {
@@ -337,6 +337,17 @@ impl TrigramIndex {
     #[must_use]
     pub fn overlay_len(&self) -> usize {
         self.added.len()
+    }
+
+    /// About how many bytes this index holds in memory: each `(trigram,
+    /// body)` pair inline, the base's and the pairs added since, and each
+    /// body it covers. What the memory report attributes to a trigram index
+    /// (ledger L-2281): the payload, with no allocator slack, so a floor.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let pair = std::mem::size_of::<(Trigram, BodyKey)>();
+        let doc = std::mem::size_of::<Vec<u8>>() + self.docs.first().map_or(0, Vec::len);
+        (self.entries.len() + self.added.len()).saturating_mul(pair).saturating_add(self.docs.len().saturating_mul(doc))
     }
 
     /// How many values the index covers.

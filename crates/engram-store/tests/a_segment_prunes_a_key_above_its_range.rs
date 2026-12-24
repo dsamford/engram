@@ -133,11 +133,50 @@ fn randomised_lookups_agree_with_what_was_written() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Re-hash every data block of a current-format segment `bytes` as format 4
+/// and older hashed one — BLAKE3 of the block's bytes alone — so its footer
+/// can be rewritten as an older version's. Format 5 binds each block's hash
+/// to the segment and the block's place; an older reader checks the bare
+/// hash. The blocks are found through the file's own index, which every
+/// version lays out alike.
+fn rehash_blocks_as_legacy(bytes: &mut [u8]) {
+    fn uvarint(b: &[u8], at: &mut usize) -> u64 {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let byte = b[*at];
+            *at += 1;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return v;
+            }
+            shift += 7;
+        }
+    }
+    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8"));
+    // The current footer: 136 bytes, the index offset first.
+    let footer = bytes.len() - 136;
+    let mut at = u64_at(bytes, footer) as usize;
+    let n = uvarint(bytes, &mut at);
+    let mut blocks = Vec::new();
+    for _ in 0..n {
+        let klen = uvarint(bytes, &mut at) as usize;
+        at += klen;
+        blocks.push((u64_at(bytes, at) as usize, u64_at(bytes, at + 8) as usize));
+        at += 16;
+    }
+    for (offset, len) in blocks {
+        let h = *blake3::hash(&bytes[offset..offset + len]).as_bytes();
+        bytes[offset + len..offset + len + 32].copy_from_slice(&h);
+    }
+}
+
 /// A v3 file — one with no recorded maximum — must still open and read, and
 /// must simply not prune from above.
 ///
-/// Synthesised by rewriting a v4 footer's version field back to 3 and
-/// re-hashing: the index region then carries a max key the reader never looks
+/// Synthesised by rewriting the footer as a v3 one — the index hash and the
+/// flags format 5 added dropped, the version field set back to 3, the footer
+/// re-hashed, its blocks re-hashed as v3 hashed them: the index region then
+/// carries a max key the reader never looks
 /// for, which is exactly what a v3 reader did with a v4 file's extra bytes.
 #[test]
 fn a_v3_file_opens_and_prunes_only_from_below() {
@@ -155,13 +194,16 @@ fn a_v3_file_opens_and_prunes_only_from_below() {
         if path.extension().and_then(|e| e.to_str()) != Some("seg") {
             continue;
         }
-        let bytes = std::fs::read(&path).expect("read");
-        // footer tail: [.. hashed fields .., version(4), magic(8), hash(32)]
+        let mut bytes = std::fs::read(&path).expect("read");
+        rehash_blocks_as_legacy(&mut bytes);
+        // v5 footer tail: [.. hashed fields .., index hash(32), flags(4),
+        // version(4), magic(8), hash(32)]
         let n = bytes.len();
         let hashed_len = 8 * 7; // v3/v4 hashed fields
-        let tail = hashed_len + 4 + 8 + 32;
+        let tail = hashed_len + 32 + 4 + 4 + 8 + 32;
         assert!(n > tail, "a full footer");
-        let mut out = bytes[..n - 44].to_vec(); // drop version+magic+hash
+        // Drop the index hash, the flags, the version, the magic and the hash.
+        let mut out = bytes[..n - 44 - 36].to_vec();
         out.extend_from_slice(&3u32.to_le_bytes());
         out.extend_from_slice(&bytes[n - 40..n - 32]); // magic
         let start = out.len() - (hashed_len + 4 + 8);

@@ -1,0 +1,207 @@
+# The gates of engram-oidc's `OidcSeam` subsystem. Which issuer and which
+# algorithm verify a token, which organisation's roles it carries, and that
+# introspection fails closed are the subsystem's own, D3. That a provider
+# which is down, or slow, holds no LOGON up and no verifying thread is G4's:
+# no tenant's identity provider can stall another tenant's logons.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-token-of-an-untrusted-issuer-is-verified-by-a-trusted-one"
+gate = "D3"
+what = "a token naming an issuer nobody configured is handed to a configured issuer to verify instead of refused before any key is fetched, so the issuer a token claims no longer decides whether it is taken at all"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+        let Some(i) = self.issuers.iter().find(|i| i.settings.issuer == iss) else {
+'''
+new = '''
+        let Some(i) = self.issuers.iter().find(|i| i.settings.issuer == iss || iss.starts_with("http")) else {
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "a_token_from_an_issuer_nobody_configured_is_refused_before_any_key_is_fetched"
+
+[[canary]]
+name = "d3-an-issuer-may-allow-a-shared-secret-algorithm"
+gate = "D3"
+what = "an issuer configured to allow HS256 is taken, so a token signed with the provider's public key as a shared secret passes the algorithm check and is held only by the key's own family"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+            if i.algorithms.iter().any(|a| matches!(a, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512)) {
+'''
+new = '''
+            if i.algorithms.iter().any(|a| matches!(a, Algorithm::HS384 | Algorithm::HS512)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "a_forbidden_algorithm_another_audience_and_a_token_out_of_its_window_are_refused"
+
+[[canary]]
+name = "d3-a-role-of-another-organisation-is-taken"
+gate = "D3"
+what = "a token's role keys are taken whichever organisation granted them, so an administrator of organisation B is an administrator in organisation A's realm"
+file = "crates/engram-oidc/src/claims.rs"
+old = '''
+            if orgs.as_object().is_some_and(|o| o.contains_key(org_id)) {
+'''
+new = '''
+            let _ = org_id;
+            if orgs.as_object().is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "a_token_from_a_trusted_issuer_becomes_a_principal_of_the_realm_its_organisation_is_bound_to"
+expect = "a role granted by another organisation is not taken"
+
+[[canary]]
+name = "d3-a-tenants-token-confers-a-server-role"
+gate = "D3"
+what = "a server role's name in a tenant's token is kept whatever the organisation, so a tenant's security_admin role key administers the server"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+                return admin.then(|| key.clone());
+'''
+new = '''
+                return Some(key.clone());
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "a_tenants_token_confers_no_server_role_unless_its_organisation_is_the_operators"
+expect = "the tenant administers its own realm and not the server"
+
+[[canary]]
+name = "d3-every-unknown-key-id-forces-a-fetch"
+gate = "D3"
+what = "every token naming a key id the cache lacks forces a fetch of the key set, so a burst of tokens with invented key ids makes this server fetch the provider's key set once per token"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+            .is_some_and(|t| now.saturating_duration_since(t) < FORCED_REFETCH);
+'''
+new = '''
+            .is_some_and(|t| now.saturating_duration_since(t) < FORCED_REFETCH && t > now);
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "an_unknown_key_id_forces_one_fetch_a_minute_and_a_rotated_key_is_picked_up"
+expect = "four invented kids, one forced fetch"
+
+[[canary]]
+name = "g4-a-failed-fetch-records-no-backoff"
+gate = "G4"
+what = "a provider request that fails leaves nothing recorded, so every LOGON naming a provider that is down asks it again and waits out the request timeout"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+        self.not_before = now.checked_add(wait);
+    }
+'''
+new = '''
+        self.not_before = now.checked_add(wait).filter(|_| false);
+        self.failures = 0;
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "the_key_set_fetch_backs_off_after_a_failure"
+
+[[canary]]
+name = "g4-a-key-set-fetch-out-claims-nothing"
+gate = "G4"
+what = "a key-set fetch that is out claims nothing, so every LOGON beside it starts a fetch of its own and waits on the provider"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+        if self.in_flight || self.not_before.is_some_and(|t| now < t) {
+'''
+new = '''
+        if self.not_before.is_some_and(|t| now < t) {
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "one_key_set_fetch_is_out_at_a_time_and_the_rest_fail_fast"
+
+[[canary]]
+name = "g4-a-call-that-never-claimed-the-place-frees-it"
+gate = "G4"
+what = "a provider call that ends frees the one place its backoff lets out whether or not it claimed it, so a call out before the first failure frees the place of the call let out after it, and two are out at once"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+        if claimed {
+            self.in_flight = false;
+        }
+'''
+new = '''
+        {
+            let _ = claimed;
+            self.in_flight = false;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "a_call_out_before_the_first_failure_does_not_free_the_one_its_backoff_lets_out"
+
+[[canary]]
+name = "g4-provider-requests-at-once-are-not-limited"
+gate = "G4"
+what = "requests to the identity providers are not held to a number at once, so bearer LOGONs whose introspection never answers take every thread that verifies credentials, and a password LOGON waits out their timeout"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < self.requests_at_once).then_some(n + 1));
+'''
+new = '''
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n + 1));
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "requests_to_every_provider_together_are_held_to_a_limit_at_once"
+
+[[canary]]
+name = "g4-a-slow-introspection-answer-is-a-success"
+gate = "G4"
+what = "an introspection answer slower than SLOW_ANSWER counts as a success, so a provider that answers every call just short of the timeout is asked by every LOGON at once"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+        attempt.finish(active.is_some() && !slow);
+'''
+new = '''
+        attempt.finish(active.is_some());
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "a_slow_introspection_answer_backs_off_as_a_failure_does"
+
+[[canary]]
+name = "d3-an-unreachable-introspection-endpoint-says-active"
+gate = "D3"
+what = "an introspection endpoint that cannot be reached, or answers what cannot be read, is taken to say the token is active, so a revoked token logs on whenever introspection is down"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+            Ok(r) => (None, Some(format!("it answered {}", r.status()))),
+'''
+new = '''
+            Ok(r) => (Some(true), Some(format!("it answered {}", r.status()))),
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "tokens"
+fn = "introspection_refuses_an_inactive_token_and_fails_closed_when_it_cannot_ask"
+expect = "introspection down: refused, never unchecked"

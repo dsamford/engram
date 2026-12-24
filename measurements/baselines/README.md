@@ -15,6 +15,21 @@ or (since 2026-09-23) a query key that BOUND DIFFERENT PARAMETERS. A refusal is
 the gate working; it means the candidate did not ask the baseline's questions.
 Exit 1: a document that does not parse, or a floor that is not a number.
 
+Catalogue text is judged by digest, and per key where the digests differ. The
+BI baselines here were recorded under `snb-bi` digest `1e527223a70f57eb`: the
+catalogue file read with CRLF line endings, before two of its notes were
+reworded. That digest is declared equivalent to the current file's
+(`EQUIVALENT_DIGESTS`), so the gate decides them by digest. When a family's
+digests differ and no pair is declared, the gate compares each timed key's
+recorded statement and runs only if none changed or was withdrawn; it prints
+that it did so.
+`tests/the_checked_in_baselines_still_gate.rs` builds a candidate from the
+current catalogue and fails the moment one of these baselines stops gating.
+
+The fairness block's `seconds` is each query's time limit and need not match.
+The gate refuses only a key the limit decided: the candidate stopped at its
+limit where the baseline took longer than that limit to answer.
+
 ## Why two passes and a floor
 
 The harness times each query ONCE per pass, and at that resolution a relative

@@ -2,7 +2,7 @@
 //! Fix 89: an EXISTS body that is a chain from its bound start, whose
 //! remainder past the first hop reads nothing of the start, is a function
 //! of the first hop's END — the visibility test of a project's work items
-//! is the project's. The KMWorkItem visibility listing on the mirror
+//! is the project's. The Anvil visibility listing on the mirror
 //! evaluated its two such bodies once per item (31k seeds, 77k hop ends
 //! bound, 183 ms against Neo4j's 121) for 77 projects' worth of answers.
 //! Now the remainder is evaluated once per distinct first-hop end per
@@ -59,25 +59,25 @@ fn corpus() -> (Graph, i64) {
     for k in 0..80i64 {
         let mut m = BTreeMap::new();
         m.insert("id".to_string(), Value::Str(format!("proj-{k:03}")));
-        let p = g.create_node(&["KMProject".into()], &m).expect("project");
+        let p = g.create_node(&["Aster".into()], &m).expect("project");
         projects.push(p);
         if k < 20 {
-            g.create_rel(users[1], "MEMBER_OF", p, &BTreeMap::new())
+            g.create_rel(users[1], "FLOWS_INTO", p, &BTreeMap::new())
                 .expect("member");
         } else if k < 30 {
             let mut rm = BTreeMap::new();
             rm.insert("state".to_string(), Value::Str("inactive".into()));
-            g.create_rel(users[1], "MEMBER_OF", p, &rm).expect("member");
+            g.create_rel(users[1], "FLOWS_INTO", p, &rm).expect("member");
         }
     }
     let team = g
-        .create_node(&["Team".into()], &BTreeMap::new())
+        .create_node(&["Onyx".into()], &BTreeMap::new())
         .expect("team");
     for p in &projects[40..45] {
-        g.create_rel(team, "GRANTS", *p, &BTreeMap::new())
+        g.create_rel(team, "SWIMS_TO", *p, &BTreeMap::new())
             .expect("grant");
     }
-    g.create_rel(users[1], "MEMBER_OF", team, &BTreeMap::new())
+    g.create_rel(users[1], "FLOWS_INTO", team, &BTreeMap::new())
         .expect("team member");
     for i in 0..12_000i64 {
         let mut m = BTreeMap::new();
@@ -86,10 +86,10 @@ fn corpus() -> (Graph, i64) {
             "updatedAt".to_string(),
             Value::Str(format!("2026-09-{:02}T{:02}:00:00Z", 1 + (i % 28), i % 24)),
         );
-        let w = g.create_node(&["KMWorkItem".into()], &m).expect("item");
+        let w = g.create_node(&["Anvil".into()], &m).expect("item");
         g.create_rel(
             w,
-            "BELONGS_TO_PROJECT",
+            "FORAGES_IN",
             projects[(i / 150) as usize],
             &BTreeMap::new(),
         )
@@ -99,8 +99,8 @@ fn corpus() -> (Graph, i64) {
     (g, 3_750)
 }
 
-const MEMBER_BODY: &str = "EXISTS { MATCH (w)-[:BELONGS_TO_PROJECT]->(:KMProject)<-[_visMem:MEMBER_OF]-(:User {userId: $viewerId}) WHERE coalesce(_visMem.state,'active') = 'active' }";
-const TEAM_BODY: &str = "EXISTS { MATCH (w)-[:BELONGS_TO_PROJECT]->(:KMProject)<-[:GRANTS]-(:Team)<-[_visTgm:MEMBER_OF]-(:User {userId: $viewerId}) WHERE coalesce(_visTgm.state,'active') = 'active' }";
+const MEMBER_BODY: &str = "EXISTS { MATCH (w)-[:FORAGES_IN]->(:Aster)<-[_visMem:FLOWS_INTO]-(:User {userId: $viewerId}) WHERE coalesce(_visMem.state,'active') = 'active' }";
+const TEAM_BODY: &str = "EXISTS { MATCH (w)-[:FORAGES_IN]->(:Aster)<-[:SWIMS_TO]-(:Onyx)<-[_visTgm:FLOWS_INTO]-(:User {userId: $viewerId}) WHERE coalesce(_visTgm.state,'active') = 'active' }";
 
 /// The visibility count: each body's remainder is evaluated once per
 /// project (80 misses per body), every other item answers from the memo.
@@ -108,7 +108,7 @@ const TEAM_BODY: &str = "EXISTS { MATCH (w)-[:BELONGS_TO_PROJECT]->(:KMProject)<
 fn a_the_visibility_bodies_are_answered_once_per_project() {
     let (g, visible) = corpus();
     let src =
-        format!("MATCH (w:KMWorkItem) WHERE {MEMBER_BODY} OR {TEAM_BODY} RETURN count(w) AS n");
+        format!("MATCH (w:Anvil) WHERE {MEMBER_BODY} OR {TEAM_BODY} RETURN count(w) AS n");
     let (got, c) = traced(&g, &src);
     assert_eq!(got, vec![vec![Value::Int(visible)]]);
     let misses = count_of(&c, MEMO_MISS);
@@ -131,8 +131,8 @@ fn a_the_visibility_bodies_are_answered_once_per_project() {
 fn b_the_listing_agrees_with_the_general_path() {
     let (g, _) = corpus();
     let src = format!(
-        "MATCH (w:KMWorkItem) WHERE ( ( coalesce(w.scope,'') IN ['organization'] AND w.orgId = 'e2e' ) OR w.userId = $viewerId OR {MEMBER_BODY} OR {TEAM_BODY} ) \
-         RETURN w.id AS id, [(w)-[:BELONGS_TO_PROJECT]->(p:KMProject) | p.id][0] AS projectId \
+        "MATCH (w:Anvil) WHERE ( ( coalesce(w.scope,'') IN ['organization'] AND w.orgId = 'e2e' ) OR w.userId = $viewerId OR {MEMBER_BODY} OR {TEAM_BODY} ) \
+         RETURN w.id AS id, [(w)-[:FORAGES_IN]->(p:Aster) | p.id][0] AS projectId \
          ORDER BY w.updatedAt DESC, id SKIP 0 LIMIT 200"
     );
     g.set_columnar_scans(false);
@@ -153,15 +153,15 @@ fn c_bodies_the_memo_cannot_key_keep_the_matcher() {
     let (g, visible) = corpus();
     for (src, want) in [
         (
-            "MATCH (w:KMWorkItem) WHERE EXISTS { MATCH (w)-[:BELONGS_TO_PROJECT]->(p:KMProject)<-[:MEMBER_OF]-(u:User {userId: $viewerId}) WHERE w.id <> u.userId } RETURN count(w) AS n".to_string(),
+            "MATCH (w:Anvil) WHERE EXISTS { MATCH (w)-[:FORAGES_IN]->(p:Aster)<-[:FLOWS_INTO]-(u:User {userId: $viewerId}) WHERE w.id <> u.userId } RETURN count(w) AS n".to_string(),
             4_500,
         ),
         (
-            "MATCH (w:KMWorkItem) WHERE EXISTS { MATCH (w)-[:BELONGS_TO_PROJECT]->(:KMProject) } RETURN count(w) AS n".to_string(),
+            "MATCH (w:Anvil) WHERE EXISTS { MATCH (w)-[:FORAGES_IN]->(:Aster) } RETURN count(w) AS n".to_string(),
             12_000,
         ),
         (
-            "MATCH (w:KMWorkItem) WHERE EXISTS { MATCH (w)-[:BELONGS_TO_PROJECT]->(:KMProject)<-[:BELONGS_TO_PROJECT]-(o:KMWorkItem) WHERE o.id <> w.id } RETURN count(w) AS n".to_string(),
+            "MATCH (w:Anvil) WHERE EXISTS { MATCH (w)-[:FORAGES_IN]->(:Aster)<-[:FORAGES_IN]-(o:Anvil) WHERE o.id <> w.id } RETURN count(w) AS n".to_string(),
             12_000,
         ),
     ] {
@@ -178,7 +178,7 @@ fn c_bodies_the_memo_cannot_key_keep_the_matcher() {
 #[test]
 fn d_the_memo_is_cleared_between_statements() {
     let (g, visible) = corpus();
-    let src = format!("MATCH (w:KMWorkItem) WHERE {MEMBER_BODY} RETURN count(w) AS n");
+    let src = format!("MATCH (w:Anvil) WHERE {MEMBER_BODY} RETURN count(w) AS n");
     let (got, c1) = traced(&g, &src);
     assert_eq!(got, vec![vec![Value::Int(3_000)]]);
     let (got, c2) = traced(&g, &src);

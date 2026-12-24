@@ -1,0 +1,70 @@
+# A read whose map keys a small label by its row's value is sought by the
+# constraint's markers, under a gate of GraphLayer's (ledger L-2691).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2691-a-small-label-is-walked-for-every-row-of-its-key"
+gate = "D3"
+what = "a read whose map keys a label under the seek's floor by its row's value, beside a WHERE that pins another key, tests every member of the label for every row, though a uniqueness constraint's markers name the node"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if graph.validates_reads() {
+        return Ok(None);
+    }
+    let labels = &path.start.labels;
+'''
+new = '''
+    if graph.validates_reads() || !graph.property_seek_worth_probing(None) {
+        return Ok(None);
+    }
+    let labels = &path.start.labels;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_small_label_keyed_by_its_rows_is_sought_by_its_constraints_markers"
+fn = "a_small_label_is_not_walked_for_a_rows_key"
+expect = "a small label was walked for its rows' keys"
+
+[[canary]]
+name = "d3-l2691-a-small-labels-walk-is-left-in-a-transaction-that-writes"
+gate = "D3"
+what = "a read in a transaction that can write seeks a small label by the markers where its walk recorded every member it tested, so its commit no longer validates what it did"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if graph.validates_reads() {
+        return Ok(None);
+    }
+    let labels = &path.start.labels;
+'''
+new = '''
+    let labels = &path.start.labels;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_small_label_keyed_by_its_rows_is_sought_by_its_constraints_markers"
+fn = "a_transaction_that_can_write_records_what_it_recorded"
+expect = "a transaction that can write was sought by the markers"
+
+[[canary]]
+name = "d3-l2691-a-division-is-taken-to-raise-for-no-member"
+gate = "D3"
+what = "a division is taken for a value read and not computed, so a WHERE that divides by a member's property seeks its start and no longer refuses the statement for a member whose property is 0"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Expr::Prop(base, _) => matches!(base.as_ref(), Expr::Var(v) if v == var || of_the_row(e)),
+        other => is_held_for_all(other, params),
+'''
+new = '''
+        Expr::Prop(base, _) => matches!(base.as_ref(), Expr::Var(v) if v == var || of_the_row(e)),
+        Expr::Bin(engram_cypher::BinOp::Div, a, b) => is_held(a, var, of_the_row, params) && is_held(b, var, of_the_row, params),
+        other => is_held_for_all(other, params),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_small_label_keyed_by_its_rows_is_sought_by_its_constraints_markers"
+fn = "a_member_the_map_refuses_still_raises"
+expect = "a division by zero in a member the map refuses was not raised"

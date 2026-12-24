@@ -1,0 +1,110 @@
+# The fulltext indexes a start builds once it serves (ledger L-2664). The
+# first is under a gate of ServerSeam's, the others under one of the graph's.
+#
+# Each change builds without a warning, as CI builds.
+
+# The build put back before listening: the warm builds every fulltext index
+# before the server answers, as it did.
+[[canary]]
+name = "d3-a-start-builds-its-fulltext-indexes-before-it-answers"
+gate = "D3"
+what = "a start builds every fulltext index before it answers, one after another on its own thread, so its first statements wait on all of them"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        warm_graph.set_fulltext_after_listening(true);
+'''
+new = '''
+        warm_graph.set_fulltext_after_listening(false);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_start_answers_before_it_builds_its_fulltext_indexes"
+fn = "a_start_answers_before_it_builds_its_fulltext_indexes"
+expect = "a fulltext index was built before the server answered"
+
+# A query that finds its index in its build does not wait for it: tried,
+# never waited for, it is answered as stopped, or by a scan.
+[[canary]]
+name = "d3-a-fulltext-query-does-not-wait-for-the-build-in-flight"
+gate = "D3"
+what = "a query of a fulltext index in its build does not wait for that build, and is answered by a scan or not at all"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                    self.term_index_caught_up(&slot, &snap, &prop_tokens, &label_tokens, labels)
+                {
+                    return Some(next);
+                }
+            }
+        }
+        // A statement waiting on another's build is ended by its stop while
+        // it waits (ledger L-2096): the build wakes it as it reads its input.
+        let _spent = spent::spending(SpentOn::Term);
+        let Some(_build) = slot.enter_build_unless(&crate::cancel::cancel_requested) else {
+'''
+new = '''
+                    self.term_index_caught_up(&slot, &snap, &prop_tokens, &label_tokens, labels)
+                {
+                    return Some(next);
+                }
+            }
+        }
+        // A statement waiting on another's build is ended by its stop while
+        // it waits (ledger L-2096): the build wakes it as it reads its input.
+        let _spent = spent::spending(SpentOn::Term);
+        let Some(_build) = slot.try_enter_build() else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_fulltext_index_built_after_listening_is_waited_for_whole"
+fn = "a_query_during_the_build_waits_for_it_and_builds_nothing_beside_it"
+expect = "the query during the build was answered"
+
+# The term cache at its bound lets go of a slot whose build is in flight:
+# its index is built again beside that build by its next query.
+[[canary]]
+name = "d3-a-full-term-cache-lets-go-of-a-build-in-flight"
+gate = "D3"
+what = "a full term cache lets go of the slot of a fulltext index in its build, so a query of that index builds it again beside the build in flight"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                    .filter(|(_, slot)| slot.try_enter_build().is_some())
+'''
+new = '''
+                    .filter(|_| true)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_fulltext_index_built_after_listening_is_waited_for_whole"
+fn = "a_full_term_cache_keeps_the_slot_of_a_build_in_flight"
+expect = "the cache let go of the slot of the build in flight"
+
+# The term cache cleared at its bound, as it was (ledger L-2667): every index
+# but the one asked let go of, each built again by its next query.
+[[canary]]
+name = "d3-a-term-cache-is-cleared-at-its-bound"
+gate = "D3"
+what = "the term cache lets go of every index at its bound, so a graph with more fulltext indexes in use than it holds rebuilds one at nearly every query"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                let victim = cache
+                    .iter()
+                    .filter(|(_, slot)| slot.try_enter_build().is_some())
+                    .min_by_key(|(_, slot)| slot.used())
+                    .map(|(k, _)| k.clone());
+                if let Some(victim) = victim {
+                    cache.remove(&victim);
+                    counted!("graph.term index let go of at the term cache's bound");
+                }
+'''
+new = '''
+                cache.clear();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_term_cache_holds_every_declared_fulltext_index"
+fn = "at_a_bound_the_operator_set_the_least_recently_asked_is_let_go_of"
+expect = "the index let go of was not the least recently asked alone"

@@ -43,7 +43,7 @@ const FOLD: &str = "interp.pipeline count fold";
 
 /// The q3 fixture: three persons in ONE country forming a KNOWS triangle, two
 /// in another with no triangle, and three in a place that is NOT a Country
-/// (a `Region`) that DO form one — the label-stamping canary, since the only
+/// (a `Agate`) that DO form one — the label-stamping canary, since the only
 /// place `country` is labelled is the bare `(country:Country)` path the rewrite
 /// drops.
 ///
@@ -61,7 +61,7 @@ fn gq3() -> Graph {
     };
     let e = BTreeMap::new();
     let co: Vec<u64> = (0..2).map(|i| mk("Country", "ck", i)).collect();
-    let rg = mk("Region", "ck", 9);
+    let rg = mk("Agate", "ck", 9);
     let ci: Vec<u64> = (0..4).map(|i| mk("City", "yk", i)).collect();
     let pe: Vec<u64> = (0..8).map(|i| mk("Person", "pk", i)).collect();
     for (city, place) in [(0, co[0]), (1, co[0]), (2, co[1]), (3, rg)] {

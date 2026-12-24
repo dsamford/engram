@@ -25,21 +25,21 @@ fn label_predicates_evaluate_from_the_bound_node() {
         "n",
         Value::Node {
             id: 1,
-            labels: vec!["Position".into(), "Live".into()],
+            labels: vec!["Larch".into(), "Live".into()],
             props: Default::default(),
         },
     );
     let run = |src: &str| eval(&parse_expression(src).expect("parses"), &scope).expect("evals");
-    assert_eq!(run("n:Position"), Value::Bool(true));
+    assert_eq!(run("n:Larch"), Value::Bool(true));
     assert_eq!(run("n:Narrative"), Value::Bool(false));
     assert_eq!(
-        run("n:Position:Live"),
+        run("n:Larch:Live"),
         Value::Bool(true),
         "multi-label is an AND"
     );
-    assert_eq!(run("n:Position:Narrative"), Value::Bool(false));
+    assert_eq!(run("n:Larch:Narrative"), Value::Bool(false));
     assert_eq!(
-        run("n:Position OR n:Narrative"),
+        run("n:Larch OR n:Narrative"),
         Value::Bool(true),
         "the corpus shape verbatim"
     );
@@ -69,7 +69,7 @@ fn a_bare_pattern_is_a_predicate_and_parens_still_group() {
     // Committed only when a relationship follows — arithmetic grouping is
     // untouched.
     assert_eq!(v("(1 + 2) * 3"), Value::Int(9));
-    let e = parse_expression("NOT (a)<-[:AUTHORED_BY]-()").expect("parses");
+    let e = parse_expression("NOT (a)<-[:SOARS_OVER]-()").expect("parses");
     assert!(matches!(e, Expr::Not(inner) if matches!(*inner, Expr::PatternPredicate(_))));
     // exists(pattern) rewrites to the pattern predicate at parse time, so
     // the boolean-vs-property ambiguity never reaches the evaluator.
@@ -159,7 +159,7 @@ fn map_projections_project_nodes_and_maps() {
 fn count_aliases_and_reads_back_as_a_variable() {
     // The corpus shape verbatim: count(*) AS count … WHERE count > 1.
     let clauses = match parse_statement(
-        "MATCH (r:Repo) WITH r.orgId AS orgId, count(*) AS count WHERE count > 1 RETURN orgId, count",
+        "MATCH (r:Cinder) WITH r.orgId AS orgId, count(*) AS count WHERE count > 1 RETURN orgId, count",
     )
     .expect("parses")
     {
@@ -205,28 +205,39 @@ fn relationship_indexes_show_and_scoped_call_parse() {
         props,
         ..
     }) = parse_any(
-        "CREATE INDEX rel_idx IF NOT EXISTS FOR ()-[r:REGULATES_VIA]-() ON (r.relationId)",
+        "CREATE INDEX rel_idx IF NOT EXISTS FOR ()-[r:BLOOMS_IN_TOWS]-() ON (r.relationId)",
     )
     .expect("parses")
     else {
         panic!()
     };
-    assert_eq!(label, "REGULATES_VIA");
+    assert_eq!(label, "BLOOMS_IN_TOWS");
     assert!(on_relationships);
     assert_eq!(props, vec!["relationId"]);
 
-    let Stmt::Schema(SchemaCmd::Show { subject, tail }) =
-        parse_any("SHOW CONSTRAINTS YIELD name RETURN name").expect("parses")
+    let Stmt::Schema(SchemaCmd::Show {
+        subject,
+        tail,
+        then,
+        ..
+    }) = parse_any("SHOW CONSTRAINTS YIELD name RETURN name").expect("parses")
     else {
         panic!()
     };
     assert_eq!(subject, "CONSTRAINTS");
-    // The YIELD tail was swallowed unvalidated — the fact it EXISTED must be
-    // recorded, or the executor would answer with the projection ignored.
+    // The YIELD tail is parsed, and that it EXISTED is recorded too: an
+    // unparsed one must refuse rather than answer with the projection ignored.
     assert!(tail);
+    assert!(then.is_some_and(|t| t.yields.is_some() && t.rest.len() == 1));
+    let Stmt::Schema(SchemaCmd::Show { tail, then, .. }) =
+        parse_any("SHOW CONSTRAINTS YIELD name RETURN").expect("parses loosely")
+    else {
+        panic!()
+    };
+    assert!(tail && then.is_none(), "an unparsed tail is recorded as such");
 
     let Stmt::Query(Query::Single(q)) =
-        parse_any("MATCH (e:UserEmail) CALL (e) { RETURN e.subject AS s } RETURN s")
+        parse_any("MATCH (e:Thyme) CALL (e) { RETURN e.subject AS s } RETURN s")
             .expect("parses")
     else {
         panic!()

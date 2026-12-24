@@ -1,0 +1,55 @@
+# A cut of the block cache that drains probation to its share whatever it
+# has freed, under a gate of the store's (ledger L-2534's second review).
+#
+# A cut lowers the cache's target and evicts down to it, probation first.
+# Its first loop drained probation down to a tenth of the target once the
+# shard was over its budget by anything: a cut of 200 of 1,000 bytes read
+# once threw out 950, and a step's cut was no step.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-cut-drains-probation-to-its-share"
+gate = "D3"
+what = "a cut drains the probation queue to its share of the target whatever it has freed, evicting far past what it asked from a shard of blocks read once"
+file = "crates/engram-store/src/paged.rs"
+old = '''
+        while shard.small_bytes > small_budget && shard.small_bytes + shard.main_bytes > budget && guard > 0 {
+'''
+new = '''
+        while shard.small_bytes > small_budget && (cut || shard.small_bytes + shard.main_bytes > budget) && guard > 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "paged::cache_tests::a_cut_of_blocks_read_once_evicts_what_it_asked_not_probations_share"
+expect = "a cut of 200 evicted past what it asked"
+
+# An admission that drains probation to its share whatever it has freed
+# (ledger L-2576's remedy): the drain the count of admissions past their need
+# was made to see, brought back.
+
+[[canary]]
+name = "d3-an-admission-drains-probation-to-its-share"
+gate = "D3"
+what = "an admission into a full shard drains the probation queue to its share of the budget whatever it has freed, evicting nearly a whole shard of blocks read once for one block's room"
+file = "crates/engram-store/src/paged.rs"
+old = '''
+        while shard.small_bytes > small_budget && shard.small_bytes + shard.main_bytes > budget && guard > 0 {
+'''
+new = '''
+        while shard.small_bytes > small_budget && (!cut || shard.small_bytes + shard.main_bytes > budget) && guard > 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "paged::block_returns_wiring::an_admission_evicts_only_what_it_needs_and_counts_no_drain"
+expect = "drained probation past its need"
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "paged::cache_tests::a_target_is_never_raised_past_the_budget_and_a_raised_one_fills_again"
+expect = "the cache filled only to"

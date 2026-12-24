@@ -11,8 +11,8 @@
 //! leave the counter alone; once the writer is gone the next pass repairs
 //! it for real and reports so.
 //!
-//! The in-flight writer is a detach-delete of a hub node (its fence spans
-//! the whole detach — `Graph::delete_node`), started with nothing written
+//! The in-flight writer is a detach-delete of a hub node in bulk ingest (its
+//! fence spans the whole detach — `Graph::delete_node`), started with nothing written
 //! between the snapshots' build and its fence read, so its `r` equals the
 //! slots' stamp exactly — the equal-stamp case, by construction.
 
@@ -68,6 +68,11 @@ fn fixture() -> (Arc<Graph>, Vec<u64>, u64, u32) {
 /// Start the hub's detach-delete on its own thread and wait until it is
 /// visibly under way (fence registered, rows going).
 fn start_hub_delete(g: &Arc<Graph>, hub: u64) -> std::thread::JoinHandle<()> {
+    // In bulk ingest, where a direct write still publishes row by row under
+    // the one fence it holds across the detach: outside it, a direct change
+    // runs as a transaction of its own and publishes at its commit
+    // (ledger L-2182).
+    g.set_bulk_ingest(true).expect("bulk ingest");
     let h = {
         let g = Arc::clone(g);
         std::thread::spawn(move || g.delete_node(hub, true).expect("detach delete"))

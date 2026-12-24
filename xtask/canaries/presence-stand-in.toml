@@ -1,0 +1,80 @@
+# A property a stage's start was bound by its presence, under a gate of
+# GraphLayer's (ledger L-2646).
+#
+# A start bound from its label's columns holds a stand-in for a property its
+# stage tests only for presence. The breaker that reads the property's value
+# reads it again as each row reaches it, and takes the stand-in out first, so
+# that a property another session removed, or whose node it deleted, since
+# the seed reads null. A statement's answer is looked through for a stand-in
+# where starts were bound with one while it ran.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-breakers-read-leaves-the-presence-stand-in"
+gate = "D3"
+what = "the breaker's read leaves the seed's stand-in where it finds no value, so a property removed or a node deleted since the seed holds the stand-in: `size(n.vec)` refuses and `RETURN n.vec` answers it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    if bound.get(p).is_some_and(is_presence_stand_in) {
+                        bound.remove(p);
+'''
+new = '''
+                    if bound.get(p).is_some_and(is_presence_stand_in) {
+                        let _ = p;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stand_in_tests::a_property_gone_between_the_seed_and_the_breaker_reads_null_there"
+expect = "the statement erred"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stand_in_tests::a_breaker_that_carries_the_node_on_gives_the_absence_never_the_stand_in"
+expect = "reached a statement's answer"
+
+[[canary]]
+name = "d3-an-answer-keeps-a-presence-stand-in"
+gate = "D3"
+what = "a statement's answer is not cleared of a presence stand-in it holds, so a place that lets one out of its stage answers it to the client"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if is_presence_stand_in(v) {
+        *v = Value::Null;
+        return 1;
+    }
+'''
+new = '''
+    if is_presence_stand_in(v) {
+        return 1;
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stand_in_tests::an_answer_holding_a_stand_in_is_cleared_of_it"
+expect = "the row's own stand-in is cleared"
+
+[[canary]]
+name = "d3-a-write-stores-what-a-stand-in-is"
+gate = "D3"
+what = "a write that meets a presence stand-in is refused as any path is, by no name of its own, and not counted, so a soak shows a refusal without its cause"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    if crate::interp::is_presence_stand_in(v) {
+        counted!("graph.a write met a presence stand-in and was refused");
+'''
+new = '''
+    if crate::interp::is_presence_stand_in(v) && matches!(v, Value::Null) {
+        counted!("graph.a write met a presence stand-in and was refused");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stand_in_tests::a_write_meeting_a_stand_in_is_refused_by_name_and_counted"
+expect = "the refusal"

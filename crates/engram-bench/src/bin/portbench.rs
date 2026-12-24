@@ -160,21 +160,22 @@ fn main() {
         graph.set_degree_aggregate(false);
         eprintln!("[port] degree short-circuit DISABLED by env");
     }
-    if std::env::var("ENGRAM_PORT_NO_IC2").is_ok() {
-        graph.set_ic2_ordered(false);
-        eprintln!("[port] IC2 ordered merge DISABLED by env");
+    // Off unless asked for: each is taken only by LDBC's relationship names.
+    if std::env::var("ENGRAM_PORT_IC2").is_ok() {
+        graph.set_ic2_ordered(true);
+        eprintln!("[port] IC2 ordered merge ENABLED by env: LDBC's relationship names only");
     }
-    if std::env::var("ENGRAM_PORT_NO_IC11").is_ok() {
-        graph.set_ic11_semijoin(false);
-        eprintln!("[port] IC11 semijoin DISABLED by env");
+    if std::env::var("ENGRAM_PORT_IC11").is_ok() {
+        graph.set_ic11_semijoin(true);
+        eprintln!("[port] IC11 semijoin ENABLED by env: LDBC's relationship names only");
     }
     if std::env::var("ENGRAM_PORT_NO_BI7").is_ok() {
         graph.set_bi7_rollup(false);
         eprintln!("[port] BI7 rollup DISABLED by env");
     }
-    if std::env::var("ENGRAM_PORT_NO_IC3").is_ok() {
-        graph.set_ic3_datewindow(false);
-        eprintln!("[port] IC3 datewindow DISABLED by env");
+    if std::env::var("ENGRAM_PORT_IC3").is_ok() {
+        graph.set_ic3_datewindow(true);
+        eprintln!("[port] IC3 datewindow ENABLED by env: LDBC's relationship names only");
     }
     if std::env::var("ENGRAM_PORT_NO_MS_BATCH").is_ok() {
         graph.set_multistage_topk_batch(false);
@@ -225,9 +226,14 @@ fn main() {
     // scale; the DIVERGED verdicts must match a resident run (paged == resident
     // over the whole corpus, the M1 gate). Queries run through a FRESH graph so
     // its adjacency/member caches start cold and reads actually hit disk.
+    // The segments go to ENGRAM_PORT_PAGED_DIR, or `engram-paged-seg` under
+    // the temporary directory: a corpus this size wants a volume named for it.
     let graph = if let Ok(v) = std::env::var("ENGRAM_PORT_PAGED") {
         let cache_bytes: usize = v.parse().unwrap_or(64 * 1024 * 1024);
-        let paged_dir = std::path::Path::new("/work/engram-paged-seg");
+        let paged_dir = std::env::var_os("ENGRAM_PORT_PAGED_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("engram-paged-seg"));
+        let paged_dir = paged_dir.as_path();
         let _ = std::fs::remove_dir_all(paged_dir);
         std::fs::create_dir_all(paged_dir).expect("mkdir paged");
         let started = Instant::now();

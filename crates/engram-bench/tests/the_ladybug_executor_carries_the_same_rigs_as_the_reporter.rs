@@ -41,7 +41,8 @@ fn executor_source_or_skip() -> Option<String> {
         Ok(src) => Some(src),
         Err(_) if !root.join("scrub-rules.txt").is_file() => {
             println!(
-                "skipping: no docs/bench/ladybug-conc.py -- this is a published snapshot, \
+                "skipping, and so passing without checking anything: no \
+                 docs/bench/ladybug-conc.py -- this is a published snapshot, \
                  which does not carry the engineering record"
             );
             None
@@ -107,7 +108,7 @@ fn python_rigs(src: &str) -> Vec<(String, String, u32, Option<u32>, u32)> {
 }
 
 #[test]
-fn the_python_executor_and_the_reporter_agree_on_every_lane() {
+fn the_python_executor_and_the_reporter_agree_on_every_lane_in_the_source_tree() {
     let Some(src) = executor_source_or_skip() else {
         return;
     };
@@ -139,7 +140,7 @@ fn the_python_executor_and_the_reporter_agree_on_every_lane() {
 }
 
 #[test]
-fn the_comparison_would_actually_notice_a_drift() {
+fn the_comparison_would_actually_notice_a_drift_in_the_source_tree() {
     // THE GUARD OBSERVED FAILING. A check that has never been seen to fail is
     // not known to be a check — and this one is a text comparison over a hand
     // parser, which is exactly the kind that can quietly match nothing and
@@ -168,7 +169,7 @@ fn the_comparison_would_actually_notice_a_drift() {
 }
 
 #[test]
-fn the_executors_rig_names_still_resolve_in_the_reporter() {
+fn the_executors_rig_names_still_resolve_in_the_reporter_in_the_source_tree() {
     // The other direction: a name the executor offers an operator must be one
     // `Rig::from_spec` accepts, or `--rig main-pod-6cpu` would be a valid flag
     // on the pod and an unknown rig everywhere else.

@@ -1,0 +1,27 @@
+# H11's authentication pool, under gate G4: a LOGON's credential is
+# verified on the server's authentication threads, never on the engine
+# worker that runs its session's statements, so an identity provider that
+# has stopped answering holds no other session's statement.
+#
+# This entry starts no pool, whatever `auth_threads` says, which is the
+# server `auth_threads = 0` makes: every LOGON is verified on the worker
+# that took it. On one worker, a password session's RETURN 1 then waits
+# behind a bearer LOGON's key fetch from a provider that does not answer.
+
+[[canary]]
+name = "g4-logons-are-verified-on-the-engine-worker"
+gate = "G4"
+what = "no authentication pool is started, so each LOGON's credential is verified on the engine worker, and a blackholed provider's key fetch holds every statement queued there"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    let auth_pool = (session_security.is_some() && cfg.auth_threads > 0)
+'''
+new = '''
+    let auth_pool = (session_security.is_some() && cfg.auth_threads > 0 && false)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_unreachable_identity_provider_does_not_stall_the_engine"
+fn = "an_unreachable_identity_provider_does_not_stall_the_engine"
+expect = "the worker waited on the identity provider"

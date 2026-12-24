@@ -13,21 +13,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use engram_bolt::client::Client;
 use engram_graph::counters::DERIVED_REFRESHED_BY_MAINTENANCE;
 use engram_key::{Namespace, Realm};
+use engram_server::config::SecurityConfig;
 use engram_server::counters::MAINTENANCE_REFRESH_RUNS;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
 
 const PERSONS: u64 = 16;
 const SEED: u64 = 320;
 const WRITES_PER_WRITER: u64 = 1_200;
 
+/// A server with authentication off and the harness's TLS.
 fn start() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
     std::thread::spawn(move || {
         let cfg = engram_server::ServerConfig {
+            security: Some(Arc::new(sec)),
             workers: 4,
             derived_refresh: true,
             refresh_after_writes: 16,
@@ -48,7 +52,7 @@ fn start() -> String {
 
 fn connect(addr: &str) -> Client {
     for _ in 0..100 {
-        if let Ok(c) = Client::connect(addr) {
+        if let Ok(c) = engram_test_tls::connect(addr) {
             return c;
         }
         std::thread::sleep(Duration::from_millis(20));

@@ -1,0 +1,354 @@
+# The gates of engram-graph's `ColumnCrypto` subsystem, encrypted properties.
+# A value opened for a session without DECRYPT on it, by the reader, a cache
+# or a stored value's tag, breaks G2: the grant's DECRYPT is not enforced end
+# to end. The rest are the subsystem's own, D3: the column checker's
+# description of what a value is computed from, the bound on a SEARCH, the
+# blind index, the parallel stage, the backfill, and a key destroyed while a
+# statement runs.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g2-every-encrypted-value-opens-whatever-the-grants"
+gate = "G2"
+what = "a statement fetches every column key, the column reader opens an encrypted value, and the catalogue withholds none, whether or not the session holds DECRYPT on the property, so a session without it reads a salary"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        if !self.decrypt.contains(&token) {
+'''
+new = '''
+        if !self.decrypt.contains(&token) && token == u32::MAX {
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        def.state == ColumnPhase::Shredded || !self.reader.as_ref().is_some_and(|r| r.decrypt.contains(&t))
+'''
+new = '''
+        def.state == ColumnPhase::Shredded || (self.reader.is_some() && t == u32::MAX)
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            if decrypt || grants.search.contains(name) {
+                for id in &def.keys {
+'''
+new = '''
+            if decrypt || grants.search.contains(name) || def.keys.len() < usize::MAX {
+                for id in &def.keys {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "a_session_without_decrypt_sees_an_encrypted_column_as_absent_and_cannot_filter_on_it"
+
+[[canary]]
+name = "g2-the-property-column-cache-keeps-an-encrypted-column"
+gate = "G2"
+what = "the property-column cache keeps a column of an encrypted property, so what one statement read of it is held for every statement after it, whatever that statement's grants"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if self.is_encrypted_token(pt) {
+            sometimes!("columns.an encrypted property's column was not cached", true);
+'''
+new = '''
+        if self.is_encrypted_token(pt) && pt == u32::MAX {
+            sometimes!("columns.an encrypted property's column was not cached", true);
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        // the install or comes before the drop, which then takes the column.
+        if !self.may_keep_build_over([pt]) {
+'''
+new = '''
+        // the install or comes before the drop, which then takes the column.
+        if !self.may_keep_build_over([pt]) && pt == u32::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "the_property_column_cache_keeps_no_column_of_an_encrypted_property"
+expect = "a column of an encrypted property was kept"
+
+[[canary]]
+name = "d3-a-searchable-column-answers-a-range"
+gate = "D3"
+what = "a SEARCHABLE column's mode permits an order-dependent shape, so a range, STARTS WITH or ORDER BY over an encrypted email is answered from the decrypted column"
+file = "crates/engram-crypto/src/column.rs"
+old = '''
+        if shape.needs_order() {
+'''
+new = '''
+        if shape.needs_order() && self != Mode::Searchable {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "an_encrypted_column_refuses_a_range_predicate_by_name_and_never_falls_back_to_a_scan"
+
+[[canary]]
+name = "d3-an-alias-carries-no-taint"
+gate = "D3"
+what = "a value bound under an alias by WITH or RETURN is taken to be computed from no encrypted property, so ORDER BY over an aliased salary is answered"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                    next.insert(a.clone(), f);
+'''
+new = '''
+                    next.insert(a.clone(), Flow { taint: BTreeSet::new(), ..f });
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "an_encrypted_column_refuses_order_hidden_behind_an_expression"
+
+[[canary]]
+name = "d3-an-unwound-variable-is-typed-as-a-value"
+gate = "D3"
+what = "an UNWIND variable is typed as a value that holds no node, so a property read off a node it unwinds is read as the value's own entry, and a session without DECRYPT reads a salary as null instead of being refused"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                    self.vars.insert(alias.clone(), f.element());
+'''
+new = '''
+                    self.vars.insert(alias.clone(), Flow { kind: Holds::Value, ..f.element() });
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "a_variable_the_checker_cannot_type_is_never_evaluated_as_missing"
+
+[[canary]]
+name = "d3-a-nested-statements-lookups-are-not-counted"
+gate = "D3"
+what = "each check counts only its own SEARCH lookups, never the total the statement's reader holds, so 65 statements nested through engram.snapshot.run, one lookup each, are answered"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            (None, Some(r)) => r.searched.fetch_add(n, Ordering::Relaxed).saturating_add(n),
+'''
+new = '''
+            (None, Some(r)) => r.searched.load(Ordering::Relaxed).saturating_mul(0).saturating_add(n),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "a_search_in_list_is_bounded"
+
+[[canary]]
+name = "d3-each-source-counts-its-own-lookups"
+gate = "D3"
+what = "a statement that reads other namespaces counts its SEARCH lookups on each source's own column reader, not on its federation, so two arms of 40 values joined by UNION ALL are answered"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        let total = match (crate::federation::count_searched(n), &self.reader) {
+'''
+new = '''
+        let total = match (crate::federation::count_searched(n).filter(|_| false), &self.reader) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "reading_another_namespace"
+fn = "a_search_is_bounded_across_every_namespace_one_statement_reads"
+
+[[canary]]
+name = "d3-a-comprehensions-filter-taints-nothing"
+gate = "D3"
+what = "which elements a list comprehension keeps is not taken to be computed from its filter, so ORDER BY the first element held equal to a score is answered"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                out.decided_by(kept.map(|k| k.taint).unwrap_or_default())
+'''
+new = '''
+                out.decided_by(kept.map(|k| k.taint).filter(|_| false).unwrap_or_default())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "an_encrypted_column_refuses_order_hidden_behind_an_expression"
+
+[[canary]]
+name = "d3-a-calls-arguments-order-nothing"
+gate = "D3"
+what = "a call handed arguments is not checked as an order over what they are computed from, so a DECRYPT session's vector search ranked by a score, and its sssp over a projection of costs, are answered"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        if sig.name.starts_with("engram.algo.") {
+'''
+new = '''
+        if !flows.is_empty() {
+            return Ok(());
+        }
+        if sig.name.starts_with("engram.algo.") {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "an_algorithm_weighted_by_an_encrypted_property_is_refused_to_every_session"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "a_vector_query_computed_from_an_encrypted_property_is_refused_to_every_session"
+
+[[canary]]
+name = "d3-an-equality-holds-no-property-equal"
+gate = "D3"
+what = "an equality holds no property equal to the value it compares it with, so after WHERE m.copy = n.score an ORDER BY m.copy is answered over the score"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+    fn pin_to(&mut self, v: &str, key: Option<&str>, to: &Flow) -> bool {
+'''
+new = '''
+    fn pin_to(&mut self, v: &str, key: Option<&str>, to: &Flow) -> bool {
+        if key.is_some() {
+            return false;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "a_property_held_equal_to_an_encrypted_value_is_that_value_after_it"
+
+[[canary]]
+name = "d3-a-write-checks-nothing-of-its-value"
+gate = "D3"
+what = "a write checks nothing of what its value is computed from, so a DECRYPT session's SET n.copy = n.salary writes the salary into a property every session reads in the clear"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        for c in f.taint.iter().filter(|c| Some(**c) != own) {
+'''
+new = '''
+        for c in f.taint.iter().filter(|c| Some(**c) != own && c.ns == u32::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "a_value_computed_from_an_encrypted_property_is_not_written_into_a_plaintext_one"
+
+[[canary]]
+name = "d3-another-namespaces-arm-returns-values-of-no-source"
+gate = "D3"
+what = "what an arm read from another namespace returns is typed as values computed from nothing, so a property encrypted there reads as missing here instead of being refused by name"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        Ok((returned.into_iter().map(|(k, f)| (k, peer(f))).collect(), rows))
+'''
+new = '''
+        Ok((returned.into_iter().map(|(k, f)| (k, peer(Flow { kind: Holds::Value, taint: BTreeSet::new(), entries: None, ..f }))).collect(), rows))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "reading_another_namespace"
+fn = "what_another_namespace_returns_is_held_to_that_namespaces_columns"
+
+[[canary]]
+name = "d3-a-parallel-stage-runs-without-the-statements-reader"
+gate = "D3"
+what = "the morsel workers run without the statement's column reader, so a value a parallel stage opens on a worker reads as absent where the serial stage opens it"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        let reader = &self.reader;
+        self.inner
+            .for_each(n, &|i| with_reader(Some(Arc::clone(reader)), || f(i)));
+'''
+new = '''
+        let _ = &self.reader;
+        self.inner
+            .for_each(n, &|i| with_reader(None, || f(i)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "columns::tests::every_morsel_runs_under_the_statements_reader"
+expect = "every worker had the reader"
+
+[[canary]]
+name = "d3-a-deleted-entity-stays-in-the-blind-index"
+gate = "D3"
+what = "a deleted entity's blind-index rows are left in place, so a deleted relationship is still found by its IBAN and its row stays in the store"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            if is_encrypted(bytes) {
+                self.blind_update(is_node, id, pid.0, Some(bytes), None)?;
+'''
+new = '''
+            if is_encrypted(bytes) && id == u64::MAX {
+                self.blind_update(is_node, id, pid.0, Some(bytes), None)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "a_relationships_encrypted_property_is_searched_and_withheld_the_same_way"
+
+[[canary]]
+name = "g2-a-value-is-withheld-by-its-tag-alone"
+gate = "G2"
+what = "the catalogue withholds nothing and a value is withheld only when its stored tag says it is sealed, so a session without DECRYPT reads a salary the backfill has not yet sealed"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        let hidden = self.hidden(t);
+'''
+new = '''
+        let hidden = self.hidden(t) && t == u32::MAX;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption_backfill"
+fn = "a_session_without_decrypt_never_reads_a_value_not_yet_backfilled"
+
+[[canary]]
+name = "d3-a-backfill-writes-outside-its-transaction"
+gate = "D3"
+what = "a backfill batch writes each rewritten record straight to the store, outside its transaction, from what the batch's snapshot read, so a write that committed since the batch began is overwritten and lost"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                    self.store_put(&prefix, &body, StoredValue::Plain(rec.encode()))
+                        .map_err(GraphError::Store)?;
+'''
+new = '''
+                    self.store.put(&prefix, &body, StoredValue::Plain(rec.encode()))
+                        .map_err(GraphError::Store)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption_backfill"
+fn = "a_backfill_loses_no_concurrent_write"
+expect = "every write that raced the backfill is still there"
+
+[[canary]]
+name = "d3-a-column-value-opens-under-a-key-dropped-mid-statement"
+gate = "D3"
+what = "a statement opens its column values from the keys it fetched as it started without asking whether their destruction was recorded since, so a value opens after DROP COLUMN KEY ... CASCADE inside the statement"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            || !self.withdrawn.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+'''
+new = '''
+            || !self.withdrawn.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+            || now < u64::MAX
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_read_whose_statement_spans_its_keys_drop_opens_nothing_after_the_drop"
+fn = "a_column_read_whose_statement_spans_its_keys_drop_opens_nothing_after_the_drop"

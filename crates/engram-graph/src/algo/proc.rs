@@ -24,6 +24,38 @@ use super::{ProjectionKey, Refusal, kernels};
 use crate::scoped_exec::ScopedExec;
 use crate::{Dir, Graph};
 
+/// A test's step, run once where a race lands (none in a build that serves).
+pub type AlgoPublishRaceHook = Box<dyn FnOnce(&Graph)>;
+
+#[cfg(any(test, feature = "race-hooks-for-test"))]
+std::thread_local! {
+    static PUBLISH_RACE_HOOK: std::cell::RefCell<Option<AlgoPublishRaceHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` once, on this thread, where the next `mutate` has computed its
+/// result and not yet taken the cache's lock to publish it: where an
+/// `ENCRYPT` of a property the result was computed from, or another
+/// session's `mutate` under its key, lands unseen. Only in a build with the
+/// `race-hooks-for-test` feature — this crate's tests and the simulation: a
+/// build that serves has no hook to set.
+#[doc(hidden)]
+#[cfg(any(test, feature = "race-hooks-for-test"))]
+pub fn set_algo_publish_race_hook_for_test(hook: Option<AlgoPublishRaceHook>) {
+    PUBLISH_RACE_HOOK.with(|h| *h.borrow_mut() = hook);
+}
+
+/// The hook a test set, once.
+#[cfg(any(test, feature = "race-hooks-for-test"))]
+fn take_publish_race_hook() -> Option<AlgoPublishRaceHook> {
+    PUBLISH_RACE_HOOK.with(|h| h.borrow_mut().take())
+}
+
+/// None: a build that serves has no hook.
+#[cfg(not(any(test, feature = "race-hooks-for-test")))]
+fn take_publish_race_hook() -> Option<AlgoPublishRaceHook> {
+    None
+}
+
 /// The config keys an algorithm accepts.
 const KEYS: &[&str] = &[
     "nodeLabels",
@@ -233,6 +265,36 @@ pub(crate) fn split_name(name: &str) -> Option<(Algorithm, Mode)> {
 /// One produced row, as `(field, value)` pairs.
 pub(crate) type Row = Vec<(&'static str, Value)>;
 
+/// Why an algorithm procedure call failed: its call was wrong, or the write
+/// choke point refused its write-back (remediation plan H3) — which the
+/// client hears as `Forbidden`, naming the property or label, as it would
+/// from a `SET`.
+#[derive(Debug)]
+pub(crate) enum CallError {
+    /// The configuration, the request or the run.
+    Semantic(String),
+    /// The write-back, refused by the statement's scope.
+    Forbidden(String),
+    /// The run held more than its statement's share of what the server
+    /// allows statements while it is short of memory.
+    StatementMemory {
+        /// What the statement held, in MB.
+        held_mb: u64,
+    },
+}
+
+impl From<String> for CallError {
+    fn from(m: String) -> Self {
+        CallError::Semantic(m)
+    }
+}
+
+impl From<&str> for CallError {
+    fn from(m: &str) -> Self {
+        CallError::Semantic(m.to_string())
+    }
+}
+
 impl Graph {
     /// Run an algorithm procedure and produce its rows.
     pub(crate) fn algo_procedure(
@@ -243,48 +305,66 @@ impl Graph {
         // A stream row carried the whole node whether or not anyone asked for
         // it — see [`Graph::algo_stream_rows`].
         wants_node: bool,
-    ) -> Result<Vec<Row>, String> {
+    ) -> Result<Vec<Row>, CallError> {
         if name == "engram.algo.result.list" {
             return Ok(self.algo_result_list());
         }
         if name == "engram.algo.project" {
-            return self.algo_project(config);
+            return Ok(self.algo_project(config)?);
         }
         let cfg = parse_config(config)?;
         if name == "engram.algo.result.drop" {
             let key = cfg
                 .mutate_key
                 .ok_or("`engram.algo.result.drop` needs a `mutateKey`")?;
-            let dropped = self.algo_cache.borrow_mut().drop_key(&key);
+            // A result the session would not be streamed is answered as one
+            // not cached, and left in place: dropped, `dropped` would say it
+            // existed (as `result.stream` below).
+            let mut cache = self.algo_cache.borrow_mut();
+            let served = cache.get(&key).is_some_and(|r| crate::access::serves_result(self, &r.computed_from));
+            let dropped = served && cache.drop_key(&key);
+            drop(cache);
             return Ok(vec![vec![
                 ("mutateKey", Value::Str(key)),
                 ("dropped", Value::Bool(dropped)),
             ]]);
         }
         if name == "engram.algo.kshortestpaths.stream" {
-            return self.algo_k_shortest_paths(&cfg);
+            return Ok(self.algo_k_shortest_paths(&cfg)?);
         }
         if name == "engram.algo.result.stream" {
             let key = cfg
                 .mutate_key
                 .ok_or("`engram.algo.result.stream` needs a `mutateKey`")?;
-            let Some(result) = self.algo_cache.borrow().get(&key) else {
-                // AN ERROR, NOT AN EMPTY ANSWER. A result that was evicted for
-                // budget, or never published, must not read as "the algorithm
-                // found nothing" — those are different facts and only one of
-                // them is about the graph.
-                return Err(format!(
+            // AN ERROR, NOT AN EMPTY ANSWER. A result that was evicted for
+            // budget, or never published, must not read as "the algorithm
+            // found nothing" — those are different facts and only one of
+            // them is about the graph.
+            let missing = || -> CallError {
+                format!(
                     "no cached result under `{key}`. It was never published, or it was \
                      evicted under the {CACHE_BYTES}-byte cache budget; raise \
                      ENGRAM_ALGO_CACHE_BYTES or recompute it."
-                ));
+                )
+                .into()
             };
+            let Some(result) = self.algo_cache.borrow().get(&key) else {
+                return Err(missing());
+            };
+            // Cached for the graph, so perhaps computed by a session that
+            // could read what this one may not (remediation plan M10). One
+            // withheld from it is answered as one not cached: refused by
+            // name, a guessed key confirmed that a result exists, as a hidden
+            // index refused as forbidden confirmed that the index did.
+            if crate::access::hold_result(self, &key, &result.computed_from).is_err() {
+                return Err(missing());
+            }
             counted!("algo.result served from the cache");
             return Ok(self.algo_stream_rows(&result, "value", wants_node));
         }
 
         let Some((alg, mode)) = split_name(name) else {
-            return Err(format!("`{name}` is not an algorithm procedure"));
+            return Err(format!("`{name}` is not an algorithm procedure").into());
         };
         // The morsel seam, reached from the ONLY surface a user has. It was
         // hard-wired to `serial()` for a revision: the fixpoint driver's
@@ -325,7 +405,10 @@ impl Graph {
             }
             _ => &serial,
         };
-        let result = self.algo_run(alg, &cfg, exec).map_err(|e| e.to_string())?;
+        let result = self.algo_run(alg, &cfg, exec).map_err(|e| match e {
+            super::run::AlgoError::StatementMemory { held_mb } => CallError::StatementMemory { held_mb },
+            e => CallError::Semantic(e.to_string()),
+        })?;
 
         match mode {
             Mode::Stream => Ok(self.algo_stream_rows(&result, alg.value_column(), wants_node)),
@@ -360,11 +443,45 @@ impl Graph {
                     .ok_or("`mutate` needs a `mutateKey` in its configuration")?;
                 let n = result.ids.len() as i64;
                 let (iters, conv, as_of) = (result.iterations, result.converged, result.as_of);
-                self.algo_cache.borrow_mut().publish(
-                    &key,
-                    std::sync::Arc::new(result),
-                    self.algo_cache_bytes(),
-                )?;
+                // Computed while the statement's key view refused a read
+                // (remediation plan NEW-1), the result counts what it was not
+                // shown as absent: it answers this statement's failure, and
+                // is never stored for a later `result.stream`, which reads no
+                // store and so meets no refusal — a misrouted mutate once
+                // left a result the next stream answered, unrefused, as an
+                // empty list.
+                if crate::statement_view::view_refusal().is_some() {
+                    counted!("algo.result not kept: a read under its view was refused");
+                } else {
+                    if let Some(hook) = take_publish_race_hook() {
+                        hook(self);
+                    }
+                    let mut cache = self.algo_cache.borrow_mut();
+                    if cache.forgotten_since(&result.computed_from, crate::interp::statement_gen()) {
+                        // Computed from a property an ENCRYPT, or a shred,
+                        // took the results of while it ran: it read the
+                        // plaintext before, and published now it would
+                        // outlive the drop that was to take it, served to
+                        // a session holding DECRYPT (the review of the
+                        // follow-up L-1329). Decided under the lock the drop
+                        // takes, so a drop is either seen here or comes after
+                        // the publish and takes it. As KEPT is re-checked
+                        // (`algo::graph`), it is not kept, and not refused.
+                        counted!("algo.result not kept: a property it may be computed from was encrypted while it ran");
+                    } else if cache.get(&key).is_some_and(|held| !crate::access::serves_result(self, &held.computed_from)) {
+                        // The result under the key is one this session is
+                        // not served: replaced, it would be gone for the
+                        // session it is served to, or a result of this
+                        // session's streamed to that one as its own (the
+                        // review of L-1108). Left in place, and the mutate
+                        // answered as any is: a refusal would say the key
+                        // holds a result, as `result.stream` answers the
+                        // withheld one as one not cached.
+                        counted!("algo.result not kept: the result under its key is withheld from the session");
+                    } else {
+                        cache.publish(&key, std::sync::Arc::new(result), self.algo_cache_bytes())?;
+                    }
+                }
                 Ok(vec![vec![
                     ("mutateKey", Value::Str(key)),
                     ("nodeCount", Value::Int(n)),
@@ -378,9 +495,11 @@ impl Graph {
                     .write_property
                     .clone()
                     .ok_or("`write` needs a `writeProperty` in its configuration")?;
-                let (written, committed) = self
-                    .algo_write_back(&result, &prop, cfg.write_batch_size)
-                    .map_err(|e| e.to_string())?;
+                let (written, committed) =
+                    self.algo_write_back(&result, &prop, cfg.write_batch_size).map_err(|e| match e {
+                        crate::GraphError::Forbidden(why) => CallError::Forbidden(why),
+                        e => CallError::Semantic(e.to_string()),
+                    })?;
                 Ok(vec![vec![
                     ("writeProperty", Value::Str(prop)),
                     ("nodesWritten", Value::Int(written as i64)),
@@ -449,10 +568,17 @@ impl Graph {
     }
 
     fn algo_result_list(&self) -> Vec<Row> {
-        let now = self.store.now_ts();
+        // Stale against the graph's OWN commits, the unit `asOf` is in: the
+        // store's clock would call a result stale because another tenant
+        // wrote, and tell this one so.
+        let now = self.commit_seq();
         self.algo_cache
             .borrow()
             .list()
+            // Only what `engram.algo.result.stream` would serve this
+            // statement (remediation plan M10): a result is cached for the
+            // graph, whoever computed it, from whatever it could read.
+            .filter(|(_, c)| crate::access::serves_result(self, &c.result.computed_from))
             .map(|(k, c)| {
                 let stale = c.result.as_of < now;
                 if stale {
@@ -501,7 +627,7 @@ impl Graph {
             Some(Value::Str(s)) if !s.is_empty() && !s.contains('#') => s.clone(),
             Some(Value::Str(_)) => {
                 return Err("`name` must be non-empty and must not contain `#`, which \
-                     separates the name from its statement in the handle"
+                     separates the name from its index in the handle"
                     .into());
             }
             _ => return Err("`engram.algo.project` needs a string `name`".into()),
@@ -580,13 +706,8 @@ impl Graph {
         let g = self.algo_graph_from_edges(&labels, dir, &edges)?;
         let (n, rels, outside, as_of) = (g.len(), g.edge_count(), g.outside, g.as_of);
         let bytes = super::graph::row_projection_bytes(n as u64, rels as u64);
-        let handle = super::graph::register_named_projection(
-            generation,
-            &name,
-            g,
-            bytes,
-            self.algo_byte_ceiling(),
-        )?;
+        let handle =
+            self.register_named_projection(generation, &name, g, bytes, self.algo_byte_ceiling())?;
         Ok(vec![vec![
             ("projection", Value::Str(handle)),
             ("nodeCount", Value::Int(n as i64)),
@@ -631,7 +752,7 @@ impl Graph {
         // computation that is one pass over the projection.
         let all_pairs = cfg.k > 1;
         let named = match &cfg.named {
-            Some(h) => Some(super::graph::named_projection(h)?),
+            Some(h) => Some(self.named_projection(h)?),
             None => None,
         };
         let (nodes, edges) = match &named {
@@ -726,5 +847,50 @@ impl ScopedExec for Capped<'_> {
 
     fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
         self.inner.for_each(n, f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KEYS;
+
+    /// The keys an algorithm configuration accepts that name no property:
+    /// labels, relationship types, numbers, a cache key, a projection handle.
+    const NAMES_NO_PROPERTY: &[&str] = &[
+        "nodeLabels",
+        "relationshipTypes",
+        "orientation",
+        "maxIterations",
+        "tolerance",
+        "dampingFactor",
+        "resolution",
+        "sourceNode",
+        "targetNode",
+        "k",
+        "mutateKey",
+        "writeBatchSize",
+        "concurrency",
+        "graphalytics",
+        "projection",
+    ];
+
+    /// Every key the configuration parser accepts is either one the catalogue
+    /// declares names a property — so a session that may not read it is
+    /// refused the call (remediation plan M10) — or one of the keys above,
+    /// which name none. A key added to the parser without a place in one of
+    /// the two fails here, rather than naming a property nothing holds.
+    #[test]
+    fn every_configuration_key_is_declared_to_name_a_property_or_to_name_none() {
+        for k in KEYS {
+            let names = engram_proc::ALGO_PROPERTY_KEYS.contains(k);
+            assert_ne!(
+                names,
+                NAMES_NO_PROPERTY.contains(k),
+                "`{k}` must be in exactly one of engram_proc::ALGO_PROPERTY_KEYS and NAMES_NO_PROPERTY"
+            );
+        }
+        for k in engram_proc::ALGO_PROPERTY_KEYS {
+            assert!(KEYS.contains(k), "`{k}` is declared, and the parser does not accept it");
+        }
     }
 }

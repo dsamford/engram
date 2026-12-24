@@ -4,7 +4,7 @@
 //! per-id cap is still taken when a WALK over the sought ids halves the
 //! label; and the string operators vectorise over cached columns.
 //!
-//! The production shape (2026-09-04): `MATCH (g:GeopoliticalEvent) WHERE
+//! The production shape (2026-09-04): `MATCH (g:Crag) WHERE
 //! g.eventId STARTS WITH 'edgar-8k-' AND g.startAt IS NOT NULL AND
 //! datetime(g.startAt) >= datetime($since) …` walked 44k events and parsed
 //! 44k datetimes per statement (31 ms) for the 3.9k the prefix names, which
@@ -74,7 +74,7 @@ fn corpus(declare: bool, per_prefix: usize) -> Graph {
     }
     for i in 0..4000i64 {
         let mut m = BTreeMap::new();
-        let prefixed = (i as usize) % per_prefix == 0;
+        let prefixed = (i as usize).is_multiple_of(per_prefix);
         m.insert(
             "eventId".to_string(),
             Value::Str(if prefixed {

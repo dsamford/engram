@@ -8,7 +8,12 @@ use engram_observe::{counted, sometimes};
 
 use super::fixpoint::{FixpointReport, VertexProgram, run};
 use super::graph::AlgoGraph;
+use crate::cancel::{cancel_requested, every};
 use crate::scoped_exec::ScopedExec;
+
+// A kernel whose statement is told to stop (`crate::cancel`) returns what it
+// has, partial or empty, at its next check: every caller reads the flag again
+// before using a kernel's answer, and a partial one is never answered or kept.
 
 // ─── PageRank ──────────────────────────────────────────────────────────────
 
@@ -143,6 +148,9 @@ pub(crate) fn wcc(g: &AlgoGraph, rev: &AlgoGraph) -> Vec<u64> {
     // own (already sorted) order — so the tree's shape is reproducible even
     // though its shape does not change the answer.
     for v in 0..n as u32 {
+        if every(v) && cancel_requested() {
+            return Vec::new();
+        }
         for &u in g.neighbours(v).iter().chain(rev.neighbours(v)) {
             let (a, b) = (find(&mut parent, v), find(&mut parent, u));
             if a == b {
@@ -186,12 +194,17 @@ pub(crate) fn wcc(g: &AlgoGraph, rev: &AlgoGraph) -> Vec<u64> {
 /// Degree centrality, weighted or not.
 pub(crate) fn degree(g: &AlgoGraph) -> Vec<f64> {
     counted!("algo.degree runs");
-    (0..g.len() as u32)
-        .map(|v| match g.weights_of(v) {
+    let mut out = Vec::with_capacity(g.len());
+    for v in 0..g.len() as u32 {
+        if every(v) && cancel_requested() {
+            return Vec::new();
+        }
+        out.push(match g.weights_of(v) {
             Some(w) => w.iter().sum(),
             None => g.degree(v) as f64,
-        })
-        .collect()
+        });
+    }
+    out
 }
 
 // ─── BFS and SSSP ──────────────────────────────────────────────────────────
@@ -216,7 +229,10 @@ pub(crate) fn bfs(g: &AlgoGraph, source: u32, max_depth: Option<u32>) -> Vec<Opt
         }
         depth += 1;
         let mut next = Vec::new();
-        for &v in &frontier {
+        for (i, &v) in frontier.iter().enumerate() {
+            if every(i as u32) && cancel_requested() {
+                return dist;
+            }
             for &u in g.neighbours(v) {
                 if dist[u as usize].is_none() {
                     dist[u as usize] = Some(depth);
@@ -251,6 +267,9 @@ pub(crate) fn sssp(g: &AlgoGraph, source: u32) -> Result<Vec<Option<f64>>, Strin
         return Ok(dist);
     }
     for v in 0..n as u32 {
+        if every(v) && cancel_requested() {
+            return Ok(dist);
+        }
         if let Some(ws) = g.weights_of(v) {
             for (k, w) in ws.iter().enumerate() {
                 if *w < 0.0 {
@@ -271,7 +290,12 @@ pub(crate) fn sssp(g: &AlgoGraph, source: u32) -> Result<Vec<Option<f64>>, Strin
     let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::new();
     dist[source as usize] = Some(0.0);
     heap.push(Reverse((0u64, source)));
+    let mut popped = 0u32;
     while let Some(Reverse((bits, v))) = heap.pop() {
+        popped = popped.wrapping_add(1);
+        if every(popped) && cancel_requested() {
+            return Ok(dist);
+        }
         let d = f64::from_bits(bits);
         if dist[v as usize].is_some_and(|cur| d > cur) {
             continue;
@@ -347,7 +371,7 @@ impl Undirected {
 /// reciprocal edge contributes its label TWICE. `undirected` dedups, which
 /// changes which label wins a tie — and on LDBC's own 8-vertex validation
 /// graph the effect is not marginal: the published answer is three communities
-/// ([1,2,3], [4], [5,6,7,8]) and the deduplicated walk returns ONE of eight.
+/// (`[1,2,3]`, `[4]`, `[5,6,7,8]`) and the deduplicated walk returns ONE of eight.
 ///
 /// Sorted but not deduped, so `label_propagation`'s tally sees the repeats.
 fn undirected_multiset(g: &AlgoGraph, rev: &AlgoGraph, exec: &dyn ScopedExec) -> Undirected {
@@ -497,7 +521,7 @@ pub(crate) fn triangles_directed(
     let (off, ent) = undirected_with_directions(g, rev, exec);
     let deg: Vec<usize> = (0..n).map(|v| (off[v + 1] - off[v]) as usize).collect();
     if let Some(t) = t {
-        eprintln!("[algo-timing] lcc symmetrise {:?} ({} entries)", t.elapsed(), ent.len());
+        engram_observe::log_debug!("[algo-timing] lcc symmetrise {:?} ({} entries)", t.elapsed(), ent.len());
     }
     let t = super::run::phase_clock(timing);
 
@@ -516,7 +540,7 @@ pub(crate) fn triangles_directed(
     drop(oent);
     let span = |v: u32| ooff[v as usize] as usize..ooff[v as usize + 1] as usize;
     if let Some(t) = t {
-        eprintln!("[algo-timing] lcc orient {:?} ({} oriented)", t.elapsed(), otgt.len());
+        engram_observe::log_debug!("[algo-timing] lcc orient {:?} ({} oriented)", t.elapsed(), otgt.len());
     }
     let t = super::run::phase_clock(timing);
 
@@ -536,6 +560,9 @@ pub(crate) fn triangles_directed(
     exec.for_each(morsels.len(), &|m| {
         let mut cred: Vec<u64> = Vec::new();
         for v in morsels[m].clone() {
+            if every(v as u32) && cancel_requested() {
+                break;
+            }
             let (ov, dv) = (&otgt[span(v as u32)], &odir[span(v as u32)]);
             cred.clear();
             cred.resize(ov.len(), 0);
@@ -573,7 +600,7 @@ pub(crate) fn triangles_directed(
     });
     let num: Vec<u64> = num.into_iter().map(AtomicU64::into_inner).collect();
     if let Some(t) = t {
-        eprintln!(
+        engram_observe::log_debug!(
             "[algo-timing] lcc enumerate {:?} ({} morsels, width {})",
             t.elapsed(),
             morsels.len(),
@@ -682,6 +709,9 @@ pub(crate) fn triangles(
     exec.for_each(morsels.len(), &|m| {
         let mut cred: Vec<u64> = Vec::new();
         for v in morsels[m].clone() {
+            if every(v as u32) && cancel_requested() {
+                break;
+            }
             let ov = out(v as u32);
             cred.clear();
             cred.resize(ov.len(), 0);
@@ -776,6 +806,9 @@ pub(crate) fn label_propagation(
     // concatenated in order: the serial answer at every width.
     let morsels = vertex_morsels(n, exec);
     while iterations < max_iterations.min(super::MAX_ITERATIONS) {
+        if cancel_requested() {
+            break;
+        }
         iterations += 1;
         let slots: Vec<Mutex<Option<Vec<u64>>>> = morsels.iter().map(|_| Mutex::new(None)).collect();
         let current = &labels;
@@ -907,6 +940,9 @@ pub(crate) fn louvain(
         let mut moved = false;
         // ASCENDING VERTEX ORDER. This is the specification, not a choice.
         for v in 0..n as u32 {
+            if every(v) && cancel_requested() {
+                return (Vec::new(), 0.0, passes);
+            }
             let cv = comm[v as usize];
             let kv = k[v as usize];
             // Weight from `v` into each neighbouring community.
@@ -1038,6 +1074,11 @@ pub(crate) fn betweenness(g: &AlgoGraph, undirected: bool) -> Vec<f64> {
     let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
 
     for s in 0..n as u32 {
+        // One source's search at a time: this is the loop that runs for days
+        // on a graph its ceilings admit.
+        if cancel_requested() {
+            return score;
+        }
         for v in 0..n {
             sigma[v] = 0.0;
             dist[v] = -1;
@@ -1161,7 +1202,12 @@ fn dijkstra_avoiding(
     // log-factor difference is not what decides this.
     let mut queue: BTreeSet<(u64, u32)> = BTreeSet::new();
     queue.insert((0, src));
+    let mut settled = 0u32;
     while let Some(&(key, v)) = queue.iter().next() {
+        settled = settled.wrapping_add(1);
+        if every(settled) && cancel_requested() {
+            return None;
+        }
         queue.remove(&(key, v));
         if done[v as usize] {
             continue;
@@ -1251,6 +1297,9 @@ pub(crate) fn yen_k_shortest(g: &AlgoGraph, src: u32, dst: u32, k: usize) -> Vec
     while accepted.len() < k {
         let prev = accepted.last().expect("non-empty").clone();
         for i in 0..prev.nodes.len().saturating_sub(1) {
+            if cancel_requested() {
+                return accepted;
+            }
             let spur = prev.nodes[i];
             let root = &prev.nodes[..=i];
 
@@ -1357,6 +1406,9 @@ pub(crate) fn scc(g: &AlgoGraph, rev: &AlgoGraph) -> Vec<u64> {
     // content of "finish order".
     let mut stack: Vec<(u32, usize)> = Vec::new();
     for root in 0..n as u32 {
+        if every(root) && cancel_requested() {
+            return Vec::new();
+        }
         if seen[root as usize] {
             continue;
         }
@@ -1381,7 +1433,10 @@ pub(crate) fn scc(g: &AlgoGraph, rev: &AlgoGraph) -> Vec<u64> {
     // one strongly connected component.
     let mut comp = vec![u32::MAX; n];
     let mut root_of: Vec<u32> = Vec::new();
-    for &start in order.iter().rev() {
+    for (k, &start) in order.iter().rev().enumerate() {
+        if every(k as u32) && cancel_requested() {
+            return Vec::new();
+        }
         if comp[start as usize] != u32::MAX {
             continue;
         }
@@ -1444,6 +1499,9 @@ pub(crate) fn closeness(g: &AlgoGraph) -> Vec<f64> {
     let mut dist = vec![-1i64; n];
     let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
     for s in 0..n as u32 {
+        if cancel_requested() {
+            return out;
+        }
         for d in dist.iter_mut() {
             *d = -1;
         }

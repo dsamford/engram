@@ -1,0 +1,31 @@
+# coalesce answers its first argument that is not null and evaluates none
+# after it (ledger L-2642), under a gate of CypherFrontend's. The change takes
+# the call back to the registry, which is handed every argument evaluated.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-coalesce-evaluates-every-argument"
+gate = "D3"
+what = "coalesce evaluates every argument before it picks the first that is not null, so a later argument that raises refuses the expression"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+            if name == "coalesce" {
+                for a in args {
+'''
+new = '''
+            if name == "coalesce, every argument evaluated" {
+                for a in args {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "coalesce_stops_at_its_first_argument_that_is_not_null"
+fn = "the_findings_expression_answers_the_size_of_the_values_text"
+expect = "coalesce(size(toStringOrNull(5)), size(5))"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "coalesce_stops_at_its_first_argument_that_is_not_null_on_every_lane"
+fn = "the_findings_expression_answers_alike_on_every_lane"
+expect = "the per-member walk raised"

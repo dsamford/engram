@@ -20,20 +20,26 @@
 //! that this whole programme is about.
 
 use std::net::TcpListener;
+use std::sync::Arc;
 
-use engram_bolt::client::Client;
 use engram_cypher::Value;
 use engram_key::{Namespace, Realm};
+use engram_server::config::SecurityConfig;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
 
 const CLIENTS: usize = 4;
 const PER: usize = 40;
 
+/// A server with precision locking on or off, authentication off and the
+/// harness's TLS.
 fn start(precision: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
     std::thread::spawn(move || {
         let cfg = engram_server::ServerConfig {
+            security: Some(Arc::new(sec)),
             workers: 2,
             configure_graph: Some(std::sync::Arc::new(move |g: &engram_graph::Graph| {
                 g.set_precision_locking(precision);
@@ -51,7 +57,7 @@ fn start(precision: bool) -> String {
 
 fn connect(addr: &str) -> Client {
     for _ in 0..200 {
-        if let Ok(c) = Client::connect(addr) {
+        if let Ok(c) = engram_test_tls::connect(addr) {
             return c;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));

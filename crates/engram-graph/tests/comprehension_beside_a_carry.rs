@@ -54,14 +54,14 @@ const BESIDE: &str = "interp.comprehension beside a carry reads nothing of it";
 
 /// 2,000 classified emails with 3 KB bodies; every third mentions an
 /// Interest (excluded by the anti-join), every fifth a couple of Entities;
-/// `reinforceRevivals` runs 0..4.
+/// `chestnutHusk` runs 0..4.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let body: String = "b".repeat(3072);
     let mut interest = BTreeMap::new();
     interest.insert("id".to_string(), Value::Str("int-1".into()));
     let interest = g
-        .create_node(&["Interest".into()], &interest)
+        .create_node(&["Cobble".into()], &interest)
         .expect("interest");
     let mut ents = Vec::new();
     for k in 0..6i64 {
@@ -89,19 +89,19 @@ fn corpus() -> Graph {
             Value::Str(format!("2026-08-{:02}T{:02}:00:00Z", 1 + i % 28, i % 24)),
         );
         if i % 4 != 0 {
-            m.insert("reinforceRevivals".to_string(), Value::Int(i % 5));
+            m.insert("chestnutHusk".to_string(), Value::Int(i % 5));
         }
         m.insert("rawData".to_string(), Value::Str(body.clone()));
-        let n = g.create_node(&["UserDataNode".into()], &m).expect("email");
+        let n = g.create_node(&["Alder".into()], &m).expect("email");
         if i % 3 == 0 {
-            g.create_rel(n, "MENTIONS_INTEREST", interest, &BTreeMap::new())
+            g.create_rel(n, "GROWS_NEAR", interest, &BTreeMap::new())
                 .expect("mi");
         }
         if i % 5 == 0 {
             for k in 0..2 {
                 g.create_rel(
                     n,
-                    "MENTIONS",
+                    "DRIFTS_TO",
                     ents[((i / 5 + k) % 6) as usize],
                     &BTreeMap::new(),
                 )
@@ -112,13 +112,13 @@ fn corpus() -> Graph {
     g
 }
 
-const PICK: &str = "MATCH (n:UserDataNode) \
+const PICK: &str = "MATCH (n:Alder) \
     WHERE n.nodeType = 'email' AND n.classified = true \
-      AND NOT EXISTS { MATCH (n)-[:MENTIONS_INTEREST]->(:Interest) } \
-      AND coalesce(n.reinforceRevivals, 0) < $maxRevivals \
-    WITH n ORDER BY coalesce(n.reinforceRevivals, 0) ASC, n.createdAt DESC \
+      AND NOT EXISTS { MATCH (n)-[:GROWS_NEAR]->(:Cobble) } \
+      AND coalesce(n.chestnutHusk, 0) < $maxRevivals \
+    WITH n ORDER BY coalesce(n.chestnutHusk, 0) ASC, n.createdAt DESC \
     LIMIT toInteger($n) \
-    OPTIONAL MATCH (n)-[:MENTIONS]->(ent:Entity) \
+    OPTIONAL MATCH (n)-[:DRIFTS_TO]->(ent:Entity) \
     WITH n, [x IN collect({ name: ent.name, type: ent.type }) WHERE x.name IS NOT NULL] AS entities \
     RETURN n.nodeId AS nodeId, n.userId AS userId, n.subject AS subject, entities";
 
@@ -146,29 +146,33 @@ fn the_revival_pick_binds_its_carry_lean() {
     );
 }
 
-/// A comprehension that DOES read the carry keeps the full demand, and a
-/// bare use through it agrees with the full-demand answer.
+/// A use of the carry whole (`keys(n)`) beside a comprehension that reads
+/// it by property keeps the full demand, and agrees with the full-demand
+/// answer. The comprehension alone would not: it reads `n.subject`, a
+/// property read like any other (ledger L-2293; held by its own file,
+/// a_comprehension_over_a_carried_node_reads_the_properties_it_names.rs).
 #[test]
-fn a_comprehension_that_reads_the_carry_is_still_a_whole_use() {
+fn a_whole_use_beside_a_comprehension_that_reads_the_carry_keeps_the_full_demand() {
     let g = corpus();
-    let src = "MATCH (n:UserDataNode) WHERE n.nodeType = 'email' AND n.classified = true \
-        AND coalesce(n.reinforceRevivals, 0) < $maxRevivals \
+    let src = "MATCH (n:Alder) WHERE n.nodeType = 'email' AND n.classified = true \
+        AND coalesce(n.chestnutHusk, 0) < $maxRevivals \
         WITH n ORDER BY n.createdAt DESC LIMIT 3 \
-        OPTIONAL MATCH (n)-[:MENTIONS]->(ent:Entity) \
+        OPTIONAL MATCH (n)-[:DRIFTS_TO]->(ent:Entity) \
         WITH n, [x IN collect(ent.name) WHERE x <> n.subject] AS names \
         RETURN n.nodeId AS nodeId, size(keys(n)) AS width, names ORDER BY nodeId";
     let want = full_demand(&g, src);
     assert_eq!(want.len(), 3);
     let (got, c) = traced(&g, src);
     assert_eq!(got, want);
-    // The comprehension reads `n.subject`, so `n` is a whole-entity carry:
-    // the survivors reach it decoded in FULL — on the general path every
-    // candidate was (as before), and with fix 57 the columnar stage pages
-    // the carry and hydrates the three survivors in full before the
-    // comprehension runs. Never lean.
+    // The RETURN reads `keys(n)`, so `n` is a whole-entity carry: the
+    // survivors reach it decoded in FULL — on the general path every
+    // candidate was, and with fix 57 the columnar stage pages the carry
+    // and hydrates the three survivors in full before the comprehension
+    // runs. Never lean; and the comprehension, which reads `n`, is not
+    // counted as one beside the carry.
     assert!(
         count_of(&c, FULL) >= 3,
-        "a comprehension that reads the carry sees it in full: {c:?}"
+        "a carry its RETURN reads whole is seen in full: {c:?}"
     );
     assert_eq!(count_of(&c, BESIDE), 0, "never bound lean: {c:?}");
 }
@@ -179,19 +183,19 @@ fn a_comprehension_that_reads_the_carry_is_still_a_whole_use() {
 fn reduce_predicate_and_map_projection_beside_a_carry() {
     let g = corpus();
     for src in [
-        "MATCH (n:UserDataNode) WHERE n.nodeType = 'email' AND n.classified = true \
+        "MATCH (n:Alder) WHERE n.nodeType = 'email' AND n.classified = true \
          WITH n ORDER BY n.createdAt DESC LIMIT 2 \
-         OPTIONAL MATCH (n)-[:MENTIONS]->(ent:Entity) \
+         OPTIONAL MATCH (n)-[:DRIFTS_TO]->(ent:Entity) \
          WITH n, reduce(s = '', x IN collect(ent.name) | s + x) AS joined \
          RETURN n.nodeId AS nodeId, joined ORDER BY nodeId",
-        "MATCH (n:UserDataNode) WHERE n.nodeType = 'email' AND n.classified = true \
+        "MATCH (n:Alder) WHERE n.nodeType = 'email' AND n.classified = true \
          WITH n ORDER BY n.createdAt DESC LIMIT 2 \
-         OPTIONAL MATCH (n)-[:MENTIONS]->(ent:Entity) \
+         OPTIONAL MATCH (n)-[:DRIFTS_TO]->(ent:Entity) \
          WITH n, any(x IN collect(ent.type) WHERE x = 'org') AS hasOrg \
          RETURN n.nodeId AS nodeId, hasOrg ORDER BY nodeId",
-        "MATCH (n:UserDataNode) WHERE n.nodeType = 'email' AND n.classified = true \
+        "MATCH (n:Alder) WHERE n.nodeType = 'email' AND n.classified = true \
          WITH n ORDER BY n.createdAt DESC LIMIT 2 \
-         OPTIONAL MATCH (n)-[:MENTIONS]->(ent:Entity) \
+         OPTIONAL MATCH (n)-[:DRIFTS_TO]->(ent:Entity) \
          WITH n, collect(ent { .name, .type }) AS ents \
          RETURN n.nodeId AS nodeId, size(ents) AS k ORDER BY nodeId",
     ] {

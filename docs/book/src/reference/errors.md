@@ -1,159 +1,164 @@
 # Errors
 
-Engram maps its internal error types onto Neo4j's status-code vocabulary, so
-driver error handling works unchanged.
+Every failure Engram sends a client has a status code from Neo4j's vocabulary, so your driver's error handling
+works unchanged. Look a code up here to learn what it means, whether to retry and what to do.
 
-## What a client sees
+| page | answers |
+|---|---|
+| this page | What does this code mean, and should I retry? |
+| [When each error happens](./errors-conditions.md) | Exactly which situation produces which code? |
+| [Wire refusals and process exits](./errors-process.md) | Why did the connection close without an answer? Why did the server not start, or stop? |
+| [Error types in the source](./errors-types.md) | Which Rust error is behind a message, and how does it map to a code? |
+| [Library error codes](./library-errors.md) | What does a number such as 2002 mean in the Rust or C library? |
 
-A failure arrives as a Bolt `FAILURE` message carrying a map:
+## Should I retry?
+
+```mermaid
+flowchart TD
+    A[A statement failed] --> B{Class in the code?}
+    B -- TransientError --> C{"Transaction.Terminated?"}
+    C -- yes --> D[The server is closing. Reconnect later]
+    C -- no --> E[Run the whole transaction again, after retry_after_ms if given]
+    B -- ClientError --> F[Change the request or the setup first]
+    B -- DatabaseError --> G[Do not retry blindly. Check the server log]
+```
+
+The class is the second part of the code. The diagram shows how to act on it.
+
+- Retry the **whole transaction**, not the one statement. A driver's managed transaction
+  (`execute_write` and its equivalents) does this for you.
+- `retry_after_ms`, when present, is how long to wait first.
+- A retry is safe after a transient code. Once any of a statement's writes has taken effect, Engram answers
+  `Neo.ClientError.Statement.ExecutionFailed` instead, and the message says what took effect.
+- A `ClientError` from `CALL { … } IN TRANSACTIONS` leaves the batches before it committed.
+
+### Did my write commit?
+
+For a statement on its own, the answer says so:
+
+| answer | what is committed |
+|---|---|
+| `Neo.TransientError.*`, except `Transaction.Terminated` | nothing. Send it again |
+| `Neo.TransientError.Transaction.Terminated` | the server is shutting down. A `CALL { … } IN TRANSACTIONS` keeps the batches it committed. Drivers do not retry this |
+| `Neo.ClientError.Statement.ExecutionFailed`, with a message that begins `the statement was refused once it had taken effect:` | **the statement.** Sent again, it writes again |
+| any other refusal of a `CALL { … } IN TRANSACTIONS` | the batches before the one that failed |
+| `Neo.DatabaseError.General.UnknownError` | not known. Check |
+| the connection closed with no answer | not known. Send it again only if running it twice does no harm, such as a `MERGE` on a key. A managed transaction does send it again |
+
+## Every status code
+
+### Transient: retry
+
+| code | meaning | what to do |
+|---|---|---|
+| `Neo.TransientError.Transaction.Outdated` | another commit changed what this one relied on. Nothing was published | run the transaction again |
+| `Neo.TransientError.Transaction.MaximumTransactionLimitReached` | the graph already holds 16 views of its past, for transactions, pins and point-in-time reads | retry when one has ended. Release [pins](./procedures-snapshots.md#pins) you no longer need |
+| `Neo.TransientError.Transaction.Terminated` | the server closed before the statement finished. Drivers do not retry this one | reconnect when the server is back |
+| `Neo.TransientError.General.MemoryPoolOutOfMemoryError` | the server is short of memory, or results you have not read take all the room allowed | read or discard open results, then retry. If it persists, see [Tuning](tuning-memory.md#statements-are-refused-for-memory) |
+| `Neo.TransientError.General.RateLimitExceeded` | a limit on statements or rows was reached, for you or your tenant | wait `retry_after_ms`. See [`[limits]`](configuration-limits.md#limits) |
+| `Neo.TransientError.General.ConnectionLimitExceeded` | too many connections, for the server, your identity or your tenant | close idle connections or use a smaller pool |
+| `Neo.TransientError.General.DatabaseUnavailable` | an encryption key cannot be reached now. Nothing was decided | retry. The operator finds the cause in the server log under the reference in the message |
+| `Neo.TransientError.General.AuditUnavailable` | the audit trail cannot take the record | retry. The operator must check the audit trail's disk |
+| `Neo.TransientError.General.ProviderUnavailable` | an embedding provider did not answer | retry later, or fall back to full-text search |
+| `Neo.TransientError.Security.AuthProviderFailed` | the identity provider that must vouch for your token is not answering | retry after `retry_after_ms` |
+| `Neo.TransientError.Request.NoThreadsAvailable` | too many logins are waiting to be verified, or a verification failed | retry after `retry_after_ms` |
+
+### Client: the statement
+
+| code | meaning | what to do |
+|---|---|---|
+| `Neo.ClientError.Statement.SyntaxError` | the statement does not parse, or a planner hint names a label its variable does not have | fix the text. The message gives a byte offset |
+| `Neo.ClientError.Statement.SemanticError` | it parses but cannot run as written. This includes the row budget and most procedure refusals | change the statement. For the row budget, return or materialise less |
+| `Neo.ClientError.Statement.NotSupported` | a construct or procedure Engram does not have | see [Cypher support](../using/cypher-support-gaps.md#what-is-missing) |
+| `Neo.ClientError.Statement.ArgumentError` | a bad argument or a failed evaluation: a wrong operand type, a division by zero, a date out of range | fix the value |
+| `Neo.ClientError.Statement.ParameterMissing` | the statement names parameters you did not send. The message lists them | send them |
+| `Neo.ClientError.Statement.TypeError` | a node, relationship, path or unsupported structure was sent as a parameter | send its `elementId` |
+| `Neo.ClientError.Statement.AccessMode` | a write in a transaction or statement opened for reading | open it for writing |
+| `Neo.ClientError.Statement.InvalidUsage` | `PULL` or `DISCARD` with no open result, or an unknown `qid` | a driver error |
+| `Neo.ClientError.Statement.ExecutionFailed` | the graph refused it, such as deleting a node that still has relationships. Also a failure after some of its writes took effect | read the message. Check the data before you run it again |
+| `Neo.ClientError.Request.Invalid` | a malformed request, such as an unknown `mode` or a bad `n` | a driver or client error |
+
+### Client: the schema
+
+| code | meaning | what to do |
+|---|---|---|
+| `Neo.ClientError.Schema.ConstraintValidationFailed` | a write would break a constraint | change the data. The message names the label and properties |
+| `Neo.ClientError.Schema.ConstraintCreationFailed` | existing data breaks the constraint you are creating | clean the data, then create it |
+| `Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists` | the same rule exists | nothing, or use `IF NOT EXISTS` |
+| `Neo.ClientError.Schema.ConstraintAlreadyExists` | a constraint already covers this | drop it first, or keep it |
+| `Neo.ClientError.Schema.IndexAlreadyExists` | an index already covers this | drop it first, or keep it |
+| `Neo.ClientError.Schema.ConstraintWithNameAlreadyExists` | a constraint has that name | choose another name |
+| `Neo.ClientError.Schema.IndexWithNameAlreadyExists` | an index has that name | choose another name |
+| `Neo.ClientError.Schema.IndexNotFound` | a planner hint names an index the graph does not have, or you may not see | create the index or remove the hint |
+
+[When a rule or its name already exists](../using/schema-statements.md#when-a-rule-or-its-name-already-exists) explains the
+five "already exists" codes.
+
+### Client: transactions
+
+| code | meaning | what to do |
+|---|---|---|
+| `Neo.ClientError.Transaction.TransactionTimedOut` | the statement ran past the server's timeout | make it cheaper, or raise `statement_timeout_seconds` |
+| `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` | it ran past the `tx_timeout` your client set | raise your timeout |
+| `Neo.ClientError.Transaction.Terminated` | your client sent `RESET` or disconnected, or the read timeout closed the connection | nothing, if you meant it |
+| `Neo.ClientError.Transaction.TransactionStartFailed` | a transaction is already open, or the point you asked to read is no longer held | end the first one, or take a newer bookmark |
+| `Neo.ClientError.Transaction.TransactionCommitFailed` | the commit failed. Nothing was published | read the message |
+| `Neo.ClientError.Transaction.InvalidBookmark` | a bookmark this server did not issue for this graph | drop it |
+| `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` | an administrative statement in a transaction, or schema and data changes mixed in one | run them separately |
+| `Engram.ClientError.Follower.AlreadyApplied` | this [follower replay](./procedures-operations.md#follower-replays) was applied before. Nothing ran | go to the next one |
+
+### Client: security
+
+| code | meaning | what to do |
+|---|---|---|
+| `Neo.ClientError.Security.Unauthorized` | the login failed, or your session was revoked | log in again, with a valid credential |
+| `Neo.ClientError.Security.TokenExpired` | the credential expired | get a new one and log in again |
+| `Neo.ClientError.Security.AuthenticationRateLimit` | too many failed logins | wait. There is no `retry_after_ms`, so a guesser learns nothing |
+| `Neo.ClientError.Security.Forbidden` | you are logged in and may not do this | ask for the [grant](../using/administration.md) the message names |
+| `Neo.ClientError.Database.DatabaseNotFound` | the graph or database named is not served to you. One message covers every reason | check the realm, the namespace and the `db` name, which must be `neo4j` |
+
+### Database
+
+| code | meaning | what to do |
+|---|---|---|
+| `Neo.DatabaseError.General.UnknownError` | a statement ended in an internal error, or an administrative statement could not be carried out | check whether your write took effect before running it again. Report it with the server log |
+| `Neo.DatabaseError.Statement.ExecutionFailed` | the statement reached data outside its namespaces, or an internal marker leaked. Nothing was returned | report it |
+| `Neo.DatabaseError.Transaction.TransactionCommitFailed` | the store could not publish the commit, for example because the log could not be written | check the server's disk and log |
+| `Neo.DatabaseError.Transaction.TransactionStartFailed` | a point-in-time view could not be opened | check the server log |
+| `Neo.DatabaseError.Schema.ConstraintCreationFailed` | at `COMMIT`, a constraint the transaction created does not fit the data. Nothing was published | clean the data, then create it |
+
+These 46 `Neo` codes and one `Engram` code are all the server sends. `engram_bolt_failures_by_code_total` counts
+failures by code (see [Observability](./observability.md)).
+
+## What a client receives
+
+A failure is a Bolt `FAILURE` message holding a map:
 
 ```json
 {
-  "code": "Neo.ClientError.Statement.SemanticError",
-  "message": "row budget exceeded: the statement materialised more than 100 …",
-  "gql_status": "50N42",
-  "description": "error: general processing exception - unexpected error",
-  "neo4j_code": "Neo.ClientError.Statement.SemanticError",
-  "diagnostic_record": { "CURRENT_SCHEMA": "/", "OPERATION": "", … }
+  "code": "Neo.ClientError.Statement.SyntaxError",
+  "message": "…",
+  "neo4j_code": "Neo.ClientError.Statement.SyntaxError",
+  "gql_status": "42001",
+  "description": "error: syntax error or access rule violation - invalid syntax",
+  "diagnostic_record": { "CURRENT_SCHEMA": "/", "OPERATION": "", "OPERATION_CODE": "0", "_classification": "CLIENT_ERROR" }
 }
 ```
 
-`gql_status`, `description`, `neo4j_code` and `diagnostic_record` are present
-from **Bolt 5.7** onward. Classification derives from the code's second
-segment, so `Neo.ClientError.*` is a client error and `Neo.DatabaseError.*` is
-not.
-
-## Status codes
-
-### Statement execution
-
-| condition | code |
+| key | when |
 |---|---|
-| parse failure | `Neo.ClientError.Statement.SyntaxError` |
-| an unsupported construct | `Neo.ClientError.Statement.NotSupported` |
-| a semantic error, **including the row budget and the memory ceiling** | `Neo.ClientError.Statement.SemanticError` |
-| a bad argument or evaluation failure | `Neo.ClientError.Statement.ArgumentError` |
-| a graph-level failure, **including constraint violations** | `Neo.ClientError.Statement.ExecutionFailed` |
-| an internal saturation marker leaking | `Neo.DatabaseError.Statement.ExecutionFailed` |
+| `code`, `message` | always |
+| `retry_after_ms` | when the server can say how long to wait |
+| `neo4j_code`, `gql_status`, `description`, `diagnostic_record` | from Bolt 5.7 |
 
-That last row is the only `DatabaseError` the statement path produces. The
-saturation marker is stage-internal control flow, and one reaching a client is
-an engine bug reported as such.
+`gql_status` is `42001` for a syntax error and `50N42` for everything else. After a failure, the session ignores
+messages until the driver sends `RESET`. See [Bolt](./bolt.md#session-states).
 
-Two classifications worth noting because they are not obvious:
+## In the source
 
-- **The row budget is a `SemanticError`**, not a database error. The statement
-  asked for more than the server will build, and rewriting it is the fix. A
-  refusal at the memory ceiling (`memory ceiling reached`) carries the same
-  code, although there the statement is usually not at fault: it queued for
-  memory and none came back, and the server is still serving.
-- **A constraint violation is `ExecutionFailed`**, and the message names the
-  label, property and the node that already holds the value.
-
-### Transactions
-
-| condition | code |
+| What | Where |
 |---|---|
-| the transaction could not start | `Neo.ClientError.Transaction.TransactionStartFailed` |
-| the commit failed | `Neo.ClientError.Transaction.TransactionCommitFailed` |
-
-### Streams
-
-| condition | code |
-|---|---|
-| `PULL`/`DISCARD` with no open stream | `Neo.ClientError.Statement.InvalidUsage` |
-| `PULL`/`DISCARD` naming an unknown `qid` | `Neo.ClientError.Statement.InvalidUsage` |
-
-## Internal error types
-
-Useful if you are embedding Engram as a library, or reading a message and
-wondering where it came from.
-
-### `engram-graph`
-
-| type | variants |
-|---|---|
-| `RunError` | `Eval`, `Graph`, `Unsupported`, `Semantic`, `Saturated` (internal — must never surface) |
-| `GraphError` | `Corrupt`, `BadPropertyValue`, `Store`, `Missing`, `StillConnected`, `SchemaConflict`, `ConstraintViolation`, `Txn`, `TxnConflict` |
-
-`StillConnected` is the one behind "cannot delete a node that still has
-relationships" — use `DETACH DELETE`.
-
-### `engram-store`
-
-| type | variants |
-|---|---|
-| `StoreError` | `ProtectedKindPlaintext`, `InvalidKind`, `Durability`, `CasMismatch`, `Conflict` |
-| `RecoverError` | `BrokenChain{seq}`, `SequenceGap{expected,found}`, `MalformedPayload{seq}` |
-| `OpenWalError` | `Io`, `Format`, `Recover` |
-| `LockError` | `Held{path,holder}`, `Io` |
-| `AdjacencyError` | `ContentionExhausted`, `CorruptChunk`, `Store` |
-| `SstError` | `Truncated`, `BadMagic`, `UnsupportedVersion`, `HashMismatch`, `Corrupt` |
-
-`AdjacencyError::Store` is how a store refusal reaches an adjacency caller;
-the other two are the adjacency layer's own.
-
-Three of these carry design decisions:
-
-- **`ProtectedKindPlaintext` has no override.** The storage layer refuses a
-  plaintext write to a protected KIND unconditionally, including KINDs this
-  build has never heard of, because the check is a range check rather than a
-  list. There is no flag and no privileged caller.
-- **`Durability` means the write was unwound**, not that it half-happened. If
-  the `fsync` failed, nothing was acknowledged.
-- **`CasMismatch` carries what was actually current**, so a retry loop does not
-  need a second read.
-
-### Recovery
-
-`RecoverError`'s three variants are three different facts: a chain that does
-not verify, an entry that is missing, and a payload that does not decode.
-Recovery refuses at the named sequence rather than continuing, because
-continuing past damage is how a database quietly serves a fork.
-
-### `engram-cypher`, `engram-bolt`
-
-`ParseError`, `LexError`, `EvalError`; `WireError`, `PackError`.
-
-### The seam crates
-
-`TierError` (object storage) is worth one note even though it is not on the
-serving path: its default for anything unrecognised is **`Unavailable`, never
-`NotFound`** — because the fatal direction is a network hiccup reading as "the
-object does not exist".
-
-## Failures that are not errors
-
-Some conditions take the process down instead, deliberately:
-
-| condition | behaviour | why |
-|---|---|---|
-| the requested data or paged directory cannot be opened | **panic** | starting empty over a directory that was asked for would look like an empty database rather than a failed open — that is how a restore gets overwritten |
-| an `fsync` fails during group commit | **abort** | replies for that batch are unsent and unacknowledged; continuing would acknowledge writes that are not durable |
-| the data directory is locked | exit 1, naming the pid | two writers on one WAL leave an unverifiable chain |
-| `--data-dir` with `--paged-dir` | exit 1 | one store, two on-disk layouts — the durability model is the same either way |
-| `--data-dir` naming a paged directory (one holding `seg-*.seg` files) | exit 1 | resident mode reads only `engram.wal`, so it would ignore every segment and serve an empty or partial database without an error |
-| `--bulk-ingest` with `--data-dir` | exit 1 | durability by re-ingest versus by replay |
-
-The `--data-dir` with `--paged-dir` refusal is not a durability one, though it
-reads like one. Since `--paged-dir` gained its WAL the two modes have the same
-durability model and differ only in on-disk layout — the binary's usage text
-says so, "two layouts, one durability". A store has one backing layout, and
-cannot be both a resident WAL directory and a paged segment directory at once.
-The row after it is the same point made about a directory rather than a pair
-of flags. All three argument refusals happen before the directory is locked or
-the port is bound, so a refused start leaves no stale lock behind. The
-`--bulk-ingest` row is a different case and its reason still holds:
-bulk writes go through `put_unlogged` and never reach the log, so a WAL
-directory served in bulk mode would replay to a partial database.
-
-A panic **inside a session** is different: it is caught, the session is
-dropped, and the worker survives. Before that, one bad statement killed a
-worker and silently stranded every connection pinned to it.
-
-## Next
-
-- [Cypher support](../using/cypher-support.md) — what is refused, with the
-  messages.
-- [Durability and recovery](../using/durability.md) — what recovery refuses.
-- [Bolt and PackStream](./bolt.md) — where the failure map is built.
+| every code the server sends | [`crates/engram-bolt/src/server.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/server.rs): `FAILURE_CODES` |
+| the code of a statement's error, and of a commit's | same file: `statement_failure_code`, `commit_failure`, `schema_commit_failure` |
+| the failure map | same file: `failure_meta`, `gql_of` |
+| tests | [`every_statement_error_a_client_can_provoke_is_sent_with_its_code.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/tests/every_statement_error_a_client_can_provoke_is_sent_with_its_code.rs) |

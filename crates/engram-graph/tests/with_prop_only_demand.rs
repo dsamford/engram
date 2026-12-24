@@ -2,9 +2,9 @@
 //! A bare `WITH s` whose every LATER mention is a property read demands only
 //! those properties — not the full node.
 //!
-//! The production story tracker (`MATCH … WITH s, count(DISTINCT e) AS n WHERE
-//! n >= 1 ORDER BY n DESC LIMIT 5 RETURN s.storyId, s.title`) paid a FULL
-//! `NewsStory` decode per grouped row — every property, summaries included —
+//! A production read (`MATCH … WITH s, count(DISTINCT e) AS n WHERE
+//! n >= 1 ORDER BY n DESC LIMIT 5 RETURN s.chestnutBark, s.title`) paid a FULL
+//! `Brook` decode per grouped row — every property, summaries included —
 //! because the WITH carried `s` bare and the demand analysis treated a bare
 //! use as whole-entity. The clauses after the WITH read two properties. The
 //! demand is now those two (plus whatever the stage itself reads), and the
@@ -130,7 +130,7 @@ fn the_story_shape_reads_two_properties_and_decodes_no_node_in_full() {
 /// its id — so the WITH still narrows to the properties read after it, and
 /// the expansion, the aggregate and the projection answer exactly as the
 /// full-node form does. This is the production email listing: `WITH n
-/// ORDER BY … SKIP … LIMIT … OPTIONAL MATCH (n)-[:HAS_ASK]->(a:EmailAsk) …
+/// ORDER BY … SKIP … LIMIT … OPTIONAL MATCH (n)-[:SPROUTS_FROM]->(a:Saffron) …
 /// RETURN n.nodeId, coalesce(n.sentAt, n.createdAt), …`.
 #[test]
 fn an_optional_match_endpoint_after_the_with_is_an_identity_use() {

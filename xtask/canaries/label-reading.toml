@@ -1,0 +1,114 @@
+# The working set's rebuild reads a label once for all the columns named of it
+# (ledger L-2701), under a gate of GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2701-a-label-is-read-again-for-each-of-its-columns"
+gate = "D3"
+what = "the rebuild reads a label's every record again for each column named of it, so a label of ten columns is read ten times"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                        && (one_at_a_time || with > room as u64 || build_budget::short_of(with, 0).is_some())
+'''
+new = '''
+                        && (one_at_a_time || with > 0 || build_budget::short_of(with, 0).is_some())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "label_reading_tests::one_reading_of_a_label_leaves_the_columns_a_reading_for_each_leaves"
+expect = "were read more than once for its columns"
+
+[[canary]]
+name = "d3-l2701-a-column-past-the-room-is-gathered-to-its-end"
+gate = "D3"
+what = "a column that grows past the room the others leave is held to the end of the label's reading"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                if together.saturating_add(*bytes) > room {
+'''
+new = '''
+                if together.saturating_add(*bytes) > room.saturating_mul(1_000) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "label_reading_tests::a_labels_columns_past_the_room_are_left_out_or_given_up_and_the_others_kept"
+expect = "was gathered to its end"
+
+[[canary]]
+name = "d3-l2701-a-stop-is-not-looked-at-between-a-labels-parts"
+gate = "D3"
+what = "a server that stops waits out the reading of a whole label"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if stopping() {
+                return Some(came);
+'''
+new = '''
+            if stopping() && part.is_empty() {
+                return Some(came);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "label_reading_tests::a_stop_between_a_labels_parts_ends_the_reading_and_keeps_nothing"
+expect = "a stop left a column kept"
+
+[[canary]]
+name = "d3-l2701-only-the-first-column-of-a-reading-is-named"
+gate = "D3"
+what = "a statement that wants a column the warm is reading beside another gathers it whole a second time and keeps it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                gathering.of(keys);
+'''
+new = '''
+                gathering.of(keys.into_iter().take(1).collect());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_the_warm_gathers_answers_as_the_rows_beside_its_statements"
+fn = "a_statement_wanting_the_second_of_the_columns_the_warm_is_reading_reads_the_rows"
+expect = "gathered the column a second time"
+
+[[canary]]
+name = "d3-l2708-the-warm-reads-a-label-in-no-turn"
+gate = "D3"
+what = "each statement that wants a column the warm is reading reads the label's rows beside it, as many at once as there are workers"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                let turn = self.gathers_in_turn.get().then(|| gather_gate::take(self.graph_id, &keys));
+'''
+new = '''
+                let turn = self.gathers_in_turn.get().then(|| gather_gate::take(self.graph_id, &keys[..0]));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_statement_that_wants_a_column_the_warm_reads_waits_for_it"
+expect = "beside the warm that reads them"
+
+[[canary]]
+name = "d3-l2708-a-crowd-tired-of-the-warm-gathers-each-for-itself"
+gate = "D3"
+what = "each statement that waited for the warm as long as it may gathers the column itself, and a crowd reads the label as many times at once"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+            let statements = g.running.iter().find(|r| !r.warm && shared(r)).map(|r| r.turn);
+'''
+new = '''
+            let statements = g.running.iter().find(|r| !r.warm && shared(r) && !warm.over).map(|r| r.turn);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_crowd_that_waited_for_the_warm_long_enough_gathers_its_column_once"
+expect = "read the label other than once more"

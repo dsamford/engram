@@ -1,0 +1,36 @@
+# The `sometimes!` events no Subsystem's Registration declares yet.
+#
+# A `sometimes!` event is a state the code says it reaches. Declared in its
+# Subsystem's register (`.sometimes("…")`), it is held to the simulation's
+# coverage floor: the sweep (crates/engram-sim) must reach it at least once
+# or fail. Declared nowhere, nothing asks that it is ever reached, and nothing
+# says it is missing. R1's security events, the BEGIN asOf gate's and M24's
+# went unregistered that way until a scan found 83 at once.
+#
+# So every literal `sometimes!("…")` in crates/*/src is declared by a
+# Registration of its own crate's Subsystem, or is here, with the ledger unit
+# that owes its declaration and why it is not declared now. Two gates read
+# this file:
+#
+#   cargo xtask d3      fails on an event declared nowhere and not here, on a
+#                       line here whose event is declared now or fired
+#                       nowhere, on a line whose owner names no ledger unit,
+#                       and on a line that is not well formed
+#   engram-sim's        every_sometimes_event_a_swept_crate_fires_is_declared_or_owed
+#   sweep tests         fails on an event a swept crate fires that the sweep's
+#                       Registrations do not declare and this file does not
+#                       owe, and holds this file to exactly the events it
+#                       pins (OWED): a debt paid comes off both, and a new
+#                       event is declared, never pinned
+#
+# Format, one per line:
+#   "<event, exactly as fired>"  <who owes it>: <why it is not declared now>
+#
+# <who owes it> names the remediation ledger's unit that pays the debt,
+# `L-<n>`, or the package that carries it, `P-<id>`, as a word of its own,
+# with whoever works it beside it if that helps: a debt no unit carries is
+# one nobody is scheduled to pay.
+
+"store.a seal landed inside a span copy-out"  L-1524 (the throughput session): fires only when a seal lands on another thread between a span read's copy of the tail and its check of the sealed set; the sweep runs one thread. Paying it needs a race hook in engram-store at that point, behind a test-only feature as engram-graph's race-hooks-for-test is
+"store.compaction carried over a segment sealed meanwhile"  L-1524 (the throughput session): fires only when a seal lands on another thread while a compaction merges; the sweep runs one thread. Paying it needs a race hook in engram-store between the merge and its swap, behind a test-only feature as engram-graph's race-hooks-for-test is
+"graph.membership folded by a reader past the cap"  L-1525 (the throughput session): the cap is READER_FOLD_FACTOR times MEMBERS_FOLD_AT, both constants, so a reader reaches it only after 65,537 changes to one label; that arm cost the sweep 0.8 s a seed. Paying it needs a per-graph membership fold threshold, as Graph::set_range_fold_at is for the range index; the throughput test past_the_cap_a_reader_folds_once holds the fold meanwhile

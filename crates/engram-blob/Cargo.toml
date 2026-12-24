@@ -15,6 +15,9 @@ blake3 = "1"
 
 [dev-dependencies]
 engram-runtime.workspace = true
+# The sealers a test makes outside the key ring (remediation plan L6): its
+# own keys, sealed and opened with no ring around them. Never a serving build's.
+engram-crypto = { workspace = true, features = ["sealers-for-test"] }
 
 [lints]
 workspace = true

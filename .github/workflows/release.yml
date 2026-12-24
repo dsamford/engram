@@ -1,0 +1,185 @@
+name: release
+
+# A release's evidence (security milestone §10): the server binary, a
+# CycloneDX SBOM of every crate compiled into it, a Sigstore signature over
+# each, and a build-provenance attestation of each. The signing is KEYLESS —
+# Sigstore certifies this workflow's own OIDC identity for the moment of
+# signing — so there is no signing key to keep, lose or leak, and the
+# certificate names the repository, the workflow and the tag that built the
+# asset. A customer verifies what they run without trusting the channel it
+# arrived through: `cosign verify-blob` for the signature and the GitHub CLI
+# for the attestation, each against that exact identity, typed from the
+# book's "Verifying a release" with the repository and tag they already know.
+#
+# Before publishing anything, the job runs those same commands on every asset,
+# so a release whose evidence does not verify never ships. It publishes no
+# verification script: a file beside the assets arrives by the same route as
+# they do, so whoever could replace an asset could replace it too.
+#
+# Every action below is pinned to a commit hash (`cargo xtask pinned-actions`,
+# which `cargo xtask all` runs as this job's first gate). This job holds the
+# signing identity, so a tag some action's owner moved would decide what runs
+# with it.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-gnu
+
+jobs:
+  release:
+    name: build, SBOM, sign, verify, publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      # attach the assets to the release
+      contents: write
+      # the OIDC token Sigstore certifies — the whole of the signing identity
+      id-token: write
+      # store each asset's build-provenance attestation with GitHub
+      attestations: write
+    steps:
+      # The job's token stays out of the clone: the job publishes with `gh`
+      # and GH_TOKEN, never with git, and no step before that needs it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      # NO build cache in this job. A cache is written by other runs — any job
+      # on the default branch saves one that a tag's run restores — so
+      # restoring it would let whatever wrote it choose what this job compiles,
+      # in the one job that holds the signing identity. The release build
+      # starts from a clean checkout and pays for the whole build to do so.
+      #
+      # The tree being released passes the gates it claims, here and not
+      # only on the push that preceded the tag.
+      #
+      # `c-deps` reads EXTRACTED package sources, and nothing has been built
+      # when it runs, so on a fresh runner it finds none and reports every
+      # third-party package UNRESOLVED (the `gates` job in ci.yml says the
+      # same). `cargo vendor` extracts the whole lock file, for every target,
+      # from crates.io against Cargo.lock's checksums: no cache is restored.
+      - name: Vendor every locked package for the c-deps gate
+        run: cargo vendor --locked --versioned-dirs --quiet "${RUNNER_TEMP}/vendor"
+      - run: cargo xtask all
+        env:
+          ENGRAM_CDEPS_SRC_DIRS: ${{ runner.temp }}/vendor
+      - name: Build
+        run: cargo build --release --locked -p engram-server
+      - name: Package
+        run: |
+          mkdir -p dist
+          tar -czf "dist/engram-server-$TARGET.tar.gz" \
+            -C target/release engram-server \
+            -C "$GITHUB_WORKSPACE" LICENSE NOTICE
+      # The SBOM of the binary shipped: the server's dependency tree for the
+      # target it is built for, dev-dependencies excluded. cargo-cyclonedx
+      # writes one file beside every workspace member's manifest; the
+      # server's is the one published (checked locally: 196 components, each
+      # with its licence).
+      #
+      # The generator is pinned to one version and built from its own lock
+      # file, so every release's SBOM comes from the same program rather than
+      # whatever crates.io serves that day. Dependabot does not see a `cargo
+      # install`: move this version by hand, and read the SBOM it writes.
+      - name: SBOM (CycloneDX)
+        run: |
+          cargo install cargo-cyclonedx --locked --version 0.5.9
+          cargo cyclonedx --manifest-path crates/engram-server/Cargo.toml \
+            --format json --spec-version 1.5 --target "$TARGET" \
+            --override-filename engram-server.cdx
+          mv crates/engram-server/engram-server.cdx.json dist/
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      - name: Sign, keylessly
+        run: |
+          for f in dist/*; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+      # The customer's command, run on every asset where a customer would run
+      # it, beside the asset, with the identity written out: this repository's
+      # release workflow at this ref, exactly. Never a pattern: one that matches
+      # the workflow's path matches a workflow of that name in any repository,
+      # and anyone can make one of those sign.
+      #
+      # Nothing is written out for the customer to run. A script published
+      # beside the assets would be as easy to replace as they are, and one
+      # that printed "Verified OK" for a substituted binary would be the
+      # attacker's to write. SECURITY.md carries the command instead.
+      - name: Verify, as a customer would
+        working-directory: dist
+        run: |
+          set -eu
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}"
+          verified=0
+          for a in *; do
+            case "$a" in *.sigstore.json) continue ;; esac
+            cosign verify-blob "$a" --bundle "$a.sigstore.json" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "$identity"
+            verified=$((verified + 1))
+          done
+          # The binary and its SBOM at least: a step that verified nothing
+          # must not read like one that verified everything.
+          [ "$verified" -ge 2 ] \
+            || { echo "verified $verified asset(s): expected the server archive and its SBOM"; exit 1; }
+      # Provenance beside the signature: a SLSA build-provenance attestation of
+      # every asset, signed by this same workflow identity and kept by GitHub
+      # against the asset's digest. It records the repository, the workflow,
+      # the commit and the run that built the file. The subject is the
+      # signing loop's own glob less the signature bundles, so an asset added
+      # to dist/ is attested as surely as it is signed; `cargo xtask
+      # pinned-actions` refuses a job that signs what it does not attest,
+      # attests before its last signature or after it publishes, or gives the
+      # attest step an `if:` or a `continue-on-error:`.
+      #
+      # GitHub stores attestations for a private repository only on GitHub
+      # Enterprise Cloud. Elsewhere this step fails, and nothing is published.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*
+            !dist/*.sigstore.json
+      # The customer's second command, run on every asset as a customer would
+      # run it: the attestation GitHub holds for the file's digest, from this
+      # repository, signed by this repository's release workflow at this ref,
+      # exactly. Never a pattern, a prefix or an owner: each passes an
+      # attestation some other workflow made.
+      - name: Verify the attestations, as a customer would
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}"
+          verified=0
+          for a in *; do
+            case "$a" in *.sigstore.json) continue ;; esac
+            gh attestation verify "$a" --repo "$GITHUB_REPOSITORY" --cert-identity "$identity"
+            verified=$((verified + 1))
+          done
+          [ "$verified" -ge 2 ] \
+            || { echo "verified $verified attestation(s): expected the server archive's and its SBOM's"; exit 1; }
+      # A tag with a pre-release suffix (v0.3.0-rc.1) is published as a
+      # pre-release, never as the latest release.
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --verify-tag $prerelease --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md."
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ github.ref_name }}
+          path: dist/

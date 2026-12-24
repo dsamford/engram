@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "M5 — per-tenant DEKs derived from the realm prefix, AEAD sealing, and the redaction discipline."
+description = "M5 — random per-tenant keys wrapped by a custodian, AEAD sealing, and the redaction discipline."
 
 [dependencies]
 engram-key.workspace = true
@@ -13,9 +13,52 @@ engram-observe.workspace = true
 # assembly, one `cc` invocation, no cmake/bindgen — the accepted level. The
 # gate re-verifies on every run.
 ring = "0.17"
+# Key material, unlock keys and plaintext buffers are overwritten on drop by a
+# write the optimiser may not remove.
+zeroize.workspace = true
+# Keyed BLAKE3 for a store's integrity key (remediation plan NEW-4): trusted
+# to authenticate segment blocks, indexes, footers and log beacons, never to
+# encrypt. Already in the workspace (engram-log, engram-store hash with it),
+# pure Rust plus one optional `cc` for SIMD, on the c-deps allow-list.
+blake3 = "1"
+# The key ring's resident cache is a snapshot a sealed read loads with no
+# lock (security plan P4, remediation plan V5): its writers swap a new map in
+# whole. Already in the workspace (engram-store, engram-graph and
+# engram-server swap their snapshots with it), pure Rust, no C. Trusted with
+# the pointer swap alone: it holds `Arc`s to the resident keys, never their
+# bytes, which stay inside `ring`'s key as before.
+arc-swap = "1"
+
+[features]
+# The seeded key generator, for the deterministic simulation ONLY. Anyone who
+# knows the seed knows every key it produced, so a production build must not
+# contain it: `engram-sim` enables this, nothing on the serving path does, and
+# the hygiene gate fails any other crate that names the type.
+deterministic-keys = []
+# `Sealer::new`, `Sealer::shared` and `derive_dek`: a sealer over a key the
+# caller brought, and a key derived from a constant master (remediation plan
+# L6). A serving build's only sealers are the key ring's, so the bytes it
+# seals certify "sealed by the key ring"; these are for tests and the
+# simulation ONLY, and the hygiene gate fails any other crate that enables
+# the feature outside a [dev-dependencies] table or names them.
+sealers-for-test = []
 
 [dev-dependencies]
 engram-store.workspace = true
+# This crate itself, with the sealers its integration tests make by hand,
+# and the seeded generator its fuzz seeds' key rows are made with, so they
+# are the same bytes on every run.
+engram-crypto = { workspace = true, features = ["sealers-for-test", "deterministic-keys"] }
+
+# The allocator the server runs on, in the measurements the benchmark machine runs
+# from this crate's test binaries built for musl (measurements/pod/
+# build-v12-pod.sh, which refuses one built without it): musl's own allocator
+# is a single arena whose lock concurrent allocation contends on
+# (engram-server's Cargo.toml), so a figure taken on it would not be the
+# server's. Trusted with those test binaries' heap; a C library, allow-listed
+# in xtask's c-deps gate as `libmimalloc-sys`, and already beneath the server.
+[target.'cfg(target_env = "musl")'.dev-dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [lints]
 workspace = true

@@ -18,5 +18,10 @@ engram-graph.workspace = true
 engram-key.workspace = true
 engram-store.workspace = true
 
+[dev-dependencies]
+# The strict error measurement (tests/strict_errors.rs) reads the status code
+# the server sends for an engine error from the server's own function.
+engram-bolt.workspace = true
+
 [lints]
 workspace = true

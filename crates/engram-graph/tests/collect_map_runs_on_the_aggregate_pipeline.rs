@@ -87,21 +87,21 @@ fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     ddl(
         &g,
-        "CREATE INDEX gwp_status FOR (n:GraphWriteProposal) ON (n.status)",
+        "CREATE INDEX gwp_status FOR (n:Rosemary) ON (n.status)",
     );
     for o in 0..40i64 {
         let mut m = BTreeMap::new();
         m.insert("id".into(), s(&format!("orch-{o}")));
         m.insert("userId".into(), s(&format!("u{}", o % 5)));
-        m.insert("conversationId".into(), s(&format!("conv-{o}")));
+        m.insert("chestnutBloom".into(), s(&format!("conv-{o}")));
         let on = g
-            .create_node(&["MarketOrchestrator".into()], &m)
+            .create_node(&["Ember".into()], &m)
             .expect("o");
         for t in 0..20i64 {
             let mut tm = BTreeMap::new();
             tm.insert("id".into(), s(&format!("task-{o}-{t}")));
-            let tn = g.create_node(&["ResearchTask".into()], &tm).expect("t");
-            g.create_rel(on, "DISPATCHED", tn, &BTreeMap::new())
+            let tn = g.create_node(&["Lily".into()], &tm).expect("t");
+            g.create_rel(on, "WATERS", tn, &BTreeMap::new())
                 .expect("d");
             for p in 0..3i64 {
                 let mut pm = BTreeMap::new();
@@ -122,9 +122,9 @@ fn corpus() -> Graph {
                     s(&format!("2026-08-{:02}T00:00:00Z", 1 + (t + p) % 28)),
                 );
                 let pn = g
-                    .create_node(&["GraphWriteProposal".into()], &pm)
+                    .create_node(&["Rosemary".into()], &pm)
                     .expect("p");
-                g.create_rel(tn, "PROPOSED_GRAPH_WRITE", pn, &BTreeMap::new())
+                g.create_rel(tn, "ENCIRCLES", pn, &BTreeMap::new())
                     .expect("pgw");
             }
         }
@@ -132,12 +132,12 @@ fn corpus() -> Graph {
     g
 }
 
-const ORIG: &str = "MATCH (o:MarketOrchestrator)-[:DISPATCHED]->(r:ResearchTask)-[:PROPOSED_GRAPH_WRITE]->(gp:GraphWriteProposal {status: 'pending'}) \
+const ORIG: &str = "MATCH (o:Ember)-[:WATERS]->(r:Lily)-[:ENCIRCLES]->(gp:Rosemary {status: 'pending'}) \
     WHERE gp.createdAt < $minAge \
     WITH o, collect({id: gp.id, type: gp.type, createdAt: gp.createdAt}) AS proposals \
     WHERE size(proposals) >= $minCount \
-    RETURN o.id AS orchestratorId, o.userId AS userId, o.conversationId AS conversationId, proposals \
-    ORDER BY orchestratorId LIMIT 100";
+    RETURN o.id AS chestnutDew, o.userId AS userId, o.chestnutBloom AS chestnutBloom, proposals \
+    ORDER BY chestnutDew LIMIT 100";
 
 #[test]
 fn a_collect_over_a_map_literal_runs_on_the_pipeline() {
@@ -194,7 +194,7 @@ fn a_collect_over_a_map_literal_runs_on_the_pipeline() {
 #[test]
 fn a_list_literal_and_a_two_variable_map() {
     let g = corpus();
-    let list = "MATCH (o:MarketOrchestrator)-[:DISPATCHED]->(r:ResearchTask)-[:PROPOSED_GRAPH_WRITE]->(gp:GraphWriteProposal) \
+    let list = "MATCH (o:Ember)-[:WATERS]->(r:Lily)-[:ENCIRCLES]->(gp:Rosemary) \
         WHERE gp.status = 'pending' \
         WITH o, collect([gp.id, gp.createdAt]) AS pairs \
         RETURN o.id AS id, size(pairs) AS n ORDER BY id";
@@ -202,7 +202,7 @@ fn a_list_literal_and_a_two_variable_map() {
     let (got, c) = traced(&g, list);
     assert_eq!(got, want);
     assert_eq!(count_of(&c, PIPELINE), 1, "{c:?}");
-    let two = "MATCH (o:MarketOrchestrator)-[:DISPATCHED]->(r:ResearchTask)-[:PROPOSED_GRAPH_WRITE]->(gp:GraphWriteProposal) \
+    let two = "MATCH (o:Ember)-[:WATERS]->(r:Lily)-[:ENCIRCLES]->(gp:Rosemary) \
         WHERE gp.status = 'pending' \
         WITH o, collect({task: r.id, prop: gp.id}) AS pairs \
         RETURN o.id AS id, size(pairs) AS n ORDER BY id";

@@ -1,0 +1,113 @@
+# A statement that writes nothing answers its rows from a declared composite
+# as its first probe brought it current, and a statement that writes asks a
+# row, under a gate of GraphLayer's (ledger L-2679).
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2679-a-reading-statement-brings-its-composite-current-a-row"
+gate = "D3"
+what = "a statement that writes nothing holds no composite, so beside a writer of the label each row brings it current again, a read of the label each time a carry cannot keep up"
+file = "crates/engram-graph/src/algo/graph.rs"
+old = '''
+                    reads_only: crate::interp::statement_reads_only(),
+'''
+new = '''
+                    reads_only: false && crate::interp::statement_reads_only(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_pair_lookup_beside_a_steady_writer_makes_its_composite_once"
+fn = "a_pair_lookup_beside_a_writer_makes_its_composite_a_bounded_number_of_times"
+expect = "made its composite current"
+
+[[canary]]
+name = "d3-l2679-a-writing-statement-is-served-from-a-held-composite"
+gate = "D3"
+what = "a statement that writes, a MERGE among them, is answered from a composite held as it began, so a row cannot find what an earlier row of it wrote"
+file = "crates/engram-graph/src/algo/graph.rs"
+old = '''
+                    reads_only: crate::interp::statement_reads_only(),
+'''
+new = '''
+                    reads_only: true || crate::interp::statement_reads_only(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_reading_statement_holds_its_composite_for_all_its_rows"
+fn = "a_merge_by_the_pair_is_never_answered_from_a_held_composite"
+expect = "a MERGE was served from a statement's hold"
+
+[[canary]]
+name = "d3-l2679-a-read-a-commit-validates-is-served-from-a-held-composite"
+gate = "D3"
+what = "a statement that only reads, in a transaction that can still write, answers all its rows from a composite held at its first, so its later rows miss what another committed meanwhile and its commit may not know"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        STATEMENT_READS_ONLY.with(|r| r.set(!query.may_write() && !graph.validates_reads()));
+'''
+new = '''
+        STATEMENT_READS_ONLY.with(|r| r.set(!query.may_write()));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_reading_statement_holds_its_composite_for_all_its_rows"
+fn = "a_read_in_a_transaction_that_can_write_holds_no_composite"
+expect = "was answered from a hold"
+
+[[canary]]
+name = "d3-l2679-a-composites-carry-is-bounded-whatever-its-size"
+gate = "D3"
+what = "a composite's catch-up carries 4,096 nodes at most whatever the composite's size, so a large composite beside a writer of its label is derived again whenever a derivation outlasts the writer's pause"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    (entries / COMPOSITE_CARRY_SHARE).max(COMPOSITE_CARRY_MAX_NODES)
+'''
+new = '''
+    (entries.min(0) / COMPOSITE_CARRY_SHARE).max(COMPOSITE_CARRY_MAX_NODES)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composites_catch_up_carries_in_proportion_to_its_size"
+fn = "a_large_composite_carries_more_nodes_than_the_floor_and_derives_past_an_eighth"
+expect = "was derived again where a carry reads less"
+
+[[canary]]
+name = "d3-l2679-a-property-log-is-pruned-past-a-held-composite"
+gate = "D3"
+what = "the property logs' pruner leaves the held composites out of the log's consumers, so a single-key probe's catch-up prunes the log past a composite's stamp, and the composite's next look finds its log gone and derives it again"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            .filter(|(key, _)| key.get(1..).is_some_and(|props| props.contains(&token)))
+'''
+new = '''
+            .filter(|(key, _)| key.is_empty() && key.get(1..).is_some_and(|props| props.contains(&token)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composite_keeps_its_log_past_a_sibling_indexs_catch_up"
+fn = "a_held_composite_keeps_its_log_past_its_parts_catch_ups"
+expect = "found its log gone"
+
+[[canary]]
+name = "d3-l2679-a-property-log-is-pruned-past-a-composite-being-derived"
+gate = "D3"
+what = "a composite's derivation holds no pin on its parts' logs, so a part caught up above its stamp while it is derived prunes the log past it, and the composite it publishes finds its log gone at its next look"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            .filter(|(props, _)| props.contains(&token))
+'''
+new = '''
+            .filter(|(props, _)| props.is_empty() && props.contains(&token))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composite_keeps_its_log_past_a_sibling_indexs_catch_up"
+fn = "a_composite_derived_while_its_part_is_caught_up_keeps_its_log"
+expect = "found its log gone"

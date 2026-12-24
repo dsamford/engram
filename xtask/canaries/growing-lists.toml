@@ -1,0 +1,574 @@
+# What a statement's growing lists and buffers really hold, under gates of
+# GraphLayer's and ServerSeam's (ledger L-2622).
+#
+# A vector that grows copies its values into a buffer of twice its capacity
+# and lets the old one go, which the allocator gives back only some time
+# later. A list whose length is known is built in one buffer of it; one that
+# grows has its old buffer held on its statement by size until the
+# allocator's purge has passed, its copy told as an advance until it is made;
+# what a statement was charged for before it is made is told as an advance
+# before the charge, each builder its own part; and the governor reads in its
+# order, counting as statements' only what the process shows.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-range-grows-value-by-value"
+gate = "D3"
+what = "range() grows its list value by value though its length is known, so at its last doubling its old buffers stand beside the new one, uncharged"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+            let mut out = list_with_exactly(len)?;
+'''
+new = '''
+            let mut out: Vec<Value> = Vec::new();
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_of_a_known_length_is_built_in_one_buffer"
+fn = "a_range_is_built_in_one_buffer_of_its_length"
+expect = "was built in a buffer of"
+
+[[canary]]
+name = "d3-a-comprehension-nothing-filters-grows"
+gate = "D3"
+what = "a comprehension nothing filters grows value by value though every value of its source comes out"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+            let mut out = if filter.is_none() && hoisted.is_none() { list_with_exactly(source.len())? } else { Vec::new() };
+'''
+new = '''
+            let mut out = Vec::new();
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_of_a_known_length_is_built_in_one_buffer"
+fn = "a_comprehension_nothing_filters_is_built_in_one_buffer_of_its_source"
+expect = "a comprehension nothing filters was built in a buffer"
+
+[[canary]]
+name = "d3-a-shared-concatenation-grows"
+gate = "D3"
+what = "a shared list's concatenation copies the list and grows it, so the copy and its growth stand beside the shared one"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+                    let mut both = list_with_exactly(a.len().saturating_add(b.len()))?;
+'''
+new = '''
+                    let mut both = Vec::new();
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_of_a_known_length_is_built_in_one_buffer"
+fn = "a_shared_lists_concatenation_is_a_new_list_of_exactly_both"
+expect = "a shared list joined to another was not a list of exactly both"
+
+[[canary]]
+name = "d3-a-small-list-grows-from-one-value"
+gate = "D3"
+what = "a growing list takes exactly what it needs at its first allocations, so its first four values take three allocations where a vector takes one"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+    let next = need.max(cap.saturating_mul(2)).max(FIRST_LIST_CAPACITY);
+'''
+new = '''
+    let next = need.max(cap.saturating_mul(2)).max(FIRST_LIST_CAPACITY / 4);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_grows_as_a_vector_does_and_is_told_as_it_grows"
+fn = "a_growing_list_takes_four_values_at_its_first_allocation"
+expect = "four values at its"
+
+[[canary]]
+name = "d3-an-evaluations-lists-are-told-as-they-double"
+gate = "D3"
+what = "the evaluator tells the meter of its lists only as they double, so up to half of what an evaluation holds goes untold"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+            t.set((true, spent.saturating_add(LIST_METER_FROM)));
+'''
+new = '''
+            t.set((true, spent.saturating_mul(2)));
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_grows_as_a_vector_does_and_is_told_as_it_grows"
+fn = "an_evaluation_tells_its_lists_at_every_4096_values"
+expect = "values untold between two tells"
+
+[[canary]]
+name = "d3-replace-grows-its-string"
+gate = "D3"
+what = "replace() grows the string it builds as it goes, so at its last doubling the old buffer stands beside the new one"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+    out.try_reserve_exact(len).map_err(|_| EvalError::StatementMemory {
+'''
+new = '''
+    out.try_reserve_exact(len / 2).map_err(|_| EvalError::StatementMemory {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_grows_as_a_vector_does_and_is_told_as_it_grows"
+fn = "replace_gives_what_str_replace_gives_from_one_buffer_of_its_length"
+expect = "was built in a buffer of"
+
+[[canary]]
+name = "d3-replace-misreads-its-matches"
+gate = "D3"
+what = "replace() built from its matches walks past a match by one byte, not its length, and so gives otherwise than str::replace"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+        last = start + hit.len();
+'''
+new = '''
+        last = start + hit.len().min(1);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_grows_as_a_vector_does_and_is_told_as_it_grows"
+fn = "replace_gives_what_str_replace_gives_from_one_buffer_of_its_length"
+expect = "gave otherwise than str::replace"
+
+[[canary]]
+name = "d3-to-set-grows-uncharged"
+gate = "D3"
+what = "toSet() grows the list it keeps uncharged, its old buffers standing past what its statement was charged"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+                            grow_list(&mut out, 1)?;
+                            out.push(item.clone());
+'''
+new = '''
+                            out.push(item.clone());
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_grows_as_a_vector_does_and_is_told_as_it_grows"
+fn = "to_set_grows_charged_past_4096_values"
+expect = "toSet grew uncharged"
+
+[[canary]]
+name = "d3-a-list-slice-goes-uncharged"
+gate = "D3"
+what = "a list slice is a whole copy of its length, never charged"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+    charge_list(len, || format!("a slice of {len} values"))?;
+'''
+new = '''
+    charge_list(0, || format!("a slice of {len} values"))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_grows_as_a_vector_does_and_is_told_as_it_grows"
+fn = "a_list_slice_is_charged_before_it_is_made"
+expect = "was not charged"
+
+[[canary]]
+name = "d3-a-built-ins-advance-is-told-after-its-charge"
+gate = "D3"
+what = "a built-in charged before it builds tells its advance after its charge, so a reading between the two takes the list not made yet for memory the process holds"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+    let _building = Building::tell(before.map_or(0, |(n, _)| n));
+    if let Some((n, what)) = before {
+        charge_list(n, || what(name, n))?;
+    }
+'''
+new = '''
+    if let Some((n, what)) = before {
+        charge_list(n, || what(name, n))?;
+    }
+    let _building = Building::tell(before.map_or(0, |(n, _)| n));
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_grows_as_a_vector_does_and_is_told_as_it_grows"
+fn = "a_built_ins_advance_is_told_before_its_charge_and_taken_back_once_built"
+expect = "was told after its charge"
+
+[[canary]]
+name = "d3-a-growing-buffers-old-capacity-is-not-held"
+gate = "D3"
+what = "a growing buffer's old capacity is not held on its statement, so the old buffer and those let go before it stand beside the new one past the statement's share"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        let put = buffers.stand(old);
+'''
+new = '''
+        let put = {
+            let _ = buffers.stand(old);
+            0_u64
+        };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_growing_buffers_old_capacity_is_held_on_it_until_its_hold_has_passed"
+expect = "was not charged as its buffer grew"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_growing_buffer_past_its_statements_share_is_refused_before_it_grows"
+expect = "a growth past the statement's share was not refused"
+
+[[canary]]
+name = "d3-old-buffers-go-back-before-their-hold"
+gate = "D3"
+what = "a statement's old buffers are given back at the governor's next turn, though the allocator has not purged them yet, and stand beside the pool as everybody's"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        let gone = self.aging.iter().map(|c| c.bytes).fold(0u64, u64::saturating_add);
+        self.aging = self.new;
+'''
+new = '''
+        let gone = self.aging.iter().chain(self.new.iter()).map(|c| c.bytes).fold(0u64, u64::saturating_add);
+        self.aging = [OldClass::default(); OLD_BUFFER_CLASSES];
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_growing_buffers_old_capacity_is_held_on_it_until_its_hold_has_passed"
+expect = "was given back before its hold had passed"
+
+[[canary]]
+name = "d3-old-buffers-are-summed-not-held-by-size"
+gate = "D3"
+what = "a growth to a size its statement let go of before does not take that one off, so a statement making list after list is charged every list's old buffers, gigabytes it never held"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+            if class.count > 0 {
+'''
+new = '''
+            if class.count > 0 && c == usize::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_thousand_lists_in_a_row_hold_their_old_buffers_once"
+expect = "a thousand lists in a row held"
+
+[[canary]]
+name = "d3-a-growing-buffers-copy-is-not-an-advance"
+gate = "D3"
+what = "a growing buffer's old capacity is charged before its copy is made and not told as an advance, so a reading meanwhile takes memory not yet standing for memory the process holds"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        copying.tell(put.saturating_sub(taken));
+'''
+new = '''
+        copying.tell(0);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_growing_buffers_copy_is_an_advance_until_it_is_made"
+expect = "the copy was not told as an advance"
+
+[[canary]]
+name = "d3-one-statements-builders-overwrite-each-others-advance"
+gate = "D3"
+what = "a builder sets its statement's advance instead of moving it by its own difference, so two builders of one statement overwrite each other and an advance is left told or lost"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+            m.move_advance(signed(bytes) - signed(self.told));
+'''
+new = '''
+            m.advance.store(signed(bytes), Release);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::two_builders_of_one_statement_tell_their_own_advances"
+expect = "were not their sum"
+
+[[canary]]
+name = "d3-an-advance-left-told-is-not-corrected"
+gate = "D3"
+what = "an advance a builder left told stays on the process's count after its statement ends, unseen, and the governor takes memory the process holds for memory not made yet"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        let left = self.advance.swap(0, AcqRel);
+        if left != 0 {
+'''
+new = '''
+        let left = self.advance.swap(0, AcqRel);
+        if left == i64::MIN {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::an_advance_left_told_comes_off_with_its_statement_as_a_correction"
+expect = "was not counted"
+
+[[canary]]
+name = "d3-a-refused-statements-old-buffers-leave-at-its-refusal"
+gate = "D3"
+what = "a refused statement's old buffers leave the pool's reckoning at its refusal, though they stand until the allocator gives them back, and others are granted their room"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        held.saturating_sub(self.old_buffer_bytes.load(Acquire))
+'''
+new = '''
+        let _ = self.old_buffer_bytes.load(Acquire);
+        held
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_refused_statements_old_buffers_stay_counted_at_its_refusal"
+expect = "left the pool's reckoning at its refusal"
+
+[[canary]]
+name = "d3-old-buffers-held-with-no-governor"
+gate = "D3"
+what = "old buffers are held on their statements where no governor reads the process's memory, and nothing gives them back"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        if !governed {
+            return copying;
+        }
+'''
+new = '''
+        let _ = governed;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::with_no_governor_no_old_buffer_is_held"
+expect = "where no governor gives it back"
+
+[[canary]]
+name = "d3-the-governor-reads-out-of-order"
+gate = "D3"
+what = "the governor reads the process before it discards the growth so far, so growth from before the reading is taken for what was charged while it read"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+    let _ = take_grown();
+    let advance = advance();
+    let process = process();
+    let statements = statements();
+    let grown = take_grown();
+'''
+new = '''
+    let process = process();
+    let statements = statements();
+    let _ = take_grown();
+    let advance = advance();
+    let grown = take_grown();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::the_governor_reads_in_order_and_counts_only_what_was_charged_while_it_read"
+expect = "the governor read out of order"
+
+[[canary]]
+name = "d3-an-advance-is-taken-off-the-pool"
+gate = "D3"
+what = "what a statement was charged for in advance is taken off what the pool holds, not only off what stands beside it, so another statement is granted the same room"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        .saturating_sub(LEAVING_BYTES.load(Acquire))
+}
+'''
+new = '''
+        .saturating_sub(LEAVING_BYTES.load(Acquire))
+        .saturating_sub(advance_bytes())
+}
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_charge_in_advance_is_room_no_other_statement_is_granted"
+expect = "the pool was not full"
+
+[[canary]]
+name = "d3-a-growing-buffer-grows-from-one-item"
+gate = "D3"
+what = "a growing buffer takes exactly what it needs at its first allocations, so its first four items take three allocations where a vector takes one"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+    let next = need.max(cap.saturating_mul(2)).max(first_capacity::<T>());
+'''
+new = '''
+    let next = need.max(cap.saturating_mul(2)).max(first_capacity::<T>() / 4);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_growing_buffers_first_capacity_is_a_vectors"
+expect = "did not grow as a vector does"
+
+[[canary]]
+name = "d3-a-merged-partials-values-go-uncharged"
+gate = "D3"
+what = "a parallel stage's later partial's values move into the merged groups while its charge goes with it, so they stand uncharged"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        self.kept.take_over(later_kept)?;
+        Ok(())
+'''
+new = '''
+        drop(later_kept);
+        Ok(())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::growing_buffer_tests::a_merged_partials_values_stay_charged_where_they_move"
+expect = "a merged partial's values stood uncharged"
+
+[[canary]]
+name = "d3-a-buffered-folds-values-grow-uncharged"
+gate = "D3"
+what = "the values a fold such as percentileCont keeps grow uncharged, their old buffers standing past what the statement was charged"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            SiteAcc::Values(vals) => crate::stmt_memory::push_growing(vals, v.clone())?,
+'''
+new = '''
+            SiteAcc::Values(vals) => vals.push(v.clone()),
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    crate::stmt_memory::push_growing(vals, v)?;
+'''
+new = '''
+                    vals.push(v);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::growing_buffer_tests::a_buffered_folds_values_grow_charged"
+expect = "a buffered fold's old capacity was not charged as it grew"
+
+[[canary]]
+name = "d3-a-projections-buffers-grow-uncharged"
+gate = "D3"
+what = "a projection's buffered rows and their ORDER BY keys grow uncharged, their old buffers standing past what the statement was charged"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            crate::stmt_memory::push_growing(&mut self.buf.rows, out)?;
+            crate::stmt_memory::push_growing(&mut self.buf.keys, key)?;
+'''
+new = '''
+            self.buf.rows.push(out);
+            self.buf.keys.push(key);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::growing_buffer_tests::a_projections_buffers_grow_charged"
+expect = "a projection's buffers grew uncharged"
+
+[[canary]]
+name = "d3-order-by-breaks-its-ties"
+gate = "D3"
+what = "ORDER BY sorts its rows unstably, so rows with equal keys come out in another order than they arrived"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    idx.sort_by(|&a, &b| cmp_order_keys(order, &keys[a], &keys[b]));
+    permute_in_place(rows, &mut idx);
+'''
+new = '''
+    idx.sort_unstable_by(|&a, &b| cmp_order_keys(order, &keys[a], &keys[b]));
+    permute_in_place(rows, &mut idx);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::growing_buffer_tests::order_by_in_place_orders_as_the_permutation_into_a_new_vector_did"
+expect = "ORDER BY in place ordered"
+
+[[canary]]
+name = "d3-order-bys-index-goes-uncharged"
+gate = "D3"
+what = "ORDER BY's index and its sort's scratch are made uncharged beside the rows"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    held.set(order_index_bytes(rows.len()))?;
+'''
+new = '''
+    let _ = order_index_bytes(rows.len());
+    held.set(0)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::growing_buffer_tests::order_bys_index_is_charged_before_it_is_made"
+expect = "ORDER BY's index was not charged"
+
+[[canary]]
+name = "d3-kept-values-told-by-count-alone"
+gate = "D3"
+what = "kept values are told to the meter by their count alone, every 1,024, so a thousand texts of a megabyte stand as a gigabyte before the meter is told"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        self.since = self.since.saturating_add(bytes).saturating_add(KEPT_ITEM_WEIGHT);
+'''
+new = '''
+        self.since = self.since.saturating_add(KEPT_ITEM_WEIGHT);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_kept_value_is_told_by_its_bytes_not_only_by_its_count"
+expect = "past a step"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_kept_value_is_told_by_its_bytes_on_every_road"
+fn = "the_row_roads_kept_texts_are_refused_within_a_few_mib"
+expect = "was not refused"
+
+[[canary]]
+name = "d3-what-was-charged-and-not-touched-stands-beside-the-pool"
+gate = "D3"
+what = "the governor counts as statements' every byte they were charged, so an advance not made yet and a charge the process does not show yet leave what stands beside the pool short, and the pool long"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+    statements.saturating_sub(advance).saturating_sub(grown)
+'''
+new = '''
+    let _ = (advance, grown);
+    statements
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::what_was_charged_and_not_yet_touched_is_no_part_of_what_stands_beside_the_pool"
+expect = "the pool counted an advance not made yet as memory the process holds"

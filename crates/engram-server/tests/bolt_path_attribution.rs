@@ -15,18 +15,21 @@
 //!
 //! This runs IN PROCESS over loopback, so it is a LOWER bound on the protocol
 //! share: a real deployment adds a network. Treated as "at least this much",
-//! never as the number.
+//! never as the number. The session is TLS, as a deployment's is, so the
+//! floor includes sealing each request and opening each reply.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engram_bolt::client::Client;
 use engram_key::{Namespace, Realm};
 use engram_server::ServerConfig;
+use engram_server::config::SecurityConfig;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
 
 fn scratch(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -36,10 +39,12 @@ fn scratch(tag: &str) -> PathBuf {
     p
 }
 
+/// A durable server, with authentication off and the harness's TLS.
 fn serve(dir: &std::path::Path) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let wal = dir.join("engram.wal");
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
     std::thread::spawn(move || {
         let _ = engram_server::run_server_with_config(
             listener,
@@ -48,6 +53,7 @@ fn serve(dir: &std::path::Path) -> u16 {
                 (s, Realm(1), Namespace(1))
             },
             ServerConfig {
+                security: Some(Arc::new(sec)),
                 workers: 1,
                 ..ServerConfig::default()
             },
@@ -55,7 +61,7 @@ fn serve(dir: &std::path::Path) -> u16 {
     });
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(20));
-        if Client::connect(format!("127.0.0.1:{port}")).is_ok() {
+        if engram_test_tls::connect(format!("127.0.0.1:{port}")).is_ok() {
             return port;
         }
     }
@@ -90,11 +96,18 @@ fn time_each(c: &mut Client, n: usize, mut f: impl FnMut(&mut Client, usize)) ->
 /// What is asserted is only what must be true for the number to mean anything:
 /// that the trivial statement is cheaper than the write, and that both actually
 /// ran.
+///
+/// A measurement, so it is run when its number is wanted, on a quiet host,
+/// and not in the suite: beside a full suite on a shared machine a group
+/// commit's sync of 3.4 s made the medians cross, `RETURN 1` at 5,130 us
+/// against 4,047 for a node create, and the order it checks is about the
+/// host, not the engine (ledger L-1937).
 #[test]
+#[ignore = "a measurement: run it alone, on a quiet host, with --ignored"]
 fn report_the_bolt_protocol_floor() {
     let dir = scratch("floor");
     let port = serve(&dir);
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
     c.run("CREATE (:Anchor {a: 0})").expect("seed");
 
     const N: usize = 400;

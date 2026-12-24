@@ -125,8 +125,15 @@ pub(crate) fn run<P: VertexProgram + Sync>(
     let mut iterations = 0u32;
     let mut delta = f64::INFINITY;
     let mut converged = false;
+    let mut cancelled = false;
 
     while iterations < cap {
+        // A statement told to stop starts no further iteration; what it has
+        // computed is never answered (`crate::cancel`).
+        if crate::cancel::cancel_requested() {
+            cancelled = true;
+            break;
+        }
         iterations += 1;
         // Contiguous morsels OF THE OUTPUT RANGE. Each writes only its own
         // owned vector, and they are concatenated in morsel order — no lock,
@@ -210,7 +217,7 @@ pub(crate) fn run<P: VertexProgram + Sync>(
             break;
         }
     }
-    if !converged {
+    if !converged && !cancelled {
         sometimes!("algo.fixpoint hit the iteration cap", true);
         counted!("algo.fixpoint hit the iteration cap");
     }

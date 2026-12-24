@@ -5,8 +5,8 @@
 //! handing the body to the matcher — which read a projected record per
 //! neighbour, per body, per outer row.
 //!
-//! The production KMProject dashboard runs nine such bodies per project
-//! over `KMWorkItem.status`, a column nothing had ever read as a column:
+//! The production Aster dashboard runs nine such bodies per project
+//! over `Anvil.status`, a column nothing had ever read as a column:
 //! 14k projected record reads per statement, 156 ms against Neo4j's 21.5
 //! on the mirror after fix 70 gave the vectorised path to CACHED columns.
 //!
@@ -61,7 +61,7 @@ const NODE_FULL: &str = "graph.nodes materialised in full";
 /// `coalesce(status, 'backlog')` default matters).
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
-    ddl(&g, "CREATE INDEX kmp_id FOR (n:KMProject) ON (n.id)");
+    ddl(&g, "CREATE INDEX kmp_id FOR (n:Aster) ON (n.id)");
     const STATUSES: [&str; 7] = [
         "backlog",
         "todo",
@@ -76,7 +76,7 @@ fn corpus() -> Graph {
         let mut m = BTreeMap::new();
         m.insert("id".into(), s(&format!("proj-{pi}")));
         m.insert("name".into(), s(&format!("Project {pi}")));
-        projects.push(g.create_node(&["KMProject".into()], &m).expect("project"));
+        projects.push(g.create_node(&["Aster".into()], &m).expect("project"));
     }
     for i in 0..2_400i64 {
         let mut m = BTreeMap::new();
@@ -89,10 +89,10 @@ fn corpus() -> Graph {
             m.insert("status".into(), s(STATUSES[(k % 7) as usize]));
         }
         m.insert("priority".into(), Value::Int(i % 4));
-        let w = g.create_node(&["KMWorkItem".into()], &m).expect("item");
+        let w = g.create_node(&["Anvil".into()], &m).expect("item");
         g.create_rel(
             w,
-            "BELONGS_TO_PROJECT",
+            "FORAGES_IN",
             projects[(i % 40) as usize],
             &BTreeMap::new(),
         )
@@ -101,11 +101,11 @@ fn corpus() -> Graph {
     g
 }
 
-const DASH: &str = "MATCH (p:KMProject) RETURN p.id AS id, \
-    COUNT { (a:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE coalesce(a.status, 'backlog') = 'backlog' } AS backlog, \
-    COUNT { (b:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE coalesce(b.status, 'backlog') = 'todo' } AS todo, \
-    COUNT { (c:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE coalesce(c.status, 'backlog') = 'done' } AS done, \
-    COUNT { (d:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE NOT d.status IN ['done', 'cancelled'] } AS open \
+const DASH: &str = "MATCH (p:Aster) RETURN p.id AS id, \
+    COUNT { (a:Anvil)-[:FORAGES_IN]->(p) WHERE coalesce(a.status, 'backlog') = 'backlog' } AS backlog, \
+    COUNT { (b:Anvil)-[:FORAGES_IN]->(p) WHERE coalesce(b.status, 'backlog') = 'todo' } AS todo, \
+    COUNT { (c:Anvil)-[:FORAGES_IN]->(p) WHERE coalesce(c.status, 'backlog') = 'done' } AS done, \
+    COUNT { (d:Anvil)-[:FORAGES_IN]->(p) WHERE NOT d.status IN ['done', 'cancelled'] } AS open \
     ORDER BY id";
 
 /// The first dashboard loads `status` whole ONCE (not per body or per
@@ -150,9 +150,9 @@ fn a_the_dashboard_loads_the_status_column_once_and_vectorises_every_body() {
 #[test]
 fn b_exists_and_presence_reads_load_the_column_the_same_way() {
     let g = corpus();
-    let src = "MATCH (p:KMProject) RETURN p.id AS id, \
-        EXISTS { (a:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE a.status = 'blocked' } AS hasBlocked, \
-        COUNT { (b:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE b.status IS NOT NULL } AS withStatus \
+    let src = "MATCH (p:Aster) RETURN p.id AS id, \
+        EXISTS { (a:Anvil)-[:FORAGES_IN]->(p) WHERE a.status = 'blocked' } AS hasBlocked, \
+        COUNT { (b:Anvil)-[:FORAGES_IN]->(p) WHERE b.status IS NOT NULL } AS withStatus \
         ORDER BY id";
     let want = control(&g, src);
     let (got, c) = traced(&g, src);

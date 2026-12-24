@@ -1,0 +1,113 @@
+# A list on a uniqueness constraint's key, and a row's value on it written after
+# another conjunct, are sought by the constraint's markers, under a gate of
+# GraphLayer's (ledger L-2670).
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2670-a-list-on-a-constraints-key-is-not-sought-by-its-markers"
+gate = "D3"
+what = "a list on a key a single-key uniqueness constraint serves is not sought by its markers, so a declared index on another conjunct is sought instead, and every node of its range read for a list of a few keys"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if values.len() > most {
+'''
+new = '''
+    if values.len() > most.min(1) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_on_a_constraints_key_is_sought_by_its_markers"
+fn = "under_the_constraint_the_records_read_follow_the_keys_not_the_range"
+expect = "read records in proportion to its label"
+
+[[canary]]
+name = "d3-l2670-a-plain-list-leaves-the-index-held-on-its-key"
+gate = "D3"
+what = "a list on a constraint's key is sought by the markers where the index engram keeps for the key is held and serves with no build and is the seek the start takes today, a point read a key where the index answered from memory"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if !for_a_write && keys_index_serves_it(graph, labels, k, first_probed && i == 0)? {
+'''
+new = '''
+            if false && !for_a_write && keys_index_serves_it(graph, labels, k, first_probed && i == 0)? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_on_a_constraints_key_is_sought_by_its_markers"
+fn = "a_plain_list_keeps_the_index_held_on_its_key_and_takes_the_markers_where_none_is"
+expect = "did not keep the index held on its key"
+
+[[canary]]
+name = "d3-l2670-a-write-by-a-list-registers-only-the-keys-that-own-a-node"
+gate = "D3"
+what = "a write by a list on a constraint's key registers as its predicate only the keys a node holds, so a rival that makes a node with a key that owned nothing is caught only by the marker read"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    Ok(Some((at, values.clone(), ids)))
+'''
+new = '''
+    Ok(Some((at, values.iter().filter(|v| graph.marker_seek(&c, &[*v]).ok().flatten().is_some_and(|o| !o.is_empty())).cloned().collect(), ids)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_write_by_a_list_on_a_constraints_key_registers_every_key"
+fn = "a_write_by_a_list_registers_its_key_that_owns_nothing_and_a_rival_making_it_refuses_the_commit"
+expect = "did not register every key of its list"
+
+[[canary]]
+name = "d3-l2670-a-rows-value-written-second-is-left-out-of-the-markers"
+gate = "D3"
+what = "a row's value on a constraint's key, written after a conjunct on a declared key, is left out of what the read's seed offers the markers, so each row reads the declared key's range"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                            if !all.iter().any(|(have, _)| *have == k) {
+'''
+new = '''
+                            if false && !all.iter().any(|(have, _)| *have == k) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_on_a_constraints_key_is_sought_by_its_markers"
+fn = "under_the_constraint_the_records_read_follow_the_keys_not_the_range"
+expect = "read records in proportion to its label"
+
+[[canary]]
+name = "d3-l2670-a-key-the-markers-do-not-encode-owns-nothing"
+gate = "D3"
+what = "a value of a list the constraint's markers do not encode is taken to own nothing, so a node that holds it as its key is left out of the answer"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            None if matches!(v, Value::Null) || matches!(v, Value::Float(f) if f.is_nan()) => {}
+'''
+new = '''
+            None if values.len() > 1 || matches!(v, Value::Null) || matches!(v, Value::Float(f) if f.is_nan()) => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "list_markers_tests::a_list_with_a_value_the_markers_do_not_encode_keeps_the_callers_seek"
+expect = "a value with no marker form was taken to own nothing"
+
+[[canary]]
+name = "d3-l2670-a-held-index-behind-its-keys-writes-is-left-for-the-markers"
+gate = "D3"
+what = "an index held on a constraint's key counts only while no write of the key came after it, so beside a writer a plain list never reads it and is sought by the markers, slower than catching it up"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                || self.prop_log.borrow().get(&token).is_some_and(|log| log.covers(snap.at)))
+'''
+new = '''
+                || self.prop_log.borrow().get(&token).is_some_and(|log| false && log.covers(snap.at)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_on_a_constraints_key_is_sought_by_its_markers"
+fn = "a_plain_list_keeps_a_held_index_behind_its_keys_writes"
+expect = "did not keep a held index behind its key's writes"

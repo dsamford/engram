@@ -72,12 +72,15 @@ fn hub(width: usize) -> Graph {
 }
 
 /// The tcr8 shape, with `$window` and `$rest` spliced in. `split` chooses the
-/// splittable spelling or the reference one that cannot be split.
+/// splittable spelling or the reference one that cannot be split: the same
+/// conjunction in a disjunction with `o IS NULL`, never true of a node the
+/// MATCH bound. (A constant `false` there would be folded away before
+/// planning, ledger L-2169, and the conjunction split after all.)
 fn tcr8_shape(window: &str, rest: &str, tail: &str, split: bool) -> String {
     let pred = if split {
         format!("all(e IN r WHERE {window}) AND {rest}")
     } else {
-        format!("(all(e IN r WHERE {window}) AND {rest}) OR false")
+        format!("(all(e IN r WHERE {window}) AND {rest}) OR o IS NULL")
     };
     format!(
         "MATCH p=(:Account {{id: 0}})-[r:transfer*1..3]->(o:Account) \

@@ -2,7 +2,7 @@
 //! Fix 109: a plain `LIMIT` listing over a label whose cap exceeds the
 //! per-id seek cap still reads its property values.
 //!
-//! On the production mirror `MATCH (a:NewsArticle) RETURN a.articleId AS
+//! On the production mirror `MATCH (a:Basin) RETURN a.cedarWhorl AS
 //! id LIMIT 5000` answered 5,000 rows of `id: null` (and `id, title` both
 //! null) while `LIMIT 2000` and `LIMIT 500` answered the ids, and no
 //! article lacks the property — the corpus sample shows Neo4j's id beside
@@ -34,13 +34,13 @@ fn corpus(n: i64, fillers: i64, paged: bool) -> (Graph, Option<std::path::PathBu
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     for i in 0..n {
         let mut m = BTreeMap::new();
-        m.insert("articleId".to_string(), Value::Str(format!("{i:032x}")));
+        m.insert("cedarWhorl".to_string(), Value::Str(format!("{i:032x}")));
         m.insert("title".to_string(), Value::Str(format!("Article {i}")));
         m.insert(
             "content".to_string(),
             Value::Str("a paragraph of text ".repeat(10)),
         );
-        g.create_node(&["NewsArticle".into()], &m).expect("article");
+        g.create_node(&["Basin".into()], &m).expect("article");
         for f in 0..fillers {
             let mut m = BTreeMap::new();
             m.insert("k".to_string(), Value::Int(i * fillers + f));
@@ -66,8 +66,8 @@ fn corpus(n: i64, fillers: i64, paged: bool) -> (Graph, Option<std::path::PathBu
 
 fn check(g: &Graph, limit: usize) {
     for src in [
-        format!("MATCH (a:NewsArticle) RETURN a.articleId AS id LIMIT {limit}"),
-        format!("MATCH (a:NewsArticle) RETURN a.articleId AS id, a.title AS title LIMIT {limit}"),
+        format!("MATCH (a:Basin) RETURN a.cedarWhorl AS id LIMIT {limit}"),
+        format!("MATCH (a:Basin) RETURN a.cedarWhorl AS id, a.title AS title LIMIT {limit}"),
     ] {
         for pass in 0..2 {
             let (got, c) = traced(g, &src);

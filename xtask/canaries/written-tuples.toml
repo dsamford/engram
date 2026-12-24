@@ -1,0 +1,45 @@
+# What a transaction wrote is laid over a composite's probe by the pair each
+# node now holds, under a gate of GraphLayer's (ledger L-2689).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2689-a-composites-probe-takes-every-written-node"
+gate = "D3"
+what = "a composite's probe takes every node its transaction has written for a candidate, whatever its pair, so each row of a batch MERGE by the pair reads every row before it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let mut out: Vec<u64> = self.by_tuple.get(tuple).into_iter().flatten().copied().collect();
+'''
+new = '''
+        let mut out: Vec<u64> = if tuple.is_empty() { Vec::new() } else { self.by_id.keys().copied().collect() };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composites_probe_takes_the_written_nodes_of_its_pair"
+fn = "a_batch_merge_by_a_pair_reads_as_much_a_row_whatever_its_rows"
+expect = "a MERGE by a pair reads the rows before it"
+
+[[canary]]
+name = "d3-l2689-a-node-written-again-keeps-its-first-tuple"
+gate = "D3"
+what = "a node a transaction writes again stays under the pair its first write gave it, so the pair it now holds does not find it and a MERGE makes a second"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let id = u64::from_be_bytes(b);
+        match self.by_id.remove(&id) {
+'''
+new = '''
+        let id = u64::from_be_bytes(b);
+        if self.by_id.contains_key(&id) {
+            return;
+        }
+        match self.by_id.remove(&id) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composites_probe_takes_the_written_nodes_of_its_pair"
+fn = "a_pair_finds_what_the_transaction_left_it"
+expect = "a pair found otherwise than by the label's walk"

@@ -56,7 +56,7 @@ fn a_fresh_contender_cannot_BARGE_past_the_queue_head() {
     // then C — never queued — polls while the lock is FREE. Without the
     // queue-head check C acquires here, B's eventual acquisition order breaks,
     // and under a scheduler that keeps timing C right, B starves. That is the
-    // incumbent's measured lease pathology: a worker that never acquired in 25
+    // incumbent's measured chit pathology: a worker that never acquired in 25
     // rounds.
     let store = Store::new();
     let (_, w) = counting_waker();

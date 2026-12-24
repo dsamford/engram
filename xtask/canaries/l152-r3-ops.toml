@@ -1,0 +1,487 @@
+# R3's operations and namespace work, and M36's custodian answers, whose
+# canaries were run and reverted by hand (ledger L-152, L-1341 and L-376):
+# R3-ops (1) to (4c) and NEW-3's (1) to (5) and (8), from the scratchpad's
+# canary.py and canary_server.py, and the column-key refusals the R3 record
+# describes as "failed first by a canary in place".
+#
+# Each entry names the gate whose rule its change breaks: the plan's G2
+# where an export would leave without the grant it needs, G8 where a
+# configuration file's values would reach a refusal printed on stderr, and
+# otherwise a gate of the subsystem the change belongs to — AdminSeam for
+# the server's own stop and its administrative statements, AuditSeam for
+# what a record names, the Store for compaction, AuthzSeam for the
+# catalogue's codec, KeyRingSeam for a namespace's key, and BoltWire for the
+# export's record.
+#
+# Each change builds without a warning, as CI builds.
+
+# ─── The server's stop (R3-ops) ─────────────────────────────────────────────
+
+[[canary]]
+name = "d3-a-signal-stops-the-server-where-it-stands"
+gate = "D3"
+what = "a stop is never carried out by the serve that waits for it, so a signal ends the process the old way, where it stands, with the trails unclosed and the data directory's lock left behind for the next start to refuse"
+file = "crates/engram-server/src/process.rs"
+old = '''
+pub fn serving() -> bool {
+    SERVING.load(Ordering::Acquire)
+}
+'''
+new = '''
+pub fn serving() -> bool {
+    SERVING.load(Ordering::Acquire) && false
+}
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_terminated_server_leaves_no_lock_and_restarts_cleanly"
+fn = "a_terminated_server_leaves_no_lock_and_restarts_cleanly"
+expect = "the stopped server left its data directory's LOCK"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_terminated_server_leaves_no_lock_and_restarts_cleanly"
+fn = "a_terminated_paged_server_leaves_no_lock_on_its_log_directory"
+
+[[canary]]
+name = "d3-a-latched-log-aborts-the-process"
+gate = "D3"
+what = "no stop is installed for a log's refusal, so a write-ahead log that latches on a lost disk aborts the process where it stands instead of stopping it with its lock released and its exit code saying why"
+file = "crates/engram-server/src/process.rs"
+old = '''
+        host.control().set_abort_by(|why: &str| ask_stop(EXIT_LOG_REFUSED, why));
+'''
+new = '''
+        let _ = |why: &str| ask_stop(EXIT_LOG_REFUSED, why);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_latched_wal_stops_the_server_rather_than_dropping_writes"
+fn = "a_latched_wal_stops_the_server_rather_than_dropping_writes"
+
+# ─── A configuration file's values on stderr (G8) ───────────────────────────
+
+[[canary]]
+name = "g8-a-configuration-error-echoes-its-line"
+gate = "G8"
+what = "a configuration file the parser refuses is described by the parser's own account, which quotes the line it refused, so a password or a token written there reaches stderr and whatever collects it"
+file = "crates/engram-server/src/config.rs"
+old = '''
+    out.push_str(&without_values(e.message()));
+    out
+}
+'''
+new = '''
+    let _ = without_values;
+    let _ = out;
+    e.to_string()
+}
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_configuration_error_never_echoes_a_value"
+fn = "a_misspelt_key_is_named_without_its_value"
+expect = "the refusal echoed a value from the file"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_configuration_error_never_echoes_a_value"
+fn = "a_syntax_error_is_placed_without_the_line"
+expect = "the refusal echoed a value from the file"
+
+# ─── An export and the grants it needs (G2) ─────────────────────────────────
+
+[[canary]]
+name = "g2-a-file-export-needs-no-export-grant"
+gate = "G2"
+what = "engram.export.file is answered without the EXPORT grant on its graph, so a session that may read a graph writes it to a file the server keeps"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                            policy.may(Action::Export, &graph),
+'''
+new = '''
+                            policy.may(Action::Export, &graph) || true,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_export_is_a_statement_under_its_principals_keys_and_grants"
+fn = "a_cleartext_file_export_needs_the_export_grant_and_decrypt"
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_in_process_export_is_held_to_its_principals_keys_and_grants"
+fn = "an_in_process_export_is_held_to_its_principals_keys_and_grants"
+
+[[canary]]
+name = "g2-a-cleartext-export-holds-a-column-it-cannot-decrypt"
+gate = "G2"
+what = "a cleartext file export naming an encrypted property the session holds no DECRYPT on is not refused by the engine, so the file is written with that column left out or in the clear and the session is not told it could not decrypt it"
+file = "crates/engram-graph/src/export.rs"
+old = '''
+        if options.cleartext && options.properties.is_some() && !columns.withheld.is_empty() {
+'''
+new = '''
+        if false && options.cleartext && options.properties.is_some() && !columns.withheld.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_export_is_a_statement_under_its_principals_keys_and_grants"
+fn = "an_export_never_contains_a_column_the_principal_cannot_decrypt"
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_in_process_export_is_held_to_its_principals_keys_and_grants"
+fn = "an_in_process_export_is_held_to_its_principals_keys_and_grants"
+
+[[canary]]
+name = "d3-an-export-is-off-the-record"
+gate = "D3"
+what = "an export is answered without its audit record, so what left the server, and decrypted, is on no record"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            counted!("bolt.exports recorded");
+            let recorded = self.audit(
+'''
+new = '''
+            counted!("bolt.exports recorded");
+            let recorded = true || self.audit(
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_export_is_a_statement_under_its_principals_keys_and_grants"
+fn = "every_export_is_on_the_audit_record_naming_what_left_decrypted"
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_in_process_export_is_held_to_its_principals_keys_and_grants"
+fn = "an_in_process_export_is_held_to_its_principals_keys_and_grants"
+expect = "one record for each export"
+
+# ─── A namespace's drop (NEW-3) ─────────────────────────────────────────────
+
+[[canary]]
+name = "d3-a-drop-spares-a-stopped-reseals-generations"
+gate = "D3"
+what = "a column key's drop, or its namespace's, destroys the generations the key holds and not the ones a stopped reseal took out of it, so those generations stay live, and the values under them open, after the drop"
+file = "crates/engram-server/src/admin/columns.rs"
+old = '''
+    if let Some(r) = g.reseals.get(name) {
+        all.extend(r.from.iter().copied());
+        all.insert(r.to);
+    }
+    all.into_iter().collect()
+}
+'''
+new = '''
+    if let Some(r) = g.reseals.get(name).filter(|_| false) {
+        all.extend(r.from.iter().copied());
+        all.insert(r.to);
+    }
+    all.into_iter().collect()
+}
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::drop_namespace_destroys_the_generations_a_stopped_reseal_had_not_destroyed"
+expect = "the generation the reseal had taken out of the key is live after the drop"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_column_key_dropped_after_a_stopped_reseal_takes_its_old_generations"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_start_destroys_the_column_key_generations_a_namespaces_drop_left_live"
+
+[[canary]]
+name = "d3-a-namespace-is-dropped-off-the-record"
+gate = "D3"
+what = "DROP NAMESPACE runs without its statement's record, so the trail holds the key's destruction and not the statement, or who made it, that destroyed it"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+            ddl_on(cx, word, DdlTarget::graph(realm, ns))?;
+            record(cx, AuditEvent::namespace_key("drop namespace", realm, ns, 0))?;
+'''
+new = '''
+            let _ = (word, DdlTarget::graph(realm, ns));
+            record(cx, AuditEvent::namespace_key("drop namespace", realm, ns, 0))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "dropping_a_namespace_shreds_it_and_spares_its_sibling"
+fn = "drop_namespace_shreds_one_namespace_and_leaves_its_sibling"
+expect = "DROP NAMESPACE"
+
+[[canary]]
+name = "d3-destroying-a-namespaces-key-takes-its-realms-generation"
+gate = "D3"
+what = "destroying a namespace's own key destroys the realm's generation it names instead, by its realm and epoch alone, so a namespace's drop shreds the realm's stable key and every sibling namespace with it"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            Some(KeyRow::Live { .. }) => self.destroy_ids(&[id], now_ms),
+            Some(KeyRow::Destroyed { .. }) => Ok(()),
+            None => Err(KeyError::Unprovisioned(id)),
+'''
+new = '''
+            Some(KeyRow::Live { .. }) => self.destroy_keys(id.realm, &[id.epoch], now_ms),
+            Some(KeyRow::Destroyed { .. }) => Ok(()),
+            None => Err(KeyError::Unprovisioned(id)),
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "destroying_a_namespaces_key_leaves_the_realms_stable_key_live"
+expect = "destroyed realm 6's stable key"
+
+[[canary]]
+name = "d3-a-key-record-leaves-out-its-namespace"
+gate = "D3"
+what = "a key record's export leaves out the namespace it names, so a namespace's drop reads on the trail as a key event of its whole realm"
+file = "crates/engram-audit/src/export.rs"
+old = '''
+            if let Some(ns) = namespace {
+                f.push(("namespace", ns.0.to_string()));
+'''
+new = '''
+            if let Some(ns) = namespace.filter(|_| false) {
+                f.push(("namespace", ns.0.to_string()));
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "a_namespace_drop_names_its_namespace_and_a_request_its_target"
+
+[[canary]]
+name = "d3-compaction-keeps-a-dropped-namespaces-rows"
+gate = "D3"
+what = "compaction drops the rows of a shredded realm and keeps those of a dropped namespace, so the dropped namespace's rows stay in every file the purge rewrote, readable by whoever holds its old keys"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        if word(4).is_some_and(|n| self.namespaces.contains(&(realm, engram_key::Namespace(n)))) {
+'''
+new = '''
+        if word(4).is_some_and(|n| self.namespaces.contains(&(realm, engram_key::Namespace(n)))) && false {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_dropped_namespaces_rows_go_at_compaction"
+fn = "a_dropped_namespaces_rows_are_dropped_at_compaction"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_dropped_namespaces_rows_go_at_compaction"
+fn = "a_dropped_namespaces_rows_leave_every_file_at_the_purge_its_drop_asks_for"
+expect = "a file still holds a row of the dropped namespace after the purge"
+
+[[canary]]
+name = "d3-a-drop-namespace-request-decodes-its-namespace-first"
+gate = "D3"
+what = "a stored DROP NAMESPACE request is decoded namespace first, so the request read back at boot names another graph than the one its requester asked to drop"
+file = "crates/engram-authz/src/catalogue.rs"
+old = '''
+                    9 => RequestOp::DropNamespace {
+                        realm: Realm(r.u32("a request's realm")?),
+                        ns: engram_key::Namespace(r.u32("a request's namespace")?),
+                    },
+'''
+new = '''
+                    9 => {
+                        let ns = engram_key::Namespace(r.u32("a request's namespace")?);
+                        RequestOp::DropNamespace { realm: Realm(r.u32("a request's realm")?), ns }
+                    }
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_catalogue"
+fn = "every_catalogue_row_survives_its_codec_and_its_identity_ignores_provenance"
+
+# ─── A custodian's answer kept from the client (M36) ────────────────────────
+
+[[canary]]
+name = "d3-a-custodians-answer-reaches-the-administrator"
+gate = "D3"
+what = "an administrative statement refused because a key could not be produced is told the custodian's own answer, so its client reads the key manager's paths and its denials, and the refusal names no reference to find them by"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        Some(cause) => AdminRefusal::keys_unavailable(what, realm, cause),
+        None => failed(format!("{what}: {e}")),
+'''
+new = '''
+        Some(cause) => {
+            let _ = (realm, cause);
+            failed(format!("{what}: {e}"))
+        }
+        None => failed(format!("{what}: {e}")),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "openbao_end_to_end"
+fn = "a_keys_unavailable_refusal_names_no_custodian_path"
+
+# ─── R4/R5's owed canaries (L-152), registered (L-1901) ─────────────────────
+#
+# Seven tests that had not been seen failing were run against these changes
+# by hand at the R4/R5 record's close (2026-10-24), each failing; each is a
+# gate of the subsystem its change belongs to, which names it.
+
+[[canary]]
+name = "d3-a-format-4-key-table-is-read-as-format-5"
+gate = "D3"
+what = "the key table's decoder reads a sealed-directory list from a format-4 table, which wrote none, so a table of the earlier format no longer opens"
+file = "crates/engram-keystore/src/table.rs"
+old = '''
+    if version >= 5 {
+        s.sealed_dirs = c.names()?.into_iter().collect();
+'''
+new = '''
+    if version >= 4 {
+        s.sealed_dirs = c.names()?.into_iter().collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-keystore"
+test = "file_key_table"
+fn = "a_key_table_and_ledger_of_the_previous_formats_open_with_no_directory_recorded"
+expect = "a table of format 4 opens"
+
+[[canary]]
+name = "d3-an-emptied-sealed-directory-is-served-in-the-clear"
+gate = "D3"
+what = "a data directory the key table records as encrypted, emptied of its files, is served with encryption at rest off, so whoever can delete the files turns the tenant's data to plaintext from then on"
+file = "crates/engram-server/src/at_rest.rs"
+old = '''
+    if sec.at_rest == Some(false) {
+        return Err(format!(
+'''
+new = '''
+    if sec.at_rest == Some(false) && false {
+        return Err(format!(
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_sealed_data_directory_cannot_be_served_in_plaintext"
+fn = "a_deleted_at_rest_marker_is_detected"
+expect = "an emptied directory the key table records encrypted was served with encryption off"
+
+[[canary]]
+name = "d3-another-realms-key-change-takes-the-trail-a-new-sealer"
+gate = "D3"
+what = "the audit trail takes a new sealer, and starts a new nonce stream, at every key change of any realm, where only a change of its own key moves it"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+            Some((at, sealer)) => {
+                let epoch = self.ring.current_epoch(AUDIT_KEY_REALM)?;
+                (epoch == sealer.key_id().epoch).then(|| {
+                    *at = changes;
+                    epoch
+                })
+            }
+'''
+new = '''
+            Some(_) => None,
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "audit_records_after_a_rotation_are_sealed_under_the_new_epoch"
+expect = "another realm's key change took the trail a new sealer"
+
+[[canary]]
+name = "d3-a-write-across-a-column-keys-new-generation-commits"
+gate = "D3"
+what = "an owned transaction that wrote while a column key's new generation started commits, so values sealed under the old generation land after the reseal that was to rewrite them"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if wrote && epoch != touched.column_epoch {
+            self.refuse_across_column_change();
+            return Err((GraphError::TxnConflict, None));
+'''
+new = '''
+        if wrote && epoch != touched.column_epoch && false {
+            self.refuse_across_column_change();
+            return Err((GraphError::TxnConflict, None));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_reseal_loses_no_concurrent_write"
+expect = "a transaction open across the new generation's start, which wrote, committed"
+
+[[canary]]
+name = "d3-a-key-being-resealed-is-rotated"
+gate = "D3"
+what = "a column key being resealed is rotated, encrypted under or decrypted while its reseal waits to be finished, which then finishes over generations it never saw"
+file = "crates/engram-server/src/admin/columns.rs"
+old = '''
+    let Some(reseal) = reseal_of(snap, realm, ns, key) else {
+        return Ok(());
+    };
+'''
+new = '''
+    let Some(reseal) = reseal_of(snap, realm, ns, key).filter(|_| false) else {
+        return Ok(());
+    };
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_key_being_resealed_is_not_rotated_encrypted_under_or_decrypted"
+expect = "ROTATE COLUMN KEY hr ON GRAPH 7/1"
+
+[[canary]]
+name = "d3-a-drop-keeps-its-stopped-reseals-row"
+gate = "D3"
+what = "a column key's drop leaves a stopped reseal's row in the catalogue, so the next start resumes a reseal of a key that is destroyed"
+file = "crates/engram-server/src/admin/columns.rs"
+old = '''
+                // A reseal of the key ends with it.
+                if let Some(r) = &reseal {
+'''
+new = '''
+                // A reseal of the key ends with it.
+                if let Some(r) = reseal.as_ref().filter(|_| false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_drop_ends_a_stopped_reseal_and_no_start_resumes_it"
+expect = "the catalogue still records the reseal"
+
+[[canary]]
+name = "d3-a-reseal-runs-over-a-pending-property"
+gate = "D3"
+what = "a reseal is asked for while a property of its key is PENDING or DECRYPTING, so it rewrites values a backfill or a decrypt is still moving"
+file = "crates/engram-server/src/admin/columns.rs"
+old = '''
+                    .find(|(_, c)| c.key == name && matches!(c.state, ColumnPhase::Pending | ColumnPhase::Decrypting))
+'''
+new = '''
+                    .find(|(_, c)| c.key == name && false && matches!(c.state, ColumnPhase::Pending | ColumnPhase::Decrypting))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_reseal_is_refused_while_a_property_of_its_key_is_pending_or_decrypting"
+expect = "a reseal over a PENDING property"

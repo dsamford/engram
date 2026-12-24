@@ -1,0 +1,22 @@
+# A list of the columnar stage's survivors unwound whole is read as the row
+# road reads it, under a gate of GraphLayer's (ledger L-2645).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2645-the-stage-takes-an-unwound-element-read-whole-for-one-it-knows"
+gate = "D3"
+what = "the stage's walk takes an element of a gathered list read whole as a use it knows, so its survivors are hydrated without the properties the element is read for, and the statement answers nodes without them"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Expr::Var(_) => !is_list(e) && !is_element(e),
+'''
+new = '''
+        Expr::Var(_) => !is_list(e),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_unwound_list_of_stage_survivors_is_read_as_the_row_road_reads_it"
+fn = "every_use_of_an_unwound_element_the_stage_does_not_know_keeps_the_whole_node"
+expect = "answered other than the row road"

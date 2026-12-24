@@ -1,0 +1,58 @@
+# A walk's column is charged for what it still holds, under a gate of
+# GraphLayer's (ledger L-2647): one canary each way.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2647-the-walk-gives-back-nothing-it-let-go"
+gate = "D3"
+what = "the aggregate walk's fold never gives back what its binds took out of a column it owns and let go, so a collect of a label's texts is charged for the column and the list together, twice what it holds, and refused at a share it fits"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                walk.taken.on = gives_back;
+'''
+new = '''
+                walk.taken.on = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walks_owned_column_is_charged_for_what_it_still_holds"
+fn = "the_batch_walks_collects_of_texts_are_answered_where_they_are_held_once"
+expect = "was refused"
+
+[[canary]]
+name = "d3-l2647-the-walk-gives-back-a-value-still-in-its-scope"
+gate = "D3"
+what = "the walk counts what a bind took as let go while it still stands in the scope it was bound into, so its charge falls under what the statement holds"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        t.let_go = t.let_go.saturating_add(t.last);
+'''
+new = '''
+        t.let_go = t.let_go.saturating_add(t.last).saturating_add(took);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walks_owned_column_is_charged_for_what_it_still_holds"
+fn = "a_walk_whose_where_drops_half_gives_back_what_it_dropped"
+expect = "a walk gave back"
+
+[[canary]]
+name = "d3-l2647-a-min-gives-back-what-it-keeps-uncharged"
+gate = "D3"
+what = "a fold with a min gives back what its walk's binds let go, though a min keeps a value a group uncharged, which the column's charge stood for: grouped by a unique key, the texts are held and nothing counts them"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        Item::Agg(site, _) => matches!(site.name.as_str(), "count" | "sum" | "avg" | "collect"),
+'''
+new = '''
+        Item::Agg(site, _) => matches!(site.name.as_str(), "count" | "sum" | "avg" | "collect" | "min"),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "batch::a_fold_gives_back_what_it_takes_only_where_it_charges_what_it_keeps::only_a_fold_of_counts_sums_averages_and_collects_with_no_group_key_gives_back"
+expect = "gives back what it takes, keeping what it does not charge"

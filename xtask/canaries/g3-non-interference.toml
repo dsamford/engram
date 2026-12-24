@@ -1,0 +1,102 @@
+# Gate G3, tenant non-interference: everything one tenant is sent is
+# independent of what any other tenant does. The gate's test is the
+# differential crates/engram-server/tests/a_tenant_observes_nothing_of_another_tenants_activity.rs:
+# realm 7 runs one transcript with realm 8 idle and again with realm 8 busy,
+# and the two must be byte for byte the same outside a reviewed exempt list.
+#
+# The first three are the leaks the harness was built to catch (H4, M38 and
+# the bookmark), each once run by hand: a value another tenant's activity
+# moves, put back where realm 7 is sent it. The last takes away what keeps a
+# neighbour's long statements from changing what realm 7 is sent at all.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g3-a-bookmark-is-sealed-from-the-stores-clock"
+gate = "G3"
+what = "a bookmark seals the store's clock, which every tenant's commit moves, instead of its own graph's commit point, so which of a tenant's bookmarks are equal tells it whether anyone else committed between them"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            Some(cipher) => crate::session::seal_bookmark(cipher, self.graph.realm(), ts),
+'''
+new = '''
+            Some(cipher) => crate::session::seal_bookmark(cipher, self.graph.realm(), {
+                let _ = ts;
+                self.graph.shared_store().now_ts()
+            }),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_tenant_observes_nothing_of_another_tenants_activity"
+fn = "a_tenant_observes_nothing_of_another_tenants_activity"
+expect = "realm 7 was told something about realm 8's activity"
+
+[[canary]]
+name = "g3-an-algorithms-as-of-is-the-stores-clock"
+gate = "G3"
+what = "an algorithm reports the store's clock as its asOf, instead of its graph's own commit sequence, so a tenant reads off it how many commits other tenants made (H4)"
+file = "crates/engram-graph/src/algo/graph.rs"
+old = '''
+            // The graph's own sequence, for the client; the kept copy is
+            // validated by the same sequence, read before the build.
+            as_of: self.commit_seq(),
+'''
+new = '''
+            // The graph's own sequence, for the client; the kept copy is
+            // validated by the same sequence, read before the build.
+            as_of: self.store.now_ts(),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_tenant_observes_nothing_of_another_tenants_activity"
+fn = "a_tenant_observes_nothing_of_another_tenants_activity"
+expect = "realm 7 was told something about realm 8's activity"
+
+[[canary]]
+name = "g3-hello-reports-the-sequential-connection-id"
+gate = "G3"
+what = "HELLO reports the server's sequential connection id instead of one drawn at random, so a peer reads off two of its own ids how many connections everyone else opened between them (M38)"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            Some(id) => id.clone(),
+            None => format!("bolt-{}", self.connection_id),
+'''
+new = '''
+            Some(_) => format!("bolt-{}", self.connection_id),
+            None => format!("bolt-{}", self.connection_id),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_tenant_observes_nothing_of_another_tenants_activity"
+fn = "a_tenant_observes_nothing_of_another_tenants_activity"
+expect = "realm 7 was told something about realm 8's activity"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_tenant_observes_nothing_of_another_tenants_activity"
+fn = "hello_reveals_no_server_wide_connection_count"
+expect = "a sequential id tells an unauthenticated peer how many connections the server has accepted"
+
+# The same change as G4's `g4-a-realm-runs-on-every-worker` (xtask/canaries/g4.toml),
+# held to G3's test: there it stalls a quiet realm's RETURN 1, here it leaves
+# realm 7 sent nothing while its neighbour's long statements run.
+[[canary]]
+name = "g3-a-neighbours-long-statements-take-every-worker"
+gate = "G3"
+what = "one realm's statements may take every engine worker while another realm is served, so a neighbour's long statements decide whether a tenant is sent anything at all"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    (workers > 1 && realms > 1).then(|| ((workers - 1) / (realms - 1)).max(1))
+'''
+new = '''
+    (workers > 1 && realms > 1 && false).then(|| ((workers - 1) / (realms - 1)).max(1))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_tenant_observes_nothing_of_another_tenants_activity"
+fn = "a_neighbours_long_running_statement_changes_nothing_a_tenant_is_sent"
+expect = "nothing was sent within 10s"

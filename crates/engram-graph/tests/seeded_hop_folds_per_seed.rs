@@ -80,11 +80,11 @@ fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     ddl(
         &g,
-        "CREATE INDEX udn_user FOR (n:UserDataNode) ON (n.userId)",
+        "CREATE INDEX udn_user FOR (n:Alder) ON (n.userId)",
     );
     ddl(
         &g,
-        "CREATE INDEX udn_type FOR (n:UserDataNode) ON (n.nodeType)",
+        "CREATE INDEX udn_type FOR (n:Alder) ON (n.nodeType)",
     );
     let mut ents = Vec::new();
     for k in 0..300i64 {
@@ -104,7 +104,7 @@ fn corpus() -> Graph {
     for k in 0..3i64 {
         let mut m = BTreeMap::new();
         m.insert("label".to_string(), Value::Str(format!("Topic {k}")));
-        topics.push(g.create_node(&["Topic".into()], &m).expect("topic"));
+        topics.push(g.create_node(&["Plover".into()], &m).expect("topic"));
     }
     for i in 0..4800i64 {
         let k = i / 12;
@@ -113,18 +113,18 @@ fn corpus() -> Graph {
         m.insert("userId".to_string(), Value::Str(format!("u{:02}", i % 12)));
         m.insert("nodeId".to_string(), Value::Str(format!("mail-{i:05}")));
         if k % 8 == 0 {
-            m.insert("abuseStatus".to_string(), Value::Str("quarantined".into()));
+            m.insert("cedarFrond".to_string(), Value::Str("quarantined".into()));
         } else if k % 8 == 1 {
-            m.insert("abuseStatus".to_string(), Value::Str("clean".into()));
+            m.insert("cedarFrond".to_string(), Value::Str("clean".into()));
         }
-        let n = g.create_node(&["UserDataNode".into()], &m).expect("email");
+        let n = g.create_node(&["Alder".into()], &m).expect("email");
         for j in 0..5i64 {
             let e = ents[((i * 7 + j * 31) % 300) as usize];
-            g.create_rel(n, "MENTIONS", e, &BTreeMap::new())
+            g.create_rel(n, "DRIFTS_TO", e, &BTreeMap::new())
                 .expect("mentions");
         }
         if k % 10 == 0 {
-            g.create_rel(n, "MENTIONS", topics[(k % 3) as usize], &BTreeMap::new())
+            g.create_rel(n, "DRIFTS_TO", topics[(k % 3) as usize], &BTreeMap::new())
                 .expect("topic");
         }
     }
@@ -133,8 +133,8 @@ fn corpus() -> Graph {
 
 /// The production statement: the mentioned-entity aggregate over ONE
 /// user's emails, its top twenty.
-const ORIG: &str = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) \
-    WHERE n.abuseStatus IS NULL OR n.abuseStatus IN ['clean', 'approved'] \
+const ORIG: &str = "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) \
+    WHERE n.cedarFrond IS NULL OR n.cedarFrond IN ['clean', 'approved'] \
     RETURN e.name AS name, e.type AS type, count(*) AS cnt ORDER BY cnt DESC, name LIMIT 20";
 
 /// A bare `count(*)` (or `count(e)`) from a sought start reads no edge:
@@ -145,8 +145,8 @@ fn a_a_bare_count_sums_degrees_per_seed() {
     let g = corpus();
     let p = params("u03");
     for src in [
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) RETURN count(*) AS n",
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) RETURN count(e) AS n",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) RETURN count(*) AS n",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) RETURN count(e) AS n",
     ] {
         let want = general(&g, src, &p);
         assert_eq!(
@@ -173,7 +173,7 @@ fn a_a_bare_count_sums_degrees_per_seed() {
 fn b_a_labelled_far_end_counts_member_peers_only() {
     let g = corpus();
     let p = params("u05");
-    let src = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e:Entity) RETURN count(*) AS n";
+    let src = "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e:Entity) RETURN count(*) AS n";
     let want = general(&g, src, &p);
     assert_eq!(want, vec![vec![Value::Int(2_000)]], "fixture");
     let (got, c) = traced(&g, src, &p);
@@ -190,8 +190,8 @@ fn b_a_labelled_far_end_counts_member_peers_only() {
 fn c_the_starts_predicate_drops_seeds_before_their_edges() {
     let g = corpus();
     let p = params("u07");
-    let src = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) \
-        WHERE n.abuseStatus IS NULL OR n.abuseStatus IN ['clean', 'approved'] \
+    let src = "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) \
+        WHERE n.cedarFrond IS NULL OR n.cedarFrond IN ['clean', 'approved'] \
         RETURN count(*) AS n";
     let want = general(&g, src, &p);
     let Value::Int(n) = want[0][0] else {
@@ -226,7 +226,7 @@ fn d_a_far_end_key_folds_once_per_distinct_end() {
         "per distinct end, not per edge — {exprs} expressions"
     );
     // Without the LIMIT, every group — the topics' null keys included.
-    let all = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) \
+    let all = "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) \
         RETURN e.name AS name, e.type AS type, count(*) AS cnt ORDER BY cnt DESC, name";
     let want = general(&g, all, &p);
     let (got, c) = traced(&g, all, &p);
@@ -240,8 +240,8 @@ fn d_a_far_end_key_folds_once_per_distinct_end() {
 fn e_a_far_end_residual_is_evaluated_per_end() {
     let g = corpus();
     let p = params("u09");
-    let src = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) \
-        WHERE n.abuseStatus IS NULL AND e.type = 'person' \
+    let src = "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) \
+        WHERE n.cedarFrond IS NULL AND e.type = 'person' \
         RETURN e.name AS name, count(*) AS n ORDER BY n DESC, name LIMIT 5";
     let want = general(&g, src, &p);
     assert_eq!(want.len(), 5, "fixture");
@@ -257,7 +257,7 @@ fn e_a_far_end_residual_is_evaluated_per_end() {
 fn f_a_start_key_with_a_bare_count_sums_degrees() {
     let g = corpus();
     let p = params("u04");
-    let src = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) \
+    let src = "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) \
         RETURN n.nodeId AS id, count(*) AS n ORDER BY n DESC, id LIMIT 10";
     let want = general(&g, src, &p);
     assert_eq!(want.len(), 10, "fixture");
@@ -274,14 +274,14 @@ fn g_the_other_shapes_walk_the_survivors_edges() {
     let g = corpus();
     let p = params("u06");
     for src in [
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) \
+        "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) \
          RETURN n.nodeId AS id, e.type AS type, count(*) AS n ORDER BY id, type LIMIT 10",
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) \
+        "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) \
          RETURN e.type AS type, count(DISTINCT e.name) AS n ORDER BY type",
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) \
+        "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) \
          WHERE n.nodeId <> e.name RETURN e.type AS type, count(*) AS n ORDER BY type",
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) \
-         WHERE n.abuseStatus IS NULL RETURN e.type AS type, min(e.name) AS first ORDER BY type",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) \
+         WHERE n.cedarFrond IS NULL RETURN e.type AS type, min(e.name) AS first ORDER BY type",
     ] {
         let want = general(&g, src, &p);
         assert!(!want.is_empty(), "fixture: `{src}`");
@@ -300,10 +300,10 @@ fn h_the_whole_type_walk_is_unchanged() {
     let g = corpus();
     let p = params("u01");
     for src in [
-        "MATCH (n:UserDataNode {nodeType: 'email'})-[:MENTIONS]->(e) \
-         WHERE n.abuseStatus IS NULL RETURN e.type AS type, count(*) AS n ORDER BY type",
-        "MATCH (n:UserDataNode {nodeType: 'email'})-[:MENTIONS]->(e:Entity) \
-         WHERE n.abuseStatus IS NULL AND e.type = 'org' RETURN count(*) AS n",
+        "MATCH (n:Alder {nodeType: 'email'})-[:DRIFTS_TO]->(e) \
+         WHERE n.cedarFrond IS NULL RETURN e.type AS type, count(*) AS n ORDER BY type",
+        "MATCH (n:Alder {nodeType: 'email'})-[:DRIFTS_TO]->(e:Entity) \
+         WHERE n.cedarFrond IS NULL AND e.type = 'org' RETURN count(*) AS n",
     ] {
         let want = general(&g, src, &p);
         let (got, c) = traced(&g, src, &p);
@@ -326,7 +326,7 @@ fn i_an_unknown_user_folds_nothing() {
     assert_eq!(count_of(&c, "store.gets"), 0, "{c:?}");
     let (got, _) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:MENTIONS]->(e) RETURN count(*) AS n",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:DRIFTS_TO]->(e) RETURN count(*) AS n",
         &p,
     );
     assert_eq!(got, vec![vec![Value::Int(0)]]);

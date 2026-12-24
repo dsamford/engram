@@ -1,0 +1,95 @@
+# The working set names every column kept since it was last listed, under a
+# gate of GraphLayer's (ledger L-2657).
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2657-a-keep-is-not-noted-for-the-working-set"
+gate = "D3"
+what = "a column's keep is not noted for the working set, so a column a statement kept and a write retired before the listing is not named, and the next start builds it on its first statements' time"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        keeps.since.insert(key, (bytes, by_warm));
+'''
+new = '''
+        let _ = (bytes, by_warm);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "working_set_tests::a_column_a_statement_kept_and_a_write_retired_is_named_asked_for"
+expect = "was not named asked for"
+
+[[canary]]
+name = "d3-l2657-a-warmed-column-hides-a-write-made-while-it-was-gathered"
+gate = "D3"
+what = "the warm keeps a column under a stamp read after its gathering, so a write made while it was gathered, to a member already read, a deletion or a new member, is hidden from the column the cache then serves as current"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if !fits || !self.keep_prop_column_gathered(label, group[j].prop, at, col, gather.as_ref()) {
+'''
+new = '''
+            if !fits || !self.keep_prop_column_gathered(label, group[j].prop, at.and(self.column_stamp()), col, gather.as_ref()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_the_warm_gathers_answers_as_the_rows_beside_its_statements"
+fn = "a_write_while_the_warm_gathers_leaves_the_column_answering_as_the_rows"
+expect = "answered other rows than the records"
+
+[[canary]]
+name = "d3-l2657-a-statement-gathers-a-column-the-warm-is-gathering"
+gate = "D3"
+what = "a statement that wants a column the warm is gathering gathers it whole a second time beside it, and keeps it"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        && cache_label.is_some_and(|l| graph.warm_is_gathering(l, &reads.props, &reads.presence))
+'''
+new = '''
+        && cache_label.is_some_and(|l| l.is_empty() && graph.warm_is_gathering(l, &reads.props, &reads.presence))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_the_warm_gathers_answers_as_the_rows_beside_its_statements"
+fn = "a_statement_wanting_a_column_the_warm_is_gathering_reads_the_rows"
+expect = "gathered the column a second time"
+
+[[canary]]
+name = "d3-l2657-the-working-set-is-rebuilt-before-listening"
+gate = "D3"
+what = "a start rebuilds the columns its last process held and asked for before it listens, and answers nothing until they are gathered"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            // thread (ledger L-2657).
+'''
+new = '''
+            // thread (ledger L-2657).
+            let _ = warm_graph.warm_prop_columns(&want);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_start_listens_before_it_rebuilds_its_working_set"
+fn = "a_start_listens_before_it_rebuilds_its_working_set"
+expect = "gathered before the server listened"
+
+[[canary]]
+name = "d3-l2657-the-warm-keeps-its-column-without-its-note"
+gate = "D3"
+what = "the warm keeps a column without the note it filed before its first read, so the commits beside its gathering, which the note carried, leave the column a step behind, and its first reader retires it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if !fits || !self.keep_prop_column_gathered(label, group[j].prop, at, col, gather.as_ref()) {
+'''
+new = '''
+            if !fits || !self.keep_prop_column_gathered(label, group[j].prop, at, col, None) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_the_warm_rebuilds_beside_a_writer_answers_from_itself"
+fn = "a_column_the_warm_rebuilds_beside_a_writer_answers_from_itself"
+expect = "answered from the column"

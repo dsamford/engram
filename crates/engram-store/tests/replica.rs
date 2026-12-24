@@ -296,3 +296,29 @@ fn a_content_swap_with_equal_counts_is_caught_by_the_HEAD() {
         other => panic!("expected the head mismatch, got {other:?}"),
     }
 }
+
+/// A REPLICATED ENTRY PAST THE CLOCK IS REFUSED BY NAME (ledger L-2040): one
+/// committed at a timestamp past any a store's clock reaches, its chain
+/// recomputed, was refused as "an undecodable payload".
+#[test]
+fn an_entry_committed_past_the_clock_is_refused_as_that() {
+    let primary = primary_with(3);
+    let mut entries = primary.log_tail(0);
+    let at = entries.len() - 1;
+    entries[at].header.commit_ts = engram_log::COUNTER_LIMIT;
+    let prev = entries[at - 1].hash;
+    let e = &mut entries[at];
+    e.hash = engram_log::CommitLog::chain_hash(&prev, e.seq, &e.header, &e.payload);
+    let seq = entries[at].seq;
+    let mut replica = Replica::new();
+    let refused = replica.apply(&entries).expect_err("an entry past the clock was applied");
+    assert_eq!(
+        refused,
+        ApplyError::PastTheClock {
+            seq,
+            commit_ts: engram_log::COUNTER_LIMIT,
+        }
+    );
+    assert!(refused.to_string().contains("past any a store's clock reaches"), "{refused}");
+    assert_eq!(replica.next_seq(), seq, "what came before it is applied, and it is not");
+}

@@ -11,7 +11,7 @@
 //!    ids instead of the label.
 //!
 //! The production shape (2026-09-04, v97 measured on the pod): `MATCH
-//! (g:GeopoliticalEvent) WHERE g.eventId STARTS WITH 'edgar-8k-' RETURN
+//! (g:Crag) WHERE g.eventId STARTS WITH 'edgar-8k-' RETURN
 //! count(g)` sought 3.9k of 44k and then cloned 44k strings to bind 3.9k
 //! (7.3 ms vs Neo4j 1.4); the multi-clause original evaluated three conjuncts
 //! (two datetime parses) over all 44k on the general path (32 ms vs 10.9).

@@ -146,6 +146,27 @@ pub struct AlgoResult {
     pub outside: u64,
     /// Extra per-algorithm summary values (modularity, community count).
     pub extra: Vec<(String, Value)>,
+    /// What the values were computed from, by property, so a statement that
+    /// may not read it is not served them (remediation plan M10).
+    pub computed_from: ComputedFrom,
+}
+
+/// What an algorithm result was computed from, by property.
+///
+/// A `mutate` result is cached for the graph, not for the statement that
+/// computed it, and `engram.algo.result.stream` serves it to any statement
+/// that names its key — one whose session may not read the weight it was
+/// computed from included. So the result carries what it read, and is held to
+/// the reading statement's scope by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComputedFrom {
+    /// A projection read from the store, weighted by these properties: its
+    /// `relationshipWeightProperty`, if it had one.
+    Properties(Vec<String>),
+    /// A projection `engram.algo.project` built from rows, whose weights are
+    /// whatever its statement computed: that statement could read every
+    /// property but these.
+    RowsReadingAllBut(std::collections::BTreeSet<String>),
 }
 
 impl AlgoResult {
@@ -263,7 +284,13 @@ pub fn distribution(values: &[f64]) -> Vec<(String, Value)> {
         return Vec::new();
     }
     let mut v = values.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // A total order with every NaN last, as ORDER BY sorts them (ledger
+    // L-2263). A score can be NaN (a similarity of two zero vectors), and a
+    // comparator that takes a NaN as equal to everything is no order: the
+    // sort panics on it. Not `total_cmp` alone, which places a NaN by its
+    // sign bit: one made at run time by `0.0 / 0.0` has it set and would
+    // sort first, below -Infinity, to be read as the minimum.
+    v.sort_by(|a, b| a.is_nan().cmp(&b.is_nan()).then(a.total_cmp(b)));
     let at = |p: f64| -> f64 {
         let i = ((v.len() as f64 - 1.0) * p).round() as usize;
         v[i.min(v.len() - 1)]
@@ -278,4 +305,32 @@ pub fn distribution(values: &[f64]) -> Vec<(String, Value)> {
         ("p90".to_string(), Value::Float(at(0.90))),
         ("p99".to_string(), Value::Float(at(0.99))),
     ]
+}
+
+/// A score can be NaN, and the distribution of a `stats` row stands on it
+/// (ledger L-2263): every NaN sorts last, whatever its sign bit.
+#[cfg(test)]
+mod a_distribution_over_a_nan_score {
+    use super::distribution;
+    use engram_cypher::Value;
+
+    #[test]
+    fn stands_and_holds_every_nan_last() {
+        let mut scores: Vec<f64> = (0..600).map(|i| f64::from((i * 37) % 601)).collect();
+        // Thirty NaNs: half as arithmetic leaves them (the sign bit set on
+        // x86), half as text is read.
+        for i in (0..600).step_by(20) {
+            scores[i] = if i % 40 == 0 { -f64::NAN } else { f64::NAN };
+        }
+        let rows = distribution(&scores);
+        let of = |name: &str| match rows.iter().find(|(k, _)| k == name) {
+            Some((_, Value::Float(f))) => *f,
+            other => panic!("{name}: {other:?}"),
+        };
+        let least = scores.iter().copied().filter(|f| !f.is_nan()).fold(f64::INFINITY, f64::min);
+        assert_eq!(of("min"), least, "the minimum is a number, not a NaN that sorted first");
+        assert!(of("max").is_nan(), "the maximum is NaN: one is present and it is the greatest");
+        assert!(!of("p50").is_nan() && !of("p90").is_nan(), "five in a hundred are NaN: the 90th percentile is a number");
+        assert!(of("p99").is_nan(), "and the 99th is among the NaNs");
+    }
 }

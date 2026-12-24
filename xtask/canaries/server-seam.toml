@@ -1,0 +1,34 @@
+# The gates of engram-server's own paths, `ServerSeam` (ledger L-1774), whose
+# executed canaries no earlier registry holds (ledger L-1788).
+#
+# Each change builds without a warning, as CI builds.
+
+# A stop wakes the threads that wait on a condition of their own (ledger
+# L-1672): the refusals' thread and the local accounts' known-addresses
+# writer each register a waker with the control, and without it a host's
+# close waits out their poll — with a minute's poll, past a ten-second grace.
+[[canary]]
+name = "d3-a-stop-leaves-its-wakers-asleep"
+gate = "D3"
+what = "a stop takes the wakers registered with it and calls none, so a thread that waits on a condition of its own — the refusals' thread, the local accounts' writer — sleeps out its poll, and a host's close waits on it"
+file = "crates/engram-server/src/control.rs"
+old = '''
+        let wakers = std::mem::take(&mut *lock(&self.wakers));
+        for wake in wakers {
+            wake();
+        }
+'''
+new = '''
+        let wakers = std::mem::take(&mut *lock(&self.wakers));
+        drop(wakers);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "control::tests::a_stop_wakes_a_thread_waiting_on_a_condition_of_its_own"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_stopped_database_releases_its_port_its_threads_and_its_data"
+fn = "a_close_of_a_host_that_served_no_socket_does_not_wait_out_a_quiet_sockets_poll"

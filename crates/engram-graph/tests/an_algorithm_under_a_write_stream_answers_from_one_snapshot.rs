@@ -107,6 +107,7 @@ fn a_run_concurrent_with_writes_answers_from_a_single_consistent_snapshot() {
     let done = Arc::new(AtomicBool::new(false));
 
     std::thread::scope(|s| {
+        let _stop = SetOnDrop(&go);
         // Relationships rather than properties, because only an EDGE change
         // moves the adjacency epoch the projection is keyed on — a property
         // write would leave every projection current and this test would
@@ -234,10 +235,12 @@ fn a_cached_result_keeps_describing_the_snapshot_it_was_computed_at() {
     };
 
     q(
-        "CALL engram.algo.degree.mutate({nodeLabels:['N'], relationshipTypes:['R'],        mutateKey:'snap'}) YIELD mutateKey RETURN mutateKey",
+        "CALL engram.algo.degree.mutate({nodeLabels:['N'], relationshipTypes:['R'], \
+         mutateKey:'snap'}) YIELD mutateKey RETURN mutateKey",
     );
     let before = q(
-        "CALL engram.algo.result.stream({mutateKey:'snap'}) YIELD value                     RETURN count(value)",
+        "CALL engram.algo.result.stream({mutateKey:'snap'}) YIELD value \
+         RETURN count(value)",
     );
     let as_of = q("CALL engram.algo.result.list() YIELD mutateKey, asOf, stale \
                    RETURN asOf")[0][0]
@@ -277,4 +280,15 @@ fn a_cached_result_keeps_describing_the_snapshot_it_was_computed_at() {
         "after 25 edge writes the cached result must REPORT itself stale rather than the \
          engine quietly refreshing it",
     );
+}
+
+/// Sets its flag when it drops, by a panic too: a scope joins its threads
+/// before it returns, so a failed assertion in its body, with its threads
+/// still waiting on the flag, was a hang with the assertion's message held.
+struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }

@@ -1,0 +1,67 @@
+# G4's admission, and the fair share of the workers when tenants outnumber
+# them (G4-fair-share/admission, ledger L-1382): the hand canaries its fix
+# stage was proved by. Two more of them make the change of an entry already
+# here, whose G4 phase they add to it: `g4-a-certificate-claims-nobody` and
+# `g4-a-certificates-failures-back-it-off-everywhere` in g4-tenant-shares.toml
+# (phase (viii)); the plain principal-wide canary is
+# `g4-a-forged-token-backs-its-subject-off-everywhere` in g4.toml (phase
+# (vii)).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g4-one-source-fills-the-authentication-queue"
+gate = "G4"
+what = "a source's logins waiting to be verified are not held to its share of the queue, so one address fills the authentication queue and every other tenant's LOGON is refused as the server having no thread to verify it"
+file = "crates/engram-server/src/auth_pool.rs"
+old = '''
+        if n >= self.share {
+'''
+new = '''
+        if n >= self.share.max(usize::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "one_source_cannot_fill_the_authentication_queue"
+fn = "one_source_cannot_fill_the_authentication_queue"
+
+[[canary]]
+name = "g4-every-source-counts-as-one-before-logon"
+gate = "G4"
+what = "the unauthenticated connections a source holds are counted as every source's together, so once one address holds its share of the connections not yet logged on, every other address is refused one too"
+file = "crates/engram-authz/src/throttle.rs"
+old = '''
+        let n = self.open.get(source).copied().unwrap_or(0);
+'''
+new = '''
+        let n = self.open_total;
+'''
+
+# Phase (ix): the assertion the change fails, realm 2's own address
+# refused, not the phase's words, which its latency bounds share.
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "realm 2's bob's password LOGON from an address of its own was refused"
+
+[[canary]]
+name = "g4-realms-outnumbering-the-workers-never-take-turns"
+gate = "G4"
+what = "the dispatch never has tenants' realms take turns when they outnumber the workers, so on a server of two workers two realms' slow statements hold both and a third realm waits for them to end"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            Some(tenants) => (share_of(self.on_duty(), tenants), tenants > self.on_duty()),
+'''
+new = '''
+            Some(tenants) => (share_of(self.on_duty(), tenants), false),
+'''
+
+# Phase (i): realm 2's statement waits past the test's patience for a
+# worker, not the phase's words, which its p99 bound shares.
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another_while_realms_outnumber_the_workers"
+expect = "realm 2's RETURN 1: no answer within 10s — its worker is held"

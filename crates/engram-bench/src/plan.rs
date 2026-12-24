@@ -1053,7 +1053,7 @@ mod tests {
         let back = engram_cypher::json::from_json(&r.to_json()).expect("json");
         assert_eq!(PlanOp::from_value(&back), Ok(r));
 
-        // A textual binding — the platform id list, the value that would break
+        // A textual binding — an application id list, the value that would break
         // a whitespace-separated format.
         let mut params = BTreeMap::new();
         params.insert("idlist".to_string(), Param::Text("[1, 14, 27]".to_string()));

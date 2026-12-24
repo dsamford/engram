@@ -36,7 +36,7 @@ fn corpus() -> Graph {
         .map(|p| {
             let post = node(&["Message", "Post"], 1000 + p);
             rel(post, "BY", people[p as usize]);
-            rel(forums[(p % 7) as usize], "CONTAINS", post);
+            rel(forums[(p % 7) as usize], "BURROWS_IN", post);
             post
         })
         .collect();
@@ -76,14 +76,14 @@ fn the_bi17_shape_is_walked_from_its_bound_message_with_the_same_answer() {
     let (rows, c) = run(
         &g,
         "MATCH (t:Tag {id: 1}), (m:Message)-[:TAG]->(t), \
-               (p:Person)<-[:BY]-(m)-[:REPLY*0..]->(post:Post)<-[:CONTAINS]-(f:Forum) \
+               (p:Person)<-[:BY]-(m)-[:REPLY*0..]->(post:Post)<-[:BURROWS_IN]-(f:Forum) \
          RETURN m.id, p.id, post.id, f.id ORDER BY m.id",
     );
     let (oracle, _) = run(
         &g,
         "MATCH (t:Tag {id: 1})<-[:TAG]-(m:Message) \
          MATCH (m)-[:BY]->(p:Person) \
-         MATCH (m)-[:REPLY*0..]->(post:Post)<-[:CONTAINS]-(f:Forum) \
+         MATCH (m)-[:REPLY*0..]->(post:Post)<-[:BURROWS_IN]-(f:Forum) \
          RETURN m.id, p.id, post.id, f.id ORDER BY m.id",
     );
     assert_eq!(rows.len(), 200, "100 tagged comments and their 100 tagged replies");

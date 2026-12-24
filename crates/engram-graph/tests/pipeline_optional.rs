@@ -30,7 +30,7 @@ use engram_store::Store;
 /// NULL-fill row (`count(post)` = 0, present), f1 one match, f0 two, f3 three.
 ///
 /// HAS_CREATOR (post -> person): pe0 wrote {p0,p1,p3}, pe1 wrote {p2,p4}, pe2
-/// wrote {p5}. MEMBER_OF (person -> forum): pe0->f0, pe1->f1, pe2->f2 — so the
+/// wrote {p5}. FLOWS_INTO (person -> forum): pe0->f0, pe1->f1, pe2->f2 — so the
 /// connecting-path OPTIONAL `(person)<-[:HAS_CREATOR]-(post)-[:CONTAINER_OF]->
 /// (forum)` matches (pe0,f0) twice, (pe1,f1) once, and (pe2,f2) NOT AT ALL (pe2's
 /// only post p5 lives in f3), giving that pair a null-fill row.
@@ -71,10 +71,10 @@ fn optg() -> Graph {
         g.create_rel(p[post], "HAS_CREATOR", pe[person], &BTreeMap::new())
             .expect("HAS_CREATOR");
     }
-    // MEMBER_OF: person -> forum.
+    // FLOWS_INTO: person -> forum.
     for (person, forum) in [(0, 0), (1, 1), (2, 2)] {
-        g.create_rel(pe[person], "MEMBER_OF", f[forum], &BTreeMap::new())
-            .expect("MEMBER_OF");
+        g.create_rel(pe[person], "FLOWS_INTO", f[forum], &BTreeMap::new())
+            .expect("FLOWS_INTO");
     }
     g
 }
@@ -171,7 +171,7 @@ fn opt_count_star_counts_the_null_row_count_var_does_not() {
 #[test]
 fn opt_connecting_path_semijoin_null_fill() {
     let g = optg();
-    let src = "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+    let src = "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
                OPTIONAL MATCH (person)<-[:HAS_CREATOR]-(post:Post)-[:CONTAINER_OF]->(forum) \
                RETURN person.pid AS pid, count(post) AS c ORDER BY pid";
     agrees_and_fires(&g, src);
@@ -317,11 +317,11 @@ fn opt_inner_where_property_predicate() {
 }
 
 /// A MULTI-HOP outer chain feeding the optional (the outer is not just a bare
-/// scan): `(a)-[:MEMBER_OF]->(forum)` then the connecting-path optional.
+/// scan): `(a)-[:FLOWS_INTO]->(forum)` then the connecting-path optional.
 #[test]
 fn opt_multihop_outer_chain() {
     let g = optg();
-    let src = "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+    let src = "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
                OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
                RETURN person.pid AS pid, count(post) AS c ORDER BY pid";
     agrees_and_fires(&g, src);
@@ -340,15 +340,15 @@ fn nullable_group_keys_fire() {
          RETURN post.len AS plen, count(*) AS c ORDER BY plen",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN post, count(member) AS cm",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN member, count(post) AS cp",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          WITH forum, member.pid AS mpid, collect(DISTINCT post.len) AS lens \
          RETURN forum.fid AS fid, mpid, lens ORDER BY fid, mpid",
     ] {
@@ -399,7 +399,7 @@ fn opt_declines_outside_the_class() {
 // operator counter.
 //
 // In `optg()`: leg 1 `(forum)<-[:CONTAINER_OF]-(post)` is EMPTY for f2 only;
-// leg 2 `(forum)<-[:MEMBER_OF]-(member)` is EMPTY for f3 only (pe0→f0, pe1→f1,
+// leg 2 `(forum)<-[:FLOWS_INTO]-(member)` is EMPTY for f3 only (pe0→f0, pe1→f1,
 // pe2→f2). So f2 is a first-leg miss, f3 a second-leg miss, f0/f1 match both.
 
 /// The whole two-leg matrix over an outer var: `count(*)`, `count(leg1)`,
@@ -410,7 +410,7 @@ fn multi_opt_two_legs_rooted_at_outer_matrix() {
     let g = optg();
     let two = "MATCH (forum:Forum) \
                OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-               OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) ";
+               OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) ";
     for tail in [
         "RETURN count(*) AS c",
         "RETURN count(post) AS c",
@@ -465,7 +465,7 @@ fn multi_opt_per_leg_where_first_second_and_both_empty() {
     let g = optg();
     let src = "MATCH (forum:Forum) \
                OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) WHERE post.len >= 40 \
-               OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) WHERE member.pid <> 2 \
+               OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) WHERE member.pid <> 2 \
                RETURN forum.fid AS fid, count(*) AS cs, count(post) AS cp, count(member) AS cm ORDER BY fid";
     agrees_and_fires(&g, src);
     let (on, _) = both(&g, src, BTreeMap::new());
@@ -483,7 +483,7 @@ fn multi_opt_per_leg_where_first_second_and_both_empty() {
     // optional columns.
     let core = "MATCH (forum:Forum) \
                 OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) WHERE post.len >= 40 \
-                OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) WHERE member.pid <> 2 \
+                OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) WHERE member.pid <> 2 \
                 RETURN forum.fid AS fid, post.len AS plen, member.pid AS mpid";
     agrees_and_fires(&g, core);
     let (on, _) = both(&g, core, BTreeMap::new());
@@ -501,7 +501,7 @@ fn multi_opt_every_outer_row_misses_both_legs() {
     let g = optg();
     let src = "MATCH (forum:Forum) \
                OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) WHERE post.len >= 100 \
-               OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) WHERE member.pid >= 5 \
+               OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) WHERE member.pid >= 5 \
                RETURN count(*) AS cs, count(post) AS cp, count(member) AS cm";
     agrees_and_fires(&g, src);
     let (on, _) = both(&g, src, BTreeMap::new());
@@ -520,17 +520,17 @@ fn multi_opt_three_legs() {
     for src in [
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(big:Post) WHERE big.len >= 50 \
          RETURN forum.fid AS fid, count(*) AS cs, count(post) AS cp, count(member) AS cm, count(big) AS cb ORDER BY fid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(big:Post) WHERE big.len >= 50 \
          RETURN forum.fid AS fid, post.len AS plen, member.pid AS mpid, big.len AS blen",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(big:Post) WHERE big.len >= 50 \
          RETURN count(*) AS cs",
     ] {
@@ -541,7 +541,7 @@ fn multi_opt_three_legs() {
         &g,
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(big:Post) WHERE big.len >= 50 \
          RETURN forum.fid AS fid, count(*) AS cs, count(post) AS cp, count(member) AS cm, count(big) AS cb ORDER BY fid",
         BTreeMap::new(),
@@ -566,15 +566,15 @@ fn multi_opt_three_legs() {
 fn multi_opt_legs_rooted_at_different_outer_vars_and_connecting_second_leg() {
     let g = optg();
     for src in [
-        "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+        "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
          OPTIONAL MATCH (person)<-[:HAS_CREATOR]-(authored:Post) \
          RETURN person.pid AS pid, count(*) AS cs, count(post) AS cp, count(authored) AS ca ORDER BY pid",
-        "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+        "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
          OPTIONAL MATCH (person)<-[:HAS_CREATOR]-(ap:Post)-[:CONTAINER_OF]->(forum) \
          RETURN person.pid AS pid, count(*) AS cs, count(post) AS cp, count(ap) AS ca ORDER BY pid",
-        "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+        "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
          OPTIONAL MATCH (person)<-[:HAS_CREATOR]-(ap:Post)-[:CONTAINER_OF]->(forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
          RETURN person.pid AS pid, post.len AS plen, ap.len AS alen",
@@ -585,7 +585,7 @@ fn multi_opt_legs_rooted_at_different_outer_vars_and_connecting_second_leg() {
     // ca 0. (pe0, f0): 2 posts × 2 connecting posts = 4 rows.
     let (on, _) = both(
         &g,
-        "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+        "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
          OPTIONAL MATCH (person)<-[:HAS_CREATOR]-(ap:Post)-[:CONTAINER_OF]->(forum) \
          RETURN person.pid AS pid, count(*) AS cs, count(post) AS cp, count(ap) AS ca ORDER BY pid",
@@ -613,7 +613,7 @@ fn multi_opt_merge_order_across_rounds() {
     // so round 2 null-fills EVERY round-1 row (matches and null-fills alike).
     let src = "MATCH (forum:Forum) \
                OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-               OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+               OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
                RETURN forum.fid AS fid, post.len AS plen, member.pid AS mpid";
     agrees_and_fires(&g, src);
     let (on, _) = both(&g, src, BTreeMap::new());
@@ -648,35 +648,35 @@ fn multi_opt_declines() {
          RETURN forum.fid AS fid, count(post) AS cp, count(person) AS cpe ORDER BY fid",
         // A later OPTIONAL CLOSING (semijoin) onto an earlier OPTIONAL's nullable var.
         "MATCH (forum:Forum) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post)-[:HAS_CREATOR]->(member) \
          RETURN forum.fid AS fid, count(member) AS cm, count(post) AS cp ORDER BY fid",
         // A later OPTIONAL's WHERE reading an earlier OPTIONAL's nullable var.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) WHERE post.len > 10 \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) WHERE post.len > 10 \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm ORDER BY fid",
         // A VARIABLE-LENGTH hop in the FIRST leg.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF*1..2]-(post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm ORDER BY fid",
         // A VARIABLE-LENGTH hop in the SECOND leg.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF*1..2]-(member) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO*1..2]-(member) \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm ORDER BY fid",
         // (A nullable GROUPING key — bare, or a direct property — is an
         // ACCEPTED shape since fix 30 (v105): see `nullable_group_keys_fire`.)
         // A second-leg nullable var in a non-count/collect aggregate.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, sum(member.pid) AS s ORDER BY fid",
         // A second-leg nullable var as an ORDER BY key in the core tail.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, member.pid AS mpid ORDER BY member.pid LIMIT 5",
     ];
     for src in declines {
@@ -972,7 +972,7 @@ fn opt_fold_counts_the_null_fill_row_as_one() {
                 OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post)-[:HAS_CREATOR]->(w:Person) \
                 RETURN count(*) AS n";
     assert_eq!(opt_folds(&g, deep, 1), vec![vec![Value::Int(7)]]);
-    let connecting = "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+    let connecting = "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
                       OPTIONAL MATCH (person)<-[:HAS_CREATOR]-(post:Post)\
                       -[:CONTAINER_OF]->(forum) RETURN count(*) AS n";
     // (pe0,f0) → 2, (pe1,f1) → 1, (pe2,f2) → 0 ⇒ 1: total 4.
@@ -986,7 +986,7 @@ fn opt_fold_multiplies_two_legs() {
     let g = optg();
     let src = "MATCH (forum:Forum) \
                OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-               OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+               OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
                RETURN count(*) AS n";
     // posts × members with max(1,·): f0 2×1, f1 1×1, f2 max(1,0)×1, f3 3×max(1,0).
     assert_eq!(opt_folds(&g, src, 2), vec![vec![Value::Int(7)]]);
@@ -994,7 +994,7 @@ fn opt_fold_multiplies_two_legs() {
     // per-leg decision is independent, so exactly ONE folds.
     let mixed = "MATCH (forum:Forum) \
                  OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-                 OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+                 OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
                  RETURN count(member) AS n";
     let (on, fold_off, general) = fold_triple(&g, mixed);
     assert_eq!(on, general);
@@ -1103,7 +1103,7 @@ fn opt_fold_multiplies_two_paths_of_one_leg() {
     let g = optg();
     let src = "MATCH (forum:Forum) \
                OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post), \
-               (forum)<-[:MEMBER_OF]-(member:Person) \
+               (forum)<-[:FLOWS_INTO]-(member:Person) \
                RETURN count(*) AS n";
     // f0: 2 posts × 1 member = 2; f1: 1 × 1 = 1; f2: 0 posts ⇒ max(1,0) = 1;
     // f3: 3 posts × 0 members ⇒ max(1,0) = 1. Total 5 — and NOT the 7 the two
@@ -1112,7 +1112,7 @@ fn opt_fold_multiplies_two_paths_of_one_leg() {
     // Keyed, so the per-outer-row weights are visible one at a time.
     let keyed = "MATCH (forum:Forum) \
                  OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post), \
-                 (forum)<-[:MEMBER_OF]-(member:Person) \
+                 (forum)<-[:FLOWS_INTO]-(member:Person) \
                  RETURN forum.fid AS k, count(*) AS n ORDER BY k";
     assert_eq!(
         opt_folds(&g, keyed, 1),

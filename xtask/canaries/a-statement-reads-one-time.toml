@@ -1,0 +1,24 @@
+# Every row of a statement reads one time, the graph's clock as the
+# statement started (ledger L-2669). The change below installs no clock at
+# the statement's start, so each evaluation reads the graph's clock as
+# another session has moved it.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-statements-rows-read-the-clock-as-it-moves"
+gate = "D3"
+what = "a statement's rows read the graph's clock as another session moves it, so one statement reads two times"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if crate::statement_clock().is_none() {
+'''
+new = '''
+    if crate::statement_clock().is_none() && graph.wall_ms().is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_statement_reads_one_time"
+fn = "every_row_of_a_statement_reads_the_time_it_started_at"
+expect = "the clock as another session moved it"

@@ -18,7 +18,7 @@
 //! segments compacts, and the refresh waits for it.
 //!
 //! It hid because a compaction that retires nothing logs nothing, and because
-//! the shape of the starvation is invisible in a long run: on the bench pod a
+//! the shape of the starvation is invisible in a long run: on the benchmark machine a
 //! 400 s sweep took one compaction at the front and then ran the pass at its
 //! tick for the remaining 380 s, which looks healthy. A 70 s window taken
 //! inside that first compaction reported `refresh_runs` frozen at 20 while
@@ -53,23 +53,39 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use engram_bolt::client::Client;
 use engram_key::{Namespace, Realm};
 use engram_server::ServerConfig;
-use engram_server::counters::MAINTENANCE_REFRESH_RUNS;
+use engram_server::config::SecurityConfig;
+use engram_server::counters::{MAINTENANCE_REFRESH_RUNS, PAGED_COMPACTIONS};
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
 
 /// Nodes in the corpus a compaction has to merge. Large enough that one pass
-/// is worth tens of milliseconds — the whole question is whether the refresh
-/// waits for it, and a compaction that costs nothing cannot make anything
-/// wait.
-const CORPUS: u64 = 60_000;
+/// is worth hundreds of milliseconds — the whole question is whether the
+/// refresh waits for it, and a compaction that costs nothing cannot make
+/// anything wait. The OFF arm's passes are its compactions and the ON arm's
+/// its asks, so the two tell apart only while asks come faster than
+/// compactions: a paged compaction merges the whole store, and at three
+/// times the 60,000 nodes this was set at, one outlasts about forty asks on
+/// a quiet host, so a loaded host may slow the writes ten times more than
+/// the compactions and the ratio still clears the floor.
+const CORPUS: u64 = 180_000;
 /// Persons the write stream attaches messages to, so there is a HAS_CREATOR
 /// adjacency table to go stale and be refreshed.
 const PERSONS: u64 = 64;
-/// The measurement window. Both arms get the same wall clock and the same
-/// writer, so the only difference between them is where the pass runs.
-const WINDOW: Duration = Duration::from_secs(4);
+/// The writes each arm makes. Both arms get the same writer and the same
+/// number of writes, so the only difference between them is where the pass
+/// runs: the ON arm's passes are its asks, one per 32 writes, however fast
+/// the host lets it write, and the OFF arm's are the compactions it waits
+/// behind while it writes them. A window of wall clock measured the host
+/// instead: in the full suite beside the graph suite one ON arm wrote 816
+/// rows in its 4 s and asked 26 passes, under the floor against OFF's 11,
+/// where alone it wrote 5,960 (ledger L-2000). About the 4 s window's writes
+/// on a quiet host.
+const WRITES: u64 = 6_000;
+/// How long an arm may take to make its writes before the test calls it
+/// stuck: far past a loaded host's.
+const PATIENCE: Duration = Duration::from_secs(300);
 
 /// The counters are process-wide, so the arms must not run concurrently.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -93,7 +109,11 @@ fn serve(dir: &std::path::Path, split: bool) -> u16 {
     let paged = dir.join("paged");
     std::fs::create_dir_all(&paged).expect("paged dir");
     let cache = engram_store::paged::BlockCache::new(64 << 20);
+    // Authentication off and the harness's TLS, as a deployment's server is
+    // configured.
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
     let cfg = ServerConfig {
+        security: Some(Arc::new(sec)),
         workers: 2,
         derived_refresh: true,
         // The ASK is what drives the pass here, not the tick — see the module
@@ -101,12 +121,25 @@ fn serve(dir: &std::path::Path, split: bool) -> u16 {
         refresh_after_writes: 32,
         maintenance_tick: Duration::from_secs(2),
         // Seal often and compact at two segments, so the storage half of the
-        // loop has real work to do for the whole window rather than once.
-        seal_after_versions: 1024,
+        // loop has real work to do for all of the writes rather than once: a
+        // seal every 128 versions, so a loaded host's slower writes still
+        // seal faster than the storage loop compacts, and the OFF arm's loop
+        // compacts on every turn.
+        seal_after_versions: 128,
         compact_after_segments: 2,
+        // Every compaction a fold, the whole store rewritten: the work the
+        // OFF arm's refresh waits behind. A young merge of the segments above
+        // the base (the default, ledger L-2143) writes two small segments and
+        // is over before anything waits.
+        compact_fold_percent: 0,
         paged_dir: Some(paged),
         paged_spill_cache: Some(cache),
         split_maintenance: split,
+        // INLINE in both arms. A background compaction is a second, later
+        // reason the storage loop no longer holds the refresh up, and with it
+        // on the OFF arm would not reproduce what this file isolates: the
+        // split. `a_spill_runs_beside_a_paged_compaction.rs` measures that one.
+        background_compaction: false,
         configure_graph: Some(Arc::new(|g: &engram_graph::Graph| {
             // Admit the adjacency table immediately: an unbuilt table is never
             // stale and would leave the pass with nothing to do.
@@ -123,7 +156,7 @@ fn serve(dir: &std::path::Path, split: bool) -> u16 {
     });
     for _ in 0..300 {
         std::thread::sleep(Duration::from_millis(20));
-        if Client::connect(format!("127.0.0.1:{port}")).is_ok() {
+        if engram_test_tls::connect(format!("127.0.0.1:{port}")).is_ok() {
             return port;
         }
     }
@@ -144,7 +177,7 @@ fn load(c: &mut Client) {
         PERSONS - 1
     ))
     .expect("persons");
-    // One message each, so the table exists before the window opens.
+    // One message each, so the table exists before the writes begin.
     c.run(&format!(
         "UNWIND range(0, {}) AS i MATCH (p:Person {{id: i}}) \
          CREATE (:Message {{id: i}})-[:HAS_CREATOR]->(p)",
@@ -162,14 +195,29 @@ fn load(c: &mut Client) {
     }
 }
 
-/// Writes for `WINDOW`, each one making the HAS_CREATOR table stale, and
-/// returns how many refresh passes COMPLETED while it ran.
-fn measure(port: u16) -> (u64, u64) {
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+/// One arm's measurement: the refresh passes that COMPLETED while its writes
+/// ran, its writes, how long they took, and the paged compactions started
+/// meanwhile.
+struct Arm {
+    passes: u64,
+    writes: u64,
+    took: Duration,
+    compactions: u64,
+}
+
+/// Makes `WRITES` writes, each one making the HAS_CREATOR table stale, and
+/// counts what the maintenance did meanwhile.
+fn measure(port: u16) -> Arm {
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
     let before = MAINTENANCE_REFRESH_RUNS.load(Ordering::Relaxed);
+    let compactions_before = PAGED_COMPACTIONS.load(Ordering::Relaxed);
     let start = Instant::now();
-    let mut writes = 0u64;
-    while start.elapsed() < WINDOW {
+    for writes in 0..WRITES {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "{writes} writes of {WRITES} in {:?}: the server is stuck",
+            start.elapsed()
+        );
         let p = writes % PERSONS;
         c.run(&format!(
             "MATCH (p:Person {{id: {p}}}) \
@@ -177,14 +225,18 @@ fn measure(port: u16) -> (u64, u64) {
             1_000_000 + writes
         ))
         .expect("write");
-        writes += 1;
     }
-    (MAINTENANCE_REFRESH_RUNS.load(Ordering::Relaxed) - before, writes)
+    Arm {
+        passes: MAINTENANCE_REFRESH_RUNS.load(Ordering::Relaxed) - before,
+        writes: WRITES,
+        took: start.elapsed(),
+        compactions: PAGED_COMPACTIONS.load(Ordering::Relaxed) - compactions_before,
+    }
 }
 
 /// THE MECHANISM AND ITS CONTROL.
 ///
-/// Same corpus, same writer, same window, same compaction pressure — the only
+/// Same corpus, same writer, same writes, same compaction pressure — the only
 /// difference is whether the pass runs on its own thread. If the split is
 /// doing nothing, the two counts are the same and this fails.
 #[test]
@@ -195,7 +247,7 @@ fn the_derived_refresh_keeps_its_cadence_while_the_storage_thread_compacts() {
     let dir_on = scratch("on");
     let on = {
         let port = serve(&dir_on, true);
-        let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+        let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
         load(&mut c);
         measure(port)
     };
@@ -205,7 +257,7 @@ fn the_derived_refresh_keeps_its_cadence_while_the_storage_thread_compacts() {
     let dir_off = scratch("off");
     let off = {
         let port = serve(&dir_off, false);
-        let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+        let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
         load(&mut c);
         measure(port)
     };
@@ -219,45 +271,49 @@ fn the_derived_refresh_keeps_its_cadence_while_the_storage_thread_compacts() {
     // directory when it is next created, so the next run starts clean.
 
     eprintln!(
-        "[split-maint] refresh passes in {:?}: ON {} (over {} writes), \
-         OFF {} (over {} writes)",
-        WINDOW, on.0, on.1, off.0, off.1
+        "[split-maint] refresh passes over {WRITES} writes: ON {} in {:?} ({} compactions), \
+         OFF {} in {:?} ({} compactions)",
+        on.passes, on.took, on.compactions, off.passes, off.took, off.compactions
     );
 
     assert!(
-        off.1 > 0 && on.1 > 0,
-        "both arms must have written something for the counts to mean \
-         anything: ON {} writes, OFF {} writes",
-        on.1,
-        off.1
-    );
-    assert!(
-        on.0 > 0,
+        on.passes > 0,
         "with the split ON the refresh must run: {} passes over {} writes at \
          one ask per 32 stamps — zero means the ask is not reaching the \
          refresh thread at all",
-        on.0,
-        on.1
+        on.passes,
+        on.writes
     );
-    // THE THRESHOLD IS A MEASUREMENT, NOT A GUESS. The OFF arm's rate is
-    // bounded by one pass per storage loop iteration and every iteration
-    // compacts a 60k-node store (the run this was set from: `paged-compacted
-    // in 293–348 ms` each); the ON arm's is bounded only by the ask rate.
-    // Observed on this hardware: ON 181 passes against OFF 13 over the same
-    // 4 s and comparable write counts — 13.9x. The floor is 4x, which leaves
-    // room for a slower machine without letting a regression through: a slower
-    // box makes compaction slower, which lowers OFF and RAISES the ratio, so
-    // the observed margin is not the fragile direction.
-    //
-    // A leaked ON-arm server also keeps ticking through the OFF window and
-    // inflates OFF, which makes this conservative rather than optimistic.
+    // The premise: the OFF arm's storage loop compacted while it wrote, so
+    // its refresh had compactions to wait behind.
     assert!(
-        on.0 >= off.0 * 4,
+        off.compactions >= 2,
+        "the OFF arm compacted {} time(s) over {} writes: no compaction pressure, nothing to wait behind",
+        off.compactions,
+        off.writes
+    );
+    // THE THRESHOLD IS A MEASUREMENT, NOT A GUESS. The OFF arm's passes are
+    // bounded by one per storage loop iteration and every iteration
+    // compacts the store (the run this was set from, at 60k nodes:
+    // `paged-compacted in 293–348 ms` each); the ON arm's are bounded only by
+    // its asks, one per 32 writes. Observed on this hardware at 60k nodes over
+    // 4 s of writes: ON 181 passes against OFF 13 over comparable write
+    // counts — 13.9x. The floor
+    // is 4x. Over a fixed number of writes a loaded host cannot lower the ON
+    // arm's asks, and the frequent seals keep the OFF arm's loop compacting
+    // however slowly it writes; a slower box makes compaction slower, which
+    // lowers OFF and RAISES the ratio, so the observed margin is not the
+    // fragile direction.
+    //
+    // A leaked ON-arm server also keeps ticking through the OFF arm's writes
+    // and inflates OFF, which makes this conservative rather than optimistic.
+    assert!(
+        on.passes >= off.passes * 4,
         "the split must let the refresh keep a cadence the storage thread \
          cannot: ON {} passes against OFF {} — under 4x means the pass is \
          still gated by the storage loop, or the corpus is too small for a \
          compaction to make anything wait",
-        on.0,
-        off.0
+        on.passes,
+        off.passes
     );
 }

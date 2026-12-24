@@ -1,6 +1,7 @@
 //! The identical-decoded-values run — the M7 kill criterion's value half.
 //!
-//! Loads the closed world the incumbent exported (`shadow-export.json`:
+//! Loads the closed world the incumbent exported (an export of production
+//! data, kept outside the tree like the corpus, ledger L-2405:
 //! anchor labels + one-hop peers + rels, captured at the DRIVER level so
 //! labels survive), replays the qualifying corpus statements on Engram,
 //! and compares decoded rows as multisets of canonicalised JSON.
@@ -312,12 +313,10 @@ fn self_canary() {
 
 fn main() {
     self_canary();
-    let export_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "measurements/shadow-export.json".into());
-    let out_path = std::env::args()
-        .nth(2)
-        .unwrap_or_else(|| "measurements/decoded-values-report.json".into());
+    let (Some(export_path), Some(out_path)) = (std::env::args().nth(1), std::env::args().nth(2)) else {
+        eprintln!("usage: decoded EXPORT.json REPORT.json (both kept outside the tree)");
+        std::process::exit(2);
+    };
     let raw = std::fs::read_to_string(&export_path).expect("read the export");
     let Ok(Value::Map(doc)) = json::from_json(&raw) else {
         panic!("export is not a JSON object");

@@ -1,159 +1,127 @@
 # Result paging
 
-**"Paging" means two unrelated things in Engram, and conflating them is the
-single most expensive misreading available.**
+How rows travel from the server to your program, and how to keep a large result
+from using too much memory. Read this before you return more than a few thousand
+rows.
 
-| | |
-|---|---|
-| **Result paging** — this page | how many rows a driver pulls per round trip |
-| **Paged storage** — [Paged mode](../architecture/paged-mode.md) | serving a graph larger than memory from block-addressed segments on disk |
-
-They share a word and nothing else. `--paged-cache-mb` has nothing to do with
-result size; a driver's `fetch_size` has nothing to do with disk.
-
-## The thing to know
-
-**A query's rows are fully materialised before any of them are sent.**
-
-When `RUN` executes a statement, the whole `QueryResult` is built and held. A
-`PULL` then walks it with a cursor:
-
-```rust
-struct Stream {
-    result: QueryResult,   // every row, already built
-    at: usize,             // how far the client has read
-}
-```
-
-The consequence follows directly, and it is the opposite of what most people
-assume:
-
-> **Your driver's fetch size does not bound the server's memory.**
-> Setting `fetch_size=100` on a query that matches ten million rows does not
-> make the server hold a hundred rows. It holds ten million, and hands you a
+> **A driver's fetch size does not limit the server's memory.** The server builds
+> every row of a result before it sends the first. With `fetch_size=100` on a query
+> that matches ten million rows, the server holds ten million rows and sends a
 > hundred at a time.
 
-What *does* bound one statement's memory is **`--row-budget`**, and that is why
-it is never unlimited by default. Unless you name a value, it is derived from
-the memory this process may use — the container's cgroup limit, else the
-machine's `MemTotal` — as a quarter of that ceiling divided by an assumed
-96 bytes per row, clamped between 1,000,000 and 4,000,000,000, and the server
-prints the figure and its source at startup.
-
-## How the wire protocol pages
-
-Standard Bolt, and drivers do this for you.
-
-`PULL {n, qid}`:
-
-- **`n`** — how many records to send. `n < 0` means "all remaining"; drivers
-  send `n = -1` when you consume a result eagerly, and a positive `n` when you
-  have set a fetch size.
-- **`qid`** — which stream. `-1` or absent means the most recent, which is what
-  every autocommit session uses. Explicit qids matter only for concurrent
-  streams inside one transaction.
-
-The reply is one `RECORD` per row, then a `SUCCESS` whose metadata says which
-situation you are in:
-
-| metadata | meaning |
+| page | what it answers |
 |---|---|
-| `has_more: true` | the stream is not drained; pull again |
-| `bookmark: "eg:<commit_ts>"` | the stream is finished, and this is the commit timestamp you saw |
+| [Result limits](./result-paging-limits.md) | the row budget, results waiting to be read, the memory ceiling, timeouts, expired credentials |
+| [Bookmarks](./result-paging-bookmarks.md) | what a bookmark means, and what a read's bookmark promises |
 
-`DISCARD` is the same walk with the records suppressed — it advances the cursor
-and drops the rows, which is how a driver abandons a result without paying to
-encode it.
+"Paging" also names something unrelated: [paged storage](../architecture/paged-mode.md)
+serves a graph larger than memory from files. `--paged-cache-mb` has nothing to do
+with result size.
 
-## Bookmarks
+## Keep results small
 
-The bookmark is the store's commit clock at the moment the stream drained,
-formatted `eg:<n>`. It is monotonic, so it is directly comparable.
-
-Today it is a value you can hold and reason about on one instance. It exists in
-this form because it is what a replica would need to wait on — free to produce
-now, load-bearing later. See [Roadmap](../roadmap.md).
-
-## Bounding a result properly
-
-Since fetch size does not bound the server, bound the query.
-
-**Use `LIMIT`.** It is the only thing that reduces what the engine builds:
+**Use `LIMIT`.** It reduces what the server returns, and often what it builds:
 
 ```cypher
 MATCH (p:Person)-[:KNOWS]->(f:Person)
-RETURN p.name, f.name
-ORDER BY p.name
+RETURN p.name AS name, f.name AS friend
+ORDER BY name, friend
 LIMIT 1000
 ```
 
-**Aggregate instead of returning rows** where you can. `count(*)` is answered
-by a **fold that never materialises the rows it counts**, which makes counting
-dramatically cheaper than returning rows and counting client-side.
-
-That is demonstrable rather than merely claimed. On a server started with
-`--row-budget 100`, over fifty nodes — so a self-join produces 2,500 rows:
+**Page by key, not by `SKIP`.** Remember the last key you saw and ask for what comes
+after it:
 
 ```cypher
-MATCH (a:N), (b:N) RETURN a.i, b.i        -- refused: 2500 > 100
-MATCH (a:N), (b:N) RETURN count(*) AS c   -- returns 2500
+MATCH (p:Person) WHERE p.id > $after
+RETURN p.id AS id, p.name AS name
+ORDER BY id LIMIT 1000
 ```
 
-The second answers correctly under a budget twenty-five times smaller than its
-own result set, because those rows are never built.
+Start with `$after` below the smallest id. This stays correct while rows are added or
+removed. With `SKIP`, rows that move between requests are missed or repeated.
 
-**Keep `--row-budget` set.** The budget is shared by the statements running at
-once: each gets the budget divided by the number in flight, never less than
-1,000,000 rows (or the whole budget, if that is smaller). A statement that
-would materialise more than its share is refused — here from the run above,
-under `--row-budget 100`:
+A page still goes through every row after its key to keep the first 1,000. So the first
+pages of a large label cost the most, with an index or without one. If your keys are
+numbers with few gaps, close the range, so that each page matches few rows:
 
-```text
-Neo.ClientError.Statement.SemanticError
-row budget exceeded: the statement materialised more than 100 intermediate rows
-(its share of 100 across 1 statement(s) in flight); it would exhaust memory
-rather than stream
+```cypher
+MATCH (p:Person) WHERE p.id > $after AND p.id <= $after + 1000
+RETURN p.id AS id, p.name AS name
+ORDER BY id
 ```
 
-The alternative to refusing is the OOM killer, which refuses nothing and takes
-every other session on the process with it. Note the classification: a *client*
-error, not a database one, because the statement asked for more than the server
-will build and rewriting it is the fix.
+Add 1,000 to `$after` each time, and stop at the largest id: an empty page may be only a
+gap. This form is fast with a range index. A uniqueness constraint alone
+[does not serve ranges](./schema-constraints.md#a-constraint-does-not-serve-ranges).
 
-An explicit `--row-budget N` wins over the derived figure, and is what a
-reproducible run should pin, so that two machines refuse at the same row.
-`--row-budget 0` disables the bound. Do that only when you know the statement.
+**Count in the database.** `count(*)` does not build the rows it counts. On a server
+started with `--row-budget 100`, over fifty nodes labelled `N`:
 
-The row budget bounds one statement between memory samples. Beside it,
-`--memory-max-mb` bounds the process over time: above 90% of that ceiling new
-statements queue, and are refused only after waiting 30 seconds; below 80% they
-are admitted again. It too defaults to the memory the process was given.
+```cypher
+MATCH (a:N), (b:N) RETURN a.i, b.i
+```
 
-## Timeouts and long results
+This is refused, because it needs 2,500 rows.
 
-`--read-timeout-secs` defaults to 300 and reaps a connection that has been
-**quiet** for that long. A client waiting on a long analytical query *is*
-quiet, so a query that runs past five minutes can have its connection reaped
-mid-flight.
+```cypher
+MATCH (a:N), (b:N) RETURN count(*) AS c
+```
 
-If you serve long analytical queries, raise it or set it to `0`. The flag
-exists as a slowloris guard — a peer that opens a connection and says nothing
-holds a reader and a writer thread forever — so disabling it trades that
-protection away.
+This answers 2,500.
+
+**For an export**, use [`engram.export.file`](./datasets.md#from-a-running-server),
+which holds one batch at a time.
+
+## How the protocol pages
+
+```mermaid
+sequenceDiagram
+    participant D as Driver
+    participant S as Server
+    D->>S: RUN statement
+    S->>S: build every row
+    S->>D: SUCCESS, column names
+    D->>S: PULL n = 1000
+    S->>D: 1000 RECORDs
+    S->>D: SUCCESS, has_more
+    D->>S: PULL n = 1000
+    S->>D: the rest
+    S->>D: SUCCESS, bookmark
+```
+
+Drivers do this for you. The diagram shows a result read in two pages.
+
+- `PULL` carries `n`, how many records to send. `-1` means all that remain. Any other
+  `n` below 1 is refused.
+- `qid` names the result when a transaction has several open. `-1`, or none, means the
+  latest.
+- `DISCARD` skips rows without sending them. A driver uses it when you stop reading.
+
+The `SUCCESS` after a page says where you are:
+
+| it carries | meaning |
+|---|---|
+| `has_more: true` | pull again |
+| `bookmark` | finished. See [Bookmarks](./result-paging-bookmarks.md) |
+| neither | finished, in a point-in-time transaction or in a session bound to no graph |
 
 ## What is not supported
 
-- **No server-side cursors that outlive a session.** A stream belongs to its
-  connection.
-- **No result streaming in the engine sense.** The rows exist before the first
-  one is sent. Making the engine stream a result — producing rows lazily as the
-  client pulls — is not implemented, and it is what would make fetch size a
-  real memory bound.
-- **No default fetch size on the server.** The driver's `n` is authoritative.
+- **Producing rows as the client reads them.** That is what would make fetch size
+  limit memory.
+- **Results that outlive their connection.**
+- **A default fetch size on the server.** The driver decides.
 
 ## Next
 
-- [Server CLI](../reference/cli.md) — `--row-budget`, `--read-timeout-secs`.
-- [Tuning guide](../reference/tuning.md) — what to change when a query is too
-  large.
-- [Bolt and PackStream](../reference/bolt.md) — the message-level detail.
+- [Tuning guide](../reference/tuning.md): when a query is refused.
+- [Bolt and PackStream](../reference/bolt.md): the messages.
+
+## In the source
+
+| what | where |
+|---|---|
+| `RUN`, `PULL`, `DISCARD` | [`crates/engram-bolt/src/server.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/server.rs), [`crates/engram-bolt/src/results.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/results.rs) |
+| The budget example above, as a program | [`crates/engram-graph/examples/row_budget_and_folds.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/examples/row_budget_and_folds.rs) |
+| Tests | [`crates/engram-bolt/tests/a_client_with_a_fetch_size_pulls_again_while_the_server_has_more.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/tests/a_client_with_a_fetch_size_pulls_again_while_the_server_has_more.rs), [`crates/engram-bolt/tests/a_pull_or_discard_of_no_records_is_refused.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/tests/a_pull_or_discard_of_no_records_is_refused.rs) |

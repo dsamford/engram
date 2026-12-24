@@ -119,14 +119,15 @@ fn iso_strings_round_trip_through_toString() {
             Value::Str(iso.into())
         );
     }
+    // `toString` writes Neo4j's form (ledger L-2260): the fraction's digits
+    // with no trailing zero, and the seconds field always.
     assert_eq!(
         v("toString(datetime('2026-08-19T12:30:15.25+02:00'))"),
-        Value::Str("2026-08-19T12:30:15.250+02:00".into())
+        Value::Str("2026-08-19T12:30:15.25+02:00".into())
     );
-    // openCypher canonical form omits the seconds field when it is zero.
     assert_eq!(
         v("toString(datetime('2026-08-19T00:00:00Z'))"),
-        Value::Str("2026-08-19T00:00Z".into())
+        Value::Str("2026-08-19T00:00:00Z".into())
     );
     assert_eq!(
         v("toString(duration('P1Y2M3DT4H5M6S'))"),
@@ -138,7 +139,7 @@ fn iso_strings_round_trip_through_toString() {
     );
     assert_eq!(
         v("toString(localtime('09:05'))"),
-        Value::Str("09:05".into())
+        Value::Str("09:05:00".into())
     );
 }
 
@@ -286,12 +287,29 @@ fn duration_arithmetic_carries_nanos() {
 
 // ─── Comparison ─────────────────────────────────────────────────────────────
 
+/// One instant under two offsets is two values, as Neo4j holds them, and
+/// they are ordered: the smaller offset first (ledger L-2254). They were
+/// equal here, the offset taken for presentation.
 #[test]
-fn datetimes_compare_by_INSTANT_across_offsets() {
+fn datetimes_compare_by_EVERY_FIELD_across_offsets() {
     assert_eq!(
         v("datetime('2026-08-19T14:00:00+02:00') = datetime('2026-08-19T12:00:00Z')"),
+        Value::Bool(false),
+        "one instant under two offsets is two values"
+    );
+    assert_eq!(
+        v("datetime('2026-08-19T12:00:00Z') < datetime('2026-08-19T14:00:00+02:00')"),
         Value::Bool(true),
-        "one instant, two presentations"
+        "and the smaller offset is the lesser"
+    );
+    assert_eq!(
+        v("datetime('2026-08-19T14:00:00+02:00').epochSeconds = datetime('2026-08-19T12:00:00Z').epochSeconds"),
+        Value::Bool(true),
+        "of one instant"
+    );
+    assert_eq!(
+        v("datetime('2026-08-19T14:00:00+02:00') = datetime('2026-08-19T14:00:00+02:00')"),
+        Value::Bool(true)
     );
     assert_eq!(
         v("datetime('2026-08-19T12:00:00Z') < datetime('2026-08-19T12:00:01Z')"),

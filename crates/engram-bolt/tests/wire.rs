@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use engram_bolt::{BoltServer, Decoder, Pack, WireError, decode_value, encode_value};
-use engram_cypher::{Value, parse_statement};
+use engram_cypher::{Value, VectorValue, parse_statement};
 use engram_graph::{Graph, run_query};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
@@ -135,10 +135,12 @@ fn all_seven_temporal_structures_round_trip() {
             offset_seconds: 7200,
             zone: None,
         },
+        // The zone's offset at the instant, which the decoder resolves
+        // (ledger L-2271): +02:00 in Berlin in August.
         Value::DateTime {
             epoch_seconds: 1_787_133_600,
             nanos: 0,
-            offset_seconds: 0,
+            offset_seconds: 7200,
             zone: Some("Europe/Berlin".into()),
         },
         Value::LocalDateTime {
@@ -237,6 +239,24 @@ fn a_legacy_handshake_offering_6_0_gets_6_0() {
     assert_eq!(s.version(), (6, 0));
 }
 
+/// A legacy proposal is a range: one whose newest version this server does
+/// not speak still negotiates the newest it does speak inside the range, as
+/// a driver newer than the server proposes.
+#[test]
+fn a_range_whose_newest_version_is_not_offered_negotiates_inside_it() {
+    for (proposal, want) in [([0x00, 0x02, 0x02, 0x06], (6, 0)), ([0x00, 0x04, 0x09, 0x05], (5, 8))] {
+        let mut bytes = LEGACY_HANDSHAKE;
+        bytes[4..20].copy_from_slice(&[0; 16]);
+        bytes[4..8].copy_from_slice(&proposal);
+        let mut s = BoltServer::new(graph());
+        let reply = s
+            .feed(&bytes)
+            .unwrap_or_else(|e| panic!("{proposal:?} did not negotiate: {e:?}"));
+        assert_eq!(reply, vec![0, 0, want.1, want.0], "{proposal:?}");
+        assert_eq!(s.version(), want);
+    }
+}
+
 #[test]
 fn the_manifest_is_answered_with_the_whole_offer_and_the_client_picks() {
     let mut s = BoltServer::new(graph());
@@ -304,13 +324,15 @@ fn a_pick_outside_the_offer_is_refused() {
     ));
 }
 
+/// A protocol violation in the handshake, refused as one: told apart from a
+/// message refused, so a server counts the drop as a handshake's.
 #[test]
 fn selecting_a_capability_that_was_not_offered_is_a_protocol_error() {
     let mut s = BoltServer::new(graph());
     s.feed(&DRIVER_HANDSHAKE).expect("manifest offered");
     assert!(matches!(
         s.feed(&[0x00, 0x00, 0x00, 0x06, 0x01]),
-        Err(WireError::Protocol(_))
+        Err(WireError::Handshake(d)) if d.contains("not offered")
     ));
 }
 
@@ -1030,25 +1052,59 @@ fn vector_bytes(marker: u8, data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn vector(v: VectorValue) -> Value {
+    Value::Vector(std::sync::Arc::new(v))
+}
+
 #[test]
-fn a_vector_decodes_to_a_list_of_numbers_at_the_markers_width() {
+fn a_vector_decodes_to_a_vector_of_the_markers_type() {
     // float32 [1.5, -2.0]
     let mut data = Vec::new();
     data.extend_from_slice(&1.5f32.to_be_bytes());
     data.extend_from_slice(&(-2.0f32).to_be_bytes());
     let bytes = vector_bytes(0xC6, &data);
     let v = decode_value(Decoder::new(&bytes).decode().expect("decodes")).expect("a value");
-    assert_eq!(v, Value::List((vec![Value::Float(1.5), Value::Float(-2.0)]).into()));
+    assert_eq!(v, vector(VectorValue::F32(vec![1.5, -2.0])));
     // int16 [300, -1]
     let mut data = Vec::new();
     data.extend_from_slice(&300i16.to_be_bytes());
     data.extend_from_slice(&(-1i16).to_be_bytes());
     let bytes = vector_bytes(0xC9, &data);
     let v = decode_value(Decoder::new(&bytes).decode().expect("decodes")).expect("a value");
-    assert_eq!(v, Value::List((vec![Value::Int(300), Value::Int(-1)]).into()));
-    // A ragged payload is refused by name, not truncated.
+    assert_eq!(v, vector(VectorValue::I16(vec![300, -1])));
+    // Encoded back for a 6.0 peer, it is the same structure, byte for byte.
+    let mut again = Vec::new();
+    engram_bolt::packstream::encode_value(&v, &mut again).expect("encodes");
+    assert_eq!(
+        decode_value(Decoder::new(&again).decode().expect("decodes")).expect("a value"),
+        v
+    );
+    // A ragged payload, an empty vector and a NaN are refused by name.
     let bytes = vector_bytes(0xCA, &[0, 0, 1]);
     assert!(decode_value(Decoder::new(&bytes).decode().expect("decodes")).is_err());
+    let bytes = vector_bytes(0xC1, &[]);
+    assert!(decode_value(Decoder::new(&bytes).decode().expect("decodes")).is_err());
+    let bytes = vector_bytes(0xC1, &f64::NAN.to_be_bytes());
+    assert!(decode_value(Decoder::new(&bytes).decode().expect("decodes")).is_err());
+}
+
+#[test]
+fn a_bolt_5_peer_receives_a_vector_as_its_numbers() {
+    // A 5.x driver cannot decode the Vector structure, so it gets the list.
+    let mut five = ready_at(&LEGACY_HANDSHAKE, None);
+    assert_eq!(five.version(), (5, 8));
+    let r = run_stmt(&mut five, "RETURN vector([1, -2], 2, INT8) AS v");
+    let Pack::Value(Value::List(row)) = &r[1].1[0] else {
+        panic!("no record: {r:?}")
+    };
+    assert_eq!(row[0], Value::List(vec![Value::Int(1), Value::Int(-2)].into()));
+    // A 6.0 peer gets the typed value.
+    let mut six = ready_at(&DRIVER_HANDSHAKE, Some(&PICK_6_0));
+    let r = run_stmt(&mut six, "RETURN vector([1, -2], 2, INT8) AS v");
+    let Pack::Value(Value::List(row)) = &r[1].1[0] else {
+        panic!("no record: {r:?}")
+    };
+    assert_eq!(row[0], vector(VectorValue::I8(vec![1, -2])));
 }
 
 #[test]
@@ -1074,7 +1130,7 @@ fn a_vector_travels_as_a_run_parameter() {
     params.extend(vector_bytes(0xC1, &data));
     let mut payload = vec![0xB3, 0x10];
     engram_bolt::packstream::encode_value(
-        &Value::Str("RETURN $v AS v, size($v) AS n".into()),
+        &Value::Str("RETURN $v AS v, vector_dimension_count($v) AS n".into()),
         &mut payload,
     )
     .expect("encodes");
@@ -1092,13 +1148,165 @@ fn a_vector_travels_as_a_run_parameter() {
     let Pack::Value(Value::List(row)) = &r[1].1[0] else {
         panic!("no record")
     };
-    assert_eq!(
-        row[0],
-        Value::List((vec![
-            Value::Float(0.25),
-            Value::Float(0.5),
-            Value::Float(1.0)
-        ]).into())
-    );
+    // The parameter arrived as a FLOAT64 vector and went back as one.
+    assert_eq!(row[0], vector(VectorValue::F64(vec![0.25, 0.5, 1.0])));
     assert_eq!(row[1], Value::Int(3));
+}
+
+/// A transaction that has written nothing reads its snapshot (L-1088), but
+/// the graph's own points are the graph's. Once another session had
+/// committed to the graph, `engram.snapshot.pin` in the transaction pinned
+/// the view of the snapshot its statements read: the pin was listed in the
+/// transaction, and went with the view when it ended. A pin, a listing and a
+/// release are read as they stand, as outside a transaction.
+#[test]
+fn a_pin_made_in_a_transaction_that_has_written_nothing_is_the_graphs() {
+    let g = std::sync::Arc::new(graph());
+    let mut s = BoltServer::shared(std::sync::Arc::clone(&g));
+    negotiate_6_0(&mut s);
+    assert_eq!(replies(&s.feed(&msg(0x01, vec![map_field(BTreeMap::new())])).expect("hello"))[0].0, 0x70);
+    assert_eq!(replies(&s.feed(&msg(0x6A, vec![map_field(BTreeMap::new())])).expect("logon"))[0].0, 0x70);
+    // Another session's commit, on the same graph.
+    let commit = |q: &str| {
+        run_query(&g, &parse_statement(q).expect("parses"), BTreeMap::new()).expect("another session's commit");
+    };
+    commit("CREATE (:Doc {v: 1})");
+    let count = "MATCH (d:Doc) RETURN count(d) AS n";
+    let pins = "CALL engram.snapshot.list() YIELD name RETURN count(name) AS n";
+    assert_eq!(ctl(&mut s, 0x11)[0].0, 0x70, "BEGIN");
+    assert_eq!(wire_count(&mut s, count), 1);
+    commit("CREATE (:Doc {v: 2})");
+    assert_eq!(wire_count(&mut s, count), 1, "the transaction reads its snapshot");
+    let pinned = run_stmt(&mut s, "CALL engram.snapshot.pin('kept', 60) YIELD name RETURN name");
+    assert!(pinned.iter().any(|(t, _)| *t == 0x71), "the pin: {pinned:?}");
+    assert_eq!(wire_count(&mut s, pins), 1, "the pin is listed in its transaction");
+    assert_eq!(ctl(&mut s, 0x13)[0].0, 0x70, "ROLLBACK");
+    assert_eq!(wire_count(&mut s, pins), 1, "the pin made in the transaction went with it");
+    assert_eq!(g.snapshots(0).len(), 1, "the graph holds no pin of the transaction's");
+}
+
+/// Nor are the algorithm results the graph keeps. Once another session had
+/// committed to the graph, a transaction that had written nothing read
+/// `engram.algo.result.stream` and `engram.algo.result.list` on the view of
+/// its snapshot, which keeps no result: the stream was refused as "never
+/// published, or evicted", which it was not, and the list was empty. Both are
+/// read as they stand, as outside a transaction.
+#[test]
+fn a_kept_algorithm_result_is_read_in_a_transaction_that_has_written_nothing() {
+    let g = std::sync::Arc::new(graph());
+    let mut s = ready_shared(std::sync::Arc::clone(&g));
+    let commit = |q: &str| {
+        run_query(&g, &parse_statement(q).expect("parses"), BTreeMap::new()).expect("another session's commit");
+    };
+    commit("CREATE (a:P {i: 1})-[:R]->(b:P {i: 2}), (b)-[:R]->(:P {i: 3})");
+    let mutated = run_stmt(&mut s, "CALL engram.algo.degree.mutate({mutateKey: 'deg'}) YIELD nodeCount RETURN nodeCount");
+    assert!(mutated.iter().any(|(t, _)| *t == 0x71), "the result is kept: {mutated:?}");
+    let stream = "CALL engram.algo.result.stream({mutateKey: 'deg'}) YIELD nodeId RETURN count(nodeId) AS n";
+    let list = "CALL engram.algo.result.list() YIELD mutateKey RETURN count(mutateKey) AS n";
+    assert_eq!(wire_count(&mut s, stream), 3, "the kept result, outside a transaction");
+    assert_eq!(ctl(&mut s, 0x11)[0].0, 0x70, "BEGIN");
+    assert_eq!(wire_count(&mut s, "MATCH (p:P) RETURN count(p) AS n"), 3);
+    commit("CREATE (:P {i: 4})");
+    assert_eq!(wire_count(&mut s, "MATCH (p:P) RETURN count(p) AS n"), 3, "the transaction reads its snapshot");
+    let streamed = run_stmt(&mut s, stream);
+    assert!(
+        streamed.iter().any(|(t, _)| *t == 0x71),
+        "the kept result was not streamed in the transaction: {streamed:?}"
+    );
+    assert_eq!(wire_count(&mut s, list), 1, "the kept result is listed in the transaction");
+    assert_eq!(ctl(&mut s, 0x13)[0].0, 0x70, "ROLLBACK");
+}
+
+/// A graph keeps a bounded number of views of its transactions' snapshots
+/// (`engram_graph::SNAPSHOT_VIEWS_MAX`): each builds what its statements read
+/// beside the graph's own, and one tenant's read-only transactions beside its
+/// own writer held a copy each. Past them a transaction's statement is
+/// refused by name, as a transient error its driver retries, and reads
+/// nothing; once a transaction ends, the next takes its place.
+#[test]
+fn a_transaction_past_the_views_its_graph_keeps_is_refused_as_transient() {
+    let g = std::sync::Arc::new(graph());
+    let commit = |q: &str| {
+        run_query(&g, &parse_statement(q).expect("parses"), BTreeMap::new()).expect("another session's commit");
+    };
+    commit("CREATE (:Doc {v: 1})");
+    let count = "MATCH (d:Doc) RETURN count(d) AS n";
+    let max = engram_graph::SNAPSHOT_VIEWS_MAX;
+    let mut sessions: Vec<BoltServer> = (0..=max).map(|_| ready_shared(std::sync::Arc::clone(&g))).collect();
+    for s in &mut sessions {
+        assert_eq!(ctl(s, 0x11)[0].0, 0x70, "BEGIN");
+    }
+    commit("CREATE (:Doc {v: 2})");
+    for s in sessions.iter_mut().take(max) {
+        assert_eq!(wire_count(s, count), 1, "a transaction reads its snapshot through its view");
+    }
+    let refused = failure_meta(&mut sessions[max], count);
+    assert_eq!(
+        refused.get("code"),
+        Some(&Value::Str("Neo.TransientError.Transaction.MaximumTransactionLimitReached".into())),
+        "{refused:?}"
+    );
+    let message = format!("{:?}", refused.get("message"));
+    assert!(message.contains("views of their snapshots") && message.contains("retry"), "{message}");
+    assert_eq!(g.snapshot_views_held(), max);
+    // One ends; the refused transaction, run again, reads its own.
+    assert_eq!(ctl(&mut sessions[0], 0x13)[0].0, 0x70, "ROLLBACK");
+    let last = &mut sessions[max];
+    let _ = replies(&last.feed(&msg(0x0F, vec![])).expect("RESET"));
+    assert_eq!(ctl(last, 0x11)[0].0, 0x70, "BEGIN again");
+    commit("CREATE (:Doc {v: 3})");
+    assert_eq!(wire_count(last, count), 2, "the transaction run again reads its snapshot");
+    for s in &mut sessions {
+        let _ = ctl(s, 0x13);
+    }
+    assert_eq!(g.snapshot_views_held(), 0, "every view's place is given back with its transaction");
+}
+
+/// A `BEGIN {engram.asOf}` reads a view of the graph's past as a transaction
+/// past its snapshot does, and takes one of the same places for as long as
+/// it is open. It took none: one tenant's point-in-time transactions held a
+/// view each beside the views the places bound, each lent the graph's whole
+/// budgets. Past the places it is refused at `BEGIN` by name, as a transient
+/// error its driver retries; once one ends, the next takes its place.
+#[test]
+fn a_point_in_time_transaction_past_the_views_its_graph_keeps_is_refused_as_transient() {
+    let g = std::sync::Arc::new(graph());
+    let commit = |q: &str| {
+        run_query(&g, &parse_statement(q).expect("parses"), BTreeMap::new()).expect("another session's commit");
+    };
+    commit("CREATE (:Doc {v: 1})");
+    let as_of: BTreeMap<String, Value> =
+        [("engram.asOf".to_string(), Value::Str(format!("eg:{}", g.commit_point())))].into_iter().collect();
+    commit("CREATE (:Doc {v: 2})");
+    let begin = |s: &mut BoltServer| replies(&s.feed(&msg(0x11, vec![map_field(as_of.clone())])).expect("BEGIN")).remove(0);
+    let count = "MATCH (d:Doc) RETURN count(d) AS n";
+    let max = engram_graph::SNAPSHOT_VIEWS_MAX;
+    let mut sessions: Vec<BoltServer> = (0..=max).map(|_| ready_shared(std::sync::Arc::clone(&g))).collect();
+    for s in sessions.iter_mut().take(max) {
+        assert_eq!(begin(s).0, 0x70, "BEGIN at a point");
+        assert_eq!(wire_count(s, count), 1, "a point-in-time transaction reads the graph's past");
+    }
+    assert_eq!(g.snapshot_views_held(), max, "each holds a place");
+    let (tag, fields) = begin(&mut sessions[max]);
+    assert_eq!(tag, 0x7F, "BEGIN past the places is refused");
+    let Some(Pack::Value(Value::Map(refused))) = fields.first() else {
+        panic!("a FAILURE without metadata: {fields:?}");
+    };
+    assert_eq!(
+        refused.get("code"),
+        Some(&Value::Str("Neo.TransientError.Transaction.MaximumTransactionLimitReached".into())),
+        "{refused:?}"
+    );
+    let message = format!("{:?}", refused.get("message"));
+    assert!(message.contains("views of their snapshots") && message.contains("retry"), "{message}");
+    // One ends; the refused transaction, begun again, reads the past.
+    assert_eq!(ctl(&mut sessions[0], 0x13)[0].0, 0x70, "ROLLBACK");
+    let last = &mut sessions[max];
+    let _ = replies(&last.feed(&msg(0x0F, vec![])).expect("RESET"));
+    assert_eq!(begin(last).0, 0x70, "BEGIN at a point again");
+    assert_eq!(wire_count(last, count), 1);
+    for s in &mut sessions {
+        let _ = ctl(s, 0x13);
+    }
+    assert_eq!(g.snapshot_views_held(), 0, "every place is given back with its transaction");
 }

@@ -1,0 +1,167 @@
+# Gate G2, for the property reads a grant's deny on READ must reach: a
+# procedure reads no property the session may not read, and a constraint's
+# check is not blinded by one (remediation plan M8, M9, M10).
+#
+# A deny on a property's READ is a pair the matrix enforces, and a statement
+# reads properties it never spells as an expression: an algorithm weights
+# its run by the property its configuration names, a full-text or vector
+# query reads what its index covers, a cached result was computed from what
+# another session could read, and db.propertyKeys lists every name. And a
+# uniqueness constraint read through the deny saw the value as absent, so a
+# duplicate of it went in. Each entry takes one of those holds out. Where
+# taking a call out would leave its function unused, and so not build under
+# `-D warnings`, the call stays and its verdict is ignored.
+#
+# The tests are crates/engram-graph/tests/a_procedure_cannot_read_a_denied_
+# property_by_name.rs and a_uniqueness_violation_names_no_hidden_node.rs;
+# each `expect` is the assertion the change trips there.
+
+# ─── A constraint reads the graph as it is stored ───────────────────────────
+
+[[canary]]
+name = "g2-a-unique-markers-owner-is-read-through-the-scope"
+gate = "G2"
+what = "the uniqueness check reads the entity already holding a value through the statement's scope, so under a deny on the property it looks to have lost its value and the duplicate goes in"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+        unscoped(|| self.marker_owner_live_unscoped(c, is_rel, other, t))
+'''
+new = '''
+        self.marker_owner_live_unscoped(c, is_rel, other, t)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_uniqueness_violation_names_no_hidden_node"
+fn = "a_uniqueness_constraint_holds_under_a_scope_that_denies_its_property"
+expect = "the constraint holds"
+
+# A declaration over a property the statement's scope denies is refused by
+# name before it reads anything (hold_schema), so the population a CREATE
+# CONSTRAINT validates is never read through a scope that would strip the
+# property: that refusal is what keeps a denied property's values out of
+# what a declaration answers, and it is the canary. The population is read
+# in build_constraint, run unscoped as well; but a scope's hidden labels and
+# types do not reach the build's reads, and no other statement reaches it
+# under a scope that denies its property, so no test can tell that
+# `unscoped` is there: it is not a canary. (Nor is the one in
+# create_constraint_in_txn, which only the boot-time upgrade of
+# walk-enforced constraints reaches, under no scope.)
+[[canary]]
+name = "g2-a-declaration-over-a-denied-property-reads-its-population"
+gate = "G2"
+what = "a CREATE CONSTRAINT or CREATE INDEX over a property the statement's scope denies is not refused before it reads its population, so its refusal of a duplicate tells a session that may not read `email` that two people share one, and an index is built from values it may not read"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+    if let Some(p) = props.into_iter().find(|p| scope.denied_props.contains(*p)) {
+'''
+new = '''
+    if let Some(p) = props.into_iter().find(|p| scope.denied_props.contains(*p) && false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "schema_ddl_naming_a_denied_property_is_refused_before_it_reads_a_value"
+fn = "schema_ddl_naming_a_denied_property_is_refused_before_it_reads_a_value"
+expect = "denied `email`: `CREATE CONSTRAINT c_email FOR (n:Person) REQUIRE n.email IS UNIQUE` over an empty graph"
+
+[[canary]]
+name = "g2-the-uniqueness-walk-reads-through-the-scope"
+gate = "G2"
+what = "the population walk of a constraint without marker rows reads the graph through the statement's scope, so under a deny on the property it finds no duplicate"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+        match unscoped(|| self.walk_for_duplicate(c, owner, is_rel, t))? {
+'''
+new = '''
+        match self.walk_for_duplicate(c, owner, is_rel, t)? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_uniqueness_violation_names_no_hidden_node"
+fn = "a_uniqueness_constraint_holds_under_a_scope_that_denies_its_property"
+expect = "the walk holds"
+
+# ─── A procedure is held to what its call names ─────────────────────────────
+
+[[canary]]
+name = "g2-an-algorithm-reads-the-property-its-configuration-names"
+gate = "G2"
+what = "an algorithm procedure's configuration is not held to the scope, so a session that may not read `fee` ranks every node by it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            crate::access::hold_call(graph, sig, &[c])?;
+'''
+new = '''
+            let _ = crate::access::hold_call(graph, sig, &[c]);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_procedure_cannot_read_a_denied_property_by_name"
+fn = "a_procedure_cannot_read_a_denied_property_by_name"
+expect = "`CALL engram.algo.pageRank.stream({relationshipWeightProperty: 'fee'}) YIELD nodeId RETURN count(nodeId)` was answered"
+
+[[canary]]
+name = "g2-an-index-query-reads-what-its-index-covers"
+gate = "G2"
+what = "a full-text or vector query is not held to the properties its index covers, so a session that may not read `diary` searches it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let def = crate::access::hold_call(graph, sig, &[&index])?;
+        if is_rel_vector {
+'''
+new = '''
+        let def = match &index {
+            Value::Str(name) => graph.index_def(name)?,
+            _ => None,
+        };
+        if is_rel_vector {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_procedure_cannot_read_a_denied_property_by_name"
+fn = "a_procedure_cannot_read_a_denied_property_by_name"
+expect = "`CALL db.index.fulltext.queryNodes('diaries', 'bike') YIELD node RETURN count(node)` was answered"
+
+[[canary]]
+name = "g2-a-cached-result-is-served-whatever-it-was-computed-from"
+gate = "G2"
+what = "a cached algorithm result is served without asking what it was computed from, so a session that may not read `fee` streams a ranking another session weighted by it"
+file = "crates/engram-graph/src/algo/proc.rs"
+old = '''
+            if crate::access::hold_result(self, &key, &result.computed_from).is_err() {
+                return Err(missing());
+            }
+'''
+new = '''
+            let _ = crate::access::hold_result(self, &key, &result.computed_from);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_procedure_cannot_read_a_denied_property_by_name"
+fn = "a_procedure_cannot_read_a_denied_property_by_name"
+expect = "a withheld result"
+
+[[canary]]
+name = "g2-db-property-keys-lists-a-denied-name"
+gate = "G2"
+what = "db.propertyKeys lists every property name, those the session may not read among them"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+pub(crate) fn readable_names(mut names: Vec<String>) -> Vec<String> {
+    if let Some(s) = current() {
+'''
+new = '''
+pub(crate) fn readable_names(mut names: Vec<String>) -> Vec<String> {
+    if let Some(s) = current().filter(|_| false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_procedure_cannot_read_a_denied_property_by_name"
+fn = "a_procedure_cannot_read_a_denied_property_by_name"
+expect = "db.propertyKeys names `fee`"

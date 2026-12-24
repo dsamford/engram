@@ -1,0 +1,194 @@
+# The gates of engram-audit's `AuditSeam` subsystem. A cut, rolled-back or
+# forged chain is G6's (a writer without the key cannot make the server
+# accept an audit record it did not write); the seal of each record, the
+# erasure's unlinking and the legal hold are the subsystem's own, D3.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g6-a-truncated-audit-chain-passes-its-beacon"
+gate = "G6"
+what = "a chain shorter than its latest beacon attests is checked against itself and not the beacon, so a chain cut short on disk, which still verifies as a prefix, is taken whole"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+pub fn check_against(chain: &CommitLog, b: Beacon) -> BeaconCheck {
+    if chain.len() < b.len {
+'''
+new = '''
+pub fn check_against(chain: &CommitLog, b: Beacon) -> BeaconCheck {
+    if chain.len() < b.len && b.len == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "a_truncated_audit_chain_is_detected_by_its_beacon_and_never_by_the_chain_alone"
+expect = "the beacon catches it"
+
+[[canary]]
+name = "d3-an-audit-record-reaches-the-chain-in-the-clear"
+gate = "D3"
+what = "the audit cipher writes each record's plaintext beside its sealed form, so the chain, which a replica verifies without the key, carries what was denied and which file was read"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+        Ok(sealer
+            .seal_bound(&engram_crypto::Secret::new(plain.to_vec()), binding)
+            .into_vec())
+'''
+new = '''
+        let sealed = sealer
+            .seal_bound(&engram_crypto::Secret::new(plain.to_vec()), binding)
+            .into_vec();
+        Ok([&(plain.len() as u32).to_be_bytes()[..], plain, &sealed].concat())
+'''
+
+[[canary.edit]]
+file = "crates/engram-audit/src/log.rs"
+old = '''
+    fn open(&self, sealed: &[u8], binding: &[u8]) -> Result<Vec<u8>, AuditError> {
+        match self.ring.open(AUDIT_KEY_REALM, sealed, binding) {
+'''
+new = '''
+    fn open(&self, sealed: &[u8], binding: &[u8]) -> Result<Vec<u8>, AuditError> {
+        let n = u32::from_be_bytes(sealed[..4].try_into().expect("4")) as usize;
+        let sealed = &sealed[4 + n..];
+        match self.ring.open(AUDIT_KEY_REALM, sealed, binding) {
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "a_record_round_trips_and_no_payload_reaches_the_chain_unsealed"
+expect = "in plaintext"
+
+[[canary]]
+name = "d3-a-pseudonym-is-derived-from-its-subject"
+gate = "D3"
+what = "a subject's pseudonym is derived from its issuer and name instead of drawn at random, so whoever knows the name recomputes the pseudonym of an erased subject and links its records to it again"
+file = "crates/engram-audit/src/subjects.rs"
+old = '''
+        let p = fresh(rng)?;
+        self.by_handle.insert(
+            (realm, h),
+'''
+new = '''
+        let p = {
+            let _ = fresh(rng)?;
+            let mut d = [0u8; 16];
+            for (i, b) in issuer.bytes().chain(subject.bytes()).enumerate() {
+                d[i % 16] = d[i % 16].wrapping_mul(31).wrapping_add(b);
+            }
+            Pseudonym(d)
+        };
+        self.by_handle.insert(
+            (realm, h),
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "an_erasure_request_pseudonymises_audit_records_and_the_chain_still_verifies"
+
+[[canary]]
+name = "d3-a-rotation-passes-over-a-legal-hold"
+gate = "D3"
+what = "a rotation drops a held realm's expired records as it drops anyone's, so a legal hold keeps nothing past its retention"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+            if !expired || self.holds.contains(&e.header.realm) {
+'''
+new = '''
+            if !expired {
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "retention_rotates_the_expired_prefix_and_a_legal_hold_stops_it_for_its_realm"
+expect = "held"
+
+[[canary]]
+name = "g6-a-damaged-audit-chain-is-opened-leniently"
+gate = "G6"
+what = "the audit chain is opened as the data log is, its first failing record taken for a torn tail and cut away with every record after it, so a byte flipped in the chain deletes the evidence after it"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+                if let WalTail::Broken { seq, offset } = scan.tail {
+                    counted!("audit.broken chains refused");
+                    return Err(AuditError::Broken { seq, offset });
+                }
+'''
+new = '''
+                let _ = &scan.tail;
+'''
+
+[[canary.edit]]
+file = "crates/engram-audit/src/log.rs"
+old = '''
+        let (_, replayed, sink) = Wal::open_strict(wal).map_err(wal_error)?;
+        if replayed.len() != kept {
+'''
+new = '''
+        let (replayed, sink) = Wal::open(wal).map_err(wal_error)?;
+        if replayed.len() != kept {
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "a_bit_flip_in_the_last_record_refuses_the_open_and_changes_no_byte"
+
+[[canary]]
+name = "g6-an-audit-chain-with-a-dropped-prefix-opens"
+gate = "G6"
+what = "the open does not ask whether a record names where the chain's file starts, so a writer without the key drops the chain's first records, anchors the file past them, and it opens"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+        if !anchor_named(&log.chain, log.cipher.as_ref(), anchor)? {
+'''
+new = '''
+        if !anchor_named(&log.chain, log.cipher.as_ref(), anchor)? && anchor.first_seq == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "a_prefix_dropped_without_a_rotation_record_is_caught"
+
+[[canary]]
+name = "g6-a-forged-audit-beacon-is-trusted"
+gate = "G6"
+what = "the open does not check a beacon's MAC, so a writer without the audit key cuts the chain and writes a beacon for what is left, and the cut chain opens"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+        if !authentic(c, &b)? {
+            counted!("audit.beacons refused as forged");
+'''
+new = '''
+        if !authentic(c, &b)? && b.len == u64::MAX {
+            counted!("audit.beacons refused as forged");
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "a_forged_beacon_is_refused"
+
+[[canary]]
+name = "g6-an-older-audit-beacon-put-back-is-trusted"
+gate = "G6"
+what = "the open judges the last beacon in the file alone, so an older authentic beacon copied back to the end of the file, with the chain cut to match it, rolls the chain back"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+    if highest > b.len {
+        counted!("audit.rolled-back beacons refused");
+'''
+new = '''
+    if highest > b.len && highest == u64::MAX {
+        counted!("audit.rolled-back beacons refused");
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "an_older_beacon_put_back_at_the_end_of_the_beacon_file_is_refused"

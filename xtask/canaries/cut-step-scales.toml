@@ -1,0 +1,28 @@
+# The block cache's cut step scales to the ceiling, under a gate of
+# ServerSeam's (ledger L-2534, the image's pre-gate).
+#
+# A statement's sizing cuts the cache where what statements hold comes within
+# a step of the pool without the cache's room, by a step at least. The
+# governor sets the step to a 64th of its ceiling as it starts, 1 MiB at least
+# and 64 MiB at most; left at 64 MiB at a small ceiling, every statement's
+# first sizing after a sample cuts the cache's whole room, whatever it holds.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-the-cut-step-is-64-mib-at-every-ceiling"
+gate = "D3"
+what = "the governor leaves the cut step at 64 MiB whatever its ceiling, so at a ceiling of 64 MiB every statement's first sizing after a sample cuts the block cache's whole room, a statement that holds a mebibyte as much as one past the pool"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    engram_graph::stmt_memory::CACHE_CUT_STEP.store(engram_graph::stmt_memory::cut_step_for_ceiling(ceiling), Relaxed);
+'''
+new = '''
+    // The cut step left as it was.
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "at_a_small_ceiling_a_statement_that_holds_little_leaves_the_block_cache_filled"
+fn = "at_a_small_ceiling_a_statement_that_holds_little_leaves_the_block_cache_filled"
+expect = "statements that hold little cut the block cache"

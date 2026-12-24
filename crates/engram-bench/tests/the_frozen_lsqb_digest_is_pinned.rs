@@ -83,10 +83,15 @@ fn the_reworded_notes_are_one_declared_pair_and_nothing_else() {
     // statements, in either order, and nothing else is waved through.
     let hex = |d: u64| format!("{d:016x}");
     assert!(catalogue::EQUIVALENT_DIGESTS.contains(&(BEFORE_THE_NOTES, PINNED)));
+    // Every other pair is another family's, declared with its reason in
+    // `tests/every_published_family_is_pinned.rs`.
     assert_eq!(
-        catalogue::EQUIVALENT_DIGESTS.len(),
+        catalogue::EQUIVALENT_DIGESTS
+            .iter()
+            .filter(|&&(before, after)| before == PINNED || after == PINNED)
+            .count(),
         1,
-        "a second pair needs its own reason here"
+        "a second pair for statements.json needs its own reason here"
     );
     assert!(catalogue::same_statements(&hex(BEFORE_THE_NOTES), &hex(PINNED)));
     assert!(catalogue::same_statements(&hex(PINNED), &hex(BEFORE_THE_NOTES)));

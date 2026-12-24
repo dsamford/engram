@@ -121,6 +121,18 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+// THE ALLOCATOR THE SERVER RUNS ON (ledger L-1637). The benchmark machine runs this
+// binary built for musl, whose system allocator is a single arena: every
+// allocating thread queues on its one lock, and multi-GB churn collapses it
+// (engram-server's Cargo.toml). Here an oracle that loads a whole corpus into
+// its own process churns it as the server's loads do. engram-server installs
+// mimalloc there, and so does every binary the pod's build makes
+// (`measurements/pod/build-v12-pod.sh` refuses one that does not). musl-only;
+// on every other target this compiles away.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 use std::time::Instant;

@@ -55,7 +55,7 @@ fn corpus() -> (Graph, std::path::PathBuf) {
     let mut ends = Vec::new();
     for k in 0..4000i64 {
         let mut m = BTreeMap::new();
-        let label = if k % 2 == 0 { "Entity" } else { "Topic" };
+        let label = if k % 2 == 0 { "Entity" } else { "Plover" };
         m.insert("name".to_string(), Value::Str(format!("{label}-{k:05}")));
         if k % 7 != 0 {
             m.insert(
@@ -75,7 +75,7 @@ fn corpus() -> (Graph, std::path::PathBuf) {
     }
     let mut m = BTreeMap::new();
     m.insert("userId".to_string(), Value::Str("user-0".into()));
-    let u = g.create_node(&["UserDataNode".into()], &m).expect("user");
+    let u = g.create_node(&["Alder".into()], &m).expect("user");
     for k in 0..1500i64 {
         // Entities at even ids, topics at odd: 1,200 entities, 300 topics.
         let end = if k < 1200 {
@@ -84,7 +84,7 @@ fn corpus() -> (Graph, std::path::PathBuf) {
             ends[((k - 1200) * 2 + 1) as usize]
         };
         for _ in 0..(k % 4) + 1 {
-            g.create_rel(u, "MENTIONS", end, &BTreeMap::new())
+            g.create_rel(u, "DRIFTS_TO", end, &BTreeMap::new())
                 .expect("m");
         }
     }
@@ -98,7 +98,7 @@ fn corpus() -> (Graph, std::path::PathBuf) {
     (Graph::new(store, Realm(1), Namespace(1)), dir)
 }
 
-const STMT: &str = "MATCH (n:UserDataNode {userId: $userId})-[:MENTIONS]->(e) \
+const STMT: &str = "MATCH (n:Alder {userId: $userId})-[:DRIFTS_TO]->(e) \
     RETURN e.name AS name, coalesce(e.type, 'unknown') AS type, count(*) AS cnt \
     ORDER BY cnt DESC, name LIMIT 40";
 
@@ -124,7 +124,7 @@ fn a_the_mixed_ends_gather_through_a_shared_block_cursor() {
             continue;
         }
         let id = if k < 1200 { k * 2 } else { (k - 1200) * 2 + 1 };
-        let label = if id % 2 == 0 { "Entity" } else { "Topic" };
+        let label = if id % 2 == 0 { "Entity" } else { "Plover" };
         let t = if id % 7 != 0 {
             ["person", "org", "place"][(id % 3) as usize]
         } else {

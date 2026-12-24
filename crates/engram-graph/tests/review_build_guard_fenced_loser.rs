@@ -13,9 +13,9 @@
 //! maintenance refresh rebuilding a stale table while a reader waits for it
 //! — the case `derived_refresh_offpath.rs` says "finds it published".
 //!
-//! The in-flight writer is a detach-delete of a hub node: its fence is held
-//! for the whole detach (lib.rs `delete_node`), which is long enough to
-//! order everything deterministically.
+//! The in-flight writer is a detach-delete of a hub node in bulk ingest: its
+//! fence is held for the whole detach (lib.rs `delete_node`), which is long
+//! enough to order everything deterministically.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
@@ -79,6 +79,11 @@ fn built() -> u64 {
 /// Start the hub's detach-delete on its own thread and wait until it is
 /// visibly under way (its fence registered, rows going).
 fn start_hub_delete(g: &Arc<Graph>, hub: u64) -> std::thread::JoinHandle<()> {
+    // In bulk ingest, where a direct write still publishes row by row under
+    // the one fence it holds across the detach: outside it, a direct change
+    // runs as a transaction of its own and publishes at its commit
+    // (ledger L-2182).
+    g.set_bulk_ingest(true).expect("bulk ingest");
     let h = {
         let g = Arc::clone(g);
         std::thread::spawn(move || g.delete_node(hub, true).expect("detach delete"))

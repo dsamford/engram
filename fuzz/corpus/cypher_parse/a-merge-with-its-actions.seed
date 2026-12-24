@@ -1,0 +1,1 @@
+MERGE (c:City {name: $name}) ON CREATE SET c.created = timestamp() ON MATCH SET c.seen = c.seen + 1 RETURN c

@@ -118,10 +118,15 @@ fn a_committed_transaction_is_caught_up_with_not_rebuilt_from() {
         assert_eq!(g.count_all_nodes(), 1001);
     });
     let c = t.counters();
+    // A log that overflowed could not catch its readers up, and they
+    // rebuild: the commit's entries replayed never overflow these logs. (The
+    // `touch` the first cut made at commit is a unit test's alone now, its
+    // counter compiled only there, so it is not what a test of the shipped
+    // library may count; ledger L-1776.)
     assert_eq!(
-        counter(&t, "derived.change log touched"),
+        counter(&t, "derived.change log overflowed"),
         0,
-        "nothing may be touched: {c:?}"
+        "a change log overflowed, and its readers rebuild: {c:?}"
     );
     assert_eq!(
         counter(&t, "graph.membership snapshots built"),

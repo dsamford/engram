@@ -167,28 +167,55 @@ fn b_a_write_to_the_property_is_never_revived_by_a_later_untouching_commit() {
 }
 
 #[test]
-fn c_a_commit_that_only_changes_membership_still_retires_the_column() {
-    let g = corpus();
-    g.set_prop_column_restamp(true);
-    let _ = rows(&g, NICK_LISTING);
-    let _ = rows(&g, NICK_LISTING); // cached
-
+fn c_a_commit_that_only_changes_membership_never_leaves_a_stale_column_served() {
+    const FOLDED: &str = "graph.property column folded its pending delta";
+    const COUNTS: &str = "MATCH (p:Person) RETURN count(p) AS n, count(p.nickname) AS nick";
     // A new Person with NO nickname: the commit touches the LABEL and no
     // property of the cached column. Its id set is nonetheless stale, and
-    // `label_at` is what has to catch it — the re-stamp only advances the
-    // commit clock and would sail straight past.
-    g.begin_txn().expect("begin");
-    let mut m = BTreeMap::new();
-    m.insert("id".to_string(), Value::Int(-1));
-    g.create_node(&["Person".into()], &m).expect("person");
-    g.commit_txn().expect("commit");
+    // `label_at` is what has to catch it: the re-stamp only advances the
+    // commit clock and would sail straight past. With the fold off the
+    // column is retired. With it on (ledger L-2217) the commit notes the new
+    // member, and the column reads it again before it is served.
+    let a_person_with_no_nickname = |g: &Graph| {
+        g.begin_txn().expect("begin");
+        let mut m = BTreeMap::new();
+        m.insert("id".to_string(), Value::Int(-1));
+        g.create_node(&["Person".into()], &m).expect("person");
+        g.commit_txn().expect("commit");
+    };
+    // What a walk answers: the same write on a graph that keeps no column.
+    let oracle = corpus();
+    oracle.set_prop_column_budget(0);
+    a_person_with_no_nickname(&oracle);
 
-    let (_, c) = traced(&g, NICK_LISTING);
-    assert!(
-        count_of(&c, SERVED) == 0 || count_of(&c, RETIRED) > 0,
-        "a membership change was re-stamped past — the column's id set is \
-         stale and it was served anyway: {c:?}"
-    );
+    for fold in [false, true] {
+        let g = corpus();
+        g.set_prop_column_restamp(true);
+        g.set_prop_column_fold(fold);
+        for q in [NICK_LISTING, COUNTS] {
+            let _ = rows(&g, q);
+            let _ = rows(&g, q); // cached
+        }
+        a_person_with_no_nickname(&g);
+
+        let (listing, c) = traced(&g, NICK_LISTING);
+        let (counts, c2) = traced(&g, COUNTS);
+        assert_eq!(listing, rows(&oracle, NICK_LISTING), "fold {fold}: the listing answered apart from a walk");
+        assert_eq!(counts, rows(&oracle, COUNTS), "fold {fold}: the counts answered apart from a walk");
+        assert_eq!(counts, vec![vec![Value::Int(PERSONS + 1), Value::Int(PERSONS)]]);
+        if fold {
+            assert!(
+                count_of(&c, FOLDED) + count_of(&c2, FOLDED) > 0,
+                "the new member was not read into the column: {c:?} {c2:?}"
+            );
+            assert_eq!(count_of(&c, RETIRED) + count_of(&c2, RETIRED), 0, "{c:?} {c2:?}");
+        } else {
+            assert!(
+                count_of(&c, SERVED) == 0 || count_of(&c, RETIRED) > 0,
+                "a membership change was re-stamped past: the column's id set is stale and it was served anyway: {c:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -208,5 +235,66 @@ fn d_the_restamp_is_off_by_default_and_the_old_regime_stands() {
         count_of(&c, RETIRED) > 0,
         "with the lever off an unrelated commit must still retire the column \
          — the default has changed behaviour, which it must not: {c:?}"
+    );
+}
+
+#[test]
+fn e_a_transactions_write_to_the_property_is_never_revived_by_a_later_untouching_commit() {
+    // `b`, with the write made as the server makes every write: in a
+    // transaction. Its commit touched the property, so it did not re-stamp
+    // the column — and did not retire it either. The stamp was a commit
+    // time, and the next commit, touching nothing of the column, advanced
+    // any older stamp to its own: past the write, which was then served
+    // stale. A stamp is the graph's commit count now, and a commit advances
+    // only the columns that were current just before it.
+    let g = corpus();
+    g.set_prop_column_restamp(true);
+    let before = nicks(&rows(&g, NICK_LISTING));
+    assert!(before.iter().any(|n| n == "N7"), "corpus: {before:?}");
+    let _ = rows(&g, NICK_LISTING); // cached
+
+    g.begin_txn().expect("begin");
+    run_query(
+        &g,
+        &parse_statement("MATCH (p:Person) WHERE p.id = 7 SET p.nickname = 'CHANGED'").expect("parse"),
+        BTreeMap::new(),
+    )
+    .expect("set");
+    g.commit_txn().expect("commit");
+
+    let _ = unrelated_commit(&g, 0);
+
+    let after = nicks(&rows(&g, NICK_LISTING));
+    assert!(
+        after.iter().any(|n| n == "CHANGED") && !after.iter().any(|n| n == "N7"),
+        "A STALE VALUE WAS SERVED: an untouching commit revived a column past a transaction's write to \
+         its own property: {after:?}"
+    );
+}
+
+#[test]
+fn f_another_graphs_commit_neither_retires_nor_revives_the_column() {
+    // The stamp is this graph's own commit count (remediation plan M39), so
+    // a commit in another graph of the same store is not a commit the column
+    // has to survive: nothing is re-stamped, and nothing is retired.
+    let store = Store::new();
+    let g = Graph::new(store.clone(), Realm(1), Namespace(1));
+    let other = Graph::new(store, Realm(2), Namespace(1));
+    for i in 0..PERSONS {
+        let mut m = BTreeMap::new();
+        m.insert("id".to_string(), Value::Int(i));
+        m.insert("nickname".to_string(), Value::Str(format!("N{i}")));
+        g.create_node(&["Person".into()], &m).expect("person");
+    }
+    g.set_prop_column_restamp(true);
+    other.set_prop_column_restamp(true);
+    let want = rows(&g, NICK_LISTING);
+    let _ = rows(&g, NICK_LISTING); // cached
+    let _ = unrelated_commit(&other, 0);
+    let (got, c) = traced(&g, NICK_LISTING);
+    assert_eq!(got, want);
+    assert!(
+        count_of(&c, SERVED) > 0 && count_of(&c, RETIRED) == 0,
+        "another graph's commit retired this graph's column: {c:?}"
     );
 }

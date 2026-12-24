@@ -1,0 +1,29 @@
+# A span read that streams from the store's one paged segment with the write
+# tail empty, paying none of the merge's setup, is counted as streamed, and
+# no other is, under a gate of the store layer's (ledger L-2653).
+#
+# Against every span read, the counter says what share of a server's span
+# reads the store's state let stream. Without it nothing exported told the
+# streamed road from the merge: both count as latch-free. The change below
+# stops counting the streamed road.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-streamed-span-read-is-not-counted"
+gate = "D3"
+what = "a span read streamed from the one paged segment with the tail empty is not counted as streamed, so the share of reads that stream reads 0 whatever the store's state"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                SPAN_READS_LATCH_FREE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SPAN_READS_STREAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+'''
+new = '''
+                SPAN_READS_LATCH_FREE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_written_tail_takes_span_reads_off_the_streamed_road"
+fn = "a_write_takes_span_reads_off_the_streamed_road_and_a_compaction_into_one_segment_puts_them_back"
+expect = "a read of one paged segment with the tail empty did not stream"

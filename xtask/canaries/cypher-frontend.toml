@@ -1,0 +1,140 @@
+# The gates of engram-cypher's `CypherFrontend` subsystem: null fails closed
+# everywhere a predicate reads it, a refusal names its position, integer
+# arithmetic never wraps, an unknown function is refused by name, and a
+# MERGE's properties are a map literal. None is one of the plan's twelve
+# gates, so each entry names D3.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-null-equals-a-string-is-false"
+gate = "D3"
+what = "equality against null is false instead of unknown, so `null = 'x'` is a definite answer, and `NOT (n.p = 'x')` passes a row whose property is missing"
+file = "crates/engram-cypher/src/value.rs"
+old = '''
+    pub fn eq3(&self, other: &Value) -> Truth {
+        use Value::*;
+        match (self, other) {
+            (Null, _) | (_, Null) => Truth::Unknown,
+'''
+new = '''
+    pub fn eq3(&self, other: &Value) -> Truth {
+        use Value::*;
+        match (self, other) {
+            (Null, _) | (_, Null) => Truth::False,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "expressions"
+fn = "null_equals_anything_is_null_and_fails_closed"
+
+[[canary]]
+name = "d3-in-passes-over-an-unknown-element"
+gate = "D3"
+what = "IN passes over an element it cannot compare instead of remembering it, so `3 IN [1, null]` is false where it is null"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+                            Truth::Unknown => saw_unknown = true,
+'''
+new = '''
+                            Truth::Unknown => saw_unknown |= items.is_empty(),
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "expressions"
+fn = "IN_follows_the_membership_rules"
+expect = "an unknown element poisons a miss"
+
+[[canary]]
+name = "d3-a-parse-refusal-loses-its-position"
+gate = "D3"
+what = "a parse refusal reports position 0 instead of the byte where the parser stopped, so a refusal no longer says where the statement went wrong"
+file = "crates/engram-cypher/src/parser.rs"
+old = '''
+            found: format!("{:?}", self.peek()),
+            at: self.pos(),
+'''
+new = '''
+            found: format!("{:?}", self.peek()),
+            at: 0,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "expressions"
+fn = "parse_refusals_name_position_and_expectation"
+expect = "positions at the byte"
+
+[[canary]]
+name = "d3-integer-addition-wraps"
+gate = "D3"
+what = "integer addition wraps on overflow, so the largest integer plus one is a large negative number instead of a refusal"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_add(b)
+                .map(Value::Int)
+                .ok_or(EvalError::Overflow("+")),
+'''
+new = '''
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.wrapping_add(b))),
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "expressions"
+fn = "integer_overflow_REFUSES_rather_than_wrapping_or_floating"
+
+[[canary]]
+name = "d3-an-unknown-function-is-null"
+gate = "D3"
+what = "a call to a function nobody defined answers null instead of being refused by name, so a misspelt function silently filters every row out"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+            sometimes!("cypher.unknown function refused", true);
+            Err(EvalError::UnknownFunction(name.to_string()))
+'''
+new = '''
+            sometimes!("cypher.unknown function refused", true);
+            Ok(Value::Null)
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "expressions"
+fn = "refusals_are_NAMED_never_null"
+expect = "expected a refusal"
+
+[[canary]]
+name = "d3-a-merge-takes-a-parameter-map"
+gate = "D3"
+what = "the parser reads a parameter as a MERGE node's or relationship's properties instead of refusing it at compile time, so `MERGE (n:L $m)` runs where Neo4j refuses it with a SyntaxError, and a null in `m` is merged unchecked (ledger L-2528)"
+file = "crates/engram-cypher/src/clause.rs"
+old = '''
+        if merge && !matches!(props, Expr::Map(_)) {
+            return Err(ParseError::MergeParameterMap { at });
+        }
+'''
+new = '''
+        let _ = (merge, at);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "statements"
+fn = "a_parameter_map_in_a_merge_is_refused_where_it_stands"
+expect = "a MERGE by a parameter map parsed"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_merge_holding_a_null_property_is_refused_as_neo4j_refuses_it"
+fn = "a_node_merge_by_a_parameter_map_is_refused_as_a_syntax_error"
+expect = "a MERGE by a parameter map was answered"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_merge_holding_a_null_property_is_refused_as_neo4j_refuses_it"
+fn = "a_relationship_merge_by_a_parameter_map_is_refused_as_a_syntax_error"
+expect = "a MERGE by a parameter map was answered"

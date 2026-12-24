@@ -5,20 +5,27 @@
 //! the mechanism existed somewhere in the workspace and the server did not use
 //! it — a row budget nothing set, a panic nothing caught, a message assembler
 //! nothing bounded. A unit test on the mechanism would have passed throughout.
-//! The only way to show the SERVER is bounded is to drive the server.
+//! The only way to show the SERVER is bounded is to drive the server — over
+//! TLS, as a deployment serves it.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::Duration;
 
 use engram_key::{Namespace, Realm};
+use engram_server::config::SecurityConfig;
 use engram_server::{ServerConfig, run_server_with_config};
 use engram_store::Store;
+use engram_test_tls::{Stream, pki};
 
-/// Start a server on an ephemeral port and return its address.
-fn serve(cfg: ServerConfig) -> String {
+/// Start a server on an ephemeral port, with authentication off and the
+/// harness's TLS, and return its address.
+fn serve(mut cfg: ServerConfig) -> String {
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
+    cfg.security = Some(Arc::new(sec));
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
     std::thread::spawn(move || {
@@ -39,8 +46,42 @@ const HANDSHAKE: [u8; 20] = [
     0x00, 0x00, 0x00, 0x00,
 ];
 
-fn connect(addr: &str) -> TcpStream {
-    let s = TcpStream::connect(addr).expect("connect");
+/// HELLO with no extras: a chunk of three bytes — a structure of one field,
+/// its tag, an empty map — and the end of the message.
+const HELLO: [u8; 7] = [0x00, 0x03, 0xB1, 0x01, 0xA0, 0x00, 0x00];
+
+/// The next reply's tag and its `code`, if it has one; `None` once the
+/// connection has ended.
+fn reply(s: &mut Stream) -> Option<(u8, String)> {
+    let mut payload = Vec::new();
+    loop {
+        let mut h = [0u8; 2];
+        s.read_exact(&mut h).ok()?;
+        let size = u16::from_be_bytes(h) as usize;
+        if size == 0 {
+            if payload.is_empty() {
+                continue;
+            }
+            let Ok(engram_bolt::Pack::Struct { tag, fields }) = engram_bolt::Decoder::new(&payload).decode() else {
+                panic!("an undecodable reply");
+            };
+            let code = match fields.into_iter().next().map(|f| f.into_value()) {
+                Some(Ok(engram_cypher::Value::Map(m))) => match m.get("code") {
+                    Some(engram_cypher::Value::Str(c)) => c.clone(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            return Some((tag, code));
+        }
+        let mut chunk = vec![0u8; size];
+        s.read_exact(&mut chunk).ok()?;
+        payload.extend_from_slice(&chunk);
+    }
+}
+
+fn connect(addr: &str) -> Stream {
+    let s = engram_test_tls::stream(addr).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(10))).ok();
     s.set_write_timeout(Some(Duration::from_secs(10))).ok();
     s
@@ -147,9 +188,12 @@ fn an_unterminated_message_is_refused_and_the_server_survives() {
 /// V7 — the connection cap refuses rather than exhausting threads.
 ///
 /// Each connection costs TWO OS threads, so an unbounded accept loop is an
-/// unbounded thread count. The cap must REFUSE (close immediately) rather than
-/// accept-and-hang, because a client cannot distinguish a hung server from a
-/// slow one.
+/// unbounded thread count. The cap must REFUSE rather than accept-and-hang,
+/// because a client cannot distinguish a hung server from a slow one — and
+/// refuse by name rather than close unanswered, because it cannot tell a
+/// closed connection from a broken server either: the connection past the
+/// cap is negotiated as any is, its HELLO answered with
+/// `Neo.TransientError.General.ConnectionLimitExceeded`, and closed.
 #[test]
 fn the_connection_cap_refuses_beyond_the_limit() {
     let cap = 4;
@@ -172,22 +216,20 @@ fn the_connection_cap_refuses_beyond_the_limit() {
     }
     std::thread::sleep(Duration::from_millis(150));
 
-    // The next one must not be served. The server closes it, so either the
-    // connect fails or the read returns EOF (0 bytes) rather than a version.
+    // The next one must not be served: it is refused by name, at its HELLO.
     let mut over = connect(&addr);
-    over.set_read_timeout(Some(Duration::from_secs(3))).ok();
-    let _ = over.write_all(&HANDSHAKE);
+    over.write_all(&HANDSHAKE).expect("handshake");
     let mut v = [0u8; 4];
-    let refused = match over.read(&mut v) {
-        Ok(0) => true,  // clean EOF — refused
-        Ok(_) => false, // served: the cap did not hold
-        Err(_) => true, // reset — also refused
-    };
-    assert!(
-        refused,
-        "connection {} of a {cap}-connection cap was served; the cap is not enforced",
+    over.read_exact(&mut v).expect("the connection past the cap is negotiated");
+    over.write_all(&HELLO).expect("hello");
+    let (tag, code) = reply(&mut over).expect("the connection past the cap was closed unanswered");
+    assert_eq!(
+        (tag, code.as_str()),
+        (0x7F, "Neo.TransientError.General.ConnectionLimitExceeded"),
+        "connection {} of a {cap}-connection cap was not refused by name; the cap is not enforced",
         cap + 1
     );
+    assert!(reply(&mut over).is_none(), "the refused connection was not closed");
 
     // And the cap must be a queue, not a wall: freeing a slot lets a new
     // connection in. A cap that permanently poisons the server is worse than
@@ -240,7 +282,7 @@ fn the_row_budget_is_enforced_on_the_server() {
         row_budget: Some(500),
         ..ServerConfig::default()
     });
-    let mut c = engram_bolt::client::Client::connect(&addr).expect("connect");
+    let mut c = engram_test_tls::connect(&addr).expect("connect");
 
     // 40 nodes → a 3-way product is 64,000 rows, well past a 500-row budget.
     for _ in 0..40 {

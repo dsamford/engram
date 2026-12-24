@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
 //! Fix 46: `id(var)` over a columnar walk is bound from the id the walk is
-//! visiting — a local, never a record read. `MATCH (s:NewsStory) RETURN
+//! visiting — a local, never a record read. `MATCH (s:Brook) RETURN
 //! min(id(s)), max(id(s)), count(*)` ran on the general path and decoded
 //! every one of 20k fat records in full (4.5 s on the mirror against
 //! Neo4j's 17 ms); `RETURN s.__mid, id(s) LIMIT 5` under a predicate cost
@@ -56,7 +56,7 @@ fn corpus() -> Graph {
         ids.push(g.create_node(&["Item".into()], &m).expect("item"));
     }
     for i in (0..3000usize).step_by(17) {
-        g.create_rel(ids[i], "LINKS", ids[(i * 7 + 3) % 3000], &BTreeMap::new())
+        g.create_rel(ids[i], "TOWS", ids[(i * 7 + 3) % 3000], &BTreeMap::new())
             .expect("link");
     }
     g
@@ -100,7 +100,7 @@ fn ids_in_projections_predicates_and_order_keys_read_no_record() {
 #[test]
 fn a_relationship_s_id_binds_from_its_walk_too() {
     let g = corpus();
-    let src = "MATCH ()-[r:LINKS]->() RETURN min(id(r)) AS lo, max(id(r)) AS hi, count(r) AS c";
+    let src = "MATCH ()-[r:TOWS]->() RETURN min(id(r)) AS lo, max(id(r)) AS hi, count(r) AS c";
     let c = check(&g, src);
     assert!(count_of(&c, BOUND) > 0, "{c:?}");
 }

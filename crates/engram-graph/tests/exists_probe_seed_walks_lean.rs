@@ -1,11 +1,11 @@
 #![allow(non_snake_case)]
 //! Fix 68: the existence-probe seed (fix 49) walked its reversed path with
 //! the MATERIALISING matcher and no demand — every work item of the
-//! project decoded in full and every BELONGS_TO_PROJECT record fetched, to
+//! project decoded in full and every FORAGES_IN record fetched, to
 //! keep 197 ids — and then re-tested the very EXISTS conjunct it had
 //! seeded per row (an adjacency read and a projected get each). The
-//! production KM listing (`MATCH (w:KMWorkItem) WHERE true AND EXISTS {
-//! (w)-[:BELONGS_TO_PROJECT]->(:KMProject {id: $projectId}) } RETURN
+//! production KM listing (`MATCH (w:Anvil) WHERE true AND EXISTS {
+//! (w)-[:FORAGES_IN]->(:Aster {id: $projectId}) } RETURN
 //! properties(w) … ORDER BY w.sortOrder SKIP … LIMIT …`) read 592 records
 //! in full, 197 relationship records and 194 projected records for its
 //! 197 rows on the mirror (43–78 ms against Neo4j's 23). Now the probe
@@ -69,16 +69,16 @@ const FULL: &str = "graph.nodes materialised in full";
 const RELS: &str = "graph.rels materialised in full";
 const PROJECTED: &str = "store.projected gets";
 
-/// 24 projects × 197 items (4,728 KMWorkItem); every fifth item is the
-/// child (HAS_TASK) of the item before it; `id` declared on KMProject.
+/// 24 projects × 197 items (4,728 Anvil); every fifth item is the
+/// child (TWINES_ROUND) of the item before it; `id` declared on Aster.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
-    ddl(&g, "CREATE INDEX kmp_id FOR (n:KMProject) ON (n.id)");
+    ddl(&g, "CREATE INDEX kmp_id FOR (n:Aster) ON (n.id)");
     for p in 0..24i64 {
         let mut pm = BTreeMap::new();
         pm.insert("id".into(), s(&format!("proj-{p}")));
         pm.insert("name".into(), s(&format!("Project {p}")));
-        let pn = g.create_node(&["KMProject".into()], &pm).expect("p");
+        let pn = g.create_node(&["Aster".into()], &pm).expect("p");
         let mut prev: Option<u64> = None;
         for i in 0..197i64 {
             let mut m = BTreeMap::new();
@@ -103,12 +103,12 @@ fn corpus() -> Graph {
                 "updatedAt".into(),
                 s(&format!("2026-08-{:02}T00:00:{:02}Z", 1 + i % 28, i % 60)),
             );
-            let w = g.create_node(&["KMWorkItem".into()], &m).expect("w");
-            g.create_rel(w, "BELONGS_TO_PROJECT", pn, &BTreeMap::new())
+            let w = g.create_node(&["Anvil".into()], &m).expect("w");
+            g.create_rel(w, "FORAGES_IN", pn, &BTreeMap::new())
                 .expect("btp");
             if i % 5 == 4 {
                 if let Some(parent) = prev {
-                    g.create_rel(parent, "HAS_TASK", w, &BTreeMap::new())
+                    g.create_rel(parent, "TWINES_ROUND", w, &BTreeMap::new())
                         .expect("has_task");
                 }
             }
@@ -118,12 +118,12 @@ fn corpus() -> Graph {
     g
 }
 
-const PAGE: &str = "MATCH (w:KMWorkItem) WHERE true AND EXISTS { (w)-[:BELONGS_TO_PROJECT]->(:KMProject {id: $projectId}) } \
+const PAGE: &str = "MATCH (w:Anvil) WHERE true AND EXISTS { (w)-[:FORAGES_IN]->(:Aster {id: $projectId}) } \
     RETURN properties(w) AS w ORDER BY w.sortOrder ASC SKIP toInteger($offset) LIMIT toInteger($limit)";
 
-const ORIG: &str = "MATCH (w:KMWorkItem) WHERE true AND EXISTS { (w)-[:BELONGS_TO_PROJECT]->(:KMProject {id: $projectId}) } \
-    RETURN properties(w) AS w, [(w)-[:BELONGS_TO_PROJECT]->(p:KMProject) | p.id][0] AS projectId, \
-    [(parent:KMWorkItem)-[:HAS_EPIC|HAS_TASK|HAS_CHILD]->(w) | parent.id][0] AS parentId \
+const ORIG: &str = "MATCH (w:Anvil) WHERE true AND EXISTS { (w)-[:FORAGES_IN]->(:Aster {id: $projectId}) } \
+    RETURN properties(w) AS w, [(w)-[:FORAGES_IN]->(p:Aster) | p.id][0] AS projectId, \
+    [(parent:Anvil)-[:TENDS|TWINES_ROUND|WANDERS_TO]->(w) | parent.id][0] AS parentId \
     ORDER BY w.sortOrder ASC SKIP toInteger($offset) LIMIT toInteger($limit)";
 
 #[test]
@@ -148,7 +148,7 @@ fn a_the_page_reads_each_survivor_once_and_nothing_else() {
         0,
         "the probe walks adjacency, not relationship records: {c:?}"
     );
-    // The probe's constant end (`:KMProject {id}`) is one projected read
+    // The probe's constant end (`:Aster {id}`) is one projected read
     // per statement; the per-row EXISTS re-check (197 of them) is gone.
     assert!(
         count_of(&c, PROJECTED) <= 1,
@@ -188,8 +188,8 @@ fn c_a_residual_conjunct_stays_and_optional_keeps_its_semantics() {
     assert_eq!(got, want);
     assert_eq!(count_of(&c, PRUNED), 1, "{c:?}");
 
-    let optional = "MATCH (p:KMProject {id: 'proj-3'}) \
-        OPTIONAL MATCH (w:KMWorkItem) WHERE EXISTS { (w)-[:BELONGS_TO_PROJECT]->(:KMProject {id: $projectId}) } AND w.status = 'nobody' \
+    let optional = "MATCH (p:Aster {id: 'proj-3'}) \
+        OPTIONAL MATCH (w:Anvil) WHERE EXISTS { (w)-[:FORAGES_IN]->(:Aster {id: $projectId}) } AND w.status = 'nobody' \
         RETURN p.id AS id, count(w) AS n";
     let want = scanned(&g, optional);
     assert_eq!(want, vec![vec![s("proj-3"), Value::Int(0)]]);

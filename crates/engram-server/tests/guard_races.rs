@@ -10,31 +10,46 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use engram_bolt::client::Client;
 use engram_graph::Graph;
 use engram_key::{Namespace, Realm};
+use engram_server::ServerConfig;
+use engram_server::config::SecurityConfig;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
 
+/// A server on four engine workers, with authentication off and the
+/// harness's TLS.
 fn start() -> (String, Graph) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
     let store = Store::new();
     let server_store = store.clone();
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
+    let cfg = ServerConfig {
+        security: Some(Arc::new(sec)),
+        workers: 4,
+        ..ServerConfig::default()
+    };
     std::thread::spawn(move || {
-        let _ = engram_server::run_server_with_workers(
-            listener,
-            move || (server_store, Realm(1), Namespace(1)),
-            4,
-        );
+        let _ = engram_server::run_server_with_config(listener, move || (server_store, Realm(1), Namespace(1)), cfg);
     });
     // A verification handle over the SAME store — reads committed state.
     let g = Graph::new(store, Realm(1), Namespace(1));
     (addr, g)
 }
 
+/// The dangling relationships `g` holds, read under its graph's own key
+/// view: once the server's boot completes its store refuses a read with no
+/// view, a check's as much as a forgotten thread's.
+fn fsck(g: &Graph) -> Vec<u64> {
+    g.under_maintenance_view(|| g.verify_rel_endpoints())
+        .expect("the graph's view")
+        .expect("fsck")
+}
+
 fn connect(addr: &str) -> Client {
     for _ in 0..50 {
-        if let Ok(c) = Client::connect(addr) {
+        if let Ok(c) = engram_test_tls::connect(addr) {
             return c;
         }
     }
@@ -66,7 +81,7 @@ fn racing_rel_creates_and_detach_deletes_never_leave_a_dangling_edge() {
         });
         a.join().expect("creator thread");
         b.join().expect("deleter thread");
-        let bad = g.verify_rel_endpoints().expect("fsck");
+        let bad = fsck(&g);
         assert_eq!(
             bad,
             Vec::<u64>::new(),
@@ -114,5 +129,5 @@ fn racing_hub_rel_creates_all_land_serialised_through_the_guard() {
         degree, acked,
         "every acked edge exists — serialised, not lost"
     );
-    assert_eq!(g.verify_rel_endpoints().expect("fsck"), Vec::<u64>::new());
+    assert_eq!(fsck(&g), Vec::<u64>::new());
 }

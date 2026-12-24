@@ -10,7 +10,7 @@
 //! arity check a range test, and a lower-cased `name` is what the parser hands
 //! to `lookup`.
 
-use engram_proc::{CATALOG, ProcMode, lookup, names};
+use engram_proc::{ALGO_PROPERTY_KEYS, CATALOG, ProcMode, ProcType, PropertyReads, Scope, lookup, names};
 
 #[test]
 fn the_catalogue_is_sorted_by_name() {
@@ -25,9 +25,25 @@ fn the_catalogue_is_sorted_by_name() {
     }
 }
 
+/// Neo4j's VOID procedures: called for their effect, declaring no columns
+/// there either, so producing nothing IS their behaviour. Named one by one,
+/// so a column-less entry cannot slip in by accident.
+const VOID: &[&str] = &[
+    "db.create.setnodevectorproperty",
+    "db.create.setrelationshipvectorproperty",
+];
+
 #[test]
 fn every_procedure_declares_at_least_one_output_column() {
     for s in CATALOG {
+        if VOID.contains(&s.name) {
+            assert!(
+                s.outputs.is_empty() && s.mode == engram_proc::ProcMode::Write,
+                "`{}` is listed as VOID: it declares no columns and writes",
+                s.name
+            );
+            continue;
+        }
         assert!(
             !s.outputs.is_empty(),
             "`{}` declares no output columns. A YIELD-less call of it would produce \
@@ -110,6 +126,115 @@ fn a_write_procedure_is_not_classified_read_only() {
     );
 }
 
+/// Who may call a procedure is decided by its scope (remediation plan H3,
+/// M16): a server-scoped one needs the server administrator's role, and a
+/// tenant's session is refused it. The checkpoint seals, spills and syncs the
+/// store every tenant shares, and reports its counts, so it is one; every
+/// other procedure reads or writes the session's own graph. A new procedure
+/// that acts on the whole store must be added here as it is declared.
+#[test]
+fn the_store_wide_procedures_are_server_scoped_and_no_other_is() {
+    let server: Vec<&str> = CATALOG.iter().filter(|s| s.scope == Scope::Server).map(|s| s.name).collect();
+    // The snapshot pins hold the store's retirement watermark down, and that
+    // watermark is every tenant's: a pin keeps every graph's old versions.
+    assert_eq!(
+        server,
+        ["engram.checkpoint", "engram.snapshot.list", "engram.snapshot.pin", "engram.snapshot.release"]
+    );
+}
+
+/// What a call reads of the graph's properties by name is declared on every
+/// entry (remediation plan M10), so a session that may not read some of them
+/// can be held to it. The engine refuses an undeclared procedure to every
+/// session held to a scope; this refuses to let one into the catalogue.
+#[test]
+fn every_procedure_declares_the_properties_it_reads() {
+    for s in CATALOG {
+        assert_ne!(
+            s.properties,
+            PropertyReads::Undeclared,
+            "`{}` declares nothing of the properties it reads by name, so a session that may not \
+             read some of them cannot be held to it; declare what its call names",
+            s.name,
+        );
+        // An index is named by a string argument that the call declares.
+        if let PropertyReads::IndexArg(i) = s.properties {
+            let arg = s.args.get(i).unwrap_or_else(|| panic!("`{}` reads an index named by argument {i}, which it lacks", s.name));
+            assert_eq!(arg.ty, ProcType::Str, "`{}`: the index is named by `{}`", s.name, arg.name);
+        }
+        // A property is named by a string argument that the call declares.
+        if let PropertyReads::PropertyArg(i) = s.properties {
+            let arg = s.args.get(i).unwrap_or_else(|| panic!("`{}` reads a property named by argument {i}, which it lacks", s.name));
+            assert_eq!(arg.ty, ProcType::Str, "`{}`: the property is named by `{}`", s.name, arg.name);
+        }
+        // A configuration is a map argument.
+        if let PropertyReads::ConfigKeys(keys) = s.properties {
+            assert!(!keys.is_empty(), "`{}` names properties under no configuration key", s.name);
+            assert!(
+                s.args.iter().any(|a| a.ty == ProcType::Map),
+                "`{}` reads properties its configuration names, and takes no configuration",
+                s.name
+            );
+        }
+    }
+    // Every algorithm reads the two keys its configuration names properties
+    // by — the parser accepts both for each of them.
+    for s in CATALOG.iter().filter(|s| s.name.starts_with("engram.algo.")) {
+        match s.properties {
+            PropertyReads::ConfigKeys(keys) => assert_eq!(keys, ALGO_PROPERTY_KEYS, "`{}`", s.name),
+            PropertyReads::NoProperty | PropertyReads::CachedResult => {}
+            other => panic!("`{}` is an algorithm procedure declaring {other:?}", s.name),
+        }
+    }
+    // The data procedures read through their index.
+    for name in [
+        "db.index.fulltext.querynodes",
+        "db.index.vector.querynodes",
+        "db.index.vector.queryrelationships",
+        "engram.fulltext.search",
+        "engram.sparse.search",
+        "engram.vector.search",
+    ] {
+        assert_eq!(lookup(name).map(|s| s.properties), Some(PropertyReads::IndexArg(0)), "{name}");
+    }
+    // The one that lists property names, and the one that serves a result
+    // another statement computed.
+    assert_eq!(lookup("db.propertykeys").map(|s| s.properties), Some(PropertyReads::PropertyNames));
+    assert_eq!(lookup("engram.algo.result.stream").map(|s| s.properties), Some(PropertyReads::CachedResult));
+    // The listing answers each cached result by what it was computed from,
+    // so it declares that, not that it reads no property.
+    assert_eq!(lookup("engram.algo.result.list").map(|s| s.properties), Some(PropertyReads::CachedResult));
+    // The one that reads what no declaration can follow — every property's
+    // change — fails closed for a session held to a scope.
+    assert_eq!(lookup("db.cdc.query").map(|s| s.properties), Some(PropertyReads::WholeGraph));
+    // So does the check of a graph's constraint markers, which reads every
+    // member of every constrained label and the properties each constraint
+    // names (ledger L-2245).
+    assert_eq!(lookup("engram.constraints.check").map(|s| s.properties), Some(PropertyReads::WholeGraph));
+    // The exports read every property of what they return, and hold each
+    // entity to the scope as `MATCH` holds it, so a scoped session exports
+    // what it reads rather than being refused.
+    for name in ["engram.export.file", "engram.export.nodes", "engram.export.relationships"] {
+        assert_eq!(lookup(name).map(|s| s.properties), Some(PropertyReads::AsReturned), "{name}");
+    }
+    // And none but them: an entry declaring it is let past the refusal of
+    // procedures to a session that sees only some rows, on its word that its
+    // body holds each entity to the scope — which only the exports' does.
+    let held: Vec<&str> = CATALOG.iter().filter(|s| s.properties == PropertyReads::AsReturned).map(|s| s.name).collect();
+    assert_eq!(held, ["engram.export.file", "engram.export.nodes", "engram.export.relationships"]);
+    // The one that runs a statement text holds it as that statement, and the
+    // text is a string argument it declares.
+    assert_eq!(lookup("engram.snapshot.run").map(|s| s.properties), Some(PropertyReads::InnerStatement(1)));
+    for s in CATALOG {
+        if let PropertyReads::InnerStatement(i) = s.properties {
+            let arg = s.args.get(i).unwrap_or_else(|| panic!("`{}` runs a statement named by argument {i}, which it lacks", s.name));
+            assert_eq!(arg.ty, ProcType::Str, "`{}`: the statement is `{}`", s.name, arg.name);
+        }
+    }
+    assert_eq!(lookup("engram.search.hybrid").map(|s| s.properties), Some(PropertyReads::NamedIndexes));
+    assert_eq!(lookup("engram.stats.property").map(|s| s.properties), Some(PropertyReads::PropertyArg(1)));
+}
+
 #[test]
 fn a_prefix_of_a_catalogued_name_is_not_itself_catalogued() {
     // The classification this replaced was a PREFIX match: anything starting
@@ -136,6 +261,14 @@ fn arity_is_a_range_when_an_argument_is_optional() {
     assert!(!vector.accepts_arity(2));
     assert!(vector.accepts_arity(3));
     assert!(!vector.accepts_arity(4));
+
+    // Neo4j's third, optional `options` argument: `{skip, limit}`.
+    let fulltext = lookup("db.index.fulltext.querynodes").expect("catalogued");
+    assert_eq!(fulltext.required_args(), 2);
+    assert!(!fulltext.accepts_arity(1));
+    assert!(fulltext.accepts_arity(2));
+    assert!(fulltext.accepts_arity(3));
+    assert!(!fulltext.accepts_arity(4));
 }
 
 #[test]

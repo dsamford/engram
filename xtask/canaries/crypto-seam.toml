@@ -1,0 +1,320 @@
+# The gates of engram-crypto's `CryptoSeam` subsystem: no sealed byte surface
+# carries plaintext, a tenant's key opens only its own envelopes, no nonce is
+# issued twice under one key, an envelope's generation and algorithm are
+# authenticated, and the two seals (SealedBytes, ColumnMode) hold. An envelope
+# moved or relabelled by a writer without the key that still opens is G6's;
+# the rest are the subsystem's own, D3.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-the-marker-scan-is-blind"
+gate = "D3"
+what = "the marker gate's scan looks for a window longer than the marker, so it finds nothing anywhere and its zero hits prove nothing: the plain put the gate makes as its control must then go unfound and fail it"
+file = "crates/engram-crypto/tests/seal.rs"
+old = '''
+    let contains = |hay: &[u8]| hay.windows(marker.len()).any(|w| w == marker);
+'''
+new = '''
+    let contains = |hay: &[u8]| hay.windows(marker.len() + 1).any(|w| w == marker);
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "seal"
+fn = "THE_MARKER_GATE_no_sealed_surface_carries_plaintext"
+expect = "the CONTROL failed"
+
+[[canary]]
+name = "d3-a-seal-carries-its-plaintext"
+gate = "D3"
+what = "sealing appends the plaintext after the envelope's tag, so every sealed value written to the log, a segment or a replica carries its cleartext beside its ciphertext"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+        out.extend_from_slice(tag.as_ref());
+        counted!("crypto.sealed");
+    }
+'''
+new = '''
+        out.extend_from_slice(tag.as_ref());
+        out.extend_from_slice(body);
+        counted!("crypto.sealed");
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "seal"
+fn = "THE_MARKER_GATE_no_sealed_surface_carries_plaintext"
+expect = "the marker appeared in a stored byte surface"
+
+[[canary]]
+name = "d3-a-realms-key-is-derived-without-the-realm"
+gate = "D3"
+what = "a realm's key is derived from the master alone, so every realm holds the same key bytes and the realm in the associated data is all that stands between two tenants"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+    let info = realm.0.to_be_bytes();
+    let info_refs = [&info[..]];
+'''
+new = '''
+    let info = 0u32.to_be_bytes();
+    let info_refs = [&info[..]];
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "seal"
+fn = "each_realm_derives_a_DISTINCT_key"
+expect = "two realms derived the SAME key"
+
+[[canary]]
+name = "g6-an-envelopes-binding-leaves-out-its-realm"
+gate = "G6"
+what = "an envelope's associated data leaves out its realm, so an envelope moved onto another realm's rows opens there under any key with the same bytes"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+        prefix[2..6].copy_from_slice(&id.realm.0.to_be_bytes());
+'''
+new = '''
+        let _ = id.realm;
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+lib = true
+fn = "tests::an_envelope_moved_to_another_realm_is_refused_by_its_binding"
+expect = "opened under realm 2's id"
+
+[[canary]]
+name = "d3-two-sealers-are-handed-one-stream"
+gate = "D3"
+what = "the stream allocator hands out the same stream every time, so two sealers on one key issue the same nonces and the second message under a nonce gives the key away"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+        let n = self.next.fetch_add(1, Relaxed);
+'''
+new = '''
+        let n = self.next.load(Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "envelope_v2"
+fn = "no_nonce_repeats_across_the_streams_of_one_key"
+expect = "a nonce repeated under one key"
+
+[[canary]]
+name = "d3-the-stream-allocator-wraps"
+gate = "D3"
+what = "the stream allocator wraps past the last 32-bit stream to stream 0 instead of refusing, so a stream already used under the key is handed out again"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+        u32::try_from(n).map(StreamId).map_err(|_| {
+'''
+new = '''
+        u32::try_from(n % (1u64 << 32)).map(StreamId).map_err(|_| {
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "envelope_v2"
+fn = "the_stream_allocator_refuses_rather_than_wraps"
+expect = "past the last stream: refused"
+
+[[canary]]
+name = "d3-a-bookmarks-nonce-leaves-out-its-realm"
+gate = "D3"
+what = "a bookmark's synthetic nonce is derived from its timestamp alone, so two realms' bookmarks of one commit point are sealed under one nonce and one key"
+file = "crates/engram-crypto/src/bookmark.rs"
+old = '''
+    fn nonce(&self, realm: Realm, ts: u64) -> [u8; NONCE_LEN] {
+        let mut input = [0u8; 4 + TS_LEN];
+        input[..4].copy_from_slice(&realm.0.to_be_bytes());
+'''
+new = '''
+    fn nonce(&self, realm: Realm, ts: u64) -> [u8; NONCE_LEN] {
+        let mut input = [0u8; 4 + TS_LEN];
+        let _ = realm;
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "bookmark"
+fn = "distinct_points_seal_under_distinct_nonces"
+expect = "were sealed under one nonce"
+
+[[canary]]
+name = "g6-an-envelopes-binding-leaves-out-its-generation"
+gate = "G6"
+what = "an envelope's associated data leaves out its key generation, so a header relabelled to another generation opens under any key of that generation with the same bytes"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+        prefix[6..10].copy_from_slice(&id.epoch.0.to_be_bytes());
+'''
+new = '''
+        let _ = id.epoch;
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+lib = true
+fn = "tests::an_envelope_relabelled_to_another_generation_is_refused_by_its_binding"
+expect = "relabelled to generation 2 opened"
+
+[[canary]]
+name = "d3-a-v1-envelope-is-opened"
+gate = "D3"
+what = "an envelope whose version byte says 1 is read as a version 2 one, and the version is not in the associated data, so an envelope of the retired format opens"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+        Some(&ENVELOPE_V2) => HEADER_LEN + TAG_LEN,
+'''
+new = '''
+        Some(&ENVELOPE_V2) | Some(&1) => HEADER_LEN + TAG_LEN,
+'''
+
+[[canary.edit]]
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+        Some(epoch) if epoch == dek.id.epoch && envelope[0] == ENVELOPE_V2 => {}
+'''
+new = '''
+        Some(epoch) if epoch == dek.id.epoch && envelope[0] != ENVELOPE_V3 => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "envelope_v2"
+fn = "a_v1_envelope_is_refused_and_names_no_epoch"
+
+[[canary]]
+name = "d3-sealed-bytes-can-be-minted-from-raw-bytes"
+gate = "D3"
+what = "SealedBytes gains a public From<Vec<u8>>, so raw bytes, a plaintext among them, pass as a sealed value into the store's sealed path"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedBytes(Vec<u8>);
+'''
+new = '''
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedBytes(Vec<u8>);
+
+impl From<Vec<u8>> for SealedBytes {
+    fn from(v: Vec<u8>) -> SealedBytes {
+        SealedBytes(v)
+    }
+}
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = 'violation 2 of "raw bytes cannot be passed off as sealed (SealedBytes has no public mint)" BUILT'
+
+[[canary]]
+name = "d3-searchable-answers-a-range"
+gate = "D3"
+what = "a SEARCHABLE column answers a range comparison, which its blind index cannot answer without revealing the values' order"
+file = "crates/engram-crypto/src/column.rs"
+old = '''
+        if shape.needs_order() {
+            return refuse(None);
+        }
+'''
+new = '''
+        if shape.needs_order() && !(self == Mode::Searchable && shape == Shape::Range) {
+            return refuse(None);
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "column_modes"
+fn = "an_encrypted_column_answers_only_the_shapes_its_mode_declares"
+expect = "no mode answers an order-dependent shape"
+
+[[canary]]
+name = "d3-a-column-mode-can-be-written-downstream"
+gate = "D3"
+what = "ColumnMode loses its seal, so a crate outside engram-crypto declares a third mode, an order-revealing one, and hands its values to the blind index"
+file = "crates/engram-crypto/src/column.rs"
+old = '''
+pub trait ColumnMode: sealed::Sealed + Send + Sync + 'static {
+'''
+new = '''
+pub trait ColumnMode: Send + Sync + 'static {
+'''
+
+[[canary.edit]]
+file = "crates/engram-crypto/src/column.rs"
+old = '''
+mod sealed {
+    pub trait Sealed {}
+}
+'''
+new = '''
+#[allow(dead_code)]
+mod sealed {
+    pub trait Sealed {}
+}
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = 'violation 1 of "no column-encryption mode exists outside engram-crypto (ColumnMode is sealed)" BUILT'
+
+# The open checks the generation an envelope's header names against the key
+# it is opened under (ledger L-838). Without it, a header relabelled to
+# another generation still opens under the key it was really sealed with, and
+# rotation, which fetches the key the header names, is told a lie it cannot
+# see. The existing envelope suites passed under this change before its
+# relabelled-epoch test asserted the real key's refusal too.
+[[canary]]
+name = "g6-an-envelopes-header-epoch-is-not-checked"
+gate = "G6"
+what = "an envelope is opened without checking that the generation its header names is the key's, so a header relabelled to another generation by a writer without the key still opens under the key it was sealed with"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+        Some(epoch) if epoch == dek.id.epoch && envelope[0] == ENVELOPE_V2 => {}
+'''
+new = '''
+        Some(_) if envelope[0] == ENVELOPE_V2 => {
+            let _ = dek;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "fuzz_seeds"
+fn = "every_envelope_seed_opens_and_a_relabelled_one_does_not"
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "envelope_v2"
+fn = "a_relabelled_epoch_opens_under_no_key"
+expect = "the key it was really sealed with refuses the relabelled header"
+
+# The same check for a value sealed in chunks (envelope v3, ledger L-2338):
+# each chunk's associated data is built from the key's id, so without the
+# header's generation held to the key's, a v3 header relabelled to another
+# generation still opens under the key it was sealed with, whole or a chunk
+# at a time.
+[[canary]]
+name = "g6-a-chunked-envelopes-header-epoch-is-not-checked"
+gate = "G6"
+what = "a value sealed in chunks is opened without checking that the generation its header names is the key's, so a header relabelled to another generation by a writer without the key still opens under the key it was sealed with"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+        if dek.id.epoch != self.epoch || i >= self.chunks {
+'''
+new = '''
+        let _ = self.epoch;
+        if i >= self.chunks {
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+lib = true
+fn = "tests::a_v3_envelope_tampered_with_refuses_whole_and_by_chunks"
+expect = "the header relabelled to generation 2: opened whole"

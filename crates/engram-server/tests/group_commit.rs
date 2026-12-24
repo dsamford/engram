@@ -19,12 +19,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use engram_bolt::client::Client;
+use engram_test_tls::pki;
 
 fn scratch(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!("engram-group-commit-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&p);
+    // The data directory is one level down, so the keystore a fresh data
+    // directory generates BESIDE itself (encryption at rest is on by default)
+    // lands inside this scratch root and goes with it.
+    let root = std::env::temp_dir().join(format!("engram-group-commit-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let p = root.join("data");
     std::fs::create_dir_all(&p).expect("scratch dir");
     p
 }
@@ -57,16 +60,23 @@ fn start(dir: &Path, port: u16, extra: &[&str]) -> Option<Child> {
     // The operator step after a kill -9 — see `durability.rs` for why this is
     // legitimate rather than a way around the lock.
     let _ = std::fs::remove_file(dir.join(engram_store::dirlock::LOCK_FILE));
+    // Authentication is on by default; this lane is about durability, so its
+    // loopback server runs with it off, by the configuration file's choice,
+    // and serves TLS, as a deployment does.
+    let config = dir.with_extension("toml");
+    std::fs::write(&config, pki().unauthenticated_config()).expect("write the configuration");
     let mut child = Command::new(&bin)
         .arg(format!("127.0.0.1:{port}"))
         .arg("--data-dir")
         .arg(dir)
+        .arg("--config")
+        .arg(&config)
         .args(extra)
         .spawn()
         .expect("spawn server");
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(50));
-        if Client::connect(format!("127.0.0.1:{port}")).is_ok() {
+        if engram_test_tls::connect(format!("127.0.0.1:{port}")).is_ok() {
             return Some(child);
         }
     }
@@ -99,7 +109,7 @@ fn wait_for_load(acks: &AtomicU64, min: u64, cap: Duration) {
 /// What one writer thread saw: how many of its writes were ACKNOWLEDGED before
 /// the server died.
 fn writer(port: u16, cid: u64, stop: Arc<AtomicBool>, acks: Arc<AtomicU64>) -> u64 {
-    let Ok(mut c) = Client::connect(format!("127.0.0.1:{port}")) else {
+    let Ok(mut c) = engram_test_tls::connect(format!("127.0.0.1:{port}")) else {
         return 0;
     };
     let mut acked = 0u64;
@@ -161,7 +171,7 @@ fn acked_writes_survive_a_kill_under_concurrent_load(tag: &str, port: u16, extra
     );
 
     let child2 = start(&dir, port, extra).expect("restart after kill");
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("reconnect");
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("reconnect");
     let recovered = c.run("MATCH (n:GC) RETURN n.c").expect("count");
     hard_kill(child2);
 
@@ -181,7 +191,7 @@ fn acked_writes_survive_a_kill_under_concurrent_load(tag: &str, port: u16, extra
         "[{tag}] {acked} acknowledged, {recovered} recovered ({} in-flight survived)",
         recovered - acked
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir.parent().expect("the scratch root"));
 }
 
 #[test]
@@ -238,7 +248,7 @@ fn a_reader_is_never_told_about_data_a_crash_then_loses() {
         let stop = Arc::clone(&stop);
         let max_told = Arc::clone(&max_told);
         std::thread::spawn(move || {
-            let Ok(mut c) = Client::connect(format!("127.0.0.1:{port}")) else {
+            let Ok(mut c) = engram_test_tls::connect(format!("127.0.0.1:{port}")) else {
                 return;
             };
             while !stop.load(Ordering::Relaxed) {
@@ -265,7 +275,7 @@ fn a_reader_is_never_told_about_data_a_crash_then_loses() {
     );
 
     let child2 = start(&dir, port, &[]).expect("restart after kill");
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("reconnect");
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("reconnect");
     let recovered = c.run("MATCH (n:GC) RETURN n.c").expect("count");
     hard_kill(child2);
 
@@ -276,5 +286,5 @@ fn a_reader_is_never_told_about_data_a_crash_then_loses() {
          it observed. Replies must be held for the whole batch, not only for writes."
     );
     eprintln!("[phantom] reader's max {told}, writers acked {acked}, recovered {recovered}");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir.parent().expect("the scratch root"));
 }

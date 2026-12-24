@@ -57,7 +57,7 @@ fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     ddl(
         &g,
-        "CREATE INDEX part_org FOR (p:Part) ON (p.orgId, p.featuresExtractedAt)",
+        "CREATE INDEX part_org FOR (p:Fjord) ON (p.orgId, p.acornPitch)",
     );
     for i in 0..300i64 {
         let mut m = BTreeMap::new();
@@ -68,7 +68,7 @@ fn corpus() -> Graph {
     g
 }
 
-const PICK: &str = "MATCH (p:Part {orgId: $orgId}) WHERE p.featuresExtractedAt IS NULL OR p.featuresExtractedAt < $cutoff \
+const PICK: &str = "MATCH (p:Fjord {orgId: $orgId}) WHERE p.acornPitch IS NULL OR p.acornPitch < $cutoff \
     RETURN properties(p) AS p LIMIT toInteger($limit)";
 
 /// The pick, its count and an OPTIONAL form answer without a probe.
@@ -84,13 +84,13 @@ fn a_the_pick_its_count_and_an_optional_form_answer_without_a_probe() {
         "{c:?}"
     );
     assert_eq!(count_of(&c, RANGE_QUERIES), 0, "{c:?}");
-    let (got, c) = traced(&g, "MATCH (p:Part {orgId: $orgId}) RETURN count(p) AS n");
+    let (got, c) = traced(&g, "MATCH (p:Fjord {orgId: $orgId}) RETURN count(p) AS n");
     assert_eq!(got, vec![vec![Value::Int(0)]]);
     assert_eq!(count_of(&c, EMPTY), 1, "{c:?}");
     assert_eq!(count_of(&c, RANGE_QUERIES), 0, "{c:?}");
     let (got, c) = traced(
         &g,
-        "OPTIONAL MATCH (p:Part {orgId: $orgId}) RETURN p.orgId AS o",
+        "OPTIONAL MATCH (p:Fjord {orgId: $orgId}) RETURN p.orgId AS o",
     );
     assert_eq!(got, vec![vec![Value::Null]]);
     assert_eq!(count_of(&c, RANGE_QUERIES), 0, "{c:?}");
@@ -104,7 +104,7 @@ fn b_one_node_brings_the_probe_back_within_its_transaction_too() {
     let mut m = BTreeMap::new();
     m.insert("orgId".to_string(), Value::Str("org-1".into()));
     m.insert("partId".to_string(), Value::Str("part-1".into()));
-    g.create_node(&["Part".into()], &m).expect("part");
+    g.create_node(&["Fjord".into()], &m).expect("part");
     let (got, c) = traced(&g, PICK);
     assert_eq!(got.len(), 1, "{c:?}");
     assert_eq!(count_of(&c, EMPTY), 0, "{c:?}");

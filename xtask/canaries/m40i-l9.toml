@@ -1,0 +1,561 @@
+# M40 (interim) and L9, memory and maintenance shares: the canaries the
+# M40i+L9 review fixes were proved by on 2026-10-05, each once a change made
+# in the working tree by hand and put back, now an entry the runner makes in
+# its copy (remediation plan V10).
+#
+# A server holding graphs for several realms divides one process's budgets
+# among them: the row, adjacency and column budgets, a refresh pass's
+# rebuilds and its sidecar writes, and each principal's unpulled results.
+# Taking one of those apart lets one tenant hold, or wait out, another's
+# share — gate G4. Two of them are also what a tenant is told: a refusal
+# naming its realm's share of the row budget, or a list allowance that moves
+# with it, tells it how many other tenants hold graphs — gate G3.
+#
+# Each change builds without a warning, as CI builds.
+
+# ─── What a tenant is told (G3) ─────────────────────────────────────────────
+
+[[canary]]
+name = "g3-a-row-budget-refusal-names-the-realms-share"
+gate = "G3"
+what = "a row-budget refusal names the realm's share of the budget, the budget over the realms holding a graph, so a tenant reads off it how many other tenants have graphs open"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            let named = graph.row_budget_named().unwrap_or(b);
+'''
+new = '''
+            let named = b;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "resident::tests::a_row_budget_refusal_names_the_processes_budget_and_never_a_realms_share"
+expect = "the refusal changed: a tenant reads off it how many realms the server holds graphs for"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "n_realms_share_one_row_budget_and_a_refusal_names_only_the_configured_one"
+fn = "n_realms_share_one_row_budget_and_a_refusal_names_only_the_configured_one"
+expect = "a refusal changed when another realm's graph opened"
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_row_budget_refusal_names_the_configured_budget_however_many_graphs_are_open"
+fn = "a_row_budget_refusal_names_the_configured_budget_however_many_graphs_are_open"
+expect = "a refusal changed when another realm's graph opened"
+
+[[canary]]
+name = "g3-a-list-allowance-is-the-realms-share"
+gate = "G3"
+what = "the lists one expression may build are bounded by the realm's share of the row budget, so where a tenant's list refusals begin moves as other tenants' graphs open"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        None => graph.row_budget_named().filter(|b| *b > 0).map(|b| b.max(crate::LIST_VALUES_FLOOR)),
+'''
+new = '''
+        None => graph.row_budget().filter(|b| *b > 0).map(|b| b.max(crate::LIST_VALUES_FLOOR)),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "resident::tests::the_lists_one_expression_may_build_do_not_move_with_the_realms_held"
+expect = "a list realm 1 could build alone was refused once realm 2's graph opened"
+
+# ─── One process's memory, divided (G4) ─────────────────────────────────────
+
+[[canary]]
+name = "g4-the-resolver-never-divides-the-budgets"
+gate = "G4"
+what = "the resolver never gives the graphs it holds the process's budgets to divide, so each graph keeps the whole of every budget and N tenants hold N containers"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        cache.lock().unwrap_or_else(|e| e.into_inner()).set_budgets(resident::Budgets {
+'''
+new = '''
+        let _never_set = (&cache, resident::Budgets {
+'''
+
+# That was its one call, so the method is allowed to be dead, and the change
+# builds under CI's `-D warnings`.
+[[canary.edit]]
+file = "crates/engram-server/src/resident.rs"
+old = '''
+    pub(crate) fn set_budgets(&mut self, budgets: Budgets) {
+'''
+new = '''
+    #[allow(dead_code)]
+    pub(crate) fn set_budgets(&mut self, budgets: Budgets) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "n_realms_share_one_row_budget_and_a_refusal_names_only_the_configured_one"
+fn = "n_realms_share_one_row_budget_and_a_refusal_names_only_the_configured_one"
+expect = "8,000 rows ran with two realms holding graphs"
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_row_budget_refusal_names_the_configured_budget_however_many_graphs_are_open"
+fn = "a_row_budget_refusal_names_the_configured_budget_however_many_graphs_are_open"
+expect = "8,000 rows ran with two realms holding graphs"
+
+[[canary]]
+name = "g4-a-lowered-adjacency-budget-retires-nothing"
+gate = "G4"
+what = "lowering a graph's adjacency budget binds only the tables built after it, so a realm that built while it held the whole budget keeps them past its share once other realms arrive"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        self.adj_table_max_entries.set(n);
+        if n > 0 {
+            for slot in self.adj_tables.load().values() {
+                self.retire_adj_over_budget(slot);
+            }
+            // A table retired was a base its transactions' views may share.
+            self.settle_lent_adj();
+        }
+'''
+new = '''
+        self.adj_table_max_entries.set(n);
+        if n > 0 {
+            // A table retired was a base its transactions' views may share.
+            self.settle_lent_adj();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "lowering_the_adjacency_budget_retires_the_tables_built_over_it"
+fn = "lowering_the_adjacency_budget_retires_the_tables_built_over_it"
+expect = "the budget binds only the tables built after it is lowered"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "lowering_the_adjacency_budget_retires_the_tables_built_over_it"
+fn = "a_budget_of_no_entries_switches_tables_off_and_the_next_budget_binds_them"
+expect = "tables built under a larger budget and kept through a zero stayed resident under a smaller one"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "resident::tests::n_realms_share_one_adjacency_budget_rather_than_multiplying_it"
+expect = "realm 1 kept tables of sixty entries under a share of fifty"
+
+# ─── One maintenance thread, taken in turn (G4, L9) ─────────────────────────
+
+[[canary]]
+name = "g4-a-graphs-refresh-ignores-its-rebuilds"
+gate = "G4"
+what = "a graph's refresh does a rebuild whatever its pass hands it, so a realm takes a rebuild for every namespace it has open, ahead of every realm after it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let mut rebuilds_left = rebuilds;
+'''
+new = '''
+        let mut rebuilds_left = rebuilds.max(1);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_refresh_pass_rebuilds_only_as_many_structures_as_it_is_handed"
+fn = "a_refresh_pass_rebuilds_only_as_many_structures_as_it_is_handed"
+expect = "a pass handed no rebuild did one"
+
+[[canary]]
+name = "g4-every-graph-gets-its-realms-rebuilds"
+gate = "G4"
+what = "a refresh pass hands every graph its realm's whole rebuild allowance, so a tenant with many namespaces rebuilds as often a pass as it has graphs"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        rebuilds = rebuilds.saturating_sub(
+            report.adjacency_rebuilt
+                + report.members_rebuilt
+                + report.members_refolded
+                + report.members_refolds_abandoned
+                + report.vectors_rebuilt,
+        );
+'''
+new = '''
+        rebuilds = REBUILDS_PER_REALM_PER_PASS;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "refresh_shares::a_realm_with_many_namespaces_rebuilds_no_more_in_a_pass_than_a_realm_with_one"
+expect = "a realm with three namespaces rebuilt more in one pass than a realm with one"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "refresh_shares::a_realms_vector_index_rebuilds_are_held_to_its_share_of_a_pass"
+expect = "a realm's pass rebuilt more vector indexes than its one rebuild, across its namespaces"
+
+[[canary]]
+name = "g4-a-vector-index-rebuild-is-not-charged"
+gate = "G4"
+what = "a vector index's build or fold is not charged to its realm's rebuilds in a pass, so a tenant whose vector indexes are behind in many namespaces rebuilds every one of them in a pass while another tenant waits"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                + report.members_refolds_abandoned
+                + report.vectors_rebuilt,
+'''
+new = '''
+                + report.members_refolds_abandoned,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "refresh_shares::a_realms_vector_index_rebuilds_are_held_to_its_share_of_a_pass"
+expect = "a realm's pass rebuilt more vector indexes than its one rebuild, across its namespaces"
+
+[[canary]]
+name = "g4-sidecars-are-written-in-coordinate-order"
+gate = "G4"
+what = "a settled tick writes the derived sidecars in coordinate order, so the same realm's large writes go first on every tick and every other realm's wait behind them"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    realms_in_turn(graphs, pass).into_iter().flatten().collect()
+'''
+new = '''
+    let _ = pass;
+    graphs
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "refresh_shares::no_realms_sidecars_are_written_first_on_every_settled_tick"
+expect = "the same realm's sidecars are written first on consecutive settled ticks"
+
+# A pass's rows go where they are wanted (ledger L-1644): its realms are
+# visited, and asked of the maintenance pool, cheapest first by what their
+# graphs' passes would spend; a graph is priced at what its pass charges its
+# share; and within a realm the rows go out max-min. Each taken out leaves
+# rows unspent while a tenant's backlog is still stale.
+
+[[canary]]
+name = "g4-a-refresh-pass-visits-its-realms-in-the-turns-order"
+gate = "G4"
+what = "a refresh pass visits its realms, and a wake asks the maintenance pool for their passes, in the turn's order instead of cheapest first, so a backlog visited first is held to its own share, and what the light realms after it leave goes to no one while it is still stale"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    realms.sort_by_cached_key(|(_, part)| wants(part));
+'''
+# Both kept in use, so the change builds under CI's `-D warnings`.
+new = '''
+    let _ = (realms, wants);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "refresh_shares::in_every_visit_order_a_pass_leaves_no_rows_unspent_while_a_backlog_wants_them"
+expect = "rows unspent while the backlog wanted them"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "refresh_shares::on_the_pool_a_wake_asks_for_the_realms_passes_cheapest_first"
+expect = "the backlog's table was left stale"
+
+[[canary]]
+name = "g4-a-graph-is-priced-at-its-logs-lengths-whatever-its-pass-charges"
+gate = "G4"
+what = "a graph's next refresh pass is priced at its logs' 33 rows an entry, not at what the pass charges its share, so a realm whose only stale table the cost gate would rebuild, to which the pass gives no rows, is visited last, and the share it never spends goes to no one while a backlog is stale"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if let Some(cost) = self.adj_repair_cost_rows(*tag, &tt, snap.at, snap.value.len(), true) {
+                priced = true;
+'''
+new = '''
+            if let Some(cost) = self.adj_log_entries_since(*tag, &tt, snap.at).map(|e| repair_cost_rows(e, e)) {
+                priced = true;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_maintenance_pass_bounds_the_repair_it_cannot_afford"
+fn = "a_table_the_cost_gate_would_rebuild_wants_no_rows"
+expect = "a graph whose only stale table the cost gate rebuilds was priced at"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_maintenance_pass_bounds_the_repair_it_cannot_afford"
+fn = "past_its_logs_cheap_price_a_graph_wants_what_the_walk_prices"
+expect = "not the 6600 the pass charges"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "refresh_shares::in_every_visit_order_a_realm_the_cost_gate_would_rebuild_leaves_its_share_to_the_backlog"
+expect = "rows unspent while the backlog wanted them"
+
+[[canary]]
+name = "g4-a-realms-graphs-are-sure-of-an-even-part-of-its-rows"
+gate = "G4"
+what = "each of a realm's graphs is sure of an even part of the realm's rows whatever it wants, not max-min, so the rows kept for a light or idle namespace visited after a backlog go to no one, and the backlog is held to its part while it is still stale"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        let give = wants[i].min(left / unserved.max(1)).max(1);
+'''
+new = '''
+        let give = (left / unserved.max(1)).max(1);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "refresh_shares::in_every_visit_order_a_namespace_with_a_backlog_is_handed_what_its_siblings_do_not_want"
+expect = "what its siblings did not want was not handed to it"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "refresh_shares::a_realms_graphs_are_sure_of_its_rows_max_min_and_of_no_more_than_it_has"
+expect = "a backlog beside a light and an idle sibling was not sure of all they do not want"
+
+# A pass's work outside its rows (ledger L-1720): a table the cost gate would
+# rebuild is handed no rows, and its repair attempt takes the refusal the walk
+# that priced it kept, while its snapshot stands. Taken out, every pass walks
+# the table's whole change set again only to decline it, work no share meters.
+
+[[canary]]
+name = "g4-a-pass-walks-again-the-change-set-its-price-refused"
+gate = "G4"
+what = "a refresh pass's repair attempt ignores the refusal the walk that priced the table kept, so a table the cost gate would rebuild, its rebuild left to a compaction or a reader, has its whole change set walked again by every pass only to be declined, work outside every share's rows"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let refused = if reader {
+                None
+            } else {
+                self.adj_repair_refused(&key, snap.at, snap.value.len())
+            };
+'''
+# The kept refusal still read, so the change builds under CI's `-D warnings`.
+new = '''
+            let refused = if reader {
+                None
+            } else {
+                self.adj_repair_refused(&key, snap.at, snap.value.len()).filter(|_| false)
+            };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_maintenance_pass_bounds_the_repair_it_cannot_afford"
+fn = "a_pass_does_not_walk_again_the_change_set_its_price_refused"
+expect = "walked its change set 4 times"
+
+# The prices the walks keep are the cached tables' (ledger L-1807): a table's
+# first price lets go of those of tables the cache no longer holds. Taken
+# out, a price is kept for every type set ever cached and priced, memory no
+# share counts, and a tenant asking many type sets grows it without bound.
+
+[[canary]]
+name = "g4-the-walked-prices-of-tables-no-longer-cached-are-kept"
+gate = "G4"
+what = "the prices a refresh pass's walks keep are never let go of with the adjacency tables they price, so a tenant asking for more distinct relationship-type sets than the tables' cache holds grows them without bound, memory no share counts"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                prices.retain(|k, _| tables.contains_key(k));
+'''
+# The cached tables still read, so the change builds under CI's `-D warnings`.
+new = '''
+                prices.retain(|_, _| tables.len() < usize::MAX);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "walked_price_tests::the_walked_prices_kept_are_those_of_the_tables_cached_whatever_type_sets_were_asked_before"
+expect = "of them for tables no longer cached"
+
+# ─── The result ledger (G4, M40) ────────────────────────────────────────────
+
+[[canary]]
+name = "g4-a-streams-result-is-freed-under-the-ledgers-lock"
+gate = "G4"
+what = "a stream's rows are dropped before its place in the result ledger, and the place frees what it holds under the ledger's lock, so freeing one principal's large result stalls the RUN of every principal kept in its shard"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+    /// Its place in the result ledger, given back when the stream ends.
+    /// Declared — and so dropped — before `rows`: the ledger's entry goes
+    /// first, and the rows are then freed by the stream's own reference,
+    /// with no lock held.
+    hold: Option<crate::results::ResultHold>,
+    /// Its rows: the session's to pull, and the result ledger's to release
+    /// when the session ends without pulling them (remediation plan M40).
+    rows: std::sync::Arc<crate::results::OpenResult>,
+'''
+new = '''
+    /// Its rows: the session's to pull, and the result ledger's to release
+    /// when the session ends without pulling them (remediation plan M40).
+    rows: std::sync::Arc<crate::results::OpenResult>,
+    /// Its place in the result ledger, given back when the stream ends.
+    hold: Option<crate::results::ResultHold>,
+'''
+
+[[canary.edit]]
+file = "crates/engram-bolt/src/results.rs"
+old = '''
+            Held::Entry { shard, id, .. } => lock(shard).stream_gone(*id),
+'''
+new = '''
+            Held::Entry { shard, id, .. } => {
+                let mut state = lock(shard);
+                drop(state.stream_gone(*id));
+                (None, None::<Arc<OpenResult>>)
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "unpulled_results_count_against_their_principal_and_are_released_at_logoff"
+fn = "freeing_one_principals_result_does_not_hold_the_ledger_against_another"
+expect = "for the ledger: the result was freed under its shard's lock"
+
+[[canary]]
+name = "g4-the-sweep-frees-under-the-ledgers-lock"
+gate = "G4"
+what = "the watchdog's sweep frees the rows it releases while it holds the result ledger's lock, so releasing one revoked session's large result stalls the RUN of every principal kept in its shard"
+file = "crates/engram-bolt/src/results.rs"
+old = '''
+                freed.push(rows);
+'''
+new = '''
+                drop(rows);
+                freed.push(None);
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "unpulled_results_count_against_their_principal_and_are_released_at_logoff"
+fn = "freeing_one_principals_result_does_not_hold_the_ledger_against_another"
+expect = "for the ledger: the result was freed under its shard's lock"
+
+[[canary]]
+name = "g4-a-result-is-never-held-until-written"
+gate = "G4"
+what = "a session asked to hold its results until their replies are written never does, so a result pulled to its end is charged to nobody while its records wait for a client that does not read"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        self.auth.results_until_written = on;
+'''
+new = '''
+        let _ = on;
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "unpulled_results_count_against_their_principal_and_are_released_at_logoff"
+fn = "a_result_pulled_to_its_end_stays_charged_until_its_reply_is_written"
+expect = "pulled and not yet written, a result is charged to nobody"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "unpulled_results_count_against_their_principal_and_are_released_at_logoff"
+fn = "a_stream_that_sent_records_keeps_its_charge_until_they_are_written_however_it_ends"
+expect = "records a PULL sent were given back before their reply was written"
+
+[[canary]]
+name = "g4-a-socket-session-is-not-asked-to-hold-its-results"
+gate = "G4"
+what = "the server never asks a socket's session to hold its results until their replies are written, so a client that pulls and never reads parks results with its connection's writer without bound"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                            server.set_results_held_until_written(unwritten.is_some());
+'''
+new = '''
+                            server.set_results_held_until_written(false);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_principals_unpulled_results_are_held_to_its_allowance"
+fn = "a_result_pulled_and_never_read_stays_charged_until_it_is_written"
+expect = "a second result was kept while the first's records were still unwritten"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_principals_unpulled_results_are_held_to_its_allowance"
+fn = "a_result_pulled_in_part_and_reset_stays_charged_until_it_is_written"
+expect = "a second result was kept behind a RESET while the first's records were still unwritten"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_principals_unpulled_results_are_held_to_its_allowance"
+fn = "a_connection_that_stops_sending_with_records_unread_leaves_them_charged"
+expect = "a session that went gave back the charge of records its connection's writer still holds"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "bolt_over_tls"
+fn = "a_result_pulled_over_tls_and_never_read_stays_charged_until_it_is_written"
+expect = "a second result was kept while the first's records were still unwritten over TLS"
+
+# Each PULL hands the records it sent to the adapter with its reply
+# (`ResultHold::part`), and the worker rides them on that reply after every
+# turn. A session that goes has nothing left to hand over then: the ride in
+# `Session::drop` holds nothing, and a change that takes it out is one no
+# test can see. So the canary is on the worker's ride, which carries the
+# charge of every record a socket's session sent. The test is the one where
+# a turn ends with records unwritten: a statement pipelined behind them in
+# the same turn finds them charged before the worker takes them, ride or not.
+[[canary]]
+name = "g4-the-records-a-turn-sent-ride-on-its-reply"
+gate = "G4"
+what = "the worker drops the holds a turn's replies hand over instead of riding them on the reply that carries their records, so the records a PULL sent are charged to nobody while they wait for the connection's writer, and a client that pulls most of a result and closes its sending side parks it uncharged"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                                unwritten.ride(at, server.take_unwritten_results());
+'''
+new = '''
+                                unwritten.ride(at, Vec::new());
+                                drop(server.take_unwritten_results());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_principals_unpulled_results_are_held_to_its_allowance"
+fn = "a_connection_that_stops_sending_with_records_unread_leaves_them_charged"
+expect = "a session that went gave back the charge of records its connection's writer still holds"
+
+# A range fold copies its index's base, and an adjacency build is a whole
+# table: the sweeps that run them on pools keyed by realm (ledger L-1386) run
+# one realm's at a time over half the memory ceiling, as a tick's derived
+# sidecars are written.
+[[canary]]
+name = "g4-a-sweep-runs-every-realm-at-once-short-of-memory"
+gate = "G4"
+what = "the range-fold and adjacency-build pools run several tenants' folds and builds at once over half the memory ceiling, each holding a copy of an index or a whole table, where one after another they hold the largest"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        let _alone = short.hold();
+'''
+new = '''
+        let _ = short;
+'''
+
+# Nothing else holds the sweep alone, so the hold is allowed to be dead (and
+# with it the fields only it reads), and the change builds under CI's
+# `-D warnings`.
+[[canary.edit]]
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    fn hold(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let (rss_mb, max_mb) = (self.memory_mb)();
+'''
+new = '''
+    #[allow(dead_code)]
+    fn hold(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let (rss_mb, max_mb) = (self.memory_mb)();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "sweeps::short_of_memory_a_sweeps_realms_are_visited_one_after_another"
+expect = "realms' folds or builds ran at once over half the memory ceiling"

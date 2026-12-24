@@ -2,18 +2,24 @@ name: docs
 
 # The documentation site: the mdBook narrative plus the generated rustdoc.
 #
-# PAGES IS DELIBERATELY NOT ENABLED YET. The repository is private, and GitHub
-# Pages published from a private repository is PUBLIC on every plan below
-# Enterprise Cloud — so turning it on here would publish the documentation of a
-# codebase that is deliberately not published. That is the exact disclosure this
-# project's `scrub` and `public-tree` gates exist to prevent, arriving through a
-# side door.
+# THE DEPLOY IS OFF UNLESS A REPOSITORY TURNS IT ON. This file runs in two
+# places: the private working repository, and the public repository, which is
+# assembled from it by `cargo xtask public-tree` and carries this workflow.
+#
+# - In the private repository, leave it off. GitHub Pages published from a
+#   private repository is PUBLIC on every plan below Enterprise Cloud, and that
+#   tree has not been through `public-tree` and `scrub` — so turning it on there
+#   would publish documentation built from an unscrubbed tree. That is the exact
+#   disclosure the `scrub` and `public-tree` gates exist to prevent, arriving
+#   through a side door.
+# - In the public repository the tree is the assembled, scrubbed one, so
+#   publishing the site there is an ordinary decision about hosting the docs.
 #
 # So this workflow BUILDS the site on every push (a broken book fails the build
 # like a broken test) and uploads it as an artifact you can download and open.
-# The deploy job below is written and inert; it runs only when the repository
-# variable PUBLISH_PAGES is set to "true", which is the single switch to flip
-# when the decision to go public is actually made.
+# The deploy job below runs only when the repository variable PUBLISH_PAGES is
+# "true". The variable is per repository, so turning the deploy on in one never
+# turns it on in the other.
 
 on:
   push:
@@ -32,20 +38,29 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
+      # One version each, built from its own lock file. Dependabot does not
+      # see a `cargo install`, so these move by hand, together with the tools
+      # table in docs/book/src/development/building.md, which
+      # `cargo xtask pinned-actions` holds to them.
       - name: Install mdBook
         run: |
-          cargo install mdbook --version ^0.5 --locked
-          cargo install mdbook-mermaid --version ^0.17 --locked
+          cargo install mdbook --version 0.5.4 --locked
+          cargo install mdbook-mermaid --version 0.17.1 --locked
 
-      # The book's own gate: no orphan pages, no dead intra-book links, no
-      # forbidden token, and the CLI reference agrees with the CLI.
+      # The book's own gate: no orphan pages, every SUMMARY.md entry exists, no
+      # dead intra-book links, the CLI reference names every flag the CLI
+      # parses, and `--help` names exactly those flags. It does not check prose
+      # and does not scan for forbidden tokens — that is `cargo xtask scrub`,
+      # run over the assembled public tree.
       - name: Documentation gate
         run: cargo xtask docs
 
@@ -69,7 +84,7 @@ jobs:
           printf '<meta http-equiv="refresh" content="0;url=engram_graph/index.html">\n' \
             > site/api/index.html
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: engram-docs
           path: site
@@ -77,9 +92,9 @@ jobs:
 
   # Inert until the repository variable PUBLISH_PAGES is "true".
   #
-  # Before flipping it, run `cargo xtask public-tree` and `cargo xtask scrub`
-  # over the assembled tree and read the result — publishing the site publishes
-  # the documentation of a private codebase, and that is a decision, not a step.
+  # Do not set it in the private repository (see the header). In the public
+  # repository, setting it publishes the book and the API reference of the tree
+  # that repository was assembled from — a decision, not a step.
   deploy:
     needs: build
     if: >
@@ -94,13 +109,19 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: engram-docs
           path: site
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+      # A composite action: it runs `actions/upload-artifact` itself, at the
+      # ref its own action.yml names, and the pin above cannot reach that.
+      # v4.0.0 names it by hash (v3.0.1 named the tag `v4`). It also leaves
+      # dotfiles out of the site, and this one needs none: mdBook's
+      # `.nojekyll` means nothing to a site deployed from Actions, and
+      # rustdoc's `.lock` was never meant to be served.
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
         with:
           path: site
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

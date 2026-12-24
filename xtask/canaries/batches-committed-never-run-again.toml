@@ -1,0 +1,27 @@
+# A statement whose batches committed is never run again whole (ledger
+# L-2640), under a gate of BoltWire's: an autocommit statement whose
+# CALL IN TRANSACTIONS batches committed, and whose own commit then lost a
+# race, is answered as a statement that took effect, not run again with every
+# batch written a second time.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-statement-whose-batches-committed-is-run-again-whole"
+gate = "D3"
+what = "an autocommit statement whose CALL IN TRANSACTIONS batches committed, and whose last commit lost a race, is run again whole, and every batch is written again"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                        Err((engram_graph::GraphError::TxnConflict, info))
+                            if attempt < retries && !published =>
+'''
+new = '''
+                        Err((engram_graph::GraphError::TxnConflict, info))
+                            if attempt < retries =>
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statement_whose_batches_committed_is_never_run_again_whole"
+fn = "a_statement_whose_last_commit_loses_after_its_batches_committed_is_answered_as_committed_and_never_run_again"
+expect = "each batch's nodes are not there once"

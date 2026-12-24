@@ -3,7 +3,7 @@
 //! path decoded every sought record IN FULL to check its labels and bind the
 //! two or three properties it read. On a fat label that is the whole cost:
 //! the email listing's `{nodeType: 'email', userId: $u}` seek decoded 37
-//! UserDataNode records with their raw bodies to project `n.nodeId` for ten
+//! Alder records with their raw bodies to project `n.nodeId` for ten
 //! rows (2.5 ms on the mirror against Neo4j's 1.0). The hits now decode
 //! PROJECTED — the plan's reads, labels always along.
 //!

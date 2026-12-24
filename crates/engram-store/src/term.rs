@@ -217,6 +217,46 @@ pub struct Hit {
     pub score: f64,
 }
 
+/// One document's content at snapshot `ts`, as a [`DocChange`] that REPLACES
+/// whatever an index holds for it: every field analysed exactly as
+/// [`TermIndex::build_over`] analyses it (a string is analysed; anything else
+/// is empty), or `gone` when the record is not visible at `ts`.
+///
+/// This is what lets a caller carry an index forward from a change log that
+/// names only WHICH documents changed: read each one as the build would, and
+/// the caught-up index equals a rebuild at `ts`.
+#[must_use]
+pub fn document_at(
+    store: &Store,
+    group: &KeyPrefix,
+    fields: &[PropertyId],
+    body: &[u8],
+    ts: u64,
+) -> DocChange {
+    let Some(record) = store.get_at(group, body, ts) else {
+        return DocChange {
+            fields: Vec::new(),
+            whole: false,
+            gone: true,
+        };
+    };
+    let fields = fields
+        .iter()
+        .enumerate()
+        .map(|(f, prop)| {
+            let content = get_property(&record, *prop)
+                .and_then(|tagged| string_of_tagged(&tagged))
+                .map(|t| FieldContent::of(&t));
+            (f as FieldId, content)
+        })
+        .collect();
+    DocChange {
+        fields,
+        whole: true,
+        gone: false,
+    }
+}
+
 impl TermIndex {
     /// Build over the given entity bodies at snapshot `ts`.
     pub fn build_over(
@@ -315,7 +355,43 @@ impl TermIndex {
         self.docs.len()
     }
 
-    /// How many field values were present but not strings.
+    /// Entries carried over the base since it was built or last folded:
+    /// zero for a fresh build, so a caller can tell a caught-up index from a
+    /// rebuilt one.
+    #[must_use]
+    pub fn overlay_len(&self) -> usize {
+        self.added.len() + self.removed_recent.len() + self.removed.len()
+    }
+
+    /// About how many bytes this index holds in memory: each posting inline
+    /// and its term's bytes on the heap, a term's taken as the mean of up to
+    /// [`TermIndex::SIZE_SAMPLE`] postings spread across the base, and each
+    /// document's body and field lengths. What the memory report attributes
+    /// to a fulltext index (ledger L-2281): the payload, with no allocator
+    /// slack, so a floor. O(sample), never a walk.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let base = self.entries.len();
+        let samples = base.min(Self::SIZE_SAMPLE);
+        // With no base to sample, the first posting added stands for them all.
+        let term = (0..samples)
+            .filter_map(|i| self.entries.get(i * base / samples))
+            .map(|(key, _, _)| key.term.len())
+            .sum::<usize>()
+            .checked_div(samples)
+            .unwrap_or_else(|| self.added.first().map_or(0, |(key, _, _)| key.term.len()));
+        let posting = std::mem::size_of::<(FieldTerm, BodyKey, u32)>() + term;
+        let doc = std::mem::size_of::<DocLen>()
+            + self.docs.first().map_or(0, |d| d.body.len())
+            + self.fields.len() * std::mem::size_of::<u32>();
+        (base + self.added.len()).saturating_mul(posting).saturating_add(self.docs.len().saturating_mul(doc))
+    }
+
+    /// How many postings [`TermIndex::approx_bytes`] reads to size a term.
+    pub const SIZE_SAMPLE: usize = 64;
+
+    /// Fields the BUILD found holding a non-string value (a count the build
+    /// takes; a catch-up does not revise it).
     #[must_use]
     pub fn non_string_fields(&self) -> u64 {
         self.non_string_fields
@@ -375,6 +451,14 @@ impl TermIndex {
     /// accident of iteration that nothing declared and nobody could rely on.
     #[must_use]
     pub fn query(&self, query: &str) -> Vec<Hit> {
+        self.query_top(query, None)
+    }
+
+    /// As [`TermIndex::query`], keeping only the best `k` when `k` is given:
+    /// the SAME first `k` hits in the same order, selected in linear time and
+    /// sorted among themselves, instead of sorting every match to keep a few.
+    #[must_use]
+    pub fn query_top(&self, query: &str, k: Option<usize>) -> Vec<Hit> {
         let tokens = text::analyse(query);
         if tokens.is_empty() {
             return Vec::new();
@@ -416,12 +500,23 @@ impl TermIndex {
                 out.push(Hit { body, score });
             }
         }
-        out.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.body.cmp(&b.body))
-        });
+        let best_first = |a: &Hit, b: &Hit| b.score.total_cmp(&a.score).then_with(|| a.body.cmp(&b.body));
+        match k {
+            Some(k) if k < out.len() => {
+                // Every score is finite and positive and bodies are distinct,
+                // so the order is total and the selected k are exactly the
+                // first k of the full sort.
+                if k == 0 {
+                    out.clear();
+                } else {
+                    out.select_nth_unstable_by(k - 1, best_first);
+                    out.truncate(k);
+                    out.sort_by(best_first);
+                }
+                counted!("store.term index top-k queries");
+            }
+            _ => out.sort_by(best_first),
+        }
         counted!("store.term index queries");
         out
     }

@@ -1,0 +1,21 @@
+[tls]
+client_auth = "required"
+client_ca   = "/etc/engram/tls/workloads-ca.pem"
+
+[tls.bao_pki]
+role        = "engram-server"
+common_name = "engram.internal"
+alt_names   = ["engram.internal", "10.0.4.12"]
+ttl         = "72h"
+
+[bao]
+address = "https://bao.internal:8200"
+ca      = "/etc/engram/bao-ca.pem"
+
+[bao.auth]
+method = "kubernetes"
+role   = "engram-server"
+
+[keys]
+keystore  = "/var/lib/engram-keys/keys"
+custodian = "bao"

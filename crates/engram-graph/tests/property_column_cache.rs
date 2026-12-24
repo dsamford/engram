@@ -4,9 +4,9 @@
 //! instead of re-assembling them by a point read per member.
 //!
 //! On the production mirror every wide-label count re-read the same values on
-//! every execution — the NewsArticle enrichment count paid 300k point reads
+//! every execution — the Basin enrichment count paid 300k point reads
 //! (836 ms against Neo4j's 191) for 150k values it had read a statement
-//! earlier; the UserDataNode classified count 76k (82 ms against 4). The cache
+//! earlier; the Alder classified count 76k (82 ms against 4). The cache
 //! is a pure performance choice: the entries handed back ARE the gather's,
 //! so every answer here is checked against the uncached path.
 //!
@@ -157,7 +157,7 @@ fn a_cached_count_is_evaluated_over_the_columns_as_vectors() {
         "MATCH (d:Doc) WHERE coalesce(d.flag, false) = true AND NOT d.kind = 'note' RETURN count(*) AS n",
         "MATCH (d:Doc) WHERE d.n > 1100 RETURN count(d) AS n",
         // A needle in a COLUMN of lists — the production country-pair scans'
-        // `$a IN coalesce(g.affectedCountries, [])`.
+        // `$a IN coalesce(g.cedarBark, [])`.
         "MATCH (d:Doc) WHERE 'y' IN coalesce(d.tags, []) OR (d.kind = 'note' AND 'x' IN d.tags) RETURN count(d) AS n",
     ] {
         let expect = rows(&g, src); // the first read: the walk, which keeps the columns

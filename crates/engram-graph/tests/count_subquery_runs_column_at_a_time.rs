@@ -3,7 +3,7 @@
 //! a bound node to a labelled unbound end, its WHERE over that end's
 //! properties, is evaluated column-at-a-time from the label's cached
 //! columns instead of a scope bind and an expression walk per neighbour.
-//! The production KMProject dashboard evaluates eight status `COUNT {}`s
+//! The production Aster dashboard evaluates eight status `COUNT {}`s
 //! per project row over ~15k items: one such count cost 9–16 ms on the
 //! mirror (about a microsecond per item, Neo4j 0.07) and the eight 75 ms
 //! of the statement's 149 (Neo4j 22).
@@ -71,7 +71,7 @@ fn corpus() -> Graph {
             m.insert("kind".into(), s(if p % 2 == 0 { "task" } else { "epic" }));
             m.insert("points".into(), Value::Int((i % 8) + 1));
             let w = g.create_node(&["Item".into()], &m).expect("w");
-            g.create_rel(w, "BELONGS_TO", pn, &BTreeMap::new())
+            g.create_rel(w, "LEANS_ON", pn, &BTreeMap::new())
                 .expect("belongs");
         }
     }
@@ -86,11 +86,11 @@ fn corpus() -> Graph {
 
 const DASH: &str = "MATCH (p:Proj) \
     RETURN p.id AS id, \
-    COUNT { (:Item)-[:BELONGS_TO]->(p) } AS total, \
-    COUNT { (wi:Item)-[:BELONGS_TO]->(p) WHERE NOT wi.status IN ['done','cancelled'] } AS open, \
-    COUNT { (b:Item)-[:BELONGS_TO]->(p) WHERE coalesce(b.status, 'backlog') = 'backlog' } AS backlog, \
-    COUNT { (d:Item)-[:BELONGS_TO]->(p) WHERE coalesce(d.status, 'backlog') = 'done' } AS done, \
-    COUNT { (x:Item)-[:BELONGS_TO]->(p) WHERE x.status IS NULL AND x.points > 4 } AS unset_big \
+    COUNT { (:Item)-[:LEANS_ON]->(p) } AS total, \
+    COUNT { (wi:Item)-[:LEANS_ON]->(p) WHERE NOT wi.status IN ['done','cancelled'] } AS open, \
+    COUNT { (b:Item)-[:LEANS_ON]->(p) WHERE coalesce(b.status, 'backlog') = 'backlog' } AS backlog, \
+    COUNT { (d:Item)-[:LEANS_ON]->(p) WHERE coalesce(d.status, 'backlog') = 'done' } AS done, \
+    COUNT { (x:Item)-[:LEANS_ON]->(p) WHERE x.status IS NULL AND x.points > 4 } AS unset_big \
     ORDER BY id";
 
 #[test]
@@ -120,27 +120,27 @@ fn a_the_dashboards_counts_run_over_cached_columns() {
 #[test]
 fn b_exists_the_outbound_form_and_a_declined_where_agree() {
     let g = corpus();
-    let exists = "MATCH (p:Proj) WHERE EXISTS { (w:Item)-[:BELONGS_TO]->(p) WHERE w.status = 'blocked' } RETURN count(p) AS n";
+    let exists = "MATCH (p:Proj) WHERE EXISTS { (w:Item)-[:LEANS_ON]->(p) WHERE w.status = 'blocked' } RETURN count(p) AS n";
     assert_eq!(general(&g, exists), vec![vec![Value::Int(0)]]);
     let (got, c) = traced(&g, exists);
     assert_eq!(got, vec![vec![Value::Int(0)]]);
     assert_eq!(count_of(&c, VECTORISED), 20, "{c:?}");
 
-    let exists_hit = "MATCH (p:Proj) WHERE EXISTS { (w:Item)-[:BELONGS_TO]->(p) WHERE w.status = 'done' AND w.points = 8 } RETURN count(p) AS n";
+    let exists_hit = "MATCH (p:Proj) WHERE EXISTS { (w:Item)-[:LEANS_ON]->(p) WHERE w.status = 'done' AND w.points = 8 } RETURN count(p) AS n";
     let want = general(&g, exists_hit);
     let (got, c) = traced(&g, exists_hit);
     assert_eq!(got, want);
     assert_eq!(count_of(&c, VECTORISED), 20, "{c:?}");
 
-    // The same relationship, walked from the item side: `(w)-[:BELONGS_TO]->(p)`
+    // The same relationship, walked from the item side: `(w)-[:LEANS_ON]->(p)`
     // with w bound and p the unbound labelled far end.
-    let outbound = "MATCH (w:Item {id: 'item-3-17'}) RETURN COUNT { (w)-[:BELONGS_TO]->(q:Proj) WHERE q.kind = 'epic' } AS n";
+    let outbound = "MATCH (w:Item {id: 'item-3-17'}) RETURN COUNT { (w)-[:LEANS_ON]->(q:Proj) WHERE q.kind = 'epic' } AS n";
     assert_eq!(general(&g, outbound), vec![vec![Value::Int(1)]]);
     let (got, c) = traced(&g, outbound);
     assert_eq!(got, vec![vec![Value::Int(1)]]);
     assert_eq!(count_of(&c, VECTORISED), 1, "{c:?}");
 
-    let correlated = "MATCH (p:Proj) RETURN p.id AS id, COUNT { (w:Item)-[:BELONGS_TO]->(p) WHERE w.kind = p.kind } AS same ORDER BY id";
+    let correlated = "MATCH (p:Proj) RETURN p.id AS id, COUNT { (w:Item)-[:LEANS_ON]->(p) WHERE w.kind = p.kind } AS same ORDER BY id";
     let want = general(&g, correlated);
     assert!(want.iter().all(|r| r[1] == Value::Int(200)));
     let (got, c) = traced(&g, correlated);

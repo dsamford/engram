@@ -30,9 +30,10 @@ use engram_cypher::stmt::{
 };
 use engram_cypher::{Truth, Value};
 use engram_observe::{counted, sometimes};
+use engram_store::ReadDemand;
 
 use crate::interp::{
-    AggSite, QueryResult, Row, RunError, SiteAcc, agg_key_of, best_declared_seek, budget_check,
+    AggSite, QueryResult, Row, RunError, SiteAcc, agg_key_of, best_declared_seek, held_check,
     cmp_order_keys, column_name, conjunct_count, contains_opaque, eval_count, free_vars_of,
     prop_eq_candidates, seek_candidates,
 };
@@ -48,6 +49,7 @@ enum Item {
 }
 
 /// An `exists((n)-[:T…]->(:L…))` probe the rewrite lifted into a local.
+#[derive(Clone)]
 struct Probe {
     local: String,
     dir: Dir,
@@ -59,8 +61,8 @@ struct Probe {
     /// per-member probe then asks whether any typed neighbour is in that
     /// set. Until this existed such a probe declined the whole columnar
     /// stage, and the general path ran the pattern matcher per row: the
-    /// production `exists((g)-[:OCCURS_IN|…]->(:Country {iso3: $a}))` over
-    /// 44k GeopoliticalEvent took 20.3 s against Neo4j's 40 ms.
+    /// production `exists((g)-[:PERCHES_ON|…]->(:Country {iso3: $a}))` over
+    /// 44k Crag took 20.3 s against Neo4j's 40 ms.
     end_filter: Option<Expr>,
 }
 
@@ -134,6 +136,20 @@ impl Reads {
         }
     }
 
+    /// An empty set of reads whose patterns and degrees are named after
+    /// `first`'s (ledger L-2326): one `first` reads keeps its local, and any
+    /// other is numbered past them. Two sets named apart each called their
+    /// first pattern `__ex_0`, and wherever both were bound, or merged, one
+    /// answered for the other.
+    fn naming_after(first: &Reads) -> Reads {
+        Reads {
+            tag: first.tag.clone(),
+            probes: first.probes.clone(),
+            degrees: first.degrees.clone(),
+            ..Reads::default()
+        }
+    }
+
     /// Nothing is read of the variable: no property value or presence, no
     /// label test, probe or degree, neither its id nor its type.
     fn reads_nothing(&self) -> bool {
@@ -148,6 +164,7 @@ impl Reads {
 }
 
 /// A degree probe the rewrite lifted into a local.
+#[derive(Clone)]
 struct DegreeProbe {
     local: String,
     dir: Dir,
@@ -186,7 +203,7 @@ enum Source {
 /// `n:A` → {A} (any one label of a conjunction is a superset);
 /// `a AND b` → either side's set; `a OR b` → both sides' union, or none
 /// if either side implies nothing. Everything else implies nothing.
-fn implied_labels(e: &Expr, var: &str) -> Option<Vec<String>> {
+pub(crate) fn implied_labels(e: &Expr, var: &str) -> Option<Vec<String>> {
     match e {
         Expr::HasLabels { of, labels } => match of.as_ref() {
             Expr::Var(v) if v == var && !labels.is_empty() => Some(vec![labels[0].clone()]),
@@ -296,7 +313,7 @@ struct Plan {
     /// Every `var.prop = x` (x variable-free) the WHERE carries — the
     /// candidates a derived range index can SEEK instead of scanning the
     /// label; `columnar_seek_ids` picks among them at run time.
-    seeks: Vec<(String, Vec<Expr>)>,
+    seeks: Vec<(String, crate::interp::SeekValues)>,
     /// Every `var.prop STARTS WITH x` (x variable-free) the WHERE carries —
     /// a PREFIX a declared index seeks as a range (`columnar_seek_ids`).
     prefixes: Vec<(String, Expr)>,
@@ -353,7 +370,7 @@ fn count_star_only(items: &[Item]) -> bool {
 /// as the cache's kept aligned vectors (`Graph::prop_column_aligned` —
 /// aligned once per column and kept, no value copied per statement; `align`
 /// per statement copied every value of every column read: 44k lists for
-/// `$a IN coalesce(g.affectedCountries, [])`, 17.8 ms against Neo4j's 6.9),
+/// `$a IN coalesce(g.cedarBark, [])`, 17.8 ms against Neo4j's 6.9),
 /// the presence-only columns built over the members. `None` when a value
 /// column is not cached — the walk assembles and keeps it, and the next
 /// read comes here.
@@ -432,8 +449,8 @@ fn aligned_columns(
 /// is a form `eval_column` declines, or it answers a non-boolean (the
 /// per-member walk raises that error). Fix 40: the columnar projection
 /// bound a scope and walked the predicate per member — `MATCH
-/// (s:NewsStory) WHERE s.primaryTopic = $t AND s.status <> 'stale' AND
-/// s.lastUpdatedAt > $cutoff … LIMIT 5` evaluated ~20k members at ~1 µs
+/// (s:Brook) WHERE s.chestnutLoam = $t AND s.status <> 'stale' AND
+/// s.acornHue > $cutoff … LIMIT 5` evaluated ~20k members at ~1 µs
 /// each with every column served from the cache (90–183 ms on the mirror
 /// against Neo4j's 3–4), where the same predicate's count over the same
 /// columns ran column-at-a-time in a third of the time per member.
@@ -443,10 +460,10 @@ const PRED_CHUNK: usize = 4096;
 /// — a CAPPED scan (a bare LIMIT, no ORDER BY) of more than one chunk.
 /// Ids are minted in creation order, so a label's newest members sit at
 /// the end of id order, and the listings that cap without ordering are
-/// recency-filtered (`lastUpdatedAt > $cutoff`, `status <> 'stale'`): the
-/// forward scan met its fifth NewsStory match after the whole label (8 ms
+/// recency-filtered (`acornHue > $cutoff`, `status <> 'stale'`): the
+/// forward scan met its fifth Brook match after the whole label (8 ms
 /// on the mirror — every chunk evaluated, the limit reached in the last)
-/// where Neo4j's scan of the storyId index meets matches spread at random
+/// where Neo4j's scan of the chestnutBark index meets matches spread at random
 /// through UUID order in under 2. A bare LIMIT wants ANY k matches; the k
 /// found come back in id order. The column-at-a-time scan and the
 /// per-member walk share the order, so a statement answers the same k
@@ -512,12 +529,34 @@ fn survivors_over_cached_columns(
     let cols = aligned_columns(graph, label, reads, members)?;
     let n = members.len();
     let from_both_ends = scan_from_both_ends(n, cap, true);
+    // A predicate of several conjuncts is judged a conjunct at a time, a
+    // later one only over the rows the earlier ones left (ledger L-2218,
+    // `vectorized::chunk_hits`). One conjunct, or the lever off, is the
+    // predicate whole over every row, as below.
+    let stages = if graph.staged_conjuncts_enabled() {
+        crate::vectorized::conjuncts_in_stages(pred)
+    } else {
+        Vec::new()
+    };
     let mut hits: Vec<usize> = Vec::new();
     let mut done = false;
     for c in scan_chunk_order(n, cap, true) {
         let lo = c * PRED_CHUNK;
         let hi = n.min(lo + PRED_CHUNK);
         let view = cols.view(lo, hi);
+        if stages.len() > 1 {
+            for i in crate::vectorized::chunk_hits(&stages, hi - lo, &view, scope)? {
+                hits.push(lo + i);
+                if cap.is_some_and(|c| hits.len() >= c) {
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+            continue;
+        }
         let truth = crate::vectorized::eval_column(pred, "", hi - lo, &view, scope)?;
         for (i, v) in truth.iter().enumerate() {
             match v.truth() {
@@ -548,8 +587,8 @@ fn survivors_over_cached_columns(
 /// column-at-a-time: the end ids from the adjacency table (kept to the
 /// label's members), each demanded property gathered from the label's
 /// CACHED column by binary search, the predicate over those vectors — no
-/// scope bound and no expression walked per neighbour. The KMProject
-/// dashboard evaluates eight `COUNT { (x:KMWorkItem)-[:BELONGS_TO_PROJECT]
+/// scope bound and no expression walked per neighbour. The Aster
+/// dashboard evaluates eight `COUNT { (x:Anvil)-[:FORAGES_IN]
 /// ->(p) WHERE coalesce(x.status, 'backlog') = '…' }` per project row over
 /// ~15k items: the `dash` decomposition on the mirror priced ONE such count
 /// at 9–16 ms (about a microsecond per item visited, Neo4j's 0.07) and the
@@ -572,6 +611,12 @@ pub(crate) fn count_hop_ends_vectorised(
     exists: bool,
 ) -> Result<Option<i64>, RunError> {
     if !graph.columnar_scans_enabled() || graph.in_txn_with_writes() || pattern.paths.len() != 1 {
+        return Ok(None);
+    }
+    // And while it validates its reads with precision locking off: the lane
+    // reads no record either (ledger L-2334).
+    if graph.validates_reads() {
+        counted!("interp.a lane that skips a node's expansion stood aside for a transaction recording its hops");
         return Ok(None);
     }
     let path = &pattern.paths[0];
@@ -660,10 +705,10 @@ pub(crate) fn count_hop_ends_vectorised(
     // Fix 79: one that is not is LOADED WHOLE and kept (`label_value_columns`
     // — the read the property-column cache files), for a label small
     // enough that reading it whole is the cost of one of today's
-    // evaluations, not a gamble. The KMProject dashboard's nine
-    // `COUNT { (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE
+    // evaluations, not a gamble. The Aster dashboard's nine
+    // `COUNT { (w:Anvil)-[:FORAGES_IN]->(p) WHERE
     // coalesce(w.status, 'backlog') = … }` per project declined here on
-    // every run, because nothing had ever read `KMWorkItem.status` as a
+    // every run, because nothing had ever read `Anvil.status` as a
     // column (the listings bind `properties(w)` whole): 14k projected
     // record reads per statement, 156 ms against Neo4j's 21.5 on the
     // mirror after fix 70. One whole-label read is ~15k gets once; every
@@ -694,16 +739,23 @@ pub(crate) fn count_hop_ends_vectorised(
             reads.props.iter().map(|p| (p.clone(), false)).collect();
         wanted.extend(reads.presence_only().into_iter().map(|p| (p, true)));
         for (p, presence) in wanted {
-            let col = match graph.prop_column(l, &p, false) {
-                Some(PropColumn::Values(col)) => col,
+            let served = graph.prop_column_served(l, &p, false, crate::ColumnReader::Hop);
+            // A hop that declined the column's fold may not copy the column,
+            // nor walk its label for a column of its own: it gathers its own
+            // ends below (ledger L-2626).
+            let declined = matches!(served, Err(crate::NotServed::Declined));
+            let col = match served {
+                Ok(PropColumn::Values(col)) => col,
                 _ => {
-                    if graph.count_label_nodes(l) > graph.whole_label_read_max() {
+                    if declined || graph.count_label_nodes(l) > graph.whole_label_read_max() {
                         // Fix 118's counter. This decline WAS permanent: the
                         // column is absent, the label is over the ceiling, and
                         // the two sites that would mint it refuse on the same
                         // constant. Measured 213 ms then 265 ms over two
                         // passes of the same eight seeds, with no learning.
-                        counted!("interp.subquery hop declined: label over the whole-read ceiling");
+                        if !declined {
+                            counted!("interp.subquery hop declined: label over the whole-read ceiling");
+                        }
                         // Fix 121: gather just this hop's ends instead. The
                         // cost is |ends|, not |label|, so the comparison that
                         // matters is between them — a fan-out approaching the
@@ -750,7 +802,7 @@ pub(crate) fn count_hop_ends_vectorised(
                         return Ok(None);
                     };
                     counted!("interp.subquery hop loaded its far end's column whole");
-                    std::sync::Arc::new(col)
+                    col.into_arc()
                 }
             };
             columns.push((local_for_prop(&reads.tag, &p), col, presence));
@@ -778,7 +830,7 @@ pub(crate) fn count_hop_ends_vectorised(
         cols.insert(local.clone(), v);
     }
     let empty_vars = VarMap::new();
-    let scope = Scope::over(params, &empty_vars, graph.wall_ms(), graph.zone_provider());
+    let scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
     let n = ids.len();
     let mut count = 0i64;
     let mut lo = 0usize;
@@ -816,7 +868,7 @@ pub(crate) fn count_hop_ends_vectorised(
 /// walk assembles and keeps it, and the next read comes here) or the
 /// predicate is a form `eval_column` declines (the walk answers).
 ///
-/// With the columns cached, `MATCH (n:UserDataNode) WHERE n.nodeType =
+/// With the columns cached, `MATCH (n:Alder) WHERE n.nodeType =
 /// 'email' AND n.classified = true RETURN count(n)` still bound a scope and
 /// walked the predicate 38k times — 14 ms against Neo4j's 3.5 ms index
 /// scan; the per-member `bind` + `eval_with` was the whole remaining gap on
@@ -839,6 +891,26 @@ fn count_over_cached_columns(
     let Some(pred) = &plan.pred else {
         return Ok(Some(n));
     };
+    // Several conjuncts are judged a conjunct at a time, a chunk at once
+    // (ledger L-2218): the count is of the rows every conjunct answers True
+    // for. Nothing is held but one chunk's survivors.
+    if graph.staged_conjuncts_enabled() {
+        let stages = crate::vectorized::conjuncts_in_stages(pred);
+        if stages.len() > 1 {
+            let mut count = 0usize;
+            let mut lo = 0usize;
+            while lo < n {
+                let hi = n.min(lo + PRED_CHUNK);
+                let view = cols.view(lo, hi);
+                let Some(hits) = crate::vectorized::chunk_hits(&stages, hi - lo, &view, scope) else {
+                    return Ok(None);
+                };
+                count += hits.len();
+                lo = hi;
+            }
+            return Ok(Some(count));
+        }
+    }
     let view = cols.view(0, n);
     let Some(truth) = crate::vectorized::eval_column(pred, "", n, &view, scope) else {
         return Ok(None);
@@ -863,8 +935,8 @@ fn count_over_cached_columns(
 /// (which mirrors `eval_with` per element). The count-star form had this
 /// (`count_over_cached_columns`); a grouped `count(a)` over the same cached
 /// columns still bound a scope and walked its predicate and key per member:
-/// the production NewsArticle classification `MATCH (a:NewsArticle) WHERE
-/// a.classifiedAt IS NOT NULL AND a.pubDate >= $c AND (a.abuseStatus IS
+/// the production Basin classification `MATCH (a:Basin) WHERE
+/// a.chestnutSpan IS NOT NULL AND a.pubDate >= $c AND (a.cedarFrond IS
 /// NULL OR …) AND a.contentType IS NOT NULL RETURN a.contentType AS key,
 /// count(a)` evaluated 165k expressions over its 67k survivors — 111 ms on
 /// the mirror where its count took 22. `Ok(false)` when a column is not
@@ -900,6 +972,12 @@ fn fold_over_cached_columns<'p>(
     } else {
         n.max(1)
     };
+    // The predicate's conjuncts in stages (ledger L-2218), or none with the
+    // lever off: the predicate is then evaluated whole.
+    let stages = match &plan.pred {
+        Some(pred) if graph.staged_conjuncts_enabled() => crate::vectorized::conjuncts_in_stages(pred),
+        _ => Vec::new(),
+    };
     // Folded into a fresh fold and handed over whole: a decline in a later
     // batch (a non-boolean predicate value, a form the vectoriser refuses
     // on that batch's values) leaves the caller's fold untouched.
@@ -915,18 +993,9 @@ fn fold_over_cached_columns<'p>(
         let survivors: Vec<usize> = match &plan.pred {
             None => (0..len).collect(),
             Some(pred) => {
-                let Some(truth) = crate::vectorized::eval_column(pred, "", len, &view, scope)
-                else {
+                let Some(s) = crate::vectorized::true_rows(pred, &stages, len, &view, PRED_CHUNK, scope) else {
                     return Ok(false);
                 };
-                let mut s = Vec::new();
-                for (i, v) in truth.iter().enumerate() {
-                    match v.truth() {
-                        Some(Truth::True) => s.push(i),
-                        Some(_) => {}
-                        None => return Ok(false),
-                    }
-                }
                 s
             }
         };
@@ -987,14 +1056,14 @@ fn fold_over_cached_columns<'p>(
 /// so a node whose label was removed since the index was built is not
 /// counted — the case `label_change_and_the_unscoped_index` pins.
 ///
-/// This is what a composite index buys Neo4j: `MATCH (n:UserDataNode
+/// This is what a composite index buys Neo4j: `MATCH (n:Alder
 /// {nodeType: 'email', userId: $u}) RETURN count(n)` answered from index
 /// entries in 4 ms, where the mirror read 18k records (1.2 s) because neither
 /// key alone was selective enough to seek.
 fn covered_count(
     graph: &Graph,
     label: &str,
-    seeks: &[(String, Vec<Expr>)],
+    seeks: &[(String, crate::interp::SeekValues)],
     prefixes: &[(String, Expr)],
     ranges: &[(String, engram_cypher::BinOp, Expr)],
     scope: &Scope,
@@ -1006,9 +1075,9 @@ fn covered_count(
         return Ok(None);
     }
     // Fix 95: a label with no live node counts zero — no index built or
-    // read for it (`MATCH (p:Part {orgId: $orgId}) RETURN count(p)` built
+    // read for it (`MATCH (p:Fjord {orgId: $orgId}) RETURN count(p)` built
     // and queried the scoped index for a label that has never held a node).
-    if graph.count_label_nodes(label) == 0 {
+    if graph.label_holds_no_node(label) {
         counted!("interp.seed answered empty from a label with no member");
         return Ok(Some(0));
     }
@@ -1021,7 +1090,7 @@ fn covered_count(
     // gathered the user's every node and every contact in the store to
     // answer 391 (0.6 ms in the engine against Neo4j's whole 0.7).
     if ranges.is_empty() && prefixes.is_empty() {
-        if let Some((covered, ids)) = composite_seek(graph, &labels, seeks, None, scope)? {
+        if let Some((covered, ids, _)) = composite_seek(graph, &labels, seeks, None, scope, false)? {
             if covered.len() == seeks.len() {
                 counted!("interp.columnar covered count sought a composite");
                 let members = graph.members_all(&labels).map_err(RunError::Graph)?;
@@ -1035,15 +1104,52 @@ fn covered_count(
         }
     }
     // A RANGE (`prop > x`, …) on a declared key is a range of the same index
-    // (fix 47) — exact for string keys; a non-string bound declines.
-    for (prop, op, e) in ranges {
+    // (fix 47; ledger L-2501 for an integer or a float bound), exact within
+    // the bound's class; any other bound, or a numeric one where the index
+    // holds the other numeric class, declines (`index_probe_range_scoped`).
+    // A KEY BOUNDED TWO OR MORE TIMES is counted from the one window its
+    // bounds leave (ledger L-2504), one probe of the index where each bound
+    // read its whole range to be intersected with the others'.
+    let mut windowed = vec![false; ranges.len()];
+    for (prop, at) in range_windows(ranges) {
         let Some(scoped) = graph
             .declared_scope_for(&labels, prop)
             .map_err(RunError::Graph)?
         else {
             return Ok(None);
         };
-        let v = eval_with(e, scope, None).map_err(RunError::Eval)?;
+        let Some(bounds) = window_bounds(&at, ranges, scope)? else {
+            continue;
+        };
+        // `None` with the lever off, among its other declines.
+        let Some(ids) = graph
+            .index_probe_window_scoped(prop, &bounds, None, Some(&scoped))
+            .map_err(RunError::Graph)?
+        else {
+            continue;
+        };
+        counted!("interp.columnar covered count sought a window");
+        for i in at {
+            windowed[i] = true;
+        }
+        acc = Some(match acc {
+            None => ids,
+            Some(prev) => intersect_sorted(&prev, &ids),
+        });
+    }
+    for (i, (prop, op, e)) in ranges.iter().enumerate() {
+        if windowed[i] {
+            continue;
+        }
+        let Some(scoped) = graph
+            .declared_scope_for(&labels, prop)
+            .map_err(RunError::Graph)?
+        else {
+            return Ok(None);
+        };
+        let Some(v) = sought_value(eval_with(e, scope, None))? else {
+            return Ok(None);
+        };
         let Some(ids) = graph
             .index_probe_range_scoped(prop, *op, &v, None, Some(&scoped))
             .map_err(RunError::Graph)?
@@ -1060,7 +1166,7 @@ fn covered_count(
     // `[x, next(x))` of the same index — exactly the members whose string
     // value starts with `x` (a non-string value is outside every string
     // range, as `STARTS WITH` answers null for it). `MATCH
-    // (g:GeopoliticalEvent) WHERE g.eventId STARTS WITH 'edgar-8k-' RETURN
+    // (g:Crag) WHERE g.eventId STARTS WITH 'edgar-8k-' RETURN
     // count(g)` walked 3.9k sought ids re-reading the key it had just
     // sought (7 ms against Neo4j's 1.4); the range's size is the answer.
     for (prop, e) in prefixes {
@@ -1070,8 +1176,10 @@ fn covered_count(
         else {
             return Ok(None);
         };
-        let Value::Str(prefix) = eval_with(e, scope, None).map_err(RunError::Eval)? else {
-            return Ok(None); // a non-string prefix answers null everywhere: the walk says so
+        let Some(Value::Str(prefix)) = sought_value(eval_with(e, scope, None))? else {
+            // A non-string prefix answers null everywhere, and one that
+            // raised is the WHERE's (ledger L-2289): the walk says so.
+            return Ok(None);
         };
         let Some(ids) = graph
             .index_probe_prefix_scoped(prop, &prefix, None, Some(&scoped))
@@ -1093,8 +1201,11 @@ fn covered_count(
             return Ok(None);
         };
         let mut ids: Vec<u64> = Vec::new();
-        for e in values {
-            let v = eval_with(e, scope, None).map_err(RunError::Eval)?;
+        let Some(Some(vs)) = sought_values(values.evaluated(|e| eval_with(e, scope, None).map_err(RunError::Eval)))?
+        else {
+            return Ok(None);
+        };
+        for v in vs {
             if !matches!(v, Value::Str(_)) {
                 return Ok(None);
             }
@@ -1125,60 +1236,127 @@ fn covered_count(
     Ok(Some(n))
 }
 
+/// A seek's sought value: `None` where computing it raised an error of
+/// value (ledger L-2289). The candidate is then not sought, and the walk's
+/// WHERE judges the rows: it raises the error where no conjunct is False,
+/// and answers where one is, by the AND's rule (ledger L-2251). A seek is a
+/// choice of road and never a new failure: raised here, `n.q = 'none' AND
+/// n.p = 10 / $zero` was refused or answered by which key was declared and
+/// which conjunct the statement wrote first. Any other error is the
+/// statement's, and is raised.
+fn sought_value(v: Result<Value, engram_cypher::EvalError>) -> Result<Option<Value>, RunError> {
+    match v {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_of_a_value() => {
+            counted!("interp.a sought value that raised was left to the WHERE");
+            Ok(None)
+        }
+        Err(e) => Err(RunError::Eval(e)),
+    }
+}
+
+/// [`sought_value`] for the values of an equality or an IN
+/// (`SeekValues::evaluated`'s answer): `None` where one of them raised an
+/// error of value; `Some(None)` where the IN's expression is null.
+fn sought_values(vs: Result<Option<Vec<Value>>, RunError>) -> Result<Option<Option<Vec<Value>>>, RunError> {
+    match vs {
+        Ok(vs) => Ok(Some(vs)),
+        Err(RunError::Eval(e)) if e.is_of_a_value() => {
+            counted!("interp.a sought value that raised was left to the WHERE");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// What a composite probe answered: the seek positions the composite's keys
-/// covered, and the ids carrying that tuple.
-type CompositeHit = (Vec<usize>, Vec<u64>);
+/// covered, the ids carrying that tuple, and which answered them (a
+/// constraint's markers or a declared composite).
+type CompositeHit = (Vec<usize>, Vec<u64>, crate::interp::SeedWon);
 
 /// Fix 115: the seeks' single-valued keys probed as ONE tuple against the
 /// declared composite index they cover — `(the seek positions the
 /// composite answered, ids)`, or `None` when no declared composite fits
 /// them, a value is not a string, or the match set is over `cap`. The ids
 /// are a candidate set: exact for the covered keys, a superset for the
-/// caller's whole predicate.
+/// caller's whole predicate. `markers_only`: a uniqueness constraint's
+/// markers are asked and no declared composite is probed (ledger L-2248).
 fn composite_seek(
     graph: &Graph,
     labels: &[String],
-    seeks: &[(String, Vec<Expr>)],
+    seeks: &[(String, crate::interp::SeekValues)],
     cap: Option<usize>,
     scope: &Scope,
+    markers_only: bool,
 ) -> Result<Option<CompositeHit>, RunError> {
-    if seeks.len() < 2 {
-        return Ok(None);
-    }
     let single: Vec<&str> = seeks
         .iter()
-        .filter(|(_, values)| values.len() == 1)
+        .filter(|(_, values)| values.single().is_some())
         .map(|(k, _)| k.as_str())
         .collect();
-    let Some((label, props)) = graph
-        .declared_composite_for(labels, &single)
-        .map_err(RunError::Graph)?
-    else {
-        return Ok(None);
-    };
-    let mut covered = Vec::with_capacity(props.len());
-    let mut values = Vec::with_capacity(props.len());
-    for p in &props {
-        let Some(i) = seeks
-            .iter()
-            .position(|(k, values)| k == p && values.len() == 1)
-        else {
-            return Ok(None);
-        };
-        let v = eval_with(&seeks[i].1[0], scope, None).map_err(RunError::Eval)?;
-        if !matches!(v, Value::Str(_)) {
-            return Ok(None);
+    // A FULL-KEY EQUALITY ON A UNIQUENESS CONSTRAINT'S PROPERTIES first: its
+    // markers answer it with one read, the owner held to the label and the
+    // tuple, so the answer is exact for its keys (ledger L-2167). Only its
+    // keys' values are evaluated, and only once a constraint covers them.
+    if let Some(c) = graph.marker_constraint_for(labels, &single).map_err(RunError::Graph)? {
+        let mut covered = Vec::with_capacity(c.props.len());
+        let mut values = Vec::with_capacity(c.props.len());
+        for p in &c.props {
+            if let Some(i) = seeks.iter().position(|(k, values)| k == p && values.single().is_some()) {
+                covered.push(i);
+                let single = seeks[i].1.single().expect("a single value, found above");
+                let Some(v) = sought_value(eval_with(single, scope, None))? else {
+                    return Ok(None);
+                };
+                values.push(v);
+            }
         }
-        covered.push(i);
-        values.push(v);
+        let refs: Vec<&Value> = values.iter().collect();
+        if covered.len() == c.props.len() {
+            if let Some(ids) = graph.marker_seek(&c, &refs).map_err(RunError::Graph)? {
+                counted!("interp.columnar seek sought a uniqueness constraint's markers");
+                return Ok(Some((covered, ids, crate::interp::SeedWon::Marker)));
+            }
+        }
     }
-    let Some(ids) = graph
-        .index_probe_composite(&label, &props, &values, cap)
-        .map_err(RunError::Graph)?
-    else {
+    if markers_only || seeks.len() < 2 {
         return Ok(None);
-    };
-    Ok(Some((covered, ids)))
+    }
+    // The widest declared composite first, and a narrower one, on a prefix
+    // of the keys, when it cannot be served (ledger L-2163).
+    let composites = graph.declared_composites_for(labels, &single).map_err(RunError::Graph)?;
+    'composites: for (n, (label, props)) in composites.into_iter().enumerate() {
+        let mut covered = Vec::with_capacity(props.len());
+        let mut values = Vec::with_capacity(props.len());
+        for p in &props {
+            let Some(i) = seeks
+                .iter()
+                .position(|(k, values)| k == p && values.single().is_some())
+            else {
+                continue 'composites;
+            };
+            let single = seeks[i].1.single().expect("a single value, found above");
+            let Some(v) = sought_value(eval_with(single, scope, None))? else {
+                continue 'composites;
+            };
+            if !matches!(v, Value::Str(_)) {
+                continue 'composites;
+            }
+            covered.push(i);
+            values.push(v);
+        }
+        if let Some(ids) = graph
+            .index_probe_composite(&label, &props, &values, cap)
+            .map_err(RunError::Graph)?
+        {
+            if n > 0 {
+                crate::counters::SEEKS_SERVED_BY_A_NARROWER_COMPOSITE
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(Some((covered, ids, crate::interp::SeedWon::Declared)));
+        }
+    }
+    Ok(None)
 }
 
 /// The intersection of two ASCENDING id vectors, ascending.
@@ -1212,7 +1390,7 @@ fn intersect_sorted(a: &[u64], b: &[u64]) -> Vec<u64> {
 /// by `property_seek_wins`' margin.
 ///
 /// Before this the FIRST conjunct was probed, unscoped, and that was the whole
-/// decision: `MATCH (n:UserDataNode {nodeType: 'email', userId: $u}) RETURN
+/// decision: `MATCH (n:Alder {nodeType: 'email', userId: $u}) RETURN
 /// count(n)` on the production mirror probed `nodeType` (18k of 38k ids, over
 /// the cap), scanned the label, and never looked at the `userId` index the
 /// catalogue had declared for it. Neo4j answered from its index in 4 ms.
@@ -1228,6 +1406,44 @@ enum SeekUse {
     Walk,
 }
 
+/// The keys `ranges` bounds two or more times, each with the places of its
+/// bounds, in the order the keys first appear: the windows a seek probes
+/// (ledger L-2504). `ranges` holds only the conjuncts of one AND on one
+/// variable (`crate::interp::prop_range_candidates`), so a member inside a
+/// key's window is one every bound on it holds for: no bound under an OR, a
+/// NOT, a CASE or a subquery's own WHERE is among them.
+fn range_windows(ranges: &[(String, engram_cypher::BinOp, Expr)]) -> Vec<(&str, Vec<usize>)> {
+    let mut out: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (i, (prop, _, _)) in ranges.iter().enumerate() {
+        match out.iter_mut().find(|(p, _)| *p == prop.as_str()) {
+            Some((_, at)) => at.push(i),
+            None => out.push((prop.as_str(), vec![i])),
+        }
+    }
+    out.retain(|(_, at)| at.len() >= 2);
+    out
+}
+
+/// The bounds of a key's window ([`range_windows`]), each evaluated; `None`
+/// where one raised an error of a value, which is the WHERE's to raise, so
+/// its key's bounds are left to be probed one by one. A bound no range takes
+/// (a null) is returned, for the window's probe to decline.
+fn window_bounds(
+    at: &[usize],
+    ranges: &[(String, engram_cypher::BinOp, Expr)],
+    scope: &Scope,
+) -> Result<Option<Vec<(engram_cypher::BinOp, Value)>>, RunError> {
+    let mut out = Vec::with_capacity(at.len());
+    for &i in at {
+        let (_, op, e) = &ranges[i];
+        let Some(v) = sought_value(eval_with(e, scope, None))? else {
+            return Ok(None);
+        };
+        out.push((*op, v));
+    }
+    Ok(Some(out))
+}
+
 /// The widest seek a walk over the sought ids takes.
 const SEEK_WALK_CAP: usize = 8 * crate::PROPERTY_SEEK_MAX_PROBE;
 /// A walk wins on halving the label.
@@ -1241,7 +1457,7 @@ const SEEK_WALK_SELECTIVITY: u64 = 2;
 /// group arrived.
 struct SeekCandidates<'a> {
     /// `prop = x` / `prop IN [...]`.
-    seeks: &'a [(String, Vec<Expr>)],
+    seeks: &'a [(String, crate::interp::SeekValues)],
     /// `prop STARTS WITH x`.
     prefixes: &'a [(String, Expr)],
     /// `prop > x`, and the rest of the comparisons.
@@ -1268,7 +1484,8 @@ fn columnar_seek_ids(
     cands: &SeekCandidates<'_>,
     use_: SeekUse,
     scope: &Scope,
-) -> Result<Option<Vec<u64>>, RunError> {
+) -> Result<Option<(Vec<u64>, crate::interp::SeedWon)>, RunError> {
+    use crate::interp::SeedWon;
     let SeekCandidates {
         seeks,
         prefixes,
@@ -1311,15 +1528,28 @@ fn columnar_seek_ids(
     }
     let floor_label = labels.first().map(|s| s.as_str());
     if !graph.property_seek_worth_probing(floor_label) {
+        // A UNIQUENESS CONSTRAINT'S FULL KEY IS ANSWERED FROM ITS MARKERS
+        // UNDER THE FLOOR TOO (ledger L-2248). The floor keeps a small label
+        // from paying an index's probe, and the markers are no probe: one
+        // point read names the node that holds the tuple, whatever the
+        // label's size. Asked only past it, an application's repository lookup
+        // (`MATCH (r:Cinder:Elm {repoId: $repoId}) WHERE .. r.orgId =
+        // $viewerOrgId`, the keys of `(r.orgId, r.repoId) IS UNIQUE`) walked
+        // A loaded server's 189 repositories from their columns. No index is probed
+        // here: the markers or nothing.
+        if let Some((_, ids, by)) = composite_seek(graph, labels, seeks, None, scope, true)? {
+            counted!("interp.columnar seek took a constraint's markers under the seek's label floor");
+            return Ok(Some((ids, by)));
+        }
         return Ok(None);
     }
     // Fix 95: a label with no live node seeks nothing — see
     // `best_declared_seek`, the general path's rule. Behind the size test
     // above on purpose: the count is a maintained statistic the seek
     // consults anyway, never a cold-store rebuild for a two-node label.
-    if labels.iter().any(|l| graph.count_label_nodes(l) == 0) {
+    if labels.iter().any(|l| graph.label_holds_no_node(l)) {
         counted!("interp.seed answered empty from a label with no member");
-        return Ok(Some(Vec::new()));
+        return Ok(Some((Vec::new(), SeedWon::NoMember)));
     }
     let (cap_n, selectivity) = match use_ {
         SeekUse::PerId => (
@@ -1328,8 +1558,25 @@ fn columnar_seek_ids(
         ),
         SeekUse::Walk => (SEEK_WALK_CAP, SEEK_WALK_SELECTIVITY),
     };
+    // A LIST ON A CONSTRAINT'S KEY, EACH VALUE FROM ITS MARKERS (ledger
+    // L-2670), before any probe below, as the general path's seek asks them:
+    // `k IN $ids AND s IN ['a', 'b']` probed the declared `s`, past its cap
+    // or past the walk, and walked the label's columns, and a plain `k IN
+    // $ids` built the undeclared index on `k`. Where this seek would read an
+    // index on `k` that is held and serves with no build, the index stays.
+    if let Some(ids) = list_markers_seek(graph, labels, cands, scope)? {
+        if graph.property_seek_wins_under(floor_label, ids.len(), cap_n, selectivity) {
+            counted!("interp.columnar seek sought a list on a constraint's key by its markers");
+            return Ok(Some((ids, SeedWon::Marker)));
+        }
+    }
     let cap = Some(cap_n);
-    let mut best: Option<(Vec<u64>, bool)> = None; // (ids, came from a declared scoped index)
+    let mut best: Option<(Vec<u64>, SeedWon)> = None; // (ids, the kind that answered them)
+    // The declared single keys probed (a prefix, a range, an equality), and
+    // whether `best` is one of them: the most selective of several (ledger
+    // L-2195), as `best_declared_seek_kind` counts them.
+    let mut declared_n = 0usize;
+    let mut best_single_declared = false;
     // PREFIX candidates (`prop STARTS WITH 'x'`) on DECLARED keys only — a
     // prefix is a range over the index the operator declared; nothing is
     // built for an undeclared one.
@@ -1340,8 +1587,11 @@ fn columnar_seek_ids(
         else {
             continue;
         };
-        let Value::Str(prefix) = eval_with(e, scope, None).map_err(RunError::Eval)? else {
-            continue; // a non-string prefix: the predicate answers Null everywhere
+        declared_n += 1;
+        let Some(Value::Str(prefix)) = sought_value(eval_with(e, scope, None))? else {
+            // A non-string prefix: the predicate answers Null everywhere.
+            // One that raised: the WHERE's (ledger L-2289).
+            continue;
         };
         if let Some(ids) = graph
             .index_probe_prefix_scoped(prop, &prefix, cap, Some(&l))
@@ -1349,31 +1599,73 @@ fn columnar_seek_ids(
         {
             counted!("interp.columnar seek probed a declared prefix");
             if best.as_ref().is_none_or(|(b, _)| ids.len() < b.len()) {
-                best = Some((ids, true));
+                best = Some((ids, SeedWon::Declared));
+                best_single_declared = true;
             }
         }
     }
     // RANGE candidates (`prop > x`, …) on DECLARED keys — a trailing key of
     // a declared composite included (fix 47): the range of the scoped index,
-    // exact for string keys. `MATCH (s:NewsStory) WHERE … s.status <> 'stale'
-    // AND s.lastUpdatedAt > $cutoff … LIMIT 5` walked the whole label under
-    // the mirror's `(status, lastUpdatedAt)` index; Neo4j seeks the same
+    // exact within a string, integer or float bound's class (ledger L-2501;
+    // `index_probe_range_scoped` says when a numeric bound declines).
+    // `MATCH (s:Brook) WHERE … s.status <> 'stale'
+    // AND s.acornHue > $cutoff … LIMIT 5` walked the whole label under
+    // the mirror's `(status, acornHue)` index; Neo4j seeks the same
     // index in 2 ms.
-    for (prop, op, e) in ranges {
+    // A KEY BOUNDED TWO OR MORE TIMES (`a.k >= $lo AND a.k < $hi`) is probed
+    // once, as the window its bounds leave, under the cap (ledger L-2504),
+    // and competes as a range does: a narrow window between two wide bounds,
+    // each past the cap alone, walked the label. A key whose window declines
+    // has its bounds probed one by one below.
+    let mut windowed = vec![false; ranges.len()];
+    for (prop, at) in range_windows(ranges) {
         let Some(l) = graph
             .declared_scope_for(labels, prop)
             .map_err(RunError::Graph)?
         else {
             continue;
         };
-        let v = eval_with(e, scope, None).map_err(RunError::Eval)?;
+        let Some(bounds) = window_bounds(&at, ranges, scope)? else {
+            continue;
+        };
+        // `None` with the lever off, among its other declines.
+        if let Some(ids) = graph
+            .index_probe_window_scoped(prop, &bounds, cap, Some(&l))
+            .map_err(RunError::Graph)?
+        {
+            counted!("interp.columnar seek probed a declared window");
+            declared_n += 1;
+            for i in at {
+                windowed[i] = true;
+            }
+            if best.as_ref().is_none_or(|(b, _)| ids.len() < b.len()) {
+                best = Some((ids, SeedWon::Declared));
+                best_single_declared = true;
+            }
+        }
+    }
+    for (i, (prop, op, e)) in ranges.iter().enumerate() {
+        if windowed[i] {
+            continue;
+        }
+        let Some(l) = graph
+            .declared_scope_for(labels, prop)
+            .map_err(RunError::Graph)?
+        else {
+            continue;
+        };
+        declared_n += 1;
+        let Some(v) = sought_value(eval_with(e, scope, None))? else {
+            continue;
+        };
         if let Some(ids) = graph
             .index_probe_range_scoped(prop, *op, &v, cap, Some(&l))
             .map_err(RunError::Graph)?
         {
             counted!("interp.columnar seek probed a declared range");
             if best.as_ref().is_none_or(|(b, _)| ids.len() < b.len()) {
-                best = Some((ids, true));
+                best = Some((ids, SeedWon::Declared));
+                best_single_declared = true;
             }
         }
     }
@@ -1398,19 +1690,54 @@ fn columnar_seek_ids(
         if let Some(ids) = graph.trigram_probe_scoped(prop, &q, text_cap, &l) {
             counted!("interp.columnar seek probed a declared trigram index");
             if best.as_ref().is_none_or(|(b, _)| ids.len() < b.len()) {
-                best = Some((ids, true));
+                best = Some((ids, SeedWon::Trigram));
+                best_single_declared = false;
             }
         }
     }
     // Fix 115: the declared COMPOSITE the seeks cover, probed as one tuple —
     // the exact population of those keys, where a single key's index names
     // every node carrying that one value.
-    if let Some((_, ids)) = composite_seek(graph, labels, seeks, cap, scope)? {
+    if let Some((_, ids, by)) = composite_seek(graph, labels, seeks, cap, scope, false)? {
         counted!("interp.columnar seek probed a declared composite");
+        // AT MOST ONE NODE, AND NO KEY'S OWN PROBE AFTER IT (ledger L-2167):
+        // a uniqueness constraint's markers, or a composite, answered every
+        // key it covers with one id or none, exact for those keys, so no
+        // single key's probe can answer fewer that matter: every caller
+        // re-verifies the candidates. Probed anyway, an undeclared first key
+        // built a partition-wide index at the poller's first poll
+        // that its markers had already answered.
+        if ids.len() <= 1 {
+            counted!("interp.columnar seek took a one-node answer and probed no key after it");
+            let (ids, by) = match best {
+                Some((b, k)) if b.len() < ids.len() => (b, k),
+                _ => (ids, by),
+            };
+            if !graph.property_seek_wins_under(floor_label, ids.len(), cap_n, selectivity) {
+                return Ok(None);
+            }
+            counted!("interp.columnar seek chose a declared scoped index");
+            return Ok(Some((ids, by)));
+        }
         if best.as_ref().is_none_or(|(b, _)| ids.len() < b.len()) {
-            best = Some((ids, true));
+            best = Some((ids, by));
+            best_single_declared = false;
         }
     }
+    // A DECLARED CANDIDATE OUTRANKS AN UNDECLARED ONE (ledger L-2206): the
+    // first equality's undeclared index is probed only where nothing
+    // declared is offered: no declared key among the equalities, and no
+    // prefix, range, trigram or composite sought above.
+    let mut declared_offered = best.is_some();
+    for (prop, _) in seeks {
+        if declared_offered {
+            break;
+        }
+        declared_offered = graph.declared_scope_for(labels, prop).map_err(RunError::Graph)?.is_some();
+    }
+    // The equalities' values are evaluated here, in the order written, and
+    // the keys probed after (ledger L-2300, below).
+    let mut sought: Vec<(&String, Option<String>, Vec<Value>)> = Vec::new();
     for (i, (prop, values)) in seeks.iter().enumerate() {
         // The declared index on a label the pattern requires whose FIRST
         // property is this key — a composite is ordered by it, so an equality
@@ -1420,41 +1747,412 @@ fn columnar_seek_ids(
             .declared_scope_for(labels, prop)
             .map_err(RunError::Graph)?;
         let scoped_to = scoped_to.as_deref();
-        if scoped_to.is_none() && i > 0 {
+        if scoped_to.is_none() && (i > 0 || declared_offered) {
             // Undeclared and not the first conjunct: probing it would build a
             // partition-wide index the operator never asked for. The first
             // conjunct keeps that behaviour because it always had it.
             continue;
         }
-        let vs: Vec<Value> = values
-            .iter()
-            .map(|e| eval_with(e, scope, None).map_err(RunError::Eval))
-            .collect::<Result<_, _>>()?;
-        let probed = match scoped_to {
-            Some(l) => {
-                counted!("interp.columnar seek probed a declared scoped index");
-                graph.index_probe_in_scoped(prop, &vs, cap, Some(l))
-            }
-            None => graph.index_probe_in(prop, &vs, cap),
+        if scoped_to.is_some() {
+            declared_n += 1;
         }
-        .map_err(RunError::Graph)?;
-        let Some(ids) = probed else {
-            continue; // over the cap or not index-servable
+        // An IN whose expression is null: no seek, the walk's WHERE answers
+        // it. A value that raised an error of value likewise (ledger L-2289).
+        let Some(Some(vs)) = sought_values(values.evaluated(|e| eval_with(e, scope, None).map_err(RunError::Eval)))?
+        else {
+            continue;
         };
-        if best.as_ref().is_none_or(|(b, _)| ids.len() < b.len()) {
-            best = Some((ids, scoped_to.is_some()));
+        // An equality whose every value is null holds for no node, and it
+        // is one of the conjuncts every candidate must pass: no candidate,
+        // and no walk of the label to find none (a seek takes a number or a
+        // string, so the null fell to the column scan).
+        if !vs.is_empty() && vs.iter().all(|v| matches!(v, Value::Null)) {
+            counted!("interp.columnar seek answered empty for an equality with null");
+            return Ok(Some((Vec::new(), SeedWon::Empty)));
         }
+        sought.push((prop, scoped_to.map(str::to_string), vs));
     }
-    let Some((ids, scoped)) = best else {
+    // A FIRST LOOK AT EVERY DECLARED KEY, THEN THE KEYS IN THEIR ORDER, EACH
+    // BOUNDED BY THE BEST BEFORE IT (ledger L-2300), as the general path's
+    // seek does (`best_declared_seek_kind`). Every key here was counted and
+    // gathered up to the seek's cap, whatever a key before it had answered:
+    // `MATCH (n:Alder {nodeId: $id, userId: $uid})` found its one
+    // node by `nodeId` and then walked the 39,129 entries that owner holds,
+    // 3.6 ms on a loaded server where `{nodeId: $id}` alone is 0.06 ms. A key
+    // cannot be the best where it holds more than the best before it, so
+    // it is asked for no more; and each declared key is first asked for no
+    // more than `SEEK_FIRST_LOOK` ids, so a wide key written first is not
+    // gathered ahead of the narrow one behind it.
+    let mut first_look = true;
+    let mut answered_its_first_look = false;
+    loop {
+        for (prop, scoped_to, vs) in &sought {
+            if first_look && scoped_to.is_none() {
+                continue;
+            }
+            let bound = best.as_ref().map_or(cap_n, |(b, _)| b.len().min(cap_n));
+            let bound = Some(if first_look { bound.min(crate::interp::SEEK_FIRST_LOOK) } else { bound });
+            let probed = match scoped_to.as_deref() {
+                Some(l) => {
+                    if first_look {
+                        counted!("interp.columnar seek probed a declared scoped index");
+                    }
+                    graph.index_probe_in_scoped(prop, vs, bound, Some(l))
+                }
+                None => crate::interp::probe_in_undeclared(graph, prop, vs, bound, labels),
+            }
+            .map_err(RunError::Graph)?;
+            let Some(ids) = probed else {
+                continue; // over the bound or not index-servable
+            };
+            answered_its_first_look |= first_look;
+            if best.as_ref().is_none_or(|(b, _)| ids.len() < b.len()) {
+                let by = if scoped_to.is_some() { SeedWon::Declared } else { SeedWon::Undeclared };
+                best = Some((ids, by));
+                best_single_declared = scoped_to.is_some();
+            }
+        }
+        if !first_look || answered_its_first_look {
+            break;
+        }
+        first_look = false;
+    }
+    let Some((ids, won)) = best else {
         return Ok(None);
     };
     if !graph.property_seek_wins_under(floor_label, ids.len(), cap_n, selectivity) {
         return Ok(None);
     }
-    if scoped {
+    if won != SeedWon::Undeclared {
         counted!("interp.columnar seek chose a declared scoped index");
     }
-    Ok(Some(ids))
+    let won = if best_single_declared && declared_n > 1 { SeedWon::MostSelective } else { won };
+    Ok(Some((ids, won)))
+}
+
+/// A LIST ON A CONSTRAINT'S KEY among the seek's equalities, each value from
+/// its markers (ledger L-2670), by the general path's rule
+/// (`crate::interp::marker_seek_each`): the owners, ascending, or `None`
+/// where no list is on a key a single-key constraint serves, or where the
+/// index on the key is held, serves with no build and is the one this seek reads
+/// today: a declared index on the key, or, where nothing declared is
+/// offered beside it, the first equality's undeclared index
+/// ([`columnar_seek_ids`]).
+fn list_markers_seek(
+    graph: &Graph,
+    labels: &[String],
+    cands: &SeekCandidates<'_>,
+    scope: &Scope,
+) -> Result<Option<Vec<u64>>, RunError> {
+    let SeekCandidates { seeks, prefixes, ranges, texts } = *cands;
+    if !seeks.iter().any(|(_, values)| values.single().is_none()) {
+        return Ok(None);
+    }
+    let mut lists: Vec<(String, Vec<Value>)> = Vec::with_capacity(seeks.len());
+    for (prop, values) in seeks {
+        let Some(Some(vs)) = sought_values(values.evaluated(|e| eval_with(e, scope, None).map_err(RunError::from)))?
+        else {
+            continue;
+        };
+        if vs.iter().all(|v| matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_))) {
+            lists.push((prop.clone(), vs));
+        }
+    }
+    // Whether this seek probes its first equality's undeclared index: only
+    // where nothing declared is offered beside it.
+    let mut declared_beside = texts.iter().any(|(p, _, _)| graph.declared_trigram_for(labels, p).is_some());
+    for p in seeks.iter().map(|(p, _)| p).chain(prefixes.iter().map(|(p, _)| p)).chain(ranges.iter().map(|(p, _, _)| p)) {
+        if declared_beside {
+            break;
+        }
+        declared_beside = graph.declared_scope_for(labels, p).map_err(RunError::from)?.is_some();
+    }
+    let first_probed = !declared_beside && lists.first().map(|(k, _)| k) == seeks.first().map(|(k, _)| k);
+    Ok(crate::interp::marker_seek_each(graph, labels, &lists, usize::MAX, first_probed)?.map(|(_, _, ids)| ids))
+}
+
+/// What a disjunction's seek found ([`columnar_disjunction_seek`]): the ids,
+/// the kind that answered them, and the key and values its predicates are
+/// registered by once the ids are taken.
+type DisjunctionSeek = (Vec<u64>, crate::interp::SeedWon, String, Vec<Value>);
+
+/// THE COLUMNAR PROJECTION'S SEEK OF A DISJUNCTION (ledger L-2379): the first
+/// of `disjunctions` on a key declared for `labels`
+/// (`crate::interp::declared_disjunction`), its union sought by
+/// [`columnar_seek_ids`] exactly as an `IN` list of every arm's values is
+/// (the same probe of the same declared index, `Graph::index_probe_in_scoped`,
+/// at the statement's view of the graph, the same cap and the same test
+/// against the label's walk). `None`, and the label's
+/// columns are walked as they were, where no key is declared, an arm's list
+/// is null, a value raised an error of value, the seek does not beat the
+/// walk, or the union holds more values than the transaction may still
+/// register as predicates: what the caller registers once it takes the ids
+/// is one predicate a value (`crate::interp::disjunction_seek_taken`), all of
+/// them or no seek, as the general path's seed asks.
+///
+/// A SUPERSET, NEVER THE ANSWER: the caller runs the whole predicate over
+/// each id, and this is never asked for a covered count.
+fn columnar_disjunction_seek(
+    graph: &Graph,
+    labels: &[String],
+    disjunctions: &[(String, crate::interp::SeekValues)],
+    scope: &Scope,
+) -> Result<Option<DisjunctionSeek>, RunError> {
+    if labels.is_empty() || !graph.property_seek_enabled() {
+        return Ok(None);
+    }
+    let Some((key, values)) = crate::interp::declared_disjunction(graph, labels, disjunctions) else {
+        return Ok(None);
+    };
+    let Some(Some(vs)) = sought_values(values.evaluated(|e| eval_with(e, scope, None).map_err(RunError::Eval)))? else {
+        return Ok(None);
+    };
+    // A null equals nothing: it is no predicate, and none is registered.
+    let registers: Vec<Value> = vs.into_iter().filter(|v| !matches!(v, Value::Null)).collect();
+    if registers.len() > graph.restrictions_left() {
+        counted!(crate::interp::DISJUNCTION_UNREGISTERED);
+        return Ok(None);
+    }
+    let one = [(key.clone(), values)];
+    let cands = SeekCandidates {
+        seeks: &one,
+        prefixes: &[],
+        ranges: &[],
+        texts: &[],
+    };
+    Ok(columnar_seek_ids(graph, labels, &cands, SeekUse::PerId, scope)?.map(|(ids, won)| (ids, won, key, registers)))
+}
+
+/// The ids of a population of the labels its WHERE implies (ledger L-2216),
+/// each label sought by [`columnar_seek_ids`] alone and the ids put together
+/// (ledger L-2372), as the general path's `implied_label_ids` finds a start
+/// with no label: a label that holds no node gives none, one under the floor
+/// a label is sought at gives its members, any other its own seek. `None`,
+/// and the labels' members are walked as they were, where the clause offers
+/// no equality, a label past the floor has no seek, or the transaction may
+/// register fewer predicates than the labels need (`any_label_predicates`:
+/// one a label, so that a node another transaction makes match meanwhile
+/// refuses this commit under precision locking). The per-id pass that takes
+/// these still holds each node to one of the labels and to the WHERE, whose
+/// rewrite carries the statement's scope.
+fn columnar_any_label_seek(
+    graph: &Graph,
+    any_of: &[String],
+    cands: &SeekCandidates<'_>,
+    scope: &Scope,
+) -> Result<Option<(Vec<u64>, crate::interp::SeedWon)>, RunError> {
+    use crate::interp::SeedWon;
+    if cands.seeks.is_empty() || !graph.property_seek_enabled() {
+        return Ok(None);
+    }
+    let mut equalities: Vec<(String, Vec<Value>)> = Vec::with_capacity(cands.seeks.len());
+    for (k, values) in cands.seeks {
+        if let Some(Some(vs)) = sought_values(values.evaluated(|e| eval_with(e, scope, None).map_err(RunError::Eval)))? {
+            equalities.push((k.clone(), vs));
+        }
+    }
+    let predicates = crate::interp::any_label_predicates(any_of, &equalities);
+    if predicates.is_empty() || predicates.len() > graph.restrictions_left() {
+        return Ok(None);
+    }
+    let mut ids: Vec<u64> = Vec::new();
+    let mut won: Option<SeedWon> = None;
+    for label in any_of {
+        if graph.label_holds_no_node(label) {
+            continue;
+        }
+        if !graph.property_seek_worth_probing(Some(label)) {
+            ids.extend(graph.members(Some(label)).map_err(RunError::Graph)?.iter());
+            continue;
+        }
+        match columnar_seek_ids(graph, std::slice::from_ref(label), cands, SeekUse::PerId, scope)? {
+            Some((found, w)) => {
+                ids.extend(found);
+                won.get_or_insert(w);
+            }
+            None => return Ok(None),
+        }
+    }
+    for (label, pairs) in &predicates {
+        graph.note_restriction_values(std::slice::from_ref(label), pairs);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    counted!("interp.columnar scan sought the labels its WHERE implies, a label at a time");
+    Ok(Some((ids, won.unwrap_or(SeedWon::Label))))
+}
+
+/// What the column-filtered seed's seek ([`filter_ids`] over
+/// [`columnar_seek_ids`]) probes for `pred` on `var` over `labels`, as
+/// attempts, from metadata alone (ledger L-2195): `true` when one always
+/// answers (a label with no member, an equality with null) and nothing after
+/// it is tried. Nothing where the columnar lane is off or the filter would
+/// decline.
+pub(crate) fn column_filter_attempts(
+    graph: &Graph,
+    labels: &[String],
+    var: &str,
+    pred: &Expr,
+    params: &BTreeMap<String, Value>,
+    out: &mut Vec<crate::interp::Attempt>,
+) -> Result<bool, RunError> {
+    use crate::interp::{Attempt, DeclaredSeek};
+    let at_start = out.len();
+    if !graph.columnar_scans_enabled() || !reads_only(pred, std::slice::from_ref(&var.to_string())) {
+        return Ok(false);
+    }
+    let mut reads = Reads::default();
+    match rewrite(pred, var, Kind::Node, &mut reads) {
+        Some(rw) if !contains_opaque(&rw) => {}
+        _ => return Ok(false),
+    }
+    let seeks = crate::interp::prop_eq_candidates(Some(pred), var);
+    let prefixes = crate::interp::prop_prefix_candidates(Some(pred), var);
+    let ranges = crate::interp::prop_range_candidates(Some(pred), var);
+    let texts = crate::interp::prop_text_candidates(Some(pred), var);
+    if (seeks.is_empty() && prefixes.is_empty() && ranges.is_empty() && texts.is_empty())
+        || labels.is_empty()
+        || !graph.property_seek_enabled()
+    {
+        return Ok(false);
+    }
+    // As `columnar_seek_ids`: with no equality, a declared key or trigram
+    // must be there to seek.
+    if seeks.is_empty() {
+        let mut declared = texts
+            .iter()
+            .any(|(p, _, _)| graph.declared_trigram_for(labels, p).is_some());
+        for prop in prefixes.iter().map(|(p, _)| p).chain(ranges.iter().map(|(p, _, _)| p)) {
+            declared = declared || graph.declared_scope_for(labels, prop).map_err(RunError::Graph)?.is_some();
+        }
+        if !declared {
+            return Ok(false);
+        }
+    }
+    // A constraint's markers, over the single equalities (`composite_seek`).
+    let single: Vec<&str> = seeks
+        .iter()
+        .filter(|(_, values)| values.single().is_some())
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let marker = |out: &mut Vec<Attempt>| -> Result<(), RunError> {
+        if let Some(c) = graph.marker_constraint_for(labels, &single).map_err(RunError::Graph)? {
+            out.push(Attempt::Marker {
+                constraint: c.name.clone(),
+                label: c.label.clone(),
+                keys: c.props.clone(),
+            });
+        }
+        Ok(())
+    };
+    if !graph.property_seek_worth_probing(labels.first().map(String::as_str)) {
+        // As `columnar_seek_ids`: under the floor a uniqueness constraint's
+        // full key is still answered from its markers (ledger L-2248), and
+        // nothing else is probed. Without this, EXPLAIN described a label
+        // walk where the run took the markers (ledger L-2394).
+        marker(out)?;
+        return Ok(false);
+    }
+    if let Some(l) = labels.iter().find(|l| graph.label_holds_no_node(l)) {
+        out.push(Attempt::NoMember { label: l.clone() });
+        return Ok(true);
+    }
+    let declared_seek = |key: &str| -> Result<Option<DeclaredSeek>, RunError> {
+        Ok(graph
+            .declared_index_for(labels, key)
+            .map_err(RunError::Graph)?
+            .map(|(index, label)| DeclaredSeek {
+                built: graph.range_index_held(key, Some(&label)),
+                index,
+                key: key.to_string(),
+                label,
+            }))
+    };
+    let mut singles: Vec<DeclaredSeek> = Vec::new();
+    for (prop, _) in &prefixes {
+        singles.extend(declared_seek(prop)?);
+    }
+    // As `columnar_seek_ids`: a key bounded two or more times is ONE seek of
+    // its index, the window its bounds leave (ledger L-2504), listed once.
+    // Its bounds are probed one by one only where the window declines at
+    // execution (bounds of two classes, or a null), and then each bound is
+    // still a seek of that one index.
+    let windowed: Vec<&str> = if graph.range_bound_window_enabled() {
+        range_windows(&ranges).into_iter().map(|(p, _)| p).collect()
+    } else {
+        Vec::new()
+    };
+    let mut listed: Vec<&str> = Vec::new();
+    for (prop, _, _) in &ranges {
+        if windowed.contains(&prop.as_str()) {
+            if listed.contains(&prop.as_str()) {
+                continue;
+            }
+            listed.push(prop.as_str());
+        }
+        singles.extend(declared_seek(prop)?);
+    }
+    let mut others: Vec<Attempt> = Vec::new();
+    for (prop, op, text) in &texts {
+        if let Some(label) = graph.declared_trigram_for(labels, prop) {
+            if crate::interp::text_query_for(*op, text).is_some() {
+                others.push(Attempt::Trigram {
+                    index: graph.declared_trigram_name(&label, prop).unwrap_or_default(),
+                    label,
+                    key: prop.clone(),
+                });
+            }
+        }
+    }
+    // A constraint's markers, then a declared composite, over the single
+    // equalities (`composite_seek`).
+    marker(out)?;
+    if seeks.len() >= 2 {
+        for (label, props) in graph.declared_composites_for(labels, &single).map_err(RunError::Graph)? {
+            out.push(Attempt::Declared(DeclaredSeek {
+                index: graph.declared_index_named(&label, &props).map_err(RunError::Graph)?.unwrap_or_default(),
+                key: props.join(", "),
+                built: graph.composite_index_held(&label, &props),
+                label,
+            }));
+        }
+    }
+    let empty_vars = VarMap::new();
+    let scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
+    // As `columnar_seek_ids`: a declared candidate outranks an undeclared
+    // one (ledger L-2206).
+    let mut declared_offered = !singles.is_empty() || !others.is_empty() || out.len() > at_start;
+    for (prop, _) in &seeks {
+        if declared_offered {
+            break;
+        }
+        declared_offered = declared_seek(prop)?.is_some();
+    }
+    for (i, (prop, values)) in seeks.iter().enumerate() {
+        let declared = declared_seek(prop)?;
+        if declared.is_none() && (i > 0 || declared_offered) {
+            continue;
+        }
+        let Some(Some(vs)) = sought_values(values.evaluated(|e| eval_with(e, &scope, None).map_err(RunError::Eval)))?
+        else {
+            continue;
+        };
+        if !vs.is_empty() && vs.iter().all(|v| matches!(v, Value::Null)) {
+            out.push(Attempt::Empty);
+            return Ok(true);
+        }
+        match declared {
+            Some(d) => singles.push(d),
+            None => others.push(crate::interp::undeclared_attempt(graph, labels, prop)),
+        }
+    }
+    match singles.len() {
+        0 => {}
+        1 => out.push(Attempt::Declared(singles.remove(0))),
+        _ => out.push(Attempt::MostSelectiveOf(singles)),
+    }
+    out.extend(others);
+    Ok(false)
 }
 
 fn local_for_prop(tag: &str, p: &str) -> String {
@@ -1471,28 +2169,44 @@ fn local_for_label(tag: &str, l: &str) -> String {
 }
 
 /// The single-hop existence shape the rewrite can lift: `(var)-[:T…]->(:L…)`
-/// with a bare bound start, no rel variable/props/length, and an unbound
-/// (or anonymous) far end that may carry labels — and, when it carries
+/// with a bare bound start, no rel variable/props/length, and an anonymous
+/// far end that may carry labels — and, when it carries
 /// labels, an inline property map whose values read no variable (literals
 /// and parameters: `(:Country {iso3: $a})`), returned as the fourth element.
 /// An unlabelled far end with a map is refused: the map would have to be
 /// resolved over every node in the graph.
+///
+/// THE SAME SHAPE WRITTEN FROM ITS FAR END, `(:L…)-[:T…]->(var)` with an
+/// anonymous start, is the same probe with its direction turned (ledger
+/// L-2301): the hop is read backwards, the pattern's start taken for the
+/// far end and its end for the bound one. Left as a shape the lanes did
+/// not know, it sent the whole statement to the general path, which runs
+/// the pattern as a subquery a member: an application's finding projector
+/// picks its batch with `.. OR (:Linden)-[:SURVEYS]->(a)`.
 fn probe_shape(path: &PathPattern, var: &str) -> Option<ProbeShape> {
     if path.shortest.is_some() || path.var.is_some() || path.hops.len() != 1 {
         return None;
     }
-    if path.start.var.as_deref() != Some(var)
-        || !path.start.labels.is_empty()
-        || path.start.props.is_some()
-    {
+    let (rel, last) = &path.hops[0];
+    let from_far_end = path.start.var.is_none() && last.var.as_deref() == Some(var);
+    let (near, end) = if from_far_end { (last, &path.start) } else { (&path.start, last) };
+    if near.var.as_deref() != Some(var) || !near.labels.is_empty() || near.props.is_some() {
         return None;
     }
-    let (rel, end) = &path.hops[0];
     if rel.var.is_some() || rel.props.is_some() || rel.length.is_some() {
         return None;
     }
-    if end.var.as_deref() == Some(var) {
-        return None; // a self-loop shape: the general path judges it
+    // A FAR END WITH A NAME IS THE GENERAL PATH'S (ledger L-2435), a
+    // self-loop's among them. The probe asks whether the node has ANY such
+    // neighbour, and a name may be one the statement bound elsewhere, the
+    // hop's other end or a node carried from an earlier clause, which the
+    // pattern then joins on: `EXISTS { (a)-[:STAMPED]->(b) }` over a hop
+    // from `a` to `b` was answered as whether `a` had a STAMPED edge to any
+    // node, and `(c)-[:STOWED_IN]->(d)` with `d` carried as whether `c` was
+    // stowed anywhere. A pattern predicate cannot introduce a name, so in one
+    // a named far end is always such a join.
+    if end.var.is_some() {
+        return None;
     }
     let end_filter = match &end.props {
         None => None,
@@ -1509,10 +2223,12 @@ fn probe_shape(path: &PathPattern, var: &str) -> Option<ProbeShape> {
         }
         Some(_) => return None,
     };
-    let dir = match rel.dir {
-        RelDir::Out => Dir::Out,
-        RelDir::In => Dir::In,
-        RelDir::Undirected => Dir::Both,
+    // The direction from the bound end: as written from it, turned where
+    // the pattern is written from the far one.
+    let dir = match (rel.dir, from_far_end) {
+        (RelDir::Undirected, _) => Dir::Both,
+        (RelDir::Out, false) | (RelDir::In, true) => Dir::Out,
+        (RelDir::In, false) | (RelDir::Out, true) => Dir::In,
     };
     Some((dir, rel.types.clone(), end.labels.clone(), end_filter))
 }
@@ -1573,16 +2289,16 @@ fn rewrite(e: &Expr, var: &str, kind: Kind, reads: &mut Reads) -> Option<Expr> {
         }
         Expr::HasLabels { of, labels: ls } => match of.as_ref() {
             Expr::Var(v) if v == var => {
-                let mut acc: Option<Expr> = None;
-                for l in ls {
-                    reads.note_label(l);
-                    let t = Expr::Var(local_for_label(&reads.tag, l));
-                    acc = Some(match acc {
-                        None => t,
-                        Some(a) => Expr::And(Box::new(a), Box::new(t)),
-                    });
-                }
-                acc.unwrap_or(Expr::Bool(true))
+                // One test per label, and `n:A:B:…` names as many as the
+                // statement wrote: joined shallow (`Expr::join`).
+                let tests: Vec<Expr> = ls
+                    .iter()
+                    .map(|l| {
+                        reads.note_label(l);
+                        Expr::Var(local_for_label(&reads.tag, l))
+                    })
+                    .collect();
+                Expr::join(tests, Expr::And).unwrap_or(Expr::Bool(true))
             }
             _ => return None,
         },
@@ -1615,7 +2331,7 @@ fn rewrite(e: &Expr, var: &str, kind: Kind, reads: &mut Reads) -> Option<Expr> {
         // Fix 46: `id(var)` is the member's own id — a local the walk binds
         // from the id it is visiting, never a record read. `RETURN id(s)` /
         // `min(id(s))` over a label ran on the general path and decoded
-        // every record in full (20k NewsStory records, 4.5 s on the mirror
+        // every record in full (20k Brook records, 4.5 s on the mirror
         // for an id span).
         Expr::Call {
             name,
@@ -1801,6 +2517,30 @@ fn final_over(proj: &Projection, aliases: &[String]) -> Option<Final> {
     if proj.star || proj.distinct {
         return None;
     }
+    // A FINAL PROJECTION THAT AGGREGATES AGAIN IS A SECOND GROUPING, NOT A
+    // PROJECTION OF THE FIRST (ledger L-2244). `MATCH (c:L) WITH c.k AS k,
+    // count(*) AS n RETURN max(n)` reads only the WITH's columns, which is
+    // all this asked, so the lane took it and then evaluated `max(n)` once a
+    // group as a scalar: the statement was refused, "aggregate `max()` is
+    // not valid in a scalar context". Declined, it is the general path's,
+    // which groups twice.
+    if proj.items.iter().any(|it| crate::interp::contains_aggregate(&it.expr))
+        || proj.order.iter().any(|o| crate::interp::contains_aggregate(&o.expr))
+    {
+        return None;
+    }
+    // A SUBQUERY IN THE FINAL PROJECTION HAS NO HOOKS HERE (ledger L-2443).
+    // The final runs over the groups' rows with no graph, as the stage's
+    // breaker and `continuation_plan` do, and nothing rewrites it: `RETURN k,
+    // COUNT { (c)-[:STOWED_IN]->() }` after an aggregating WITH, whose `c`
+    // is a new variable there, and a COUNT over an alias alone were refused
+    // with "COUNT {} requires a graph context". Declined, as those two
+    // decline, it is the general path's.
+    if proj.items.iter().any(|it| contains_opaque(&it.expr))
+        || proj.order.iter().any(|o| contains_opaque(&o.expr))
+    {
+        return None;
+    }
     let mut items = Vec::with_capacity(proj.items.len());
     let mut columns = Vec::with_capacity(proj.items.len());
     for (i, it) in proj.items.iter().enumerate() {
@@ -1917,13 +2657,14 @@ fn recognise_source(match_clause: &Clause) -> Option<(String, Kind, Source, Opti
         }
         _ => return None,
     };
-    let mut full_where: Option<Expr> = where_.clone();
-    for c in conjuncts {
-        full_where = Some(match full_where {
-            None => c,
-            Some(w) => Expr::And(Box::new(c), Box::new(w)),
-        });
-    }
+    // The inline map's equalities — one per key, as many as the statement
+    // wrote — ahead of the WHERE, in the order they always were (the last
+    // key first), and joined shallow (`Expr::join`): prepended one at a time
+    // they were a level of tree per key.
+    let full_where: Option<Expr> = Expr::join(
+        conjuncts.into_iter().rev().chain(where_.clone()),
+        Expr::And,
+    );
     // Only the scanned variable may be read: any other name is unbound
     // here, and the general path refuses it by name.
     if let Some(w) = &full_where {
@@ -1946,11 +2687,33 @@ fn recognise_source(match_clause: &Clause) -> Option<(String, Kind, Source, Opti
     Some((var, kind, source, full_where))
 }
 
-/// Whether `e` reads no variable outside `allowed`.
+/// Whether `e` reads no variable outside `allowed`. Its free variables only:
+/// a subquery's names are not among them, so a caller declines a subquery
+/// that survives the rewrite (`contains_opaque`), and one the rewrite would
+/// lift from a variable out of scope (`subquery_names`).
 fn reads_only(e: &Expr, allowed: &[String]) -> bool {
     let mut free = Vec::new();
     free_vars_of(e, &mut free);
     free.iter().all(|v| allowed.contains(v))
+}
+
+/// Whether a subquery, pattern predicate or pattern comprehension in `e`
+/// names `var`, or one cannot be seen through. Where a `WITH` has dropped the
+/// scanned variable such a name is a new variable of the subquery, and
+/// `rewrite` would lift a pattern from it into a probe of the scanned node
+/// (ledger L-2443).
+fn subquery_names(e: &Expr, var: &str) -> bool {
+    let mut inner = Vec::new();
+    crate::interp::subquery_mentions(e, &mut inner).is_none() || inner.iter().any(|v| v == var)
+}
+
+/// Whether a fold's item holds a subquery the rewrite left in place, which
+/// the fold, evaluating with no graph, cannot answer.
+fn item_opaque(it: &Item) -> bool {
+    match it {
+        Item::Key(e) => contains_opaque(e),
+        Item::Agg(_, arg) => arg.as_ref().is_some_and(contains_opaque),
+    }
 }
 
 fn recognise(q: &SingleQuery) -> Option<Plan> {
@@ -2000,8 +2763,16 @@ fn recognise(q: &SingleQuery) -> Option<Plan> {
     {
         return None;
     }
-    let agg_proj = &star_distinct_counts(agg_proj, &var);
+    // no chain here: a member is one row
+    let agg_proj = &star_distinct_counts(agg_proj, &var, true);
     let (items, columns) = aggregating_items(agg_proj, &var, kind, &mut reads)?;
+    // A subquery the rewrite could not lift has no hooks in the fold either
+    // (ledger L-2443): a grouping key `COUNT { (d:Depot)<-[:STOWED_IN]-(c) }`,
+    // whose pattern starts from a name of its own, was refused with "COUNT {}
+    // requires a graph context".
+    if items.iter().any(item_opaque) {
+        return None;
+    }
     let order = order_over(agg_proj, &columns)?;
     let final_ = match final_proj {
         None => None,
@@ -2069,6 +2840,15 @@ fn order_and_page(
 /// rows (`order` = (column, desc)), so no key vector is built or cloned.
 /// A single Int or Str column takes the primitive path.
 fn sorted_indices_by_column(order: &[(usize, bool)], rows: &[Vec<Value>]) -> Vec<usize> {
+    if order.len() > 1 {
+        let typed: Option<Vec<(TypedKeys<'_>, bool)>> = order
+            .iter()
+            .map(|&(ix, desc)| typed_keys(rows.iter().map(|r| r.get(ix))).map(|t| (t, desc)))
+            .collect();
+        if let Some(typed) = typed {
+            return sorted_by_typed_keys(&typed, rows.len());
+        }
+    }
     if let [(ix, desc)] = order {
         let (ix, desc) = (*ix, *desc);
         if rows.iter().all(|r| matches!(r[ix], Value::Int(_))) {
@@ -2154,7 +2934,66 @@ fn order_and_page_by_column(
     Ok(rows)
 }
 
+/// One ORDER BY key over every row, where it is an integer in every row or
+/// a string in every row (ledger L-2323).
+enum TypedKeys<'a> {
+    Int(Vec<i64>),
+    Str(Vec<&'a str>),
+}
+
+/// `vals` as [`TypedKeys`], or `None` where any is missing or of another
+/// kind (a null, a float, a mix of the two kinds).
+fn typed_keys<'a>(vals: impl Iterator<Item = Option<&'a Value>>) -> Option<TypedKeys<'a>> {
+    let mut ints: Vec<i64> = Vec::new();
+    let mut strs: Vec<&'a str> = Vec::new();
+    for v in vals {
+        match v? {
+            Value::Int(n) if strs.is_empty() => ints.push(*n),
+            Value::Str(s) if ints.is_empty() => strs.push(s.as_str()),
+            _ => return None,
+        }
+    }
+    Some(if strs.is_empty() {
+        TypedKeys::Int(ints)
+    } else {
+        TypedKeys::Str(strs)
+    })
+}
+
+/// THE ORDER OF SEVERAL PRIMITIVE KEYS (ledger L-2323): the indices sorted
+/// by each key in turn, in its direction, ties broken by arrival, so the
+/// order is the stable sort's that `cmp_order_keys` gave. Two integers
+/// compare as `number_order` compares them and two strings as `lt3` does.
+fn sorted_by_typed_keys(keys: &[(TypedKeys<'_>, bool)], n: usize) -> Vec<usize> {
+    counted!("interp.columnar order sorted several primitive keys");
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_unstable_by(|&a, &b| {
+        for (k, desc) in keys {
+            let ord = match k {
+                TypedKeys::Int(v) => v[a].cmp(&v[b]),
+                TypedKeys::Str(v) => v[a].cmp(v[b]),
+            };
+            let ord = if *desc { ord.reverse() } else { ord };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.cmp(&b)
+    });
+    idx
+}
+
 fn sorted_indices(order: &[OrderItem], keys: &[Vec<Value>]) -> Vec<usize> {
+    if order.len() > 1 {
+        let typed: Option<Vec<(TypedKeys<'_>, bool)>> = order
+            .iter()
+            .enumerate()
+            .map(|(j, o)| typed_keys(keys.iter().map(|k| k.get(j))).map(|t| (t, o.desc)))
+            .collect();
+        if let Some(typed) = typed {
+            return sorted_by_typed_keys(&typed, keys.len());
+        }
+    }
     if order.len() == 1 {
         let desc = order[0].desc;
         if keys.iter().all(|k| matches!(k.as_slice(), [Value::Int(_)])) {
@@ -2200,18 +3039,14 @@ fn sorted_indices(order: &[OrderItem], keys: &[Vec<Value>]) -> Vec<usize> {
 /// binding of its locals — shared by the aggregate and projection scans.
 struct Walk {
     members: std::sync::Arc<Vec<u64>>,
-    rel_types: Vec<u32>,
+    rel_types: std::sync::Arc<Vec<u32>>,
     type_names: BTreeMap<u32, Value>,
-    /// NOT shared with the property-column cache, deliberately. Fix 122
-    /// tried: `keep_prop_column` takes `columns[j].clone()`, a second full
-    /// copy of every column of a whole-label read, and sharing an `Arc` with
-    /// the cache looks like a free removal of it. It is not. `Walk::bind`
-    /// MOVES each value out with `std::mem::replace(&mut col[*cur].1,
-    /// Value::Null)` rather than cloning it, so a shared column would be
-    /// hollowed out under the cache — and `Arc::make_mut` would only restore
-    /// the clone lazily, per column, while adding a per-value clone to every
-    /// bind. One column copy at keep time is the cheaper half of that trade.
-    columns: Vec<Vec<(u64, Value)>>,
+    /// Each a column the walk gathered and owns, or a view of the
+    /// property-column cache's column ([`WalkColumn`], ledger L-2407): one
+    /// label read whole through the cache, or a column this walk gathered
+    /// and the cache kept, is read through the cache's own `Arc`, and its
+    /// binds clone the values they bind; a column it owns has them moved out.
+    columns: Vec<WalkColumn>,
     cursors: Vec<usize>,
     /// Presence-only columns: (property, ids carrying it, cursor).
     presence: Vec<(String, Vec<u64>, usize)>,
@@ -2228,32 +3063,278 @@ struct Walk {
     /// computed in one pass over the type's adjacency table at load (fix
     /// 36c) — `None` for a probe that keeps the per-member walk.
     probe_hits: Vec<Option<Vec<bool>>>,
+    /// What its columns hold, charged to the statement's meter for as long
+    /// as the walk is held (ledger L-2056).
+    _held: crate::stmt_memory::Charge,
+    /// What its binds took out of the columns it owns, and gave back of the
+    /// charge for them (ledger L-2647).
+    taken: TakenBack,
+    /// What each of its value columns held as it was gathered from the store
+    /// over part of its one label, by the measure the walk charged it at
+    /// ([`column_bytes`]), aligned with the reads' properties (ledger
+    /// L-2636): what a walk in batches measures its label's columns by
+    /// ([`note_columns_measured`]). `None` for a column the cache served,
+    /// and for every column of a walk of a whole label or of several, or of
+    /// a statement no meter counts.
+    measured: ColumnsMeasured,
+}
+
+/// What a walk's binds took out of the columns it owns, on the heap, and
+/// gave back of its charge for them (ledger L-2647):
+/// [`Walk::give_back_taken`].
+#[derive(Default)]
+struct TakenBack {
+    /// Whether its binds give back what they let go: set by the aggregate
+    /// walk's fold, which keeps of a row only what its groups and its
+    /// aggregates are charged for as they keep it.
+    on: bool,
+    /// What the last bind took: in the scope it was bound into until the
+    /// next bind rebinds its locals.
+    last: u64,
+    /// What the binds before it took: let go.
+    let_go: u64,
+    /// Of what was let go, given back of the walk's charge.
+    given: u64,
+    /// What its owned columns held on the heap when it was made, by the
+    /// measure they were charged at: the most its binds can take.
+    #[cfg(debug_assertions)]
+    heap: u64,
+}
+
+impl TakenBack {
+    /// For a walk of `columns`, nothing taken.
+    fn over(columns: &[WalkColumn]) -> TakenBack {
+        #[cfg(not(debug_assertions))]
+        let _ = columns;
+        TakenBack {
+            #[cfg(debug_assertions)]
+            heap: columns
+                .iter()
+                .map(|c| match c {
+                    WalkColumn::Owned(v) => {
+                        v.iter().map(|(_, x)| crate::stmt_memory::owned_heap_bytes(x)).fold(0u64, u64::saturating_add)
+                    }
+                    WalkColumn::Shared { .. } => 0,
+                })
+                .fold(0u64, u64::saturating_add),
+            ..TakenBack::default()
+        }
+    }
+}
+
+/// Whether a fold of `items` charges all it keeps of a row (ledger L-2647),
+/// so that its walk may give back what its binds let go: no group key — its
+/// serialized copy in the group index is charged by nothing — and every
+/// aggregate one known to keep nothing of a value or to charge what it
+/// keeps as it keeps it: `count`, `sum`, `avg` and `collect`, DISTINCT or
+/// not, a DISTINCT's set charged by its keys' bytes. A `min` or a `max`
+/// keeps a value a group uncharged, which the column's charge stood for; it,
+/// and any aggregate not named, keeps the walk's charge whole, as when in
+/// doubt.
+fn fold_charges_what_it_keeps(items: &[Item]) -> bool {
+    items.iter().all(|it| match it {
+        Item::Key(_) => false,
+        Item::Agg(site, _) => matches!(site.name.as_str(), "count" | "sum" | "avg" | "collect"),
+    })
+}
+
+/// What a walk's charge holds back of what its binds let go (ledger
+/// L-2647): a mebibyte, the most a kept charge leaves untold
+/// ([`crate::stmt_memory::KeptCharge`]), so that a value's copy an aggregate
+/// keeps stands charged before its original's charge is given back.
+const TAKEN_HELD_BACK: u64 = crate::stmt_memory::CHARGE_STEP_BYTES;
+
+/// What a walk gives back at a time of what its binds let go: a quarter of
+/// a mebibyte, one move of its meter for every few values of a text column.
+const TAKEN_GIVEN_EVERY: u64 = crate::stmt_memory::CHARGE_STEP_BYTES / 4;
+
+/// What one of a walk's value columns holds: its entries at their layout,
+/// and what each value holds on the heap, a value it shares — with the
+/// property-column cache, say — at its share of its holders
+/// ([`crate::stmt_memory::owned_heap_bytes`]). A walk's presence columns
+/// hold 8 bytes an id beside them.
+fn column_bytes(col: &[(u64, Value)]) -> u64 {
+    let entry = std::mem::size_of::<(u64, Value)>() as u64;
+    // Each entry at what it holds of its own (ledger L-2094). The mean of the
+    // first 64 entries' heap times the column's length charged a column
+    // whose first entry was one wide value — a summary of megabytes — at that
+    // value over 64 for every entry: on a loaded server a statement that grew the
+    // process by 278 MB was refused for holding 11,687 MB. The walk built
+    // every entry it sizes here, and sizes each once, as it is pushed.
+    let heap = col.iter().map(|(_, v)| crate::stmt_memory::owned_heap_bytes(v)).sum::<u64>();
+    (col.len() as u64).saturating_mul(entry).saturating_add(heap)
 }
 
 /// One entry per probe of a walk's reads: the resolved far-end id set of
 /// a probe carrying an inline map, `None` for one without.
 type ProbeEnds = Vec<Option<std::sync::Arc<Vec<u64>>>>;
 
+/// What a walk gathered from the store of each of its reads' value columns,
+/// by the measure it charged them at ([`Walk::measured`], ledger L-2636).
+type ColumnsMeasured = Vec<Option<u64>>;
+
 /// The variable a probe's far-end map is filtered under (`(:Country {iso3:
 /// $a})` becomes `__probe_end.iso3 = $a` over `:Country`). Internal: no
 /// statement can name it.
 const PROBE_END_VAR: &str = "__probe_end";
 
-/// A cached column's entries within `[lo, hi)` — the population's id range —
-/// as an owned column the walk's cursor takes values from. A population that
-/// is a SUBSET of the label (a batch, a hop's ends) gets the entries of the
-/// non-members between its ids too, exactly as a span scan would; the bind
-/// cursor id-matches and never consults them.
-fn restrict_entries(col: &[(u64, Value)], lo: u64, hi: Option<u64>) -> Vec<(u64, Value)> {
-    let start = col.partition_point(|(id, _)| *id < lo);
-    let end = match hi {
-        Some(h) => col.partition_point(|(id, _)| *id < h),
-        None => col.len(),
-    };
-    col[start..end].to_vec()
+/// One of a walk's value columns, its entries ascending by id (ledger
+/// L-2407).
+///
+/// A walk read every column it took through the property-column cache as a
+/// copy of the cache's (`col[start..end].to_vec()`), charged that copy to
+/// its statement and judged it against the statement's share: memory the
+/// cache already held, charged a second time. On a loaded server a statement that
+/// reads a label of 1.23M members whole every minute held a copy of about
+/// 1,350 MB by its meter, and was refused whenever its share was under that,
+/// at boot and beside other statements. A column gathered from the store was
+/// copied once more as it was
+/// kept (fix 122), since a bind moved values out of the walk's column and
+/// the cache could not share it.
+///
+/// Every reader matches entries by id (a cursor advanced while the entry's
+/// id is below the member's, a binary search, a partition point), so a view
+/// whose range holds non-members between the population's ids reads as a
+/// column of the members alone would.
+pub(crate) enum WalkColumn {
+    /// Gathered by the walk, or copied for a population it was restricted
+    /// to: a bind moves each value out, the cursor never visiting an entry
+    /// twice. Charged to the statement.
+    Owned(Vec<(u64, Value)>),
+    /// The entries `lo..hi` of the cache's column, the very `Arc` the cache
+    /// holds: a bind clones the value it binds, and nothing is charged for
+    /// the entries, which the cache holds and the memory line counts.
+    Shared {
+        col: std::sync::Arc<Vec<(u64, Value)>>,
+        lo: usize,
+        hi: usize,
+    },
 }
 
-/// [`restrict_entries`] for a presence column (ids only).
+impl WalkColumn {
+    /// A view of the whole of `col`.
+    fn view(col: std::sync::Arc<Vec<(u64, Value)>>) -> WalkColumn {
+        let hi = col.len();
+        WalkColumn::Shared { col, lo: 0, hi }
+    }
+
+    /// A view of `col`'s entries within `[lo, hi)` of ids: the population's
+    /// id range. A population that is a SUBSET of the label gets the entries
+    /// of the non-members between its ids too, exactly as a span scan would;
+    /// the readers id-match and never consult them.
+    fn within(col: std::sync::Arc<Vec<(u64, Value)>>, lo: u64, hi: Option<u64>) -> WalkColumn {
+        let start = col.partition_point(|(id, _)| *id < lo);
+        let end = match hi {
+            Some(h) => col.partition_point(|(id, _)| *id < h),
+            None => col.len(),
+        };
+        WalkColumn::Shared {
+            col,
+            lo: start,
+            hi: end.max(start),
+        }
+    }
+
+    /// Its entries, ascending by id.
+    pub(crate) fn entries(&self) -> &[(u64, Value)] {
+        match self {
+            WalkColumn::Owned(v) => v,
+            WalkColumn::Shared { col, lo, hi } => &col[*lo..*hi],
+        }
+    }
+
+    /// The value of entry `at` of [`WalkColumn::entries`], for a bind: moved
+    /// out of a column the walk owns, whose cursor never visits it again;
+    /// cloned from a view, which the cache serves to every statement after.
+    fn take_or_clone(&mut self, at: usize) -> Value {
+        match self {
+            WalkColumn::Owned(v) => std::mem::replace(&mut v[at].1, Value::Null),
+            WalkColumn::Shared { col, lo, .. } => {
+                let v = col[*lo + at].1.clone();
+                #[cfg(test)]
+                view_bound_for_test(col);
+                v
+            }
+        }
+    }
+
+    /// What it holds that the walk charges its statement: a column it owns,
+    /// as [`column_bytes`] sizes it; none for a view, whose entries the cache
+    /// holds and charges to its own budget.
+    fn held_bytes(&self) -> u64 {
+        match self {
+            WalkColumn::Owned(v) => column_bytes(v),
+            WalkColumn::Shared { .. } => 0,
+        }
+    }
+
+    /// Restricted to the population `ids` (ascending): a column the walk owns
+    /// keeps its members' entries, moved ([`take_entries_to`]); a view narrows
+    /// to the ids' range, copying nothing, where that range holds no more
+    /// than [`WHOLE_LABEL_SHARE`] entries a member, and is otherwise copied to
+    /// its members' entries ([`restrict_entries_to`]). Whether it now holds a
+    /// copy its walk has not charged.
+    fn restrict_to(&mut self, ids: &[u64]) -> bool {
+        match self {
+            WalkColumn::Owned(v) => {
+                let kept = take_entries_to(v, ids);
+                *v = kept;
+                false
+            }
+            WalkColumn::Shared { col, lo, hi } => {
+                let entries = &col[*lo..*hi];
+                let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
+                    *hi = *lo;
+                    return false;
+                };
+                let start = entries.partition_point(|(id, _)| *id < first);
+                let end = entries.partition_point(|(id, _)| *id <= last).max(start);
+                if end - start <= ids.len().saturating_mul(WHOLE_LABEL_SHARE as usize) {
+                    *hi = *lo + end;
+                    *lo += start;
+                    return false;
+                }
+                let copied = restrict_entries_to(entries, ids);
+                *self = WalkColumn::Owned(copied);
+                true
+            }
+        }
+    }
+
+    /// The column as one `Arc` of its entries: a view of the whole of the
+    /// cache's column is that column; anything else is put in one.
+    fn into_arc(self) -> std::sync::Arc<Vec<(u64, Value)>> {
+        match self {
+            WalkColumn::Owned(v) => std::sync::Arc::new(v),
+            WalkColumn::Shared { col, lo, hi } if lo == 0 && hi == col.len() => col,
+            WalkColumn::Shared { col, lo, hi } => std::sync::Arc::new(col[lo..hi].to_vec()),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's look at a walk binding from a view (ledger L-2407): run once,
+    /// on the binding thread, just after the first value a walk binds from a
+    /// view is cloned, and told the column the view is of. Taken as it runs.
+    pub(crate) static VIEW_BIND_HOOK: std::cell::RefCell<Option<ViewBindHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// See [`VIEW_BIND_HOOK`].
+#[cfg(test)]
+pub(crate) type ViewBindHook = Box<dyn FnOnce(&std::sync::Arc<Vec<(u64, Value)>>)>;
+
+/// Run [`VIEW_BIND_HOOK`], if one is set.
+#[cfg(test)]
+fn view_bound_for_test(col: &std::sync::Arc<Vec<(u64, Value)>>) {
+    if let Some(hook) = VIEW_BIND_HOOK.with(|h| h.borrow_mut().take()) {
+        hook(col);
+    }
+}
+
+/// A cached presence column's ids within `[lo, hi)`, the population's id
+/// range, copied: [`WalkColumn::within`]'s range for a presence column.
 fn restrict_ids(ids: &[u64], lo: u64, hi: Option<u64>) -> Vec<u64> {
     let start = ids.partition_point(|id| *id < lo);
     let end = match hi {
@@ -2265,9 +3346,9 @@ fn restrict_ids(ids: &[u64], lo: u64, hi: Option<u64>) -> Vec<u64> {
 
 /// A cached column restricted to a POPULATION (`ids`, ascending): only the
 /// population's entries are cloned, by one merge over the two sorted
-/// sequences. [`restrict_entries`] restricts to the population's id RANGE,
-/// which for a walk over a seek's ids — a few thousand drawn from across a
-/// label's whole span — cloned the entire column: `g.eventId STARTS WITH
+/// sequences. A copy of the population's id RANGE, for a walk over a seek's
+/// ids — a few thousand drawn from across a label's whole span — cloned the
+/// entire column: `g.eventId STARTS WITH
 /// 'edgar-8k-'` sought 3.9k of 44k events and then cloned 44k strings per
 /// property to bind 3.9k (7 ms against Neo4j's 1.4 for the plain count).
 /// The bind cursor id-matches, so a column holding only the members is
@@ -2370,7 +3451,7 @@ fn resolve_probe_ends(
     for p in &reads.probes {
         let Some(Expr::Map(entries)) = &p.end_filter else {
             // Fix 36b: a LABELLED far end with no map — `NOT EXISTS {
-            // (n)-[:MENTIONS_INTEREST]->(:Interest) }` — resolves its
+            // (n)-[:GROWS_NEAR]->(:Cobble) }` — resolves its
             // label membership ONCE for the walk and probes it as a set;
             // `adjacency_probe_labeled` looked the membership snapshot up
             // per member (38k snapshot lookups for an 18k-row anti-join on
@@ -2397,21 +3478,22 @@ fn resolve_probe_ends(
                     Box::new(v.clone()),
                 )
             })
-            .reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))
-            .expect("probe_shape refuses an empty map");
+            .collect::<Vec<_>>();
+        // One equality per key of the far end's map, joined shallow.
+        let pred = Expr::join(pred, Expr::And).expect("probe_shape refuses an empty map");
         // SEEK the far end first when one of the map's keys has a declared
         // index on its label (`columnar_seek_ids` — the one seek rule): the
         // filter then runs over the probe's candidates rather than the whole
-        // far-end label. Without it a far end of 13k `:EmailAsk` was walked
+        // far-end label. Without it a far end of 13k `:Saffron` was walked
         // for every statement that named one (15 ms for a 10-row count).
         // An unscoped probe's ids may carry the key under another label, so
         // they are kept to the label's members first; the filter re-checks
         // the whole map per candidate either way.
         let empty_vars = VarMap::new();
-        let scope = Scope::over(params, &empty_vars, graph.wall_ms(), graph.zone_provider());
-        let seeks: Vec<(String, Vec<Expr>)> = entries
+        let scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
+        let seeks: Vec<(String, crate::interp::SeekValues)> = entries
             .iter()
-            .map(|(k, v)| (k.clone(), vec![v.clone()]))
+            .map(|(k, v)| (k.clone(), crate::interp::SeekValues::Each(vec![v.clone()])))
             .collect();
         let cands = SeekCandidates {
             seeks: &seeks,
@@ -2420,7 +3502,7 @@ fn resolve_probe_ends(
             texts: &[],
         };
         let over = match columnar_seek_ids(graph, &p.labels, &cands, SeekUse::PerId, &scope)? {
-            Some(ids) => {
+            Some((ids, _)) => {
                 let members = graph.members_all(&p.labels).map_err(RunError::Graph)?;
                 counted!("interp.columnar probe sought its far end");
                 Some(std::sync::Arc::new(
@@ -2443,8 +3525,8 @@ fn resolve_probe_ends(
 /// than the population: the ends of a hop are a few thousand ids drawn
 /// from a label whose every row carries the property, so the right bound
 /// is the END LABEL's rows, not the distinct ends. Measured on the
-/// production port: the hop scan declined `(s:Company)-[r:SUPPLIES]->
-/// (cus:Company) … s.primaryCountry …` silently for exactly this reason,
+/// production port: the hop scan declined `(s:Company)-[r:GRAFTS_ONTO]->
+/// (cus:Company) … s.chestnutSwell …` silently for exactly this reason,
 /// and its target statement did not move.
 fn load_walk_budgeted(
     graph: &Graph,
@@ -2464,7 +3546,7 @@ fn load_walk_budgeted(
     // read is never kept (the cache holds whole-label columns only), so a
     // listing over most of a label re-read its columns on every statement:
     // the email classification listing projected eight properties over 18k
-    // of the 38k UserDataNode emails and gathered 18k records per run
+    // of the 38k Alder emails and gathered 18k records per run
     // (1,005 ms against Neo4j's 207), and the next run did it again. The
     // whole-label read costs what the population read costs — the same
     // span when the ids spread over the label, else a gather of the label
@@ -2484,33 +3566,75 @@ fn load_walk_budgeted(
         {
             let label = labels[0].as_str();
             let total = graph.count_label_nodes(label);
-            let uncached = reads.props.iter().any(|p| {
-                !matches!(
-                    graph.prop_column(label, p, false),
-                    Some(PropColumn::Values(_))
-                )
-            }) || reads.presence_only().iter().any(|p| {
-                !matches!(
-                    graph.prop_column(label, p, true),
-                    Some(PropColumn::Presence(_))
-                )
-            });
+            // A column whose fold this part of the label declined is not read
+            // whole either: it may not copy the column, and the population is
+            // read as it was supplied (ledger L-2626).
+            let mut declined = false;
+            let mut uncached_one = |p: &String, presence: bool| {
+                match graph.prop_column_served(label, p, presence, crate::ColumnReader::Part) {
+                    Ok(PropColumn::Values(_)) => presence,
+                    Ok(PropColumn::Presence(_)) => !presence,
+                    Err(crate::NotServed::Declined) => {
+                        declined = true;
+                        true
+                    }
+                    Err(crate::NotServed::Walk) => true,
+                }
+            };
+            let uncached = reads.props.iter().any(|p| uncached_one(p, false))
+                || reads.presence_only().iter().any(|p| uncached_one(p, true));
+            // Not where the label's columns are past the statement's room by
+            // their estimate, nor where a whole walk of the label gave up at
+            // its share earlier in the statement (ledger L-2636): a walk in
+            // batches tried it once a batch, each reading to the share for
+            // nothing before it read its own members. The population read
+            // it takes instead holds no more than the whole read would.
             if uncached
+                && !declined
+                && !crate::build_budget::reclaim_active()
                 && total <= graph.whole_label_read_max()
                 && (over_ids.len() as u64).saturating_mul(WHOLE_LABEL_SHARE) >= total
+                && !crate::stmt_memory::walk_gave_up(labels)
+                && walk_past_room(graph, source, reads, usize::try_from(total).unwrap_or(usize::MAX)).is_none()
             {
-                if let Some(mut walk) =
-                    load_walk_budgeted(graph, source, reads, None, None, params)?
-                {
+                // Read whole only to keep the columns: past its statement's
+                // share it gives up there and the population is read as it
+                // was supplied (ledger L-2404), as a column read past its
+                // share declines to its per-member read. A seek that found an
+                // eighth of a label of large texts read every text of the
+                // label, and its statement was refused by its share.
+                let (whole, given_up) = crate::stmt_memory::give_up_at_share(|| {
+                    load_walk_budgeted(graph, source, reads, None, None, params)
+                });
+                let whole = match crate::stmt_memory::finished_or_gave_up(whole, given_up.is_some())? {
+                    Some(whole) => whole,
+                    None => {
+                        counted!(
+                            "interp.columnar whole-label read for a population gave up at its share: the population was read"
+                        );
+                        crate::stmt_memory::READS_GIVEN_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let over = Some(std::sync::Arc::clone(over_ids));
+                        return load_walk_exact(graph, source, reads, over, budget_rows, probe_ends);
+                    }
+                };
+                if let Some(mut walk) = whole {
                     counted!("interp.columnar population read its label whole to keep the columns");
+                    let mut copied = false;
                     for col in walk.columns.iter_mut() {
-                        *col = take_entries_to(col, over_ids);
+                        copied |= col.restrict_to(over_ids);
                     }
                     walk.cursors = vec![0; walk.columns.len()];
                     for (_, ids, cur) in walk.presence.iter_mut() {
                         *ids = restrict_ids_to(ids, over_ids);
                         *cur = 0;
                     }
+                    // A view copied to its members' entries is charged as a
+                    // column the walk gathered is.
+                    if copied && walk._held.counting() {
+                        let bytes = walk_bytes(&walk);
+                        walk._held.set(bytes)?;
+                    }
+                    walk.taken = TakenBack::over(&walk.columns);
                     for (_, _, cur) in walk.label_members.iter_mut() {
                         *cur = 0;
                     }
@@ -2521,16 +3645,165 @@ fn load_walk_budgeted(
             }
         }
     }
+    load_walk_exact(graph, source, reads, over, budget_rows, probe_ends)
+}
+
+/// Who a walk reads its label's cached columns as (ledger L-2626): the
+/// whole label, or part of it where it walks a population (`over`).
+fn walk_reader(over: &Option<std::sync::Arc<Vec<u64>>>) -> crate::ColumnReader {
+    if over.is_some() {
+        crate::ColumnReader::Part
+    } else {
+        crate::ColumnReader::Whole
+    }
+}
+
+/// [`load_walk_budgeted`] over exactly the population supplied: never
+/// widened to its label whole (fix 78), so a window of a streamed filter
+/// ([`stream_capped_filter`]) holds that window's columns and no more.
+///
+/// Where gathers take turns ([`Graph::set_gathers_in_turn`], off by default), a
+/// walk of a whole label whose columns the cache holds nothing of gathers them
+/// in its turn (ledger L-2708, `gather_gate`): one gather a column, and what
+/// the gathers in flight hold together bounded. It asks before its first read, so
+/// one that waited for another's gather reads the column that one kept.
+fn load_walk_exact(
+    graph: &Graph,
+    source: &Source,
+    reads: &Reads,
+    over: Option<std::sync::Arc<Vec<u64>>>,
+    budget_rows: Option<usize>,
+    probe_ends: ProbeEnds,
+) -> Result<Option<Walk>, RunError> {
+    let label = match source {
+        Source::Nodes { labels, any_of }
+            if graph.gathers_in_turn()
+                && over.is_none()
+                && any_of.is_empty()
+                && labels.len() == 1
+                && !crate::gather_gate::holds()
+                && !graph.in_txn_with_writes()
+                && graph.count_label_nodes(&labels[0]) >= GATHERS_IN_TURN_FROM =>
+        {
+            labels[0].as_str()
+        }
+        _ => return load_walk_read(graph, source, reads, over, budget_rows, probe_ends),
+    };
+    let presence = reads.presence_only();
+    // Not in a transaction, whose snapshot would age as it waits: it gathers for
+    // itself, within the bound.
+    let mut wait = !graph.in_txn();
+    let mut warm = crate::gather_gate::WarmWait::default();
+    let turn = loop {
+        let cold = graph.cold_columns(label, &reads.props, &presence);
+        if cold.is_empty() {
+            break None;
+        }
+        let peak = gather_peak(graph, source, reads, label);
+        // On a clock of its own: a statement waited half a minute for its turn, and
+        // its slow line named nothing (ledger L-2710).
+        let waited = crate::spent::spending(crate::SpentOn::GatherTurn);
+        let asked = graph.ask_to_gather(&cold, peak, wait, &mut warm);
+        if matches!(asked, crate::gather_gate::Asked::Stopped) {
+            waited.was(crate::SpentOn::GatherTurnNotHad);
+        } else {
+            drop(waited);
+        }
+        match asked {
+            crate::gather_gate::Asked::Turn(turn) => {
+                // Looked at again in its turn: another's gather may have ended
+                // and kept them since the look above.
+                let cold = graph.cold_columns(label, &reads.props, &presence);
+                break (!cold.is_empty()).then_some((turn, cold, peak));
+            }
+            crate::gather_gate::Asked::Look { its } => wait = !its,
+            crate::gather_gate::Asked::Stopped => return Err(RunError::Cancelled),
+        }
+    };
+    let walked = load_walk_read(graph, source, reads, over, budget_rows, probe_ends);
+    if let Some((turn, gathered, peak)) = &turn {
+        let mut held = turn.gathered();
+        if let Ok(Some(walk)) = &walked {
+            let cold = graph.cold_columns(label, &reads.props, &presence);
+            let unkept: Vec<crate::gather_gate::ColumnKey> =
+                gathered.iter().filter(|k| cold.contains(k)).copied().collect();
+            turn.ended_without(&unkept);
+            // Kept, or the walk's own still: a column a scan read is in no run.
+            let own = walk.columns.iter().fold(0u64, |a, c| a.saturating_add(c.held_bytes()));
+            held = held.max(graph.cached_columns_bytes(gathered).saturating_add(own));
+        }
+        crate::gather_gate::note_held(label, held.saturating_add(gather_joined(graph, reads, label)), *peak, graph.wall_ms());
+    }
+    walked
+}
+
+/// The members from which a label's cold columns are gathered in turn: those a
+/// gather splits across the executor.
+const GATHERS_IN_TURN_FROM: u64 = 1_024;
+
+/// What the gather of `reads`' columns over all of `label` holds at its peak, by
+/// its estimate: each value once, and each entry twice, in its run's part and in
+/// the column the parts are joined into.
+fn gather_peak(graph: &Graph, source: &Source, reads: &Reads, label: &str) -> u64 {
+    let members = graph.count_label_nodes(label);
+    if crate::interp::MEMORY_MAX_MB.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return 0; // nothing bounds it, and an estimate samples the label
+    }
+    gathering_estimate(graph, source, reads, usize::try_from(members).unwrap_or(usize::MAX))
+        .unwrap_or(0)
+        .saturating_add(gather_joined(graph, reads, label))
+}
+
+/// Of that, the entries of the columns the parts are joined into.
+fn gather_joined(graph: &Graph, reads: &Reads, label: &str) -> u64 {
+    let columns = (reads.props.len() + reads.presence_only().len()) as u64;
+    let entry = std::mem::size_of::<(u64, Value)>() as u64;
+    graph.count_label_nodes(label).saturating_mul(columns).saturating_mul(entry)
+}
+
+/// [`load_walk_exact`] once it may read.
+fn load_walk_read(
+    graph: &Graph,
+    source: &Source,
+    reads: &Reads,
+    over: Option<std::sync::Arc<Vec<u64>>>,
+    budget_rows: Option<usize>,
+    probe_ends: ProbeEnds,
+) -> Result<Option<Walk>, RunError> {
     // Every column read is bounded to the label's id span and budgeted at
     // `factor × |members|` entries: a property the whole graph carries is
     // a 1.79M-entry column however small the label, and nine production
     // statements went from ~0 ms to 0.4–3.2 s reading it. Past the budget
     // the scan DECLINES and the general path's per-id projection answers.
-    let (members, rel_types, family): (std::sync::Arc<Vec<u64>>, Vec<u32>, ColumnFamily) =
+    // A WHOLE-LABEL WALK NOTES THE COLUMNS IT IS ABOUT TO GATHER (ledger
+    // L-2305), before its first read, the label's members among them: a
+    // commit that lands while they are read then carries them past itself
+    // as it carries a kept column, and they are kept in step with it. They
+    // were kept a step behind it, and the next read walked the label again.
+    let noting =
+        matches!(source, Source::Nodes { labels, any_of } if over.is_none() && labels.len() == 1 && any_of.is_empty());
+    let gather = match source {
+        Source::Nodes { labels, .. } if noting => {
+            graph.begin_column_gather(&labels[0], &reads.props, &reads.presence_only())
+        }
+        _ => None,
+    };
+    // THE STAMP BEFORE THE MEMBERS (ledger L-2354), where no note gives one:
+    // the re-stamp or the fold off, or a population that is not one label
+    // whole. Read after the members, a commit that landed between the two
+    // was counted in the stamp and missing from the members: the column was
+    // kept current at the stamp without that commit's node, and the
+    // committer's very next statement, served from it, did not find the node
+    // it had just written (precision_locking_churn's acked DELETE that
+    // deleted nothing, about one run in a hundred). Read first, a commit
+    // landing during the walk moves the vintage past the stamp, and the next
+    // read retires the column.
+    let unnoted = if gather.is_none() { graph.column_stamp() } else { None };
+    let (members, rel_types, family): (std::sync::Arc<Vec<u64>>, std::sync::Arc<Vec<u32>>, ColumnFamily) =
         match source {
             Source::Nodes { .. } if over.is_some() => (
                 over.clone().expect("checked"),
-                Vec::new(),
+                std::sync::Arc::new(Vec::new()),
                 ColumnFamily::Nodes,
             ),
             Source::Nodes { any_of, .. } if !any_of.is_empty() => (
@@ -2538,7 +3811,7 @@ fn load_walk_budgeted(
                     .members_any(any_of)
                     .map_err(RunError::Graph)?
                     .to_arc_vec(),
-                Vec::new(),
+                std::sync::Arc::new(Vec::new()),
                 ColumnFamily::Nodes,
             ),
             Source::Nodes { labels, .. } => (
@@ -2546,7 +3819,7 @@ fn load_walk_budgeted(
                     .members_all(labels)
                     .map_err(RunError::Graph)?
                     .to_arc_vec(),
-                Vec::new(),
+                std::sync::Arc::new(Vec::new()),
                 ColumnFamily::Nodes,
             ),
             Source::Rels { types } => match graph.rel_members(types).map_err(RunError::Graph)? {
@@ -2560,6 +3833,15 @@ fn load_walk_budgeted(
                 }
             },
         };
+    // A commit landing here, after the members were read and before the
+    // first column read, is the window the stamp must cover (ledger L-2305,
+    // L-2354): where a test lands one.
+    if noting {
+        graph.fire_column_gather_hook(false);
+    }
+    // From here the statement reads columns: what of its time that takes
+    // (ledger L-2710).
+    let _spent = crate::spent::spending(crate::SpentOn::Columns);
     let (lo, hi) = match (members.first(), members.last()) {
         (Some(&a), Some(&b)) => (a, Some(b.saturating_add(1))),
         _ => (0, Some(0)),
@@ -2571,7 +3853,7 @@ fn load_walk_budgeted(
     // a store whose ids are dense (the paged production mirror — every label
     // interleaved over ~5M ids) a span of more than `budget` rows can only
     // decline, and it declined AFTER visiting `factor × |members|` rows per
-    // column: the 143-member ManagedRepo list walked ~4.6k rows twice on
+    // column: the 143-member Elm list walked ~4.6k rows twice on
     // every call before gathering the 143 records it wanted, and that walk
     // was the whole 2.2-vs-1.1 ms gap against Neo4j. The span is known from
     // the member ids; when it is more than eight budgets wide the walk is
@@ -2583,10 +3865,16 @@ fn load_walk_budgeted(
     // population reads a column the last walk over that label assembled,
     // restricted to this population's id range, instead of assembling it
     // again by a point read per member; a walk over the WHOLE label keeps
-    // what it assembled. The stamp is read before any read so that a commit
-    // during the gather retires the column rather than being missed.
-    let stamp = graph.column_stamp();
-    // A MULTI-LABEL source (`(r:Repo:ManagedRepo)`) reads through its
+    // what it assembled. The stamp is read before any read, the members' too,
+    // so that a commit during the gather retires the column rather than
+    // being missed.
+    let stamp = match &gather {
+        // Noted before the members were read: the notes' stamp is the
+        // columns'.
+        Some(g) => g.stamp(),
+        None => unnoted,
+    };
+    // A MULTI-LABEL source (`(r:Cinder:Elm)`) reads through its
     // SMALLEST label's cache entry, restricted to the intersection: the
     // cache is keyed per label, and every member of the intersection is a
     // member of each of its labels, so the smallest label's whole column
@@ -2602,10 +3890,7 @@ fn load_walk_budgeted(
             (Some(labels[0].as_str()), false)
         }
         Source::Nodes { labels, any_of } if labels.len() > 1 && any_of.is_empty() => {
-            let smallest = labels
-                .iter()
-                .min_by_key(|l| graph.count_label_nodes(l))
-                .map(String::as_str);
+            let smallest = cache_label_of(graph, labels).map(String::as_str);
             if smallest.is_some() {
                 counted!("interp.columnar multi-label column read through its smallest label");
             }
@@ -2617,6 +3902,18 @@ fn load_walk_budgeted(
         && over.is_none()
         && (!multi_label
             || cache_label.is_some_and(|l| graph.count_label_nodes(l) == members.len() as u64));
+    // A COLUMN THE WARM IS GATHERING NOW (ledger L-2657), for a walk that did
+    // not wait for its turn (ledger L-2708): the walk declines, and its
+    // statement reads the rows, not gathering the column a second time beside
+    // the warm. Not one that waited for the warm long enough and has a turn of
+    // its own: one statement gathers it then, and the others wait for that one.
+    if whole_label
+        && !crate::gather_gate::beside_the_warm()
+        && cache_label.is_some_and(|l| graph.warm_is_gathering(l, &reads.props, &reads.presence))
+    {
+        counted!("interp.columnar walk declined: the warm is gathering its column");
+        return Ok(None);
+    }
     // Fix 106: a walk that is NOT kept — an unlabelled population, or a
     // labelled one read over a supplied subset — is skipped as soon as the
     // span is wider than the budget: the walk visits every row of the span
@@ -2627,23 +3924,50 @@ fn load_walk_budgeted(
     // labelled spelling's 139). A whole-label walk keeps the eight-budget
     // rule: served, it is KEPT as the label's column for every later read.
     let sparse_label = span > budget.saturating_mul(if whole_label { 8 } else { 1 });
-    let mut columns: Vec<Vec<(u64, Value)>> = Vec::with_capacity(reads.props.len());
+    let mut columns: Vec<WalkColumn> = Vec::with_capacity(reads.props.len());
     let mut declined: Vec<usize> = Vec::new();
     let mut from_cache: Vec<bool> = vec![false; reads.props.len()];
+    // WHAT THE COLUMNS READ SO FAR HOLD, on the statement's meter as each is
+    // pushed (the post-RC 3o review): each column read charged only its own
+    // column, and gave that back as it returned, so the next read's look saw a
+    // meter holding none of the columns before it, and the walk held about as
+    // many shares as it read columns before its one charge refused it: the
+    // `Bramble` sweep's shape, two text columns each under its
+    // share. Held from the first column, the next read declines to its
+    // per-member gather once the columns before it and its own pass the
+    // share, and the gather is refused past it.
+    let mut held = crate::stmt_memory::Charge::new();
+    let counting = held.counting();
+    let mut col_bytes: Vec<u64> = Vec::with_capacity(reads.props.len());
+    // A view of the cache's column charges nothing ([`WalkColumn::held_bytes`]).
+    let charge_columns =
+        |held: &mut crate::stmt_memory::Charge, col_bytes: &mut Vec<u64>, col: Option<&WalkColumn>| {
+            if !counting {
+                return Ok(());
+            }
+            col_bytes.push(col.map_or(0, WalkColumn::held_bytes));
+            held.set(col_bytes.iter().fold(0u64, |a, b| a.saturating_add(*b)))
+                .inspect_err(crate::stmt_memory::note_gather_refused)
+        };
     for (j, p) in reads.props.iter().enumerate() {
         if let Some(label) = cache_label {
-            if let Some(PropColumn::Values(col)) = graph.prop_column(label, p, false) {
+            if let Some(PropColumn::Values(col)) = graph.prop_column_for(label, p, false, walk_reader(&over)) {
                 counted!("interp.columnar column read served from the property-column cache");
                 // A supplied population (a seek's ids, a batch) takes ONLY
-                // its members' entries; the whole label takes the column.
+                // its members' entries; the whole label takes a view of the
+                // column, copying none (ledger L-2407).
                 columns.push(match &over {
                     Some(o) => {
                         counted!("interp.columnar cached column restricted to the population");
-                        restrict_entries_to(&col, o)
+                        WalkColumn::Owned(restrict_entries_to(&col, o))
                     }
-                    None if multi_label => restrict_entries_to(&col, members.as_slice()),
-                    None => restrict_entries(&col, lo, hi),
+                    None if multi_label => WalkColumn::Owned(restrict_entries_to(&col, members.as_slice())),
+                    None => {
+                        counted!("graph.a walk bound a view of a cached column");
+                        WalkColumn::within(col, lo, hi)
+                    }
                 });
+                charge_columns(&mut held, &mut col_bytes, columns.last())?;
                 from_cache[j] = true;
                 continue;
             }
@@ -2657,7 +3981,8 @@ fn load_walk_budgeted(
                 );
             }
             declined.push(j);
-            columns.push(Vec::new());
+            columns.push(WalkColumn::Owned(Vec::new()));
+            charge_columns(&mut held, &mut col_bytes, columns.last())?;
             continue;
         }
         // The range scan over `[lo, hi)` DECLINES (Ok(None)) when the population
@@ -2674,36 +3999,89 @@ fn load_walk_budgeted(
         // cursor (`col[cur].0 < id` advance) and `bind_random`'s binary search
         // id-MATCH, so the missing non-members are never consulted and absent
         // members bind `Null` on both paths. Mirrors `load_family_columns`.
+        // A read refused past its statement's share answers as that
+        // refusal (`RunError::StatementMemory`), not as a graph error.
         match graph
             .column_entries_bounded_in(family, p, lo, hi, budget)
-            .map_err(RunError::Graph)?
+            .map_err(RunError::from)?
         {
-            Some(c) => columns.push(c),
+            Some(c) => columns.push(WalkColumn::Owned(c)),
             None => {
                 declined.push(j);
-                columns.push(Vec::new());
+                columns.push(WalkColumn::Owned(Vec::new()));
             }
         }
+        charge_columns(&mut held, &mut col_bytes, columns.last())?;
     }
     if !declined.is_empty() {
         let names: Vec<String> = declined.iter().map(|&j| reads.props[j].clone()).collect();
         let gathered = graph
             .column_entries_gather_many(family, &names, members.as_slice())
-            .map_err(RunError::Graph)?;
+            .map_err(RunError::from)?;
         for (j, col) in declined.into_iter().zip(gathered) {
-            columns[j] = col;
+            columns[j] = WalkColumn::Owned(col);
+            if counting {
+                col_bytes[j] = columns[j].held_bytes();
+            }
         }
     }
+    let mut measured: ColumnsMeasured = vec![None; reads.props.len()];
     if whole_label {
         if let Some(label) = cache_label {
+            if noting && from_cache.iter().any(|served| !served) {
+                graph.fire_column_gather_hook(true);
+            }
             for (j, p) in reads.props.iter().enumerate() {
-                if !from_cache[j] {
-                    graph.keep_prop_column(
-                        label,
-                        p,
-                        stamp,
-                        PropColumn::Values(std::sync::Arc::new(columns[j].clone())),
-                    );
+                if from_cache[j] {
+                    continue;
+                }
+                // KEPT AS ITS OWN `Arc`, AND READ THROUGH IT (ledger L-2407).
+                // The column was copied as it was kept (fix 122), since a bind
+                // moved values out of it: a second full copy of every column a
+                // whole-label read gathered. It is put in an `Arc` once, the
+                // cache files that `Arc`, and the walk binds from a view of it,
+                // cloning what it binds; its charge for the column is given
+                // back, the cache holding it now. A keep declined (a refused
+                // view, over budget, a commit publishing) leaves it the walk's,
+                // charged.
+                let mut gathered = match &mut columns[j] {
+                    WalkColumn::Owned(v) => std::mem::take(v),
+                    WalkColumn::Shared { .. } => continue,
+                };
+                // Its room given before the cache shares it (ledger L-2626).
+                crate::give_room(&mut gathered);
+                let col = std::sync::Arc::new(gathered);
+                let kept = graph.keep_prop_column_gathered(
+                    label,
+                    p,
+                    stamp,
+                    PropColumn::Values(std::sync::Arc::clone(&col)),
+                    gather.as_ref(),
+                );
+                if kept {
+                    counted!("graph.a walk bound a view of a cached column");
+                    columns[j] = WalkColumn::view(col);
+                    if counting {
+                        col_bytes[j] = columns[j].held_bytes();
+                    }
+                } else {
+                    // The keep dropped its handle: nothing is copied here.
+                    columns[j] = WalkColumn::Owned(std::sync::Arc::unwrap_or_clone(col));
+                }
+            }
+        }
+    } else if cache_label.is_some() {
+        // Gathered over a subset of the label, never offered to the cache:
+        // the next statement reads them again (ledger L-2580). Its bytes are
+        // the ones its charge summed above, not summed again: a statement
+        // that is charged for nothing counts the column and no bytes.
+        for (j, served) in from_cache.iter().enumerate() {
+            if !served {
+                let bytes = col_bytes.get(j).copied().unwrap_or(0);
+                crate::counters::note_prop_column_not_kept(crate::counters::NOT_KEPT_SUBSET, bytes);
+                // Gathered over part of one label: measured (ledger L-2636).
+                if counting && over.is_some() && !multi_label {
+                    measured[j] = Some(bytes);
                 }
             }
         }
@@ -2711,7 +4089,7 @@ fn load_walk_budgeted(
     let mut presence: Vec<(String, Vec<u64>, usize)> = Vec::new();
     for p in reads.presence_only() {
         if let Some(label) = cache_label {
-            if let Some(PropColumn::Presence(ids)) = graph.prop_column(label, &p, true) {
+            if let Some(PropColumn::Presence(ids)) = graph.prop_column_for(label, &p, true, walk_reader(&over)) {
                 counted!("interp.columnar column read served from the property-column cache");
                 let kept = match &over {
                     Some(o) => {
@@ -2732,7 +4110,7 @@ fn load_walk_budgeted(
         // the two are byte-identical in what they answer AND in what they
         // refuse. Before it existed a declined presence scan took the whole
         // stage to the general path, which materialised every member in
-        // full: the production NewsArticle enrichment count grew the
+        // full: the production Basin enrichment count grew the
         // resident set by 6.75 GB per execution for a `count(a)`.
         let ids: Vec<u64> = if sparse_label {
             if whole_label {
@@ -2764,11 +4142,15 @@ fn load_walk_budgeted(
         };
         if whole_label {
             if let Some(label) = cache_label {
-                graph.keep_prop_column(
+                if noting {
+                    graph.fire_column_gather_hook(true);
+                }
+                graph.keep_prop_column_gathered(
                     label,
                     &p,
                     stamp,
-                    PropColumn::Presence(std::sync::Arc::new(ids.clone())),
+                    PropColumn::Presence(std::sync::Arc::new(crate::with_room(&ids))),
+                    gather.as_ref(),
                 );
             }
         }
@@ -2778,7 +4160,7 @@ fn load_walk_budgeted(
     // snapshot — a cursor over its sorted ids beside the population — as
     // the population's own `any_of` labels always were. The rest used to
     // read the LABEL-SET column over the population's id span: the mirror's
-    // ids interleave labels, so `(a:WebSource OR a:EmailSource)` over 55
+    // ids interleave labels, so `(a:Damson OR a:EmailSource)` over 55
     // KnowledgeArticles walked millions of ids per statement and was
     // budget-bound (2.1–3.1 ms against Neo4j's 0.7 for the count).
     let mut label_members: Vec<(String, std::sync::Arc<Vec<u64>>, usize)> = Vec::new();
@@ -2798,7 +4180,7 @@ fn load_walk_budgeted(
     // `type(r)` per relationship: token → name, resolved once per token.
     let mut type_names: BTreeMap<u32, Value> = BTreeMap::new();
     if reads.type_read {
-        for t in &rel_types {
+        for t in rel_types.iter() {
             if !type_names.contains_key(t) {
                 let name = graph.type_name(*t).map_err(RunError::Graph)?;
                 type_names.insert(*t, Value::Str(name));
@@ -2823,6 +4205,7 @@ fn load_walk_budgeted(
                 .filter_map(|t| graph.type_token_peek(t))
                 .collect();
             v.sort_unstable();
+            v.dedup(); // a type named twice is one type (ledger L-2290)
             Some(v)
         };
         degrees.push((d.local.clone(), d.dir, tokens, dead));
@@ -2833,8 +4216,8 @@ fn load_walk_budgeted(
     // resolved once, each member's row walked in place — instead of
     // `adjacency_probe_*` per member with its token lookup, membership
     // lookup, per-node Vec and per-visit bookkeeping (~0.9 µs a member: the
-    // email revival backlog's `NOT EXISTS {(n)-[:MENTIONS_INTEREST]->
-    // (:Interest)}` cost 16 ms over 18k emails on the mirror, the pick 93 ms
+    // email revival backlog's `NOT EXISTS {(n)-[:GROWS_NEAR]->
+    // (:Cobble)}` cost 16 ms over 18k emails on the mirror, the pick 93 ms
     // against Neo4j's 74). An undirected probe, an id past the table's
     // range, a writing transaction or an absent table keep the per-member
     // probe; a type never minted has no edges.
@@ -2888,6 +4271,11 @@ fn load_walk_budgeted(
         probe_hits.push(hits);
     }
     let cursors = vec![0usize; columns.len()];
+    if counting {
+        let presence_bytes = presence.iter().fold(0u64, |a, (_, ids, _)| a.saturating_add(ids.len() as u64 * 8));
+        held.set(col_bytes.iter().fold(presence_bytes, |a, b| a.saturating_add(*b)))?;
+    }
+    let taken = TakenBack::over(&columns);
     Ok(Some(Walk {
         members,
         rel_types,
@@ -2899,6 +4287,9 @@ fn load_walk_budgeted(
         degrees,
         probe_ends,
         probe_hits,
+        _held: held,
+        taken,
+        measured,
     }))
 }
 
@@ -2928,7 +4319,29 @@ fn note_walk_events(source: &Source, reads: &Reads, walk: &Walk) {
     let _ = reads;
 }
 
+/// The locals one walk binds, named once for a stage's every row (ledger
+/// L-2324) rather than formatted per row and per column.
+struct WalkLocals {
+    id: String,
+    props: Vec<String>,
+    presence: Vec<String>,
+    labels: Vec<String>,
+}
+
 impl Walk {
+    /// The names [`Walk::bind_named`] binds under `reads`: made once a walk,
+    /// before its rows, by every loop that binds one (ledger L-2673). Counted,
+    /// so that a loop naming them a row again is seen.
+    fn locals_for(&self, reads: &Reads) -> WalkLocals {
+        counted!("interp.columnar walk named its locals");
+        WalkLocals {
+            id: local_for_id(&reads.tag),
+            props: reads.props.iter().map(|p| local_for_prop(&reads.tag, p)).collect(),
+            presence: self.presence.iter().map(|(p, _, _)| local_for_prop(&reads.tag, p)).collect(),
+            labels: self.label_members.iter().map(|(l, _, _)| local_for_label(&reads.tag, l)).collect(),
+        }
+    }
+
     /// Bind an arbitrary `id` into `scope` by binary search — for the ends
     /// of a hop, whose ids arrive in relationship order, not id order.
     fn bind_random(
@@ -2942,6 +4355,7 @@ impl Walk {
             scope.bind(&local_for_id(&reads.tag), Value::Int(id as i64));
         }
         for (ci, col) in self.columns.iter().enumerate() {
+            let col = col.entries();
             let v = match col.binary_search_by_key(&id, |(i, _)| *i) {
                 Ok(at) => col[at].1.clone(),
                 Err(_) => Value::Null,
@@ -2992,19 +4406,17 @@ impl Walk {
         Ok(())
     }
 
-    /// Bind member `mi` (id `id`) into `scope`: the columns (absent →
-    /// Null), the label booleans, the probes, `type(r)`.
     /// Fix 109: place every sequential cursor at the first entry of id `id`
     /// or above — for a walk whose members are visited in CHUNKS out of id
-    /// order (fix 82's both-ends order for a bare LIMIT). `bind`'s cursors
+    /// order (fix 82's both-ends order for a bare LIMIT). The bind's cursors
     /// only advance, so a later chunk of LOWER ids found them already past
-    /// its entries and bound Null: the production `MATCH (a:NewsArticle)
-    /// RETURN a.articleId AS id LIMIT 5000` — two chunks, the last visited
+    /// its entries and bound Null: the production `MATCH (a:Basin)
+    /// RETURN a.cedarWhorl AS id LIMIT 5000` — two chunks, the last visited
     /// first — answered 4,096 rows of `id: null`. Within a chunk the ids
     /// ascend and chunks never overlap, so a value is still taken once.
     fn seek_cursors(&mut self, id: u64) {
         for (ci, col) in self.columns.iter().enumerate() {
-            self.cursors[ci] = col.partition_point(|(cid, _)| *cid < id);
+            self.cursors[ci] = col.entries().partition_point(|(cid, _)| *cid < id);
         }
         for (_, ids, cur) in self.presence.iter_mut() {
             *cur = ids.partition_point(|&cid| cid < id);
@@ -3014,10 +4426,18 @@ impl Walk {
         }
     }
 
-    fn bind(
+    /// Bind member `mi` (id `id`) into `scope`: the columns (absent →
+    /// Null), the label booleans, the probes, `type(r)`, under names made
+    /// once ([`Walk::locals_for`]). It binds the same locals on every row, so
+    /// a caller that keeps them from row to row has each rebound in place
+    /// (ledger L-2324). There is no bind that makes its own names: one did,
+    /// and every loop that called it named every column again for every
+    /// member (ledger L-2673).
+    fn bind_named(
         &mut self,
         graph: &Graph,
         reads: &Reads,
+        names: &WalkLocals,
         scope: &mut Scope<'_>,
         mi: usize,
         id: u64,
@@ -3032,31 +4452,43 @@ impl Walk {
         }
         if reads.id_read {
             counted!("interp.columnar id bound from the walk");
-            scope.bind(&local_for_id(&reads.tag), Value::Int(id as i64));
+            scope.bind(&names.id, Value::Int(id as i64));
         }
+        let giving = self.taken.on;
+        let mut took = 0u64;
         for (ci, col) in self.columns.iter_mut().enumerate() {
             let cur = &mut self.cursors[ci];
-            while *cur < col.len() && col[*cur].0 < id {
+            let entries = col.entries();
+            while *cur < entries.len() && entries[*cur].0 < id {
                 *cur += 1;
             }
             // The cursor never revisits an entry (members ascend, ids are
-            // unique), so the value is TAKEN, not cloned — a 163k-row
-            // string projection cloned every string here, again into its
-            // row, and again into its sort key.
-            let v = if *cur < col.len() && col[*cur].0 == id {
-                std::mem::replace(&mut col[*cur].1, Value::Null)
+            // unique), so a value of a column the walk owns is TAKEN, not
+            // cloned — a 163k-row string projection cloned every string
+            // here, again into its row, and again into its sort key. A view
+            // of the cache's column clones the one value it binds (ledger
+            // L-2407). What a value taken holds on the heap, by the measure
+            // its column was charged at, is the charge's to give back once
+            // it is let go (ledger L-2647).
+            let v = if *cur < entries.len() && entries[*cur].0 == id {
+                let owned = matches!(*col, WalkColumn::Owned(_));
+                let v = col.take_or_clone(*cur);
+                if giving && owned {
+                    took = took.saturating_add(crate::stmt_memory::owned_heap_bytes(&v));
+                }
+                v
             } else {
                 Value::Null
             };
-            scope.bind(&local_for_prop(&reads.tag, &reads.props[ci]), v);
+            scope.bind(&names.props[ci], v);
         }
-        for (p, ids, cur) in self.presence.iter_mut() {
+        for ((_, ids, cur), local) in self.presence.iter_mut().zip(&names.presence) {
             while *cur < ids.len() && ids[*cur] < id {
                 *cur += 1;
             }
             let present = *cur < ids.len() && ids[*cur] == id;
             scope.bind(
-                &local_for_prop(&reads.tag, p),
+                local,
                 if present {
                     Value::Bool(true)
                 } else {
@@ -3064,12 +4496,12 @@ impl Walk {
                 },
             );
         }
-        for (l, members, cur) in self.label_members.iter_mut() {
+        for ((_, members, cur), local) in self.label_members.iter_mut().zip(&names.labels) {
             while *cur < members.len() && members[*cur] < id {
                 *cur += 1;
             }
             let has = *cur < members.len() && members[*cur] == id;
-            scope.bind(&local_for_label(&reads.tag, l), Value::Bool(has));
+            scope.bind(local, Value::Bool(has));
         }
         for (pi, p) in reads.probes.iter().enumerate() {
             // Answered over the population at load (fix 36c), else asked of
@@ -3093,7 +4525,42 @@ impl Walk {
             };
             scope.bind(local, Value::Int(n as i64));
         }
+        if giving {
+            self.give_back_taken(took);
+        }
         Ok(())
+    }
+
+    /// What this bind took out of the columns the walk owns, `took`, stands
+    /// in the scope it bound it into until the next bind; what the bind
+    /// before took is let go, as this one rebound its locals (ledger
+    /// L-2647). The walk's charge falls by what is let go, by the measure
+    /// its columns were charged at ([`column_bytes`]): a value's heap, never
+    /// its slot, which the column keeps until it is dropped. A copy an
+    /// aggregate keeps is charged there as it is kept, told a mebibyte at a
+    /// time, so a mebibyte of what is let go is held back, and the rest
+    /// given back a quarter of a mebibyte at a time: what was let go is
+    /// given back only once its copy stands charged. Never more than the
+    /// charge; what is left goes as the walk is dropped, however its walk
+    /// ends.
+    fn give_back_taken(&mut self, took: u64) {
+        let t = &mut self.taken;
+        t.let_go = t.let_go.saturating_add(t.last);
+        t.last = took;
+        let due = t.let_go.saturating_sub(TAKEN_HELD_BACK);
+        if due >= t.given.saturating_add(TAKEN_GIVEN_EVERY) {
+            self._held.lower_by(due - t.given);
+            t.given = due;
+        }
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            t.given <= t.let_go && t.let_go.saturating_add(t.last) <= t.heap,
+            "a walk gave back {} of {} let go, {} taken in its scope, its owned columns holding {}",
+            t.given,
+            t.let_go,
+            t.last,
+            t.heap
+        );
     }
 }
 
@@ -3104,6 +4571,34 @@ impl Walk {
 /// to one batch rather than the whole label's column.
 pub(crate) const COLUMNAR_AGG_BATCH: usize = 131072;
 
+#[cfg_attr(
+    not(any(test, feature = "race-hooks-for-test")),
+    allow(dead_code, reason = "EXPLAIN names the recogniser that may claim a statement (ledger L-2195)")
+)]
+/// Whether [`try_columnar_aggregate`] recognises `q` by its shape (ledger
+/// L-2195: [`crate::interp::may_claim`]).
+pub(crate) fn recognises_aggregate(q: &SingleQuery) -> bool {
+    recognise(q).is_some()
+}
+
+#[cfg_attr(
+    not(any(test, feature = "race-hooks-for-test")),
+    allow(dead_code, reason = "EXPLAIN names the recogniser that may claim a statement (ledger L-2195)")
+)]
+/// Whether [`try_columnar_projection`] recognises `q` by its shape.
+pub(crate) fn recognises_projection(q: &SingleQuery) -> bool {
+    recognise_projection(q).is_some()
+}
+
+#[cfg_attr(
+    not(any(test, feature = "race-hooks-for-test")),
+    allow(dead_code, reason = "EXPLAIN names the recogniser that may claim a statement (ledger L-2195)")
+)]
+/// Whether [`try_columnar_hop_aggregate`] recognises `q` by its shape.
+pub(crate) fn recognises_hop_aggregate(q: &SingleQuery) -> bool {
+    recognise_hop(q).is_some()
+}
+
 pub(crate) fn try_columnar_aggregate(
     graph: &Graph,
     q: &SingleQuery,
@@ -3113,15 +4608,20 @@ pub(crate) fn try_columnar_aggregate(
         sometimes!("interp.columnar paths switched off", true);
         return Ok(None);
     }
+    // elementId() over imported identities is the graph's to answer, and
+    // this lane evaluates without it (ledger L-2348).
+    if graph.element_id_declines_query(q) {
+        return Ok(None);
+    }
     let Some(plan) = recognise(q) else {
         return Ok(None);
     };
 
     let mut fold = Fold::new(&plan.items);
     let empty_vars = VarMap::new();
-    let mut scope = Scope::over(params, &empty_vars, graph.wall_ms(), graph.zone_provider());
+    let mut scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
     // A selective property-equality SEEKS the derived range index and folds
-    // over the matches - `WHERE c.primaryCountry = 'USA' RETURN count(c)`
+    // over the matches - `WHERE c.chestnutSwell = 'USA' RETURN count(c)`
     // probes the ids, keeps those under the label, and pushes each into the
     // fold, instead of decoding the column over the whole label. Taken only
     // when the probe BEATS the label scan and the aggregate lifts no probe/
@@ -3159,23 +4659,30 @@ pub(crate) fn try_columnar_aggregate(
     }
     if !sought && plan.reads.probes.is_empty() && plan.reads.degrees.is_empty() {
         if let Source::Nodes { labels, any_of } = &plan.source {
-            if any_of.is_empty() {
+            {
                 let cands = SeekCandidates {
                     seeks: &plan.seeks,
                     prefixes: &plan.prefixes,
                     ranges: &plan.ranges,
                     texts: &plan.texts,
                 };
-                if let Some(ids) = columnar_seek_ids(graph, labels, &cands, SeekUse::PerId, &scope)?
-                {
+                // A population of the labels the WHERE implies (ledger
+                // L-2216) is sought a label at a time (ledger L-2372).
+                let found = if any_of.is_empty() {
+                    columnar_seek_ids(graph, labels, &cands, SeekUse::PerId, &scope)?
+                } else {
+                    columnar_any_label_seek(graph, any_of, &cands, &scope)?
+                };
+                if let Some((ids, won)) = found {
                     sought = true;
+                    won.count();
                     counted!("interp.statements run");
                     counted!("interp.columnar aggregate scans");
                     sometimes!("interp.columnar aggregate sought a property index", true);
                     // A PROJECTED decode per sought id (fix 34): only the
                     // properties the plan reads, labels always along. The
                     // full decode this was cost the whole record — 37
-                    // UserDataNode records with their raw bodies for a
+                    // Alder records with their raw bodies for a
                     // `count(n)` over a `{nodeType, userId}` seek.
                     let want: std::collections::BTreeSet<String> = plan
                         .reads
@@ -3184,13 +4691,27 @@ pub(crate) fn try_columnar_aggregate(
                         .chain(plan.reads.presence.iter())
                         .cloned()
                         .collect();
-                    for id in ids {
-                        let node = graph.node_projected(id, &want).map_err(RunError::Graph)?;
+                    // The rows from the label's cached columns where they are
+                    // current (ledger L-2502), else a record read for each.
+                    let from_columns = sought_rows_from_columns(graph, &plan.source, &[&plan.reads], &ids, false)?;
+                    for (i, &id) in ids.iter().enumerate() {
+                        let node = match &from_columns {
+                            Some(columns) => columns.node(graph, i),
+                            None => graph.node_projected(id, &want).map_err(RunError::Graph)?,
+                        };
                         let Some(Value::Node { labels: nl, .. }) = &node else {
                             continue;
                         };
-                        if !labels.iter().all(|l| nl.contains(l)) {
-                            continue; // the value carries this prop under another label
+                        // The value carries this prop under another label: a
+                        // labelled population's every label, or one of the
+                        // implied ones.
+                        let carries = if any_of.is_empty() {
+                            labels.iter().all(|l| nl.contains(l))
+                        } else {
+                            any_of.iter().any(|l| nl.contains(l))
+                        };
+                        if !carries {
+                            continue;
                         }
                         scope.locals.clear();
                         bind_from_projected(&plan.reads, &mut scope, node.as_ref());
@@ -3221,7 +4742,7 @@ pub(crate) fn try_columnar_aggregate(
     // datetime($since)` parsed 44k datetimes (20 ms on the mirror, Neo4j
     // 11) to answer for the 3.9k the prefix names; a walk over the sought
     // ids binds 3.9k rows from the cached columns and short-circuits.
-    let mut walk_seek: Option<Vec<u64>> = None;
+    let mut walk_seek: Option<(Vec<u64>, crate::interp::SeedWon)> = None;
     let mut prefer_walk = false;
     if !sought {
         if let Source::Nodes { labels, any_of } = &plan.source {
@@ -3233,7 +4754,7 @@ pub(crate) fn try_columnar_aggregate(
                     texts: &plan.texts,
                 };
                 walk_seek = columnar_seek_ids(graph, labels, &cands, SeekUse::Walk, &scope)?;
-                if let (Some(ids), Some(l)) = (&walk_seek, labels.first()) {
+                if let (Some((ids, _)), Some(l)) = (&walk_seek, labels.first()) {
                     prefer_walk = (ids.len() as u64).saturating_mul(8) < graph.count_label_nodes(l);
                 }
             }
@@ -3288,12 +4809,27 @@ pub(crate) fn try_columnar_aggregate(
     if !sought {
         // Fold every member of one loaded walk: bind, apply the WHERE, push into the
         // running fold. Shared by the whole-walk path and each batch below.
+        // What its binds take and let go is given back of the walk's charge
+        // where its fold keeps of a row nothing it does not charge (ledger
+        // L-2647, [`fold_charges_what_it_keeps`]).
+        let gives_back = fold_charges_what_it_keeps(&plan.items);
         let fold_walk =
             |walk: &mut Walk, scope: &mut Scope, fold: &mut Fold| -> Result<(), RunError> {
+                if gives_back {
+                    counted!("interp.columnar aggregate's walk gave back what its fold let go");
+                }
+                walk.taken.on = gives_back;
+                // The walk's locals are named once and kept from row to row
+                // (ledger L-2673): nothing else is bound into this scope, and
+                // each bind rebinds every one. The first row drops what the
+                // walk before left.
+                let names = walk.locals_for(&plan.reads);
+                let mut walk_slots = 0;
                 for mi in 0..walk.members.len() {
                     let id = walk.members[mi];
-                    scope.locals.clear();
-                    walk.bind(graph, &plan.reads, scope, mi, id)?;
+                    scope.locals.truncate(walk_slots);
+                    walk.bind_named(graph, &plan.reads, &names, scope, mi, id)?;
+                    walk_slots = scope.locals.len();
                     if let Some(pred) = &plan.pred {
                         let v = eval_with(pred, scope, None).map_err(RunError::Eval)?;
                         match v.truth() {
@@ -3311,13 +4847,76 @@ pub(crate) fn try_columnar_aggregate(
                 }
                 Ok(())
             };
+        // Fold `members` in batches of `bsize` or fewer, keeping nothing
+        // (ledger L-2636): each batch's walk read giving up past its
+        // statement's share, where a share bounds it, and a batch that gives
+        // up halved and read again — a sample can mislead the batches' size,
+        // and the room shrink as they are read — down to one member, read
+        // without giving up: one member past the room is past it on every
+        // road. `None` where a walk declined; else what its batches gathered
+        // of each value column, summed where every batch gathered it
+        // ([`Walk::measured`]).
+        let fold_in_batches =
+            |members: &[u64], mut bsize: usize, scope: &mut Scope, fold: &mut Fold| -> Result<Option<ColumnsMeasured>, RunError> {
+                let mut first = true;
+                let mut at = 0usize;
+                let mut measured: ColumnsMeasured = vec![Some(0); plan.reads.props.len()];
+                // Each batch under an eighth of its label: a batch of an
+                // eighth or more is read as the whole label to keep its
+                // columns (`load_walk_budgeted`, fix 78), and past the room
+                // every batch would read the label to its share and give it
+                // up again before it read its own members. Not while the
+                // memory reclaim is active, when no batch is read as the
+                // whole label (ledger L-2055): cut to an eighth then, a small
+                // label's batches would be smaller than the batch size for
+                // nothing, and its statement would peak below what a large
+                // label's full batches hold.
+                if !crate::build_budget::reclaim_active() {
+                    bsize = bsize.min((members.len().saturating_sub(1) / WHOLE_LABEL_SHARE as usize).max(1));
+                }
+                while at < members.len() {
+                    let end = members.len().min(at.saturating_add(bsize.max(1)));
+                    let over = std::sync::Arc::new(members[at..end].to_vec());
+                    let loaded = if end - at > 1 && crate::stmt_memory::gives_up_for_its_room() {
+                        let (walked, given_up) = crate::stmt_memory::give_up_at_share(|| {
+                            load_walk_over(graph, &plan.source, &plan.reads, Some(std::sync::Arc::clone(&over)), params)
+                        });
+                        crate::stmt_memory::finished_or_gave_up(walked, given_up.is_some())?
+                    } else {
+                        Some(load_walk_over(graph, &plan.source, &plan.reads, Some(over), params)?)
+                    };
+                    match loaded {
+                        None => {
+                            counted!("interp.columnar aggregate batch gave up past its room: halved");
+                            crate::stmt_memory::note_gathering_given_up(crate::stmt_memory::GATHER_AGGREGATE);
+                            bsize = ((end - at) / 2).max(1);
+                        }
+                        Some(None) => return Ok(None),
+                        Some(Some(mut walk)) => {
+                            if first {
+                                note_walk_events(&plan.source, &plan.reads, &walk);
+                                if plan.reads.type_read {
+                                    sometimes!("interp.columnar scan bound type(r) from its token", true);
+                                }
+                                first = false;
+                            }
+                            for (sum, bytes) in measured.iter_mut().zip(&walk.measured) {
+                                *sum = sum.zip(*bytes).map(|(a, b)| a.saturating_add(b));
+                            }
+                            fold_walk(&mut walk, &mut *scope, &mut *fold)?;
+                            at = end;
+                        }
+                    }
+                }
+                Ok(Some(measured))
+            };
 
         // A seek WITH a probe or degree: the per-id path above binds neither,
         // but a WALK over the sought ids binds everything a whole-label walk
         // does — columns by gather, probes from adjacency, degrees from the
         // table — so the seek's ids become the walk's population instead of
-        // the label. `MATCH (n:UserDataNode {nodeType: 'email', userId: $u})
-        // WHERE exists((n)-[:HAS_ASK]->(:EmailAsk)) RETURN count(n)` walked
+        // the label. `MATCH (n:Alder {nodeType: 'email', userId: $u})
+        // WHERE exists((n)-[:SPROUTS_FROM]->(:Saffron)) RETURN count(n)` walked
         // all 38k emails probing each (96 ms on the mirror, Neo4j 2 ms) to
         // answer for the 10 the declared index named. An UNSCOPED probe's
         // ids may carry the property under another label, so the ids are
@@ -3333,7 +4932,7 @@ pub(crate) fn try_columnar_aggregate(
         {
             if let Source::Nodes { labels, any_of } = &plan.source {
                 if any_of.is_empty() {
-                    if let Some(ids) = walk_seek.take() {
+                    if let Some((ids, won)) = walk_seek.take() {
                         if prefer_walk {
                             counted!(
                                 "interp.columnar aggregate walked a selective seek instead of vectorising"
@@ -3352,6 +4951,7 @@ pub(crate) fn try_columnar_aggregate(
                             params,
                         )? {
                             seek_walked = true;
+                            won.count();
                             counted!("interp.statements run");
                             counted!("interp.columnar aggregate scans");
                             counted!("interp.columnar aggregate walked its probes over a seek");
@@ -3369,6 +4969,20 @@ pub(crate) fn try_columnar_aggregate(
         // across batches and the members arrive in the SAME sorted order, so the
         // result is byte-identical to a single whole-walk fold. Rels and small labels
         // take the whole-walk path unchanged.
+        //
+        // AND A LABEL WHOSE COLUMNS WOULD PASS ITS STATEMENT'S ROOM, WHATEVER
+        // ITS SIZE (ledger L-2636). A whole walk holds every member's columns
+        // at once, charged to its statement: past the room a sizing refused
+        // it for the gathering alone, where its own answer — a `max`, a
+        // count, a filter that keeps nothing — fitted its share, and on every
+        // run after, as a refused walk kept nothing. Estimated from each
+        // column's width, sampled or measured, such a walk is given up before
+        // it begins, and the label is walked in batches the room holds,
+        // keeping nothing. Within the room the walk is as before, and keeps
+        // its columns. The batches measure what they gather, and the next
+        // run's estimate is the measure: a column the sample put past the
+        // room that the room holds is walked whole on the next run, and kept.
+        let mut room_batch: Option<usize> = None;
         let batch_members = match &plan.source {
             _ if seek_walked => None,
             Source::Nodes { labels, any_of } if graph.columnar_agg_batch_enabled() => {
@@ -3377,14 +4991,22 @@ pub(crate) fn try_columnar_aggregate(
                 } else {
                     graph.members_all(labels).map_err(RunError::Graph)?
                 };
+                let past_room = walk_past_room(graph, &plan.source, &plan.reads, m.len());
                 // A single label whose columns are NOT all cached yet walks
                 // WHOLE once, so the columns it assembles are kept
                 // (`Graph::prop_column` keeps only whole-label columns); the
                 // next read batches against the cache. Only when the whole
                 // column would fit the cache budget — a column wider than
                 // the budget is never kept, so it keeps batching for memory.
-                let populate_first = labels.len() == 1
+                // Not while the server's memory reclaim is active (ledger
+                // L-2055): a whole-label walk holds every member's columns at
+                // once, twice over while it keeps them, and the reclaim lets
+                // what it kept go again; batched, the statement holds one
+                // batch, whatever the label's size.
+                let populate_first = past_room.is_none()
+                    && labels.len() == 1
                     && any_of.is_empty()
+                    && !crate::build_budget::reclaim_active()
                     && m.len().saturating_mul(64) <= graph.prop_column_budget()
                     && !graph.prop_columns_current(
                         &labels[0],
@@ -3394,7 +5016,18 @@ pub(crate) fn try_columnar_aggregate(
                 if populate_first {
                     counted!("interp.columnar aggregate walked whole to keep its columns");
                 }
-                (!populate_first && m.len() > graph.columnar_agg_batch_size()).then_some(m)
+                match past_room {
+                    Some((estimate, room)) => {
+                        counted!(
+                            "interp.columnar aggregate walked in batches its room holds: its columns were estimated past it"
+                        );
+                        crate::stmt_memory::AGGREGATE_WALKS_BATCHED_FOR_ROOM
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        room_batch = Some(members_for_room(graph, room, estimate, m.len()));
+                        Some(m)
+                    }
+                    None => (!populate_first && m.len() > graph.columnar_agg_batch_size()).then_some(m),
+                }
             }
             _ => None,
         };
@@ -3406,44 +5039,73 @@ pub(crate) fn try_columnar_aggregate(
             counted!("interp.columnar aggregate scans");
             counted!("interp.columnar aggregate batched");
             sometimes!("interp.columnar aggregate scan ran", true);
-            let bsize = graph.columnar_agg_batch_size();
-            let mut first = true;
+            let bsize = room_batch.unwrap_or_else(|| graph.columnar_agg_batch_size());
             let members = members.to_arc_vec();
-            for batch in members.chunks(bsize) {
-                let over = std::sync::Arc::new(batch.to_vec());
-                let Some(mut walk) =
-                    load_walk_over(graph, &plan.source, &plan.reads, Some(over), params)?
-                else {
-                    return Ok(None);
-                };
-                if first {
+            let Some(measured) = fold_in_batches(members.as_slice(), bsize, &mut scope, &mut fold)? else {
+                return Ok(None);
+            };
+            note_columns_measured(graph, &plan.source, &plan.reads, members.len(), &measured);
+        } else {
+            // THE BACKSTOP (ledger L-2636): a whole walk the estimate let
+            // through — a sample can mislead it, and the room shrink as other
+            // statements grow or a smaller pool is published while it reads —
+            // gives up past its share rather than being refused, and the
+            // label is walked in batches the room then holds. A walk of
+            // relationships has no batches: it is read as before.
+            let batchable = matches!(plan.source, Source::Nodes { .. })
+                && graph.columnar_agg_batch_enabled()
+                && crate::stmt_memory::gives_up_for_its_room();
+            let whole = if batchable {
+                let (walked, given_up) =
+                    crate::stmt_memory::give_up_at_share(|| load_walk(graph, &plan.source, &plan.reads, params));
+                crate::stmt_memory::finished_or_gave_up(walked, given_up.is_some())?
+            } else {
+                Some(load_walk(graph, &plan.source, &plan.reads, params)?)
+            };
+            match whole {
+                Some(walked) => {
+                    let Some(mut walk) = walked else {
+                        return Ok(None);
+                    };
+                    counted!("interp.statements run");
+                    counted!("interp.columnar aggregate scans");
+                    sometimes!("interp.columnar aggregate scan ran", true);
+                    if !plan.reads.probes.is_empty() {
+                        sometimes!("interp.columnar scan lifted an exists probe", true);
+                    }
+                    if matches!(plan.source, Source::Rels { .. }) {
+                        counted!("interp.columnar rel aggregate scans");
+                        sometimes!("interp.columnar scan ran over relationships", true);
+                    }
                     note_walk_events(&plan.source, &plan.reads, &walk);
                     if plan.reads.type_read {
                         sometimes!("interp.columnar scan bound type(r) from its token", true);
                     }
-                    first = false;
+                    fold_walk(&mut walk, &mut scope, &mut fold)?;
                 }
-                fold_walk(&mut walk, &mut scope, &mut fold)?;
+                None => {
+                    counted!("interp.columnar aggregate's whole walk gave up past its room: walked in batches");
+                    crate::stmt_memory::note_gathering_given_up(crate::stmt_memory::GATHER_AGGREGATE);
+                    let Some(members) = walk_members(graph, &plan.source)? else {
+                        return Ok(None);
+                    };
+                    let room = crate::stmt_memory::gathering_room();
+                    let estimate = gathering_estimate(graph, &plan.source, &plan.reads, members.len());
+                    let bsize = match (room, estimate) {
+                        (Some(room), Some(estimate)) if estimate > room => {
+                            members_for_room(graph, room, estimate, members.len())
+                        }
+                        _ => (members.len() / 2).max(1),
+                    };
+                    counted!("interp.statements run");
+                    counted!("interp.columnar aggregate scans");
+                    counted!("interp.columnar aggregate batched");
+                    let Some(measured) = fold_in_batches(members.as_slice(), bsize, &mut scope, &mut fold)? else {
+                        return Ok(None);
+                    };
+                    note_columns_measured(graph, &plan.source, &plan.reads, members.len(), &measured);
+                }
             }
-        } else {
-            let Some(mut walk) = load_walk(graph, &plan.source, &plan.reads, params)? else {
-                return Ok(None);
-            };
-            counted!("interp.statements run");
-            counted!("interp.columnar aggregate scans");
-            sometimes!("interp.columnar aggregate scan ran", true);
-            if !plan.reads.probes.is_empty() {
-                sometimes!("interp.columnar scan lifted an exists probe", true);
-            }
-            if matches!(plan.source, Source::Rels { .. }) {
-                counted!("interp.columnar rel aggregate scans");
-                sometimes!("interp.columnar scan ran over relationships", true);
-            }
-            note_walk_events(&plan.source, &plan.reads, &walk);
-            if plan.reads.type_read {
-                sometimes!("interp.columnar scan bound type(r) from its token", true);
-            }
-            fold_walk(&mut walk, &mut scope, &mut fold)?;
         }
     }
     let spec = FoldSpec {
@@ -3469,6 +5131,23 @@ struct Fold<'p> {
     /// A share's PARTIAL fold (`parallel_stage_fold`): its sums and averages
     /// keep their float addends in arrival order (`SiteAcc::defer_floats`).
     partial: bool,
+    /// What its groups hold, charged to the statement's meter (ledger
+    /// L-2056).
+    held: crate::stmt_memory::Charge,
+    /// What the values its aggregates keep hold — a collect's list, a
+    /// DISTINCT's seen set — told every 1,024 values or every mebibyte
+    /// ([`crate::stmt_memory::KeptCharge`]).
+    kept: crate::stmt_memory::KeptCharge,
+    /// What `push` and `push_n` keep, counted by road (ledger L-2622, b0).
+    uncharged: crate::stmt_memory::UnchargedCount,
+    /// What `push` and `push_n` keep, charged as it is kept (ledger
+    /// L-2622b1): before it, nothing charged their values, and no row budget
+    /// bounded them.
+    pushed: crate::stmt_memory::KeptCharge,
+    /// The member whose rows the columnar stage is pushing (ledger L-2414),
+    /// set before its chain is walked: what a member count counts. `None`
+    /// in every other lane, where a member count is an error.
+    member: Option<u64>,
 }
 
 /// What the fold projects at the end.
@@ -3504,7 +5183,19 @@ impl<'p> Fold<'p> {
             groups: Vec::new(),
             nonce: 0,
             partial: false,
+            held: crate::stmt_memory::Charge::new(),
+            kept: crate::stmt_memory::KeptCharge::new(),
+            uncharged: crate::stmt_memory::UnchargedCount::new(crate::stmt_memory::BATCH_ROAD),
+            pushed: crate::stmt_memory::KeptCharge::new(),
+            member: None,
         }
+    }
+
+    /// Count `bytes` an aggregate kept of a value pushed into it
+    /// ([`SiteAcc::kept_since`], ledger L-2624); the meter told every 1,024
+    /// values or every mebibyte ([`crate::stmt_memory::KeptCharge`]).
+    fn note_kept(&mut self, bytes: u64) -> Result<(), RunError> {
+        self.kept.add(bytes)
     }
 
     /// The group the bound row belongs to — its key evaluated, the group
@@ -3527,9 +5218,28 @@ impl<'p> Fold<'p> {
         args: impl Iterator<Item = Option<Value>>,
     ) -> Result<(), RunError> {
         let gi = self.group_for(graph, key)?;
-        let accs = &mut self.groups[gi].1;
-        for (acc, v) in accs.iter_mut().zip(args) {
+        for (i, v) in args.enumerate() {
+            let Some(acc) = self.groups[gi].1.get(i) else {
+                break;
+            };
+            // a pre-evaluated row names no member (ledger L-2414)
+            debug_assert!(
+                !matches!(acc, SiteAcc::CountMembers { .. }),
+                "a member count fed pre-evaluated values"
+            );
+            // What the push keeps, charged once it is kept (ledger L-2624).
+            let keeps = v.is_some() && acc.keeps_values() && self.kept.counting();
+            let seen = if keeps { acc.distinct_kept() } else { None };
+            let whole = match &v {
+                Some(v) if keeps && acc.keeps_values_whole() => crate::stmt_memory::value_bytes(v),
+                _ => 0,
+            };
+            let acc = &mut self.groups[gi].1[i];
             acc.push(v)?;
+            if keeps {
+                let kept = acc.kept_since(seen, whole);
+                self.note_kept(kept)?;
+            }
         }
         Ok(())
     }
@@ -3547,7 +5257,11 @@ impl<'p> Fold<'p> {
                 }
                 self.groups.push((key, accs));
                 self.group_index.insert(ser, self.groups.len() - 1);
-                budget_check(graph, self.groups.len())?;
+                held_check(graph, &mut self.held, self.groups.len(), || {
+                    self.groups.last().map_or(0, |(k, a)| {
+                        crate::stmt_memory::values_bytes(k) + (a.len() * std::mem::size_of::<SiteAcc>()) as u64
+                    })
+                })?;
                 self.groups.len() - 1
             }
         })
@@ -3577,7 +5291,11 @@ impl<'p> Fold<'p> {
                 None => {
                     self.groups.push((key, accs));
                     self.group_index.insert(ser, self.groups.len() - 1);
-                    budget_check(graph, self.groups.len())?;
+                    held_check(graph, &mut self.held, self.groups.len(), || {
+                    self.groups.last().map_or(0, |(k, a)| {
+                        crate::stmt_memory::values_bytes(k) + (a.len() * std::mem::size_of::<SiteAcc>()) as u64
+                    })
+                })?;
                 }
             }
         }
@@ -3587,15 +5305,35 @@ impl<'p> Fold<'p> {
     /// Fold one bound row (its locals already in `scope`).
     fn push(&mut self, graph: &Graph, scope: &Scope<'_>) -> Result<(), RunError> {
         let gi = self.group_of(graph, scope)?;
+        let member = self.member;
         let accs = &mut self.groups[gi].1;
         for ((site, arg), acc) in self.sites.iter().zip(accs.iter_mut()) {
+            // The columnar stage's member count (ledger L-2414): the member
+            // the stage set before walking its chain, once per group.
+            if let (SiteAcc::CountMembers { .. }, Some(m)) = (&*acc, member) {
+                acc.count_member(m)?;
+                continue;
+            }
             let v = if site.star {
                 None
             } else {
                 let a = arg.expect("non-star site has an argument");
                 Some(eval_with(a, scope, None).map_err(RunError::Eval)?)
             };
+            // What it keeps, counted by road (ledger L-2622, b0) and charged
+            // (L-2622b1).
+            let keeps = v.is_some() && acc.keeps_values();
+            let seen = if keeps { acc.distinct_kept() } else { None };
+            let whole = match &v {
+                Some(v) if keeps && acc.keeps_values_whole() => crate::stmt_memory::value_bytes(v),
+                _ => 0,
+            };
             acc.push(v)?;
+            if keeps {
+                let kept = acc.kept_since(seen, whole);
+                self.uncharged.add(kept);
+                self.pushed.add(kept)?;
+            }
         }
         Ok(())
     }
@@ -3611,6 +5349,11 @@ impl<'p> Fold<'p> {
         let gi = self.group_of(graph, scope)?;
         let accs = &mut self.groups[gi].1;
         for ((site, arg), acc) in self.sites.iter().zip(accs.iter_mut()) {
+            // the seeded hop walk's rows name no member (ledger L-2414)
+            debug_assert!(
+                !matches!(acc, SiteAcc::CountMembers { .. }),
+                "a member count fed n rows alike"
+            );
             if site.star {
                 match acc {
                     SiteAcc::CountStar(c) => *c += n as i64,
@@ -3623,8 +5366,19 @@ impl<'p> Fold<'p> {
             } else {
                 let a = arg.expect("non-star site has an argument");
                 let v = eval_with(a, scope, None).map_err(RunError::Eval)?;
+                // What the `n` pushes keep, counted by road (ledger L-2622,
+                // b0) and charged (L-2622b1): a DISTINCT keeps the value once,
+                // any other that keeps its values `n` times.
+                let keeps = acc.keeps_values();
+                let seen = if keeps { acc.distinct_kept() } else { None };
+                let whole = if keeps && acc.keeps_values_whole() { crate::stmt_memory::value_bytes(&v) } else { 0 };
                 for _ in 0..n {
                     acc.push(Some(v.clone()))?;
+                }
+                if keeps {
+                    let kept = if seen.is_some() { acc.kept_since(seen, whole) } else { whole.saturating_mul(n) };
+                    self.uncharged.add(kept);
+                    self.pushed.add(kept)?;
                 }
             }
         }
@@ -3715,7 +5469,18 @@ impl<'p> Fold<'p> {
 enum ProjItemPlan {
     Expr(Expr),
     Bare,
+    /// A plain property of the variable read after the page, for the page's
+    /// rows alone (ledger L-2333): a `Null` placeholder until then.
+    Late(String),
 }
+
+/// The most rows a page may hold for its wide values to be read for its rows
+/// alone (ledger L-2333): a projection's plain property items whose columns
+/// would be wide ([`Graph::prop_column_would_be_wide`]), and a stage's
+/// continuation that reads one, whose survivors are then hydrated from their
+/// records. Past it the columns are read as before (the story rankings page
+/// 25,000, ledger L-2318).
+const LATE_PAGE_ROWS: usize = 1_024;
 
 /// A non-aggregating projection over the population: `MATCH (n:L…) [WHERE
 /// p] RETURN <exprs over n.props | n> [ORDER BY …] [SKIP s] [LIMIT k]`.
@@ -3750,7 +5515,7 @@ struct ProjPlan {
     /// of scanning the label. `columnar_seek_ids` picks among them; a seek is
     /// taken only when the probe beats the label scan, else the columnar walk
     /// runs untouched.
-    seeks: Vec<(String, Vec<Expr>)>,
+    seeks: Vec<(String, crate::interp::SeekValues)>,
     /// `var.prop STARTS WITH x` candidates — see `Plan::prefixes`.
     prefixes: Vec<(String, Expr)>,
     /// `var.prop =~ / CONTAINS / STARTS WITH / ENDS WITH 'literal'` conjuncts,
@@ -3760,8 +5525,22 @@ struct ProjPlan {
     texts: Vec<(String, engram_cypher::BinOp, String)>,
     /// `var.prop < / <= / > / >= x` candidates — see `Plan::ranges`.
     ranges: Vec<(String, engram_cypher::BinOp, Expr)>,
+    /// The disjunctions every arm of which pins one property of the variable,
+    /// each with every arm's values put together (ledger L-2379,
+    /// `crate::interp::disjunction_seek_candidates`), gathered only where the
+    /// WHERE offers no other candidate. A SUPERSET of the rows: the sought
+    /// path below runs the whole predicate over each id it takes, so it may
+    /// take one. The aggregate plan's `seeks` never hold one, since its
+    /// covered count answers from the indexes alone.
+    disjunctions: Vec<(String, crate::interp::SeekValues)>,
     skip: Option<Expr>,
     limit: Option<Expr>,
+    /// The items that may be read after the page (ledger L-2333), by index
+    /// and property: plain properties of the variable that the WHERE, the
+    /// ORDER BY and every other item leave alone, under a LIMIT and no
+    /// DISTINCT. Whether they are is asked when the page is known
+    /// ([`LATE_PAGE_ROWS`]).
+    late_candidates: Vec<(usize, String)>,
 }
 
 fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
@@ -3782,8 +5561,23 @@ fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
     let prefixes = crate::interp::prop_prefix_candidates(full_where.as_ref(), &var);
     let texts = crate::interp::prop_text_candidates(full_where.as_ref(), &var);
     let ranges = crate::interp::prop_range_candidates(full_where.as_ref(), &var);
+    // A DISJUNCTION WHOSE EVERY ARM PINS ONE PROPERTY (ledger L-2379), where
+    // nothing else is offered: an application's chit sweep, `MATCH
+    // (e:Bramble) WHERE e.cinder_dew IS NOT NULL AND … AND
+    // (e.status = 'running' OR (e.status = 'failed' AND …)) RETURN … ORDER BY
+    // lastActive LIMIT …`, is this lane's, and walked the label's columns for
+    // all 1.13M brambles on a loaded server where Neo4j seeks `status`.
+    let disjunctions = if kind == Kind::Node
+        && seeks.is_empty()
+        && prefixes.is_empty()
+        && texts.is_empty()
+        && ranges.is_empty()
+    {
+        crate::interp::disjunction_seek_candidates(full_where.as_ref(), &var, &[])
+    } else {
+        Vec::new()
+    };
     let mut pred_reads = Reads::default();
-    let mut reads = Reads::default();
     let pred = match &full_where {
         None => None,
         Some(w) => Some(rewrite(w, &var, kind, &mut pred_reads)?),
@@ -3792,6 +5586,10 @@ fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
     if pred.as_ref().is_some_and(contains_opaque) {
         return None;
     }
+    // The items' reads are named after the predicate's (ledger L-2326), and
+    // hold its patterns and degrees: a pattern both read is one local, and
+    // the items' binding binds the predicate's too.
+    let mut reads = Reads::naming_after(&pred_reads);
     let mut items = Vec::with_capacity(proj.items.len());
     let mut columns = Vec::with_capacity(proj.items.len());
     for (i, it) in proj.items.iter().enumerate() {
@@ -3824,6 +5622,9 @@ fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
         .filter(|(_, it)| matches!(it, ProjItemPlan::Bare))
         .map(|(c, _)| c)
         .collect();
+    if crate::pipeline::orders_by_a_column_named_as_a_var(proj, true, |v| v == var) {
+        return None;
+    }
     let mut order = Vec::with_capacity(proj.order.len());
     for o in &proj.order {
         let e = match &o.expr {
@@ -3888,6 +5689,43 @@ fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
     // n.userId` read `userId` twice — presence, then values — on top of
     // `nodeType`: 183 → 275 ms). A relationship source cannot be narrowed
     // to survivors at all.
+    // The items a page may read after it (ledger L-2333): see
+    // `late_candidates`. What else reads each property is asked of the other
+    // items and the ORDER BY rewritten into a scratch set, and of the
+    // predicate's own reads; an ORDER BY over an item's alias, or keyed by
+    // its column, keeps the item.
+    let late_candidates: Vec<(usize, String)> = if kind == Kind::Node && !proj.distinct && proj.limit.is_some() {
+        let mut elsewhere = Reads::default();
+        let mut candidates = Vec::new();
+        for (i, it) in proj.items.iter().enumerate() {
+            match &it.expr {
+                Expr::Prop(on, p) if matches!(on.as_ref(), Expr::Var(v) if *v == var) => candidates.push((i, p.clone())),
+                Expr::Var(v) if *v == var => {}
+                e => {
+                    rewrite(e, &var, kind, &mut elsewhere)?;
+                }
+            }
+        }
+        let mut ordered_aliases: Vec<String> = Vec::new();
+        for o in &proj.order {
+            let mut free = Vec::new();
+            free_vars_of(&o.expr, &mut free);
+            ordered_aliases.extend(free.into_iter().filter(|f| columns.contains(f)));
+            if !matches!(&o.expr, Expr::Var(v) if columns.contains(v)) {
+                rewrite(&o.expr, &var, kind, &mut elsewhere)?;
+            }
+        }
+        candidates.retain(|(i, p)| {
+            let read_by = |r: &Reads| r.props.contains(p) || r.presence.contains(p);
+            !read_by(&pred_reads)
+                && !read_by(&elsewhere)
+                && !ordered_aliases.contains(&columns[*i])
+                && !order_by_column.as_ref().is_some_and(|by| by.iter().any(|(ix, _)| ix == i))
+        });
+        candidates
+    } else {
+        Vec::new()
+    };
     let two_phase = kind == Kind::Node && pred.is_some() && reads.has_column_beyond(&pred_reads);
     if !two_phase {
         reads.merge(std::mem::take(&mut pred_reads));
@@ -3907,15 +5745,298 @@ fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
         prefixes,
         texts,
         ranges,
+        disjunctions,
         skip: proj.skip.clone(),
         limit: proj.limit.clone(),
+        late_candidates,
     })
 }
 
+/// Bind `probes` for the node `id` by the walk's rule for an id outside its
+/// population (ledger L-2326): a far end resolved once (`ends`, from
+/// [`resolve_probe_ends`], aligned with `probes`) is probed as a set, any
+/// other by its labels.
+fn bind_probes_of(
+    graph: &Graph,
+    probes: &[Probe],
+    ends: &ProbeEnds,
+    scope: &mut Scope<'_>,
+    id: u64,
+) -> Result<(), RunError> {
+    for (pi, p) in probes.iter().enumerate() {
+        let hit = match ends.get(pi) {
+            Some(Some(set)) => graph.adjacency_probe_in_set(id, p.dir, &p.types, set).map_err(RunError::Graph)?,
+            _ => graph.adjacency_probe_labeled(id, p.dir, &p.types, &p.labels).map_err(RunError::Graph)?,
+        };
+        scope.bind(&p.local, Value::Bool(hit));
+    }
+    Ok(())
+}
+
+/// Why a seek's rows were read a record at a time with
+/// [`Graph::set_sought_rows_from_columns`] on (ledger L-2502): its place in
+/// `crate::counters::SOUGHT_ROWS_READ_PER_ID`, whose reasons
+/// `SOUGHT_ROWS_READ_PER_ID_REASONS` names in this order.
+#[derive(Clone, Copy)]
+enum ReadPerId {
+    NotCurrent = 0,
+    NotAtOneVintage = 1,
+    Limit = 2,
+    Encrypted = 3,
+    Shape = 4,
+}
+
+impl ReadPerId {
+    /// Count the reason; `None`, the record read for each sought id.
+    fn counted(self) -> Option<SoughtColumns> {
+        match self {
+            ReadPerId::NotCurrent => {
+                counted!("interp.columnar sought rows read per id: a column not current");
+            }
+            ReadPerId::NotAtOneVintage => {
+                counted!("interp.columnar sought rows read per id: the columns not at one vintage");
+            }
+            ReadPerId::Limit => {
+                counted!("interp.columnar sought rows read per id: a limit");
+            }
+            ReadPerId::Encrypted => {
+                counted!("interp.columnar sought rows read per id: an encrypted property");
+            }
+            ReadPerId::Shape => {
+                counted!("interp.columnar sought rows read per id: another shape");
+            }
+        }
+        crate::counters::SOUGHT_ROWS_READ_PER_ID[self as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        None
+    }
+}
+
+/// A cached value column a seek's rows read, and each distinct sought id's
+/// place in it, in id order (ledger L-2502).
+type ColumnPlaces = (crate::CachedValues, Vec<Option<usize>>);
+
+/// A seek's rows read from its label's cached columns (ledger L-2502): the
+/// columns taken at one vintage, each sought id's place in each, and the
+/// label's members as read before the take.
+struct SoughtColumns {
+    label: String,
+    members: crate::MembersView,
+    /// The sought ids, in the seek's order.
+    ids: Vec<u64>,
+    /// Each sought id's place among the distinct ids in order, where the
+    /// seek's were not: what the columns' places are indexed by.
+    sorted_at: Option<Vec<usize>>,
+    /// Each value column read, by property: the column and each distinct
+    /// sought id's place in it, in id order; `None` for a property nothing
+    /// ever wrote.
+    values: Vec<(String, Option<ColumnPlaces>)>,
+    /// Each presence-only column read, by property: whether each distinct
+    /// sought id, in id order, holds the property; `None` for a property
+    /// nothing ever wrote.
+    presence: Vec<(String, Option<Vec<bool>>)>,
+}
+
+impl SoughtColumns {
+    /// The `i`-th sought id's node as a projected get of the properties its
+    /// rows read returns it (`Graph::node_projected`): its id, the label and
+    /// those properties; for a property read only as present, `true` where
+    /// the node holds it. `None` where the id is no longer a member of the
+    /// label, as a get finds such a node gone or under another label.
+    fn node(&self, graph: &Graph, i: usize) -> Option<Value> {
+        let id = self.ids[i];
+        if !graph.members_contains(&self.members, id) {
+            counted!("interp.columnar sought id no longer a member was left out");
+            return None;
+        }
+        let j = self.sorted_at.as_ref().map_or(i, |at| at[i]);
+        let mut props = BTreeMap::new();
+        for (name, column) in &self.values {
+            if let Some((col, at)) = column {
+                if let Some(p) = at[j] {
+                    props.insert(name.clone(), col[p].1.clone());
+                }
+            }
+        }
+        for (name, held) in &self.presence {
+            if held.as_ref().is_some_and(|h| h[j]) {
+                props.insert(name.clone(), Value::Bool(true));
+            }
+        }
+        Some(crate::materialise::node(id, vec![self.label.clone()], props))
+    }
+}
+
+/// The rows of a seek's `ids` read from its one label's cached property
+/// columns (ledger L-2502), or `None`: a projected record read for each, the
+/// reason counted (`ReadPerId`).
+///
+/// A record read costs a block-index search, a decrypt at rest and a decode,
+/// about 3.4 us a row; a thousand sought rows listed in 3.5 ms where the walk
+/// over the same label's cached columns took 1.9. Taken where the ids come
+/// from one label, no read set binds a pattern, a degree, a label or a type,
+/// no transaction's own writes are buffered on the thread, the statement has
+/// no LIMIT without an ORDER BY (which reads only the records it needs,
+/// newest first, fix 114), no property read is encrypted, and every column
+/// the rows read is current (`Graph::prop_columns_current`). The label's
+/// members are read next, then the columns taken at one vintage
+/// (`Graph::prop_columns_at_one_vintage`), handles only; each column is then
+/// restricted to the ids outside the cache's lock (`places_of`). A row is
+/// read for a sought id still a member, its values all of one vintage, and
+/// the caller judges it by the statement's predicate as it judges a record:
+/// a node that left the range since the seek is dropped, and one that entered
+/// it is not among the ids, as before.
+fn sought_rows_from_columns(
+    graph: &Graph,
+    source: &Source,
+    read_sets: &[&Reads],
+    ids: &[u64],
+    limited: bool,
+) -> Result<Option<SoughtColumns>, RunError> {
+    if !graph.sought_rows_from_columns_enabled() {
+        return Ok(None);
+    }
+    let label = match source {
+        Source::Nodes { labels, any_of } if labels.len() == 1 && any_of.is_empty() => labels[0].clone(),
+        _ => return Ok(ReadPerId::Shape.counted()),
+    };
+    let plain = read_sets
+        .iter()
+        .all(|r| r.probes.is_empty() && r.degrees.is_empty() && r.labels.is_empty() && !r.type_read);
+    if !plain || graph.in_txn_with_writes() {
+        return Ok(ReadPerId::Shape.counted());
+    }
+    if limited {
+        return Ok(ReadPerId::Limit.counted());
+    }
+    let mut values: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for r in read_sets {
+        values.extend(r.props.iter().cloned());
+    }
+    let mut presence: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for r in read_sets {
+        presence.extend(r.presence.iter().filter(|p| !values.contains(*p)).cloned());
+    }
+    let values: Vec<String> = values.into_iter().collect();
+    let presence: Vec<String> = presence.into_iter().collect();
+    if values.iter().chain(&presence).any(|p| graph.is_encrypted_property(p)) {
+        return Ok(ReadPerId::Encrypted.counted());
+    }
+    #[cfg(any(test, feature = "race-hooks-for-test"))]
+    crate::sought_columns_seam(graph, crate::SoughtColumnsAt::Sought);
+    if !graph.prop_columns_current(&label, &values, &presence) {
+        return Ok(ReadPerId::NotCurrent.counted());
+    }
+    let members = graph.members_all(std::slice::from_ref(&label)).map_err(RunError::Graph)?;
+    let Some(taken) = graph.prop_columns_at_one_vintage(&label, &values, &presence) else {
+        return Ok(ReadPerId::NotAtOneVintage.counted());
+    };
+    #[cfg(any(test, feature = "race-hooks-for-test"))]
+    crate::sought_columns_seam(graph, crate::SoughtColumnsAt::Taken);
+    // The columns are restricted to the distinct ids in order; a seek's ids
+    // out of order (an IN list's values, a union) are placed through them.
+    let (sorted, sorted_at) = if ids.windows(2).all(|w| w[0] < w[1]) {
+        (std::borrow::Cow::Borrowed(ids), None)
+    } else {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let at = ids.iter().map(|id| sorted.partition_point(|s| s < id)).collect();
+        (std::borrow::Cow::Owned(sorted), Some(at))
+    };
+    let values = values
+        .into_iter()
+        .zip(taken.values)
+        .map(|(name, col)| {
+            let column = col.map(|c| {
+                let at = places_of(&c[..], |e| e.0, &sorted);
+                (c, at)
+            });
+            (name, column)
+        })
+        .collect();
+    let presence = presence
+        .into_iter()
+        .zip(taken.presence)
+        .map(|(name, col)| (name, col.map(|c| places_of(&c[..], |id| *id, &sorted).iter().map(Option::is_some).collect())))
+        .collect();
+    counted!("interp.columnar sought rows read from the cached columns");
+    crate::counters::SOUGHT_ROWS_FROM_COLUMNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Some(SoughtColumns {
+        label,
+        members,
+        ids: ids.to_vec(),
+        sorted_at,
+        values,
+        presence,
+    }))
+}
+
+/// Where each of `ids` (ascending) sits in `col` (ascending by `key`), `None`
+/// where it does not (ledger L-2502): by a merge across the entries the ids
+/// span, or by a galloping search for each from the place of the one before,
+/// whichever takes fewer steps, the span's entries and the ids against the
+/// ids times the column's depth. A few ids spread over a wide label cost
+/// their searches, never the label.
+fn places_of<T>(col: &[T], key: impl Fn(&T) -> u64, ids: &[u64]) -> Vec<Option<usize>> {
+    let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
+        return Vec::new();
+    };
+    let lo = col.partition_point(|e| key(e) < first);
+    let hi = col.partition_point(|e| key(e) <= last);
+    let depth = (usize::BITS - col.len().leading_zeros()) as usize;
+    if (hi - lo).saturating_add(ids.len()) <= ids.len().saturating_mul(depth.max(1)) {
+        counted!("interp.columnar sought columns restricted by a merge");
+        places_by_merge(&col[..hi], &key, ids, lo)
+    } else {
+        counted!("interp.columnar sought columns restricted by a galloping search");
+        places_by_search(&col[..hi], &key, ids, lo)
+    }
+}
+
+/// [`places_of`] by a merge from `lo`.
+fn places_by_merge<T>(col: &[T], key: &impl Fn(&T) -> u64, ids: &[u64], lo: usize) -> Vec<Option<usize>> {
+    let mut c = lo;
+    ids.iter()
+        .map(|&id| {
+            while c < col.len() && key(&col[c]) < id {
+                c += 1;
+            }
+            (c < col.len() && key(&col[c]) == id).then_some(c)
+        })
+        .collect()
+}
+
+/// [`places_of`] by a galloping search for each id from the place of the one
+/// before, starting at `lo`: past 1, 2, 4, ... entries until one that is not
+/// under the id, then a binary search of that last stride. An id `gap`
+/// entries on costs about twice log2(gap) steps, each near the one before. A
+/// binary search of the whole rest of the column took fewer steps, but its
+/// first ones were far apart, and in a column larger than the processor's
+/// cache each missed it.
+fn places_by_search<T>(col: &[T], key: &impl Fn(&T) -> u64, ids: &[u64], lo: usize) -> Vec<Option<usize>> {
+    let mut c = lo;
+    ids.iter()
+        .map(|&id| {
+            let rest = &col[c..];
+            // Every entry of rest[..under] is under the id; rest[end - 1] is
+            // not, or `end` is past the column.
+            let (mut under, mut end) = (0usize, 1usize);
+            while end <= rest.len() && key(&rest[end - 1]) < id {
+                under = end;
+                end = end.saturating_mul(2);
+            }
+            let end = end.min(rest.len());
+            c += under + rest[under..end].partition_point(|e| key(e) < id);
+            (c < col.len() && key(&col[c]) == id).then_some(c)
+        })
+        .collect()
+}
+
 /// Bind the items' locals for one survivor from a projected node get —
-/// the fallback when the survivors' span is too wide for a column read.
-/// Probes and degrees are not bound here; a plan that reads them declines
-/// this path.
+/// the fallback when the survivors' span is too wide for a column read,
+/// and the sought path. Probes and degrees are not bound here: the sought
+/// path binds probes after it ([`bind_probes_of`]), and a plan that reads
+/// a degree, or the fallback a probe, declines.
 fn bind_from_projected(reads: &Reads, scope: &mut Scope<'_>, node: Option<&Value>) {
     let (labels, props): (&[String], Option<&BTreeMap<String, Value>>) = match node {
         Some(Value::Node { labels, props, .. }) => (labels, Some(props)),
@@ -3955,7 +6076,7 @@ fn bind_from_projected(reads: &Reads, scope: &mut Scope<'_>, node: Option<&Value
 /// column) for one bound survivor, pushing the row with its id trailing.
 /// Fix 94: the walk column a `RETURN DISTINCT n.p` (one item, no ORDER
 /// BY) projects — `Some(column index)` — or `None` for any other shape.
-/// `MATCH (n:UserDataNode {nodeType: 'email'}) WHERE n.userId IS NOT NULL
+/// `MATCH (n:Alder {nodeType: 'email'}) WHERE n.userId IS NOT NULL
 /// RETURN DISTINCT n.userId AS userId` bound, evaluated, boxed into a row
 /// and canonically re-keyed every one of 18,373 survivors to keep two
 /// values (12.4 ms against Neo4j's 6.9 on the mirror); the column holds
@@ -4037,13 +6158,15 @@ fn emit_column_rows(
         for &ci in cis {
             let col = &mut walk.columns[ci];
             let cur = &mut walk.cursors[ci];
-            while *cur < col.len() && col[*cur].0 < id {
+            let entries = col.entries();
+            while *cur < entries.len() && entries[*cur].0 < id {
                 *cur += 1;
             }
-            // TAKEN, not cloned — the same trade `Walk::bind` makes, and the
-            // reason `all_column_items` refuses to serve one column twice.
-            out.push(if *cur < col.len() && col[*cur].0 == id {
-                std::mem::replace(&mut col[*cur].1, Value::Null)
+            // TAKEN from a column the walk owns, cloned from a view — the
+            // same trade `Walk::bind_named` makes, and the reason `all_column_items`
+            // refuses to serve one column twice.
+            out.push(if *cur < entries.len() && entries[*cur].0 == id {
+                col.take_or_clone(*cur)
             } else {
                 Value::Null
             });
@@ -4067,7 +6190,7 @@ fn dedup_one_column(
     rows: &mut Vec<Vec<Value>>,
     keys: &mut Vec<Vec<Value>>,
 ) {
-    let col = &walk.columns[ci];
+    let col = walk.columns[ci].entries();
     let mut cur = walk.cursors[ci];
     let mut seen_str: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut seen_other: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
@@ -4105,7 +6228,7 @@ fn project_row(
     for it in &plan.items {
         out.push(match it {
             ProjItemPlan::Expr(e) => eval_with(e, scope, None).map_err(RunError::Eval)?,
-            ProjItemPlan::Bare => Value::Null,
+            ProjItemPlan::Bare | ProjItemPlan::Late(_) => Value::Null,
         });
     }
     let mut k = Vec::new();
@@ -4124,13 +6247,474 @@ fn project_row(
     Ok(())
 }
 
+/// Rows an ORDER BY with a LIMIT holds at the least before it keeps its best
+/// ([`hold_projected`]): so a sort of the rows held is paid once in so many.
+const TOP_ROWS_AT_LEAST: usize = 1024;
+
+/// Charge the projected rows to the statement's meter ([`held_check`]),
+/// keeping first, under an ORDER BY with a LIMIT of `top` rows (its skip
+/// and limit), the best `top` of them once twice that are held.
+///
+/// The projection held every row that passed its filter and ordered them
+/// only once the scan had ended, to keep `top` (ledger L-2094): `MATCH
+/// (s:Brook) WHERE … RETURN s.chestnutBark, s.title, s.summary ORDER BY
+/// s.acornHue DESC LIMIT 20` held every story's title and summary. The
+/// rows kept are those the sort at the end keeps, in the order it puts them:
+/// a row ties with an earlier one as it arrived after it, and the best of
+/// each prefix holds the best of the whole.
+fn hold_projected(
+    graph: &Graph,
+    held: &mut crate::stmt_memory::Charge,
+    plan: &ProjPlan,
+    top: Option<usize>,
+    rows: &mut Vec<Vec<Value>>,
+    keys: &mut Vec<Vec<Value>>,
+) -> Result<(), RunError> {
+    if let Some(cap) = top {
+        if rows.len() >= cap.saturating_mul(2).max(TOP_ROWS_AT_LEAST) && keys.len() == rows.len() {
+            let order = match &plan.order_by_column {
+                Some(by_col) if !by_col.is_empty() => sorted_indices_by_column(by_col, rows),
+                _ => sorted_indices(&plan.order, keys),
+            };
+            let kept: Vec<usize> = order.into_iter().take(cap).collect();
+            let kept_rows: Vec<Vec<Value>> = kept.iter().map(|&i| std::mem::take(&mut rows[i])).collect();
+            let kept_keys: Vec<Vec<Value>> = kept.iter().map(|&i| std::mem::take(&mut keys[i])).collect();
+            *rows = kept_rows;
+            *keys = kept_keys;
+            counted!("interp.columnar projection kept its best rows of an ORDER BY with a LIMIT");
+        }
+    }
+    held_check(graph, held, rows.len(), || rows.last().map_or(0, |r| crate::stmt_memory::values_bytes(r)))
+}
+
+/// Members the first window of a streamed capped filter reads
+/// ([`stream_capped_filter`]): what they hold sizes every window after.
+const STREAM_FIRST_WINDOW: usize = 16;
+
+/// What one window of a streamed capped filter's columns holds, about: each
+/// window after the first is sized to it from what the window before held a
+/// member.
+const STREAM_WINDOW_BYTES: u64 = 2 << 20;
+
+/// What a capped filter's columns may hold, read whole, before it streams
+/// them, when the property-column cache keeps nothing.
+const STREAM_ABOVE_UNCACHED: u64 = 64 << 20;
+
+/// What a walk's value and presence columns hold that it charges: a view of
+/// the cache's column none ([`WalkColumn::held_bytes`]).
+fn walk_bytes(walk: &Walk) -> u64 {
+    let presence = walk.presence.iter().fold(0u64, |a, (_, ids, _)| a.saturating_add(ids.len() as u64 * 8));
+    walk.columns.iter().fold(presence, |a, c| a.saturating_add(c.held_bytes()))
+}
+
+/// A LIMIT over a filter whose columns are wide, STREAMED a window of
+/// members at a time (ledger L-2126): each window's columns read, its
+/// members judged and projected, and the window let go of before the next,
+/// stopping at the limit. `None` leaves the statement to the whole-label
+/// walk: no limit, no predicate, a relationship source, a probe or degree
+/// to resolve over the population, columns the property-column cache holds,
+/// or columns narrow enough to read whole.
+///
+/// The whole-label walk read the predicate's columns over every member
+/// before judging one: on a loaded server (2026-11-04) `MATCH (e:Bramble)
+/// WHERE e.status IN $live AND any(n IN $needles WHERE coalesce(e.context,
+/// '') CONTAINS n OR coalesce(e.results, '') CONTAINS n) RETURN … LIMIT 1`
+/// was refused holding 3.5 to 3.6 GB of text a pipelined scan holds one
+/// record of. Wide is judged from the first window: when the columns read
+/// whole would hold more than the property-column cache keeps, a whole read
+/// buys no later statement anything, and when they would pass the
+/// statement's share it cannot be held at all. The windows visit the
+/// members in the whole walk's order (fix 82's chunks), so the rows found
+/// are the ones it finds, and they come back in id order as its do.
+///
+/// THE CONJUNCTS THAT READ NO WIDE COLUMN ARE JUDGED FIRST (ledger L-2299):
+/// a chunk's members that a narrow conjunct is False of are dropped from
+/// those conjuncts' own columns ([`narrow_first`]), and the windows read
+/// the wide columns for the members left. From the first chunk where the
+/// cache holds those columns current, and from the second otherwise, once
+/// a chunk has not filled the limit. An application's weakness
+/// projector asks for the CVEs whose JSON of weaknesses is newer than its
+/// projection, and where all are projected the stream read every member's
+/// kilobytes of JSON to learn, from two integers, that none was wanted. The
+/// rows found are the same and in the same order: a member dropped there is
+/// one the full WHERE drops, and the chunks are visited as they were.
+#[allow(clippy::too_many_arguments)]
+fn stream_capped_filter(
+    graph: &Graph,
+    plan: &ProjPlan,
+    reads: &Reads,
+    two_phase: bool,
+    cap: Option<usize>,
+    top_rows: Option<usize>,
+    scope: &mut Scope<'_>,
+    rows: &mut Vec<Vec<Value>>,
+    keys: &mut Vec<Vec<Value>>,
+    held: &mut crate::stmt_memory::Charge,
+) -> Result<Option<(Vec<u64>, usize)>, RunError> {
+    let (Some(cap), Some(pred)) = (cap, &plan.pred) else {
+        return Ok(None);
+    };
+    let Source::Nodes { labels, any_of } = &plan.source else {
+        return Ok(None);
+    };
+    if !reads.probes.is_empty() || !reads.degrees.is_empty() || reads.props.is_empty() {
+        return Ok(None);
+    }
+    if labels.len() == 1
+        && any_of.is_empty()
+        && graph.prop_columns_current(&labels[0], &reads.props, &reads.presence_only())
+    {
+        return Ok(None);
+    }
+    let members = if any_of.is_empty() {
+        graph.members_all(labels)
+    } else {
+        graph.members_any(any_of)
+    }
+    .map_err(RunError::Graph)?
+    .to_arc_vec();
+    let n = members.len();
+    if n <= STREAM_FIRST_WINDOW.saturating_mul(2) {
+        return Ok(None);
+    }
+    let both_ends = scan_from_both_ends(n, Some(cap), true);
+    let first_chunk = if both_ends { n.div_ceil(PRED_CHUNK) - 1 } else { 0 };
+    let window_of = |at: usize, len: usize, end: usize| -> std::sync::Arc<Vec<u64>> {
+        std::sync::Arc::new(members[at..end.min(at.saturating_add(len))].to_vec())
+    };
+    let first_end = n.min((first_chunk + 1) * PRED_CHUNK);
+    let Some(first) = load_walk_exact(
+        graph,
+        &plan.source,
+        reads,
+        Some(window_of(first_chunk * PRED_CHUNK, STREAM_FIRST_WINDOW, first_end)),
+        None,
+        vec![None; reads.probes.len()],
+    )?
+    else {
+        return Ok(None);
+    };
+    let per_member = walk_bytes(&first) / (first.members.len().max(1) as u64);
+    if !too_wide_to_read_whole(graph, held, per_member.saturating_mul(n as u64)) {
+        return Ok(None);
+    }
+    counted!("interp.columnar projection streamed its capped filter a window at a time");
+    // What each value column holds a member, from the first window: which
+    // of them are narrow is asked of it (`narrow_conjuncts`).
+    let widths: Vec<u64> = {
+        let len = first.members.len().max(1) as u64;
+        first.columns.iter().map(|col| col.held_bytes() / len).collect()
+    };
+    let mut offered = narrow_conjuncts(graph, held, pred, reads, &widths, n);
+    // WHEN THEY ARE JUDGED FIRST. Columns the property-column cache holds
+    // current cost this statement nothing, and the narrow conjuncts are
+    // judged from them from the first chunk: the projector's poll, once one
+    // asking has kept them, reads the wide column for what they leave and
+    // no more. Columns it does not hold are read whole only once a chunk
+    // has not filled the limit: a limit its first chunk fills has read no
+    // column whole, as before, and one it does not fill has shown the
+    // filter rejects most of what it reads.
+    let from_the_start = match (&offered, labels.as_slice()) {
+        (Some((_, narrow)), [label]) if any_of.is_empty() => {
+            graph.prop_columns_current(label, &narrow.props, &narrow.presence_only())
+        }
+        _ => false,
+    };
+    let mut narrow: Option<NarrowFirst<'_>> = None;
+    let mut survivors: Vec<u64> = Vec::new();
+    let mut window = STREAM_FIRST_WINDOW;
+    let mut first = Some(first);
+    let mut done = false;
+    for (turn, c) in scan_chunk_order(n, Some(cap), true).into_iter().enumerate() {
+        let (lo, hi) = (c * PRED_CHUNK, n.min((c + 1) * PRED_CHUNK));
+        if turn == usize::from(!from_the_start) {
+            if let Some((conjuncts, narrow_reads)) = offered.take() {
+                narrow = narrow_first(graph, &plan.source, conjuncts, narrow_reads, &members)?;
+                if narrow.is_some() {
+                    // The first window was read for members the narrow
+                    // conjuncts have not judged: let go of, unread.
+                    first = None;
+                }
+            }
+        }
+        let left = match narrow.as_mut() {
+            Some(narrow) => Some(narrow.left_of(graph, &members, lo, hi, scope)?),
+            None => None,
+        };
+        let population: &[u64] = left.as_deref().unwrap_or(&members[lo..hi]);
+        let (mut at, end) = (0, population.len());
+        while at < end && !done {
+            let mut walk = match first.take() {
+                Some(w) => w,
+                None => match load_walk_exact(
+                    graph,
+                    &plan.source,
+                    reads,
+                    Some(std::sync::Arc::new(population[at..end.min(at.saturating_add(window))].to_vec())),
+                    None,
+                    vec![None; reads.probes.len()],
+                )? {
+                    Some(w) => w,
+                    None => return Err(RunError::Semantic("a window of a streamed filter declined its read".into())),
+                },
+            };
+            let len = walk.members.len().max(1);
+            // Sized before the binds, which move the values out.
+            let per = (walk_bytes(&walk) / len as u64).max(1);
+            // Named once a window (ledger L-2673). The scope is cleared for
+            // each row: `project_row` binds the row's columns into it.
+            let names = walk.locals_for(reads);
+            for mi in 0..walk.members.len() {
+                let id = walk.members[mi];
+                scope.locals.clear();
+                walk.bind_named(graph, reads, &names, scope, mi, id)?;
+                let v = eval_with(pred, scope, None).map_err(RunError::Eval)?;
+                match v.truth() {
+                    Some(Truth::True) => {}
+                    Some(_) => continue,
+                    None => {
+                        return Err(RunError::Semantic(format!("WHERE takes a boolean, got {}", v.type_name())));
+                    }
+                }
+                if two_phase {
+                    survivors.push(id);
+                    done = survivors.len() >= cap;
+                } else {
+                    project_row(plan, scope, id, rows, keys)?;
+                    hold_projected(graph, held, plan, top_rows, rows, keys)?;
+                    done = rows.len() >= cap;
+                }
+                if done {
+                    counted!("interp.columnar projection stopped at the limit");
+                    break;
+                }
+            }
+            at += len;
+            // The next window sized from what this one held a member, and
+            // this one's columns let go of before it is read.
+            window = usize::try_from(STREAM_WINDOW_BYTES / per).unwrap_or(PRED_CHUNK).clamp(1, PRED_CHUNK);
+            drop(walk);
+        }
+        if done {
+            break;
+        }
+    }
+    if both_ends {
+        survivors.sort_unstable();
+        sort_rows_by_trailing_id(rows, keys);
+    }
+    Ok(Some((survivors, n)))
+}
+
+/// The conjuncts of a streamed capped filter that read no wide column by
+/// value, the reads that bind them, and their columns over the label whole
+/// ([`narrow_first`], ledger L-2299): aligned to the label's members where
+/// the property-column cache serves them, and as a walk of them otherwise.
+struct NarrowFirst<'p> {
+    conjuncts: Vec<&'p Expr>,
+    reads: Reads,
+    /// The columns aligned to the members: the conjuncts are judged a
+    /// column at a time, as a filter over narrow columns alone is.
+    columns: Option<AlignedColumns>,
+    /// Their walk, where the cache serves no aligned columns (a source of
+    /// several labels, a cache that keeps nothing): judged a member at a
+    /// time, under its locals' names, made once for its every chunk (ledger
+    /// L-2673).
+    walk: Option<(Walk, WalkLocals)>,
+}
+
+impl NarrowFirst<'_> {
+    /// The members at `lo..end` of the population that no narrow conjunct
+    /// is False of, in the population's order.
+    ///
+    /// A member is dropped ONLY where a conjunct is False of it: the AND
+    /// drops such a row whatever its other operands are, and whatever they
+    /// raise of a value (ledger L-2251), so the full WHERE would have
+    /// dropped it. One a conjunct is unknown of, or raises for, is kept:
+    /// the full WHERE judges it over the window's columns, and answers or
+    /// refuses as it always did. A conjunct the column evaluator declines
+    /// for a chunk judges none of that chunk's members.
+    fn left_of(
+        &mut self,
+        graph: &Graph,
+        members: &[u64],
+        lo: usize,
+        end: usize,
+        scope: &mut Scope<'_>,
+    ) -> Result<Vec<u64>, RunError> {
+        if lo >= end {
+            return Ok(Vec::new());
+        }
+        scope.locals.clear();
+        if let Some(columns) = &self.columns {
+            let (view, n) = (columns.view(lo, end), end - lo);
+            let mut dropped = vec![false; n];
+            for conjunct in &self.conjuncts {
+                let Some(answers) = crate::vectorized::eval_column(conjunct, "", n, &view, scope) else {
+                    continue;
+                };
+                for (at, answer) in answers.iter().enumerate() {
+                    if matches!(answer.truth(), Some(Truth::False)) {
+                        dropped[at] = true;
+                    }
+                }
+            }
+            return Ok(members[lo..end].iter().zip(dropped).filter(|(_, d)| !d).map(|(id, _)| *id).collect());
+        }
+        let Some((walk, names)) = self.walk.as_mut() else {
+            return Ok(members[lo..end].to_vec());
+        };
+        let mut left = Vec::new();
+        // The chunks are visited from both ends: the cursors are placed at
+        // each chunk's first member (fix 109).
+        walk.seek_cursors(walk.members[lo]);
+        // Kept from row to row: the conjuncts bind nothing into the scope, and
+        // each bind rebinds every local of the walk's.
+        let mut walk_slots = 0;
+        for mi in lo..end {
+            let id = walk.members[mi];
+            scope.locals.truncate(walk_slots);
+            walk.bind_named(graph, &self.reads, names, scope, mi, id)?;
+            walk_slots = scope.locals.len();
+            let dropped = self
+                .conjuncts
+                .iter()
+                .any(|c| matches!(eval_with(c, scope, None).map(|v| v.truth()), Ok(Some(Truth::False))));
+            if !dropped {
+                left.push(id);
+            }
+        }
+        Ok(left)
+    }
+}
+
+/// Whether `e` reads `local` anywhere but as the operand of an `IS [NOT]
+/// NULL`: for its value, that is, and not only for its presence.
+fn reads_its_value(e: &Expr, local: &str) -> bool {
+    match e {
+        Expr::IsNull { of, .. } if matches!(of.as_ref(), Expr::Var(v) if v == local) => false,
+        Expr::Var(v) => v == local,
+        _ => {
+            let mut found = false;
+            crate::interp::for_each_child(e, &mut |c| found = found || reads_its_value(c, local));
+            found
+        }
+    }
+}
+
+/// The conjuncts of `pred` that read no wide column by value, and the reads
+/// that bind them; `None` where there is none.
+///
+/// `widths` is what each value column of `reads` holds a member, from the
+/// stream's first window. A column is NARROW where it and the narrower
+/// ones, read whole, would not have made the statement stream
+/// ([`too_wide_to_read_whole`]): columns the whole-label walk reads whole
+/// and the property-column cache keeps. A conjunct is narrow where every
+/// property it reads the value of is; a property it only tests for presence
+/// costs its keys, whatever its values hold, and labels and the id cost
+/// nothing.
+fn narrow_conjuncts<'p>(
+    graph: &Graph,
+    held: &crate::stmt_memory::Charge,
+    pred: &'p Expr,
+    reads: &Reads,
+    widths: &[u64],
+    n: usize,
+) -> Option<(Vec<&'p Expr>, Reads)> {
+    let mut by_width: Vec<(u64, usize)> = widths.iter().copied().zip(0..).collect();
+    by_width.sort_unstable();
+    let mut narrow_props: Vec<&str> = Vec::new();
+    let mut together = 0u64;
+    for (per_member, ci) in by_width {
+        together = together.saturating_add(per_member);
+        if too_wide_to_read_whole(graph, held, together.saturating_mul(n as u64)) {
+            break;
+        }
+        narrow_props.push(reads.props.get(ci)?);
+    }
+    let mut narrow = Reads {
+        tag: reads.tag.clone(),
+        id_read: reads.id_read,
+        labels: reads.labels.clone(),
+        ..Reads::default()
+    };
+    let mut taken: Vec<&Expr> = Vec::new();
+    'conjunct: for conjunct in pred.conjuncts() {
+        let mut free = Vec::new();
+        crate::interp::free_vars_of(conjunct, &mut free);
+        let (mut values, mut tested): (Vec<&String>, Vec<&String>) = (Vec::new(), Vec::new());
+        for p in reads.props.iter().chain(reads.presence.iter()) {
+            let local = local_for_prop(&reads.tag, p);
+            if !free.contains(&local) {
+                continue;
+            }
+            if !reads_its_value(conjunct, &local) {
+                tested.push(p);
+            } else if narrow_props.contains(&p.as_str()) {
+                values.push(p);
+            } else {
+                continue 'conjunct;
+            }
+        }
+        values.into_iter().for_each(|p| narrow.note_prop(p));
+        tested.into_iter().for_each(|p| narrow.note_presence(p));
+        taken.push(conjunct);
+    }
+    (!taken.is_empty()).then_some((taken, narrow))
+}
+
+/// A streamed capped filter's narrow conjuncts with their columns over the
+/// label whole (ledger L-2299), or `None`: their read declined, or it
+/// walked another population than `members`.
+///
+/// Where the property-column cache serves the columns aligned to the
+/// members, they are taken from it and nothing is read. Otherwise they are
+/// read by the whole-label walk's own read, which keeps them in the cache
+/// as a statement that read only them would, and are then taken from it
+/// aligned; a source the cache serves no aligned columns for (several
+/// labels) is judged from the walk itself.
+fn narrow_first<'p>(
+    graph: &Graph,
+    source: &Source,
+    conjuncts: Vec<&'p Expr>,
+    narrow: Reads,
+    members: &[u64],
+) -> Result<Option<NarrowFirst<'p>>, RunError> {
+    let label = match source {
+        Source::Nodes { labels, any_of } if labels.len() == 1 && any_of.is_empty() => Some(labels[0].as_str()),
+        _ => None,
+    };
+    let mut columns = label.and_then(|l| aligned_columns(graph, l, &narrow, members));
+    let mut walk = None;
+    if columns.is_none() {
+        let Some(read) = load_walk_exact(graph, source, &narrow, None, None, Vec::new())? else {
+            return Ok(None);
+        };
+        if read.members.as_slice() != members {
+            return Ok(None);
+        }
+        columns = label.and_then(|l| aligned_columns(graph, l, &narrow, members));
+        if columns.is_none() {
+            let names = read.locals_for(&narrow);
+            walk = Some((read, names));
+        }
+    }
+    counted!("interp.columnar projection judged its narrow conjuncts before a window's wide columns");
+    Ok(Some(NarrowFirst {
+        conjuncts,
+        reads: narrow,
+        columns,
+        walk,
+    }))
+}
+
 /// The columnar PROJECTION scan with late materialisation: the filter, the
 /// projected expressions and the order keys are evaluated from columns;
 /// the rows are ordered and paged; only then is a bare `n` materialised,
-/// for the rows that remain. `MATCH (e:WorkflowExecution) WHERE e.status
+/// for the rows that remain. `MATCH (e:Bramble) WHERE e.status
 /// IN […] RETURN e ORDER BY e.started_at DESC LIMIT 500` decoded every
 /// candidate in full to keep 500 (5.2 s on the production port); `MATCH
-/// (s:Bio:Species) RETURN s.taxonId, s.scientificName, s.commonName ORDER
+/// (s:Chestnut:Burdock) RETURN s.chestnutBurl, s.chestnutRind, s.commonName ORDER
 /// BY s.commonName` (163k rows, 5.7 s) built a node and a row per member
 /// to read three properties. Rows without ORDER BY come out in member
 /// (id) order — the general path's order over the same population.
@@ -4143,13 +6727,17 @@ pub(crate) fn try_columnar_projection(
         sometimes!("interp.columnar paths switched off", true);
         return Ok(None);
     }
-    let Some(plan) = recognise_projection(q) else {
+    // elementId() over imported identities is the graph's to answer, and
+    // this lane evaluates without it (ledger L-2348).
+    if graph.element_id_declines_query(q) {
+        return Ok(None);
+    }
+    let Some(mut plan) = recognise_projection(q) else {
         return Ok(None);
     };
-    let two_phase = plan.two_phase;
     // A LIMIT with no ORDER BY and no DISTINCT is satisfied by ANY skip+limit
     // rows, so the scan stops once it holds them rather than building a row
-    // per member and truncating. `MATCH (n:Bio) RETURN n LIMIT 100` built a
+    // per member and truncating. `MATCH (n:Chestnut) RETURN n LIMIT 100` built a
     // row for every Bio (110 ms on the production port) to keep 100.
     let early_cap: Option<usize> = if plan.order.is_empty() && !plan.distinct {
         match eval_count(graph, plan.limit.as_ref(), params, "LIMIT")? {
@@ -4162,11 +6750,65 @@ pub(crate) fn try_columnar_projection(
     } else {
         None
     };
+    // An ORDER BY with a LIMIT and no DISTINCT keeps its skip and limit of
+    // the rows, the best so far, holding no more than twice that at once
+    // (`hold_projected`).
+    let top_rows: Option<usize> = if !plan.order.is_empty() && !plan.distinct {
+        match eval_count(graph, plan.limit.as_ref(), params, "LIMIT")? {
+            Some(lim) => {
+                let skip = eval_count(graph, plan.skip.as_ref(), params, "SKIP")?.unwrap_or(0);
+                Some(skip.saturating_add(lim))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    // A PAGE'S ITEMS READ FOR ITS ROWS ALONE (ledger L-2333). The inbox page
+    // (`MATCH (n:Alder {nodeType: 'email', userId: $userId}) WHERE ..
+    // RETURN n.nodeId, n.subject, n.rawData, .. ORDER BY n.chestnutKnot DESC
+    // LIMIT $limit`) read its items over every survivor before the page,
+    // widened to the label whole (fix 78): the email bodies, 1.2 GB on
+    // A loaded server's meter, for thirty rows. On a page of at most
+    // `LATE_PAGE_ROWS`, a candidate whose column would be wide is read after
+    // the ORDER BY and the LIMIT, a projected get for each row left, kept or
+    // not: the page reads its rows' values, and a kept one no longer read
+    // ages out of the cache. A narrow column is read as before. Without the
+    // item beyond the predicate's reads the plan is one phase. An ORDER BY's
+    // page only: a LIMIT without one stops at its rows, and its seed may read
+    // only its first members (fix 52), where a sample of a column's width
+    // would be the statement's one read of the label.
+    let single_label = match &plan.source {
+        Source::Nodes { labels, any_of } if labels.len() == 1 && any_of.is_empty() => Some(labels[0].clone()),
+        _ => None,
+    };
+    if let (Some(page), Some(label)) = (top_rows, single_label) {
+        if page <= LATE_PAGE_ROWS {
+            let late: Vec<(usize, String)> = plan
+                .late_candidates
+                .iter()
+                .filter(|(_, p)| graph.prop_column_would_be_wide(&label, p))
+                .cloned()
+                .collect();
+            if !late.is_empty() {
+                for (i, p) in &late {
+                    plan.items[*i] = ProjItemPlan::Late(p.clone());
+                }
+                plan.reads.props.retain(|p| !late.iter().any(|(_, l)| l == p));
+                if plan.two_phase && !plan.reads.has_column_beyond(&plan.pred_reads) {
+                    plan.two_phase = false;
+                    let pred_reads = std::mem::take(&mut plan.pred_reads);
+                    plan.reads.merge(pred_reads);
+                }
+            }
+        }
+    }
+    let two_phase = plan.two_phase;
     if !two_phase && matches!(plan.source, Source::Nodes { .. }) {
         counted!("interp.columnar projection single-phase nodes");
     }
     let empty_vars = VarMap::new();
-    let mut scope = Scope::over(params, &empty_vars, graph.wall_ms(), graph.zone_provider());
+    let mut scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
     let truth_of = |v: Value| -> Result<bool, RunError> {
         match v.truth() {
             Some(Truth::True) => Ok(true),
@@ -4179,9 +6821,10 @@ pub(crate) fn try_columnar_projection(
     };
     let has_bare = plan.items.iter().any(|it| matches!(it, ProjItemPlan::Bare));
     let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut held = crate::stmt_memory::Charge::new();
     let mut keys: Vec<Vec<Value>> = Vec::new();
     // A selective property-equality SEEKS the derived range index rather
-    // than scanning the label: `WHERE c.primaryCountry = 'USA'` probes the
+    // than scanning the label: `WHERE c.chestnutSwell = 'USA'` probes the
     // ids carrying the value, keeps those under the label (checked per id
     // against the materialised node), and projects each - O(matches) node
     // gets, with no property column decoded over the whole label. Taken
@@ -4191,18 +6834,56 @@ pub(crate) fn try_columnar_projection(
     // plan is two-phase, so binding both is correct either way. The
     // columnar walk below is then skipped.
     let mut sought = false;
-    if plan.reads.probes.is_empty() && plan.reads.degrees.is_empty() {
+    // A sought node's patterns are bound by the walk's per-id rule, their far
+    // ends resolved once (ledger L-2326): the items' reads hold every pattern
+    // the predicate reads (`Reads::naming_after`). Its degrees are not bound
+    // here, so a plan that reads one declines this path.
+    if plan.reads.degrees.is_empty() && plan.pred_reads.degrees.is_empty() {
         if let Source::Nodes { labels, any_of } = &plan.source {
-            if any_of.is_empty() {
+            // A population of the labels the WHERE implies is sought a label at a
+            // time, as the count's is (ledger L-2712): left out here, one key
+            // under an OR of labels had each label's columns read whole, and
+            // read again by the next statement, as no cache entry holds them.
+            if any_of.is_empty() || !plan.seeks.is_empty() {
                 let cands = SeekCandidates {
                     seeks: &plan.seeks,
                     prefixes: &plan.prefixes,
                     ranges: &plan.ranges,
                     texts: &plan.texts,
                 };
-                if let Some(ids) = columnar_seek_ids(graph, labels, &cands, SeekUse::PerId, &scope)?
-                {
+                let mut found = if any_of.is_empty() {
+                    columnar_seek_ids(graph, labels, &cands, SeekUse::PerId, &scope)?
+                } else {
+                    columnar_any_label_seek(graph, any_of, &cands, &scope)?
+                };
+                // A disjunction's union (ledger L-2379), where the WHERE
+                // offers nothing else to seek: the ids it finds are a
+                // superset, and the predicate below is run over each, as over
+                // any seek's. What it registers waits for the ids to be taken.
+                let mut registers: Option<(String, Vec<Value>)> = None;
+                if found.is_none() && !plan.disjunctions.is_empty() {
+                    if let Some((ids, won, key, values)) =
+                        columnar_disjunction_seek(graph, labels, &plan.disjunctions, &scope)?
+                    {
+                        found = Some((ids, won));
+                        registers = Some((key, values));
+                    }
+                }
+                // A far end the column filter does not resolve declines the
+                // path, as it declines the walk.
+                let sought_ends = match &found {
+                    Some(_) if !plan.reads.probes.is_empty() => resolve_probe_ends(graph, &plan.reads, params)?,
+                    _ => Some(Vec::new()),
+                };
+                if let (Some((ids, won)), Some(sought_ends)) = (found, sought_ends) {
                     sought = true;
+                    if let Some((key, values)) = &registers {
+                        crate::interp::disjunction_seek_taken(graph, labels, key, values);
+                    }
+                    if !plan.reads.probes.is_empty() {
+                        counted!("interp.columnar projection bound a sought id's patterns");
+                    }
+                    won.count();
                     counted!("interp.statements run");
                     counted!("interp.columnar projection scans");
                     sometimes!("interp.columnar projection sought a property index", true);
@@ -4210,7 +6891,7 @@ pub(crate) fn try_columnar_projection(
                     // predicate's and the items' reads, labels always along.
                     // The full decode this was cost the whole record: the
                     // email listing's `{nodeType, userId}` seek decoded 37
-                    // UserDataNode records with their raw bodies to project
+                    // Alder records with their raw bodies to project
                     // `n.nodeId` for ten rows (2.5 ms on the mirror against
                     // Neo4j's 1.0).
                     let want: std::collections::BTreeSet<String> = plan
@@ -4228,8 +6909,8 @@ pub(crate) fn try_columnar_projection(
                     // creation order and the listings that cap without
                     // ordering are recency-filtered, so the k survivors sit
                     // at the END of id order: the production story pick
-                    // (`s.primaryTopic = $t AND s.status <> 'stale' AND
-                    // s.lastUpdatedAt > $cutoff … LIMIT 5`) read 1,324
+                    // (`s.chestnutLoam = $t AND s.status <> 'stale' AND
+                    // s.acornHue > $cutoff … LIMIT 5`) read 1,324
                     // sought stories ascending to find five recent ones
                     // (9 ms on the mirror, Neo4j 1.1). The k found come
                     // back in id order, as the label scan's do.
@@ -4244,17 +6925,32 @@ pub(crate) fn try_columnar_projection(
                     } else {
                         ids
                     };
-                    for id in order {
-                        let node = graph.node_projected(id, &want).map_err(RunError::Graph)?;
+                    // The rows from the label's cached columns where they are
+                    // current (ledger L-2502), else a record read for each.
+                    let from_columns = sought_rows_from_columns(
+                        graph,
+                        &plan.source,
+                        &[&plan.pred_reads, &plan.reads],
+                        &order,
+                        early_cap.is_some(),
+                    )?;
+                    for (i, &id) in order.iter().enumerate() {
+                        let node = match &from_columns {
+                            Some(columns) => columns.node(graph, i),
+                            None => graph.node_projected(id, &want).map_err(RunError::Graph)?,
+                        };
                         let Some(Value::Node { labels: nl, .. }) = &node else {
                             continue;
                         };
-                        if !labels.iter().all(|l| nl.contains(l)) {
+                        let carries = labels.iter().all(|l| nl.contains(l))
+                            && (any_of.is_empty() || any_of.iter().any(|l| nl.contains(l)));
+                        if !carries {
                             continue; // the value carries this prop under another label
                         }
                         scope.locals.clear();
                         bind_from_projected(&plan.pred_reads, &mut scope, node.as_ref());
                         bind_from_projected(&plan.reads, &mut scope, node.as_ref());
+                        bind_probes_of(graph, &plan.reads.probes, &sought_ends, &mut scope, id)?;
                         if let Some(pred) = &plan.pred {
                             let pv = eval_with(pred, &scope, None).map_err(RunError::Eval)?;
                             if !truth_of(pv)? {
@@ -4262,7 +6958,7 @@ pub(crate) fn try_columnar_projection(
                             }
                         }
                         project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
-                        budget_check(graph, rows.len())?;
+                        hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                         if early_cap.is_some_and(|c| rows.len() >= c) {
                             counted!("interp.columnar projection stopped at the limit");
                             break;
@@ -4331,7 +7027,24 @@ pub(crate) fn try_columnar_projection(
                 }
             }
         }
-        let (survivors, population) = match vector_phase1 {
+        // A LIMIT over wide columns streams them a window at a time
+        // (ledger L-2126).
+        let streamed = match vector_phase1 {
+            Some(_) => None,
+            None => stream_capped_filter(
+                graph,
+                &plan,
+                phase1_reads,
+                two_phase,
+                early_cap,
+                top_rows,
+                &mut scope,
+                &mut rows,
+                &mut keys,
+                &mut held,
+            )?,
+        };
+        let (survivors, population) = match vector_phase1.or(streamed) {
             Some(done) => done,
             None => {
                 // Phase 1 — the predicate over the population, reading only
@@ -4340,7 +7053,7 @@ pub(crate) fn try_columnar_projection(
                 // Fix 52: a PLAIN limit over a predicate-less one-label
                 // source needs only its first `skip + limit` members — the
                 // walk (and the column it would assemble and keep) is cut
-                // to them. `MATCH (s:Story) RETURN s.storyId LIMIT 3` read
+                // to them. `MATCH (s:Story) RETURN s.chestnutBark LIMIT 3` read
                 // the whole label's column for three rows.
                 // Fix 112: when the label's columns are NOT yet kept and the
                 // whole label would fit the property-column cache, the walk
@@ -4348,8 +7061,8 @@ pub(crate) fn try_columnar_projection(
                 // only whole-label columns — and stops at the limit in id
                 // order, so this execution answers the first `cap` members
                 // exactly as the cut walk did and every later one reads the
-                // cache. The production `MATCH (a:NewsArticle) RETURN
-                // a.articleId AS id, a.title AS title LIMIT 5000` gathered
+                // cache. The production `MATCH (a:Basin) RETURN
+                // a.cedarWhorl AS id, a.title AS title LIMIT 5000` gathered
                 // 5,000 fat records on every execution (54 ms on the mirror,
                 // Neo4j 18.5) because a cut walk kept nothing. A label past
                 // the budget, or a read of anything but plain properties,
@@ -4398,9 +7111,83 @@ pub(crate) fn try_columnar_projection(
                     }
                     _ => None,
                 };
-                let Some(mut pwalk) =
-                    load_walk_over(graph, &plan.source, phase1_reads, capped, params)?
-                else {
+                // A TOP-K WHOSE PREDICATE'S COLUMNS ARE TOO WIDE TO READ WHOLE
+                // IS THE GENERAL PATH'S (ledger L-2404). Its walk here read the
+                // predicate's columns over every member, texts and all, before
+                // judging one, to keep skip + limit rows: on a loaded server
+                // (build 1079) such a statement was refused by its share
+                // holding 1,348 MB. The general path cuts its seed's filter
+                // down to the conjuncts over narrow columns and drives what
+                // they keep a member at a time where their columns are too
+                // wide to hold. Judged from the first window, as a capped
+                // filter is; judged narrow, the walk gives up at its share
+                // rather than being refused, and hands on the same way. With
+                // the predicate's columns current it never reaches here: it
+                // is judged column-at-a-time above.
+                let top_k_walk = match &plan.source {
+                    Source::Nodes { any_of, .. } => {
+                        top_rows.is_some()
+                            && capped.is_none()
+                            && plan.pred.is_some()
+                            && any_of.is_empty()
+                            && phase1_reads.probes.is_empty()
+                            && phase1_reads.degrees.is_empty()
+                            && !phase1_reads.props.is_empty()
+                            && graph.seed_filter_by_conjunct_enabled()
+                            && !walk_columns_current(graph, &plan.source, phase1_reads)
+                    }
+                    Source::Rels { .. } => false,
+                };
+                let walked = match &plan.source {
+                    Source::Nodes { labels, .. } if top_k_walk => {
+                        if crate::stmt_memory::walk_gave_up(labels) {
+                            counted!("interp.a lane declined a walk that gave up at its share earlier in its statement");
+                            return Ok(None);
+                        }
+                        if walk_declined_lately(graph, &plan.source, phase1_reads) {
+                            return Ok(None);
+                        }
+                        if first_window_too_wide(graph, labels, &plan.source, phase1_reads, None)?.is_some() {
+                            counted!(
+                                "interp.columnar projection declined a top-k: its predicate's columns are too wide to read whole"
+                            );
+                            return Ok(None);
+                        }
+                        let (walked, given_up) = crate::stmt_memory::give_up_at_share(|| {
+                            load_walk_over(graph, &plan.source, phase1_reads, None, params)
+                        });
+                        match crate::stmt_memory::finished_or_gave_up(walked, given_up.is_some())? {
+                            Some(walked) => walked,
+                            None => {
+                                counted!(
+                                    "interp.columnar projection's walk judged narrow passed its share: the top-k was declined"
+                                );
+                                note_gave_up(graph, &plan.source, phase1_reads, given_up);
+                                crate::stmt_memory::READS_GIVEN_UP
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    // A PREDICATE'S WALK ITS STATEMENT WOULD BE REFUSED FOR IS
+                    // THE GENERAL PATH'S (ledger L-2636): read whole, its
+                    // columns are held at once before a member is judged, and
+                    // past its share with the pool full the statement was
+                    // refused for the reading alone. The walk gives up there
+                    // instead, and the general path, which drives its seed a
+                    // window or a member at a time, answers.
+                    _ if two_phase => load_walk_in_room(
+                        graph,
+                        crate::stmt_memory::GATHER_PROJECTION,
+                        &plan.source,
+                        phase1_reads,
+                        capped,
+                        None,
+                        params,
+                    )?,
+                    _ => load_walk_over(graph, &plan.source, phase1_reads, capped, params)?,
+                };
+                let Some(mut pwalk) = walked else {
                     return Ok(None);
                 };
                 let mut survivors: Vec<u64> = Vec::new();
@@ -4432,15 +7219,18 @@ pub(crate) fn try_columnar_projection(
                             &mut keys,
                         );
                         counted!("interp.columnar projection deduplicated its one column");
-                        budget_check(graph, rows.len())?;
+                        hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                     } else {
+                        // Named once (ledger L-2673); cleared for each row, as
+                        // `project_row` binds the row's columns.
+                        let names = pwalk.locals_for(&plan.reads);
                         for mi in hits {
                             let id = pwalk.members[mi];
                             scope.locals.clear();
-                            pwalk.bind(graph, &plan.reads, &mut scope, mi, id)?;
+                            pwalk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
                             single_phase_rows.push((id, mi));
                             project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
-                            budget_check(graph, rows.len())?;
+                            hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                         }
                     }
                     if early_cap.is_some_and(|c| rows.len() >= c) {
@@ -4492,11 +7282,15 @@ pub(crate) fn try_columnar_projection(
                             if early_cap.is_some_and(|c| rows.len() >= c) {
                                 counted!("interp.columnar projection stopped at the limit");
                             }
-                            budget_check(graph, rows.len())?;
+                            hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                             emitted_by_columns = true;
                         }
                     }
                     let mut done = emitted_by_columns;
+                    // Named once for every chunk (ledger L-2673); cleared for
+                    // each row, as a single phase's `project_row` binds the
+                    // row's columns.
+                    let names = pwalk.locals_for(phase1_reads);
                     for c in order {
                         if done {
                             break;
@@ -4509,7 +7303,7 @@ pub(crate) fn try_columnar_projection(
                         for mi in c * PRED_CHUNK..n.min((c + 1) * PRED_CHUNK) {
                             let id = pwalk.members[mi];
                             scope.locals.clear();
-                            pwalk.bind(graph, phase1_reads, &mut scope, mi, id)?;
+                            pwalk.bind_named(graph, phase1_reads, &names, &mut scope, mi, id)?;
                             if let Some(pred) = &plan.pred {
                                 let v = eval_with(pred, &scope, None).map_err(RunError::Eval)?;
                                 if !truth_of(v)? {
@@ -4527,7 +7321,7 @@ pub(crate) fn try_columnar_projection(
                             }
                             single_phase_rows.push((id, mi));
                             project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
-                            budget_check(graph, rows.len())?;
+                            hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                             if early_cap.is_some_and(|c| rows.len() >= c) {
                                 counted!("interp.columnar projection stopped at the limit");
                                 done = true;
@@ -4591,7 +7385,7 @@ pub(crate) fn try_columnar_projection(
                             &mut keys,
                         );
                         counted!("interp.columnar projection deduplicated its one column");
-                        budget_check(graph, rows.len())?;
+                        hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                     } else if let Some(cis) = all_column_items(&plan, &walk) {
                         // Fix 126: the rows ARE the columns, transposed.
                         let members = std::sync::Arc::clone(&walk.members);
@@ -4603,14 +7397,17 @@ pub(crate) fn try_columnar_projection(
                             &mut keys,
                         );
                         counted!("interp.columnar projection emitted its rows from the columns");
-                        budget_check(graph, rows.len())?;
+                        hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                     } else {
+                        // Named once (ledger L-2673); cleared for each row, as
+                        // `project_row` binds the row's columns.
+                        let names = walk.locals_for(&plan.reads);
                         for mi in 0..walk.members.len() {
                             let id = walk.members[mi];
                             scope.locals.clear();
-                            walk.bind(graph, &plan.reads, &mut scope, mi, id)?;
+                            walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
                             project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
-                            budget_check(graph, rows.len())?;
+                            hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                         }
                     }
                 }
@@ -4633,10 +7430,25 @@ pub(crate) fn try_columnar_projection(
                         .collect();
                     for &id in survivors.iter() {
                         let node = graph.node_projected(id, &want).map_err(RunError::Graph)?;
+                        // Deleted since the filter kept it: not a row, as the
+                        // general path leaves out a member it finds no record
+                        // of (ledger L-2705). Nothing is ordered or paged yet,
+                        // but for a LIMIT the filter has stopped at. Every
+                        // survivor is a plain MATCH's own, the statement's one
+                        // clause before its RETURN (`recognise_projection`): no
+                        // row of an OPTIONAL MATCH, and none of a node this
+                        // statement deleted.
+                        if node.is_none() {
+                            if early_cap.is_some() {
+                                crate::interp::gone_from_its_row(graph, id)?;
+                            }
+                            counted!("interp.columnar projection left out a survivor whose node was gone");
+                            continue;
+                        }
                         scope.locals.clear();
                         bind_from_projected(&plan.reads, &mut scope, node.as_ref());
                         project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
-                        budget_check(graph, rows.len())?;
+                        hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                     }
                 }
             }
@@ -4663,7 +7475,7 @@ pub(crate) fn try_columnar_projection(
                 .enumerate()
                 .map(|(i, it)| match it {
                     ProjItemPlan::Bare => r[last].clone(),
-                    ProjItemPlan::Expr(_) => r[i].clone(),
+                    ProjItemPlan::Expr(_) | ProjItemPlan::Late(_) => r[i].clone(),
                 })
                 .collect();
             if seen.insert(agg_key_of(&ident, &mut nonce)) {
@@ -4700,6 +7512,20 @@ pub(crate) fn try_columnar_projection(
             true
         );
     }
+    // The late items (ledger L-2333): each row left read for them alone.
+    let late: Vec<(usize, &String)> = plan
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| match it {
+            ProjItemPlan::Late(p) => Some((i, p)),
+            _ => None,
+        })
+        .collect();
+    let late_want: std::collections::BTreeSet<String> = late.iter().map(|(_, p)| (*p).clone()).collect();
+    if !late.is_empty() {
+        counted!("interp.columnar projection read its items' properties for the page's rows alone");
+    }
     let mut out_rows = Vec::with_capacity(rows.len());
     for mut r in rows {
         let Some(Value::Int(id)) = r.pop() else {
@@ -4707,10 +7533,26 @@ pub(crate) fn try_columnar_projection(
         };
         if has_bare {
             let node = graph.node(id as u64).map_err(RunError::Graph)?;
+            if node.is_none() {
+                crate::interp::gone_from_its_row(graph, id as u64)?;
+            }
             for (slot, it) in r.iter_mut().zip(&plan.items) {
                 if matches!(it, ProjItemPlan::Bare) {
                     *slot = node.clone().unwrap_or(Value::Null);
                 }
+            }
+        }
+        if !late.is_empty() {
+            let node = graph.node_projected(id as u64, &late_want).map_err(RunError::Graph)?;
+            if node.is_none() {
+                crate::interp::gone_from_its_row(graph, id as u64)?;
+            }
+            let props = match &node {
+                Some(Value::Node { props, .. }) => Some(props),
+                _ => None,
+            };
+            for &(i, p) in &late {
+                r[i] = props.and_then(|m| m.get(p)).cloned().unwrap_or(Value::Null);
             }
         }
         out_rows.push(r);
@@ -4722,9 +7564,9 @@ pub(crate) fn try_columnar_projection(
 }
 
 /// The ids of `labels` that satisfy `pred` — a column-filtered SEED for
-/// the general path. `MATCH (e:WorkflowExecution) WHERE e.origin IS NULL
-/// OPTIONAL MATCH (w:Workflow {workflow_id: e.workflow_id}) RETURN …
-/// e.context …` materialised every WorkflowExecution (with its `context`
+/// the general path. `MATCH (e:Bramble) WHERE e.origin IS NULL
+/// OPTIONAL MATCH (w:Hazel {cinder_reach: e.cinder_reach}) RETURN …
+/// e.context …` materialised every Bramble (with its `context`
 /// blob) to keep 136: the conjuncts reading only the start variable are
 /// evaluated here from columns first, and only the survivors are
 /// materialised. A SOUND prefilter, never a replacement: a row is dropped
@@ -4733,14 +7575,121 @@ pub(crate) fn try_columnar_projection(
 /// error. `None` when the predicate is not rewritable over `var`, or the
 /// walk declines (a column wider than the label) — the scan proceeds as
 /// before.
+///
+/// For a seed a LIMIT bounds (`streamed` given): when no seek narrows the
+/// label and the filter's columns are too wide to read whole
+/// ([`too_wide_to_read_whole`]), nothing is read, `None` answers, and
+/// `streamed` is set — the caller drives the label a member at a time, each
+/// judged as it is read, and its projector stops at the limit (ledger
+/// L-2126).
+///
+/// `left_out`: conjuncts of the WHERE over `var` are not in `pred` (ledger
+/// L-2284). A member `pred` raises an ERROR OF A VALUE for is then KEPT, as
+/// one it answers no boolean for is, and the WHERE decides it: a conjunct
+/// left out may be the one that rejects that member, and an operand that is
+/// False hides the other operand's error of value (ledger L-2251). Raised
+/// here, the error would refuse a statement the WHERE answers. A VALUE THE
+/// FILTER WOULD SEEK BY that raises one (`j.d = 10 / $zero`) is not sought
+/// (ledger L-2289: every seek leaves it to the WHERE), so the members are
+/// judged from their columns and each the conjunct raises for is kept.
+/// With every conjunct in `pred` the AND inside it hides what is to be
+/// hidden, and an error it raises is the statement's.
+///
+/// A member `pred` is UNKNOWN of is dropped, `left_out` or not, as a member
+/// it is False of is. With conjuncts left out that member is not shown to
+/// them, so one of them that would raise an error of a value for it does
+/// not: the one statement the filter answers and the WHERE alone refuses
+/// (ledger L-2298; `conjuncts_the_filter_takes` in the interpreter says why
+/// it is kept so).
+///
+/// THE FILTER TAKES THE CONJUNCTS WHOSE COLUMNS IT CAN READ WHOLE (ledger
+/// L-2404). Where the labels' columns would be too wide to read whole,
+/// judged from a first window, the filter is cut down to its conjuncts over
+/// narrow columns and the others are left to the WHERE, as here; where none
+/// is narrow it declines. A walk the window judged narrow gives up at the
+/// statement's share rather than being refused there: the filter is then
+/// cut down to the conjuncts over columns the property-column cache holds,
+/// and `gave_up` is set, so the caller drives what it keeps a member at a
+/// time.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn filter_ids(
     graph: &Graph,
     labels: &[String],
     var: &str,
     pred: &Expr,
     params: &BTreeMap<String, Value>,
+    streamed: Option<&mut bool>,
+    won: Option<&mut crate::interp::SeedWon>,
+    left_out: bool,
+    gave_up: &mut bool,
 ) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
-    filter_ids_in(graph, labels, var, pred, params, None)
+    filter_ids_mode(graph, labels, var, pred, params, None, false, streamed, won, true, left_out, Some(gave_up), Noting::Whole)
+}
+
+/// [`filter_ids`] with no seek of its own: the labels' members, every one,
+/// tested from their columns. For a caller that has chosen its candidates
+/// already, the walk of a label, and must ask for no index's build: the
+/// materialising matcher (ledger L-2232, step 2). `filter_ids` seeks the predicate's
+/// equalities first by the reading seed's rule, which probes an undeclared
+/// key's partition index where the label is past an eighth of the partition
+/// and builds it at its first probe. `left_out` as [`filter_ids`]'s: `pred`
+/// is not every conjunct of the WHERE over `var`, so a member `pred` raises
+/// an error of a value for is kept for the WHERE to decide. Each member
+/// tested is noted as read at `note`'s clock, demanding `note`'s demand
+/// ([`note_tested`], ledger L-2522); `None`: the caller notes them itself, as
+/// far as it reads (ledger L-2682).
+pub(crate) fn filter_ids_of_a_walk(
+    graph: &Graph,
+    labels: &[String],
+    var: &str,
+    pred: &Expr,
+    params: &BTreeMap<String, Value>,
+    left_out: bool,
+    note: Option<(u64, ReadDemand)>,
+) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
+    let note = note.map_or(Noting::ByTheCaller, |(at, demand)| Noting::As(at, demand));
+    filter_ids_mode(graph, labels, var, pred, params, None, false, None, None, false, left_out, None, note)
+}
+
+/// Note `ids`, the members a filter tested, the ones it dropped too (ledger
+/// L-2334), for the transaction's commit: as read at the clock taken before
+/// the walk and demanding what the statement reads of them, where the
+/// caller handed that (`note`, ledger L-2522), and whole from the snapshot
+/// where it did not. Noted whole first, a member's read would stand on the
+/// snapshot whole whatever the caller noted of it after, as a key read twice
+/// keeps its older version and what both reads demanded.
+fn note_tested(graph: &Graph, ids: &[u64], note: Noting) {
+    match note {
+        Noting::As(at, demand) => graph.note_node_reads_demanded(ids, at, demand),
+        Noting::Whole => graph.note_node_reads(ids),
+        Noting::ByTheCaller => {}
+    }
+}
+
+/// How the members a filter tested are noted for the transaction's commit
+/// ([`note_tested`]).
+#[derive(Clone, Copy)]
+enum Noting {
+    /// Whole, from the transaction's snapshot.
+    Whole,
+    /// As read at this clock or later, demanding this of each (ledger
+    /// L-2522).
+    As(u64, ReadDemand),
+    /// Not here: the caller stops at a count of rows, and notes them as far
+    /// as it goes (ledger L-2682).
+    ByTheCaller,
+}
+
+/// Whether [`filter_ids`] takes `pred` as a filter over `var`: it reads
+/// `var` alone and the column evaluator rewrites all of it. What a caller
+/// that holds several conjuncts asks of each (ledger L-2284): the filter is
+/// then made of the ones this takes, and the others are left to the WHERE.
+pub(crate) fn column_filter_takes(pred: &Expr, var: &str) -> bool {
+    if !reads_only(pred, std::slice::from_ref(&var.to_string())) {
+        return false;
+    }
+    let mut reads = Reads::default();
+    rewrite(pred, var, Kind::Node, &mut reads).is_some_and(|rw| !contains_opaque(&rw))
 }
 
 /// [`filter_ids`] over a SUPPLIED population (`over`, ascending) instead of
@@ -4754,7 +7703,7 @@ fn filter_ids_in(
     params: &BTreeMap<String, Value>,
     over: Option<std::sync::Arc<Vec<u64>>>,
 ) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
-    filter_ids_mode(graph, labels, var, pred, params, over, false)
+    filter_ids_mode(graph, labels, var, pred, params, over, false, None, None, true, false, None, Noting::Whole)
 }
 
 /// [`filter_ids_in`] as a VERDICT rather than a prefilter: the ids the
@@ -4772,11 +7721,12 @@ pub(crate) fn filter_ids_strict(
     params: &BTreeMap<String, Value>,
     over: Option<std::sync::Arc<Vec<u64>>>,
 ) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
-    filter_ids_mode(graph, labels, var, pred, params, over, true)
+    filter_ids_mode(graph, labels, var, pred, params, over, true, None, None, true, false, None, Noting::Whole)
 }
 
-/// One `(id, value)` column per requested property, each ascending by id.
-pub(crate) type IdColumns = Vec<Vec<(u64, Value)>>;
+/// One `(id, value)` column per requested property, each ascending by id: a
+/// view of the cache's column where the cache holds it ([`WalkColumn`]).
+pub(crate) type IdColumns = Vec<WalkColumn>;
 
 /// The VALUE columns of `props` over ONE label's whole membership, each
 /// ascending by id and aligned to `props` — served from the property-column
@@ -4795,6 +7745,33 @@ pub(crate) fn label_value_columns(
     if !graph.columnar_scans_enabled() || props.is_empty() {
         return Ok(None);
     }
+    label_value_columns_read(graph, label, props, params)
+}
+
+/// [`label_value_columns`] for the one scan a writing clause keeps of its
+/// start's label (ledger L-2519): read where [`Graph::columns_usable_for`]
+/// answers for `footprint`, so that a transaction's buffered writes decline
+/// it only where they touch what the scan reads.
+pub(crate) fn label_value_columns_of_a_kept_scan(
+    graph: &Graph,
+    label: &str,
+    props: &[String],
+    params: &BTreeMap<String, Value>,
+    footprint: Option<&crate::ReadFootprint>,
+) -> Result<Option<IdColumns>, RunError> {
+    if !graph.columns_usable_for(footprint) || props.is_empty() {
+        return Ok(None);
+    }
+    label_value_columns_read(graph, label, props, params)
+}
+
+/// [`label_value_columns`] past its gate.
+fn label_value_columns_read(
+    graph: &Graph,
+    label: &str,
+    props: &[String],
+    params: &BTreeMap<String, Value>,
+) -> Result<Option<IdColumns>, RunError> {
     let source = Source::Nodes {
         labels: vec![label.to_string()],
         any_of: Vec::new(),
@@ -4803,12 +7780,89 @@ pub(crate) fn label_value_columns(
         props: props.to_vec(),
         ..Default::default()
     };
-    let Some(walk) = load_walk_over(graph, &source, &reads, None, params)? else {
+    // Where its statement would be refused for it, a decline (ledger
+    // L-2636).
+    let Some(walk) = load_walk_in_room(
+        graph,
+        crate::stmt_memory::GATHER_LABEL_COLUMNS,
+        &source,
+        &reads,
+        None,
+        None,
+        params,
+    )?
+    else {
         return Ok(None);
     };
     Ok(Some(walk.columns))
 }
 
+/// Whether `props` of `ids`, read whole as columns, would be too wide to
+/// hold ([`too_wide_to_read_whole`]), judged from a window of the first of
+/// them read as a walk reads them: a seed a LIMIT bounds then reads its
+/// members' records one at a time instead (ledger L-2126). On a loaded server the
+/// application's needle sweep, `MATCH (e:Bramble) WHERE e.status IN
+/// $live AND any(n IN $needles WHERE coalesce(e.context, '') CONTAINS n OR
+/// …) RETURN … LIMIT 1`, bound its starts from the label's columns and was
+/// refused holding 3.5 to 3.6 GB of its two text columns. Columns the
+/// property-column cache holds are never too wide: they are read already.
+/// Held, that is, in the entry the walk reads through, the smallest label's
+/// for several ([`walk_columns_current`], ledger L-2404): the walk's own entry
+/// is asked, so a walk of several labels whose columns are current is spared
+/// the judgement as a walk of one was. A top-k whose projector holds every
+/// start is not judged at all (`StagePlan::top_k_holds_all`).
+pub(crate) fn columns_too_wide_to_hold(
+    graph: &Graph,
+    labels: &[String],
+    props: &[String],
+    ids: &[u64],
+) -> Result<bool, RunError> {
+    if props.is_empty()
+        || labels.is_empty()
+        || ids.len() <= STREAM_FIRST_WINDOW.saturating_mul(2)
+        || !graph.columnar_scans_enabled()
+    {
+        return Ok(false);
+    }
+    let source = Source::Nodes {
+        labels: labels.to_vec(),
+        any_of: Vec::new(),
+    };
+    let reads = Reads {
+        props: props.to_vec(),
+        ..Reads::default()
+    };
+    if walk_columns_current(graph, &source, &reads) {
+        return Ok(false);
+    }
+    let mut window = ids[..STREAM_FIRST_WINDOW].to_vec();
+    window.sort_unstable();
+    window.dedup();
+    let Some(walk) = load_walk_exact(graph, &source, &reads, Some(std::sync::Arc::new(window)), None, Vec::new())?
+    else {
+        return Ok(false);
+    };
+    let per_member = walk_bytes(&walk) / (walk.members.len().max(1) as u64);
+    drop(walk);
+    let held = crate::stmt_memory::Charge::new();
+    Ok(too_wide_to_read_whole(graph, &held, per_member.saturating_mul(ids.len() as u64)))
+}
+
+/// Whether reading columns that hold `whole` bytes, whole, buys nothing:
+/// more than the property-column cache keeps, so no later statement reads
+/// them from it, or past the share of the statement `held` charges, so it
+/// could not hold them (ledger L-2126).
+fn too_wide_to_read_whole(graph: &Graph, held: &crate::stmt_memory::Charge, whole: u64) -> bool {
+    // A cache that keeps nothing still has narrow columns read whole: under
+    // a few dozen mebibytes a window a read costs more than it saves.
+    let cache_keeps = match graph.prop_column_budget() as u64 {
+        0 => STREAM_ABOVE_UNCACHED,
+        b => b,
+    };
+    whole > cache_keeps || held.would_pass_its_share(whole)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn filter_ids_mode(
     graph: &Graph,
     labels: &[String],
@@ -4817,11 +7871,76 @@ fn filter_ids_mode(
     params: &BTreeMap<String, Value>,
     over: Option<std::sync::Arc<Vec<u64>>>,
     strict: bool,
+    streamed: Option<&mut bool>,
+    mut won: Option<&mut crate::interp::SeedWon>,
+    // Whether a population not supplied may be SOUGHT from the predicate's
+    // own equalities, prefixes and ranges. Without it the labels' members
+    // are the population, every one.
+    seek: bool,
+    // Conjuncts of the WHERE over `var` are not in `pred`: a member `pred`
+    // raises an error of value for is kept for the WHERE (see `filter_ids`).
+    left_out: bool,
+    // Whether the filter may be cut down to its narrow conjuncts, and where
+    // to say its walk gave up at its share (`filter_ids`, ledger L-2404).
+    gave_up: Option<&mut bool>,
+    // The clock and the demand the members tested are noted with, where the
+    // caller handed them ([`note_tested`]).
+    note: Noting,
 ) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
+    // What the seed's ids come from, for the caller to count (ledger
+    // L-2195): the labels' columns, unless a seek below narrows them.
+    if let Some(w) = won.as_deref_mut() {
+        *w = if labels.is_empty() {
+            crate::interp::SeedWon::AllNodes
+        } else {
+            crate::interp::SeedWon::Label
+        };
+    }
     if !graph.columnar_scans_enabled() {
         sometimes!("interp.columnar paths switched off", true);
         return Ok(None);
     }
+    filter_ids_open(graph, labels, var, pred, params, over, strict, streamed, won, seek, left_out, gave_up, note)
+}
+
+/// [`filter_ids_of_a_walk`] for the one scan a writing clause keeps of its
+/// start's label (ledger L-2519): the columns are read where
+/// [`Graph::columns_usable_for`] answers for `footprint`, so that a
+/// transaction's buffered writes decline it only where they touch what the
+/// scan reads. Each member tested is noted as `note` says, as
+/// [`filter_ids_of_a_walk`]'s are.
+pub(crate) fn filter_ids_of_a_kept_scan(
+    graph: &Graph,
+    labels: &[String],
+    var: &str,
+    pred: &Expr,
+    params: &BTreeMap<String, Value>,
+    footprint: Option<&crate::ReadFootprint>,
+    note: (u64, ReadDemand),
+) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
+    if !graph.columns_usable_for(footprint) {
+        return Ok(None);
+    }
+    filter_ids_open(graph, labels, var, pred, params, None, false, None, None, false, false, None, Noting::As(note.0, note.1))
+}
+
+/// [`filter_ids_mode`] past its gate: the columns are to be read.
+#[allow(clippy::too_many_arguments)]
+fn filter_ids_open(
+    graph: &Graph,
+    labels: &[String],
+    var: &str,
+    pred: &Expr,
+    params: &BTreeMap<String, Value>,
+    over: Option<std::sync::Arc<Vec<u64>>>,
+    strict: bool,
+    streamed: Option<&mut bool>,
+    won: Option<&mut crate::interp::SeedWon>,
+    seek: bool,
+    left_out: bool,
+    gave_up: Option<&mut bool>,
+    note: Noting,
+) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
     if !reads_only(pred, std::slice::from_ref(&var.to_string())) {
         return Ok(None);
     }
@@ -4844,20 +7963,21 @@ fn filter_ids_mode(
         any_of: Vec::new(),
     };
     let empty_vars = VarMap::new();
-    let mut scope = Scope::over(params, &empty_vars, graph.wall_ms(), graph.zone_provider());
+    let mut scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
     // No population supplied: SEEK one from the predicate's own equalities
     // and prefixes on declared keys (`columnar_seek_ids`, the one rule),
     // and walk over the sought ids instead of the whole label. The general
     // path's column-filtered seed reached here for every label scan whose
     // WHERE the seed sites could not seek — the per-id `PropEq` seed
     // declines a key wider than its cap and has no prefix at all — so the
-    // multi-clause `MATCH (g:GeopoliticalEvent) WHERE g.eventId STARTS
+    // multi-clause `MATCH (g:Crag) WHERE g.eventId STARTS
     // WITH 'edgar-8k-' AND … datetime(g.startAt) >= datetime($since) MATCH
     // …` evaluated three conjuncts (two datetime parses) over all 44k
     // events per statement: 32 ms against Neo4j's 10.9. The walk re-checks
     // the WHOLE predicate per sought id, exactly as it did per member.
     let over = match over {
         Some(o) => Some(o),
+        None if !seek => None,
         None => {
             let seeks = crate::interp::prop_eq_candidates(Some(pred), var);
             let prefixes = crate::interp::prop_prefix_candidates(Some(pred), var);
@@ -4877,8 +7997,30 @@ fn filter_ids_mode(
                 ranges: &ranges,
                 texts: &texts,
             };
-            match columnar_seek_ids(graph, labels, &cands, SeekUse::Walk, &scope)? {
-                Some(ids) => {
+            // A VALUE THE SEEK IS BY MAY RAISE (`j.d = 10 / $zero`), before
+            // any member is read. With conjuncts left out (ledger L-2284)
+            // that error is the WHERE's to raise or to hide: a conjunct
+            // this filter does not hold may be False of every member, and
+            // hides it (ledger L-2251). The filter declines, nothing is
+            // sought or dropped, and the WHERE judges every member. Since
+            // ledger L-2289 a seek leaves a sought value that raises unsought
+            // itself, so what reaches this arm is an error of value from
+            // some other part of the seek.
+            let sought = match columnar_seek_ids(graph, labels, &cands, SeekUse::Walk, &scope) {
+                Err(RunError::Eval(e)) if left_out && e.is_of_a_value() => {
+                    counted!("interp.seed column filter declined for a sought value that raised: the WHERE decides it");
+                    return Ok(None);
+                }
+                sought => sought?,
+            };
+            match sought {
+                Some((ids, kind)) => {
+                    if let Some(w) = won {
+                        *w = kind;
+                    }
+                    // What the seek answered is what the filter tests, member
+                    // or not (ledger L-2334).
+                    note_tested(graph, &ids, note);
                     let members = graph.members_all(labels).map_err(RunError::Graph)?;
                     counted!("interp.seed column filter walked over a seek");
                     let kept: Vec<u64> = ids
@@ -4896,10 +8038,37 @@ fn filter_ids_mode(
             }
         }
     };
+    // A seed a LIMIT bounds, over a label no seek narrowed, whose columns
+    // are too wide to read whole, is not filtered from them: its caller
+    // drives it a member at a time (ledger L-2126). Judged from the first
+    // window of its members, read as the walk would read them.
+    if let Some(streamed) = streamed {
+        if over.is_none()
+            && reads.probes.is_empty()
+            && reads.degrees.is_empty()
+            && !reads.props.is_empty()
+            && !(labels.len() == 1 && graph.prop_columns_current(&labels[0], &reads.props, &reads.presence_only()))
+        {
+            let members = graph.members_all(labels).map_err(RunError::Graph)?.to_arc_vec();
+            if members.len() > STREAM_FIRST_WINDOW.saturating_mul(2) {
+                let window = std::sync::Arc::new(members[..STREAM_FIRST_WINDOW].to_vec());
+                if let Some(walk) = load_walk_exact(graph, &source, &reads, Some(window), None, Vec::new())? {
+                    let per_member = walk_bytes(&walk) / (walk.members.len().max(1) as u64);
+                    drop(walk);
+                    let held = crate::stmt_memory::Charge::new();
+                    if too_wide_to_read_whole(graph, &held, per_member.saturating_mul(members.len() as u64)) {
+                        counted!("interp.seed column filter declined for a limit: its columns are too wide to hold");
+                        *streamed = true;
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
     // Fix 67: a WHOLE-LABEL filter whose columns are cached is evaluated
     // column-at-a-time (`survivors_over_cached_columns`, the projection
     // path's evaluator since fix 40) instead of a scope bind and an
-    // expression walk per member: the AcceptanceCriterion listing — no
+    // expression walk per member: the Warbler listing — no
     // index on `proposalId` on either engine — evaluated 4,235 expressions
     // over its 2k cached members per statement, 3.0 ms on the mirror
     // against Neo4j's 0.7 label scan. A column not yet cached, a predicate
@@ -4932,18 +8101,135 @@ fn filter_ids_mode(
             counted!("interp.seeds filtered by columns");
             sometimes!("interp.seed filtered by columns", true);
             let keep: Vec<u64> = hits.into_iter().map(|i| members[i]).collect();
+            // Every member was tested, the ones the predicate dropped too
+            // (ledger L-2334).
+            note_tested(graph, &members, note);
             return Ok(Some(std::sync::Arc::new(keep)));
         }
     }
-    let Some(mut walk) = load_walk_over(graph, &source, &reads, over, params)? else {
+    // THE FILTER TAKES THE CONJUNCTS WHOSE COLUMNS IT CAN READ WHOLE (ledger
+    // L-2404). A filter over a label whose columns are not all current walked
+    // the label whole, assembling a column for every property its conjuncts
+    // read, its texts' with the rest, charged as it grew and refused past the
+    // statement's share. Judged from the first window as a LIMIT's seed is
+    // (ledger L-2126): too wide to read whole, the filter is cut down to its
+    // conjuncts over narrow columns, the others left to the WHERE as a
+    // conjunct the filter does not take is (ledger L-2284), and it declines
+    // where none is narrow. Judged narrow, the walk gives up at the share
+    // instead of being refused there, and the filter is cut down to the
+    // conjuncts over columns the cache holds; the caller is told.
+    let cutting = match gave_up {
+        Some(gave_up)
+            if !strict
+                && !labels.is_empty()
+                && reads.probes.is_empty()
+                && reads.degrees.is_empty()
+                && !reads.props.is_empty()
+                && graph.seed_filter_by_conjunct_enabled()
+                && !walk_columns_current(graph, &source, &reads) =>
+        {
+            Some(gave_up)
+        }
+        _ => None,
+    };
+    let walked = match cutting {
+        None => load_walk_over(graph, &source, &reads, over, params)?,
+        Some(gave_up) => {
+            // A walk of its labels gave up at the share earlier in the
+            // statement, in a lane that handed the statement on: it is not
+            // walked again, and the filter is cut down as after a give-up.
+            let earlier = over.is_none() && crate::stmt_memory::walk_gave_up(labels);
+            let walked = if earlier {
+                counted!("interp.a lane declined a walk that gave up at its share earlier in its statement");
+                None
+            } else if over.is_none() && walk_declined_lately(graph, &source, &reads) {
+                None
+            } else {
+                if let Some((widths, n)) = first_window_too_wide(graph, labels, &source, &reads, over.as_ref())? {
+                    match cut_to_narrow(graph, labels, var, pred, &rw, &reads, &widths, n, over.clone(), params, note)? {
+                        Cut::To(ids) => return Ok(ids),
+                        Cut::Nothing => {
+                            counted!(
+                                "interp.seed column filter declined: its columns are too wide to read whole and none of its conjuncts is narrow"
+                            );
+                            return Ok(None);
+                        }
+                        // Every conjunct reads narrow columns: the window
+                        // cannot say which to leave out, and the walk below
+                        // judges it.
+                        Cut::Whole => {}
+                    }
+                }
+                let (walked, given_up) = crate::stmt_memory::give_up_at_share(|| {
+                    load_walk_over(graph, &source, &reads, over.clone(), params)
+                });
+                match crate::stmt_memory::finished_or_gave_up(walked, given_up.is_some())? {
+                    Some(walked) => Some(walked),
+                    None => {
+                        counted!("interp.seed column walk judged narrow passed its share: the filter was cut down");
+                        crate::stmt_memory::READS_GIVEN_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if over.is_none() {
+                            note_gave_up(graph, &source, &reads, given_up);
+                        }
+                        None
+                    }
+                }
+            };
+            match walked {
+                Some(walked) => walked,
+                None => {
+                    *gave_up = true;
+                    // Neither the window nor the walk says which column passed
+                    // the share: only what the cache holds is read at no cost,
+                    // and every other column is too wide.
+                    let one = |p: &String| {
+                        labels.len() == 1 && graph.prop_columns_current(&labels[0], std::slice::from_ref(p), &[])
+                    };
+                    let widths: Vec<u64> = reads.props.iter().map(|p| if one(p) { 0 } else { u64::MAX }).collect();
+                    let n = match &over {
+                        Some(over) => over.len(),
+                        None => graph.members_all(labels).map_err(RunError::Graph)?.len(),
+                    };
+                    return match cut_to_narrow(graph, labels, var, pred, &rw, &reads, &widths, n, over.clone(), params, note)? {
+                        Cut::To(ids) => Ok(ids),
+                        Cut::Nothing | Cut::Whole => Ok(None),
+                    };
+                }
+            }
+        }
+    };
+    let Some(mut walk) = walked else {
         return Ok(None);
     };
     let mut keep = Vec::new();
+    // The walk's locals are named once and kept from member to member (ledger
+    // L-2673): the scope is this filter's own, nothing else is bound into it,
+    // and each bind rebinds every one, a missing value as null. Naming them a
+    // member was a formatted name a column a member, over a whole label.
+    let names = walk.locals_for(&reads);
+    let mut walk_slots = 0;
     for mi in 0..walk.members.len() {
+        // A label is judged whole in this loop: the statement's stop is read
+        // in it, not after it.
+        if crate::cancel::every(mi as u32) {
+            crate::cancel::check()?;
+        }
         let id = walk.members[mi];
-        scope.locals.clear();
-        walk.bind(graph, &reads, &mut scope, mi, id)?;
-        let v = eval_with(&rw, &scope, None).map_err(RunError::Eval)?;
+        scope.locals.truncate(walk_slots);
+        walk.bind_named(graph, &reads, &names, &mut scope, mi, id)?;
+        walk_slots = scope.locals.len();
+        let v = match eval_with(&rw, &scope, None) {
+            Ok(v) => v,
+            // The WHERE decides it: a conjunct this filter does not hold may
+            // be False of this member, and hides this error (ledgers
+            // L-2251, L-2284).
+            Err(e) if left_out && !strict && e.is_of_a_value() => {
+                counted!("interp.seed column filter kept a member its conjuncts raised for: the WHERE decides it");
+                keep.push(id);
+                continue;
+            }
+            Err(e) => return Err(RunError::Eval(e)),
+        };
         match v.truth() {
             Some(Truth::True) => keep.push(id),
             // A prefilter keeps a non-boolean row for the full WHERE to
@@ -4953,9 +8239,365 @@ fn filter_ids_mode(
             Some(_) => {}
         }
     }
+    // Every member the walk tested, the ones the predicate dropped too
+    // (ledger L-2334).
+    note_tested(graph, &walk.members, note);
     counted!("interp.seeds filtered by columns");
     sometimes!("interp.seed filtered by columns", true);
     Ok(Some(std::sync::Arc::new(keep)))
+}
+
+/// The label whose cache entry a walk over nodes carrying every one of
+/// `labels` reads through: the SMALLEST of them, the first of equal sizes
+/// (ledger L-2404). [`load_walk_exact`] reads through it, and
+/// [`walk_columns_current`] asks its currency, so that the two pick alike.
+fn cache_label_of<'a>(graph: &Graph, labels: &'a [String]) -> Option<&'a String> {
+    labels.iter().min_by_key(|l| graph.count_label_nodes(l))
+}
+
+/// Whether every column `reads` demands is current in the cache entry a walk
+/// of `source` reads through, so that the walk reads none and there is
+/// nothing to judge too wide to read whole ([`first_window_too_wide`], ledger
+/// L-2404): the label itself, or the SMALLEST of several labels, which a
+/// multi-label walk reads through restricted to the intersection
+/// ([`load_walk_exact`], picked by the same rule). Asked only where the walk
+/// had one label, a walk of several whose columns were current was judged,
+/// its first window read, on every run.
+/// A source with `any_of` labels is read through no cache entry, as one with
+/// several labels and `any_of` is; one label is asked as before, `any_of` or
+/// not.
+///
+/// The label is [`cache_label_of`]'s, the walk's own pick.
+fn walk_columns_current(graph: &Graph, source: &Source, reads: &Reads) -> bool {
+    let Source::Nodes { labels, any_of } = source else {
+        return false;
+    };
+    let label = match labels.as_slice() {
+        [] => return false,
+        [one] => one,
+        many if any_of.is_empty() => match cache_label_of(graph, many) {
+            Some(l) => l,
+            None => return false,
+        },
+        _ => return false,
+    };
+    graph.prop_columns_current(label, &reads.props, &reads.presence_only())
+}
+
+/// What a walk of `source` would gather of `reads`' columns over
+/// `population` members, estimated (ledger L-2636): each value column the
+/// property-column cache does not hold current at the width of a member,
+/// measured or sampled ([`Graph::prop_member_bytes`]) — of a population
+/// under several labels, the widest — and each presence column at eight
+/// bytes a member.
+/// A column no member stores counts nothing. `None` for a walk of
+/// relationships or of no label, for which none is made.
+fn gathering_estimate(graph: &Graph, source: &Source, reads: &Reads, population: usize) -> Option<u64> {
+    let Source::Nodes { labels, any_of } = source else {
+        return None;
+    };
+    let named: &[String] = if labels.is_empty() { any_of } else { labels };
+    if named.is_empty() {
+        return None;
+    }
+    let one = (labels.len() == 1 && any_of.is_empty()).then(|| labels[0].as_str());
+    let current = |props: &[String], presence: &[String]| one.is_some_and(|l| graph.prop_columns_current(l, props, presence));
+    let n = population as u64;
+    let mut total = 0u64;
+    for p in &reads.props {
+        if current(std::slice::from_ref(p), &[]) {
+            continue;
+        }
+        let member = named.iter().filter_map(|l| graph.prop_member_bytes(l, p)).max().unwrap_or(0);
+        total = total.saturating_add(member.saturating_mul(n));
+    }
+    for p in reads.presence_only() {
+        if current(&[], std::slice::from_ref(&p)) {
+            continue;
+        }
+        total = total.saturating_add(n.saturating_mul(8));
+    }
+    Some(total)
+}
+
+/// Whether a walk of `source` reading `reads` over `population` members
+/// would gather past the room its statement has
+/// ([`crate::stmt_memory::gathering_room`], ledger L-2636): the estimate and
+/// the room where it would; `None` where it would not, or where no room or
+/// no estimate can be told.
+fn walk_past_room(graph: &Graph, source: &Source, reads: &Reads, population: usize) -> Option<(u64, u64)> {
+    let room = crate::stmt_memory::gathering_room()?;
+    let estimate = gathering_estimate(graph, source, reads, population)?;
+    (estimate > room).then_some((estimate, room))
+}
+
+/// Correct the estimate of the columns a walk of `source` gathers by what a
+/// walk in batches of all its `population` members gathered of each
+/// (ledger L-2636): `measured`, aligned with `reads`' properties, where
+/// every batch gathered the column ([`Graph::note_prop_member_bytes_held`]).
+/// A walk the estimate put past its room keeps nothing, so a column its
+/// room holds that the sample put past it was walked in batches on every
+/// run, and never kept; measured, it is walked whole on the next run, and
+/// kept. A measure a write outgrew is given up at the share, never
+/// refused, and its batches measure it again. Only a walk of one label,
+/// whose columns the cache keeps.
+fn note_columns_measured(graph: &Graph, source: &Source, reads: &Reads, population: usize, measured: &[Option<u64>]) {
+    let Source::Nodes { labels, any_of } = source else {
+        return;
+    };
+    let [label] = labels.as_slice() else {
+        return;
+    };
+    if !any_of.is_empty() {
+        return;
+    }
+    for (p, bytes) in reads.props.iter().zip(measured) {
+        if let Some(bytes) = bytes {
+            graph.note_prop_member_bytes_held(label, p, *bytes, population);
+        }
+    }
+}
+
+/// The members a batch of a walk of `population` members, its columns
+/// estimated at `estimate` bytes, holds within half of `room` (ledger
+/// L-2636): the other half is left for what its statement holds beside the
+/// batch. At least one, and at most the batch the aggregate walk takes over
+/// a large label.
+fn members_for_room(graph: &Graph, room: u64, estimate: u64, population: usize) -> usize {
+    let member = (estimate / (population.max(1) as u64)).max(1);
+    usize::try_from((room / 2) / member)
+        .unwrap_or(usize::MAX)
+        .clamp(1, graph.columnar_agg_batch_size().max(1))
+}
+
+/// The members of a walk of `source`, or `None` for a walk of
+/// relationships.
+fn walk_members(graph: &Graph, source: &Source) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
+    Ok(match source {
+        Source::Nodes { labels, any_of } if labels.is_empty() && !any_of.is_empty() => {
+            Some(graph.members_any(any_of).map_err(RunError::Graph)?.to_arc_vec())
+        }
+        Source::Nodes { labels, .. } => Some(graph.members_all(labels).map_err(RunError::Graph)?.to_arc_vec()),
+        Source::Rels { .. } => None,
+    })
+}
+
+/// The labels and the members of a walk of `source` — over `over`, where
+/// given — by which its gathering is noted on its statement (ledger
+/// L-2636): `None` for a walk of relationships, or of no label, or of any of
+/// several.
+fn walk_noted_as(graph: &Graph, source: &Source, over: Option<&std::sync::Arc<Vec<u64>>>) -> Option<(Vec<String>, usize)> {
+    let Source::Nodes { labels, any_of } = source else {
+        return None;
+    };
+    if labels.is_empty() || !any_of.is_empty() {
+        return None;
+    }
+    let members = match over {
+        Some(over) => over.len(),
+        None => labels.iter().map(|l| graph.count_label_nodes(l)).min().map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+    };
+    Some((labels.clone(), members))
+}
+
+/// A walk of `source` reading `reads` — over `over`, where given — and
+/// `None`, the general path left to answer, where its statement would have
+/// been refused for what it gathered (ledger L-2636): past its share with the
+/// pool full, it gives up there instead, counted by `road`, and is noted on
+/// its statement. Never by an estimate before it reads: the general path may
+/// hold more than this walk, so a statement whose walk would have been
+/// answered walks as before. A walk of the same columns over members that
+/// would reach the room again by what a noted one reached declines before it
+/// reads ([`crate::stmt_memory::gathering_gave_up_before`]): only after a
+/// give-up, so only in a statement its share would have refused. A statement
+/// no share bounds, or a walk inside a read that gives up at its share
+/// already ([`crate::stmt_memory::gives_up_for_its_room`]), walks as
+/// before.
+fn load_walk_in_room(
+    graph: &Graph,
+    road: usize,
+    source: &Source,
+    reads: &Reads,
+    over: Option<std::sync::Arc<Vec<u64>>>,
+    budget_rows: Option<usize>,
+    params: &BTreeMap<String, Value>,
+) -> Result<Option<Walk>, RunError> {
+    if !crate::stmt_memory::gives_up_for_its_room() {
+        return load_walk_budgeted(graph, source, reads, over, budget_rows, params);
+    }
+    let noted = walk_noted_as(graph, source, over.as_ref());
+    if let Some((labels, members)) = &noted {
+        if crate::stmt_memory::gathering_gave_up_before(labels, &reads.props, *members) {
+            counted!("interp.columnar walk declined: its columns gave up past its statement's room before");
+            crate::stmt_memory::note_gathering_declined(road);
+            return Ok(None);
+        }
+    }
+    let (walked, given_up) =
+        crate::stmt_memory::give_up_at_share(|| load_walk_budgeted(graph, source, reads, over, budget_rows, params));
+    match crate::stmt_memory::finished_or_gave_up(walked, given_up.is_some())? {
+        Some(walked) => Ok(walked),
+        None => {
+            counted!("interp.columnar walk gave up past its statement's room: the general path answers");
+            crate::stmt_memory::note_gathering_given_up(road);
+            if let Some((labels, members)) = &noted {
+                crate::stmt_memory::note_gathering_gave_up(labels, &reads.props, *members, given_up.unwrap_or(0));
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// The key a walk of `source` reading `reads` is noted by on its graph
+/// when it gives up at its share ([`crate::WalkKey`], ledger L-2404); `None`
+/// for a walk of relationships.
+fn walk_key(source: &Source, reads: &Reads) -> Option<crate::WalkKey> {
+    let Source::Nodes { labels, any_of } = source else {
+        return None;
+    };
+    Some(crate::WalkKey::of(labels, any_of, &reads.props, &reads.presence_only()))
+}
+
+/// Whether a walk of `source` reading `reads` gave up in a statement before
+/// this one having reached at least the room this statement has under its
+/// share ([`Graph::walk_gave_up_lately`], ledger L-2404): it needs more than
+/// it reached, so it would read to the share and give up again, and the lane
+/// declines it, as after a give-up in its own statement, and notes so on the
+/// statement, whose later lanes decline it at once. Asked after the walk's
+/// columns' currency: a walk whose columns are current reads nothing. A
+/// statement no share bounds walks, as it cannot give up.
+fn walk_declined_lately(graph: &Graph, source: &Source, reads: &Reads) -> bool {
+    let (Some(room), Some(key)) = (crate::stmt_memory::current_room(), walk_key(source, reads)) else {
+        return false;
+    };
+    if !graph.walk_gave_up_lately(&key, room) {
+        return false;
+    }
+    counted!("interp.a lane declined a walk that gave up at its share in an earlier statement");
+    if let Source::Nodes { labels, .. } = source {
+        crate::stmt_memory::note_walk_gave_up(labels);
+    }
+    true
+}
+
+/// Note that a walk of `source` reading `reads` gave up at its share (ledger
+/// L-2404): on its statement, whose later lanes decline it
+/// ([`crate::stmt_memory::note_walk_gave_up`]), and on its graph, with how
+/// far it reached when it gave up (`reached`, from
+/// [`crate::stmt_memory::give_up_at_share`]), for the statements after it
+/// ([`walk_declined_lately`]).
+fn note_gave_up(graph: &Graph, source: &Source, reads: &Reads, reached: Option<u64>) {
+    if let Source::Nodes { labels, .. } = source {
+        crate::stmt_memory::note_walk_gave_up(labels);
+    }
+    if let (Some(reached), Some(key)) = (reached, walk_key(source, reads)) {
+        graph.note_walk_gave_up(key, reached);
+    }
+}
+
+/// What each value column of `reads` holds a member, from the first window
+/// of the labels' members (or of the population `over` supplied) read as the
+/// walk reads them, and how many members there are, where the walk of every
+/// member would be too wide to read whole ([`too_wide_to_read_whole`], ledger
+/// L-2126). `None` where it would not, or where the members are too few to
+/// judge from a window.
+fn first_window_too_wide(
+    graph: &Graph,
+    labels: &[String],
+    source: &Source,
+    reads: &Reads,
+    over: Option<&std::sync::Arc<Vec<u64>>>,
+) -> Result<Option<(Vec<u64>, usize)>, RunError> {
+    // The members' count and their first window, read from the view: no
+    // copy of a label's members is made to take sixteen of them.
+    let (n, window): (usize, Vec<u64>) = match over {
+        Some(over) => (over.len(), over.iter().take(STREAM_FIRST_WINDOW).copied().collect()),
+        None => {
+            let members = graph.members_all(labels).map_err(RunError::Graph)?;
+            (members.len(), members.iter().take(STREAM_FIRST_WINDOW).collect())
+        }
+    };
+    if n <= STREAM_FIRST_WINDOW.saturating_mul(2) {
+        return Ok(None);
+    }
+    let window = std::sync::Arc::new(window);
+    let Some(first) = load_walk_exact(graph, source, reads, Some(window), None, Vec::new())? else {
+        return Ok(None);
+    };
+    let len = first.members.len().max(1) as u64;
+    let held = crate::stmt_memory::Charge::new();
+    if !too_wide_to_read_whole(graph, &held, (walk_bytes(&first) / len).saturating_mul(n as u64)) {
+        return Ok(None);
+    }
+    Ok(Some((first.columns.iter().map(|col| col.held_bytes() / len).collect(), n)))
+}
+
+/// What [`cut_to_narrow`] made of a seed's filter (ledger L-2404).
+enum Cut {
+    /// The ids its narrow conjuncts keep, or `None` where the filter made of
+    /// them declined.
+    To(Option<std::sync::Arc<Vec<u64>>>),
+    /// None of its conjuncts is narrow.
+    Nothing,
+    /// Every one of them is: there is nothing to cut.
+    Whole,
+}
+
+/// A seed's filter cut down to its conjuncts over narrow columns (ledger
+/// L-2404): those [`narrow_conjuncts`] takes by `widths`, what each value
+/// column of `reads` holds a member, over `n` members. The conjuncts left out
+/// are the WHERE's, which judges every start the filter keeps, as it judges
+/// one a conjunct the filter does not take is left to (ledger L-2284). The cut
+/// filter's ids are [`filter_ids_mode`]'s over `over`, the population the
+/// filter was supplied, where it was: column-at-a-time over the columns the
+/// cache holds current, and a walk of the labels otherwise, which keeps what
+/// it reads for the next statement. `pred` is the filter as written and
+/// `rw` as the column evaluator rewrote it: each conjunct of the one is a run
+/// of the other's (a label test of several labels is one test per label).
+#[allow(clippy::too_many_arguments)]
+fn cut_to_narrow(
+    graph: &Graph,
+    labels: &[String],
+    var: &str,
+    pred: &Expr,
+    rw: &Expr,
+    reads: &Reads,
+    widths: &[u64],
+    n: usize,
+    over: Option<std::sync::Arc<Vec<u64>>>,
+    params: &BTreeMap<String, Value>,
+    note: Noting,
+) -> Result<Cut, RunError> {
+    let held = crate::stmt_memory::Charge::new();
+    let Some((narrow, _)) = narrow_conjuncts(graph, &held, rw, reads, widths, n) else {
+        return Ok(Cut::Nothing);
+    };
+    let rewritten = rw.conjuncts();
+    let written = pred.conjuncts();
+    let mut kept: Vec<Expr> = Vec::new();
+    let mut at = 0usize;
+    for c in &written {
+        let Some(one) = rewrite(c, var, Kind::Node, &mut Reads::default()) else {
+            return Ok(Cut::Nothing);
+        };
+        let Some(run) = rewritten.get(at..at.saturating_add(one.conjuncts().len())) else {
+            return Ok(Cut::Nothing);
+        };
+        at += run.len();
+        if run.iter().all(|r| narrow.iter().any(|t| std::ptr::eq(*t, *r))) {
+            kept.push((*c).clone());
+        }
+    }
+    if at != rewritten.len() || kept.is_empty() {
+        return Ok(Cut::Nothing);
+    }
+    if kept.len() == written.len() {
+        return Ok(Cut::Whole);
+    }
+    counted!("interp.seed column filter cut to its narrow conjuncts: its columns are too wide to read whole");
+    crate::stmt_memory::SEED_FILTERS_CUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cut = Expr::join(kept, Expr::And).expect("non-empty");
+    Ok(Cut::To(filter_ids_mode(graph, labels, var, &cut, params, over, false, None, None, false, true, None, note)?))
 }
 
 /// One intermediate, non-breaking WITH of a columnar stage: its items
@@ -4968,7 +8610,7 @@ struct ChainWith {
 }
 
 /// One step of the chain: a WITH, or an UNWIND — a per-row list product
-/// (`UNWIND [{self: br.countryA, peer: br.countryB}, {…}] AS pair`), each
+/// (`UNWIND [{self: br.chestnutSpread, peer: br.chestnutSeason}, {…}] AS pair`), each
 /// element bound as the alias before the rest of the chain runs.
 enum ChainStep {
     With(ChainWith),
@@ -5083,6 +8725,14 @@ fn recognise_stage(
     let mut aliases: Vec<String> = carried.to_vec();
     let mut chain = Vec::with_capacity(withs.len());
     let mut var_in_scope = true;
+    // OUT OF SCOPE, THE VARIABLE IS A SUBQUERY'S OWN (ledger L-2443). Its
+    // free variables do not show a subquery's names, and `rewrite` lifts a
+    // pattern from the scanned variable into a probe of the scanned node: after
+    // `WITH c.n AS n`, a RETURN's `EXISTS { (c)-[:STOWED_IN]->() }` reads a
+    // new `c`, true on every row while any crate is stowed, and the lane
+    // answered for each scanned crate, false for one not stowed. Each site
+    // below where the variable is out of scope declines one that names it.
+    let dropped_read = |e: &Expr, in_scope: bool| !in_scope && subquery_names(e, &var);
     for c in withs {
         if let Clause::Unwind { expr, alias } = c {
             let mut allowed: Vec<String> = aliases.clone();
@@ -5091,7 +8741,11 @@ fn recognise_stage(
             }
             // Re-declaring a name in scope (an alias, a carried name) is the
             // general path's to refuse.
-            if !reads_only(expr, &allowed) || *alias == var || aliases.contains(alias) {
+            if !reads_only(expr, &allowed)
+                || dropped_read(expr, var_in_scope)
+                || *alias == var
+                || aliases.contains(alias)
+            {
                 return None;
             }
             let list = rewrite(expr, &var, kind, &mut reads)?;
@@ -5142,7 +8796,7 @@ fn recognise_stage(
                 carries_var = true;
                 continue; // carried in name only
             }
-            if !reads_only(&it.expr, &allowed) {
+            if !reads_only(&it.expr, &allowed) || dropped_read(&it.expr, var_in_scope) {
                 return None;
             }
             let ri = rewrite(&it.expr, &var, kind, &mut reads)?;
@@ -5162,7 +8816,10 @@ fn recognise_stage(
                 if carries_var {
                     allowed2.push(var.clone());
                 }
-                if !reads_only(w, &allowed2) {
+                // The WHERE sees the WITH's inputs (openCypher TCK
+                // WithWhere7): a subquery's name is the scanned variable when
+                // it came in, whether or not the WITH carries it on.
+                if !reads_only(w, &allowed2) || dropped_read(w, var_in_scope) {
                     return None;
                 }
                 let rw = rewrite(w, &var, kind, &mut reads)?;
@@ -5227,7 +8884,11 @@ fn recognise_stage(
     if !bare.is_empty() && proj.order.is_empty() {
         return None;
     }
-    if proj.items.iter().any(|it| !reads_only(&it.expr, &allowed)) {
+    if proj
+        .items
+        .iter()
+        .any(|it| !reads_only(&it.expr, &allowed) || dropped_read(&it.expr, var_in_scope))
+    {
         return None;
     }
     // Nothing after the breaker may read the variable unless it leaves in
@@ -5250,8 +8911,15 @@ fn recognise_stage(
     let (columns, breaker) = if aggregating {
         // `count(v)` over the variable is `count(*)`; over an alias it is
         // a real count of non-null values (aggregating_items keeps it).
-        // Fix 86: so is `count(DISTINCT v)` — a member is one row here.
-        let proj = &star_distinct_counts(proj, &var);
+        // Fix 86: so is `count(DISTINCT v)` while a member is one row. An
+        // UNWIND in the chain gives it a row per element (ledger L-2412):
+        // counted as rows, a list naming a value twice counted its member
+        // twice under it, and a count not keyed by the element counted every
+        // element. After one the call becomes the stage's member count,
+        // which counts each member once in each group (ledger L-2414).
+        let one_row_a_member = !chain.iter().any(|s| matches!(s, ChainStep::Unwind { .. }));
+        let members_counted = |p: &Projection| star_distinct_counts(p, &var, one_row_a_member);
+        let proj = &members_counted(proj);
         match split_nested_aggregates(proj)? {
             None => {
                 let (items, columns) = aggregating_items(proj, &var, kind, &mut reads)?;
@@ -5268,7 +8936,7 @@ fn recognise_stage(
             Some((inner, fin)) => {
                 // The lifted aggregates too: `count(DISTINCT v)` nested in an
                 // item counts members as a top-level one does.
-                let inner = star_distinct_counts(&inner, &var);
+                let inner = members_counted(&inner);
                 let (items, inner_columns) = aggregating_items(&inner, &var, kind, &mut reads)?;
                 counted!("interp.columnar stage lifted an aggregate nested in a breaker item");
                 (
@@ -5299,9 +8967,12 @@ fn recognise_stage(
         }
         let mut order_allowed: Vec<String> = allowed.clone();
         order_allowed.extend(columns.iter().cloned());
+        if crate::pipeline::orders_by_a_column_named_as_a_var(proj, true, |v| v == var) {
+            return None;
+        }
         let mut order = Vec::with_capacity(proj.order.len());
         for o in &proj.order {
-            if !reads_only(&o.expr, &order_allowed) {
+            if !reads_only(&o.expr, &order_allowed) || dropped_read(&o.expr, var_in_scope) {
                 return None;
             }
             order.push(OrderItem {
@@ -5339,7 +9010,11 @@ fn recognise_stage(
         Some(w) => {
             // A post-WHERE over a bare carry would read the node through a
             // column the rewrite has already turned into walk locals.
-            if !bare.is_empty() || !reads_only(w, &columns) {
+            // After an aggregation the inputs are gone for it.
+            if !bare.is_empty()
+                || !reads_only(w, &columns)
+                || dropped_read(w, var_in_scope && !aggregating)
+            {
                 return None;
             }
             Some(rewrite(w, &var, kind, &mut reads)?)
@@ -5355,10 +9030,7 @@ fn recognise_stage(
         Breaker::Project { items, order, .. } => {
             items.iter().any(contains_opaque) || order.iter().any(|o| contains_opaque(&o.expr))
         }
-        Breaker::Fold { items, .. } => items.iter().any(|it| match it {
-            Item::Key(e) => contains_opaque(e),
-            Item::Agg(_, arg) => arg.as_ref().is_some_and(contains_opaque),
-        }),
+        Breaker::Fold { items, .. } => items.iter().any(item_opaque),
     };
     if breaker_opaque || post_where.as_ref().is_some_and(contains_opaque) {
         return None;
@@ -5666,16 +9338,21 @@ fn walk_chain(
             match v {
                 Value::Null => Ok(()),
                 Value::List(items) => {
+                    // The list on its statement's meter while this iterates
+                    // it (ledger L-2070).
+                    let _held = crate::stmt_memory::hold_list(&items)?;
                     for it in (items).iter().cloned() {
                         scope.bind(alias, it);
                         walk_chain(rest, scope, sink)?;
                     }
                     Ok(())
                 }
-                other => Err(RunError::Semantic(format!(
-                    "UNWIND takes a list, got {}",
-                    other.type_name()
-                ))),
+                // A value that is not a list unwinds as itself, once, as the
+                // general path and Neo4j unwind it (ledger L-2176).
+                other => {
+                    scope.bind(alias, other);
+                    walk_chain(rest, scope, sink)
+                }
             }
         }
     }
@@ -5694,6 +9371,18 @@ pub(crate) fn try_columnar_stage(
 ) -> Result<Option<(Vec<Row>, usize)>, RunError> {
     if !graph.columnar_scans_enabled() {
         sometimes!("interp.columnar paths switched off", true);
+        return Ok(None);
+    }
+    // As the other lanes: elementId() over imported identities (ledger L-2348).
+    if graph.element_id_declines_clauses(prefix.iter().chain(std::iter::once(breaker)).chain(rest_after.iter())) {
+        return Ok(None);
+    }
+    // It reads a stage's hops from adjacency without the matcher: it stands
+    // aside while a transaction records them (ledger L-2285).
+    // And while it validates its reads with precision locking off: the lane
+    // reads no record either (ledger L-2334).
+    if graph.validates_reads() {
+        counted!("interp.a lane that skips a node's expansion stood aside for a transaction recording its hops");
         return Ok(None);
     }
     if input.len() != 1 {
@@ -5739,8 +9428,68 @@ pub(crate) fn try_columnar_stage(
             })
             .collect();
     }
-    let Some(plan) = recognise_stage(&prefix[lead..], breaker, rest_after, &carried_names) else {
+    let Some(mut plan) = recognise_stage(&prefix[lead..], breaker, rest_after, &carried_names) else {
         return Ok(None);
+    };
+    // What the continuation reads of the survivors, read by the walk too,
+    // so that they are bound from the label's columns (ledger L-2318).
+    //
+    // ON A PAGE, ONLY WHERE THEY ARE KEPT ALREADY (ledger L-2333). The
+    // commitment extractor's listing (`MATCH (n:Alder {nodeType:
+    // 'email', userId: $userId}) WHERE .. WITH n ORDER BY .. DESC LIMIT
+    // $limit RETURN n.nodeId, n.subject, n.content, n.rawData, ..`) read the
+    // label's email bodies whole and kept them, about 1 GB, to return 50
+    // rows: ten at once took a loaded server past its memory ceiling. On a page of
+    // at most `LATE_PAGE_ROWS` whose continuation reads a column that would
+    // be wide ([`Graph::prop_column_would_be_wide`]), the walk reads the
+    // predicate's and the order's columns alone, and each survivor is
+    // hydrated from its record projected to what the continuation reads (fix
+    // 62).
+    let page: Option<usize> = match eval_count(graph, plan.limit.as_ref(), params, "LIMIT") {
+        Ok(Some(limit)) => Some(
+            eval_count(graph, plan.skip.as_ref(), params, "SKIP")
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+                .saturating_add(limit),
+        ),
+        _ => None,
+    };
+    let from_columns: Option<String> = match &plan.source {
+        Source::Nodes { labels, any_of }
+            if labels.len() == 1
+                && any_of.is_empty()
+                && !plan.bare.is_empty()
+                && !matches!(breaker, Clause::Return { .. })
+                && !graph.in_txn()
+                && continuation_is_projections(rest_after) =>
+        {
+            let mut wanted: Option<std::collections::BTreeSet<String>> = Some(Default::default());
+            for &bi in &plan.bare {
+                match (carry_demand_bound_with(rest_after, &plan.columns[bi], &labels[0]), wanted.as_mut()) {
+                    (Some(set), Some(w)) => w.extend(set),
+                    _ => wanted = None,
+                }
+            }
+            let read_whole = match &wanted {
+                Some(w) if matches!(page, Some(k) if k <= LATE_PAGE_ROWS) => {
+                    !w.iter().any(|p| graph.prop_column_would_be_wide(&labels[0], p))
+                }
+                _ => true,
+            };
+            if !read_whole {
+                counted!("interp.columnar stage left its continuation's columns unread for a page's survivors");
+            }
+            wanted.filter(|_| read_whole).map(|w| {
+                for p in w {
+                    if !plan.reads.props.contains(&p) {
+                        plan.reads.props.push(p);
+                    }
+                }
+                labels[0].clone()
+            })
+        }
+        _ => None,
     };
     let mut carried: Row = input[0].clone();
     for c in &prefix[..lead] {
@@ -5808,6 +9557,44 @@ pub(crate) fn try_columnar_stage(
             }
         }
     }
+    // A TOP-K WHOSE WALK WOULD READ COLUMNS TOO WIDE TO READ WHOLE IS THE
+    // GENERAL PATH'S (ledger L-2404), here as in the projection scan, which
+    // hands such a statement on to this stage. The walk reads the
+    // predicate's, the order's and the items' columns over every member,
+    // texts and all, to keep skip + limit rows; the general path cuts its
+    // seed's filter down to the conjuncts over narrow columns and drives what
+    // they keep a member at a time. Judged from the first window; judged
+    // narrow, the walk gives up at its share rather than being refused, and
+    // hands on the same way. With the columns current it reads nothing.
+    let top_k_labels: Option<&[String]> = match (&plan.source, &plan.breaker) {
+        (Source::Nodes { labels, any_of }, Breaker::Project { order, .. })
+            if page.is_some()
+                && !order.is_empty()
+                && plan.pred.is_some()
+                && any_of.is_empty()
+                && plan.reads.probes.is_empty()
+                && plan.reads.degrees.is_empty()
+                && !plan.reads.props.is_empty()
+                && graph.seed_filter_by_conjunct_enabled()
+                && !walk_columns_current(graph, &plan.source, &plan.reads) =>
+        {
+            Some(labels.as_slice())
+        }
+        _ => None,
+    };
+    if let Some(labels) = top_k_labels {
+        if crate::stmt_memory::walk_gave_up(labels) {
+            counted!("interp.a lane declined a walk that gave up at its share earlier in its statement");
+            return Ok(None);
+        }
+        if walk_declined_lately(graph, &plan.source, &plan.reads) {
+            return Ok(None);
+        }
+        if first_window_too_wide(graph, labels, &plan.source, &plan.reads, None)?.is_some() {
+            counted!("interp.columnar stage declined a top-k: its columns are too wide to read whole");
+            return Ok(None);
+        }
+    }
     // SNB BI bi1's fold on the workers (`parallel_stage_fold`); else the one
     // walk on this thread.
     let on_workers = match &plan.breaker {
@@ -5818,12 +9605,12 @@ pub(crate) fn try_columnar_stage(
     };
     let rows: Vec<Vec<Value>> = match on_workers {
         Some(rows) => rows,
-        None => match serial_stage_rows(graph, &plan, &carried, params)? {
+        None => match serial_stage_rows(graph, &plan, &carried, params, top_k_labels.is_some())? {
             Some(rows) => rows,
             None => return Ok(None),
         },
     };
-    let mut scope = Scope::over(params, &carried, graph.wall_ms(), graph.zone_provider());
+    let mut scope = Scope::over(params, &carried, graph.statement_ms(), graph.zone_provider());
     let truth_of = stage_truth;
     // Fix 57: the survivors alone are materialised into the bare slots —
     // the trailing id column comes off first.
@@ -5832,7 +9619,7 @@ pub(crate) fn try_columnar_stage(
     } else {
         // Fix 62: a survivor is hydrated to what the CONTINUATION reads of
         // it, not the whole record. The inbox page's continuation reads a
-        // dozen of the email's properties and its HAS_ASK adjacency, never
+        // dozen of the email's properties and its SPROUTS_FROM adjacency, never
         // the body, yet every one of its 1,000 survivors was decoded in
         // full (fat records on the paged mirror: the orig page stayed
         // 296–357 ms against Neo4j's 107–115 on v121 with the stage
@@ -5856,13 +9643,29 @@ pub(crate) fn try_columnar_stage(
                 None => projected = None,
             }
         }
+        // The survivors bound from the label's columns as the walk kept
+        // them (ledger L-2318); `None` hydrates each as before.
+        let columns = match (&projected, &from_columns) {
+            (Some(set), Some(label)) => survivor_columns(graph, label, set)?,
+            _ => None,
+        };
         let mut hydrated = Vec::with_capacity(rows.len());
         for mut r in rows {
             let Some(Value::Int(id)) = r.pop() else {
                 return Err(RunError::Semantic("stage row lost its id".into()));
             };
-            let node = match &projected {
-                Some(set) => {
+            let at = columns.as_ref().and_then(|(_, members, _)| members.binary_search(&(id as u64)).ok());
+            let node = match (&projected, &columns, at) {
+                (Some(_), Some((label, _, cols)), Some(at)) => {
+                    counted!("interp.columnar stage bound a survivor from its label's columns");
+                    let props: BTreeMap<String, Value> = cols
+                        .iter()
+                        .filter(|(_, c)| !matches!(c[at], Value::Null))
+                        .map(|(p, c)| (p.clone(), c[at].clone()))
+                        .collect();
+                    Some(crate::materialise::node(id as u64, vec![label.clone()], props))
+                }
+                (Some(set), _, _) => {
                     counted!(
                         "interp.columnar stage hydrated a survivor projected to its continuation"
                     );
@@ -5870,8 +9673,11 @@ pub(crate) fn try_columnar_stage(
                         .node_projected(id as u64, set)
                         .map_err(RunError::Graph)?
                 }
-                None => graph.node(id as u64).map_err(RunError::Graph)?,
+                (None, _, _) => graph.node(id as u64).map_err(RunError::Graph)?,
             };
+            if node.is_none() {
+                crate::interp::gone_from_its_row(graph, id as u64)?;
+            }
             for &bi in &plan.bare {
                 r[bi] = node.clone().unwrap_or(Value::Null);
             }
@@ -5899,16 +9705,26 @@ pub(crate) fn try_columnar_stage(
     // no `Row` per value, no general projector. The degree histogram's
     // `WITH d ORDER BY d WITH collect(d) AS ds` built 1.79M one-entry rows
     // to collect one integer each.
-    if let Some(Clause::With {
-        proj: next,
-        where_: next_where,
-    }) = rest_after.first()
-    {
+    //
+    // THE STATEMENT'S CONCLUDING RETURN FOLDS THE SAME WAY (ledger L-2322):
+    // an application's by-date story ranking ends `RETURN collect(s.chestnutBark)
+    // AS ids`, and took each of 17,100 rows as a `Row` into the general
+    // projector, 21 ms of its 35. Its caller answers with the folded rows.
+    let fused_next = match rest_after {
+        [Clause::With { proj, where_ }, ..] => Some((proj, where_.as_ref(), false)),
+        [Clause::Return { proj }] => Some((proj, None, true)),
+        _ => None,
+    };
+    if let Some((next, next_where, concluding)) = fused_next {
         if let Some((items, columns, order)) = continuation_plan(next, &plan.columns) {
-            sometimes!(
-                "interp.columnar stage fused the next aggregating WITH",
-                true
-            );
+            if concluding {
+                counted!("interp.columnar stage folded the statement's concluding aggregating RETURN");
+            } else {
+                sometimes!(
+                    "interp.columnar stage fused the next aggregating WITH",
+                    true
+                );
+            }
             let mut fold = Fold::new(&items);
             for r in &kept {
                 scope.locals.clear();
@@ -5960,6 +9776,41 @@ pub(crate) fn try_columnar_stage(
 
 /// A WHERE's answer as a keep/drop: `true` for True, `false` for False or
 /// null, and the error the general path raises for anything else.
+/// Whether a stage's continuation is WITH, RETURN and UNWIND clauses alone
+/// (ledger L-2318): a survivor bound from columns carries the stage's label
+/// and no other, and a MATCH could meet it as a pattern endpoint whose
+/// labels `carry_demand` does not judge. A label read in an expression is
+/// judged by [`carry_demand_bound_with`].
+fn continuation_is_projections(rest: &[Clause]) -> bool {
+    rest.iter().all(|c| matches!(c, Clause::With { .. } | Clause::Return { .. } | Clause::Unwind { .. }))
+}
+
+/// The label, its members and `props`' columns aligned to them, each as the
+/// property-column cache keeps it (ledger L-2318); `None` when any is not
+/// kept and current, and every survivor is hydrated from its record.
+#[allow(clippy::type_complexity)]
+fn survivor_columns(
+    graph: &Graph,
+    label: &str,
+    props: &std::collections::BTreeSet<String>,
+) -> Result<Option<(String, std::sync::Arc<Vec<u64>>, Vec<(String, std::sync::Arc<Vec<Value>>)>)>, RunError> {
+    let members = graph
+        .members_all(std::slice::from_ref(&label.to_string()))
+        .map_err(RunError::Graph)?
+        .to_arc_vec();
+    let mut cols = Vec::with_capacity(props.len());
+    for p in props {
+        match graph.prop_column_aligned(label, p, &members) {
+            Some(c) => cols.push((p.clone(), c)),
+            None => {
+                counted!("interp.columnar stage's survivor columns not all kept: each hydrated from its record");
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some((label.to_string(), members, cols)))
+}
+
 fn stage_truth(v: Value) -> Result<bool, RunError> {
     match v.truth() {
         Some(Truth::True) => Ok(true),
@@ -6004,29 +9855,49 @@ fn stage_fold_spec<'s>(
 /// the label's columns (assembled and kept, when not yet cached), the
 /// predicate column-at-a-time where it can be, and each survivor bound and
 /// carried through the chain into the breaker. `None` when the walk
-/// declines (the general path answers).
+/// declines (the general path answers), and, where `give_up` (a top-k whose
+/// walk was judged narrow from its first window, ledger L-2404), when the
+/// walk passes the statement's share.
 fn serial_stage_rows(
     graph: &Graph,
     plan: &StagePlan,
     carried: &Row,
     params: &BTreeMap<String, Value>,
+    give_up: bool,
 ) -> Result<Option<Vec<Vec<Value>>>, RunError> {
-    let Some(mut walk) = load_walk(graph, &plan.source, &plan.reads, params)? else {
+    let walked = if give_up {
+        let (walked, given_up) =
+            crate::stmt_memory::give_up_at_share(|| load_walk(graph, &plan.source, &plan.reads, params));
+        match crate::stmt_memory::finished_or_gave_up(walked, given_up.is_some())? {
+            Some(walked) => walked,
+            None => {
+                counted!("interp.columnar stage's walk judged narrow passed its share: the top-k was declined");
+                note_gave_up(graph, &plan.source, &plan.reads, given_up);
+                crate::stmt_memory::READS_GIVEN_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(None);
+            }
+        }
+    } else {
+        // Where its statement would be refused for it, the general path's
+        // (ledger L-2636).
+        load_walk_in_room(graph, crate::stmt_memory::GATHER_STAGE, &plan.source, &plan.reads, None, None, params)?
+    };
+    let Some(mut walk) = walked else {
         return Ok(None);
     };
     counted!("interp.statements run");
     counted!("interp.columnar stages");
     sometimes!("interp.columnar stage produced a WITH chain", true);
     note_walk_events(&plan.source, &plan.reads, &walk);
-    let mut scope = Scope::over(params, carried, graph.wall_ms(), graph.zone_provider());
+    let mut scope = Scope::over(params, carried, graph.statement_ms(), graph.zone_provider());
     let truth_of = stage_truth;
     // Fix 84: a ONE-label stage whose predicate reads only value / presence
     // columns is judged COLUMN-AT-A-TIME over the walk's own members
     // (`survivors_over_cached_columns`, the projection scan's evaluator
     // since fix 40 and the seed filter's since fix 67): no scope bound and
     // no expression walked for a member the predicate drops. The inbox page
-    // (`MATCH (n:UserDataNode {nodeType: 'email', userId: $userId}) WHERE
-    // n.classified = true AND (n.abuseStatus IS NULL OR …) WITH n ORDER BY
+    // (`MATCH (n:Alder {nodeType: 'email', userId: $userId}) WHERE
+    // n.classified = true AND (n.cedarFrond IS NULL OR …) WITH n ORDER BY
     // n.createdAt DESC SKIP … LIMIT 1000 …`) bound and evaluated every one
     // of the user's 18k emails per page — 92k expressions, 154 ms on the
     // mirror against Neo4j's 107. A column not yet cached (the walk that
@@ -6075,11 +9946,19 @@ fn serial_stage_rows(
         } => {
             let by_column = by_column.as_ref().filter(|b| !b.is_empty());
             let mut rows: Vec<Vec<Value>> = Vec::new();
+            let mut held = crate::stmt_memory::Charge::new();
             let mut keys: Vec<Vec<Value>> = Vec::new();
+            // The walk's locals are kept from row to row and rebound in place
+            // (ledger L-2324): it binds the same ones on every row, so only
+            // what was bound after them is dropped, as the clear dropped it.
+            counted!("interp.columnar stage kept its walk's locals from row to row");
+            let names = walk.locals_for(&plan.reads);
+            let mut walk_slots = 0;
             for &mi in &positions {
                 let id = walk.members[mi];
-                scope.locals.clear();
-                walk.bind(graph, &plan.reads, &mut scope, mi, id)?;
+                scope.locals.truncate(walk_slots);
+                walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
+                walk_slots = scope.locals.len();
                 if let Some(pred) = pred_per_row {
                     let v = eval_with(pred, &scope, None).map_err(RunError::Eval)?;
                     if !truth_of(v)? {
@@ -6108,7 +9987,9 @@ fn serial_stage_rows(
                     }
                     rows.push(out);
                     keys.push(k);
-                    budget_check(graph, rows.len())
+                    held_check(graph, &mut held, rows.len(), || {
+                        rows.last().map_or(0, |r| crate::stmt_memory::values_bytes(r))
+                    })
                 })?;
             }
             match by_column {
@@ -6134,16 +10015,25 @@ fn serial_stage_rows(
         Breaker::Fold { items, order, fin } => {
             sometimes!("interp.columnar stage folded an aggregating breaker", true);
             let mut fold = Fold::new(items);
+            // The walk's locals are kept from row to row and rebound in place
+            // (ledger L-2324): it binds the same ones on every row, so only
+            // what was bound after them is dropped, as the clear dropped it.
+            counted!("interp.columnar stage kept its walk's locals from row to row");
+            let names = walk.locals_for(&plan.reads);
+            let mut walk_slots = 0;
             for &mi in &positions {
                 let id = walk.members[mi];
-                scope.locals.clear();
-                walk.bind(graph, &plan.reads, &mut scope, mi, id)?;
+                scope.locals.truncate(walk_slots);
+                walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
+                walk_slots = scope.locals.len();
                 if let Some(pred) = pred_per_row {
                     let v = eval_with(pred, &scope, None).map_err(RunError::Eval)?;
                     if !truth_of(v)? {
                         continue;
                     }
                 }
+                // every row the chain makes is this member's (ledger L-2414)
+                fold.member = Some(id);
                 walk_chain(&plan.chain, &mut scope, &mut |sc| fold.push(graph, sc))?;
             }
             let spec = stage_fold_spec(plan, items, order, fin);
@@ -6189,10 +10079,10 @@ fn parallel_stage_fold<'p>(
     carried: &Row,
     params: &BTreeMap<String, Value>,
 ) -> Result<Option<Vec<Vec<Value>>>, RunError> {
-    let Some(exec) = graph.exec().filter(|e| e.width() > 1) else {
-        return Ok(None);
-    };
-    if graph.in_txn() || !plan.bare.is_empty() {
+    // The cheap declines first: the executor's carriers — an `Arc` for each
+    // of the statement's states a worker must see — are built only for a
+    // fold that may run on the workers (ledger L-1219).
+    if !graph.exec_wide() || graph.in_txn() || !plan.bare.is_empty() {
         return Ok(None);
     }
     let Source::Nodes { labels, any_of } = &plan.source else {
@@ -6213,12 +10103,20 @@ fn parallel_stage_fold<'p>(
     {
         return Ok(None);
     }
-    let stamp = graph.column_stamp();
+    // The graph's own vintage (remediation plan M39): another graph's commit
+    // changes nothing these shares read, and declining on the store's clock
+    // made a statement slow exactly when another tenant committed during it.
+    // With a commit of this graph's publishing there is no vintage to hold
+    // the shares to.
+    let Some(stamp) = graph.column_stamp() else {
+        counted!("interp.columnar stage fold on the workers declined: a commit landed while it ran");
+        return Ok(None);
+    };
     let members = graph
         .members_all(labels)
         .map_err(RunError::Graph)?
         .to_arc_vec();
-    let scope = Scope::over(params, carried, graph.wall_ms(), graph.zone_provider());
+    let scope = Scope::over(params, carried, graph.statement_ms(), graph.zone_provider());
     let hits = match &plan.pred {
         Some(pred)
             if plan.pred_reads.labels.is_empty()
@@ -6251,10 +10149,13 @@ fn parallel_stage_fold<'p>(
         }
         None => &members,
     };
-    let width = exec.width();
+    let width = graph.exec_workers();
     if population.len() < graph.parallel_min_rows().saturating_mul(width) {
         return Ok(None);
     }
+    let Some(exec) = graph.exec().filter(|e| e.width() > 1) else {
+        return Ok(None);
+    };
     let per = population.len().div_ceil(width).max(1);
     let shares: Vec<&[u64]> = population.chunks(per).collect();
     type Share<'f> = std::sync::Mutex<Option<Result<Option<Fold<'f>>, RunError>>>;
@@ -6271,21 +10172,26 @@ fn parallel_stage_fold<'p>(
             if let Some(&first) = walk.members.first() {
                 walk.seek_cursors(first);
             }
-            let mut scope = Scope::over(params, carried, graph.wall_ms(), graph.zone_provider());
+            let mut scope = Scope::over(params, carried, graph.statement_ms(), graph.zone_provider());
             let mut fold = Fold::new(items);
             fold.partial = true;
             // NaN keys never equal: each partial numbers its own apart
             fold.nonce = (k as u64 + 1) << 40;
+            // Named once a share (ledger L-2673); cleared for each row, as the
+            // chain binds its own locals after the walk's.
+            let names = walk.locals_for(&plan.reads);
             for mi in 0..walk.members.len() {
                 let id = walk.members[mi];
                 scope.locals.clear();
-                walk.bind(graph, &plan.reads, &mut scope, mi, id)?;
+                walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
                 if let Some(pred) = pred_per_row {
                     let v = eval_with(pred, &scope, None).map_err(RunError::Eval)?;
                     if !stage_truth(v)? {
                         continue;
                     }
                 }
+                // every row the chain makes is this member's (ledger L-2414)
+                fold.member = Some(id);
                 walk_chain(&plan.chain, &mut scope, &mut |sc| fold.push(graph, sc))?;
             }
             Ok(Some(fold))
@@ -6311,7 +10217,7 @@ fn parallel_stage_fold<'p>(
             }
         }
     }
-    if graph.column_stamp() != stamp {
+    if graph.column_stamp() != Some(stamp) {
         counted!("interp.columnar stage fold on the workers declined: a commit landed while it ran");
         return Ok(None);
     }
@@ -6326,7 +10232,7 @@ fn parallel_stage_fold<'p>(
     if hits.is_some() {
         counted!("interp.columnar stage predicate evaluated column-at-a-time");
     }
-    let mut scope = Scope::over(params, carried, graph.wall_ms(), graph.zone_provider());
+    let mut scope = Scope::over(params, carried, graph.statement_ms(), graph.zone_provider());
     let spec = stage_fold_spec(plan, items, order, fin);
     Ok(Some(fold.finish(graph, params, &spec, &mut scope)?.rows))
 }
@@ -6388,7 +10294,7 @@ struct HopPlan {
     /// Fix 58: the start's property equalities (its inline map and the
     /// WHERE's `a.k = <const|param>` / `IN [...]` conjuncts, before the
     /// rewrite) — the seek candidates a sought start drives the walk from.
-    a_seeks: Vec<(String, Vec<Expr>)>,
+    a_seeks: Vec<(String, crate::interp::SeekValues)>,
     r_reads: Reads,
     /// Fix 81: the WHERE's conjuncts that read the START alone (its inline
     /// map's equalities, `a.k IS NULL OR a.k IN […]`) — the seeded walk
@@ -6410,8 +10316,7 @@ struct HopPlan {
 
 /// The conjuncts AND-ed back together, in order — `None` for none.
 fn and_all(cs: Vec<Expr>) -> Option<Expr> {
-    cs.into_iter()
-        .reduce(|acc, c| Expr::And(Box::new(acc), Box::new(c)))
+    Expr::join(cs, Expr::And)
 }
 
 /// `rewrite` over an optional expression: `Some(None)` for none, `None`
@@ -6445,14 +10350,21 @@ fn row_passes(pred: &Option<Expr>, scope: &Scope<'_>) -> Result<bool, RunError> 
 /// set is the members themselves. Until this, the bare `v` inside the
 /// aggregate declined the rewrite (`rewrite` has no local for a whole
 /// node) and the statement fell to the general path, which materialised
-/// every survivor and kept a serialised id per row: the NewsArticle
+/// every survivor and kept a serialised id per row: the Basin
 /// classification aggregate (`… RETURN a.contentType AS key,
 /// count(DISTINCT a) AS n` over 66k survivors) ran 305 ms on the mirror
 /// against 128 for the same statement spelt `count(a)` and Neo4j's 225.
 /// Only a single-variable scan may do this — a hop's start repeats across
-/// its edges (`star_counts` leaves DISTINCT alone there). ORDER BY items
-/// naming the call are rewritten alike, so `order_over` still finds them.
-fn star_distinct_counts(proj: &Projection, var: &str) -> Projection {
+/// its edges (`star_counts` leaves DISTINCT alone there), and so does a
+/// member after an UNWIND (ledger L-2412). There, with `one_row_a_member`
+/// false, the call becomes the stage's member count instead (ledger
+/// L-2414): a star count that keeps its DISTINCT, a site no statement can
+/// write (`*` is parsed only straight after the `(`), which
+/// `SiteAcc::for_site` makes a `CountMembers` that counts each member once
+/// in each group. ORDER BY items naming the call are rewritten alike, so
+/// `order_over` still finds them. The site never leaves the stage's plan:
+/// a decline runs the statement's own clauses.
+fn star_distinct_counts(proj: &Projection, var: &str, one_row_a_member: bool) -> Projection {
     let mut p = proj.clone();
     let mut rewritten = false;
     let mut star_it = |e: &mut Expr| {
@@ -6470,7 +10382,7 @@ fn star_distinct_counts(proj: &Projection, var: &str) -> Projection {
             {
                 args.clear();
                 *star = true;
-                *distinct = false;
+                *distinct = !one_row_a_member;
                 rewritten = true;
             }
         }
@@ -6481,8 +10393,10 @@ fn star_distinct_counts(proj: &Projection, var: &str) -> Projection {
     for o in &mut p.order {
         star_it(&mut o.expr);
     }
-    if rewritten {
+    if rewritten && one_row_a_member {
         counted!("interp.columnar count distinct of the scanned variable counted its members");
+    } else if rewritten {
+        counted!("interp.columnar count distinct after an UNWIND counted each member once");
     }
     p
 }
@@ -6599,13 +10513,14 @@ fn recognise_hop(q: &SingleQuery) -> Option<HopPlan> {
             Some(_) => return None,
         }
     }
-    let mut full_where: Option<Expr> = where_.clone();
-    for c in conjuncts {
-        full_where = Some(match full_where {
-            None => c,
-            Some(w) => Expr::And(Box::new(c), Box::new(w)),
-        });
-    }
+    // The inline map's equalities — one per key, as many as the statement
+    // wrote — ahead of the WHERE, in the order they always were (the last
+    // key first), and joined shallow (`Expr::join`): prepended one at a time
+    // they were a level of tree per key.
+    let full_where: Option<Expr> = Expr::join(
+        conjuncts.into_iter().rev().chain(where_.clone()),
+        Expr::And,
+    );
     let all_vars: Vec<String> = [&a_var, &b_var, &r_var]
         .into_iter()
         .flatten()
@@ -6615,6 +10530,23 @@ fn recognise_hop(q: &SingleQuery) -> Option<HopPlan> {
         if !reads_only(w, &all_vars) {
             return None;
         }
+    }
+    // A relationship the WHERE names by its id is the general path's one
+    // get (`interp::sought_rel_id`), as an identity equality on a node is in
+    // the scans above: with `id(r)` a walk local this fold would otherwise
+    // claim the statement and walk every relationship to find the one. Only
+    // when the id is a constant or a parameter, which is what that seek can
+    // look up: an id read off the pattern itself (`id(r) = b.k`) is a test
+    // per relationship, and stays here.
+    let names_an_id = |r: &str| {
+        crate::interp::id_seek_expr(full_where.as_ref(), r).is_some_and(|other| {
+            let mut reads = Vec::new();
+            crate::interp::free_vars_of(&other, &mut reads);
+            reads.is_empty()
+        })
+    };
+    if r_var.as_deref().is_some_and(names_an_id) {
+        return None;
     }
     let a_seeks = a_var
         .as_deref()
@@ -6640,13 +10572,21 @@ fn recognise_hop(q: &SingleQuery) -> Option<HopPlan> {
     // start's predicate; the rest stays per row. Both go through the same
     // three passes and are evaluated in sequence, so a row passes exactly
     // when the whole WHERE would (AND is associative under nulls).
+    //
+    // WHAT READS ONE END ALONE NAMES NO OTHER IN A SUBQUERY EITHER (ledger
+    // L-2738), which its free variables don't show: `COUNT { (y)<--() } > 2` was
+    // taken for the start's, and the seeded walk asked `y`'s degree of a row that
+    // held `x` alone.
+    let reads_alone = |e: &Expr, own: &[String]| {
+        reads_only(e, own) && all_vars.iter().all(|v| own.contains(v) || !subquery_names(e, v))
+    };
     let (a_only, rest): (Option<Expr>, Option<Expr>) = match (&full_where, &a_var) {
         (Some(w), Some(av)) => {
             let mut cs = Vec::new();
             crate::interp::conjuncts_of(w, &mut cs);
             let (a_only, rest): (Vec<Expr>, Vec<Expr>) = cs
                 .into_iter()
-                .partition(|c| reads_only(c, std::slice::from_ref(av)));
+                .partition(|c| reads_alone(c, std::slice::from_ref(av)));
             (and_all(a_only), and_all(rest))
         }
         (w, _) => (None, w.clone()),
@@ -6655,8 +10595,8 @@ fn recognise_hop(q: &SingleQuery) -> Option<HopPlan> {
     let far_only = agg_proj
         .items
         .iter()
-        .all(|it| reads_only(&it.expr, &b_only))
-        && rest.as_ref().is_none_or(|r| reads_only(r, &b_only));
+        .all(|it| reads_alone(&it.expr, &b_only))
+        && rest.as_ref().is_none_or(|r| reads_alone(r, &b_only));
     // The passes: the node ends first (labels and probes are node reads),
     // the relationship last.
     let mut a_pred = a_only;
@@ -6696,6 +10636,10 @@ fn recognise_hop(q: &SingleQuery) -> Option<HopPlan> {
             out.push(rewrite_item(it, v, Kind::Rel, &mut r_reads)?);
         }
         items = out;
+    }
+    // What none of the passes lifted has no hooks in the fold: see `recognise`.
+    if items.iter().any(item_opaque) {
+        return None;
     }
     let order = order_over(&proj, &columns)?;
     let final_ = match final_proj {
@@ -6739,13 +10683,34 @@ fn recognise_hop(q: &SingleQuery) -> Option<HopPlan> {
 /// ORDER BY reading the node whole, and any clause kind the walk cannot see
 /// through (a write, a CALL, a FOREACH) keep the full record.
 fn carry_demand(clauses: &[Clause], var: &str) -> Option<std::collections::BTreeSet<String>> {
-    use crate::interp::{VarDemand, collect_demand};
+    carry_demand_within(clauses, var, None)
+}
+
+/// [`carry_demand`] for a carry bound with the label `bound` and no other
+/// (ledger L-2318): `None` too where the clauses read its labels
+/// (`labels(n)`) or test it for any other label, in an expression or as the
+/// endpoint of a pattern inside one (EXISTS, COUNT, a pattern predicate or
+/// comprehension), as `collect_demand` notes them under `label_demand_key`.
+fn carry_demand_bound_with(clauses: &[Clause], var: &str, bound: &str) -> Option<std::collections::BTreeSet<String>> {
+    carry_demand_within(clauses, var, Some(bound))
+}
+
+fn carry_demand_within(clauses: &[Clause], var: &str, bound: Option<&str>) -> Option<std::collections::BTreeSet<String>> {
+    use crate::interp::{VarDemand, collect_demand, label_demand_key};
     let mut name = var.to_string();
     let mut props: std::collections::BTreeSet<String> = Default::default();
-    // The reads of `name` in one expression, merged; `false` = read whole.
+    // The reads of `name` in one expression, merged; `false` = read whole,
+    // or its labels read beyond `bound`.
     let merge = |e: &Expr, name: &str, props: &mut std::collections::BTreeSet<String>| -> bool {
         let mut d: BTreeMap<String, VarDemand> = BTreeMap::new();
         collect_demand(e, &mut Vec::new(), &mut d);
+        if let Some(b) = bound {
+            match d.get(&label_demand_key(name)) {
+                Some(VarDemand::Full) => return false,
+                Some(VarDemand::Props(tested)) if tested.iter().any(|l| l != b) => return false,
+                _ => {}
+            }
+        }
         match d.get(name) {
             Some(VarDemand::Full) => false,
             Some(VarDemand::Props(s)) => {
@@ -6755,7 +10720,7 @@ fn carry_demand(clauses: &[Clause], var: &str) -> Option<std::collections::BTree
             None => true,
         }
     };
-    for c in clauses {
+    for (at, c) in clauses.iter().enumerate() {
         match c {
             Clause::Match {
                 pattern, where_, ..
@@ -6804,6 +10769,22 @@ fn carry_demand(clauses: &[Clause], var: &str) -> Option<std::collections::BTree
                                 return None; // carried twice: keep the record
                             }
                             next = Some(it.alias.clone().unwrap_or_else(|| v.clone()));
+                        }
+                        // GATHERED INTO A LIST, `collect(n) AS l` (ledger
+                        // L-2643): read as the clauses after it read an
+                        // element of `l`, where they read it only in the
+                        // shapes the stage knows fully; any other use, and
+                        // the WITH's own ORDER BY, WHERE, SKIP or LIMIT
+                        // reading `l`, keeps the record.
+                        e if it.alias.is_some() && crate::interp::collects_plainly(e, &name) => {
+                            let list = it.alias.as_deref().unwrap_or_default();
+                            let own = proj.order.iter().map(|o| &o.expr).chain(where_).chain(proj.skip.iter()).chain(proj.limit.iter());
+                            for r in own {
+                                if crate::interp::mentions_any(r, &[list]) {
+                                    return None;
+                                }
+                            }
+                            props.extend(crate::interp::element_reads_the_stage_knows(&clauses[at + 1..], list)?);
                         }
                         e => {
                             if !merge(e, &name, &mut props) {
@@ -6924,7 +10905,7 @@ fn run_seeded_hop_aggregate(
     let dir = if plan.out { Dir::Out } else { Dir::In };
     let mut fold = Fold::new(&plan.items);
     let empty_vars = VarMap::new();
-    let mut scope = Scope::over(params, &empty_vars, graph.wall_ms(), graph.zone_provider());
+    let mut scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
     let spec = FoldSpec {
         items: &plan.items,
         columns: &plan.columns,
@@ -6966,8 +10947,9 @@ fn run_seeded_hop_aggregate(
         .unwrap_or(0)
         .max(sought.len());
     let sought: std::sync::Arc<Vec<u64>> = std::sync::Arc::new(sought);
-    let Some(a_walk) = load_walk_budgeted(
+    let Some(a_walk) = load_walk_in_room(
         graph,
+        crate::stmt_memory::GATHER_HOP,
         &a_source,
         &plan.a.reads,
         Some(std::sync::Arc::clone(&sought)),
@@ -7069,8 +11051,9 @@ fn run_seeded_hop_aggregate(
             .map(|m| m.len())
             .unwrap_or(0)
             .max(b_ids.len());
-        let Some(b_walk) = load_walk_budgeted(
+        let Some(b_walk) = load_walk_in_room(
             graph,
+            crate::stmt_memory::GATHER_HOP,
             &b_source,
             &plan.b.reads,
             Some(std::sync::Arc::clone(&b_ids)),
@@ -7111,8 +11094,9 @@ fn run_seeded_hop_aggregate(
         .map(|m| m.len())
         .unwrap_or(0)
         .max(b_ids.len());
-    let Some(b_walk) = load_walk_budgeted(
+    let Some(b_walk) = load_walk_in_room(
         graph,
+        crate::stmt_memory::GATHER_HOP,
         &b_source,
         &plan.b.reads,
         Some(b_ids),
@@ -7149,7 +11133,7 @@ fn run_seeded_hop_aggregate(
 fn hop_end_seek(
     graph: &Graph,
     labels: &[String],
-    seeks: &[(String, Vec<Expr>)],
+    seeks: &[(String, crate::interp::SeekValues)],
     params: &BTreeMap<String, Value>,
 ) -> Result<Option<Vec<u64>>, RunError> {
     if labels.is_empty() || seeks.is_empty() {
@@ -7162,20 +11146,15 @@ fn hop_end_seek(
         return Ok(None);
     }
     let empty_vars = VarMap::new();
-    let scope = Scope::over(params, &empty_vars, graph.wall_ms(), graph.zone_provider());
+    let scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
     let mut cands: Vec<(String, Vec<Value>)> = Vec::new();
     for (k, exprs) in seeks {
-        let mut vs = Vec::with_capacity(exprs.len());
-        for e in exprs {
-            match eval_with(e, &scope, None) {
-                Ok(v) if matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_)) => {
-                    vs.push(v);
-                }
-                _ => {
-                    vs.clear();
-                    break;
-                }
-            }
+        let mut vs = match exprs.evaluated(|e| eval_with(e, &scope, None)) {
+            Ok(Some(vs)) => vs,
+            _ => Vec::new(),
+        };
+        if !vs.iter().all(|v| matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_))) {
+            vs.clear();
         }
         if !vs.is_empty() {
             cands.push((k.clone(), vs));
@@ -7214,8 +11193,8 @@ fn distinct_ends(ends: &[(u64, u64)], src: bool) -> std::sync::Arc<Vec<u64>> {
 /// the span of its distinct ids and bound by binary search; an end's
 /// labels filter by membership; the relationship's own columns walk in
 /// relationship order; and the fold is the node scan's. `MATCH
-/// (s:Company)-[r:SUPPLIES]->(cus:Company) WHERE … RETURN s.primaryCountry
-/// AS from, cus.primaryCountry AS to, count(r) ORDER BY count DESC LIMIT
+/// (s:Company)-[r:GRAFTS_ONTO]->(cus:Company) WHERE … RETURN s.chestnutSwell
+/// AS from, cus.chestnutSwell AS to, count(r) ORDER BY count DESC LIMIT
 /// 15` expanded every Company and decoded every SUPPLIES in full (1.2 s
 /// on the production port).
 pub(crate) fn try_columnar_hop_aggregate(
@@ -7293,8 +11272,9 @@ pub(crate) fn try_columnar_hop_aggregate(
         .map(|m| m.len())
         .unwrap_or(0)
         .max(b_ids.len());
-    let Some(a_walk) = load_walk_budgeted(
+    let Some(a_walk) = load_walk_in_room(
         graph,
+        crate::stmt_memory::GATHER_HOP,
         &a_source,
         &plan.a.reads,
         Some(a_ids),
@@ -7309,8 +11289,9 @@ pub(crate) fn try_columnar_hop_aggregate(
         counted!("interp.columnar hop scan declined an end column");
         return Ok(None);
     };
-    let Some(b_walk) = load_walk_budgeted(
+    let Some(b_walk) = load_walk_in_room(
         graph,
+        crate::stmt_memory::GATHER_HOP,
         &b_source,
         &plan.b.reads,
         Some(b_ids),
@@ -7341,7 +11322,10 @@ pub(crate) fn try_columnar_hop_aggregate(
     }
     let mut fold = Fold::new(&plan.items);
     let empty_vars = VarMap::new();
-    let mut scope = Scope::over(params, &empty_vars, graph.wall_ms(), graph.zone_provider());
+    let mut scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
+    // Named once (ledger L-2673); cleared for each row, as the two ends' binds
+    // put their own locals into the scope after the relationship's.
+    let r_names = r_walk.locals_for(&plan.r_reads);
     for ri in 0..ends.len() {
         let (src, dst) = ends[ri];
         let (a_id, b_id) = if plan.out { (src, dst) } else { (dst, src) };
@@ -7357,7 +11341,7 @@ pub(crate) fn try_columnar_hop_aggregate(
         }
         scope.locals.clear();
         let rel_id = r_walk.members[ri];
-        r_walk.bind(graph, &plan.r_reads, &mut scope, ri, rel_id)?;
+        r_walk.bind_named(graph, &plan.r_reads, &r_names, &mut scope, ri, rel_id)?;
         a_walk.bind_random(graph, &plan.a.reads, &mut scope, a_id)?;
         b_walk.bind_random(graph, &plan.b.reads, &mut scope, b_id)?;
         if !row_passes(&plan.a_pred, &scope)? || !row_passes(&plan.pred, &scope)? {
@@ -7374,4 +11358,120 @@ pub(crate) fn try_columnar_hop_aggregate(
         final_: plan.final_.as_ref(),
     };
     fold.finish(graph, params, &spec, &mut scope).map(Some)
+}
+
+#[cfg(test)]
+mod a_fold_gives_back_what_it_takes_only_where_it_charges_what_it_keeps {
+    use super::{fold_charges_what_it_keeps, recognise};
+
+    /// Whether the aggregate walk's fold of `q` gives back what it takes;
+    /// `None` where `q` is not the aggregate walk's.
+    fn gives_back(q: &str) -> Option<bool> {
+        let Ok(engram_cypher::stmt::Stmt::Query(engram_cypher::stmt::Query::Single(sq))) = engram_cypher::parse_any(q)
+        else {
+            panic!("parse `{q}`");
+        };
+        recognise(&sq).map(|plan| fold_charges_what_it_keeps(&plan.items))
+    }
+
+    /// LET THROUGH (ledger L-2647): no group key, and every aggregate a
+    /// `count`, `sum`, `avg` or `collect`, DISTINCT or not, the value
+    /// collected a text, a map or a list around it. Kept off: a group key,
+    /// a `min`, a `max`, one of them beside the rest, and any other
+    /// aggregate.
+    #[test]
+    fn only_a_fold_of_counts_sums_averages_and_collects_with_no_group_key_gives_back() {
+        // The plainest, the aggregate walk's: they give back.
+        for q in [
+            "MATCH (d:Doc) RETURN collect(d.t) AS ts",
+            "MATCH (d:Doc) RETURN count(d.t) AS n",
+            "MATCH (d:Doc) RETURN sum(d.i) AS s",
+            "MATCH (d:Doc) RETURN avg(d.i) AS a",
+        ] {
+            assert_eq!(gives_back(q), Some(true), "`{q}` does not give back what it takes");
+        }
+        // Let through, where the walk takes them.
+        for q in [
+            "MATCH (d:Doc) RETURN collect(DISTINCT d.t) AS ts",
+            "MATCH (d:Doc) RETURN collect({t: d.t}) AS ts",
+            "MATCH (d:Doc) RETURN collect([d.t, d.i]) AS ts",
+            "MATCH (d:Doc) RETURN count(d.t) AS n, count(DISTINCT d.t) AS m, count(*) AS c",
+            "MATCH (d:Doc) WHERE d.i % 2 = 0 RETURN collect(d.t) AS ts, collect(d.u) AS us",
+        ] {
+            assert_ne!(gives_back(q), Some(false), "`{q}` does not give back what it takes");
+        }
+        // Kept off, wherever the walk takes them.
+        for q in [
+            "MATCH (d:Doc) RETURN min(d.t) AS m",
+            "MATCH (d:Doc) RETURN max(d.t) AS m",
+            "MATCH (d:Doc) RETURN collect(d.t) AS ts, min(d.t) AS m",
+            "MATCH (d:Doc) RETURN d.i AS k, min(d.t) AS m",
+            "MATCH (d:Doc) RETURN d.i AS k, collect(d.t) AS ts",
+            "MATCH (d:Doc) RETURN d.t AS k, count(*) AS n",
+            "MATCH (d:Doc) RETURN percentileCont(d.i, 0.5) AS p",
+            "MATCH (d:Doc) RETURN stDev(d.i) AS s",
+        ] {
+            assert_ne!(gives_back(q), Some(true), "`{q}` gives back what it takes, keeping what it does not charge");
+        }
+        assert_eq!(gives_back("MATCH (d:Doc) RETURN min(d.t) AS m"), Some(false), "the fixture: a min not the walk's");
+    }
+}
+
+#[cfg(test)]
+mod places_of_a_seek_in_a_column {
+    use super::{places_by_merge, places_by_search, places_of};
+
+    /// The oracle: each id's place by a search of the whole column.
+    fn naive(col: &[u64], ids: &[u64]) -> Vec<Option<usize>> {
+        ids.iter().map(|id| col.binary_search(id).ok()).collect()
+    }
+
+    /// A sorted set of `n` distinct ids under `range`, from `seed`.
+    fn ids(seed: &mut u64, n: usize, range: u64) -> Vec<u64> {
+        let mut out = std::collections::BTreeSet::new();
+        while out.len() < n.min(range as usize) {
+            *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            out.insert((*seed >> 33) % range);
+        }
+        out.into_iter().collect()
+    }
+
+    #[test]
+    fn a_merge_and_a_search_place_every_id_as_a_whole_search_does() {
+        let mut seed = 0x2502;
+        for &(col_n, ids_n, range) in &[
+            (0usize, 5usize, 100u64),
+            (1, 1, 10),
+            (100, 0, 1_000),
+            (1_000, 3, 1_000),
+            (1_000, 1_000, 1_000),
+            (5_000, 50, 100_000),
+            (5_000, 4_000, 6_000),
+            (50_000, 7, 1_000_000),
+            (50_000, 20_000, 60_000),
+        ] {
+            for _ in 0..8 {
+                let col = ids(&mut seed, col_n, range);
+                let want = ids(&mut seed, ids_n, range + 3);
+                let oracle = naive(&col, &want);
+                let lo = want.first().map_or(0, |f| col.partition_point(|e| e < f));
+                assert_eq!(places_by_merge(&col, &|e: &u64| *e, &want, lo), oracle, "merge {col_n} {ids_n}");
+                assert_eq!(places_by_search(&col, &|e: &u64| *e, &want, lo), oracle, "search {col_n} {ids_n}");
+                assert_eq!(places_of(&col, |e| *e, &want), oracle, "chosen {col_n} {ids_n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_few_ids_over_a_wide_column_are_searched_and_a_dense_run_is_merged() {
+        let col: Vec<u64> = (0..100_000).map(|i| i * 2).collect();
+        let few: Vec<u64> = (0..10).map(|i| i * 19_998).collect();
+        let (got, trace) = engram_observe::with_trace(|| places_of(&col, |e| *e, &few));
+        assert_eq!(got, naive(&col, &few));
+        assert_eq!(trace.counters().get("interp.columnar sought columns restricted by a galloping search"), Some(&1));
+        let run: Vec<u64> = (5_000..6_000).collect();
+        let (got, trace) = engram_observe::with_trace(|| places_of(&col, |e| *e, &run));
+        assert_eq!(got, naive(&col, &run));
+        assert_eq!(trace.counters().get("interp.columnar sought columns restricted by a merge"), Some(&1));
+    }
 }

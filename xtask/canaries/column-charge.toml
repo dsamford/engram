@@ -1,0 +1,207 @@
+# A fold's charge, under a gate of GraphLayer's (ledger L-2626).
+#
+# A fold's landing sized the whole column under the property-column cache's
+# lock: a walk of every value's heap, 1.23 million of them on a label read
+# every minute, while every short read of the graph waited. The landing now
+# moves the charge by what it knows there, and an owner whose drop makes it
+# corrects the charge by what the fold took out once the lock is let go, on
+# the entry it knew and for a part nothing sized afresh since. A kept column
+# is charged for its length and its room, never for a builder's capacity past
+# that. In debug builds a correction that leaves none open holds the charge
+# to the column's values.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-folds-correction-skips-the-column"
+gate = "D3"
+what = "a fold's correction leaves the column's part alone, so the column stays charged for the values the fold took out, a wider list's elements and all"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        if let Some(heap) = parts[0] {
+"""
+new = """
+        if let Some(heap) = parts[0].filter(|_| false) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::a_folds_charge_is_corrected_by_what_it_took_out"
+expect = "charge is not what it holds"
+
+[[canary]]
+name = "d3-a-correction-of-a-column-let-go-of-lowers-the-sum"
+gate = "D3"
+what = "a correction whose column was let go of between the landing and the correction lowers the cache's sum all the same, so the sum falls below its columns' charges and the budget lets the cache hold more than it says"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+            charge_correction_dropped(counters::CHARGE_CORRECTION_GONE);
+"""
+new = """
+            cache.bytes = cache.bytes.saturating_sub(parts.iter().flatten().sum::<usize>());
+            charge_correction_dropped(counters::CHARGE_CORRECTION_GONE);
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::a_correction_whose_column_was_let_go_of_goes_with_it"
+expect = "the cache's sum is not its columns' charges"
+
+[[canary]]
+name = "d3-a-correction-applies-past-a-fresh-sizing"
+gate = "D3"
+what = "a correction applies to the column whatever sized it since the landing, so a fold that sized the column afresh in between has the values the first took out taken off twice, and the column is charged for less than it holds"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+            if e.column_gen == gens.0 {
+"""
+new = """
+            if e.column_gen == gens.0 || e.kept == kept {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::a_correction_after_its_column_was_sized_afresh_is_dropped"
+expect = "charge is not what it holds"
+
+[[canary]]
+name = "d3-a-fresh-align-leaves-the-aligned-generation"
+gate = "D3"
+what = "an aligned copy put in afresh leaves the copy's generation as it was, so a fold's correction made after it takes the old copy's replaced values off the new copy's charge"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+            e.aligned_bytes = bytes;
+            e.aligned_gen += 1;
+"""
+new = """
+            e.aligned_bytes = bytes;
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::a_correction_after_an_align_drops_only_its_aligned_part"
+expect = "charge is not what it holds"
+
+[[canary]]
+name = "d3-a-landing-by-its-delta-raises-the-columns-generation"
+gate = "D3"
+what = "a landing that moves the charge by what it knows is taken for a fresh sizing, so a second landing before the first's correction drops that correction, and the column stays charged for the values the first took out"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+    e.open_corrections += 1;
+"""
+new = """
+    e.open_corrections += 1;
+    e.column_gen += 1;
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::two_landings_corrected_first_to_last"
+expect = "charge is not what it holds"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::two_landings_corrected_last_to_first"
+expect = "charge is not what it holds"
+
+[[canary]]
+name = "d3-the-charge-is-checked-with-a-correction-open"
+gate = "D3"
+what = "the debug check holds a column's charge to its values with a correction still open, when the charge still counts the values the open landing took out, and fails a sound cache"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        let check = (e.open_corrections == 0).then(|| ChargeCheck {
+"""
+new = """
+        let check = (e.open_corrections <= 1).then(|| ChargeCheck {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::two_landings_corrected_first_to_last"
+expect = "charge is not what it holds"
+
+[[canary]]
+name = "d3-a-dying-statement-leaves-its-correction-unmade"
+gate = "D3"
+what = "the correction is not made when the statement that owns it unwinds, so a statement that dies past its fold's landing leaves the column charged for the values the fold took out, and a correction open for ever"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        if !std::thread::panicking() {
+            work_outside_the_columns_lock("ChargeCorrection");
+        }
+"""
+new = """
+        if std::thread::panicking() {
+            return;
+        }
+        work_outside_the_columns_lock("ChargeCorrection");
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::a_statement_dying_past_its_landing_still_corrects_its_charge"
+expect = "the correction was not made as the statement unwound"
+
+[[canary]]
+name = "d3-a-builders-capacity-is-charged"
+gate = "D3"
+what = "a column is charged for its whole capacity, so a gather that reserved a slot a member charges a sparse property's column for every member of its label"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+    len + capacity.saturating_sub(len).min(column_room(len))
+"""
+new = """
+    len + capacity.saturating_sub(len)
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::a_kept_column_is_charged_for_its_length_and_room"
+expect = "a builder's capacity past the room was charged"
+
+[[canary]]
+name = "d3-a-builders-capacity-is-kept"
+gate = "D3"
+what = "a column is kept with a builder's capacity past its room, so a sparse property's column holds a slot for every member of its label though it is charged for its length and room"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        v.shrink_to(want);
+"""
+new = """
+        v.shrink_to(v.capacity());
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::a_kept_column_is_charged_for_its_length_and_room"
+expect = "the builder's capacity was kept whole"
+
+[[canary]]
+name = "d3-a-column-may-be-sized-under-the-columns-lock"
+gate = "D3"
+what = "a walk of a column's values to size it is let pass under the cache's lock, so a road that sized a column there would hold every short read of the graph for the walk and no test would say so"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align"];
+"""
+new = """
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align", "prop_column_charge"];
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::sizing_a_column_panics_under_the_lock"
+expect = "a column was sized under the cache's lock without a panic"

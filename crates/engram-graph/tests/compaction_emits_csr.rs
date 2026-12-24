@@ -239,7 +239,7 @@ fn arm(tag: &str, csr: bool) -> Derived {
     let dir = TmpDir::new(tag);
     let store = Store::new();
     let g = graph_on(&store);
-    g.set_compaction_csr(csr);
+    g.set_compaction_csr_for_test(csr);
     build(&g, &store);
     warm(&g);
     let warm_stamp = g
@@ -369,7 +369,7 @@ fn compaction_fills_a_slot_a_write_heavy_reader_never_builds() {
         let dir = TmpDir::new(if csr { "gate-on" } else { "gate-off" });
         let store = Store::new();
         let g = graph_on(&store);
-        g.set_compaction_csr(csr);
+        g.set_compaction_csr_for_test(csr);
         build(&g, &store);
         // One hop per node, which creates the SLOT (the reader asked) without
         // admitting a build (the gate is shut).

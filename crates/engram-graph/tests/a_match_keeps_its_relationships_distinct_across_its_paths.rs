@@ -177,15 +177,56 @@ fn paths_over_different_relationship_types_are_untouched() {
     assert_eq!(count_of(&c, KEPT), 0, "no pair of types can meet, so no rewrite");
 }
 
+/// A `*` PROJECTION KEEPS THE RULE (ledger L-2336). The hidden names of two
+/// anonymous relationships stop at a WITH of the statement's own names after
+/// the MATCH, so `*` shows those alone; two named relationships need no hidden
+/// name. Forum 1's two members make the pairs (10, 11) and (11, 10); no member
+/// pairs with itself, as the per-path rule let it.
 #[test]
-fn a_star_projection_is_declined_and_counted() {
+fn a_star_projection_keeps_the_rule_and_shows_no_hidden_name() {
+    const BARRIER: &str = "interp.MATCH relationships kept distinct beside a `*` projection: its hidden names stop at a WITH";
     let g = corpus(false);
-    let (_, c) = run(&g, "MATCH (f:F)-[:MEMBER]->(a:P), (f)-[:MEMBER]->(b:P) RETURN *");
-    assert_eq!(count_of(&c, KEPT), 0);
-    assert!(
-        count_of(&c, DECLINED) >= 1,
-        "the hidden names would surface in `*`, so the decline must be visible"
+    let star = |src: &str| {
+        let q = parse_statement(src).unwrap_or_else(|e| panic!("parse `{src}`: {e}"));
+        let (r, trace) = engram_observe::with_trace(|| run_query(&g, &q, BTreeMap::new()).unwrap_or_else(|e| panic!("run `{src}`: {e}")));
+        let mut columns = r.columns.clone();
+        columns.sort();
+        (columns, r.rows.len(), trace.counters().clone())
+    };
+    let (columns, rows, c) = star("MATCH (f:F)-[:MEMBER]->(a:P), (f)-[:MEMBER]->(b:P) RETURN *");
+    assert_eq!(columns, ["a", "b", "f"], "{c:#?}");
+    assert_eq!(rows, 2, "a member paired with itself: {c:#?}");
+    assert!(count_of(&c, KEPT) >= 1 && count_of(&c, BARRIER) >= 1, "{c:#?}");
+    assert_eq!(count_of(&c, DECLINED), 0, "{c:#?}");
+
+    let (_, rows, c) = star("MATCH (f:F)-[:MEMBER]->(a:P), (f)-[:MEMBER]->(b:P) WITH * RETURN a.id, b.id");
+    assert_eq!(rows, 2, "{c:#?}");
+    assert_eq!(count_of(&c, DECLINED), 0, "{c:#?}");
+
+    let (columns, rows, c) = star("MATCH (f:F)-[r:MEMBER]->(a:P), (f)-[s:MEMBER]->(b:P) RETURN *");
+    assert_eq!(columns, ["a", "b", "f", "r", "s"], "{c:#?}");
+    assert_eq!(rows, 2, "{c:#?}");
+    assert_eq!(count_of(&c, BARRIER), 0, "two named relationships need no hidden name: {c:#?}");
+
+    // What came into scope before the MATCH passes on too.
+    let (columns, rows, c) =
+        star("UNWIND [1, 2] AS k MATCH (f:F {id: k})-[:MEMBER]->(a:P), (f)-[:MEMBER]->(b:P) RETURN *");
+    assert_eq!(columns, ["a", "b", "f", "k"], "{c:#?}");
+    assert_eq!(rows, 2, "{c:#?}");
+}
+
+/// A scope the walk does not model keeps the old per-path answer, counted: a
+/// CALL body of a UNION before the MATCH.
+#[test]
+fn a_star_after_a_scope_the_walk_cannot_model_is_declined_and_counted() {
+    let g = corpus(false);
+    let (_, c) = run(
+        &g,
+        "CALL { MATCH (x:F {id: 1}) RETURN x UNION MATCH (x:F {id: 1}) RETURN x } \
+         MATCH (x)-[:MEMBER]->(a:P), (x)-[:MEMBER]->(b:P) RETURN *",
     );
+    assert_eq!(count_of(&c, KEPT), 0);
+    assert!(count_of(&c, DECLINED) >= 1, "the old answer must be visible where it remains: {c:#?}");
 }
 
 /// Two relationships are one only if their ends are, so a pair whose ends are

@@ -105,6 +105,25 @@ fn numeric_normalisation_makes_1_and_1_point_0_one_value() {
     run(&g, "CREATE (:U {u: 1.5})");
 }
 
+/// Past 2^53 a float still names one integer, the one it equals, as `=` does
+/// (ledger L-2459): `2^53 + 1` and `2^53` as a float are two values, `2^53`
+/// as an integer and as a float are one, and `2^63` as a float is
+/// `i64::MAX`, the saturation Neo4j's cast takes.
+#[test]
+fn past_2_to_the_53_an_integer_and_a_float_are_one_value_only_when_equal() {
+    let g = graph_over(Store::new());
+    ddl(&g, "CREATE CONSTRAINT u FOR (n:U) REQUIRE n.u IS UNIQUE");
+    run(&g, "CREATE (:U {u: 9007199254740993})");
+    run(&g, "CREATE (:U {u: 9007199254740992.0})");
+    let e = try_run(&g, "CREATE (:U {u: 9007199254740992})").expect_err("2^53 duplicates 2^53 as a float");
+    assert!(e.contains("already exists"), "{e}");
+    run(&g, "CREATE (:U {u: 9223372036854775807})");
+    let e = try_run(&g, "CREATE (:U {u: 9223372036854775807.0})").expect_err("2^63 as a float is i64::MAX");
+    assert!(e.contains("already exists"), "{e}");
+    run(&g, "CREATE (:U {u: 9223372036854775806})");
+    assert_eq!(rows(&g, "MATCH (n:U) RETURN n"), 4);
+}
+
 #[test]
 fn a_single_statement_duplicate_is_refused_through_the_buffer() {
     let g = graph_over(Store::new());
@@ -225,16 +244,31 @@ fn drop_then_recreate_does_not_inherit_stale_markers() {
     );
 }
 
+/// DDL in an explicit transaction is applied at its COMMIT, or not at all
+/// (ledger L-2370): rolled back, no constraint stands and duplicates are
+/// written; committed, the constraint is built with its markers, as Neo4j
+/// commits a transaction's schema statements as one.
 #[test]
-fn ddl_inside_an_open_transaction_is_refused() {
+fn ddl_inside_an_open_transaction_is_applied_at_its_commit_or_not_at_all() {
     let g = graph_over(Store::new());
-    let txn = g.open_txn();
-    let (txn, r) = g.with_txn(txn, || {
-        let q = parse_any("CREATE CONSTRAINT u FOR (n:U) REQUIRE n.u IS UNIQUE").expect("parse");
-        run_stmt(&g, &q, BTreeMap::new())
-    });
-    g.rollback_owned(txn);
-    assert!(format!("{:?}", r.expect_err("refused")).contains("cannot run inside"),);
+    let declare = |g: &Graph| {
+        let txn = g.open_txn();
+        let (txn, r) = g.with_txn(txn, || {
+            let q = parse_any("CREATE CONSTRAINT u FOR (n:U) REQUIRE n.u IS UNIQUE").expect("parse");
+            run_stmt(g, &q, BTreeMap::new())
+        });
+        r.expect("queued for the COMMIT");
+        txn
+    };
+    g.rollback_owned(declare(&g));
+    try_run(&g, "CREATE (:U {u: 1})").expect("no constraint");
+    try_run(&g, "CREATE (:U {u: 1})").expect("rolled back: a duplicate is written");
+    try_run(&g, "MATCH (n:U) DELETE n").expect("cleared");
+    g.commit_owned(declare(&g)).expect("committed: built");
+    try_run(&g, "CREATE (:U {u: 1})").expect("the first");
+    let e = try_run(&g, "CREATE (:U {u: 1})").expect_err("u is constrained");
+    assert!(e.contains("already exists"), "{e}");
+    assert_eq!(g.verify_constraint_markers().expect("fsck"), Vec::<String>::new());
 }
 
 #[test]

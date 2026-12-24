@@ -95,8 +95,8 @@ const PATTERNS: &[&str] = &[
     // plain undirected triangle, all Person — the 3-wide symmetric set
     "MATCH (p1:Person)-[:KNOWS]-(p2:Person)-[:KNOWS]-(p3:Person)-[:KNOWS]-(p1) RETURN count(*) AS c",
     // triangle with an extra shared neighbour: LSQB q3's country shape
-    "MATCH (c:Country) MATCH (p1:Person)-[:LIVES_IN]->(c) MATCH (p2:Person)-[:LIVES_IN]->(c) \
-     MATCH (p3:Person)-[:LIVES_IN]->(c) MATCH (p1)-[:KNOWS]-(p2)-[:KNOWS]-(p3)-[:KNOWS]-(p1) \
+    "MATCH (c:Country) MATCH (p1:Person)-[:DAMS]->(c) MATCH (p2:Person)-[:DAMS]->(c) \
+     MATCH (p3:Person)-[:DAMS]->(c) MATCH (p1)-[:KNOWS]-(p2)-[:KNOWS]-(p3)-[:KNOWS]-(p1) \
      RETURN count(*) AS c",
     // two-member symmetric set: p1,p2 swap, p3 is a different label and fixed
     "MATCH (p1:Person)-[:KNOWS]-(p2:Person)-[:KNOWS]-(p3:Admin)-[:KNOWS]-(p1) RETURN count(*) AS c",
@@ -133,14 +133,14 @@ fn a_symmetry_broken_count_agrees_with_both_other_executions() {
             rel(
                 &g,
                 p,
-                "LIVES_IN",
+                "DAMS",
                 if r.below(4) == 0 { country2 } else { country },
             );
             people.push(p);
         }
         for i in 0..nadmin {
             let a = node(&g, "Admin", 500 + i);
-            rel(&g, a, "LIVES_IN", country);
+            rel(&g, a, "DAMS", country);
             people.push(a);
         }
         let tags: Vec<u64> = (0..2).map(|i| node(&g, "Tag", 700 + i)).collect();

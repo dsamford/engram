@@ -1,0 +1,23 @@
+# Keeps the hash-pinned actions current.
+#
+# Every `uses:` in .github/workflows is pinned to a 40-hex commit hash with its
+# version in a trailing comment, and `cargo xtask pinned-actions` refuses
+# anything else, because a tag is a pointer its owner can move. A hash nobody
+# moves goes stale instead. Dependabot proposes the next release's hash and
+# version together, as a pull request CI and a reviewer see before it lands;
+# it never moves a pin by itself.
+#
+# The gate reads the references written here, not the ones inside an action.
+# A composite action runs `uses:` of its own at whatever its action.yml names,
+# so before merging a bump of one, read its action.yml at the new hash.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # One pull request for a week's action updates, so a set of hash bumps is
+    # read as one change.
+    groups:
+      actions:
+        patterns: ["*"]

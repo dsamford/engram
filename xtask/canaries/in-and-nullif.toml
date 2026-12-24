@@ -1,0 +1,76 @@
+# IN takes its list first, and nullIf is the CASE it stands for (ledger
+# L-2644), under gates of CypherFrontend's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-in-evaluates-its-left-side-first"
+gate = "D3"
+what = "IN evaluates its left side before a null or an empty list answers alone, so what the left side raises refuses an IN that is null or false"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+            if let Some(answer) = alone {
+'''
+new = '''
+            if let Some(answer) = alone.filter(|_| eval_inner(l, scope, hooks).is_ok()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "in_takes_its_list_first"
+fn = "a_null_or_an_empty_list_decides_without_the_left_side"
+expect = "size(5) IN []"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "in_takes_its_list_first_on_every_lane"
+fn = "a_null_or_an_empty_list_answers_alone_on_every_lane"
+expect = "the per-member walk raised"
+
+[[canary]]
+name = "d3-nullif-never-answers-null"
+gate = "D3"
+what = "nullIf answers its first argument where the two are equal, never null"
+file = "crates/engram-cypher/src/parser.rs"
+old = '''
+                arms: vec![(Expr::Bin(BinOp::Eq, Box::new(a.clone()), Box::new(b)), Expr::Null)],
+'''
+new = '''
+                arms: vec![(Expr::Bin(BinOp::Eq, Box::new(a.clone()), Box::new(b)), a.clone())],
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "nullif_is_case_when_equal_then_null_else_its_first"
+fn = "null_where_the_two_are_equal_and_the_first_otherwise"
+expect = "nullIf(5, 5)"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "nullif_answers_alike_on_every_lane"
+fn = "nullif_answers_alike_on_every_lane"
+expect = "the estate's own answer"
+
+[[canary]]
+name = "d3-in-refuses-a-right-side-that-is-no-list"
+gate = "D3"
+what = "IN refuses a right side that is no list as it runs, where the reference takes it as a list of that one value"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+                    Ok(needle.eq3(one).to_value())
+'''
+new = '''
+                    Err(EvalError::Type { what: "IN".to_string(), got: format!("right side is {}", one.type_name()) })
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "in_takes_its_list_first"
+fn = "a_right_side_that_is_no_list_is_a_list_of_that_one_value"
+expect = "`5 IN $x` with $x"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "in_takes_its_list_first_on_every_lane"
+fn = "a_right_side_that_is_no_list_is_one_value_on_every_lane"
+expect = "the per-member walk raised"

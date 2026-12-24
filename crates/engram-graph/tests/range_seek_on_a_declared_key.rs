@@ -2,11 +2,15 @@
 //! Fix 47: a comparison (`<`, `<=`, `>`, `>=`) on a DECLARED string key —
 //! a trailing key of a declared composite included — seeks the scoped
 //! range index, as an equality and a prefix do. Neo4j's composite
-//! `NewsStory(status, lastUpdatedAt)` index answers `s.status <> 'stale'
-//! AND s.lastUpdatedAt > $cutoff … LIMIT 5` in 2 ms from its entries; the
+//! `Brook(status, acornHue)` index answers `s.status <> 'stale'
+//! AND s.acornHue > $cutoff … LIMIT 5` in 2 ms from its entries; the
 //! mirror declared the same index, which here was only ever its leading
 //! key's scoped index, and read the whole label (7.6–11.8 ms on v113
 //! after the column-at-a-time predicate, 84–183 before).
+//!
+//! An integer or a float bound seeks too, within its class, where the key
+//! holds no member of the other numeric class (ledger L-2501;
+//! `a_numeric_range_on_a_declared_key_seeks_within_its_class.rs`).
 //!
 //! Every answer is checked against the general path (columnar paths off).
 
@@ -67,31 +71,31 @@ fn count_of(c: &BTreeMap<String, u64>, key: &str) -> u64 {
     c.get(key).copied().unwrap_or(0)
 }
 
-/// 5,000 stories under the mirror's catalogue: `storyId`, `publishedAt`
-/// and the COMPOSITE `(status, lastUpdatedAt)`; the recent ones (past the
+/// 5,000 stories under the mirror's catalogue: `chestnutBark`, `publishedAt`
+/// and the COMPOSITE `(status, acornHue)`; the recent ones (past the
 /// cutoff) are the last 8% in id order plus every 97th; a numeric `score`
 /// is declared too (a non-string bound must not seek).
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
-    ddl(&g, "CREATE INDEX story_id FOR (s:NewsStory) ON (s.storyId)");
+    ddl(&g, "CREATE INDEX story_id FOR (s:Brook) ON (s.chestnutBark)");
     ddl(
         &g,
-        "CREATE INDEX story_pub FOR (s:NewsStory) ON (s.publishedAt)",
+        "CREATE INDEX story_pub FOR (s:Brook) ON (s.publishedAt)",
     );
     ddl(
         &g,
-        "CREATE INDEX story_status_updated FOR (s:NewsStory) ON (s.status, s.lastUpdatedAt)",
+        "CREATE INDEX story_status_updated FOR (s:Brook) ON (s.status, s.acornHue)",
     );
     ddl(
         &g,
-        "CREATE INDEX story_score FOR (s:NewsStory) ON (s.score)",
+        "CREATE INDEX story_score FOR (s:Brook) ON (s.score)",
     );
     let n = 5000i64;
     for i in 0..n {
         let mut m = BTreeMap::new();
-        m.insert("storyId".to_string(), Value::Str(format!("s-{i:05}")));
+        m.insert("chestnutBark".to_string(), Value::Str(format!("s-{i:05}")));
         m.insert(
-            "primaryTopic".to_string(),
+            "chestnutLoam".to_string(),
             Value::Str(if i % 50 == 0 {
                 "Sports".into()
             } else {
@@ -108,7 +112,7 @@ fn corpus() -> Graph {
         );
         let recent = i >= n - n / 12 || i % 97 == 0;
         m.insert(
-            "lastUpdatedAt".to_string(),
+            "acornHue".to_string(),
             Value::Str(if recent {
                 format!(
                     "2026-09-0{}T{:02}:{:02}:00.000Z",
@@ -135,9 +139,9 @@ fn corpus() -> Graph {
         if i % 11 == 0 {
             // A non-string value under the composite's trailing key: outside
             // every string range, as the comparison answers null for it.
-            m.insert("lastUpdatedAt".to_string(), Value::Int(i));
+            m.insert("acornHue".to_string(), Value::Int(i));
         }
-        g.create_node(&["NewsStory".into()], &m).expect("story");
+        g.create_node(&["Brook".into()], &m).expect("story");
     }
     g
 }
@@ -171,13 +175,13 @@ fn check_capped(g: &Graph, src: &str, unlimited: &str) -> BTreeMap<String, u64> 
     c
 }
 
-const PRED: &str = "s.primaryTopic = $t AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff";
+const PRED: &str = "s.chestnutLoam = $t AND s.status <> 'stale' AND s.acornHue > $cutoff";
 
 #[test]
 fn the_topic_listing_seeks_the_composite_s_trailing_key() {
     let g = corpus();
     let src = format!(
-        "MATCH (s:NewsStory) WHERE {PRED} AND NOT s.storyId IN $existingIds RETURN s.storyId AS storyId, s.title AS title LIMIT 5"
+        "MATCH (s:Brook) WHERE {PRED} AND NOT s.chestnutBark IN $existingIds RETURN s.chestnutBark AS chestnutBark, s.title AS title LIMIT 5"
     );
     let c = check_capped(&g, &src, &src.replace(" LIMIT 5", ""));
     assert!(count_of(&c, RANGE_SEEK) > 0, "{c:?}");
@@ -185,7 +189,7 @@ fn the_topic_listing_seeks_the_composite_s_trailing_key() {
     // over them alone.
     assert!(count_of(&c, EXPR) < 2000, "{c:?}");
     let src2 = format!(
-        "MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId ORDER BY s.lastUpdatedAt DESC, storyId LIMIT 5"
+        "MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark ORDER BY s.acornHue DESC, chestnutBark LIMIT 5"
     );
     let c2 = check(&g, &src2);
     assert!(count_of(&c2, RANGE_SEEK) > 0, "{c2:?}");
@@ -195,11 +199,11 @@ fn the_topic_listing_seeks_the_composite_s_trailing_key() {
 fn every_comparison_and_the_mirrored_spelling_seek() {
     let g = corpus();
     for src in [
-        "MATCH (s:NewsStory) WHERE s.lastUpdatedAt >= $cutoff RETURN count(s) AS n",
-        "MATCH (s:NewsStory) WHERE s.lastUpdatedAt < '2026-03-01' RETURN count(s) AS n",
-        "MATCH (s:NewsStory) WHERE s.lastUpdatedAt <= '2026-03-01T00:00:00.000Z' RETURN count(s) AS n",
-        "MATCH (s:NewsStory) WHERE $cutoff < s.lastUpdatedAt RETURN s.storyId AS id ORDER BY id LIMIT 7",
-        "MATCH (s:NewsStory) WHERE s.status = 'active' AND s.lastUpdatedAt > $cutoff RETURN count(s) AS n",
+        "MATCH (s:Brook) WHERE s.acornHue >= $cutoff RETURN count(s) AS n",
+        "MATCH (s:Brook) WHERE s.acornHue < '2026-03-01' RETURN count(s) AS n",
+        "MATCH (s:Brook) WHERE s.acornHue <= '2026-03-01T00:00:00.000Z' RETURN count(s) AS n",
+        "MATCH (s:Brook) WHERE $cutoff < s.acornHue RETURN s.chestnutBark AS id ORDER BY id LIMIT 7",
+        "MATCH (s:Brook) WHERE s.status = 'active' AND s.acornHue > $cutoff RETURN count(s) AS n",
     ] {
         let c = check(&g, src);
         assert!(
@@ -209,21 +213,43 @@ fn every_comparison_and_the_mirrored_spelling_seek() {
     }
 }
 
-/// CONTROLS: a numeric bound, an undeclared key and a bound reading a
-/// variable never seek — and still answer as the general path does.
+/// CONTROLS: a numeric bound where the key holds the other numeric class
+/// (ledger L-2501: `score` holds floats only, `acornHue` integers among
+/// its strings), an undeclared key and a bound reading a variable never
+/// seek — and still answer as the general path does.
 #[test]
-fn a_numeric_bound_an_undeclared_key_and_a_variable_bound_do_not_seek() {
+fn a_bound_of_the_other_numeric_class_an_undeclared_key_and_a_variable_bound_do_not_seek() {
     let g = corpus();
     for src in [
-        "MATCH (s:NewsStory) WHERE s.score > 0.5 RETURN count(s) AS n",
-        "MATCH (s:NewsStory) WHERE s.title > 'Story 4' RETURN count(s) AS n",
-        "MATCH (s:NewsStory) WHERE s.lastUpdatedAt > s.publishedAt RETURN count(s) AS n",
-        "MATCH (s:NewsStory) WHERE s.lastUpdatedAt > 5 RETURN count(s) AS n",
+        "MATCH (s:Brook) WHERE s.score > 0 RETURN count(s) AS n",
+        "MATCH (s:Brook) WHERE s.title > 'Story 4' RETURN count(s) AS n",
+        "MATCH (s:Brook) WHERE s.acornHue > s.publishedAt RETURN count(s) AS n",
+        "MATCH (s:Brook) WHERE s.acornHue > 5.5 RETURN count(s) AS n",
     ] {
         let c = check(&g, src);
         assert_eq!(
             count_of(&c, RANGE_SEEK) + count_of(&c, COVERED_RANGE),
             0,
+            "`{src}`: {c:?}"
+        );
+    }
+}
+
+/// A numeric bound on a key that holds no member of the other numeric
+/// class seeks, within its class (ledger L-2501): the float bound on the
+/// float-only `score`, and the integer bound on the composite's trailing
+/// `acornHue`, whose strings are outside the integer range as the
+/// comparison answers null for them.
+#[test]
+fn a_numeric_bound_on_a_key_of_its_own_class_seeks() {
+    let g = corpus();
+    for src in [
+        "MATCH (s:Brook) WHERE s.score > 0.5 RETURN count(s) AS n",
+        "MATCH (s:Brook) WHERE s.acornHue > 5 RETURN count(s) AS n",
+    ] {
+        let c = check(&g, src);
+        assert!(
+            count_of(&c, RANGE_SEEK) + count_of(&c, COVERED_RANGE) > 0,
             "`{src}`: {c:?}"
         );
     }

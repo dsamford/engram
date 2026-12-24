@@ -1,0 +1,52 @@
+# The derived file a start owes is written by one growth interval after the
+# server began answering, beside a commit every second, as a cut a write
+# after it does not give up (ledger L-2654).
+#
+# A start that adopted a file named for an older set owes a file for the set
+# it stands on. Written as a running write, it needs an idle tick and no
+# write of the graph's under it, which a graph written to around the clock
+# almost never gives, and until then every start after a kill catches the old
+# file up over all that followed it. The first change takes the bound out:
+# the file is written on an idle tick alone. The second has the cut write a
+# membership stale at its clock, which the next start adopts short of the
+# nodes created before the cut.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-file-a-start-owes-has-no-bound"
+gate = "D3"
+what = "the file a start owes is written on an idle tick alone, however long it has been owed, so a graph written to every second never writes it"
+file = "crates/engram-graph/src/merge_derived.rs"
+old = '''
+        if owed_for < self.persist_growth_interval_secs.load(Relaxed) {
+'''
+new = '''
+        if owed_for < self.persist_growth_interval_secs.load(Relaxed) || !idle {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_file_a_start_owes_is_written_by_its_bound_beside_writes"
+fn = "a_file_owed_beside_a_commit_every_second_is_written_by_its_bound"
+expect = "the owed file was not written by its bound beside a commit every second"
+
+[[canary]]
+name = "d3-a-cut-writes-a-stale-membership"
+gate = "D3"
+what = "a stop's cut keeps a label membership behind its epoch, so the file holds it short of the nodes created before its clock, and the next start adopts it and answers without them"
+file = "crates/engram-graph/src/merge_derived.rs"
+old = '''
+                } else if snap.at < self.label_epoch(*token) {
+                    counted!("graph.derived sidecar at a stop left out a stale base");
+'''
+new = '''
+                } else if snap.at < self.label_epoch(*token) && snap.at == u64::MAX {
+                    counted!("graph.derived sidecar at a stop left out a stale base");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_file_a_start_owes_is_written_by_its_bound_beside_writes"
+fn = "a_kill_after_the_cut_adopts_it_and_catches_up_over_what_followed"
+expect = "the start after the kill answers otherwise than the rows"

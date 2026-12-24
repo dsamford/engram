@@ -1,0 +1,167 @@
+# The gates of engram-blob's `BlobLayer` subsystem. A chunk moved, cut or
+# borrowed from another blob that still opens is G6's (a writer without the
+# key cannot make the server accept bytes it did not write); the collector's
+# rules (an unknown aborts the sweep, no crash window dangles, a lease keeps a
+# blob live, a restore needs an empty target) are the subsystem's own, D3.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-sweep-skips-an-unknown-blob"
+gate = "D3"
+what = "a sweep passes over a blob whose liveness could not be answered and deletes the rest, so a tenant whose shard is unreachable has its blobs judged by the dead ones beside them, and the next sweep runs on other inputs"
+file = "crates/engram-blob/src/gc.rs"
+old = '''
+    if unknowns > 0 {
+        sometimes!("blob.gc aborted on unknown", true);
+'''
+new = '''
+    if unknowns > 0 && unknowns == usize::MAX {
+        sometimes!("blob.gc aborted on unknown", true);
+'''
+
+[[canary.must_fail]]
+package = "engram-blob"
+test = "gc"
+fn = "ONE_unknown_aborts_the_whole_sweep"
+expect = "the sweep proceeded past an unknown"
+
+[[canary]]
+name = "d3-a-tombstone-is-unlinked-without-its-re-check"
+gate = "D3"
+what = "the unlink worker deletes a tombstoned blob's bytes without reading its entry again, so a reference added after the tombstone was queued points at bytes that are gone"
+file = "crates/engram-blob/src/gc.rs"
+old = '''
+            Ok(e) if e.live(now) => {
+'''
+new = '''
+            Ok(e) if e.live(now) && now == u64::MAX => {
+'''
+
+[[canary.must_fail]]
+package = "engram-blob"
+test = "gc"
+fn = "a_resurrected_blob_is_SPARED_and_its_tombstone_cleared"
+expect = "unlink must not be called for a live entry"
+
+[[canary]]
+name = "d3-a-blob-is-tombstoned-before-its-decrement"
+gate = "D3"
+what = "the last reference's removal queues the tombstone before its decrement lands, so a crash between them leaves a referenced blob queued for deletion: a dangle where the order the gate requires leaves only a leak"
+file = "crates/engram-blob/src/manifest.rs"
+old = '''
+        e.refcount -= 1;
+        match store
+            .cas(prefix, key, Some(&bytes), StoredValue::Plain(e.encode()))
+'''
+new = '''
+        e.refcount -= 1;
+        if e.refcount == 0 && e.lease_expiry <= now {
+            store
+                .put(tomb_prefix, key, StoredValue::Plain(Vec::new()))
+                .map_err(ManifestError::Store)?;
+            crash_point("blob.between_decrement_and_tombstone");
+        }
+        match store
+            .cas(prefix, key, Some(&bytes), StoredValue::Plain(e.encode()))
+'''
+
+[[canary.must_fail]]
+package = "engram-blob"
+test = "manifest"
+fn = "a_crash_between_decrement_and_tombstone_LEAKS_and_never_dangles"
+expect = "the decrement landed"
+
+[[canary]]
+name = "g6-a-chunks-binding-leaves-out-its-position"
+gate = "G6"
+what = "a chunk's binding leaves out its index, so a writer without the key swaps two chunks of a blob and each opens at the other's offset"
+file = "crates/engram-blob/src/chunks.rs"
+old = '''
+    b.extend_from_slice(&k.to_be_bytes());
+'''
+new = '''
+    let _ = k;
+'''
+
+[[canary.must_fail]]
+package = "engram-blob"
+test = "chunks"
+fn = "a_chunk_moved_WITHIN_the_blob_refuses"
+
+[[canary]]
+name = "g6-a-chunks-binding-leaves-out-the-count"
+gate = "G6"
+what = "a chunk's binding leaves out the blob's length and chunk count, so a writer without the key drops the last chunk, rewrites the header to match, and the shortened blob reads clean"
+file = "crates/engram-blob/src/chunks.rs"
+old = '''
+    b.extend_from_slice(header);
+    b.extend_from_slice(blob);
+    b.extend_from_slice(&k.to_be_bytes());
+    b.extend_from_slice(&n.to_be_bytes());
+'''
+new = '''
+    b.extend_from_slice(&header[..5]);
+    b.extend_from_slice(blob);
+    b.extend_from_slice(&k.to_be_bytes());
+    let _ = n;
+'''
+
+[[canary.must_fail]]
+package = "engram-blob"
+test = "chunks"
+fn = "a_count_lie_in_the_header_refuses"
+
+[[canary]]
+name = "g6-a-chunks-binding-leaves-out-its-blob"
+gate = "G6"
+what = "a chunk's binding leaves out its blob's id, so a chunk of another blob of the same length, at the same index, opens in this one and answers that blob's bytes"
+file = "crates/engram-blob/src/chunks.rs"
+old = '''
+    b.extend_from_slice(blob);
+'''
+new = '''
+    let _ = blob;
+'''
+
+[[canary.must_fail]]
+package = "engram-blob"
+test = "chunks"
+fn = "a_chunk_from_another_blob_of_the_same_length_refuses"
+
+[[canary]]
+name = "d3-a-leased-blob-is-tombstoned"
+gate = "D3"
+what = "removing a blob's last reference queues its tombstone whatever its lease, so an upload whose transaction has not committed yet is collected under it"
+file = "crates/engram-blob/src/manifest.rs"
+old = '''
+                    if e.lease_expiry > now {
+'''
+new = '''
+                    if e.lease_expiry > now && now == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-blob"
+test = "manifest"
+fn = "a_live_lease_suppresses_the_tombstone"
+expect = "zero refs but leased"
+
+[[canary]]
+name = "d3-a-restore-into-a-live-store-is-taken"
+gate = "D3"
+what = "a restore does not ask that its target be empty, so a restore into a live store passes every content check by finding what was already there"
+file = "crates/engram-blob/src/manifest.rs"
+old = '''
+    if rows != 0 {
+        return Err(RestoreTargetNotEmpty { rows });
+'''
+new = '''
+    if rows != 0 && rows == usize::MAX {
+        return Err(RestoreTargetNotEmpty { rows });
+'''
+
+[[canary.must_fail]]
+package = "engram-blob"
+test = "manifest"
+fn = "a_restore_into_a_live_store_REFUSES_up_front"

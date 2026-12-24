@@ -3,7 +3,7 @@
 //! adjacency entry plus a projected record read, where it used to take
 //! `rels_of` — a walk of the start's adjacency prefix and a full decode of
 //! every relationship record. The dashboard's membership hop, `MATCH
-//! (p:KMProject) OPTIONAL MATCH (:User {userId: $userId})-[mm:MEMBER_OF]->(p)
+//! (p:Aster) OPTIONAL MATCH (:User {userId: $userId})-[mm:FLOWS_INTO]->(p)
 //! RETURN properties(p), coalesce(mm.role, 'owner')`, paid 77 prefix scans
 //! and 77 full decodes for 77 projects (4.9 ms against Neo4j's 2.5 on the
 //! mirror). A peer outside the resolved end set is skipped before its frame.
@@ -73,7 +73,7 @@ fn corpus() -> Graph {
         let mut m = BTreeMap::new();
         m.insert("id".to_string(), Value::Str(format!("proj-{i:03}")));
         m.insert("name".to_string(), Value::Str(format!("Project {i}")));
-        let p = g.create_node(&["KMProject".into()], &m).expect("project");
+        let p = g.create_node(&["Aster".into()], &m).expect("project");
         if i % 2 == 0 {
             let mut r = BTreeMap::new();
             r.insert(
@@ -81,11 +81,11 @@ fn corpus() -> Graph {
                 Value::Str(if i % 4 == 0 { "owner" } else { "member" }.into()),
             );
             r.insert("state".to_string(), Value::Str("active".into()));
-            g.create_rel(u1, "MEMBER_OF", p, &r).expect("member");
+            g.create_rel(u1, "FLOWS_INTO", p, &r).expect("member");
         }
         let mut r = BTreeMap::new();
         r.insert("role".to_string(), Value::Str("viewer".into()));
-        g.create_rel(u2, "MEMBER_OF", p, &r).expect("member");
+        g.create_rel(u2, "FLOWS_INTO", p, &r).expect("member");
     }
     g
 }
@@ -104,7 +104,7 @@ fn expected() -> Vec<Vec<Value>> {
         .collect()
 }
 
-const DASH: &str = "MATCH (p:KMProject) OPTIONAL MATCH (:User {userId: $userId})-[mm:MEMBER_OF]->(p) \
+const DASH: &str = "MATCH (p:Aster) OPTIONAL MATCH (:User {userId: $userId})-[mm:FLOWS_INTO]->(p) \
     RETURN p.id AS id, coalesce(mm.role, 'owner') AS myRole ORDER BY id";
 
 /// The membership hop binds user 1's forty relationships by a projected
@@ -118,6 +118,10 @@ const DASH: &str = "MATCH (p:KMProject) OPTIONAL MATCH (:User {userId: $userId})
 /// `interp.expansion read only the edges to a known peer` reads 80 instead.
 /// Strictly less work for the identical answer — which the first assertion in
 /// this test, on the rows themselves, is what actually guarantees.
+///
+/// And CHANGED AGAIN (ledger L-2313): the forty projects user 1 is no member
+/// of are skipped before their expansion reads anything, the near set of the
+/// user's one node read once; the forty it is a member of are cut to it.
 #[test]
 fn a_a_property_read_relationship_binds_from_the_adjacency() {
     let g = corpus();
@@ -132,8 +136,13 @@ fn a_a_property_read_relationship_binds_from_the_adjacency() {
     );
     assert_eq!(
         count_of(&c, CUT_TO_PEER),
-        80,
-        "the row was cut to the known peer, once per project: {c:?}"
+        40,
+        "the row was cut to the known peer, once per project it reaches: {c:?}"
+    );
+    assert_eq!(
+        count_of(&c, "interp.hop to a known end set skipped a start none of its ends reaches"),
+        40,
+        "the projects user 1 is no member of read nothing: {c:?}"
     );
     // A user with no membership: every role defaults, nothing is read.
     let (got, c) = traced(&g, DASH, &params("user-3"));
@@ -149,7 +158,7 @@ fn b_a_whole_relationship_output_and_a_var_length_hop_keep_the_full_read() {
     let g = corpus();
     let (got, c) = traced(
         &g,
-        "MATCH (:User {userId: $userId})-[mm:MEMBER_OF]->(p:KMProject) RETURN p.id AS id, mm AS m ORDER BY id",
+        "MATCH (:User {userId: $userId})-[mm:FLOWS_INTO]->(p:Aster) RETURN p.id AS id, mm AS m ORDER BY id",
         &params("user-1"),
     );
     assert_eq!(got.len(), 40);
@@ -159,14 +168,14 @@ fn b_a_whole_relationship_output_and_a_var_length_hop_keep_the_full_read() {
     else {
         panic!("{:?}", got[0][1])
     };
-    assert_eq!(rel_type, "MEMBER_OF");
+    assert_eq!(rel_type, "FLOWS_INTO");
     assert_eq!(props.get("role"), Some(&Value::Str("owner".into())));
     assert_eq!(props.get("state"), Some(&Value::Str("active".into())));
     assert_eq!(count_of(&c, PROJECTED), 0, "{c:?}");
     assert!(count_of(&c, FULL_RELS) >= 40, "{c:?}");
     let (got, c) = traced(
         &g,
-        "MATCH (:User {userId: $userId})-[mm:MEMBER_OF*1..1]->(p:KMProject) RETURN count(*) AS n, count(mm) AS m",
+        "MATCH (:User {userId: $userId})-[mm:FLOWS_INTO*1..1]->(p:Aster) RETURN count(*) AS n, count(mm) AS m",
         &params("user-1"),
     );
     assert_eq!(got, vec![vec![Value::Int(40), Value::Int(40)]]);

@@ -1,0 +1,248 @@
+# Coverage-guided fuzzing of everything an unauthenticated peer can reach, and
+# of every decoder that reads bytes back from disk (security milestone §10).
+#
+# ITS OWN WORKSPACE, deliberately. libFuzzer is C++ built through `cc`, which
+# the main workspace's one-`cc`-invocation rule would refuse — correctly — and
+# its licence (NCSA) is not on `deny.toml`'s allow-list. Kept out of the root
+# workspace, neither gate sees it and neither gate has to be widened: the
+# engine never links it, and nothing here ships in a release artifact.
+#
+# Run (nightly): `cargo +nightly fuzz run <target> -- -max_total_time=60`
+# from this directory. A crash becomes a case in the matching `hostile.rs`.
+# A target's seeds, the real encodings it starts from, are the `.seed` files
+# in `corpus/<target>`, written by the generator its source names; the rest of
+# a corpus is what the fuzzer found, and stays local. Every `[[bin]]` here is
+# in CI's fuzz matrix and every file in `fuzz_targets` is a `[[bin]]`
+# (`cargo xtask fuzz-matrix`).
+[package]
+name = "engram-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+engram-bolt = { path = "../crates/engram-bolt" }
+engram-cypher = { path = "../crates/engram-cypher" }
+engram-graph = { path = "../crates/engram-graph" }
+engram-key = { path = "../crates/engram-key" }
+engram-store = { path = "../crates/engram-store" }
+# The log's routing header and its chain rule, for the store's targets: the
+# WAL target recomputes a log's chain as a writer without keys can.
+engram-log = { path = "../crates/engram-log" }
+# The unkeyed hash a segment file of a store that does not seal carries,
+# which the segment targets recompute as a writer without keys can. Already
+# beneath engram-store and engram-log, so the lock file gains no crate.
+blake3 = "1"
+# With the sealers a serving build does not have (remediation plan L6): a key
+# derived from a constant (`derive_dek`), so that what a target opens crafted
+# bytes under is the same on every run and a crash reproduces from its input
+# alone. And the seeded key generator (`deterministic-keys`), for the same
+# reason: the store's and the key table's targets open under a key ring made
+# from a constant seed, key for key the ring their seeds were sealed under.
+# Trusted with nothing: this crate is outside the workspace, links into no
+# build that serves and ships in no release artifact, which are the builds
+# the features' fences keep the sealers and the seeded generator out of, and
+# why those fences read the workspace's manifests and not this one.
+engram-crypto = { path = "../crates/engram-crypto", features = ["sealers-for-test", "deterministic-keys"] }
+engram-keystore = { path = "../crates/engram-keystore" }
+# The blob layer's sealed blobs and manifest rows, and the object tier's root
+# beacon, for their decoders' targets. Path crates of the workspace whose one
+# outside dependency, blake3, is already here, so the lock file gains no
+# crate from a registry.
+engram-blob = { path = "../crates/engram-blob" }
+engram-objstore = { path = "../crates/engram-objstore" }
+engram-server = { path = "../crates/engram-server" }
+engram-audit = { path = "../crates/engram-audit" }
+engram-authz = { path = "../crates/engram-authz" }
+engram-oidc = { path = "../crates/engram-oidc" }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "bolt_handshake"
+path = "fuzz_targets/bolt_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bolt_messages"
+path = "fuzz_targets/bolt_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bolt_logon"
+path = "fuzz_targets/bolt_logon.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packstream_decode"
+path = "fuzz_targets/packstream_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cypher_parse"
+path = "fuzz_targets/cypher_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "range_index_decode"
+path = "fuzz_targets/range_index_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope_open"
+path = "fuzz_targets/envelope_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keystore_decode"
+path = "fuzz_targets/keystore_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_parse"
+path = "fuzz_targets/config_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit_record_decode"
+path = "fuzz_targets/audit_record_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalogue_row_decode"
+path = "fuzz_targets/catalogue_row_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "column_value_open"
+path = "fuzz_targets/column_value_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oidc_claims"
+path = "fuzz_targets/oidc_claims.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "derived_sidecar_decode"
+path = "fuzz_targets/derived_sidecar_decode.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "wal_replay"
+path = "fuzz_targets/wal_replay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "segment_decode"
+path = "fuzz_targets/segment_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paged_decode"
+path = "fuzz_targets/paged_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_decode"
+path = "fuzz_targets/record_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_header_decode"
+path = "fuzz_targets/log_header_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_sidecar_open"
+path = "fuzz_targets/sealed_sidecar_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_table_decode"
+path = "fuzz_targets/key_table_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_row_decode"
+path = "fuzz_targets/key_row_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_codecs"
+path = "fuzz_targets/key_codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bookmark_open"
+path = "fuzz_targets/bookmark_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blob_decode"
+path = "fuzz_targets/blob_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "beacon_decode"
+path = "fuzz_targets/beacon_decode.rs"
+test = false
+doc = false
+bench = false

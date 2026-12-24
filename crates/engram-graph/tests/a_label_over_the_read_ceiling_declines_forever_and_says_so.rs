@@ -68,7 +68,7 @@ fn count_of(c: &BTreeMap<String, u64>, key: &str) -> u64 {
     c.get(key).copied().unwrap_or(0)
 }
 
-/// The platform shape's corpus in miniature: persons who KNOW each other, and
+/// An application shape's corpus in miniature: persons who KNOW each other, and
 /// messages with a `browserUsed` the predicate tests.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
@@ -103,7 +103,7 @@ fn corpus() -> Graph {
     g
 }
 
-/// The platform shape's INNER LEG, written as the `COUNT {}` subquery that
+/// An application shape's INNER LEG, written as the `COUNT {}` subquery that
 /// `fold_chain_counts` rewrites the OPTIONAL form into.
 ///
 /// It is spelled out rather than left as `OPTIONAL MATCH … count(m)` because

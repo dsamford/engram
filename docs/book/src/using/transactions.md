@@ -1,194 +1,134 @@
 # Transactions and isolation
 
-Engram is multi-version and multi-writer. Readers do not block writers and
-writers do not block readers; conflicts are detected at commit rather than
-prevented by locking, and a losing transaction aborts and re-runs.
+Several sessions can read and write at once. Readers never block writers, and
+writers never block readers. When two transactions collide, one of them is refused
+at commit and runs again. This page says what you can rely on, and what you must
+write to rely on it.
 
-The short version of what you get:
-
-| | |
+| page | what it answers |
 |---|---|
-| A single read | **read committed** — the newest committed value, right now |
-| A transaction | validates its **read set as well as its write set** at commit |
-| An autocommit statement | the same, by default — it runs as a read-validated transaction |
-| `cas` | lock, then read the **current** value, then compare |
-| Phantoms | **not** closed by default; `--precision-locking` closes them |
+| [Conflicts and retries](./transactions-retries.md) | which transactions collide, how to retry with code to copy, taking a node as a lock, every error code |
+| [Isolation in detail](./transactions-isolation.md) | exactly what a commit checks, and which anomalies can still happen |
+| [Snapshots and long transactions](./transactions-snapshots.md) | what a transaction reads before its first write, what that costs beside a busy writer, reading the past |
 
-## What a commit timestamp means
+## The short version
 
-Every write carries a commit timestamp, and a transaction's **whole write set
-commits at one**. That single value is the atomic visibility point: before it,
-none of the writes are visible; after it, all of them are. There is no window
-in which half a transaction can be observed.
+| | what you get |
+|---|---|
+| a statement on its own that can write | runs as a transaction. The server re-runs it if it loses a race, with [one exception](./transactions-retries.md#a-write-that-cannot-see-its-node) |
+| a statement on its own that only reads | sees committed data, row by row. It may see part of a commit that lands while it runs |
+| an explicit transaction, before its first write | every statement that only reads sees the graph as it stood when the transaction began |
+| an explicit transaction, from its first write on | statements read the newest committed data, with the transaction's own writes on top. The first writing statement does so too |
+| `COMMIT` of a transaction that wrote | refused if another session changed what it read or wrote. Nothing is published |
+| `COMMIT` of a transaction that only read | succeeds |
 
-A **transaction** takes a snapshot — a timestamp — and sees exactly the
-versions committed at or before it. A single statement outside a transaction
-does not; that is the next section.
+A commit is all or nothing. Its rows become visible at one point, and a crash never
+leaves half of it. See [Durability](./durability.md).
 
-The `bookmark: "eg:<commit_ts>"` a Bolt reply carries is this number.
+**This is stronger than snapshot isolation, and it is not full serializability.**
+Lost updates and write skew on rows you read are refused. Some cases where another
+session **adds** a row that your condition would have matched are not, and they
+include ordinary `WHERE` conditions. If a rule
+must hold, declare a [constraint](./schema-constraints.md). See
+[What can still go wrong](./transactions-isolation.md#what-can-still-go-wrong).
 
-### What one statement sees
+## A transaction from a driver
 
-A statement reads read-committed **per row**, against the visible clock. A
-commit that lands while the statement is running can therefore be seen by later
-rows and not by earlier ones.
+Put reads and the writes that depend on them in one managed transaction. The driver
+runs it again if it loses a race:
 
-That is true whether or not the statement parallelises. A morsel worker reads
-exactly as the serial loop it replaces, so parallelism changes which rows count
-as "later" and not which anomalies are possible.
-
-If you need one consistent view across a whole statement, take an explicit
-transaction: the snapshot is then the transaction's, and commit validates the
-read set against it.
-
-## Why reads are read committed, not snapshot
-
-This is a deliberate choice with a specific argument behind it, and it is the
-one place Engram departs from what you might expect.
-
-The correctness of a compare-and-swap depends on **write-lock-then-read**
-ordering:
-
-1. take the entity's lock (FIFO, awaiting if held);
-2. read the **current committed value** — never a snapshot;
-3. compare with what you expected;
-4. write and publish, or fail with what was actually current.
-
-Under snapshot isolation, step 2 returns *the transaction's snapshot* instead.
-Every contender's guard then passes, and ownership, tenancy or governance
-writes lose updates **silently** — no error, no log line, just the last writer
-winning a race nobody knew had run.
-
-So `Store::cas` is the supported primitive and its body *is* that ordering. The
-lock is released on every path including the error paths, because a CAS that
-leaks its lock on mismatch turns every retry loop into a deadlock that presents
-as a hang.
-
-## What lifts a transaction above snapshot isolation
-
-At commit, validation asks one question per key: **did anyone commit to this
-key after my snapshot?** — and it asks it for every key the transaction *read*
-as well as every key it *wrote*.
-
-Validating the read set is the part that matters. The source puts it plainly:
-this is what "lifts this above bare snapshot isolation toward serializability:
-a stale READ that fed a decision aborts rather than commits."
-
-If any key moved, the transaction returns a conflict and is re-run.
-
-## Two kinds of lost update, and what stops each
-
-This distinction is worth internalising, because the two need different
-mechanisms and only one of them is a latch.
-
-**Record-level.** `SET n.name = 'x'` reads the node's record, changes one
-property, and writes the record back. Two sessions setting *different*
-properties must not each write back a record missing the other's. A per-entity
-write latch gives this.
-
-**Statement-level.** `SET n.hits = n.hits + 1` reads `n.hits` when `MATCH`
-materialises the node — *before* the write. Two sessions can both read 5 and
-both write 6. **No latch inside the write path can cover a read that happened
-before it.** This needs the statement to run as a transaction whose commit
-validates its read set.
-
-That is exactly what **serialisable autocommit** is, and it is **on by
-default**. Every autocommit write statement runs as a read-validated
-transaction, retrying on conflict.
-
-Both guarantees have a test and a paired negative canary — one asserting every
-concurrent increment lands, one demonstrating the loss with the lever turned
-off. A guarantee whose test would pass either way is not a guarantee.
-
-## Conflicts, retries and escalation
-
-On conflict the adapter re-runs the statement. Counters track how it went, and
-they are printed every 30 seconds when they move:
-
-```text
-txn_conflicts, autocommit_reruns, won@1, won@2, won@3-4, won@5-8, won@9+,
-max_attempts, escalations, escalated_losses
+```js
+await session.executeWrite(async tx => {
+  const r = await tx.run(
+    'MATCH (a:Account {id: $from}) RETURN a.balance AS balance', { from: 'a-1' })
+  if (r.records[0].get('balance').toNumber() < 50) throw new Error('not enough')
+  await tx.run('MATCH (a:Account {id: $from}) SET a.balance = a.balance - 50', { from: 'a-1' })
+  await tx.run('MATCH (a:Account {id: $to}) SET a.balance = a.balance + 50', { to: 'a-2' })
+})
 ```
 
-`won@N` is the distribution of how many attempts a statement needed. A healthy
-system is heavily weighted to `won@1`.
+```python
+def transfer(tx, source, target, amount):
+    record = tx.run("MATCH (a:Account {id: $id}) RETURN a.balance AS balance",
+                    id=source).single()
+    if record["balance"] < amount:
+        raise ValueError("not enough")
+    tx.run("MATCH (a:Account {id: $id}) SET a.balance = a.balance - $n", id=source, n=amount)
+    tx.run("MATCH (a:Account {id: $id}) SET a.balance = a.balance + $n", id=target, n=amount)
 
-Under sustained contention on one key, re-running optimistically is wasteful —
-every contender burns a full execution to lose. **Conflict escalation** switches
-those contenders onto FIFO entity locks so they queue instead of racing. It is
-on by default and `ENGRAM_CONFLICT_ESCALATION=0` turns it off.
+with driver.session() as session:
+    session.execute_write(transfer, "a-1", "a-2", 50)
+```
 
-### Guard rows, and why two relationship writes used to conflict
+If two of these run at once on one account, one commits. The other is refused, reads
+the new balance, and decides again.
 
-Creating a relationship writes a **guard row** under each endpoint. Two writes
-touching one hub node therefore wrote the same guard row and aborted each
-other, even though they conflicted over nothing real.
+A single statement that reads and writes needs no transaction around it. This never
+loses an increment, however many sessions run it at once:
 
-The **guard exemption** recognises that case: two *puts* of the same guard row,
-neither in a read set, do not conflict. It is on by default, and it is what
-stops concurrent relationship writes to one hub node from aborting each other.
-`--no-guard-exemption` restores the old behaviour as the measurement control.
+```cypher
+MATCH (n:Counter {id: 1}) SET n.hits = n.hits + 1
+```
 
-## Explicit transactions
+## The life of a transaction
 
-Standard Bolt: `BEGIN`, statements, `COMMIT` or `ROLLBACK`. Drivers expose this
-as their transaction API.
+```mermaid
+stateDiagram-v2
+    [*] --> Reading: BEGIN
+    Reading --> Reading: read the snapshot
+    Reading --> Writing: first write
+    Writing --> Writing: read newest data, buffer writes
+    Reading --> Committed: COMMIT
+    Writing --> Checked: COMMIT
+    Checked --> Committed: nothing it read or wrote has changed
+    Checked --> Refused: another session got there first
+    Reading --> RolledBack: ROLLBACK, error or timeout
+    Writing --> RolledBack: ROLLBACK, error or timeout
+    Refused --> [*]: run it again
+    Committed --> [*]
+    RolledBack --> [*]
+```
 
-Two properties to know:
+The diagram shows the states of an explicit transaction. Writes are buffered, so no
+other session sees them before the commit.
 
-- **A read-only transaction never validates and never aborts.** If the write
-  set is empty, commit returns the snapshot timestamp immediately.
-- **Query statements inside an explicit transaction never parallelise.** The
-  read-your-writes overlays and the OCC read set are thread-local, so a morsel
-  worker would silently read committed state and record nothing, and the
-  dispatch gates enforce that. The graph-algorithm procedures are the deliberate
-  exception: their fixpoint reads an already-materialised CSR and nothing else —
-  no store, no overlay, no thread-local — so the hazard the gate exists for
-  cannot arise there, and the gate is not copied across. On a server that has
-  `ENGRAM_QUERY_PARALLELISM` set, a `stream`, `stats` or `mutate` algorithm call
-  inside an open transaction does parallelise; on a default install nothing
-  parallelises at all, because that variable is what installs the pool. An
-  algorithm's `write` mode is refused inside an open transaction for an
-  unrelated reason — it computes against a read snapshot and commits
-  separately, so an enclosing transaction would either see its own uncommitted
-  writes in that snapshot or hold entity locks across the whole computation.
+## Rules to know
 
-## Phantoms and `--precision-locking`
+- **An error ends the transaction.** After a statement fails, the driver cannot run
+  another in it. Roll back and start again.
+- **A deadline can end it.** Each statement is held to the server's statement
+  timeout, 30 minutes by default. A driver's transaction timeout can shorten that
+  and never lengthen it. See [Timeouts](./result-paging-limits.md#timeouts).
+- **Opened for reading, it cannot write.** A write in it is refused with
+  `Neo.ClientError.Statement.AccessMode`.
+- **It cannot mix schema changes and writes.** See
+  [Schema changes in a transaction](./schema-statements.md#schema-changes-in-a-transaction).
+- **It cannot hold `CALL { } IN TRANSACTIONS`**, which commits as it goes.
+- **Its queries run on one thread.** Queries in an explicit transaction are not
+  split across workers. Graph algorithm calls in `stream`, `stats` or `mutate`
+  mode are, on a server with a query pool, which is the default. An algorithm's
+  `write` mode is refused in an open transaction, because it commits separately.
+- **Keep it short, and do no network calls in it.** The longer it is open, the more
+  likely it is to lose a race, and the less a commit can check. See
+  [When checks are skipped](./transactions-isolation.md#when-the-check-is-skipped).
 
-By default, Engram does **not** close phantoms: a transaction whose `MATCH`
-would have matched a row another transaction created after its snapshot can
-still commit.
+## With --bulk-ingest
 
-`--precision-locking` validates each transaction's node-pattern **predicates**
-against the rows committed since its snapshot, closing that class.
-
-It is documented as an **isolation upgrade and a behaviour change**: it aborts
-statements that currently commit. Turn it on deliberately, not as a default,
-and expect more conflicts.
-
-## Bulk ingest changes the rules
-
-`--bulk-ingest` turns serialisable autocommit **off** along with the commit
-log. A loader is one client, and the OCC re-run exists for concurrent hot-key
-writers, so it buys nothing there and costs throughput. Do not serve
-concurrent traffic in this mode.
-
-## Errors you may see
-
-| condition | code |
-|---|---|
-| transaction could not start | `Neo.ClientError.Transaction.TransactionStartFailed` |
-| commit failed | `Neo.ClientError.Transaction.TransactionCommitFailed` |
-| CAS mismatch | carries the value that was actually current |
-| durability failure | the write is unwound and **not** acknowledged |
-
-A durability failure is worth calling out: if the `fsync` fails, the write is
-unwound rather than acknowledged. You never get a success for something that
-did not reach disk.
+A server in [bulk-ingest mode](./bulk-loading-bulk-ingest.md) gives none of this to
+a statement on its own. Such a statement publishes its writes as it runs, and is
+not checked or re-run. Do not serve concurrent traffic in that mode.
 
 ## Next
 
-- [Durability and recovery](./durability.md) — what a commit survives.
-- [The write path](../architecture/write-path.md) — validation, logging and
-  publication in detail.
-- [Tuning guide](../reference/tuning.md) — what to do when conflicts are high.
+- [Durability and recovery](./durability.md): what a commit survives.
+- [The write path](../architecture/write-path.md): checking, logging and publishing.
+- [Tuning guide](../reference/tuning.md): when conflicts are high.
+
+## In the source
+
+| what | where |
+|---|---|
+| Commit, read set, validation | [`crates/engram-store/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/src/lib.rs): `ReadDemand`, `ChangeGuard` |
+| Transactions over the graph | [`crates/engram-graph/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/lib.rs): `GraphTxn`, `commit_owned`, `view_at_snapshot` |
+| Autocommit, `BEGIN`, `COMMIT` | [`crates/engram-bolt/src/server.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/server.rs): `read_at_snapshot`, `commit_failure` |
+| Tests | [`crates/engram-graph/tests/transaction.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/tests/transaction.rs), [`crates/engram-graph/tests/concurrent_write.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/tests/concurrent_write.rs), [`crates/engram-store/tests/txn.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/tests/txn.rs) |

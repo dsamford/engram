@@ -3,7 +3,7 @@
 //!
 //! Before this, `row_budget` was handed in full to every concurrent statement.
 //! The server derives it from the cgroup ceiling (`ceiling / 4 / 96 B`), so at
-//! the 160Gi bench pod four concurrent statements were entitled to the whole
+//! the 160Gi benchmark machine four concurrent statements were entitled to the whole
 //! container and 32 to EIGHT TIMES it. That over-commit OOM-killed two bench
 //! pods on 2026-09-11, and bounding the budget by hand closed only half the SF10
 //! write-path gap (0.27 -> 0.55 of SF3).
@@ -15,39 +15,21 @@
 //! proves no divisor in 1..=64 satisfies both). Dividing by the statements
 //! ACTUALLY IN FLIGHT satisfies both, and that is what these tests pin.
 //!
-//! ITS OWN TEST BINARY: `STATEMENTS_IN_FLIGHT` is process-global, so a test
-//! running a statement in another binary would perturb these counts.
+//! The share is a pure function of the budget and the statements sharing it
+//! (`row_budget_share`); which statements share it — a realm's own, never
+//! every tenant's — is `a_busy_realm_does_not_shrink_another_realms_row_budget`'s.
 
-use engram_graph::interp::{STATEMENTS_IN_FLIGHT, shared_row_budget};
-use std::sync::atomic::Ordering::Relaxed;
+use engram_graph::interp::row_budget_share;
 
 /// q7 at SF10, live-verified, and exactly what a 160Gi container derives.
 const Q7_ROWS: usize = 447_392_426;
-
-/// EVERY CALLER TAKES THIS LOCK.
-///
-/// `STATEMENTS_IN_FLIGHT` is process-global and this helper STORES to it, so
-/// two tests in flight together read each other's value. The file header
-/// already noted the cross-binary version of this hazard; the tests inside one
-/// binary run in parallel too, which is the half it missed. Observed as
-/// `n_concurrent_statements_cannot_exceed_the_pool` failing only inside a full
-/// `cargo test --workspace` and passing five times out of five alone.
-static IN_FLIGHT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn with_in_flight<T>(n: usize, f: impl FnOnce() -> T) -> T {
-    let _guard = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    STATEMENTS_IN_FLIGHT.store(n, Relaxed);
-    let out = f();
-    STATEMENTS_IN_FLIGHT.store(0, Relaxed);
-    out
-}
 
 #[test]
 fn one_statement_alone_still_gets_the_whole_pool() {
     // REQUIREMENT A. q7 ran with no flag at SF10 and must continue to: alone, a
     // statement's share is the entire configured grant.
     for n in [0usize, 1] {
-        let share = with_in_flight(n, || shared_row_budget(Q7_ROWS));
+        let share = row_budget_share(Q7_ROWS, n);
         assert_eq!(
             share, Q7_ROWS,
             "with {n} in flight a statement must keep the whole pool, else q7 regresses"
@@ -60,7 +42,7 @@ fn n_concurrent_statements_cannot_exceed_the_pool() {
     // REQUIREMENT B, the one that was violated. The SUM of every in-flight
     // statement's share must not exceed the configured grant.
     for n in [2usize, 4, 8, 16, 32, 64] {
-        let share = with_in_flight(n, || shared_row_budget(Q7_ROWS));
+        let share = row_budget_share(Q7_ROWS, n);
         let committed = share.saturating_mul(n);
         assert!(
             committed <= Q7_ROWS,
@@ -74,7 +56,7 @@ fn n_concurrent_statements_cannot_exceed_the_pool() {
 fn the_share_never_falls_to_zero() {
     // A statement that materialises a handful of rows must not be refused just
     // because the server is busy — the floor keeps trivial work servable.
-    let share = with_in_flight(100_000, || shared_row_budget(Q7_ROWS));
+    let share = row_budget_share(Q7_ROWS, 100_000);
     assert!(share > 0, "the share must never reach zero");
     assert!(
         share >= 1_000_000.min(Q7_ROWS),
@@ -89,7 +71,7 @@ fn a_tiny_configured_budget_is_never_raised_by_the_floor() {
     // which would be the floor quietly overriding an operator's choice.
     let configured = 1_000usize;
     for n in [1usize, 2, 32] {
-        let share = with_in_flight(n, || shared_row_budget(configured));
+        let share = row_budget_share(configured, n);
         assert!(
             share <= configured,
             "with {n} in flight the share {share} exceeded the configured {configured}"

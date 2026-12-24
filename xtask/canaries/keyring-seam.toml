@@ -1,0 +1,469 @@
+# The gates of engram-crypto's `KeyRingSeam` subsystem, the key ring: a
+# namespace's values open only under its own key, a shred is recorded before
+# any key goes and from its record on nothing opens, an outage is never a
+# destroyed key, a remote realm's keys are resolved at the statement boundary
+# and a custodian that withdraws them takes only what it withdrew offline,
+# the resident cache is shared by realm, a column key is no data generation,
+# and a nonce-stream block is reserved durably before it is used. None is one
+# of the plan's twelve gates, so each entry names D3. The key hit's own gate
+# is G4's: its entries are in v5-key-hit-lock.toml.
+#
+# The pinned realm's, the per-namespace re-verification's, the moved count's
+# and the witness's entries are the canaries the M26 and P-keyring packages
+# ran by hand and recorded for this registry.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-namespaces-key-is-its-generations-alone"
+gate = "D3"
+what = "a namespace's key is derived from its realm's generation without the namespace or the namespace's own key, so every namespace of a realm seals under one key and a sibling's key opens its values"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+            .expand(&[NAMESPACE_SUBKEY_LABEL, &nsb, &t], hkdf::HKDF_SHA256)
+'''
+new = '''
+            .expand(&[NAMESPACE_SUBKEY_LABEL], hkdf::HKDF_SHA256)
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "each_namespace_seals_under_a_key_of_its_own_and_a_drop_spares_its_siblings"
+expect = "a sibling namespace's key opened it"
+
+[[canary]]
+name = "d3-a-dropped-namespaces-derived-keys-stay-resident"
+gate = "D3"
+what = "a namespace's drop forgets its own key from the cache and leaves the keys derived from it resident, so a read after the drop opens the namespace's values from the cache"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            self.forget_resident(realm, |held| ids.iter().any(|d| takes(*d, *held)));
+'''
+new = '''
+            self.forget_resident(realm, |held| ids.contains(held));
+'''
+
+[[canary.edit]]
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        self.changes.fetch_add(1, Ordering::Release);
+        self.forget_resident(id.realm, |held| takes(id, *held));
+'''
+new = '''
+        self.changes.fetch_add(1, Ordering::Release);
+        self.forget_resident(id.realm, |held| *held == id);
+'''
+
+# Both of its calls are gone, so the function is allowed to be dead, and the
+# change builds under CI's `-D warnings`.
+[[canary.edit]]
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+fn takes(doomed: KeyId, held: KeyId) -> bool {
+'''
+new = '''
+#[allow(dead_code)]
+fn takes(doomed: KeyId, held: KeyId) -> bool {
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "each_namespace_seals_under_a_key_of_its_own_and_a_drop_spares_its_siblings"
+
+[[canary]]
+name = "d3-a-shreds-keys-are-tombstoned-before-its-record"
+gate = "D3"
+what = "a shred tombstones the realm's keys one by one before it records the shred, so a process killed between two tombstones leaves the rest live and the realm opening after a restart"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        let recorded = self.table.begin_shred(
+            realm,
+'''
+new = '''
+        for id in self.table.keys(realm)? {
+            self.finish_destroy(id, now_ms)?;
+        }
+        let recorded = self.table.begin_shred(
+            realm,
+'''
+
+[[canary.must_fail]]
+package = "engram-keystore"
+test = "a_shred_is_one_step_whatever_interrupts_it"
+fn = "a_shred_interrupted_at_any_epoch_opens_nothing_after_restart"
+
+[[canary]]
+name = "d3-a-recorded-shred-serves-what-the-ring-holds"
+gate = "D3"
+what = "recording a shred forgets nothing the ring holds of the realm, and a key unwrapped since is admitted to the cache, so a read after the record opens a value from a cache hit or a fresh unwrap"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        self.forget_resident(realm, |_| true);
+        self.forget_carried();
+'''
+new = '''
+        self.forget_resident(realm, |_| realm.0 == u32::MAX);
+        self.forget_carried();
+'''
+
+[[canary.edit]]
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        if condemned(&self.dooming.read().unwrap_or_else(|e| e.into_inner()), id) {
+            return false;
+        }
+        let mut walked = 0u64;
+'''
+new = '''
+        if condemned(&self.dooming.read().unwrap_or_else(|e| e.into_inner()), id) && id.realm.0 == u32::MAX {
+            return false;
+        }
+        let mut walked = 0u64;
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_recorded_shred_refuses_a_key_the_process_already_held"
+
+[[canary]]
+name = "d3-a-statement-keeps-the-keys-a-destruction-took"
+gate = "D3"
+what = "a key a running statement carries is served without asking whether its destruction was recorded, and a destruction takes nothing out of the key sets statements carry, so a statement that resolved its keys before a shred or a drop opens values under them after the record"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+    fn forget_carried(&self) {
+        let dooming = self.dooming.read().unwrap_or_else(|e| e.into_inner());
+'''
+new = '''
+    fn forget_carried(&self) {
+        if self.changes.load(Ordering::Relaxed) < u64::MAX {
+            return;
+        }
+        let dooming = self.dooming.read().unwrap_or_else(|e| e.into_inner());
+'''
+
+[[canary.edit]]
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            if condemned(&self.dooming.read().unwrap_or_else(|e| e.into_inner()), id) {
+                counted!("keyring.keys of a doomed realm or generation refused");
+                return Err(KeyError::Destroyed(id));
+            }
+            counted!("keyring.keys a statement missed served from what it resolved at its start");
+'''
+new = '''
+            if condemned(&self.dooming.read().unwrap_or_else(|e| e.into_inner()), id) && id.realm.0 == u32::MAX {
+                counted!("keyring.keys of a doomed realm or generation refused");
+                return Err(KeyError::Destroyed(id));
+            }
+            counted!("keyring.keys a statement missed served from what it resolved at its start");
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_shred_or_a_drop_refuses_the_keys_a_running_statement_carries"
+
+[[canary]]
+name = "d3-an-offline-key-table-reads-as-a-destroyed-key"
+gate = "D3"
+what = "a key table that cannot answer whether a key is doomed is taken to say it is, so a transient outage reads as a shred and the tenant's values as destroyed"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            Err(e) => {
+                sometimes!("keyring.key table or custodian unavailable", true);
+                return Err(e);
+            }
+        }
+        let row = match self.table.get(id) {
+'''
+new = '''
+            Err(e) => {
+                sometimes!("keyring.key table or custodian unavailable", true);
+                let _ = e;
+                return Err(KeyError::Destroyed(id));
+            }
+        }
+        let row = match self.table.get(id) {
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "an_unreachable_key_provider_is_unavailable_never_destroyed"
+expect = "an offline table must be Unavailable"
+
+[[canary]]
+name = "d3-a-tombstone-reads-as-a-missing-row"
+gate = "D3"
+what = "a destroyed generation's tombstone is read as no row at all, as it would be if destruction deleted the row, so its values open as unprovisioned, not shredded"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            Some(KeyRow::Destroyed { .. }) => {
+                sometimes!("keyring.found a destroyed key", true);
+                return Err(KeyError::Destroyed(id));
+            }
+'''
+new = '''
+            Some(KeyRow::Destroyed { .. }) => {
+                sometimes!("keyring.found a destroyed key", true);
+                return Err(KeyError::Unprovisioned(id));
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_destroyed_epoch_shreds_its_ciphertext_and_leaves_the_next_epoch_readable"
+
+[[canary]]
+name = "d3-a-remote-realm-is-never-verified-again"
+gate = "D3"
+what = "a remote realm verified once is never asked again past its time to live, so a customer who revokes its key leaves the realm served from what was resolved before"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+                            .is_none_or(|t| now_ms.saturating_sub(*t) >= self.cfg.remote_ttl_ms)
+'''
+new = '''
+                            .is_none_or(|t| now_ms.saturating_sub(*t) >= self.cfg.remote_ttl_ms && *t == u64::MAX)
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_remote_realm_goes_offline_when_its_custodian_refuses_and_is_never_destroyed"
+
+[[canary]]
+name = "d3-a-remote-key-is-fetched-inside-a-statement"
+gate = "D3"
+what = "a remote key a statement misses is fetched from its custodian there and then instead of refused as pending, so a read that may hold a store lock waits on another process's network round trip"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        if remote && remote_unwraps_held() {
+            counted!("keyring.remote keys missed inside a statement refused as pending");
+'''
+new = '''
+        if remote && remote_unwraps_held() && id.realm.0 == u32::MAX {
+            counted!("keyring.remote keys missed inside a statement refused as pending");
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_remote_realms_namespace_keys_are_held_to_its_share_and_resolved_at_its_next_start"
+
+[[canary]]
+name = "d3-the-least-recently-used-key-goes-whoevers-it-is"
+gate = "D3"
+what = "the cache evicts the least recently used key whichever realm holds it, so one tenant's many column keys push a quiet tenant's key out"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        if let Some(r) = from {
+            return self.realm_victim(r, walked).map(|k| (k, r != realm));
+'''
+new = '''
+        if let Some(r) = from.filter(|r| r.0 == u32::MAX) {
+            return self.realm_victim(r, walked).map(|k| (k, r != realm));
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "one_realms_many_keys_do_not_evict_another_realms_resident_key"
+
+[[canary]]
+name = "d3-a-pinned-realm-gives-up-a-key-first"
+gate = "D3"
+what = "of realms tied for the most resident keys, the one to give a key up is chosen without the pin, so a realm with a statement open gives its keys up before one with none"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            [true, false]
+                .into_iter()
+                .flat_map(|unpinned| [(unpinned, false), (unpinned, true)])
+'''
+new = '''
+            [false]
+                .into_iter()
+                .flat_map(|unpinned| [(unpinned, false), (unpinned, true)])
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_pinned_realm_gives_up_a_key_after_an_unpinned_one_tied_with_it"
+
+[[canary]]
+name = "d3-a-column-key-counts-as-a-data-generation"
+gate = "D3"
+what = "a column key's generation is counted among the realm's data generations, so a new column key becomes the realm's current key and rows are sealed under it"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        e.retain(|x| *x != STABLE_EPOCH && !is_column_epoch(*x));
+'''
+new = '''
+        e.retain(|x| *x != STABLE_EPOCH);
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "column_keys"
+fn = "a_column_key_is_no_data_generation_and_is_destroyed_with_its_realm"
+expect = "a column key is never the realm's current key"
+
+[[canary]]
+name = "d3-nonce-streams-are-handed-out-unreserved"
+gate = "D3"
+what = "the ring hands out nonce streams from memory without reserving their block in the key table, so two rings over one table, or one ring after a restart, issue the same streams under one key"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            let block = self.table.reserve_streams(id, self.cfg.stream_block.max(1))?;
+'''
+new = '''
+            let block = 0..self.cfg.stream_block.max(1);
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "two_processes_over_one_realm_never_share_a_nonce"
+expect = "two rings over one table repeated a nonce"
+
+[[canary]]
+name = "d3-a-sealers-counter-starts-at-zero"
+gate = "D3"
+what = "the key ring's sealer counts from 0 on its stream, as before L-2613, so a stream a key table that went back hands out again — copied whole to a second holder, or rolled back with its volume — repeats every nonce the first holder sealed under the same key"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        self.rng.nonce_start().map_err(|_| KeyError::Unavailable {
+            detail: "the random generator a sealer's nonce counter starts from did not answer, so nothing is sealed"
+                .into(),
+        })
+'''
+new = '''
+        Ok(0)
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "a_stream_handed_out_twice_repeats_no_nonce"
+fn = "a_stream_handed_out_again_repeats_no_nonce"
+expect = "a stream handed out twice repeated a nonce"
+
+[[canary]]
+name = "d3-a-counter-start-is-drawn-once-a-process"
+gate = "D3"
+what = "the operating system is asked for a counter start once a process and every sealer takes that one, so two holders of one key table in one process, or a process resumed twice from one memory snapshot, start every stream handed out twice at the same counter"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+        let mut b = [0u8; 8];
+        ring::rand::SecureRandom::fill(&self.0, &mut b).map_err(|_| RngUnavailable)?;
+        Ok(u64::from_be_bytes(b) % NONCE_START_BELOW)
+'''
+new = '''
+        static ONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let mut b = [0u8; 8];
+        ring::rand::SecureRandom::fill(&self.0, &mut b).map_err(|_| RngUnavailable)?;
+        Ok(*ONCE.get_or_init(|| u64::from_be_bytes(b) % NONCE_START_BELOW))
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "a_stream_handed_out_twice_repeats_no_nonce"
+fn = "a_stream_handed_out_again_repeats_no_nonce"
+expect = "a stream handed out twice repeated a nonce"
+
+[[canary]]
+name = "d3-a-remote-realm-reverifies-every-namespace-past-its-ttl"
+gate = "D3"
+what = "a statement past a remote realm's time to live asks the custodian for every namespace's key the realm holds, not only those of the namespaces it reads, so one tenant's statement makes a round trip per namespace"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        for scope in due {
+            let ids = by_scope.get(&scope).map_or(&[][..], Vec::as_slice);
+'''
+new = '''
+        for scope in by_scope.keys().copied().collect::<Vec<_>>() {
+            let ids = by_scope.get(&scope).map_or(&[][..], Vec::as_slice);
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_statement_past_the_ttl_reverifies_only_the_keys_of_its_own_namespaces"
+
+[[canary]]
+name = "d3-one-namespaces-refusal-takes-its-realm-offline"
+gate = "D3"
+what = "a custodian's refusal of one namespace's key marks the whole realm offline, so every sibling namespace's statement asks the custodian again for keys it answered within their time to live"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            if let Err(e) = self.verify(realm, ids, scope, &mut fetched) {
+                self.went_offline(realm, scope, now_ms);
+'''
+new = '''
+            if let Err(e) = self.verify(realm, ids, scope, &mut fetched) {
+                self.went_offline(realm, None, now_ms);
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_statement_past_the_ttl_reverifies_only_the_keys_of_its_own_namespaces"
+
+[[canary]]
+name = "d3-the-key-change-count-moves-before-the-doomed-keys-go"
+gate = "D3"
+what = "a destruction moves the key-change count before it forgets the doomed keys, so a reader that reads the moved count and then fetches the key is served it from the cache and keeps it for its statement"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        let realms: BTreeSet<Realm> = ids.iter().map(|id| id.realm).collect();
+        for realm in realms {
+            self.forget_resident(realm, |held| ids.iter().any(|d| takes(*d, *held)));
+        }
+        self.forget_carried();
+        self.changes.fetch_add(1, Ordering::Release);
+'''
+new = '''
+        self.changes.fetch_add(1, Ordering::Release);
+        let realms: BTreeSet<Realm> = ids.iter().map(|id| id.realm).collect();
+        for realm in realms {
+            self.forget_resident(realm, |held| ids.iter().any(|d| takes(*d, *held)));
+        }
+        self.forget_carried();
+'''
+
+[[canary.must_fail]]
+package = "engram-crypto"
+test = "keyring"
+fn = "a_key_fetched_once_its_destruction_has_moved_the_count_is_refused"
+
+[[canary]]
+name = "d3-a-destruction-is-condemned-only-when-its-write-returns"
+gate = "D3"
+what = "the ring condemns a destroyed key only when the table's write of the record returns, so a record that reached the table before its witness could not be written leaves the key resident and opening"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        if let Err(e) = self.table.begin_destroy(ids, now_ms) {
+            if self.destruction_stands(ids) {
+'''
+new = '''
+        if let Err(e) = self.table.begin_destroy(ids, now_ms) {
+            if self.destruction_stands(ids) && now_ms == u64::MAX {
+'''
+
+[[canary.edit]]
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+            if self.table.shreds().is_ok_and(|s| s.contains_key(&realm)) {
+'''
+new = '''
+            if self.table.shreds().is_ok_and(|s| s.contains_key(&realm)) && now_ms == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-keystore"
+test = "file_key_table"
+fn = "a_destruction_recorded_whose_witness_could_not_be_written_opens_nothing"

@@ -2,6 +2,7 @@
 //! benchmarks — ONE set of rules both instruments apply to both engines,
 //! so the two runs cannot quietly diverge in what "identical" means.
 
+#![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 // The RDBMS comparator's client. It lives in the lib rather than beside a bin
@@ -18,11 +19,37 @@ pub mod pgwire;
 // stop being comparable. See `docs/converged-harness.md`.
 pub mod backend;
 pub mod catalogue;
+// The recall benchmark over vectors a client encrypted before sending them
+// (`encrecall`, remediation plan D17): what Engram's vector index keeps of a
+// scale-and-perturb scheme's neighbours across its noise, and what leaks.
+pub mod dcpe;
 pub mod fairness;
+// `AUDIT READS` at N concurrent sessions on a server this process did not
+// boot (`boltfloor --audited-reads`): throughput, and the audit trail's syncs
+// per audited statement read from the server's own metrics.
+pub mod auditreads;
+// The Bolt floor's secured arms (`boltfloor --ab`): servers booted in this
+// process so their counters prove which arm each round ran.
+pub mod floor;
+// What a write costs one graph at one writer and at many, in the build that
+// serves (`notingcost`, ledger L-1116): the commits the noting of a commit's
+// point is weighed against.
+pub mod noting;
 pub mod params;
 pub mod plan;
 pub mod report;
+// The tenancy sweep (`tenancy`): one server's memory across 1 to 1,000
+// realms, and a quiet tenant's tail beside an analytical neighbour and a
+// write storm, each mechanism on and off; sessions held to `max_connections`
+// over TLS and plaintext; and namespace keys with the key ring roomy and
+// pressed.
+pub mod tenancy;
 pub mod workload;
+
+// The sealed read arms at width (remediation plan V5): in the LIB so the
+// `sealedread` binary and the tests that gate the key hit path share one
+// implementation of them.
+pub mod sealedread;
 
 use std::collections::BTreeMap;
 

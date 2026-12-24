@@ -41,6 +41,40 @@ use engram_cypher::Value;
 /// bare `serving` would be a name a future Bolt revision could take.
 pub const SERVING_KEY: &str = "engram_serving";
 
+/// The HELLO SUCCESS metadata key a server's BUILD identity travels under.
+///
+/// The `server` agent is `engram/<crate version>`, and the crate version does
+/// not move between builds: every recorded document from the rev64..rev70b
+/// builds says `engram/0.1.0`, so none of them can say which build produced
+/// it. The identity cannot go into the agent string (drivers parse that, see
+/// the module docs), so it travels beside the serving hint, under its own key,
+/// and only when a build was given one.
+pub const BUILD_KEY: &str = "engram_build";
+
+/// This binary's build identity: `ENGRAM_BUILD_ID` at compile time — a Lore
+/// revision (`lore-267`) or a commit — or `None` for a build that was given
+/// none. A default build sends no [`BUILD_KEY`], so its HELLO is unchanged.
+pub const BUILD_ID: Option<&str> = option_env!("ENGRAM_BUILD_ID");
+
+/// The build identity a peer announced in its HELLO SUCCESS, or `None`.
+///
+/// Anything but a non-empty string of printable ASCII reads as absent, for
+/// the same reason a junk serving figure does: a fabricated identity is worse
+/// than a missing one, and this string is copied into result documents.
+#[must_use]
+pub fn build_from_meta(meta: &BTreeMap<String, Value>) -> Option<String> {
+    match meta.get(BUILD_KEY) {
+        Some(Value::Str(s))
+            if !s.is_empty()
+                && s.len() <= 128
+                && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ') =>
+        {
+            Some(s.to_string())
+        }
+        _ => None,
+    }
+}
+
 /// What a server is serving under, as far as a benchmark's fairness block is
 /// concerned.
 ///
@@ -134,6 +168,23 @@ mod tests {
         let mut plain = BTreeMap::new();
         plain.insert("server".to_string(), Value::Str("Neo4j/5.26.0".into()));
         assert_eq!(ServingHint::from_meta(&plain), None);
+    }
+
+    #[test]
+    fn a_build_identity_is_read_only_when_it_is_a_plain_string() {
+        let with = |v: Value| {
+            let mut meta = BTreeMap::new();
+            meta.insert(BUILD_KEY.to_string(), v);
+            build_from_meta(&meta)
+        };
+        assert_eq!(with(Value::Str("lore-267".into())), Some("lore-267".into()));
+        // Absent from a Neo4j's HELLO and from an engram built without one.
+        assert_eq!(build_from_meta(&BTreeMap::new()), None);
+        // Junk is absent, never copied into a result document.
+        assert_eq!(with(Value::Str(String::new())), None);
+        assert_eq!(with(Value::Str("a\nb".into())), None);
+        assert_eq!(with(Value::Str("x".repeat(129))), None);
+        assert_eq!(with(Value::Int(267)), None);
     }
 
     #[test]

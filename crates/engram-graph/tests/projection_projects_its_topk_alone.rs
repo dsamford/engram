@@ -58,7 +58,7 @@ fn corpus() -> Graph {
     for i in 0..1200i64 {
         let mut m = BTreeMap::new();
         m.insert(
-            "conversationId".to_string(),
+            "chestnutBloom".to_string(),
             Value::Str(format!("conv-{i:05}")),
         );
         m.insert("title".to_string(), Value::Str(format!("Title {i}")));
@@ -75,23 +75,23 @@ fn corpus() -> Graph {
             )),
         );
         let c = g
-            .create_node(&["AssistantConversation".into()], &m)
+            .create_node(&["Kingfisher".into()], &m)
             .expect("conv");
-        g.create_rel(u, "HAS_CONVERSATION", c, &BTreeMap::new())
+        g.create_rel(u, "POLLINATES", c, &BTreeMap::new())
             .expect("has");
         if i % 5 == 0 {
             let b = g
                 .create_node(&["AssistantBranch".into()], &BTreeMap::new())
                 .expect("branch");
-            g.create_rel(c, "HAS_BRANCH", b, &BTreeMap::new())
+            g.create_rel(c, "NESTS_IN", b, &BTreeMap::new())
                 .expect("hb");
             for j in 0..3i64 {
                 let mut mm = BTreeMap::new();
                 mm.insert("content".to_string(), Value::Str(format!("m{j}")));
                 let msg = g
-                    .create_node(&["AssistantMessage".into()], &mm)
+                    .create_node(&["Wren".into()], &mm)
                     .expect("msg");
-                g.create_rel(b, "HAS_MESSAGE", msg, &BTreeMap::new())
+                g.create_rel(b, "HOVERS_OVER", msg, &BTreeMap::new())
                     .expect("hm");
             }
         }
@@ -103,10 +103,10 @@ fn corpus() -> Graph {
 // RETURN's own top-k — fix 92 moves the plain listing's page below its
 // grouping instead, and a non-aggregating stage defers the page's
 // properties already (fix 56).
-const HEAD: &str = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-    OPTIONAL MATCH (c)-[:HAS_BRANCH]->()-[:HAS_MESSAGE]->(m) WITH c, count(m) AS messageCount WHERE messageCount >= 0 \
-    RETURN c.conversationId AS conversationId, c.title AS title, c.createdAt AS createdAt, c.updatedAt AS updatedAt, messageCount \
-    ORDER BY c.updatedAt DESC, c.conversationId";
+const HEAD: &str = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+    OPTIONAL MATCH (c)-[:NESTS_IN]->()-[:HOVERS_OVER]->(m) WITH c, count(m) AS messageCount WHERE messageCount >= 0 \
+    RETURN c.chestnutBloom AS chestnutBloom, c.title AS title, c.createdAt AS createdAt, c.updatedAt AS updatedAt, messageCount \
+    ORDER BY c.updatedAt DESC, c.chestnutBloom";
 
 /// The listing's page is the full ordering's slice, and the items are
 /// projected for the fifty kept rows, not the 1,200.
@@ -157,10 +157,10 @@ fn a_the_page_is_the_full_orderings_slice_projected_for_its_rows_alone() {
 #[test]
 fn b_an_alias_order_an_unordered_limit_and_distinct_keep_the_one_pass() {
     let g = corpus();
-    let by_alias = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
+    let by_alias = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
         WITH c, 0 AS messageCount \
-        RETURN c.conversationId AS conversationId, c.updatedAt AS updatedAt, messageCount \
-        ORDER BY updatedAt DESC, conversationId LIMIT toInteger($limit)";
+        RETURN c.chestnutBloom AS chestnutBloom, c.updatedAt AS updatedAt, messageCount \
+        ORDER BY updatedAt DESC, chestnutBloom LIMIT toInteger($limit)";
     let full = rows(
         &g,
         &by_alias.replace(" LIMIT toInteger($limit)", ""),
@@ -171,18 +171,18 @@ fn b_an_alias_order_an_unordered_limit_and_distinct_keep_the_one_pass() {
     assert_eq!(count_of(&c, TOPK), 0, "{c:?}");
     // The same alias order spelt over the node: keyed first.
     let by_node = by_alias.replace(
-        "ORDER BY updatedAt DESC, conversationId",
-        "ORDER BY c.updatedAt DESC, c.conversationId",
+        "ORDER BY updatedAt DESC, chestnutBloom",
+        "ORDER BY c.updatedAt DESC, c.chestnutBloom",
     );
     let (got, c) = traced(&g, &by_node, &params(20, 0));
     assert_eq!(got, full[..20].to_vec());
     assert_eq!(count_of(&c, TOPK), 1, "{c:?}");
-    let unordered = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-        WITH c, 0 AS z RETURN c.conversationId AS id, z LIMIT toInteger($limit)";
+    let unordered = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+        WITH c, 0 AS z RETURN c.chestnutBloom AS id, z LIMIT toInteger($limit)";
     let (got, c) = traced(&g, unordered, &params(20, 0));
     assert_eq!(got.len(), 20);
     assert_eq!(count_of(&c, TOPK), 0, "{c:?}");
-    let distinct = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
+    let distinct = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
         WITH c, 0 AS z RETURN DISTINCT c.createdAt AS d, z ORDER BY d LIMIT toInteger($limit)";
     let (got, c) = traced(&g, distinct, &params(5, 0));
     assert_eq!(got.len(), 5);

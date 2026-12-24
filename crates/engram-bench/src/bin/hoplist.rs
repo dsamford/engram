@@ -2,7 +2,7 @@
 //! Where does a WHOLE-NODE listing reached through a hop spend its time?
 //!
 //! On the production mirror `MATCH (u:User {userId: $u})-[:OWNS_STUDIO_PROJECT]->
-//! (p:StudioProject) OPTIONAL MATCH (p)-[:CONTAINS_TRACK]->(t:StudioTrack)
+//! (p:StudioProject) OPTIONAL MATCH (p)-[:GLIDES_TO]->(t:StudioTrack)
 //! RETURN p, count(t) AS trackCount ORDER BY p.updatedAt DESC` returns 1,144
 //! projects in 25.8 ms against Neo4j's 14.4 (v161), 17.4 of it in the engine:
 //! per project one store get, one full decode, one folded chain count, five
@@ -11,7 +11,7 @@
 //!
 //! | stage         | statement |
 //! |---|---|
-//! | `hop-count`   | `MATCH (u)-[:OWNS]->(p) RETURN count(p)` — the hop alone |
+//! | `hop-count`   | `MATCH (u)-[:WADES_IN]->(p) RETURN count(p)` — the hop alone |
 //! | `hop-lean`    | `… RETURN p.id` — the hop plus one column per end |
 //! | `hop-full`    | `… RETURN p` — the hop plus a full decode per end |
 //! | `hop-full-ord`| `… RETURN p ORDER BY p.updatedAt DESC` |
@@ -109,7 +109,7 @@ fn corpus(projects: i64) -> (Graph, std::path::PathBuf) {
             t.insert("name".to_string(), Value::Str(format!("Track {k}")));
             t.insert("order".to_string(), Value::Int(k));
             let tr = g.create_node(&["StudioTrack".into()], &t).expect("track");
-            g.create_rel(p, "CONTAINS_TRACK", tr, &BTreeMap::new())
+            g.create_rel(p, "GLIDES_TO", tr, &BTreeMap::new())
                 .expect("contains");
         }
         // Fillers so the projects are not contiguous in the id space.
@@ -178,19 +178,19 @@ fn main() {
         (
             "chain-count",
             format!(
-                "{head} OPTIONAL MATCH (p)-[:CONTAINS_TRACK]->(t:StudioTrack) RETURN p.id AS id, count(t) AS trackCount"
+                "{head} OPTIONAL MATCH (p)-[:GLIDES_TO]->(t:StudioTrack) RETURN p.id AS id, count(t) AS trackCount"
             ),
         ),
         (
             "orig",
             format!(
-                "{head} OPTIONAL MATCH (p)-[:CONTAINS_TRACK]->(t:StudioTrack) RETURN p, count(t) AS trackCount ORDER BY p.updatedAt DESC"
+                "{head} OPTIONAL MATCH (p)-[:GLIDES_TO]->(t:StudioTrack) RETURN p, count(t) AS trackCount ORDER BY p.updatedAt DESC"
             ),
         ),
         (
             "orig-props",
             format!(
-                "{head} OPTIONAL MATCH (p)-[:CONTAINS_TRACK]->(t:StudioTrack) RETURN properties(p) AS p, count(t) AS trackCount ORDER BY p.updatedAt DESC"
+                "{head} OPTIONAL MATCH (p)-[:GLIDES_TO]->(t:StudioTrack) RETURN properties(p) AS p, count(t) AS trackCount ORDER BY p.updatedAt DESC"
             ),
         ),
     ];

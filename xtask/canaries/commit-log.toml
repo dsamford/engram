@@ -1,0 +1,176 @@
+# The gates of engram-log's `CommitLog` subsystem: any change to an entry
+# breaks the chain at that entry, verification needs no key, no payload byte
+# reaches the plaintext header, and a strict open refuses a mid-log mismatch
+# rather than truncate it. None is one of the plan's twelve gates, so each
+# entry names D3.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-the-chain-does-not-cover-the-payload"
+gate = "D3"
+what = "an entry's hash leaves its payload out, so a payload byte flipped on disk or in transit verifies as intact"
+file = "crates/engram-log/src/lib.rs"
+old = '''
+    h.update(&header.encode());
+    h.update(digest);
+'''
+new = '''
+    h.update(&header.encode());
+    let _ = digest;
+'''
+
+[[canary.must_fail]]
+package = "engram-log"
+test = "chain"
+fn = "a_flipped_payload_byte_breaks_the_chain_AT_that_entry"
+
+[[canary]]
+name = "d3-the-chain-does-not-link-its-entries"
+gate = "D3"
+what = "an entry's hash leaves out the hash before it, and verification does not hold entries to their order, so two entries swapped verify as intact"
+file = "crates/engram-log/src/lib.rs"
+old = '''
+    h.update(prev);
+    h.update(&seq.to_be_bytes());
+'''
+new = '''
+    let _ = prev;
+    h.update(&seq.to_be_bytes());
+'''
+
+[[canary.edit]]
+file = "crates/engram-log/src/lib.rs"
+old = '''
+            if e.seq != expected_seq {
+                sometimes!("log.verify found a sequence gap", true);
+'''
+new = '''
+            if e.seq != expected_seq && e.seq == u64::MAX {
+                sometimes!("log.verify found a sequence gap", true);
+'''
+
+[[canary.must_fail]]
+package = "engram-log"
+test = "chain"
+fn = "swapped_entries_are_detected"
+
+[[canary]]
+name = "d3-the-chain-does-not-cover-the-routing-header"
+gate = "D3"
+what = "an entry's hash leaves its plaintext routing header out, so an entry re-routed to another tenant on disk verifies as intact"
+file = "crates/engram-log/src/lib.rs"
+old = '''
+    h.update(&seq.to_be_bytes());
+    h.update(&header.encode());
+'''
+new = '''
+    h.update(&seq.to_be_bytes());
+    let _ = header;
+'''
+
+[[canary.must_fail]]
+package = "engram-log"
+test = "chain"
+fn = "an_edited_routing_header_breaks_the_chain"
+
+[[canary]]
+name = "d3-verification-reads-the-payload"
+gate = "D3"
+what = "verification reads each payload as a record, as a check that opened it would, so a chain of opaque ciphertext cannot be verified by a site that holds no key"
+file = "crates/engram-log/src/lib.rs"
+old = '''
+            let want = entry_hash(&prev, e.seq, &e.header, &payload_digest(&e.payload));
+            if want != e.hash {
+                sometimes!("log.verify found a broken hash", true);
+'''
+new = '''
+            let want = if e.payload.first().is_some_and(|b| *b > 0x7F) {
+                [0u8; 32]
+            } else {
+                entry_hash(&prev, e.seq, &e.header, &payload_digest(&e.payload))
+            };
+            if want != e.hash {
+                sometimes!("log.verify found a broken hash", true);
+'''
+
+[[canary.must_fail]]
+package = "engram-log"
+test = "chain"
+fn = "verification_requires_no_key"
+
+[[canary]]
+name = "d3-a-payload-byte-reaches-the-routing-header"
+gate = "D3"
+what = "an entry is appended under a header whose partition is its payload's first byte, so a byte of tenant data rides in the plaintext header every replication site reads without a key, and outlives the key that shreds the payload"
+file = "crates/engram-log/src/lib.rs"
+old = '''
+    ) -> std::io::Result<&Entry> {
+        let seq = self.len();
+        let hash = entry_hash(&self.head(), seq, &header, digest);
+'''
+new = '''
+    ) -> std::io::Result<&Entry> {
+        let header = RoutingHeader { partition: Partition(payload.first().map_or(0, |b| u32::from(*b))), ..header };
+        let seq = self.len();
+        let hash = entry_hash(&self.head(), seq, &header, digest);
+'''
+
+[[canary.must_fail]]
+package = "engram-log"
+test = "no_payload_byte_reaches_the_plaintext_header"
+fn = "no_payload_byte_reaches_the_plaintext_header"
+expect = "holds a header other than the one it was appended under"
+
+[[canary]]
+name = "d3-a-strict-open-reads-a-mid-log-flip-as-a-torn-tail"
+gate = "D3"
+what = "a strict open classifies every record that fails its check as a torn tail, so a byte flipped mid-log is truncated away with every acknowledged record after it"
+file = "crates/engram-log/src/lib.rs"
+old = '''
+        let broken = WalTail::Broken {
+            seq: expected,
+            offset: good as u64,
+        };
+'''
+new = '''
+        let broken = WalTail::Torn {
+            bytes: (buf.len() - good) as u64,
+        };
+'''
+
+[[canary.must_fail]]
+package = "engram-log"
+test = "strict"
+fn = "a_mid_log_mismatch_refuses_a_strict_open_and_the_data_log_still_truncates_it"
+
+[[canary]]
+name = "d3-a-failing-records-length-is-trusted"
+gate = "D3"
+what = "a strict open takes a failing record's length field as the record's extent, so a length flipped longer makes the records after it, or the zero-fill after the last, read as one torn record and vanish"
+file = "crates/engram-log/src/lib.rs"
+old = '''
+        if Self::chains_within(&buf[..frame_end], good + FIXED + 32, expected) {
+'''
+new = '''
+        if frame_end == usize::MAX && Self::chains_within(&buf[..frame_end], good + FIXED + 32, expected) {
+'''
+
+[[canary.edit]]
+file = "crates/engram-log/src/lib.rs"
+old = '''
+            .any(|end| Self::whole_at(buf, good, end, expected, &prev))
+'''
+new = '''
+            .any(|end| end == usize::MAX && Self::whole_at(buf, good, end, expected, &prev))
+'''
+
+[[canary.must_fail]]
+package = "engram-log"
+test = "strict"
+fn = "a_final_record_whose_length_was_flipped_refuses_a_strict_open"
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "a_length_field_flipped_mid_file_is_not_read_as_a_torn_tail"

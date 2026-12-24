@@ -1,0 +1,44 @@
+# A data directory exported offline to Parquet or Arrow (NEW-8+L10 and
+# P-export-extensions; ledger L-846 and L-1353), under a gate of AdminSeam's:
+# an export is the whole label at a moment the directory saw, or it is
+# refused by name and leaves no file a reader would take for the whole.
+#
+# The permission system declined the lanes that wrote these two tests the
+# temporary edits that would have shown each failing without its check, so
+# neither test had been seen failing. These entries make those edits in the
+# runner's copy. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-export-beneath-the-history-floor-is-taken"
+gate = "D3"
+what = "an export as of a moment beneath its log's history floor is not refused, so the graph a history purge left is written out as the graph of a moment the directory never saw"
+file = "crates/engram-server/src/dataset.rs"
+old = '''
+    if let Some(ts) = as_of.filter(|ts| *ts < floor) {
+'''
+new = '''
+    if let Some(ts) = as_of.filter(|ts| *ts < floor && false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dataset_round_trips_through_parquet_and_arrow"
+fn = "an_export_beneath_a_purged_logs_history_floor_is_refused_and_one_at_it_is_the_graph"
+
+[[canary]]
+name = "d3-an-export-passes-over-a-node-it-cannot-read"
+gate = "D3"
+what = "an export passes over a node it cannot read, so the file it writes looks like the whole label and is not, and names no node it left out"
+file = "crates/engram-server/src/dataset.rs"
+old = '''
+            Err(e) => return Err(DatasetError::Store(format!("node {id} could not be read: {e}"))),
+'''
+new = '''
+            Err(_) => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dataset_round_trips_through_parquet_and_arrow"
+fn = "an_export_names_the_node_it_could_not_read_and_leaves_no_file"
+expect = "an export of a label one of whose nodes cannot be read"

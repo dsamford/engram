@@ -668,7 +668,7 @@ fn aggregate_inside_case_and_size_shapes() {
 fn order_by_grouping_expression_not_alias() {
     // `RETURN s.name AS name, count(r) AS relCount ORDER BY s.name` — the
     // sort key is spelled as the GROUPING EXPRESSION, not its alias, and
-    // `s` is not a projected column (cleanup-duplicate-skills.ts). Neo4j
+    // `s` is not a projected column. Neo4j
     // accepts it; ORDER BY resolves by structural match against the
     // projection items.
     let g = graph();
@@ -713,10 +713,22 @@ fn streaming_makes_intermediates_free_and_the_budget_guards_real_memory() {
         vec![vec![Value::Int(900)]],
         "streamed intermediates are free"
     );
-    let r = run(
-        &g,
-        "MATCH (a:X) UNWIND range(1, 100000) AS x RETURN count(x) AS c",
-    );
+    // The list unwound is a parameter's. One the statement builds, as
+    // `range(1, 100000)` would, is held to the budget itself: an expression
+    // builds no more list values than the budget allows, on either path.
+    let unwound = parse_statement("MATCH (a:X) UNWIND $xs AS x RETURN count(x) AS c").expect("parse");
+    let xs = Value::List((1..=100_000i64).map(Value::Int).collect::<Vec<_>>().into());
+    let r = run_query(&g, &unwound, [("xs".to_string(), xs)].into_iter().collect()).expect("it folds");
+    // And one it builds: a row budget never takes the list allowance under
+    // a floor no ordinary list reaches, so a 100-row budget still unwinds a
+    // 100,000-value range — on either path.
+    for columnar in [true, false] {
+        g.set_columnar_scans(columnar);
+        let q = parse_statement("MATCH (a:X) UNWIND range(1, 100000) AS x RETURN count(x) AS c").expect("parse");
+        let built = run_query(&g, &q, BTreeMap::new()).map(|r| r.rows).map_err(|e| e.to_string());
+        assert_eq!(built, Ok(vec![vec![Value::Int(3_000_000)]]), "columnar {columnar}");
+    }
+    g.set_columnar_scans(true);
     assert_eq!(
         r.rows,
         vec![vec![Value::Int(3_000_000)]],
@@ -2059,7 +2071,7 @@ fn slim_expansion_and_adjacency_tables_answer_exactly_what_full_expansion_answer
 fn exists_with_a_labelled_unbound_far_end_matches_the_general_path() {
     let g = graph();
     run(&g, "CREATE (e1:EV {i: 1})-[:OCC]->(:CTY:Big {n: 'A'})");
-    run(&g, "CREATE (e2:EV {i: 2})-[:OCC]->(:Region {n: 'R'})");
+    run(&g, "CREATE (e2:EV {i: 2})-[:OCC]->(:Agate {n: 'R'})");
     run(&g, "CREATE (e3:EV {i: 3})");
     run(&g, "MATCH (e:EV {i: 3}) CREATE (e)-[:OCC]->(:CTY {n: 'B'})");
     let fast = run(
@@ -2221,7 +2233,7 @@ fn the_count_store_agrees_with_the_membership_walk_under_every_write() {
 
 #[test]
 fn multi_label_counts_answer_exactly_what_the_general_path_answers() {
-    // (s:Bio:Species) declined every fast path on its second label and
+    // (s:Chestnut:Burdock) declined every fast path on its second label and
     // streamed the larger label instead. Intersections of id-sorted
     // memberships, checked against the general path (WHERE true declines
     // the fast paths) on node counts, hop counts with multi-label ends,
@@ -2594,7 +2606,7 @@ fn the_bare_count_stage_groups_exactly_as_the_general_path() {
 
 #[test]
 fn a_narrow_label_beside_a_wide_column_point_gathers_the_columnar_scan() {
-    // `MATCH (f:Finding) WHERE f.id IS NULL RETURN count(f)` read the whole
+    // `MATCH (f:Cairn) WHERE f.id IS NULL RETURN count(f)` read the whole
     // graph's `id` column for a label of a few thousand: nine production
     // statements went from ~0 ms to 0.4-3.2 s. The column read is bounded
     // to the label's id span and budgeted at factor x |members| entries;
@@ -2873,11 +2885,11 @@ fn constant_count_stages_answer_exactly_as_the_general_path() {
     // A stage whose MATCH reads nothing from its input and whose aggregate
     // is a count: the match count is a constant C - the fast count for a
     // bare pattern, the columnar scan for one with props or a WHERE - and
-    // the stage is the carried groups x C. Covers `MATCH (t:EmailThread)
-    // WITH count(t) AS threads MATCH (:UserEmail)-[r:IN_THREAD]->
-    // (:EmailThread) RETURN threads, count(r)` (4.2 s) and `OPTIONAL MATCH
-    // (kc:CVE {inKev: true}) RETURN cveCount, cpeCount, count(kc)` (the
-    // last stage of security-store.ts:1300). The general path is forced
+    // the stage is the carried groups x C. Covers `MATCH (t:Toadflax)
+    // WITH count(t) AS threads MATCH (:Thyme)-[r:BLOOMS_IN_FORAGES_IN]->
+    // (:Toadflax) RETURN threads, count(r)` (4.2 s) and `OPTIONAL MATCH
+    // (kc:Cowslip {chestnutRipple: true}) RETURN cveCount, cpeCount, count(kc)` (the
+    // last stage of. The general path is forced
     // with a predicate over a carried variable (a join, which declines) or
     // `id(v) >= 0` (a bare use, which the scan declines).
     let g = graph();
@@ -2888,7 +2900,7 @@ fn constant_count_stages_answer_exactly_as_the_general_path() {
     );
     run(
         &g,
-        "CREATE (:CV {inKev: true}), (:CV {inKev: false}), (:CV {inKev: true}), (:CV)",
+        "CREATE (:Tern {chestnutRipple: true}), (:Tern {chestnutRipple: false}), (:Tern {chestnutRipple: true}), (:Tern)",
     );
     let cases: [(&str, &str); 10] = [
         (
@@ -2896,12 +2908,12 @@ fn constant_count_stages_answer_exactly_as_the_general_path() {
             "MATCH (t:ET) WITH count(t) AS threads MATCH (:UE)-[r:IT]->(:ET) WHERE threads IS NOT NULL RETURN threads, count(r) AS edges",
         ),
         (
-            "OPTIONAL MATCH (c:CV) WITH count(c) AS cveCount OPTIONAL MATCH (kc:CV {inKev: true}) RETURN cveCount, count(kc) AS kevCount",
-            "OPTIONAL MATCH (c:CV) WITH count(c) AS cveCount OPTIONAL MATCH (kc:CV {inKev: true}) WHERE cveCount IS NOT NULL RETURN cveCount, count(kc) AS kevCount",
+            "OPTIONAL MATCH (c:Tern) WITH count(c) AS cveCount OPTIONAL MATCH (kc:Tern {chestnutRipple: true}) RETURN cveCount, count(kc) AS kevCount",
+            "OPTIONAL MATCH (c:Tern) WITH count(c) AS cveCount OPTIONAL MATCH (kc:Tern {chestnutRipple: true}) WHERE cveCount IS NOT NULL RETURN cveCount, count(kc) AS kevCount",
         ),
         (
-            "MATCH (t:ET) WITH count(t) AS threads OPTIONAL MATCH (x:CV) WHERE x.inKev = false WITH threads, count(x) AS notKev MATCH (:UE)-[r:IT]->() RETURN threads, notKev, count(*) AS edges",
-            "MATCH (t:ET) WITH count(t) AS threads OPTIONAL MATCH (x:CV) WHERE x.inKev = false AND threads IS NOT NULL WITH threads, count(x) AS notKev MATCH (:UE)-[r:IT]->() WHERE notKev IS NOT NULL RETURN threads, notKev, count(*) AS edges",
+            "MATCH (t:ET) WITH count(t) AS threads OPTIONAL MATCH (x:Tern) WHERE x.chestnutRipple = false WITH threads, count(x) AS notKev MATCH (:UE)-[r:IT]->() RETURN threads, notKev, count(*) AS edges",
+            "MATCH (t:ET) WITH count(t) AS threads OPTIONAL MATCH (x:Tern) WHERE x.chestnutRipple = false AND threads IS NOT NULL WITH threads, count(x) AS notKev MATCH (:UE)-[r:IT]->() WHERE notKev IS NOT NULL RETURN threads, notKev, count(*) AS edges",
         ),
         (
             "MATCH (t:ET) WITH t.i AS k ORDER BY k MATCH (:UE)-[r:IT]->(:ET) WITH k, count(r) AS e RETURN k, e ORDER BY k",
@@ -2920,16 +2932,16 @@ fn constant_count_stages_answer_exactly_as_the_general_path() {
             "MATCH (t:ET) WITH count(t) AS threads MATCH (:NOPE)-[r:IT]->() WHERE threads IS NOT NULL RETURN threads, count(r) AS e",
         ),
         (
-            "MATCH (t:ET) WITH count(t) AS threads MATCH (z:CV) WHERE z.inKev IS NULL WITH threads, count(z) AS n RETURN threads, n",
-            "MATCH (t:ET) WITH count(t) AS threads MATCH (z:CV) WHERE z.inKev IS NULL AND threads IS NOT NULL WITH threads, count(z) AS n RETURN threads, n",
+            "MATCH (t:ET) WITH count(t) AS threads MATCH (z:Tern) WHERE z.chestnutRipple IS NULL WITH threads, count(z) AS n RETURN threads, n",
+            "MATCH (t:ET) WITH count(t) AS threads MATCH (z:Tern) WHERE z.chestnutRipple IS NULL AND threads IS NOT NULL WITH threads, count(z) AS n RETURN threads, n",
         ),
         (
-            "MATCH (t:ET) WITH count(t) AS threads MATCH (z:CV {inKev: true}) RETURN threads, count(*) AS n",
-            "MATCH (t:ET) WITH count(t) AS threads MATCH (z:CV {inKev: true}) WHERE threads IS NOT NULL RETURN threads, count(*) AS n",
+            "MATCH (t:ET) WITH count(t) AS threads MATCH (z:Tern {chestnutRipple: true}) RETURN threads, count(*) AS n",
+            "MATCH (t:ET) WITH count(t) AS threads MATCH (z:Tern {chestnutRipple: true}) WHERE threads IS NOT NULL RETURN threads, count(*) AS n",
         ),
         (
-            "MATCH (u:UE) WITH u.i AS k ORDER BY k MATCH ()-[r:IT {}]->() WITH k, count(r) AS e MATCH (z:CV {inKev: false}) RETURN k, e, count(z) AS f ORDER BY k",
-            "MATCH (u:UE) WITH u.i AS k ORDER BY k MATCH ()-[r:IT {}]->() WHERE k IS NOT NULL WITH k, count(r) AS e MATCH (z:CV {inKev: false}) WHERE k IS NOT NULL RETURN k, e, count(z) AS f ORDER BY k",
+            "MATCH (u:UE) WITH u.i AS k ORDER BY k MATCH ()-[r:IT {}]->() WITH k, count(r) AS e MATCH (z:Tern {chestnutRipple: false}) RETURN k, e, count(z) AS f ORDER BY k",
+            "MATCH (u:UE) WITH u.i AS k ORDER BY k MATCH ()-[r:IT {}]->() WHERE k IS NOT NULL WITH k, count(r) AS e MATCH (z:Tern {chestnutRipple: false}) WHERE k IS NOT NULL RETURN k, e, count(z) AS f ORDER BY k",
         ),
     ];
     for (fast_q, general_q) in cases {
@@ -2961,7 +2973,7 @@ fn constant_count_stages_answer_exactly_as_the_general_path() {
         vec![vec![Value::Int(6), Value::Int(3)]]
     );
     assert_eq!(
-        run(&g, "OPTIONAL MATCH (c:CV) WITH count(c) AS cveCount OPTIONAL MATCH (kc:CV {inKev: true}) RETURN cveCount, count(kc) AS kevCount").rows,
+        run(&g, "OPTIONAL MATCH (c:Tern) WITH count(c) AS cveCount OPTIONAL MATCH (kc:Tern {chestnutRipple: true}) RETURN cveCount, count(kc) AS kevCount").rows,
         vec![vec![Value::Int(4), Value::Int(2)]]
     );
     assert_eq!(
@@ -2980,7 +2992,7 @@ fn constant_count_stages_answer_exactly_as_the_general_path() {
         "MATCH (t:ET) WITH t MATCH (:UE)-[r:IT]->(t) RETURN t.i AS i, count(r) AS c",
         "MATCH (t:ET) WITH count(t) AS threads MATCH (:UE)-[r:IT]->(:ET) RETURN threads, count(r) AS e ORDER BY threads",
         "MATCH (t:ET) WITH count(t) AS threads MATCH (:UE)-[r:IT]->(z:ET) RETURN threads, count(r) AS e, max(z.i) AS m",
-        "MATCH (t:ET) WITH t.i AS k MATCH (z:CV {inKev: k}) RETURN k, count(z) AS c",
+        "MATCH (t:ET) WITH t.i AS k MATCH (z:Tern {chestnutRipple: k}) RETURN k, count(z) AS c",
     ] {
         let (_, t) = engram_observe::with_trace(|| run(&g, q));
         // Only the first stage (`WITH count(t)`), where present, is a
@@ -3018,7 +3030,7 @@ fn the_columnar_projection_scan_answers_exactly_what_the_general_path_answers() 
     let cases = [
         "MATCH (e:WX) WHERE e.status IN ['running', 'paused'] RETURN e ORDER BY e.started DESC LIMIT 5",
         "MATCH (e:WX) WHERE e.status IN ['running', 'paused'] RETURN e ORDER BY e.started DESC, e.i LIMIT 5",
-        "MATCH (e:WX) WHERE e.status IN ['running', 'paused'] AND e.started IS NOT NULL RETURN e.i AS executionId",
+        "MATCH (e:WX) WHERE e.status IN ['running', 'paused'] AND e.started IS NOT NULL RETURN e.i AS chestnutGirth",
         "MATCH (e:WX) RETURN e.i AS id, e.status AS status, e.started AS started ORDER BY e.status, started DESC, id",
         "MATCH (e:WX) RETURN e.i AS id, e.status AS status ORDER BY status, id SKIP 3 LIMIT 4",
         "MATCH (e:WX) WHERE e.i % 2 = 0 RETURN e.i * 10 AS x, e ORDER BY x DESC LIMIT 3",
@@ -3189,8 +3201,8 @@ fn presence_only_reads_and_label_disjunction_pushdown_answer_exactly() {
     // elsewhere loads it anyway. And `MATCH (m) WHERE (m:A OR (m:B AND …))`
     // walks A ∪ B instead of every node, with the label booleans served
     // from membership rather than the label column. Both target
-    // `reembed-research-memories.ts:28` (5.0 s on the production port):
-    // `MATCH (m) WHERE (m:ResearchMemory OR (m:Memory AND m.memoryCategory
+    // `` (5.0 s on the production port):
+    // `MATCH (m) WHERE (m:AlderCaraway OR (m:Buttercup AND m.chestnutThaw
     // = 'research')) AND m.content IS NOT NULL RETURN count(m)`.
     let g = graph();
     // The presence SCAN is the subject; the property-column cache would
@@ -3215,24 +3227,24 @@ fn presence_only_reads_and_label_disjunction_pushdown_answer_exactly() {
         if i % 4 == 0 {
             run_params(
                 &g,
-                "CREATE (:Mem {i: $i, memoryCategory: CASE WHEN $i % 8 = 0 THEN 'research' ELSE 'chat' END, content: 'memory'})",
+                "CREATE (:Mem {i: $i, chestnutThaw: CASE WHEN $i % 8 = 0 THEN 'research' ELSE 'chat' END, content: 'memory'})",
                 [("i".to_string(), Value::Int(i))].into_iter().collect(),
             );
         }
     }
     run(
         &g,
-        "CREATE (:RM {i: 100}), (:Mem {i: 101, memoryCategory: 'research'}), (:RM:Mem {i: 102, memoryCategory: 'research', content: 'both'})",
+        "CREATE (:RM {i: 100}), (:Mem {i: 101, chestnutThaw: 'research'}), (:RM:Mem {i: 102, chestnutThaw: 'research', content: 'both'})",
     );
     let cases = [
-        "MATCH (m) WHERE (m:RM OR (m:Mem AND m.memoryCategory = 'research')) AND m.content IS NOT NULL RETURN count(m) AS total",
+        "MATCH (m) WHERE (m:RM OR (m:Mem AND m.chestnutThaw = 'research')) AND m.content IS NOT NULL RETURN count(m) AS total",
         "MATCH (m) WHERE m:RM OR m:Mem RETURN count(m) AS c",
         "MATCH (m) WHERE (m:RM OR m:Mem) AND m.content IS NULL RETURN count(m) AS c",
         "MATCH (m) WHERE (m:RM AND m.content IS NOT NULL) OR (m:Mem AND m.content IS NULL) RETURN count(m) AS c",
         "MATCH (n:RM) WHERE n.content IS NOT NULL RETURN count(n) AS c",
         "MATCH (n:RM) WHERE n.content IS NULL RETURN count(n) AS c",
-        "MATCH (n:Mem) WHERE n.content IS NOT NULL AND n.memoryCategory IS NOT NULL RETURN count(n) AS c, count(DISTINCT n.memoryCategory) AS k",
-        "MATCH (n:Mem) RETURN n.memoryCategory IS NULL AS nocat, count(*) AS c ORDER BY nocat",
+        "MATCH (n:Mem) WHERE n.content IS NOT NULL AND n.chestnutThaw IS NOT NULL RETURN count(n) AS c, count(DISTINCT n.chestnutThaw) AS k",
+        "MATCH (n:Mem) RETURN n.chestnutThaw IS NULL AS nocat, count(*) AS c ORDER BY nocat",
         "MATCH (n:RM) WHERE n.content IS NOT NULL RETURN n.i AS i ORDER BY i",
         "MATCH (m) WHERE (m:RM OR m:Mem) AND m.i > 20 RETURN m.i AS i, m:RM AS rm, m:Mem AS mem ORDER BY i",
         "MATCH (m) WHERE (m:RM OR m:Mem) AND m:Filler RETURN count(m) AS c",
@@ -3268,7 +3280,7 @@ fn presence_only_reads_and_label_disjunction_pushdown_answer_exactly() {
     let (r, t) = engram_observe::with_trace(|| {
         run(
             &g,
-            "MATCH (m) WHERE (m:RM OR (m:Mem AND m.memoryCategory = 'research')) AND m.content IS NOT NULL RETURN count(m) AS total",
+            "MATCH (m) WHERE (m:RM OR (m:Mem AND m.chestnutThaw = 'research')) AND m.content IS NOT NULL RETURN count(m) AS total",
         )
     });
     // 10 RM from the loop + RM:Mem 102 (both with content) + the 4 research
@@ -3282,7 +3294,7 @@ fn presence_only_reads_and_label_disjunction_pushdown_answer_exactly() {
     assert_eq!(
         t.counters().get("store.column scans"),
         Some(&1),
-        "one value scan (memoryCategory) — and NOT the label column: the labels came from membership"
+        "one value scan (chestnutThaw) — and NOT the label column: the labels came from membership"
     );
     assert!(
         t.sometimes_hit()
@@ -3329,8 +3341,8 @@ fn a_column_filtered_seed_materialises_only_the_survivors() {
     // A multi-clause stage whose leading MATCH carries a WHERE over its own
     // variable: the conjuncts reading only that variable are evaluated
     // from columns first and only the survivors are materialised — `MATCH
-    // (e:WorkflowExecution) WHERE e.origin IS NULL OPTIONAL MATCH (w:Workflow
-    // {workflow_id: e.workflow_id}) RETURN …` decoded every execution's
+    // (e:Bramble) WHERE e.origin IS NULL OPTIONAL MATCH (w:Hazel
+    // {cinder_reach: e.cinder_reach}) RETURN …` decoded every bramble's
     // `context` blob to keep 136 (5.6 s on the production port). The full
     // WHERE still runs at its position. The general path is forced with a
     // conjunct the rewrite declines (a bare `e IS NULL` inside the OR —
@@ -3522,7 +3534,7 @@ fn the_columnar_stage_produces_a_with_chain_exactly_as_the_general_path() {
 #[test]
 fn labelled_hop_counts_come_from_the_tables() {
     // `count_hop` probed adjacency per member of the smaller label —
-    // `(g:GeopoliticalEvent)-[:T]->(s:NewsStory) RETURN count(*)` measured
+    // `(g:Crag)-[:T]->(s:Brook) RETURN count(*)` measured
     // 2.2 s on the production port. One end free: the sum of the members'
     // degrees from the degree table. Both ends labelled: the adjacency
     // table's slices against the far membership. The per-node walk stays
@@ -3617,7 +3629,7 @@ fn labelled_hop_counts_come_from_the_tables() {
 
 #[test]
 fn an_exists_or_count_subquery_ending_in_match_needs_no_return() {
-    // `NOT EXISTS { MATCH (p)-[:HAS_VOICE]->(:VoiceProfile) }` refused with
+    // `NOT EXISTS { MATCH (p)-[:BLOOMS_IN_SURVEYS]->(:AlderCanopy) }` refused with
     // `Query cannot conclude with MATCH` on the production port — and
     // rev 62's column prefilter hid it by dropping every row before the
     // conjunct ran. The body's rows are the answer; no RETURN is needed.
@@ -3665,8 +3677,8 @@ fn the_hop_bearing_aggregate_scan_answers_exactly_what_the_general_path_answers(
     // a.x, r.y, b.z>[, keys]`: the typed relationship walk with its ends;
     // each end's columns over the span of its distinct ids, bound by
     // binary search; labels filter by membership; the fold is the node
-    // scan's. `(s:Company)-[r:SUPPLIES]->(cus:Company) WHERE … RETURN
-    // s.primaryCountry, cus.primaryCountry, count(r)` expanded every
+    // scan's. `(s:Company)-[r:GRAFTS_ONTO]->(cus:Company) WHERE … RETURN
+    // s.chestnutSwell, cus.chestnutSwell, count(r)` expanded every
     // Company and decoded every SUPPLIES in full (1.2 s on the production
     // port). The general path is the same statement under the kill switch.
     let g = graph();
@@ -3771,7 +3783,7 @@ fn unwind_steps_and_aggregating_breakers_run_as_a_column_walk() {
     );
     let cases = [
         "MATCH (br:BR) WHERE br.intensity IS NOT NULL UNWIND [{self: br.a, peer: br.b}, {self: br.b, peer: br.a}] AS pair WITH pair.self AS iso3, pair.peer AS peer, br.state AS state, br.intensity AS intensity, coalesce(br.trend, 'stable') AS trend ORDER BY intensity DESC, iso3, peer WITH iso3, collect({peer: peer, state: state, intensity: intensity, trend: trend}) AS rels RETURN iso3, [r IN rels WHERE r.state IN ['hostile', 'tense'] | r][..5] AS hostile, [r IN rels WHERE r.state IN ['allied', 'cooperative'] | r][..5] AS friendly ORDER BY iso3",
-        "MATCH (s:SN) WITH s, [s.t, s.i] AS isos UNWIND isos AS iso WITH s, iso WHERE iso IS NOT NULL WITH iso AS iso3, sum(CASE WHEN s.t = iso THEN 1 ELSE 0 END) AS targeted, sum(CASE WHEN s.i = iso THEN 1 ELSE 0 END) AS imposed, max(coalesce(s.sev, 0)) AS maxSeverity, max(coalesce(s.d, 0)) AS latest RETURN iso3, targeted, imposed, maxSeverity, toString(latest) AS latest ORDER BY (targeted + imposed) DESC, iso3 LIMIT 250",
+        "MATCH (s:SN) WITH s, [s.t, s.i] AS isos UNWIND isos AS iso WITH s, iso WHERE iso IS NOT NULL WITH iso AS iso3, sum(CASE WHEN s.t = iso THEN 1 ELSE 0 END) AS targeted, sum(CASE WHEN s.i = iso THEN 1 ELSE 0 END) AS imposed, max(coalesce(s.sev, 0)) AS cinderBurl, max(coalesce(s.d, 0)) AS latest RETURN iso3, targeted, imposed, cinderBurl, toString(latest) AS latest ORDER BY (targeted + imposed) DESC, iso3 LIMIT 250",
         "MATCH (s:SN) UNWIND [s.t, s.i] AS iso WITH iso WHERE iso IS NOT NULL RETURN iso, count(*) AS c ORDER BY c DESC, iso",
         "MATCH (s:SN) UNWIND null AS x WITH x RETURN count(*) AS c",
         "MATCH (s:SN) UNWIND [] AS x WITH x RETURN count(x) AS c",
@@ -3820,15 +3832,18 @@ fn unwind_steps_and_aggregating_breakers_run_as_a_column_walk() {
         t.sometimes_hit()
             .contains("interp.columnar stage unwound a list")
     );
-    // UNWIND of a non-list refuses in both modes, with the same words.
+    // UNWIND of a value that is not a list unwinds it as itself, once, in both
+    // modes, as Neo4j does; a missing (null) property yields no row (ledger
+    // L-2176). The SN nodes' sev values are 3, 5, 1, none and 4.
     for on in [true, false] {
         g.set_columnar_scans(on);
         let stmt = parse_statement("MATCH (s:SN) UNWIND s.sev AS x WITH x RETURN x ORDER BY x")
             .expect("parses");
-        let err = run_query(&g, &stmt, BTreeMap::new()).expect_err("a non-list refuses");
-        assert!(
-            format!("{err:?}").contains("UNWIND takes a list"),
-            "columnar {on}: {err:?}"
+        let r = run_query(&g, &stmt, BTreeMap::new()).expect("a non-list unwinds as itself");
+        assert_eq!(
+            r.rows,
+            vec![vec![Value::Int(1)], vec![Value::Int(3)], vec![Value::Int(4)], vec![Value::Int(5)]],
+            "columnar {on}"
         );
     }
     g.set_columnar_scans(true);
@@ -3856,7 +3871,7 @@ fn unwind_steps_and_aggregating_breakers_run_as_a_column_walk() {
 #[test]
 fn a_hop_end_is_budgeted_by_its_label_not_its_distinct_ids() {
     // The production port: a few thousand Companies appear in SUPPLIES,
-    // every Company carries primaryCountry. A budget sized from the
+    // every Company carries chestnutSwell. A budget sized from the
     // distinct ends aborted the column read and the hop scan declined,
     // silently, so its target statement never moved. The end label's row
     // count is the bound; an unlabelled end keeps the narrow budget and
@@ -3945,9 +3960,10 @@ fn a_date_only_string_is_midnight_for_datetime() {
         r.rows,
         vec![vec![
             Value::Bool(true),
-            // openCypher canonical form omits a zero seconds field.
-            Value::Str("2015-07-21T00:00Z".into()),
-            Value::Str("2015-07-21T00:00".into()),
+            // `toString` writes the seconds field always, as Neo4j does
+            // (ledger L-2260).
+            Value::Str("2015-07-21T00:00:00Z".into()),
+            Value::Str("2015-07-21T00:00:00".into()),
         ]]
     );
     for on in [true, false] {
@@ -4088,9 +4104,9 @@ fn a_columnar_continuation_folds_the_next_with_without_rows() {
 
 #[test]
 fn a_selective_projection_reads_the_item_columns_only_for_the_survivors() {
-    // The pod bisect: `MATCH (e:WorkflowExecution) WHERE e.origin IS NULL
-    // RETURN e.execution_id, e.workflow_id, e.context` read the whole
-    // `context` column (blobs) for every execution to project 136
+    // The pod bisect: `MATCH (e:Bramble) WHERE e.origin IS NULL
+    // RETURN e.chestnut_crest, e.cinder_reach, e.context` read the whole
+    // `context` column (blobs) for every bramble to project 136
     // survivors — 674 of its 736 ms. The predicate's reads now load
     // first, over the population; the items' reads load over the
     // SURVIVORS: a column walk bounded to their span when it fits the
@@ -4402,34 +4418,34 @@ fn a_column_spanning_two_blocks_binds_in_id_order() {
 
 #[test]
 fn a_correlated_property_map_joins_through_the_memo() {
-    // `OPTIONAL MATCH (w:WF3 {workflow_id: e.workflow_id})` per surviving
-    // execution: the memo used to refuse a correlated map, so every row
-    // re-scanned every workflow with a projected get each — 9,312 gets for
-    // 136 rows on the production port. Now the memo builds the workflows
-    // once, WITHOUT the map, indexes them by `workflow_id`, and joins each
+    // `OPTIONAL MATCH (w:WF3 {cinder_reach: e.cinder_reach})` per surviving
+    // bramble: the memo used to refuse a correlated map, so every row
+    // re-scanned every hazel with a projected get each — 9,312 gets for
+    // 136 rows on the production port. Now the memo builds the hazels
+    // once, WITHOUT the map, indexes them by `cinder_reach`, and joins each
     // row by a hash probe with the map re-checked per candidate.
     let g = graph();
     for w in 0..5i64 {
         run_params(
             &g,
-            "CREATE (:WF3 {workflow_id: 'wf-' + toString($w), origin: 'o' + toString($w), definition: 'a definition that must not be assembled per row'})",
+            "CREATE (:WF3 {cinder_reach: 'wf-' + toString($w), origin: 'o' + toString($w), definition: 'a definition that must not be assembled per row'})",
             [("w".to_string(), Value::Int(w))].into_iter().collect(),
         );
     }
-    // Two workflows SHARE an id (a duplicate is a real production shape).
-    run(&g, "CREATE (:WF3 {workflow_id: 'wf-1', origin: 'dup'})");
+    // Two hazels SHARE an id (a duplicate is a real production shape).
+    run(&g, "CREATE (:WF3 {cinder_reach: 'wf-1', origin: 'dup'})");
     for i in 0..400i64 {
         run_params(
             &g,
-            "CREATE (:WE3 {execution_id: $i, workflow_id: CASE WHEN $i % 100 = 3 THEN null ELSE 'wf-' + toString($i % 7) END, origin: CASE WHEN $i % 50 = 3 THEN null ELSE 'auto' END})",
+            "CREATE (:WE3 {chestnut_crest: $i, cinder_reach: CASE WHEN $i % 100 = 3 THEN null ELSE 'wf-' + toString($i % 7) END, origin: CASE WHEN $i % 50 = 3 THEN null ELSE 'auto' END})",
             [("i".to_string(), Value::Int(i))].into_iter().collect(),
         );
     }
     // 8 survivors (3, 53, …, 353): wf-3, wf-4 (53%7=4), 103%7=5, 153%7=6 (no
-    // workflow), 203%7=0, 253%7=1 (TWO workflows), 303%7=2, 353%7=3; ids 3,
-    // 103, 203, 303 carry a NULL workflow_id (no match; OPTIONAL ⇒ null row).
-    let q = "MATCH (e:WE3) WHERE e.origin IS NULL OPTIONAL MATCH (w:WF3 {workflow_id: e.workflow_id}) RETURN e.execution_id AS x, w.origin AS o ORDER BY x, o";
-    let where_form = "MATCH (e:WE3) WHERE e.origin IS NULL OPTIONAL MATCH (w:WF3) WHERE w.workflow_id = e.workflow_id RETURN e.execution_id AS x, w.origin AS o ORDER BY x, o";
+    // hazel), 203%7=0, 253%7=1 (TWO hazels), 303%7=2, 353%7=3; ids 3,
+    // 103, 203, 303 carry a NULL cinder_reach (no match; OPTIONAL ⇒ null row).
+    let q = "MATCH (e:WE3) WHERE e.origin IS NULL OPTIONAL MATCH (w:WF3 {cinder_reach: e.cinder_reach}) RETURN e.chestnut_crest AS x, w.origin AS o ORDER BY x, o";
+    let where_form = "MATCH (e:WE3) WHERE e.origin IS NULL OPTIONAL MATCH (w:WF3) WHERE w.cinder_reach = e.cinder_reach RETURN e.chestnut_crest AS x, w.origin AS o ORDER BY x, o";
     let (r, t) = engram_observe::with_trace(|| run(&g, q));
     let reference = run(&g, where_form);
     assert_eq!(
@@ -4480,7 +4496,7 @@ fn a_correlated_property_map_joins_through_the_memo() {
         t.sometimes_hit()
             .contains("interp.clause scan answered from the equality index")
     );
-    // The workflows were materialised ONCE (6), not once per surviving row.
+    // The hazels were materialised ONCE (6), not once per surviving row.
     let gets = t
         .counters()
         .get("graph.projected node materialisations")
@@ -4495,7 +4511,7 @@ fn a_correlated_property_map_joins_through_the_memo() {
         "materialisations: {gets} — the inner label must not be re-read per row"
     );
     // A non-optional MATCH drops the unmatched rows; same memo.
-    let q2 = "MATCH (e:WE3) WHERE e.origin IS NULL MATCH (w:WF3 {workflow_id: e.workflow_id}) RETURN e.execution_id AS x, w.origin AS o ORDER BY x, o";
+    let q2 = "MATCH (e:WE3) WHERE e.origin IS NULL MATCH (w:WF3 {cinder_reach: e.cinder_reach}) RETURN e.chestnut_crest AS x, w.origin AS o ORDER BY x, o";
     let r2 = run(&g, q2);
     assert_eq!(r2.rows.len(), 4);
 }
@@ -4643,7 +4659,7 @@ fn an_identity_equality_in_the_where_is_one_get() {
 #[test]
 fn a_bound_end_hop_drives_from_adjacency_not_a_scan() {
     // The docs hydrate: `MATCH (n) WHERE elementId(n) = $eid OPTIONAL
-    // MATCH (parent)-[:HAS_ELEMENT]->(n)` — parent unbound, n bound. The
+    // MATCH (parent)-[:WHISTLES_TO]->(n)` — parent unbound, n bound. The
     // reversed walk drives from n's incoming adjacency, never scanning the
     // graph as `parent`; the answers match the forced-scan path exactly,
     // and no store scan runs.
@@ -4658,7 +4674,7 @@ fn a_bound_end_hop_drives_from_adjacency_not_a_scan() {
     for i in 0..600i64 {
         run_params(
             &g,
-            "MATCH (p:Doc {pid: $pid}) CREATE (p)-[:HAS_ELEMENT]->(:Leaf {i: $i})",
+            "MATCH (p:Doc {pid: $pid}) CREATE (p)-[:WHISTLES_TO]->(:Leaf {i: $i})",
             [
                 ("pid".to_string(), Value::Int(i / 100)),
                 ("i".to_string(), Value::Int(i)),
@@ -4687,9 +4703,9 @@ fn a_bound_end_hop_drives_from_adjacency_not_a_scan() {
         }
     };
     let queries = [
-        "MATCH (n) WHERE elementId(n) = $eid OPTIONAL MATCH (parent:Doc)-[:HAS_ELEMENT]->(n) RETURN parent.pid AS pid",
-        "MATCH (n) WHERE elementId(n) = $eid MATCH (parent)-[:HAS_ELEMENT]->(n) RETURN parent.pid AS pid",
-        "MATCH (n) WHERE elementId(n) = $eid MATCH (parent)-[r:HAS_ELEMENT]->(n) RETURN type(r) AS t",
+        "MATCH (n) WHERE elementId(n) = $eid OPTIONAL MATCH (parent:Doc)-[:WHISTLES_TO]->(n) RETURN parent.pid AS pid",
+        "MATCH (n) WHERE elementId(n) = $eid MATCH (parent)-[:WHISTLES_TO]->(n) RETURN parent.pid AS pid",
+        "MATCH (n) WHERE elementId(n) = $eid MATCH (parent)-[r:WHISTLES_TO]->(n) RETURN type(r) AS t",
     ];
     for q in queries {
         let params: BTreeMap<String, Value> = [("eid".to_string(), Value::Str(eid(250)))]
@@ -4709,7 +4725,7 @@ fn a_bound_end_hop_drives_from_adjacency_not_a_scan() {
     let (r, t) = engram_observe::with_trace(|| {
         run_params(
             &g,
-            "MATCH (n) WHERE elementId(n) = $eid OPTIONAL MATCH (parent:Doc)-[:HAS_ELEMENT]->(n) RETURN parent.pid AS pid",
+            "MATCH (n) WHERE elementId(n) = $eid OPTIONAL MATCH (parent:Doc)-[:WHISTLES_TO]->(n) RETURN parent.pid AS pid",
             [("eid".to_string(), Value::Str(eid(250)))]
                 .into_iter()
                 .collect(),
@@ -4731,7 +4747,7 @@ fn a_bound_end_hop_drives_from_adjacency_not_a_scan() {
     };
     let r = run_params(
         &g,
-        "MATCH (n) WHERE elementId(n) = $eid OPTIONAL MATCH (parent:Doc)-[:HAS_ELEMENT]->(n) RETURN parent.pid AS pid",
+        "MATCH (n) WHERE elementId(n) = $eid OPTIONAL MATCH (parent:Doc)-[:WHISTLES_TO]->(n) RETURN parent.pid AS pid",
         [("eid".to_string(), Value::Str(oeid))]
             .into_iter()
             .collect(),
@@ -5122,7 +5138,7 @@ fn a_bound_end_multi_hop_pattern_drives_from_the_bound_node() {
 fn a_limitless_projection_stops_at_the_limit() {
     // `MATCH (n:L) RETURN n LIMIT k` with no ORDER BY and no DISTINCT is
     // satisfied by ANY k rows, so the scan stops at k instead of building a
-    // row per member. `MATCH (n:Bio) RETURN n LIMIT 100` built a row for
+    // row per member. `MATCH (n:Chestnut) RETURN n LIMIT 100` built a row for
     // every Bio (110 ms) to keep 100. The answer equals the general path,
     // the stop fires only without ORDER BY / DISTINCT, and SKIP is included.
     let g = graph();
@@ -5301,7 +5317,7 @@ fn a_columnar_projection_seeks_the_property_index() {
 fn a_property_in_list_seeks_the_index() {
     // `WHERE prop IN [a, b]` seeks the derived index over each value and
     // unions the ids - the same win as `=` for a selective list. `WHERE
-    // status IN ['running','paused']` matched 1 of ~100k executions yet
+    // status IN ['running','paused']` matched 1 of ~100k brambles yet
     // Engram scanned them all (100 ms). Proven on all three paths against
     // the forced scan, with the cross-label and rare-value guards.
     let g = graph();

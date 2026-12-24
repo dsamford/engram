@@ -1,164 +1,155 @@
 # Engram
 
-A property-graph database in Rust, speaking openCypher over the Bolt protocol.
+A property-graph database written in Rust. You query it in openCypher, over the Bolt protocol with standard Neo4j
+drivers, or from inside your own program through a Rust crate or a C ABI.
 
-> **Pre-release.** There is no authentication and no TLS. Do not expose this to
-> a network you do not control. See [SECURITY.md](SECURITY.md) and
-> [Known limits](#known-limits) — the latter is a list of absences, written to
-> be read before you rely on anything.
+> **Pre-release.** No outside security test has been run, no release is signed yet, there is no replication or failover,
+> and one tenant's memory is only partly kept apart from another's. Do not expose a server to a network you do not
+> control. Read [SECURITY.md](SECURITY.md) and [Known limits](docs/book/src/known-limits.md) first.
 
-## What it is
+## What it does
 
-A single-process graph engine with its own Cypher parser and planner, MVCC
-storage over a write-ahead log, paged segments that read block-by-block so a
-graph can exceed RAM, vector indexes, and a Bolt listener that stock Neo4j
-drivers connect to. It offers Bolt 6.0 and 5.0–5.8, in that order of
-preference, through the Manifest v1 handshake.
-
-| | |
+| area | what you get |
 |---|---|
-| **openCypher conformance** | **3,769 of 3,773** evaluated TCK scenarios (99.9%), CI-ratcheted |
-| **`unsafe` code** | none — the workspace lint denies it outright, and the engine crates forbid it at the crate root |
-| **Third-party crates** | every one permissively licensed, no copyleft anywhere — `cargo xtask c-deps` prints the count and what it inspected |
-| **Reproducibility** | two processes, one seed, one identical trace digest — enforced as a gate |
+| Query language | openCypher. **3,769 of 3,773** evaluated TCK scenarios pass, and CI fails if the number drops |
+| Protocol | Bolt 6.0 and 5.0 to 5.8 |
+| Storage | multi-version, with a write-ahead log synced before every acknowledgement, and graphs larger than memory |
+| Search | range, full-text, trigram, vector and sparse indexes, and hybrid search |
+| Algorithms | PageRank, components, shortest paths, communities, centrality |
+| Security | accounts, client certificates, OpenID Connect, roles, TLS, rate limits, an audit trail |
+| Encryption | data files encrypted by default, and chosen properties under keys of their own |
+| Operations | online backup, point-in-time restore, Prometheus metrics, Parquet and Arrow files |
 
-The conformance number is the honest headline. It is measured by running the
-vendored openCypher TCK and ratcheted in CI so it cannot quietly fall below its
-floor. Of the four failures, three expect a bare pattern used as a value — in a
-`RETURN` or `WITH` projection, or on the right-hand side of a `SET` — to be
-refused as a syntax error, and Engram accepts the query; the fourth is a
-time-zone-database expectation where this engine is arguably the more correct of
-the two.
+It runs as one process that owns one data directory.
 
-## Design
+## Quick start
 
-Three decisions are load-bearing, and each is enforced by a gate rather than by
-convention — because a rule nothing checks is a preference.
-
-| | decision | enforced by |
-|---|---|---|
-| **D1** | time, randomness, task-spawning and I/O arrive through a `Runtime` trait | `clippy.toml` denies `Instant::now`, `thread::spawn`, `HashMap`, … |
-| **D2** | single-threaded per shard; concurrency is cooperative tasks, and one statement runs on one thread by default | a shared-pool-plus-locks design is not simulable — no seed can name an OS scheduler's interleaving |
-| **D3** | every subsystem declares its crash points, `sometimes!` events and counters | `cargo xtask d3`, plus a simulation sweep that fails when a declared state is never reached |
-
-D1 is what makes the simulation lane real: with the clock and the scheduler
-injected, a seed reproduces a run exactly, so a failure is a repro rather than a
-story about a bad afternoon.
-
-"By default" in D2 is the whole of the qualifier. Morsel-parallel execution
-exists and is opt-in: setting `ENGRAM_QUERY_PARALLELISM` installs a thread pool
-in `engram-server`, which is the only production implementor of the engine's
-scoped-execution seam. The engine crates still never spawn, so the simulation
-lane still sees one thread.
-
-## Layout
-
-```
-crates/engram-observe    the assertion vocabulary, counters, the determinism trace
-crates/engram-runtime    the Runtime trait, a real simulated executor, a Tokio one
-crates/engram-key        key encoding: realm / namespace / kind / partition
-crates/engram-store      records, MVCC, entity write locks, native CAS
-crates/engram-log        the write-ahead log and its BLAKE3 hash chain
-crates/engram-proc       the procedure catalogue — one sorted table, read by cypher and graph
-crates/engram-cypher     lexer, parser, expression evaluation, temporal types
-crates/engram-graph      the graph model, planner, interpreter, columnar pipeline
-crates/engram-bolt       the sans-io Bolt protocol machine — 6.0 and 5.0–5.8
-crates/engram-server     the TCP adapter — the one place threads and sockets live
-crates/engram-sim        deterministic simulation: seeds, crashes, invariants
-crates/engram-tck        the openCypher TCK harness (not published)
-crates/engram-bench      benchmark and loader binaries (not published)
-xtask                    the durable gates
-```
-
-Four more crates are compiled, tested and simulated and are **not on the
-serving path**: `engram-exec` (a bitmap operator seam), `engram-crypto`,
-`engram-objstore` and `engram-blob`. None of them is named by `engram-cypher`,
-`engram-graph`, `engram-bolt` or `engram-server`, in a manifest or in a source
-file. Do not read their presence as a shipped feature.
-
-## Running it
+You need Rust (through `rustup`) and a C compiler.
 
 ```sh
 cargo build --release -p engram-server
-./target/release/engram-server 127.0.0.1:7687 --data-dir ./data
+mkdir secrets
+./target/release/engram-server --hash-password > secrets/ada.phc   # type a password, press Enter
 ```
 
-Without `--data-dir` the store is in-memory and a restart loses everything; the
-server says so loudly at startup. With it, every acknowledged write is `fsync`ed
-before the acknowledgement and a restart replays the log.
+In Windows PowerShell, use `| Out-File -Encoding ascii secrets/ada.phc` in place of `> secrets/ada.phc`.
 
-`--help` lists the flags.
+A server refuses every login until its configuration names an account. Save this as `engram.toml`:
 
-## The gates
+```toml
+[[auth.local]]
+subject  = "ada"
+verifier = "file:secrets/ada.phc"
+realms   = [1]
+roles    = ["app"]
+
+[[auth.role]]
+name = "app"
+
+[[auth.grant]]
+role     = "app"
+action   = "read"
+resource = "realm:1"
+
+[[auth.grant]]
+role     = "app"
+action   = "write"
+resource = "realm:1"
+```
 
 ```sh
-cargo xtask all           # d3, c-deps, msrv, determinism, hygiene, docs
-cargo xtask docs          # no orphan pages, no dead intra-book links, and the
-                          # CLI reference names exactly the flags the CLI parses
-cargo xtask scrub <dir>   # no forbidden token survives in a staged tree
-cargo xtask public-tree <dir>   # assemble a publishable tree by copy-allowlist
+./target/release/engram-server 127.0.0.1:7687 --data-dir ./data --config engram.toml
 ```
 
-Every gate prints what it *scanned*, not just what it found. A gate that walked
-zero files reports "no findings" in exactly the same words as one that walked
-all of them, and this repository has shipped an audit that skipped the very
-site it appeared to clear.
+Connect any Bolt driver to `bolt://127.0.0.1:7687` as `ada`:
 
-## Measurements
+```cypher
+CREATE (:Person {name: 'Ada'})-[:KNOWS]->(:Person {name: 'Charles'})
+```
 
-Performance claims are in the book's
-[Measurements](docs/book/src/measurements/index.md) part, with the rules every
-run is held to and the method behind each number. The current standing compares
-Engram with Neo4j 5.26.31 Community and PostgreSQL 17.11 on workloads derived
-from the LDBC benchmarks — LSQB and SNB Interactive and BI at SF3 and SF10,
-FinBench at SF1 and SF10 — plus the LDBC Graphalytics kernels and a concurrent
-stress test, each engine alone in the same 40-CPU container on one 48-core
-server, with identical answers asserted per query before any time is compared.
-These are not official LDBC results.
+Without `--data-dir`, everything is in memory and a restart loses it. The new `data.keys` directory holds the keys to
+`data`, so back up both. [Getting started](docs/book/src/intro/getting-started.md) explains each step.
 
-The benchmark harness, its statement catalogue and the checked-in regression
-baselines (`measurements/baselines/`) ship with the source; the rest of
-`measurements/` and the corpora stay in the development tree, for the reason
-`xtask/src/public_tree.rs` gives. No ratio is quoted here, because a number in
-this file is a copy no gate checks.
+## Embedding it
+
+```rust
+use engram::{Database, Options};
+
+let db = Database::open(Options::durable("./data"))?;
+let mut session = db.session()?;
+session.run("CREATE (:Person {name: $name})", [("name", "Ada")])?;
+for row in session.run("MATCH (p:Person) RETURN p.name", ())? {
+    println!("{}", row?.str(0).unwrap_or("?"));
+}
+db.close()?;
+```
+
+A session in your process runs the same code as a Bolt connection. A C program uses `engram.h`. The crates are not on
+crates.io yet, so use a path or git dependency. See [Embedding](docs/book/src/embedding/overview.md).
+
+## Documentation
+
+The book is in [`docs/book/src`](docs/book/src/introduction.md).
+
+| you want to | read |
+|---|---|
+| Decide whether it suits you | [What Engram is](docs/book/src/intro/what-engram-is.md), [Known limits](docs/book/src/known-limits.md) |
+| Write queries | [Cypher support](docs/book/src/using/cypher-support.md), [Schema](docs/book/src/using/schema.md) |
+| Run a server | [Operations](docs/book/src/using/operations.md), [Configuration](docs/book/src/reference/configuration.md), [CLI](docs/book/src/reference/cli.md) |
+| Review its security | [Security posture](docs/book/src/using/security.md), [Encryption](docs/book/src/using/encryption.md) |
+| Understand the design | [Architecture](docs/book/src/architecture/overview.md) |
+| Work on the code, as a person or an agent | [Contributing](docs/book/src/development/contributing.md), [For agents](docs/book/src/intro/for-agents.md) |
 
 ## Known limits
 
-Stated as absences, because a list of features implies the rest exist.
+The ones to know first:
 
-- **No authentication.** Credentials are accepted and not verified.
-- **No TLS.** Traffic is plaintext.
-- **No clustering, no replication, no failover.** One process, one shard.
-- **No backup or point-in-time restore tooling.** The WAL and segments are the
-  durable artifacts; there is no supported procedure around them yet.
-- **No audit log.** Authentication attempts, session lifecycle, DDL and
-  authorization denials are not recorded.
-- **Cypher gaps.** `=~` evaluates, over a
-  finite automaton — the constructs that force a backtracker (backreferences,
-  lookaround, atomic groups, possessive quantifiers) are refused by name rather
-  than reinterpreted. Full-text scoring is BM25 for indexes created from now on
-  and term frequency for every index created before, because the scoring is
-  stamped into the index's catalogue row when it is created; there is no
-  stemming, no stopwords, no phrase or proximity queries and no fuzzy matching.
-  Vector index `OPTIONS` are parsed and uninterpreted — the dimension is
-  inferred from the data and the metric is cosine.
-- **Not a Neo4j drop-in yet**, despite the wire compatibility. The driver
-  compatibility matrix is open, not closed.
+- There is one process, with no clustering, replication or failover.
+- Not every Neo4j feature exists. Some Cypher is refused, and not every driver has been tried.
+- A default install keeps its unlock key on the data's disk, so a stolen disk is readable. Configure `[keys]`;
+  `profile = "production"` requires it.
+- An encrypted column can be searched only by equality.
+- A result is built whole in memory before it is sent.
+- The library cannot cancel a running statement or stream a result.
 
-The whole list, with the reasoning behind each absence, is the book's
-[Known limits](docs/book/src/known-limits.md). What is above is a subset of that
-page and is meant to stay one: the two drifted apart once already, on BM25 and
-on `=~`, and nothing checks them against each other.
+[Known limits](docs/book/src/known-limits.md) has the whole list.
+
+## Repository layout
+
+| path | what is there |
+|---|---|
+| `crates/engram-server` | the server program |
+| `crates/engram`, `crates/engram-capi` | the Rust library and the C ABI |
+| `crates/engram-cypher`, `crates/engram-graph` | the language, and the graph engine |
+| `crates/engram-store`, `crates/engram-log`, `crates/engram-key` | storage, the log, and key encoding |
+| `crates/engram-bolt`, `crates/engram-proc` | the protocol, and the procedure catalogue |
+| `crates/engram-authz`, `-audit`, `-crypto`, `-keystore`, `-bao`, `-oidc` | security |
+| `crates/engram-observe`, `-runtime`, `-sim`, `-tck`, `-bench`, `-test-tls` | counters, the runtime seam, simulation, conformance, benchmarks, test support |
+| `crates/engram-exec`, `-objstore`, `-blob` | built and tested, and **not used by the server or library** |
+| `xtask` | the gates |
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo xtask all           # every gate
+```
+
+The engine takes its time, randomness and scheduling from its host and never starts a thread, so a seed reproduces a
+simulated run exactly. The gates check this and other rules. `unsafe` is confined to the C ABI and six platform files.
+See [The gates](docs/book/src/development/gates.md).
+
+## Measurements
+
+The current comparison runs Engram beside Neo4j 5.26.31 Community and PostgreSQL 17.11 on workloads derived from the
+LDBC benchmarks, each alone in the same 40-CPU container, and checks that the answers agree before it compares times.
+[Measurements](docs/book/src/measurements/index.md) has the results and the method. These are not official LDBC results.
 
 ## Licence
 
-MIT. See `LICENSE`.
+MIT. See [LICENSE](LICENSE). [NOTICE](NOTICE) has the attributions to ship with a binary. The openCypher TCK under
+`crates/engram-tck/` is Apache-2.0, copyright Neo4j Sweden AB.
 
-Third-party attributions that travel with a binary are in [NOTICE](NOTICE).
-
-The openCypher TCK vendored under `crates/engram-tck/` is Apache-2.0, copyright
-Neo4j Sweden AB, and is redistributed under its own terms; that crate is not
-published. Neo4j and Cypher are trademarks of Neo4j, Inc.; this project is not
-affiliated with, endorsed by, or derived from Neo4j. See
-[TRADEMARKS.md](TRADEMARKS.md), which also records what this project has *not*
-cleared for its own name.
+Neo4j and Cypher are trademarks of Neo4j, Inc. This project is not affiliated with, endorsed by, or derived from Neo4j.
+See [TRADEMARKS.md](TRADEMARKS.md).

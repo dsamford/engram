@@ -2,7 +2,7 @@
 //! Fix 96: a fixed hop completing under one pattern label with a lean
 //! demand skips a peer outside the label BEFORE its stack frame — the
 //! story match's reverse MENTIONS hop from an entity reached 901 peers of
-//! which 718 were emails under a `(a:NewsArticle)` end, about 3 µs each on
+//! which 718 were emails under a `(a:Basin)` end, about 3 µs each on
 //! the mirror (2.65 ms for a bare count) for frames the label test threw
 //! away one by one.
 //!
@@ -64,30 +64,30 @@ fn corpus() -> Graph {
     let mut stories = Vec::new();
     for s in 0..3i64 {
         let mut m = BTreeMap::new();
-        m.insert("storyId".to_string(), Value::Str(format!("story-{s}")));
-        stories.push(g.create_node(&["NewsStory".into()], &m).expect("story"));
+        m.insert("chestnutBark".to_string(), Value::Str(format!("story-{s}")));
+        stories.push(g.create_node(&["Brook".into()], &m).expect("story"));
     }
     for i in 0..400i64 {
         let mut m = BTreeMap::new();
         m.insert("nodeType".to_string(), Value::Str("email".into()));
         m.insert("subject".to_string(), Value::Str(format!("mail {i}")));
-        let e = g.create_node(&["UserDataNode".into()], &m).expect("email");
-        g.create_rel(e, "MENTIONS", ents[(i % 20) as usize], &BTreeMap::new())
+        let e = g.create_node(&["Alder".into()], &m).expect("email");
+        g.create_rel(e, "DRIFTS_TO", ents[(i % 20) as usize], &BTreeMap::new())
             .expect("m");
     }
     for i in 0..100i64 {
         let mut m = BTreeMap::new();
-        m.insert("articleId".to_string(), Value::Str(format!("art-{i}")));
+        m.insert("cedarWhorl".to_string(), Value::Str(format!("art-{i}")));
         m.insert(
-            "classifiedAt".to_string(),
+            "chestnutSpan".to_string(),
             Value::Str("2026-09-01T00:00:00Z".into()),
         );
-        let a = g.create_node(&["NewsArticle".into()], &m).expect("article");
-        g.create_rel(a, "MENTIONS", ents[(i % 20) as usize], &BTreeMap::new())
+        let a = g.create_node(&["Basin".into()], &m).expect("article");
+        g.create_rel(a, "DRIFTS_TO", ents[(i % 20) as usize], &BTreeMap::new())
             .expect("m");
         g.create_rel(
             a,
-            "PART_OF_STORY",
+            "HIBERNATES_IN",
             stories[(i % 3) as usize],
             &BTreeMap::new(),
         )
@@ -103,18 +103,22 @@ fn a_non_member_peers_are_skipped_before_their_frame() {
     let g = corpus();
     let (got, c) = traced(
         &g,
-        "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle) RETURN count(*) AS n",
+        "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin) RETURN count(*) AS n",
     );
     assert_eq!(got, vec![vec![Value::Int(15)]]);
     assert_eq!(count_of(&c, SKIPPED), 60, "{c:?}");
     assert_eq!(count_of(&c, REJECTED), 0, "{c:?}");
     let (got, c) = traced(
         &g,
-        "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) \
-         WHERE a.classifiedAt IS NOT NULL WITH s, count(DISTINCT entName) AS overlap RETURN s.storyId AS storyId, overlap ORDER BY overlap DESC, storyId LIMIT 1",
+        "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) \
+         WHERE a.chestnutSpan IS NOT NULL WITH s, count(DISTINCT entName) AS overlap RETURN s.chestnutBark AS chestnutBark, overlap ORDER BY overlap DESC, chestnutBark LIMIT 1",
     );
     assert_eq!(got, vec![vec![Value::Str("story-0".into()), Value::Int(3)]]);
-    assert_eq!(count_of(&c, SKIPPED), 60, "{c:?}");
+    // Ledger L-2319: HIBERNATES_IN's hundred relationships are a sparse type,
+    // so the articles that leave one are carried back as the first hop's end
+    // set, and the emails are skipped before their frame as peers outside it.
+    let outside = "interp.expansion skipped a peer outside the resolved end set before its frame";
+    assert_eq!(count_of(&c, SKIPPED) + count_of(&c, outside), 60, "{c:?}");
 }
 
 /// CONTROLS: a var-length hop, an unlabelled end and a whole-node demand
@@ -124,20 +128,20 @@ fn b_a_var_length_hop_an_unlabelled_end_and_a_whole_node_demand_keep_the_frames(
     let g = corpus();
     let (got, c) = traced(
         &g,
-        "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS*1..1]-(a:NewsArticle) RETURN count(*) AS n",
+        "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO*1..1]-(a:Basin) RETURN count(*) AS n",
     );
     assert_eq!(got, vec![vec![Value::Int(15)]]);
     assert_eq!(count_of(&c, SKIPPED), 0, "{c:?}");
     assert!(count_of(&c, REJECTED) >= 60, "{c:?}");
     let (got, c) = traced(
         &g,
-        "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a) RETURN count(*) AS n",
+        "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a) RETURN count(*) AS n",
     );
     assert_eq!(got, vec![vec![Value::Int(75)]]);
     assert_eq!(count_of(&c, SKIPPED), 0, "{c:?}");
     let (got, c) = traced(
         &g,
-        "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle) RETURN a ORDER BY a.articleId",
+        "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin) RETURN a ORDER BY a.cedarWhorl",
     );
     assert_eq!(got.len(), 15);
     assert_eq!(count_of(&c, SKIPPED), 0, "{c:?}");

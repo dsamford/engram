@@ -1,0 +1,55 @@
+[tls]
+certificate     = "/etc/engram/tls/server.pem"
+private_key     = "file:/run/secrets/engram-tls-key"
+client_auth     = "required"
+client_ca       = "/etc/engram/tls/workloads-ca.pem"
+admin_client_ca = "/etc/engram/tls/admins-ca.pem"
+crls            = ["/etc/engram/tls/workloads.crl.pem"]
+min_version     = "1.3"
+
+[[namespace]]
+realm = 1
+namespace = 2
+
+[[namespace]]
+realm = 7
+namespace = 1
+
+[[auth.certificate]]
+spiffe  = "spiffe://prod.example/ns/billing/sa/ingest"
+subject = "billing-ingest"
+realms  = [7]
+roles   = ["writer"]
+
+[[auth.role]]
+name = "reader"
+
+[[auth.grant]]
+role     = "reader"
+action   = "read"
+resource = "realm:7"
+
+[[oidc.issuer]]
+issuer     = "https://auth.example.com"
+audiences  = ["312345678901234567"]
+admin_orgs = ["298765432109876543"]
+
+[limits]
+statements_per_second = 200
+statement_burst = 400
+concurrent_statements = 8
+statement_timeout_seconds = 1800
+
+[[limits.realm]]
+realm = 2
+statement_timeout_seconds = 60
+
+[[audit.export]]
+kind = "jsonl"
+path = "/var/log/engram/audit.jsonl"
+
+[[audit.export]]
+kind = "syslog"
+address = "siem.example:6514"
+tls = true
+ca = "/etc/engram/siem-ca.pem"

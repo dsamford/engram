@@ -1,0 +1,169 @@
+# The logon invariants (remediation plan V2 and V3, ledger L-818, L-836 and
+# L-837), under BoltWire's gates: a LOGON authenticates only with its
+# credential, a refused one closes its connection, nothing runs before one
+# succeeds, LOGOFF leaves nothing of the principal, and nothing describing
+# the server is sent before authentication.
+#
+# Each change below was planted by hand when the invariants were built, and
+# each made engram-bolt's `a_fuzzed_logon_never_authenticates_without_the_credential`
+# fail with the invariant it breaks named. The test drives every seed of the
+# logon fuzz target and every way a driver presents its credential through
+# the session in process, and checks what each answer told the peer.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-logon-is-taken-without-its-password"
+gate = "D3"
+what = "the password authenticator no longer compares the password with its account's verifier, so a LOGON naming an account is taken whatever password it gives"
+file = "crates/engram-authz/src/authn.rs"
+old = '''
+        if !Self::verify(&state.account.verifier, password) {
+'''
+new = '''
+        if false && !Self::verify(&state.account.verifier, password) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "hostile"
+fn = "a_fuzzed_logon_never_authenticates_without_the_credential"
+
+[[canary]]
+name = "d3-a-statement-runs-before-logon"
+gate = "D3"
+what = "a RUN or PULL is served while the session waits for its LOGON, and a statement boundary with no principal's policy lets the statement through, so a peer that never authenticated runs statements"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            (State::Ready, MSG_RUN) => self.run(fields, out),
+            (State::Ready, MSG_PULL) => self.pull(fields, out, true),
+'''
+new = '''
+            (State::Ready | State::AwaitingLogon, MSG_RUN) => self.run(fields, out),
+            (State::Ready | State::AwaitingLogon, MSG_PULL) => self.pull(fields, out, true),
+'''
+
+[[canary.edit]]
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let Some(policy) = self.auth.policy.as_ref() else {
+            self.fail(out, "Neo.ClientError.Security.Unauthorized", "the session is not authenticated")?;
+            return Ok(false);
+        };
+'''
+new = '''
+        let Some(policy) = self.auth.policy.as_ref() else {
+            return Ok(true);
+        };
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "hostile"
+fn = "a_fuzzed_logon_never_authenticates_without_the_credential"
+
+[[canary]]
+name = "d3-a-refused-logon-leaves-its-connection-open"
+gate = "D3"
+what = "a refused LOGON leaves its connection open instead of closing it, so a peer goes on guessing on a connection the throttle has already charged, and its next message is answered"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        // Nothing was established; the driver reconnects, through the
+        // throttle, rather than retrying on a connection that failed.
+        self.state = State::Closed;
+        Ok(())
+'''
+new = '''
+        // Nothing was established; the driver reconnects, through the
+        // throttle, rather than retrying on a connection that failed.
+        Ok(())
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "hostile"
+fn = "a_fuzzed_logon_never_authenticates_without_the_credential"
+expect = "a FAILURE before authentication left the connection open"
+
+[[canary]]
+name = "d3-a-logon-nothing-could-verify-leaves-its-connection-open"
+gate = "D3"
+what = "a LOGON no thread was free to verify is answered with a FAILURE that leaves its connection open, rather than refused and closed as every other refused LOGON is"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                self.retry_after_ms = Some(crate::session::AUTHENTICATION_RETRY_AFTER_MS);
+                self.refuse_logon(
+                    out,
+                    crate::session::AUTHENTICATION_AT_CAPACITY,
+                    "the server cannot verify a credential now; retry",
+'''
+new = '''
+                self.retry_after_ms = Some(crate::session::AUTHENTICATION_RETRY_AFTER_MS);
+                self.fail(
+                    out,
+                    crate::session::AUTHENTICATION_AT_CAPACITY,
+                    "the server cannot verify a credential now; retry",
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "hostile"
+fn = "a_fuzzed_logon_never_authenticates_without_the_credential"
+expect = "a FAILURE before authentication left the connection open"
+
+[[canary]]
+name = "d3-logoff-keeps-the-previous-principals-policy"
+gate = "D3"
+what = "LOGOFF ends the principal but keeps its compiled policy, so the connection runs the next statement under the previous principal's grants with nobody logged on"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                self.auth.principal = None;
+                self.auth.policy = None;
+                self.auth.bound = false;
+                self.auth.acts_in = None;
+                // And so does the graph it bound (remediation plan L4): the
+'''
+new = '''
+                self.auth.principal = None;
+                self.auth.bound = false;
+                self.auth.acts_in = None;
+                // And so does the graph it bound (remediation plan L4): the
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "hostile"
+fn = "a_fuzzed_logon_never_authenticates_without_the_credential"
+
+# The build's identity is sent only after LOGON succeeds. A build given no
+# identity (ENGRAM_BUILD_ID unset, as the canary runs) sends none anywhere,
+# so the change below sends one under authentication whatever the build was
+# given: what a build given an identity would tell a peer nobody has
+# identified if HELLO carried it.
+[[canary]]
+name = "d3-an-authenticating-hello-tells-the-build-identity"
+gate = "D3"
+what = "HELLO under authentication carries the build's identity, so a peer nobody has identified is told which build the server runs"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        meta.insert("server".to_string(), Value::Str(agent));
+'''
+new = '''
+        meta.insert("server".to_string(), Value::Str(agent));
+        meta.insert(
+            crate::serving::BUILD_KEY.to_string(),
+            Value::Str(crate::serving::BUILD_ID.unwrap_or("a build").into()),
+        );
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "hostile"
+fn = "a_fuzzed_logon_never_authenticates_without_the_credential"
+expect = "HELLO told an unauthenticated peer"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "nothing_describing_the_server_is_sent_before_authentication"
+expect = "HELLO told an unauthenticated peer"

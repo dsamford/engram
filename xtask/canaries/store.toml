@@ -1,0 +1,532 @@
+# The gates of engram-store's `Store` and `Replication` subsystems, beside
+# G6's (g6-integrity.toml) and the key view's misroute (new2-misroute.toml).
+# A persisted index served to another graph, and a key opened outside the
+# statement's view, are G3's: what one tenant observes is independent of
+# another's data. The rest are the store's own, D3: a value that does not
+# open fails its statement, no plaintext reaches a sealed store's files, a
+# sealed value is never answered from ciphertext, a shredded realm reads as
+# absent, a row survives the column round trip, a later write shadows a
+# block row, a protected KIND takes no plaintext, cas reads the current value
+# under its lock and one contender wins, a seal and a compaction change where
+# data lives and never what a reader sees, and a replica never skips a hole,
+# verifies the chain at apply and a restore is verified apart from the
+# restorer.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g3-a-persisted-index-is-found-by-its-token-alone"
+gate = "G3"
+what = "a persisted property index is looked up by its property token alone, so after a restart one tenant is served the index another tenant persisted under the same token number for a different property"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        self.inner
+            .persisted_indexes
+            .load()
+            .get(&(realm, ns, token, PARTITION_WIDE))
+            .map(|(idx, set, _)| (Arc::clone(idx), self.carried_index_set(realm, ns, *set)))
+'''
+new = '''
+        self.inner
+            .persisted_indexes
+            .load()
+            .iter()
+            .find(|((_, _, t, scope), _)| *t == token && *scope == PARTITION_WIDE)
+            .map(|(_, (idx, set, _))| (Arc::clone(idx), self.carried_index_set(realm, ns, *set)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_tenants_on_one_store_answer_exactly_as_each_does_alone"
+fn = "two_realms_on_one_store_answer_exactly_as_each_does_alone"
+
+[[canary]]
+name = "g3-a-key-is-opened-outside-the-key-view"
+gate = "G3"
+what = "a value's key is fetched from the ring whatever the statement's key view names, so a statement opens a value of a namespace its view does not name"
+file = "crates/engram-store/src/key_view.rs"
+old = '''
+        Some(view) => Ok(view.key_for(ring, realm, ns, id)),
+'''
+new = '''
+        Some(_view) => {
+            let _ = (realm, ns);
+            Ok(ring.key(id))
+        }
+'''
+
+[[canary.edit]]
+file = "crates/engram-store/src/key_view.rs"
+old = '''
+            .map(|view| view.with_key_for(ring, realm, ns, id, f.take().expect("taken once")))
+'''
+new = '''
+            .map(|_view| {
+                let _ = (realm, ns);
+                ring.with_key(id, f.take().expect("taken once"))
+            })
+'''
+
+# The rows a statement reads are held to its view at the store's read entry
+# too (g3-the-store-reads-a-prefix-outside-the-key-view), so the opener's own
+# test is the one that sees the key fetched outside the view.
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "at_rest::tests::a_value_outside_the_view_is_refused_before_its_key_is_fetched"
+
+[[canary]]
+name = "d3-a-value-that-does-not-open-reads-as-absent"
+gate = "D3"
+what = "a value that does not open is answered as absent instead of refused through the key view, so its statement succeeds with the value missing"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        Ok(at_rest::Opened::Shredded) => None,
+        Err(e) => key_view::refuse_read(e),
+'''
+new = '''
+        Ok(at_rest::Opened::Shredded) => None,
+        Err(_) => None,
+'''
+
+[[canary.edit]]
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        Ok(None) => None,
+        Err(e) => key_view::refuse_read(e),
+'''
+new = '''
+        Ok(None) => None,
+        Err(_) => None,
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_key_miss_never_waits_under_a_store_lock"
+fn = "a_key_miss_never_waits_under_a_store_lock"
+
+[[canary]]
+name = "d3-a-segment-is-written-in-the-clear"
+gate = "D3"
+what = "a sealed store writes its segments without sealing the values in them, so a tenant's values lie in the clear in the data directory's segment files"
+file = "crates/engram-store/src/sst.rs"
+old = '''
+            (Some(val), Some(ar)) if !v.sealed && !v.at_rest && !val.is_empty() => {
+'''
+new = '''
+            (Some(val), Some(ar)) if !v.sealed && !v.at_rest && val.len() == usize::MAX => {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "encryption_at_rest"
+fn = "no_file_a_sealed_store_writes_holds_a_plaintext_value_and_the_control_does"
+
+[[canary]]
+name = "d3-the-log-is-written-in-the-clear"
+gate = "D3"
+what = "a sealed store logs a value as it was written instead of sealing it into the record, so the write-ahead log holds every tenant's values in the clear"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            (Some(ar), StoredValue::Plain(b)) if !b.is_empty() => {
+'''
+new = '''
+            (Some(ar), StoredValue::Plain(b)) if b.len() == usize::MAX => {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "encryption_at_rest"
+fn = "no_file_a_sealed_store_writes_holds_a_plaintext_value_and_the_control_does"
+
+[[canary]]
+name = "d3-a-sealed-log-replays-with-no-keys"
+gate = "D3"
+what = "a log of sealed values replayed by a store with no keys takes each envelope as the value, so a store opened without its keys answers from ciphertext"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            None => Err(RecoverError::SealedWithoutKeys { seq: e.seq }),
+'''
+new = '''
+            None => Ok(Version {
+                commit_ts: ts,
+                value: Some(value.into()),
+                sealed: false,
+                at_rest: false,
+            }),
+'''
+
+# A paged directory's keyed segment hashes refuse a keyless open before its
+# log is replayed (G6), so the replay is held by a recovery from the log alone.
+[[canary.must_fail]]
+package = "engram-store"
+test = "encryption_at_rest"
+fn = "a_replica_with_no_keys_applies_and_verifies_a_sealed_stream_it_cannot_read"
+
+[[canary]]
+name = "d3-a-shredded-value-reads-as-its-stored-bytes"
+gate = "D3"
+what = "a value whose key was destroyed is answered with the bytes stored for it instead of as absent, so a shredded realm still reads"
+file = "crates/engram-store/src/at_rest.rs"
+old = '''
+            None => Ok(Opened::Shredded),
+        }
+    }
+'''
+new = '''
+            None => Ok(Opened::Plain(envelope.to_vec())),
+        }
+    }
+'''
+
+# That was the variant's one construction outside tests, so it is allowed to
+# be dead, and the change builds under CI's `-D warnings`.
+[[canary.edit]]
+file = "crates/engram-store/src/at_rest.rs"
+old = '''
+    /// The key it was sealed under was destroyed: the value no longer exists.
+    Shredded,
+'''
+new = '''
+    /// The key it was sealed under was destroyed: the value no longer exists.
+    #[allow(dead_code)]
+    Shredded,
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "encryption_at_rest"
+fn = "a_shredded_realm_reads_as_absent_refuses_writes_and_leaves_its_neighbour_untouched"
+expect = "a shredded realm's values opened"
+
+[[canary]]
+name = "d3-a-column-byte-changes-at-reconstruction"
+gate = "D3"
+what = "a block row's record is rebuilt with one byte of its first column flipped, so a read of a compacted row answers bytes that were never written"
+file = "crates/engram-store/src/columnar.rs"
+old = '''
+            out.extend_from_slice(self.columns[j].get(row));
+        }
+        out
+'''
+new = '''
+            out.extend_from_slice(self.columns[j].get(row));
+            if j == 0 {
+                if let Some(b) = out.last_mut() {
+                    *b ^= 1;
+                }
+            }
+        }
+        out
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "columnar"
+fn = "compaction_blocks_the_head_and_reads_are_byte_identical"
+
+[[canary]]
+name = "d3-a-non-canonical-record-is-blocked"
+gate = "D3"
+what = "a record whose bytes are not the canonical encoding is put in a column block anyway, so a read of it after compaction answers the canonical bytes, not the ones written"
+file = "crates/engram-store/src/columnar.rs"
+old = '''
+        if !is_canonical(bytes) {
+'''
+new = '''
+        if !is_canonical(bytes) && bytes.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "columnar"
+fn = "non_canonical_record_bytes_stay_rows_and_read_back_verbatim"
+
+[[canary]]
+name = "d3-a-tail-tombstone-does-not-shadow-a-block-row"
+gate = "D3"
+what = "a point read passes over a tombstone in the tail to the sealed segments below it, so a key deleted after compaction is answered from its block row"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            if let Some(v) = self.inner.tail.visible_at(&key, ts) {
+                let at = v.commit_ts;
+                return v
+'''
+new = '''
+            if let Some(v) = self.inner.tail.visible_at(&key, ts).filter(|v| v.value.is_some()) {
+                let at = v.commit_ts;
+                return v
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "columnar"
+fn = "a_delete_after_compaction_does_not_resurrect_from_the_block"
+expect = "deleted key must stay deleted"
+
+[[canary]]
+name = "d3-a-plaintext-put-to-a-protected-kind-lands"
+gate = "D3"
+what = "the store takes a plaintext value under the first protected KIND, 0x80, so a caller that forgot to seal writes an encrypted property in the clear"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        if prefix.kind.is_protected() && !sealed {
+'''
+new = '''
+        if prefix.kind.is_protected() && !sealed && prefix.kind.byte() != 0x80 {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "store"
+fn = "a_plaintext_put_to_a_protected_KIND_is_refused"
+
+[[canary]]
+name = "d3-an-unknown-protected-kind-takes-plaintext"
+gate = "D3"
+what = "a KIND is protected only when it is one this build knows, so a plaintext put under an unknown KIND of the protected block, 0x9A, lands"
+file = "crates/engram-key/src/kind.rs"
+old = '''
+    pub const fn is_protected(self) -> bool {
+        matches!(self.block(), KindBlock::Protected)
+'''
+new = '''
+    pub const fn is_protected(self) -> bool {
+        matches!(self.block(), KindBlock::Protected) && self.byte() < 0x90
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "store"
+fn = "an_UNKNOWN_protected_block_kind_is_refused_too"
+
+[[canary]]
+name = "d3-cas-reads-before-its-lock"
+gate = "D3"
+what = "cas reads the current value before it takes the entity's lock, so two contenders both read the key absent and both pass their guards"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let guard = self.lock(prefix, body).await;
+        // 2. Current committed, read UNDER the lock. This read is the whole
+        // point: after lock acquisition, no other writer can commit between
+        // this read and our write, so the compare is against reality.
+        let current = self.get(prefix, body);
+'''
+new = '''
+        let current = self.get(prefix, body);
+        let guard = self.lock(prefix, body).await;
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "cas"
+fn = "EXACTLY_ONE_of_eight_contenders_wins_a_create_race"
+
+[[canary]]
+name = "d3-cas-releases-its-lock-before-its-write"
+gate = "D3"
+what = "cas lets the entity's lock go before it writes, so a second contender reads the old value between the first's compare and its write, and one update is lost"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        SuspensionPoint { polled: false }.await;
+
+        let ts = self.put(prefix, body, value)?;
+        counted!("store.cas commits");
+        drop(guard);
+        Ok(ts)
+'''
+new = '''
+        drop(guard);
+        SuspensionPoint { polled: false }.await;
+
+        let ts = self.put(prefix, body, value)?;
+        counted!("store.cas commits");
+        Ok(ts)
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "cas"
+fn = "EXACTLY_ONE_of_eight_contenders_wins_a_create_race"
+
+[[canary]]
+name = "d3-a-contender-takes-a-held-lock"
+gate = "D3"
+what = "a contender arriving at an entity's lock with nobody queued takes it whether or not it is held, so two contenders hold it at once and both win a create race"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        if free && ours {
+'''
+new = '''
+        if (free || this.waiter_id.is_none()) && ours {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "cas"
+fn = "EXACTLY_ONE_of_eight_contenders_wins_a_create_race"
+
+[[canary]]
+name = "d3-a-seal-keeps-only-the-newest-version"
+gate = "D3"
+what = "a seal keeps only each key's newest version, so a reader at an older snapshot no longer sees the past once the tail is sealed"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let (shards, shape) = all.take();
+'''
+new = '''
+        let (mut shards, shape) = all.take();
+        for chain in shards.iter_mut().flat_map(|s| s.values_mut()) {
+            let newest = chain.pop();
+            chain.clear();
+            chain.extend(newest);
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "seal"
+fn = "a_snapshot_read_still_sees_the_past_AFTER_the_flush"
+
+[[canary]]
+name = "d3-a-seal-drops-its-tombstones"
+gate = "D3"
+what = "a seal drops the tombstones it moves into the segment, so a key deleted before the seal is answered from an older segment after it"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let (shards, shape) = all.take();
+'''
+new = '''
+        let (mut shards, shape) = all.take();
+        for chain in shards.iter_mut().flat_map(|s| s.values_mut()) {
+            chain.retain(|v| v.value.is_some());
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "seal"
+fn = "a_tombstone_survives_the_seal"
+
+[[canary]]
+name = "d3-compaction-ignores-the-pins"
+gate = "D3"
+what = "compaction takes its watermark from the clock whatever readers are pinned, so a pinned reader's snapshot is retired from under it"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let watermark = pins.keys().next().copied().unwrap_or_else(|| self.now_ts());
+        let kept = window.map_or(watermark, |floor| watermark.min(floor));
+'''
+new = '''
+        let watermark = pins.keys().next().copied().map(|_| self.now_ts()).unwrap_or_else(|| self.now_ts());
+        let kept = window.map_or(watermark, |floor| watermark.min(floor));
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "compaction"
+fn = "a_PINNED_reader_keeps_its_snapshot_through_compaction"
+
+[[canary]]
+name = "d3-compaction-purges-a-tombstone-above-the-watermark"
+gate = "D3"
+what = "compaction treats a tombstone newer than the watermark as the newest version at or below it, so it purges the tombstone and retires the value a pinned reader below it still reads"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            if v.commit_ts > watermark {
+                kept.push(v);
+'''
+new = '''
+            if v.commit_ts > watermark && v.value.is_some() {
+                kept.push(v);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "compaction"
+fn = "a_tombstone_a_pinned_reader_can_see_PAST_is_kept"
+
+# ─── Replication ──────────────────────────────────────────────────────────────
+
+[[canary]]
+name = "d3-a-replica-skips-a-hole"
+gate = "D3"
+what = "a replica does not refuse an entry past the next it expects, so a stream with a hole in it is applied up to wherever the chain check next stops it, and the hole is named as a fork, not a gap"
+file = "crates/engram-store/src/replica.rs"
+old = '''
+            if e.seq > self.next_seq {
+'''
+new = '''
+            if e.seq > self.next_seq && e.seq == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "replica"
+fn = "a_gap_REFUSES_and_never_skips_the_hole"
+
+[[canary]]
+name = "d3-a-replica-trusts-an-entrys-stored-hash"
+gate = "D3"
+what = "a replica takes an entry's stored hash as its chain hash instead of recomputing it from its own head, so a fork whose hashes were recomputed applies"
+file = "crates/engram-store/src/replica.rs"
+old = '''
+            let expect = CommitLog::chain_hash(&self.head_hash, e.seq, &e.header, &e.payload);
+'''
+new = '''
+            let expect = {
+                let _ = CommitLog::chain_hash(&self.head_hash, e.seq, &e.header, &e.payload);
+                e.hash
+            };
+'''
+
+# A fork of entries the replica already holds is refused by the identity
+# check of what it applied, before the chain check; a tampered entry it has
+# not applied is the one the chain check alone refuses.
+[[canary.must_fail]]
+package = "engram-store"
+test = "replica"
+fn = "a_tampered_entry_refuses_AT_APPLY_with_its_seq"
+
+[[canary]]
+name = "d3-a-restore-is-verified-from-its-source-alone"
+gate = "D3"
+what = "a restore's verification takes the restored store's length and head from the source chain instead of reading them from the restored store, so a restore that dropped an entry reads as faithful"
+file = "crates/engram-store/src/replica.rs"
+old = '''
+    let restored_len = restored.log_len();
+    let restored_head = restored.log_head();
+'''
+new = '''
+    let restored_len = {
+        let _ = restored.log_len();
+        source_len
+    };
+    let restored_head = {
+        let _ = restored.log_head();
+        source_head
+    };
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "replica"
+fn = "a_faithful_restore_verifies_and_every_corruption_is_named"
+
+[[canary]]
+name = "d3-a-replica-batch-resolves-nothing-at-its-start"
+gate = "D3"
+what = "a replica's batch resolves no realm's keys at its start, so a remote key the ring gave up mid-batch is not resident where the apply meets it, and the batch applies the realm's values still sealed, opened only once its key manager answers, instead of opening them from the keys it resolved"
+file = "crates/engram-store/src/replica.rs"
+old = '''
+            crate::realms_named(entries),
+'''
+new = '''
+            crate::realms_named(&entries[..0]),
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_key_miss_never_waits_under_a_store_lock"
+fn = "a_replica_applying_a_stream_never_waits_on_a_remote_key_manager"
+expect = "of realm 1's values sealed, their keys not had"

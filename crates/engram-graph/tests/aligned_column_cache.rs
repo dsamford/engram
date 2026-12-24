@@ -6,8 +6,8 @@
 //! tests each row's own list in place.
 //!
 //! The production shape (2026-09-04, v97 on the pod): `MATCH
-//! (g:GeopoliticalEvent) WHERE g.startAt IS NOT NULL AND $a IN
-//! coalesce(g.affectedCountries, []) RETURN count(g)` — 17.8 ms against
+//! (g:Crag) WHERE g.startAt IS NOT NULL AND $a IN
+//! coalesce(g.cedarBark, []) RETURN count(g)` — 17.8 ms against
 //! Neo4j's 6.9, with 44k lists copied three times per statement (the align,
 //! the column reference, the `coalesce` argument).
 //!

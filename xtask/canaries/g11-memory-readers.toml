@@ -1,0 +1,391 @@
+# Gate G11, platform parity: every check the documentation claims holds on
+# every supported platform, or that platform refuses the configuration by
+# name. Here, the memory ceiling (ledger L-1462): the governor compares it
+# with the memory the platform holds against the process, read on Linux from
+# /proc/self/statm, on Windows through windows-sys and on macOS through libc,
+# so the production profile serves on all three; and a platform with no
+# reader still enforces no ceiling, says so, and is refused under production.
+#
+# The first entry takes the boot's fail-closed probe away, and the test that
+# drives the boot with a reader that reads nothing must fail. The second has
+# Linux read nothing, and the reader's own test and the binary's real ceiling
+# must fail; it is Linux's arm because the scheduled canaries lane runs on
+# Linux, where a change to the Windows or macOS arm would not be compiled.
+# The third has the server ignore what the platform says of the memory the
+# process may use (ledger L-1463), so the default ceiling is the assumed
+# 8 GiB on every platform, and the tests that hold the default and the
+# budgets derived from it to what the host's own tools say must fail.
+#
+# The next hold the two reader files to the unsafe fence: `cargo xtask
+# unsafe-fence` must refuse the keyword in a file of the server it does not
+# list, a foreign block or an export in either reader, and a reader waived in
+# the crate root under another platform's `cfg`. Those are read as text, so
+# they are killed on any host.
+#
+# The next two hold the statement growth report to the same reader (ledger
+# L-1548), which the documentation says it reads on all three platforms: the
+# boot registering none with it must fail the facade's tests that the report
+# reads and fires, on any host; and the report asking the target again, as it
+# did when it read /proc/self/statm itself, must fail them where the target is
+# not Linux.
+#
+# The last three hold the budgets sized from memory to what the
+# documentation says of them on every platform. A ceiling named below the
+# memory the platform reports (the binary's --memory-max-mb, a library's
+# budget_memory_mb) sizes the row, adjacency and statement-cache budgets
+# (ledger L-1550, L-1696, L-1698): the rule ignored, the server's tests of
+# both names and the facade's of the library's must fail; and the boot
+# sizing its statement caches from --memory-max-mb alone, the server's test
+# that reads what a host's boot gave them must fail. And Linux's limit is
+# the smallest on the process's cgroup or any above it (ledger L-1692): read
+# at the mount's root alone, the reader's own test and the benchmark
+# stamp's, which reads by the same rule, must fail. The rules are compiled
+# on every host and the tests name 3 GiB, below which no host the canaries
+# run on goes: the row and statement-cache budgets derived from it differ
+# from the platform's on any host above it, so these are killed on any. The
+# adjacency budget has a floor that every figure of 24 GiB or less derives,
+# so its check tells the two apart only on a larger host, and no entry
+# expects its message alone.
+
+[[canary]]
+name = "g11-a-ceiling-the-process-cannot-read-against-is-started-anyway"
+gate = "G11"
+what = "the governor no longer asks once whether the process's memory can be read, so a ceiling on a platform with no reader is reported as enforced: not said as a weakened default, and not refused under the production profile"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    if read().is_none() {
+        return false;
+    }
+    engram_graph::interp::MEMORY_MAX_MB.store(ceiling / (1024 * 1024), Relaxed);
+'''
+new = '''
+    engram_graph::interp::MEMORY_MAX_MB.store(ceiling / (1024 * 1024), Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_memory_ceiling_queues_instead_of_killing"
+fn = "a_ceiling_the_process_cannot_read_its_memory_for_is_unenforced_said_and_refused_under_production"
+expect = "a ceiling asked for and not enforceable is set as unenforced"
+
+[[canary]]
+name = "g11-linux-reads-none-of-the-processs-memory"
+gate = "G11"
+# The reader is compiled where neither Windows nor macOS is the target: on a
+# Windows host the change is never built and the test passes untouched.
+platform = "linux"
+what = "the reader of the platforms with /proc/self/statm reads nothing, so the governor enforces no ceiling on Linux and the production profile refuses every boot there"
+file = "crates/engram-server/src/process_memory.rs"
+old = '''
+#[cfg(not(any(windows, target_os = "macos")))]
+fn figure() -> Option<usize> {
+    resident_set()
+}
+'''
+new = '''
+#[cfg(not(any(windows, target_os = "macos")))]
+fn figure() -> Option<usize> {
+    resident_set().filter(|_| false)
+}
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "process_memory::tests::the_reader_follows_a_written_buffer_where_the_platform_has_one"
+expect = "each have a reader, and it read nothing"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_memory_ceiling_queues_instead_of_killing"
+fn = "a_ceiling_the_binary_is_given_refuses_a_statement_where_the_platform_has_a_reader"
+expect = "here it read nothing"
+
+[[canary]]
+name = "g11-the-default-ceiling-is-assumed-whatever-the-host-says"
+gate = "G11"
+what = "the server ignores what the platform says of the memory the process may use (a cgroup's limit or MemTotal on Linux, a job object's limit or the physical memory on Windows, hw.memsize on macOS), so with no --memory-max-mb the ceiling, the row budget and the adjacency budget come from an assumed 8 GiB, and a larger host refuses statements above about 7.2 GiB"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    match process_memory::ceiling() {
+'''
+new = '''
+    match process_memory::ceiling().filter(|_| false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_default_memory_ceiling_is_the_hosts"
+fn = "with_no_flag_the_ceiling_is_the_memory_the_host_gives_the_process"
+expect = "the default ceiling is that, not an assumption"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_default_memory_ceiling_is_the_hosts"
+fn = "the_row_and_adjacency_budgets_follow_the_hosts_memory"
+expect = "the row budget is derived from the host's"
+
+# Linux's default ceiling is the cgroup limit or MemTotal, whichever is
+# lower (ledger L-1786).
+[[canary]]
+name = "g11-a-cgroup-limit-above-the-machines-memory-is-the-ceiling"
+gate = "G11"
+what = "on Linux a cgroup memory limit above the machine's MemTotal is taken unchanged as the default ceiling, so the ceiling and every budget sized from it count on memory the machine does not have, and the governor refuses only once the machine is out"
+file = "crates/engram-server/src/process_memory.rs"
+old = '''
+        (Some((Some(limit), source)), Some(total)) if total < limit => Some((total, format!("{MEMTOTAL}, below {source}"))),
+'''
+new = '''
+        (Some((Some(limit), source)), Some(total)) if total < limit.min(0) => Some((total, format!("{MEMTOTAL}, below {source}"))),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "process_memory::tests::linuxs_ceiling_is_the_cgroup_limit_or_memtotal_whichever_is_lower"
+expect = "a cgroup limit above the machine's memory was taken as the ceiling"
+
+[[canary]]
+name = "g11-unsafe-in-a-server-file-the-fence-does-not-list"
+gate = "G11"
+what = "the keyword `unsafe` is written in the server's process_memory.rs, which picks each platform's reader and is not one of the files the fence lets write it"
+file = "crates/engram-server/src/process_memory.rs"
+old = '''
+#[cfg(windows)]
+fn figure() -> Option<usize> {
+    crate::process_memory_windows::private_commit()
+}
+'''
+new = '''
+#[cfg(windows)]
+fn figure() -> Option<usize> {
+    // SAFETY: none; a canary.
+    unsafe { crate::process_memory_windows::private_commit() }
+}
+'''
+
+[[canary.must_fail]]
+xtask = "unsafe-fence"
+expect = "the keyword `unsafe`: it is written only under"
+
+[[canary]]
+name = "g11-a-foreign-block-in-the-windows-memory-reader"
+gate = "G11"
+what = "the Windows memory reader declares a foreign function of its own instead of calling windows-sys's"
+file = "crates/engram-server/src/process_memory_windows.rs"
+old = '''
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+'''
+new = '''
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+unsafe extern "system" {
+    fn GetProcessId(process: isize) -> u32;
+}
+'''
+
+[[canary.must_fail]]
+xtask = "unsafe-fence"
+expect = "a foreign interface is declared only under"
+
+[[canary]]
+name = "g11-an-export-from-the-windows-memory-reader"
+gate = "G11"
+what = "the Windows memory reader exports its function as a symbol"
+file = "crates/engram-server/src/process_memory_windows.rs"
+old = '''
+pub(crate) fn private_commit() -> Option<usize> {
+'''
+new = '''
+#[unsafe(no_mangle)]
+pub(crate) fn private_commit() -> Option<usize> {
+'''
+
+[[canary.must_fail]]
+xtask = "unsafe-fence"
+expect = "the attribute `no_mangle`"
+
+[[canary]]
+name = "g11-a-foreign-block-in-the-macos-memory-reader"
+gate = "G11"
+what = "the macOS memory reader declares a foreign function of its own instead of calling libc's"
+file = "crates/engram-server/src/process_memory_macos.rs"
+old = '''
+#![deny(clippy::undocumented_unsafe_blocks)]
+'''
+new = '''
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+unsafe extern "C" {
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32;
+}
+'''
+
+[[canary.must_fail]]
+xtask = "unsafe-fence"
+expect = "a foreign interface is declared only under"
+
+[[canary]]
+name = "g11-an-export-from-the-macos-memory-reader"
+gate = "G11"
+what = "the macOS memory reader exports its function under a name of its choosing"
+file = "crates/engram-server/src/process_memory_macos.rs"
+old = '''
+pub(crate) fn physical_footprint() -> Option<usize> {
+'''
+new = '''
+#[unsafe(export_name = "engram_physical_footprint")]
+pub(crate) fn physical_footprint() -> Option<usize> {
+'''
+
+[[canary.must_fail]]
+xtask = "unsafe-fence"
+expect = "the attribute `export_name`"
+
+[[canary]]
+name = "g11-the-macos-memory-reader-waived-on-windows"
+gate = "G11"
+what = "the server's root waives the lint for the macOS memory reader under `cfg(windows)`, where it is not compiled, so the waiver is not the one the fence expects"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod process_memory_macos;
+'''
+new = '''
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod process_memory_macos;
+'''
+
+[[canary.must_fail]]
+xtask = "unsafe-fence"
+expect = "the `unsafe_code` lint is waived other than by the server's waivers"
+
+[[canary]]
+name = "g11-the-growth-report-is-given-no-reader"
+gate = "G11"
+what = "the server's boot registers no reader of the process's memory with the statement growth report, so the report reads nothing and names no statement that grew the process, on every platform"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        if cache_index == 0 && memory_ceiling_enforceable() {
+            engram_bolt::set_resident_probe(Box::new(process_memory::bytes));
+        }
+'''
+new = '''
+        if false && cache_index == 0 && memory_ceiling_enforceable() {
+            engram_bolt::set_resident_probe(Box::new(process_memory::bytes));
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "the_resident_set_is_read_around_a_statement_only_when_asked"
+fn = "off_reads_nothing_gated_reads_rarely_and_exact_reads_twice_a_statement"
+expect = "the report is exact and only 0 read(s) were taken"
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_statement_that_grows_the_resident_set_still_names_itself"
+fn = "a_gated_report_names_the_statement_that_grew_and_an_off_one_says_nothing"
+expect = "the control did not fire"
+
+[[canary]]
+name = "g11-the-growth-report-reads-on-linux-alone"
+gate = "G11"
+# Linux keeps reading under this change, so only a host that is not Linux
+# can see the report go quiet: the Windows job's.
+platform = "windows"
+what = "the statement growth report asks the target instead of whether the server registered a reader, so it reads and reports nothing on Windows and macOS, where the server reads the process's memory"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if !on || RESIDENT_PROBE.get().is_none() {
+            return GrowthWatch::Off;
+        }
+'''
+new = '''
+        if !on || RESIDENT_PROBE.get().is_none() || !cfg!(target_os = "linux") {
+            return GrowthWatch::Off;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "the_resident_set_is_read_around_a_statement_only_when_asked"
+fn = "off_reads_nothing_gated_reads_rarely_and_exact_reads_twice_a_statement"
+expect = "the report is exact and only 0 read(s) were taken"
+
+[[canary]]
+name = "g11-a-ceiling-named-below-the-platforms-sizes-no-budget"
+gate = "G11"
+what = "a ceiling named below the memory the platform reports (the binary's --memory-max-mb, a library's budget_memory_mb) no longer sizes the row, adjacency and statement-cache budgets, which stay sized from the platform's figure: under a Windows job enclosing the process's own, one admitted statement can allocate past the limit named before the governor's next sample, and an embedded database cannot lower its budgets at all"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        .filter(|&named| named < may_use)
+'''
+new = '''
+        .filter(|&named| named < may_use && false)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_default_memory_ceiling_is_the_hosts"
+fn = "a_ceiling_named_below_the_hosts_memory_sizes_every_budget_sized_from_memory"
+expect = "the row budget is derived from the ceiling named"
+
+# Carried by both the adjacency check's message and the statement caches':
+# at 24 GiB or less the adjacency budget is its floor either way, its check
+# passes under this change, and the statement caches' fails it.
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_default_memory_ceiling_is_the_hosts"
+fn = "the_memory_named_for_the_budgets_sizes_a_hosts_adjacency_and_statement_cache_budgets"
+expect = "is derived from the memory named"
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_setting_is_set_by_name_or_refused_by_name"
+fn = "a_database_given_the_memory_its_budgets_are_sized_from_derives_its_row_budget_from_it"
+expect = "the row budget is derived from the memory named"
+
+[[canary]]
+name = "g11-the-statement-caches-are-sized-from-the-platforms-figure"
+gate = "G11"
+what = "the boot sizes its workers' statement caches from --memory-max-mb alone, not from the smaller of it and a library's budget_memory_mb, so an embedded database that names the memory its budgets are sized from still gives its statement caches a sixty-fourth of the platform's figure, up to 4 GiB, while its row and adjacency budgets follow the figure named"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    let statement_cache_budget = auto_statement_cache_bytes(budget_memory_named(&cfg));
+'''
+new = '''
+    let statement_cache_budget = auto_statement_cache_bytes(cfg.memory_max_mb);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_default_memory_ceiling_is_the_hosts"
+fn = "the_memory_named_for_the_budgets_sizes_a_hosts_adjacency_and_statement_cache_budgets"
+expect = "gave the workers' statement caches is derived from the memory named"
+
+[[canary]]
+name = "g11-the-cgroup-limit-is-read-at-the-mounts-root-alone"
+gate = "G11"
+what = "the Linux default ceiling reads the cgroup memory limit at the root of its mount alone, not on the process's own cgroup and every one above it, so a systemd unit's MemoryMax=, a slice's limit or a cgroup made under a host's hierarchy is missed, the ceiling falls to MemTotal and the governor refuses too late"
+file = "crates/engram-server/src/process_memory.rs"
+old = '''
+    let mut dir = format!("{point}{below}");
+'''
+new = '''
+    let mut dir = format!("{point}{}", &below[..0]);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "process_memory::tests::a_limit_on_the_processs_cgroup_or_one_above_it_is_read_up_to_the_root_its_mount_shows"
+expect = "the unit's own limit"
+
+[[canary.must_fail]]
+package = "engram-bench"
+lib = true
+fn = "report::tests::the_memory_limit_is_the_smallest_on_the_way_up_from_the_processs_cgroup"
+expect = "the process's own cgroup's limit"

@@ -57,6 +57,8 @@ const IC3_WINDOW: &str = "interp.pipeline ic3 datewindow";
 /// INTEGER — which a DATETIME bound compares null with.
 fn friends() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    // Off by default: a plan of one schema's names (ledger L-2725).
+    g.set_ic2_ordered(true);
     ddl(&g, "UNWIND [0, 1, 2, 3, 9] AS i CREATE (:Person {id: i})");
     ddl(
         &g,
@@ -142,6 +144,10 @@ fn an_index_over_one_label_does_not_answer_another() {
 #[test]
 fn ic3_windows_datetime_messages() {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    // Off by default: a plan of one schema's names (ledger L-2725).
+    g.set_ic3_datewindow(true);
+    // Off by default: the clause's node or list is run ahead (ledger L-2726).
+    g.set_prelude_hands_on_entities(true);
     ddl(&g, "CREATE (:Country {name: 'CX'}), (:Country {name: 'CY'}), (:Country {name: 'CZ'})");
     ddl(
         &g,
@@ -305,6 +311,67 @@ fn a_creators_newest_messages_page_from_the_date_index() {
             assert_eq!(counter(&c, PAGED), 0, "person 1 paged from the index: {c:?}");
         } else {
             assert!(counter(&c, PAGED) > 0, "person {p}, page of {k}, walked: {c:?}");
+        }
+    }
+}
+
+/// A NaN AMONG A CREATOR'S FLOAT DATES (ledger L-2265). The page is read in
+/// the date list's order, which places a NaN by its sign bit: one made by
+/// arithmetic sorts below every number, and the newest page of two answered
+/// Infinity and 3.5 where the sort answers the NaN and Infinity. A creator
+/// whose list holds a NaN is left to the sort; one with floats alone, both
+/// zeroes and both infinities among them, still pages from the index.
+#[test]
+fn a_creator_with_a_nan_date_is_paged_by_the_sort() {
+    const PAGED: &str = "interp.stage paged a creator's newest messages from the date index";
+    const DECLINED: &str = "interp.creator date page declined: a NaN among its dates";
+    let g = friends();
+    ddl(&g, "CREATE INDEX person_id FOR (p:Person) ON (p.id)");
+    ddl(&g, "UNWIND [6, 7, 8] AS i CREATE (:Person {id: i})");
+    for (person, dated) in [
+        // floats alone
+        (6, "[[601, 1.5], [602, 2.5], [603, -1.0 / 0.0], [604, 0.0], [605, -0.0], [606, 1.0 / 0.0]]"),
+        // a NaN as arithmetic leaves it
+        (7, "[[701, 1.5], [702, 2.5], [703, 0.0 / 0.0], [704, 3.5], [705, 1.0 / 0.0]]"),
+        // a NaN negated
+        (8, "[[801, 1.5], [802, -(0.0 / 0.0)], [803, 0.0], [804, -0.0], [805, -1.0 / 0.0]]"),
+    ] {
+        ddl(
+            &g,
+            &format!(
+                "MATCH (f:Person {{id: {person}}}) UNWIND {dated} AS m \
+                 CREATE (f)<-[:HAS_CREATOR]-(:Message {{id: m[0], creationDate: m[1]}})"
+            ),
+        );
+    }
+    // The date as text: a NaN is not equal to itself.
+    let is2 = |p: i64, k: i64| {
+        format!(
+            "MATCH (:Person {{id: {p}}})<-[:HAS_CREATOR]-(message) \
+             WITH message, message.id AS messageId, message.creationDate AS messageCreationDate \
+             ORDER BY messageCreationDate DESC, messageId ASC LIMIT {k} \
+             RETURN messageId, toString(messageCreationDate) AS written"
+        )
+    };
+    // the full walk, before any index exists
+    let pages = [(6, 2), (6, 4), (6, 6), (7, 2), (7, 5), (8, 2), (8, 5)];
+    let want: Vec<Rows> = pages.iter().map(|&(p, k)| run(&g, &is2(p, k)).0).collect();
+    assert_eq!(
+        format!("{:?}", want[3]),
+        r#"[[Int(703), Str("NaN")], [Int(705), Str("Infinity")]]"#,
+        "the premise: the NaN is the newest of person 7's, as ORDER BY sorts"
+    );
+    // IC2 builds the index
+    let (_, c) = agrees(&g, &ic2("datetime.fromepochmillis(1300000000000 + 30 * 3600000)"));
+    assert!(counter(&c, IC2_MERGE) > 0, "{c:?}");
+    for (&(p, k), want) in pages.iter().zip(&want) {
+        let (got, c) = run(&g, &is2(p, k));
+        assert_eq!(&got, want, "person {p}, page of {k}");
+        if p == 6 {
+            assert!(counter(&c, PAGED) > 0, "person 6, floats alone, page of {k}, walked: {c:?}");
+        } else {
+            assert_eq!(counter(&c, PAGED), 0, "person {p} paged a list that holds a NaN from the index: {c:?}");
+            assert!(counter(&c, DECLINED) > 0, "person {p}, page of {k}: the decline is counted: {c:?}");
         }
     }
 }

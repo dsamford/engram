@@ -5,7 +5,7 @@
 //! of it — where it used to be two single-key probes, the smaller taken (or
 //! both whole match sets intersected, for a count).
 //!
-//! The production `MATCH (n:UserDataNode {userId: $userId, nodeType:
+//! The production `MATCH (n:Alder {userId: $userId, nodeType:
 //! 'contact'}) RETURN count(n)` intersected the user's every node with every
 //! contact in the store to answer 391: 0.6 ms in the engine against Neo4j's
 //! whole 0.7 from its composite.
@@ -25,6 +25,7 @@ const COVERED: &str = "interp.columnar covered count sought a composite";
 const SEEK: &str = "interp.columnar seek probed a declared composite";
 const SEED: &str = "interp.seed probed a declared composite";
 const DERIVED: &str = "graph.composite index derived";
+const CARRIED: &str = "graph.composite index carried its own label's written nodes";
 const RANGE_QUERIES: &str = "index.range queries";
 
 const USERS: i64 = 8;
@@ -70,7 +71,7 @@ fn count_of(c: &BTreeMap<String, u64>, key: &str) -> u64 {
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let ddl =
-        parse_any("CREATE INDEX udn_user_type FOR (n:UserDataNode) ON (n.userId, n.nodeType)")
+        parse_any("CREATE INDEX udn_user_type FOR (n:Alder) ON (n.userId, n.nodeType)")
             .expect("parse ddl");
     run_stmt(&g, &ddl, BTreeMap::new()).expect("index");
     let entity = g
@@ -85,9 +86,9 @@ fn corpus() -> Graph {
         m.insert("userId".to_string(), Value::Str(user(i)));
         m.insert("nodeType".to_string(), Value::Str(node_type(i).into()));
         m.insert("title".to_string(), Value::Str(format!("Title {i}")));
-        let id = g.create_node(&["UserDataNode".into()], &m).expect("node");
+        let id = g.create_node(&["Alder".into()], &m).expect("node");
         if user(i) == "user-3" && node_type(i) == "contact" {
-            g.create_rel(id, "MENTIONS", entity, &BTreeMap::new())
+            g.create_rel(id, "DRIFTS_TO", entity, &BTreeMap::new())
                 .expect("rel");
         }
     }
@@ -101,7 +102,7 @@ fn expected_count(u: &str, t: &str) -> i64 {
 }
 
 const COUNT: &str =
-    "MATCH (n:UserDataNode {userId: $u, nodeType: 'contact'}) RETURN count(n) AS cnt";
+    "MATCH (n:Alder {userId: $u, nodeType: 'contact'}) RETURN count(n) AS cnt";
 
 /// The covered count is ONE probe of the composite (one index range query,
 /// where the per-key path made two), warm from the derived index.
@@ -139,14 +140,14 @@ fn b_a_listing_and_a_hop_seek_the_composite() {
         .collect();
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $u, nodeType: 'contact'}) RETURN n.nodeId AS id ORDER BY id",
+        "MATCH (n:Alder {userId: $u, nodeType: 'contact'}) RETURN n.nodeId AS id ORDER BY id",
         params("user-3"),
     );
     assert_eq!(got, want, "{c:?}");
     assert!(count_of(&c, SEEK) + count_of(&c, SEED) >= 1, "{c:?}");
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $u, nodeType: 'contact'})-[:MENTIONS]->(e:Entity) RETURN count(e) AS n",
+        "MATCH (n:Alder {userId: $u, nodeType: 'contact'})-[:DRIFTS_TO]->(e:Entity) RETURN count(e) AS n",
         params("user-3"),
     );
     assert_eq!(
@@ -158,7 +159,8 @@ fn b_a_listing_and_a_hop_seek_the_composite() {
 }
 
 /// The composite follows a write: a created contact is counted, a deleted
-/// one is not, and each write re-derives the index once.
+/// one is not, and each write is carried into the index once, which is not
+/// derived again (ledger L-2183).
 #[test]
 fn c_the_composite_follows_a_create_and_a_delete() {
     let g = corpus();
@@ -169,16 +171,16 @@ fn c_the_composite_follows_a_create_and_a_delete() {
     m.insert("nodeId".to_string(), Value::Str("n-new".into()));
     m.insert("userId".to_string(), Value::Str("user-3".into()));
     m.insert("nodeType".to_string(), Value::Str("contact".into()));
-    let fresh = g.create_node(&["UserDataNode".into()], &m).expect("node");
+    let fresh = g.create_node(&["Alder".into()], &m).expect("node");
     let (got, c) = traced(&g, COUNT, params("user-3"));
     assert_eq!(got, vec![vec![Value::Int(base + 1)]], "after create: {c:?}");
-    assert_eq!(count_of(&c, DERIVED), 1, "after create: {c:?}");
+    assert_eq!((count_of(&c, DERIVED), count_of(&c, CARRIED)), (0, 1), "after create: {c:?}");
     g.delete_node(fresh, true).expect("delete");
     let (got, c) = traced(&g, COUNT, params("user-3"));
     assert_eq!(got, vec![vec![Value::Int(base)]], "after delete: {c:?}");
-    assert_eq!(count_of(&c, DERIVED), 1, "after delete: {c:?}");
+    assert_eq!((count_of(&c, DERIVED), count_of(&c, CARRIED)), (0, 1), "after delete: {c:?}");
     let (_, c) = traced(&g, COUNT, params("user-3"));
-    assert_eq!(count_of(&c, DERIVED), 0, "settled: {c:?}");
+    assert_eq!((count_of(&c, DERIVED), count_of(&c, CARRIED)), (0, 0), "settled: {c:?}");
 }
 
 /// CONTROLS: a non-string value declines the composite and still answers;
@@ -191,10 +193,10 @@ fn d_non_string_values_and_single_keys_keep_the_per_key_path() {
     m.insert("nodeId".to_string(), Value::Str("n-int".into()));
     m.insert("userId".to_string(), Value::Str("user-3".into()));
     m.insert("nodeType".to_string(), Value::Int(7));
-    g.create_node(&["UserDataNode".into()], &m).expect("node");
+    g.create_node(&["Alder".into()], &m).expect("node");
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $u, nodeType: 7}) RETURN count(n) AS cnt",
+        "MATCH (n:Alder {userId: $u, nodeType: 7}) RETURN count(n) AS cnt",
         params("user-3"),
     );
     assert_eq!(got, vec![vec![Value::Int(1)]], "{c:?}");
@@ -212,7 +214,7 @@ fn d_non_string_values_and_single_keys_keep_the_per_key_path() {
     assert_eq!(count_of(&c, COVERED), 1, "{c:?}");
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $u}) RETURN count(n) AS cnt",
+        "MATCH (n:Alder {userId: $u}) RETURN count(n) AS cnt",
         params("user-3"),
     );
     assert_eq!(got, vec![vec![Value::Int(N / USERS + 1)]], "{c:?}");

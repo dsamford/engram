@@ -1,9 +1,9 @@
 #![allow(non_snake_case)]
 //! Fix 84: the columnar STAGE (a WITH chain over one scanned label, ordered
 //! and paged at its breaker) bound a scope and walked its predicate per
-//! member. The inbox page (`MATCH (n:UserDataNode {nodeType: 'email',
-//! userId: $userId}) WHERE n.classified = true AND (n.abuseStatus IS NULL OR
-//! n.abuseStatus IN ['clean', 'approved']) WITH n ORDER BY n.createdAt DESC
+//! member. The inbox page (`MATCH (n:Alder {nodeType: 'email',
+//! userId: $userId}) WHERE n.classified = true AND (n.cedarFrond IS NULL OR
+//! n.cedarFrond IN ['clean', 'approved']) WITH n ORDER BY n.createdAt DESC
 //! SKIP … LIMIT 1000 …`) evaluated every one of its user's 18k emails per
 //! page — 92k expressions, 154 ms on the mirror against Neo4j's 107. Now a
 //! one-label stage whose predicate reads only value / presence columns is
@@ -76,9 +76,9 @@ fn corpus() -> Graph {
             m.insert("classified".to_string(), Value::Bool(true));
         }
         if i % 10 == 0 {
-            m.insert("abuseStatus".to_string(), Value::Str("quarantined".into()));
+            m.insert("cedarFrond".to_string(), Value::Str("quarantined".into()));
         } else if i % 10 == 1 {
-            m.insert("abuseStatus".to_string(), Value::Str("clean".into()));
+            m.insert("cedarFrond".to_string(), Value::Str("clean".into()));
         }
         m.insert(
             "createdAt".to_string(),
@@ -92,13 +92,13 @@ fn corpus() -> Graph {
         );
         m.insert("score".to_string(), Value::Float((i % 100) as f64 / 100.0));
         m.insert("body".to_string(), Value::Str("b".repeat(200)));
-        g.create_node(&["UserDataNode".into()], &m).expect("email");
+        g.create_node(&["Alder".into()], &m).expect("email");
     }
     g
 }
 
-const PAGE: &str = "MATCH (n:UserDataNode {nodeType: 'email', userId: $userId}) \
-    WHERE n.classified = true AND (n.abuseStatus IS NULL OR n.abuseStatus IN ['clean', 'approved']) \
+const PAGE: &str = "MATCH (n:Alder {nodeType: 'email', userId: $userId}) \
+    WHERE n.classified = true AND (n.cedarFrond IS NULL OR n.cedarFrond IN ['clean', 'approved']) \
     WITH n ORDER BY n.createdAt DESC SKIP toInteger($skip) LIMIT toInteger($pageSize) \
     RETURN n.nodeId AS nodeId";
 
@@ -120,8 +120,8 @@ fn a_the_inbox_pages_predicate_runs_column_at_a_time() {
     // per-member walk would add one per email (6,000).
     let survivors = match general(
         &g,
-        "MATCH (n:UserDataNode {nodeType: 'email', userId: $userId}) \
-         WHERE n.classified = true AND (n.abuseStatus IS NULL OR n.abuseStatus IN ['clean', 'approved']) \
+        "MATCH (n:Alder {nodeType: 'email', userId: $userId}) \
+         WHERE n.classified = true AND (n.cedarFrond IS NULL OR n.cedarFrond IN ['clean', 'approved']) \
          RETURN count(n) AS n",
     )[0][0]
     {
@@ -142,8 +142,8 @@ fn b_an_aggregating_stage_folds_the_survivors_alone() {
     let g = corpus();
     // A WITH chain into an aggregating breaker — the stage's shape (a single
     // aggregating WITH is the pipeline aggregate's).
-    let src = "MATCH (n:UserDataNode {nodeType: 'email'}) \
-        WHERE n.classified = true AND n.abuseStatus IS NULL \
+    let src = "MATCH (n:Alder {nodeType: 'email'}) \
+        WHERE n.classified = true AND n.cedarFrond IS NULL \
         WITH n.userId AS u WITH u, count(*) AS c RETURN u, c ORDER BY u";
     let want = general(&g, src);
     assert!(want.len() >= 5, "fixture: {want:?}");
@@ -161,11 +161,11 @@ fn b_an_aggregating_stage_folds_the_survivors_alone() {
 fn c_a_probing_predicate_and_no_predicate_keep_the_walk() {
     let g = corpus();
     for src in [
-        "MATCH (n:UserDataNode {nodeType: 'email', userId: $userId}) \
-         WHERE n.classified = true AND NOT EXISTS { (n)-[:HAS_ASK]->() } \
+        "MATCH (n:Alder {nodeType: 'email', userId: $userId}) \
+         WHERE n.classified = true AND NOT EXISTS { (n)-[:SPROUTS_FROM]->() } \
          WITH n ORDER BY n.createdAt DESC LIMIT 20 RETURN n.nodeId AS nodeId",
         // No map either: an inline map is a predicate the stage judges.
-        "MATCH (n:UserDataNode) WITH n ORDER BY n.createdAt DESC LIMIT 20 RETURN n.nodeId AS nodeId",
+        "MATCH (n:Alder) WITH n ORDER BY n.createdAt DESC LIMIT 20 RETURN n.nodeId AS nodeId",
     ] {
         let want = general(&g, src);
         assert_eq!(want.len(), 20, "fixture `{src}`");
@@ -180,7 +180,7 @@ fn c_a_probing_predicate_and_no_predicate_keep_the_walk() {
 #[test]
 fn d_a_non_boolean_predicate_errors_as_the_general_path_does() {
     let g = corpus();
-    let src = "MATCH (n:UserDataNode) WHERE n.nodeId \
+    let src = "MATCH (n:Alder) WHERE n.nodeId \
         WITH n ORDER BY n.createdAt DESC LIMIT 20 RETURN n.nodeId AS nodeId";
     let q = parse_statement(src).expect("parse");
     g.set_columnar_scans(false);

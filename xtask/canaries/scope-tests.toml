@@ -1,0 +1,222 @@
+# P-scope-tests: a procedure, an index and SEARCH are held to the session's
+# scope (remediation plan M10, H3-B; ledger L-1148). The hand canaries the
+# package's tests were proved by (lane-b's scratchpad canary.py), one change
+# to an entry: a procedure that reads a property by name, an index it names
+# or the whole graph is refused to a session that may not read what it
+# reads, and an index whose properties the session may not all read is not
+# listed, and is answered as one that does not exist — gate G2.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g2-stats-property-reads-a-denied-property"
+gate = "G2"
+what = "engram.stats.property's refusal of a property the session may not read is ignored, so a session denied a property is answered a sketch of its values"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        crate::access::hold_call(graph, sig, &[&Value::Str(label.clone()), &Value::Str(prop.clone())])?;
+'''
+new = '''
+        let _ = crate::access::hold_call(graph, sig, &[&Value::Str(label.clone()), &Value::Str(prop.clone())]);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_procedure_cannot_read_a_denied_property_by_name"
+fn = "a_procedure_cannot_read_a_denied_property_by_name"
+expect = "CALL engram.stats.property('Person', 'diary')"
+
+[[canary]]
+name = "g2-the-lean-vector-search-is-not-held"
+gate = "G2"
+what = "a vector search that yields no node takes its index's definition without holding it to the scope, so a session denied the indexed property, or a filter column, is answered over that index"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let def = crate::access::hold_call(graph, sig, &[&index])?;
+        let Value::Str(index) = index else {
+            return Err(RunError::Semantic("the index name must be a string".into()));
+        };
+        let hits = if is_vector {
+'''
+new = '''
+        let def = if lean { match &index { Value::Str(n) => graph.index_def(n)?, _ => None } } else { crate::access::hold_call(graph, sig, &[&index])? };
+        let Value::Str(index) = index else {
+            return Err(RunError::Semantic("the index name must be a string".into()));
+        };
+        let hits = if is_vector {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_procedure_cannot_read_a_denied_property_by_name"
+fn = "a_procedure_cannot_read_a_denied_property_by_name"
+expect = "CALL engram.vector.search('faces', 2, [1.0, 1.0]) YIELD id RETURN count(id)"
+
+[[canary]]
+name = "g2-the-fulltext-search-is-not-held"
+gate = "G2"
+what = "a full-text search takes its index's definition without holding it to the scope, so a session denied an indexed property is answered over that index"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let def = crate::access::hold_call(graph, sig, &[&index])?;
+        let Value::Str(index) = index else {
+            return Err(RunError::Semantic("the index name must be a string".into()));
+        };
+        let hits = if is_vector {
+'''
+new = '''
+        let def = if !is_vector { match &index { Value::Str(n) => graph.index_def(n)?, _ => None } } else { crate::access::hold_call(graph, sig, &[&index])? };
+        let Value::Str(index) = index else {
+            return Err(RunError::Semantic("the index name must be a string".into()));
+        };
+        let hits = if is_vector {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_procedure_cannot_read_a_denied_property_by_name"
+fn = "a_procedure_cannot_read_a_denied_property_by_name"
+expect = "CALL engram.fulltext.search('diaries', 'bike')"
+
+[[canary]]
+name = "g2-the-sparse-search-is-not-held"
+gate = "G2"
+what = "engram.sparse.search takes its index's definition without holding it to the scope, so a session denied the indexed property, a filter column, or the label is answered over that index"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let def = crate::access::hold_call(graph, sig, &[&index])?;
+        let Value::Str(index) = index else {
+            return Err(refuse("the index name must be a string".into()));
+        };
+'''
+new = '''
+        let _ = sig;
+        let def = match &index { Value::Str(n) => graph.index_def(n)?, _ => None };
+        let Value::Str(index) = index else {
+            return Err(refuse("the index name must be a string".into()));
+        };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_procedure_cannot_read_a_denied_property_by_name"
+fn = "a_procedure_cannot_read_a_denied_property_by_name"
+expect = "CALL engram.sparse.search('hushed'"
+
+[[canary]]
+name = "g2-the-relationship-vector-query-is-not-held"
+gate = "G2"
+what = "db.index.vector.queryRelationships takes its index's definition without holding it to the scope, so a session denied the indexed property, or one without DECRYPT on it, is answered over that index"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let def = crate::access::hold_call(graph, sig, &[&index])?;
+        if is_rel_vector {
+'''
+new = '''
+        let def = if is_rel_vector { match &index { Value::Str(n) => graph.index_def(n)?, _ => None } } else { crate::access::hold_call(graph, sig, &[&index])? };
+        if is_rel_vector {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_procedure_cannot_read_a_denied_property_by_name"
+fn = "a_procedure_cannot_read_a_denied_property_by_name"
+expect = "CALL db.index.vector.queryRelationships('known_faces'"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_retrieval_structure_holds_no_value_its_column_withholds"
+fn = "a_relationship_index_left_over_an_encrypted_property_is_neither_built_nor_served"
+
+[[canary]]
+name = "g2-a-vector-index-is-seen-without-its-filter-columns"
+gate = "G2"
+what = "whether a session may see a vector index is decided without its filter columns, so SHOW INDEXES lists, and a search answers, an index whose filter column the session is denied"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+        crate::IndexDef::Vector { labels, prop, config } => (
+            config.on_relationships,
+            labels,
+            std::iter::once(prop).chain(&config.filter_props).cloned().collect(),
+'''
+new = '''
+        crate::IndexDef::Vector { labels, prop, config } => (
+            config.on_relationships,
+            labels,
+            std::iter::once(prop).cloned().collect(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "show_indexes_names_nothing_the_session_cannot_see"
+fn = "show_indexes_hides_a_vector_filter_column_and_a_sparse_index_the_session_cannot_see"
+
+[[canary]]
+name = "g2-a-sparse-index-is-seen-without-its-filter-columns"
+gate = "G2"
+what = "whether a session may see a sparse index is decided without its filter columns, so SHOW INDEXES lists an index whose filter column the session is denied"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+        crate::IndexDef::Sparse { label, prop, config } => (
+            false,
+            std::slice::from_ref(label),
+            std::iter::once(prop).chain(&config.filter_props).cloned().collect(),
+'''
+new = '''
+        crate::IndexDef::Sparse { label, prop, .. } => (
+            false,
+            std::slice::from_ref(label),
+            std::iter::once(prop).cloned().collect(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "show_indexes_names_nothing_the_session_cannot_see"
+fn = "show_indexes_hides_a_vector_filter_column_and_a_sparse_index_the_session_cannot_see"
+
+[[canary]]
+name = "g2-search-is-run-under-a-scope-that-hides-rows"
+gate = "G2"
+what = "a SEARCH clause is run for a session that sees only some labels or relationship types, so what its index covers is returned for rows no pattern of the session could bind"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+                if rows {
+                    return Err(self.row_refused("SEARCH, which returns what no pattern bound from what its index covers,"));
+'''
+new = '''
+                if rows && false {
+                    return Err(self.row_refused("SEARCH, which returns what no pattern bound from what its index covers,"));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "authorization_below_the_statement"
+fn = "a_search_clause_is_refused_to_a_session_held_to_a_scope"
+expect = "hiding a label"
+
+[[canary]]
+name = "g2-a-whole-graph-procedure-runs-under-a-property-denial"
+gate = "G2"
+what = "a procedure that may read any property of the graph — the change feed, the exports — is refused only to a session restricted by rows, and runs for one denied a property, which it then reads"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+        if SCOPE.with(|c| c.borrow().is_some()) || (writes && WRITE.with(|c| c.borrow().is_some())) {
+'''
+new = '''
+        if SCOPE.with(|c| c.borrow().as_ref().is_some_and(|s| s.rows_restricted())) || (writes && WRITE.with(|c| c.borrow().is_some())) {
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/access.rs"
+old = '''
+        engram_proc::PropertyReads::WholeGraph if scope.is_some() => {
+'''
+new = '''
+        engram_proc::PropertyReads::WholeGraph if false => {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "every_whole_graph_procedure_is_refused_to_a_row_restricted_or_property_denied_session"
+expect = "was answered"

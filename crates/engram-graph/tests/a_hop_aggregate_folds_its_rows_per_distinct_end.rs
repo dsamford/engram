@@ -4,8 +4,8 @@
 //! by the rows it stands for; and several primitive keys group on a native
 //! key instead of a serialised tuple.
 //!
-//! The production MENTIONS top-30 (`MATCH (n:UserDataNode {userId: $u})-
-//! [:MENTIONS]->(e) RETURN e.name, coalesce(e.type, 'unknown'), count(*) …
+//! The production MENTIONS top-30 (`MATCH (n:Alder {userId: $u})-
+//! [:DRIFTS_TO]->(e) RETURN e.name, coalesce(e.type, 'unknown'), count(*) …
 //! LIMIT 30`) reduces 95k rows over 37k distinct ends: every row cloned its
 //! key string, looked it up among 37k, and — with two keys — built and
 //! serialised a value tuple; 110 ms of the shape's 125 on the hop-listing
@@ -26,7 +26,7 @@ const FOLDED: &str = "interp.pipeline reduce folded its rows per distinct id";
 const MULTIKEY: &str = "interp.pipeline aggregate native multi-key group-by";
 const RUNS: &str = "interp.pipeline aggregate runs";
 
-const HEAD: &str = "MATCH (n:UserDataNode {userId: $u})-[:MENTIONS]->(e)";
+const HEAD: &str = "MATCH (n:Alder {userId: $u})-[:DRIFTS_TO]->(e)";
 const ENDS: i64 = 150;
 const SEEDS: i64 = 300;
 
@@ -74,7 +74,7 @@ fn targets(i: i64) -> [i64; 2] {
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let ddl =
-        parse_any("CREATE INDEX ud_user FOR (n:UserDataNode) ON (n.userId)").expect("parse ddl");
+        parse_any("CREATE INDEX ud_user FOR (n:Alder) ON (n.userId)").expect("parse ddl");
     run_stmt(&g, &ddl, BTreeMap::new()).expect("index");
     let mut ends = Vec::new();
     for e in 0..ENDS {
@@ -91,9 +91,9 @@ fn corpus() -> Graph {
         m.insert("userId".to_string(), Value::Str("user-1".into()));
         m.insert("nodeType".to_string(), Value::Str("email".into()));
         m.insert("nodeId".to_string(), Value::Str(format!("node-{i:04}")));
-        let n = g.create_node(&["UserDataNode".into()], &m).expect("seed");
+        let n = g.create_node(&["Alder".into()], &m).expect("seed");
         for e in targets(i) {
-            g.create_rel(n, "MENTIONS", ends[e as usize], &BTreeMap::new())
+            g.create_rel(n, "DRIFTS_TO", ends[e as usize], &BTreeMap::new())
                 .expect("mentions");
         }
     }
@@ -101,9 +101,9 @@ fn corpus() -> Graph {
     other.insert("userId".to_string(), Value::Str("user-2".into()));
     other.insert("nodeType".to_string(), Value::Str("email".into()));
     let o = g
-        .create_node(&["UserDataNode".into()], &other)
+        .create_node(&["Alder".into()], &other)
         .expect("other");
-    g.create_rel(o, "MENTIONS", ends[0], &BTreeMap::new())
+    g.create_rel(o, "DRIFTS_TO", ends[0], &BTreeMap::new())
         .expect("other mentions");
     g
 }

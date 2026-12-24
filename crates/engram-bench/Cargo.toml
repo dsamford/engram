@@ -11,7 +11,16 @@ publish = false
 description = "The scalability and performance harness: sized runs over every layer, growth-shape checks, a committed JSON baseline."
 
 [dependencies]
-engram-bolt.workspace = true
+# The library: the in-process arm of `libfloor`.
+engram.workspace = true
+# With the switch that withholds bookmarks, which `boltfloor --ab bookmarks`
+# prices the seal against. Fenced to this crate and the simulation by the
+# hygiene gate: no serving build holds it.
+engram-bolt = { workspace = true, features = ["measurement-switches"] }
+# The key ring the sealed read arms seal under (`sealedread`), and the
+# stand-in for a remote key manager one of the Bolt floor's secured arms
+# binds a realm to (`floor`).
+engram-crypto.workspace = true
 engram-cypher.workspace = true
 engram-graph.workspace = true
 engram-key.workspace = true
@@ -19,6 +28,35 @@ engram-log.workspace = true
 engram-observe.workspace = true
 engram-server.workspace = true
 engram-store.workspace = true
+# The Bolt floor's secured arms (`floor`): a local account's verifier
+# (`hash_password`); with the key-manager stand-in above, both pure and the
+# server's own, trusted with nothing but a benchmark's throwaway passwords
+# and keys.
+engram-authz.workspace = true
+# The client side of the TLS session the server's `rustls` serves, for a
+# server this crate is pointed at (`boltfloor --tls`, `tenancy --hold`): the
+# server's own dependency (`ring`, never `aws-lc-rs`), trusted with verifying
+# that server's certificate against the authority it is given.
+rustls.workspace = true
+# The tests' TLS (crates/engram-test-tls), which the servers this crate boots
+# serve: the authority minted per process, so no key is checked in, the
+# server certificate every arm presents, and the clients that verify it,
+# which every TLS session to a server this crate reaches goes through. By
+# path and without a version: this crate is not published, and the harness
+# is never on crates.io. Trusted with nothing but that throwaway authority.
+engram-test-tls = { path = "../engram-test-tls" }
+
+[features]
+# MEASUREMENT ONLY (remediation plan V12, RP3's two-build arm): `checkpointcost`
+# built with every cancellation checkpoint compiled out, engram-graph's switch
+# forwarded. Asked for on the command line (`twobuilds` asks for it); the
+# hygiene gate refuses it anywhere a serving build would pick it up.
+no-cancel-checkpoints = ["engram-graph/no-cancel-checkpoints"]
+# MEASUREMENT ONLY (remediation plan V12, RP8): `refusalcost` built with
+# engram-store's lever that decodes a sealed store's blocks without refusing
+# a value in the clear, pulled only on the thread that measures it. Held by
+# the hygiene gate as the switch above is.
+plaintext-refusal-lever = ["engram-store/plaintext-refusal-lever"]
 
 # musl's bundled mallocng collapses under multi-GB allocation churn (the
 # full-DB port load measured ~2.5 ms per 116-byte node at a 3 GB heap), and it

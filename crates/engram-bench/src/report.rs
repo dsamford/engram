@@ -45,7 +45,7 @@
 use std::collections::BTreeMap;
 
 use engram_cypher::Value;
-use engram_cypher::json::to_json;
+use engram_cypher::json::{from_json, to_json};
 
 use crate::plan::Fairness;
 
@@ -1082,7 +1082,7 @@ pub struct RigMachine {
 /// measured more than once belongs in this table, where its facts are written
 /// down once; the inline `--rig` form exists for a machine that is not part of
 /// this estate, and spells out every field precisely so nothing is defaulted.
-pub const KNOWN_RIGS: [RigMachine; 3] = [
+pub const KNOWN_RIGS: [RigMachine; 4] = [
     // The lane every recorded number came from. The node is a 16-core machine
     // that ALSO runs the control plane and every CPU app workload, so the
     // 6-core quota is a ceiling on contended cores and not an allocation of
@@ -1090,7 +1090,7 @@ pub const KNOWN_RIGS: [RigMachine; 3] = [
     // remembered: `measurements/pod/portbench-pod.yaml`,
     // the Neo4j and Kuzu benchmark pods' manifests
     // all set `cpu: 2 request / 6 limit` and `memory: 40Gi limit`, and the
-    // Neo4j one says in its own comment that it is IDENTICAL to the bench pod
+    // Neo4j one says in its own comment that it is IDENTICAL to the benchmark machine
     // on purpose, because a comparison is 1:1 or it is not one. (Their memory
     // REQUESTS differ — 16Gi against Kuzu's 2Gi — which does not move the
     // ceiling a run could reach, so it is not part of the rig.)
@@ -1110,11 +1110,11 @@ pub const KNOWN_RIGS: [RigMachine; 3] = [
     // getting the whole machine, so a cross-engine table at one scale is
     // comparable.
     //
-    // NO NUMBER HAS BEEN TAKEN ON THIS RIG. The entry is here so the first one
-    // is STAMPED rather than retro-fitted — a rig written down after the fact
-    // is a reconstruction, and a reconstruction is what this whole mechanism
-    // exists to refuse. `cpu_quota_cores: None` is the point of the lane: no
-    // cgroup, one engine, the whole box.
+    // NO NUMBER HAS BEEN TAKEN ON THIS RIG, AND NONE WILL BE. The published
+    // comparison ran on the same machine as `bench-sf3-40` below: one engine
+    // at a time in a 40 CPU / 140 GiB container, not this entry's 44 / 160.
+    // The entry stays so a document stamped with it still resolves, and so
+    // its name can never be reused for different figures.
     // The figures are what the POD gets, not what the box has. A CCX63 is 48
     // cores and 192 GiB, but the kubelet reserves for itself and the system
     // daemons, and the full-node pod manifests leave four cores and ~23.5 GiB
@@ -1172,6 +1172,22 @@ pub const KNOWN_RIGS: [RigMachine; 3] = [
         what: "a resident working pod on the dedicated bench node, capped at 6 CPU / 40 GiB \
                with the rest of the machine idle — the old pod shape, a new machine, and NOT \
                comparable with main-pod-6cpu",
+    },
+    // The comparison lane. Every published three-engine figure (LSQB, SNB
+    // Interactive and BI, FinBench, stress) at SF3 and SF10 was taken here:
+    // each engine alone in an identical container limited to 40 CPU and
+    // 140 GiB, on the 48-core CCX63. The name predates the SF10 runs; the
+    // scale travels separately in `Rig::scale`, so SF10 documents carry it
+    // too. Until 2026-09-28 it was given inline on every run, so an inline
+    // spec with exactly these figures still resolves to this entry.
+    RigMachine {
+        name: "bench-sf3-40",
+        node_type: "ccx63",
+        node_cores: 48,
+        cpu_quota_cores: Some(40),
+        mem_limit_mb: 140 * 1024,
+        what: "the comparison lane: one engine at a time on the dedicated bench node, \
+               in a 40 CPU / 140 GiB container",
     },
 ];
 
@@ -1283,17 +1299,6 @@ impl Rig {
                 ));
             }
         }
-        // An inline rig may not take a known rig's name. Shadowing one with
-        // different numbers is the worst outcome this type can produce: two
-        // runs that agree on a NAME and disagree on the machine compare
-        // cleanly, and are not a comparison.
-        if KNOWN_RIGS.iter().any(|r| r.name == name) {
-            return Err(format!(
-                "`{name}` is a known rig; use it by name rather than \
-                 redescribing it inline, or pick a different name if this is a \
-                 different machine"
-            ));
-        }
         let n = |label: &str, tok: &str| -> Result<u32, String> {
             tok.parse::<u32>()
                 .ok()
@@ -1307,6 +1312,26 @@ impl Rig {
             Some(n("quota", parts[3])?)
         };
         let mem_limit_mb = n("mem_mb", parts[4])?;
+        // An inline rig may not take a known rig's name with DIFFERENT
+        // figures. Shadowing is the worst outcome this type can produce: two
+        // runs that agree on a NAME and disagree on the machine compare
+        // cleanly, and are not a comparison. An inline spec that restates a
+        // known rig exactly describes the same machine, and resolves to it:
+        // the comparison lane was given inline before it was registered.
+        if let Some(known) = KNOWN_RIGS.iter().find(|r| r.name == name) {
+            let same = known.node_type == node_type
+                && known.node_cores == node_cores
+                && known.cpu_quota_cores == cpu_quota_cores
+                && known.mem_limit_mb == mem_limit_mb;
+            if !same {
+                return Err(format!(
+                    "`{name}` is a known rig; use it by name rather than \
+                     redescribing it inline, or pick a different name if this is \
+                     a different machine"
+                ));
+            }
+            return Rig::from_spec(name, scale);
+        }
         if let Some(q) = cpu_quota_cores {
             if q > node_cores {
                 return Err(format!(
@@ -1406,12 +1431,20 @@ impl Rig {
 ///
 /// - **cgroup v2** — `/sys/fs/cgroup/cpu.max` (`"600000 100000"` is a 6-core
 ///   quota; `"max 100000"` is none) and `/sys/fs/cgroup/memory.max` (bytes, or
-///   `"max"`). Read on the real bench pod on 2026-09-09: `600000 100000` and
+///   `"max"`). Read on the real benchmark machine on 2026-09-09: `600000 100000` and
 ///   `42949672960`, which is exactly the `Some(6)` / 40960 MiB that
 ///   `main-pod-6cpu` declares.
 /// - **cgroup v1** — `cpu/cpu.cfs_quota_us` over `cpu/cpu.cfs_period_us`, and
 ///   `memory/memory.limit_in_bytes`. A negative quota or a limit at the
 ///   kernel's no-limit sentinel means "no ceiling", not "unknown".
+/// - **The memory limit's cgroup** — read by the server's own rule
+///   (`engram_server::cgroup_memory_limit`): the smallest limit on the
+///   process's cgroup, which `/proc/self/cgroup` names, or on any cgroup above
+///   it, up to the root its mount shows (`/proc/self/mountinfo`). In its own
+///   cgroup namespace, as on the pod, that is the root's `memory.max`; a
+///   process without one has its limits below the host's root. A limit above
+///   the machine's `MemTotal` is stamped as `MemTotal`, as the server takes
+///   it.
 /// - **The machine's cores** — `/sys/devices/system/cpu/online`, which is the
 ///   NODE's cpu list and not the process's allowance. `available_parallelism`
 ///   is deliberately NOT used: on Linux it already accounts for the cgroup
@@ -1878,17 +1911,39 @@ pub fn observe_machine_at(sys: &str, proc: &str, overridden: bool) -> ObservedMa
             .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
             .map(|kb| kb / 1024)
     };
-    let from_bytes = |txt: &str| -> Option<u64> {
-        txt.trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|b| *b < NO_MEM_LIMIT_AT_OR_ABOVE)
-            .map(|b| b / (1024 * 1024))
+    // The memory limit is read by the server's own rule, so the stamp records
+    // the figure the server sizes its default ceiling and budgets from: the
+    // smallest limit on the process's cgroup or any above it, up to the root
+    // its mount shows (ledger L-1692). The mount's root alone, or the
+    // process's cgroup alone, misses a limit set on the process's own cgroup
+    // under a root that says `max`, or on a parent below the root. Its paths
+    // are the machine's, read under the roots this observation was given.
+    let at_roots = |path: &str| -> Option<String> {
+        if let Some(rest) = path.strip_prefix("/sys/") {
+            read(format!("{sys}/{rest}"))
+        } else if let Some(rest) = path.strip_prefix("/proc/") {
+            read(format!("{proc}/{rest}"))
+        } else if overridden {
+            // A mount elsewhere is the machine's, which a fixture is not.
+            None
+        } else {
+            read(path.to_string())
+        }
     };
     let (mem_limit_mb, mem_limit_source) =
-        match cg_v2("memory.max").or_else(|| cg_v1("memory", "memory.limit_in_bytes")) {
-            Some((txt, src)) if txt.trim() != "max" && from_bytes(&txt).is_some() => {
-                (from_bytes(&txt), tag(src))
+        match engram_server::cgroup_memory_limit(&at_roots) {
+            Some((Some(bytes), src)) if bytes < NO_MEM_LIMIT_AT_OR_ABOVE => {
+                let limit_mb = bytes / (1024 * 1024);
+                // A limit above the machine's memory is one the process
+                // cannot reach, and the server's ceiling is the machine's
+                // then (ledger L-1786): so is the stamp's.
+                match mem_total_mb().filter(|&total| total < limit_mb) {
+                    Some(total) => (
+                        Some(total),
+                        tag(format!("{proc}/meminfo MemTotal, below {src}")),
+                    ),
+                    None => (Some(limit_mb), tag(src)),
+                }
             }
             // A cgroup that exists and declares no ceiling: the machine's RAM IS
             // the ceiling, which is what the rig's field means.
@@ -2256,6 +2311,12 @@ pub struct Row {
     /// different values asked different questions under one key — see
     /// [`parameter_mismatches`].
     pub probe: Option<String>,
+    /// The statement text the run ISSUED for this row, as it recorded it.
+    /// `None` for a throughput level, for a row the run skipped (unmappable,
+    /// unparameterised, abandoned), and for a document predating the field.
+    /// The regression gate compares it key by key when a family's digest has
+    /// moved — see [`gate_compare`].
+    pub statement: Option<String>,
 }
 
 /// A run reduced to what a comparison needs: the rows, and the facts that say
@@ -2349,7 +2410,7 @@ pub struct Comparable {
 /// the green checks contradicting one another.
 ///
 /// It is not hypothetical, and the scale is known. When the full-node lane was
-/// specified, 150 scripts on the bench rig's `/work` carried a hardcoded
+/// specified, 150 scripts on the bench rig's working volume carried a hardcoded
 /// `--threads 6`, `--workers 6`, `max_num_threads=6` or
 /// `ENGRAM_QUERY_PARALLELISM=6` — the old rig's 6-core quota written into the
 /// scripts as well as the pod spec. Run one unchanged against a 44-core pod
@@ -2539,6 +2600,7 @@ pub fn parse(doc: &str) -> Result<Comparable, String> {
                 cause: get_str("not_quotable_cause"),
                 count: None,
                 probe: None,
+                statement: None,
             });
         }
     }
@@ -2550,6 +2612,12 @@ pub fn parse(doc: &str) -> Result<Comparable, String> {
             let status = match qm.get("status") {
                 Some(Value::Str(v)) => v.clone(),
                 _ => return Err("a query has no status".to_string()),
+            };
+            let status = match qm.get("detail") {
+                Some(Value::Str(d)) if status == "error" && is_engine_timeout(d) => {
+                    "timeout".to_string()
+                }
+                _ => status,
             };
             rows.push(Row {
                 engine: engine.clone(),
@@ -2580,6 +2648,10 @@ pub fn parse(doc: &str) -> Result<Comparable, String> {
                 },
                 probe: match qm.get("probe") {
                     Some(Value::Str(p)) => Some(p.clone()),
+                    _ => None,
+                },
+                statement: match qm.get("statement") {
+                    Some(Value::Str(t)) => Some(t.clone()),
                     _ => None,
                 },
             });
@@ -2615,6 +2687,21 @@ pub fn parse(doc: &str) -> Result<Comparable, String> {
     })
 }
 
+/// Whether a query's recorded failure is the ENGINE stopping it at a time
+/// limit: Neo4j's `Neo.ClientError.Transaction.TransactionTimedOut` and
+/// `…TransactionTimedOutClientConfiguration`, which the harness records as a
+/// plain `error` with the code in its detail.
+///
+/// Read as a timeout, because that is what it is, and a timeout is what
+/// [`ceiling_conflicts`] asks about. Found in the published LSQB SF10
+/// documents: Neo4j's q9 "failed" at its 900 s limit, and PostgreSQL answered
+/// the same query in 931 s under a 1,800 s one. As an `error` the row was
+/// invisible to the limit rule; as a timeout it is refused by name.
+#[must_use]
+pub fn is_engine_timeout(detail: &str) -> bool {
+    detail.contains("Neo.ClientError.Transaction.TransactionTimedOut")
+}
+
 /// What stopped a comparison from being one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompareRefusal {
@@ -2637,6 +2724,12 @@ pub enum CompareRefusal {
     /// Two documents were taken under different fairness knobs.
     Fairness {
         /// The engines, and their blocks.
+        detail: String,
+    },
+    /// A row where one engine stopped at its time limit and another answered
+    /// only after longer than that limit — see [`ceiling_conflicts`].
+    CeilingDecided {
+        /// Each such row.
         detail: String,
     },
     /// Two documents allowed different numbers of concurrent writers.
@@ -2668,6 +2761,22 @@ pub enum CompareRefusal {
     },
     /// Fewer than two documents — nothing to compare.
     NotEnough,
+    /// The regression gate found the family's digests different and, asking
+    /// key by key, found timed statements that changed or were withdrawn.
+    StatementsChanged {
+        /// Which family.
+        family: String,
+        /// Each changed key, with what happened to it.
+        keys: Vec<String>,
+    },
+    /// The regression gate found the digests different and could not answer
+    /// the question key by key.
+    StatementsUnproven {
+        /// The digest refusal, as [`compare`] states it.
+        digests: String,
+        /// Why the per-key answer was not available.
+        why: String,
+    },
 }
 
 impl std::fmt::Display for CompareRefusal {
@@ -2701,6 +2810,14 @@ impl std::fmt::Display for CompareRefusal {
                 f,
                 "these runs were taken under different fairness knobs, so a row built \
                  from them compares two machines and not two engines: {detail}"
+            ),
+            CompareRefusal::CeilingDecided { detail } => write!(
+                f,
+                "a TIME LIMIT decided these rows, not an engine: one engine stopped at its \
+                 limit where another answered only after longer than it, so the first was \
+                 never given the time the second took: {detail}. Re-run the stopped arm \
+                 with a limit at least as long as the other's answer, or quote the row as \
+                 a timeout under its own limit, not as a comparison"
             ),
             CompareRefusal::WritesMode { detail } => write!(
                 f,
@@ -2739,6 +2856,19 @@ impl std::fmt::Display for CompareRefusal {
             CompareRefusal::NotEnough => {
                 write!(f, "a comparison needs at least two runs")
             }
+            CompareRefusal::StatementsChanged { family, keys } => write!(
+                f,
+                "the `{family}` catalogue moved between the baseline and the candidate, and \
+                 asked key by key, {} of the statements the baseline timed are not what the \
+                 candidate issued: {}. Those keys are different questions now, so no verdict \
+                 is reached for any key; re-record the baseline against the current text",
+                keys.len(),
+                keys.join("; ")
+            ),
+            CompareRefusal::StatementsUnproven { digests, why } => write!(
+                f,
+                "{digests}. Asking key by key was not possible either: {why}"
+            ),
         }
     }
 }
@@ -2989,6 +3119,13 @@ pub fn parameter_mismatches(
 /// one machine" to "two machines", which is the version that stops being
 /// hypothetical the moment a second lane exists.
 pub fn compare(runs: &[&Comparable]) -> Result<(), CompareRefusal> {
+    compare_under(runs, true)
+}
+
+/// [`compare`]'s checks, with the catalogue-text check made optional so that
+/// [`gate_compare`] can run every OTHER check and then answer the text
+/// question per key. Never called with `check_text: false` except there.
+fn compare_under(runs: &[&Comparable], check_text: bool) -> Result<(), CompareRefusal> {
     let Some(first) = runs.first() else {
         return Err(CompareRefusal::NotEnough);
     };
@@ -3046,48 +3183,14 @@ pub fn compare(runs: &[&Comparable]) -> Result<(), CompareRefusal> {
                 ),
             });
         }
-        // Which catalogue text has to match is a question about the family
-        // the two runs SHARE, not about every family the binaries happened to
-        // carry. Adding `finbench.json` moves no digest an SNB run was
-        // measured under, and must therefore refuse nothing.
-        //
-        // The fallback is the old rule, unchanged, and it is taken whenever
-        // the family cannot be established on BOTH sides: a document from
-        // before families existed, a workload this binary has no family for,
-        // or two documents of different workloads. In each of those the
-        // question "was it the same statement text" cannot be answered
-        // per-family, and an unanswerable question is refused on the whole
-        // file rather than waved through.
-        let family = if r.workload == first.workload {
-            crate::catalogue::family_for_workload(&first.workload).map(|f| f.name)
-        } else {
-            None
-        };
-        match family.and_then(|name| {
-            let a = first.catalogue_family_digests.get(name)?;
-            let b = r.catalogue_family_digests.get(name)?;
-            Some((name, a, b))
-        }) {
-            Some((name, a, b)) => {
-                if !crate::catalogue::same_statements(a, b) {
-                    return Err(CompareRefusal::CatalogueFamilyDigest {
-                        family: name.to_string(),
-                        detail: format!("{} at {}, {} at {}", first.engine, a, r.engine, b),
-                    });
-                }
-            }
-            None => {
-                if !crate::catalogue::same_statements(&r.catalogue_digest, &first.catalogue_digest) {
-                    return Err(CompareRefusal::CatalogueDigest {
-                        detail: format!(
-                            "{} at {}, {} at {}",
-                            first.engine, first.catalogue_digest, r.engine, r.catalogue_digest
-                        ),
-                    });
-                }
+        if check_text {
+            if let Some(refusal) = text_refusal(first, r) {
+                return Err(refusal);
             }
         }
-        if r.fairness != first.fairness {
+        if fairness_knobs(&first.workload, &r.fairness)
+            != fairness_knobs(&first.workload, &first.fairness)
+        {
             return Err(CompareRefusal::Fairness {
                 detail: format!(
                     "{} {}, {} {}",
@@ -3106,7 +3209,265 @@ pub fn compare(runs: &[&Comparable]) -> Result<(), CompareRefusal> {
             });
         }
     }
+    let decided = ceiling_conflicts(runs);
+    if !decided.is_empty() {
+        return Err(CompareRefusal::CeilingDecided {
+            detail: decided.join("; "),
+        });
+    }
     Ok(())
+}
+
+/// The fairness block as [`compare`] judges it: the text, less `seconds` on a
+/// read battery.
+///
+/// On a read battery `seconds` is each statement's time LIMIT (the harness
+/// derives its per-query timeout from it), and a limit changes nothing about a
+/// statement that finishes inside it. Comparing it as a knob refused the
+/// published three-engine comparison on five of eight families for limits
+/// (600 to 2,400 s) that almost no row came near. Where a limit DOES decide a
+/// row, [`ceiling_conflicts`] refuses it by name. One published row is such a
+/// row (LSQB SF10 q9, see [`is_engine_timeout`]).
+///
+/// On the stress lane `seconds` is how long each level runs, and throughput
+/// over different windows is not one measurement, so there it stays a knob.
+fn fairness_knobs(workload: &str, fairness: &str) -> String {
+    if bigger_is_better(workload) {
+        return fairness.to_string();
+    }
+    match from_json(fairness) {
+        Ok(Value::Map(mut m)) => {
+            m.remove("seconds");
+            to_json(&Value::Map(m))
+        }
+        _ => fairness.to_string(),
+    }
+}
+
+/// A read battery's per-statement time limit in milliseconds, from its
+/// fairness block; `None` on the stress lane or when the block does not say.
+fn ceiling_ms(run: &Comparable) -> Option<f64> {
+    if bigger_is_better(&run.workload) {
+        return None;
+    }
+    let Ok(Value::Map(m)) = from_json(&run.fairness) else {
+        return None;
+    };
+    match m.get("seconds") {
+        Some(Value::Int(s)) => Some(*s as f64 * 1000.0),
+        Some(Value::Float(s)) => Some(s * 1000.0),
+        _ => None,
+    }
+}
+
+/// The rows a TIME LIMIT decided: one run stopped a statement at its limit,
+/// and another run answered the same key, but only after longer than that
+/// limit. Such a row compares two limits, not two engines, because the first
+/// engine was never given the time the second one took.
+///
+/// Each is named as `key: who stopped where; who answered in how long`. A run
+/// whose block states no limit contributes nothing (there is no limit to have
+/// decided anything), and a pair of timeouts is not a comparison at all.
+#[must_use]
+pub fn ceiling_conflicts(runs: &[&Comparable]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, stopped) in runs.iter().enumerate() {
+        let Some(limit) = ceiling_ms(stopped) else {
+            continue;
+        };
+        for row in stopped
+            .rows
+            .iter()
+            .filter(|r| r.cause.as_deref() == Some("query_status_timeout"))
+        {
+            for (j, other) in runs.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let Some(answered) = other.rows.iter().find(|r| r.key == row.key && r.quotable)
+                else {
+                    continue;
+                };
+                if answered.value > limit {
+                    out.push(format!(
+                        "{}: {} stopped at its {:.0} s limit, and {} answered in {:.1} s",
+                        row.key,
+                        stopped.engine,
+                        limit / 1000.0,
+                        other.engine,
+                        answered.value / 1000.0
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether two documents were driven by different catalogue text, judged on
+/// the digests they carry: `None` when they agree (or are a declared pair).
+fn text_refusal(first: &Comparable, r: &Comparable) -> Option<CompareRefusal> {
+    // Which catalogue text has to match is a question about the family
+    // the two runs SHARE, not about every family the binaries happened to
+    // carry. Adding `finbench.json` moves no digest an SNB run was
+    // measured under, and must therefore refuse nothing.
+    //
+    // The fallback is the old rule, unchanged, and it is taken whenever
+    // the family cannot be established on BOTH sides: a document from
+    // before families existed, a workload this binary has no family for,
+    // or two documents of different workloads. In each of those the
+    // question "was it the same statement text" cannot be answered
+    // per-family, and an unanswerable question is refused on the whole
+    // file rather than waved through.
+    let family = if r.workload == first.workload {
+        crate::catalogue::family_for_workload(&first.workload).map(|f| f.name)
+    } else {
+        None
+    };
+    match family.and_then(|name| {
+        let a = first.catalogue_family_digests.get(name)?;
+        let b = r.catalogue_family_digests.get(name)?;
+        Some((name, a, b))
+    }) {
+        Some((name, a, b)) => {
+            (!crate::catalogue::same_statements(a, b)).then(|| CompareRefusal::CatalogueFamilyDigest {
+                family: name.to_string(),
+                detail: format!("{} at {}, {} at {}", first.engine, a, r.engine, b),
+            })
+        }
+        None => (!crate::catalogue::same_statements(&r.catalogue_digest, &first.catalogue_digest))
+            .then(|| CompareRefusal::CatalogueDigest {
+                detail: format!(
+                    "{} at {}, {} at {}",
+                    first.engine, first.catalogue_digest, r.engine, r.catalogue_digest
+                ),
+            }),
+    }
+}
+
+/// How a regression gate established that a baseline and a candidate asked
+/// the same questions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SameQuestions {
+    /// The catalogue digests agree, or are a declared pair
+    /// ([`crate::catalogue::EQUIVALENT_DIGESTS`]).
+    Digest,
+    /// The digests differ, and every statement the baseline TIMED was issued
+    /// byte for byte by the candidate under the same key.
+    Statements {
+        /// The digest refusal this answer replaced, as [`compare`] states it.
+        digests: String,
+        /// How many keys were checked and found identical.
+        keys: usize,
+    },
+}
+
+/// [`compare`] for the REGRESSION gate: one engine's baseline against its own
+/// candidate.
+///
+/// Every check [`compare`] makes is made here too, in the same order. The one
+/// difference is what happens when the catalogue DIGESTS differ. A digest is
+/// over a whole file, so it moves on a reworded note, on a `verification`
+/// record, and on another dialect's text. For a table of several engines that
+/// is the right grain, because each engine issues its own dialect's text and
+/// the file is what they share. A gate compares one engine with itself, and
+/// both documents record the statement each key issued, so the question can be
+/// asked where it lives: key by key.
+///
+/// A digest moves on any byte, line endings included: the checked-in SNB BI
+/// baselines were recorded under `snb-bi`, the file
+/// read with CRLF line endings, and until that digest was declared
+/// ([`crate::catalogue::EQUIVALENT_DIGESTS`]) the whole-file rule refused every
+/// candidate gated against them.
+///
+/// # Errors
+/// Anything [`compare`] refuses other than the text; and, when the digests
+/// differ, [`CompareRefusal::StatementsChanged`] if any timed key's statement
+/// changed or was withdrawn, or [`CompareRefusal::StatementsUnproven`] if the
+/// documents cannot answer the question key by key (a document predating
+/// recorded statements, two engines, or no timed key in common).
+pub fn gate_compare(
+    baseline: &Comparable,
+    candidate: &Comparable,
+) -> Result<SameQuestions, CompareRefusal> {
+    compare_under(&[baseline, candidate], false)?;
+    let Some(digests) = text_refusal(baseline, candidate) else {
+        return Ok(SameQuestions::Digest);
+    };
+    let family = match &digests {
+        CompareRefusal::CatalogueFamilyDigest { family, .. } => family.clone(),
+        _ => baseline.workload.clone(),
+    };
+    match statement_changes(baseline, candidate) {
+        Err(why) => Err(CompareRefusal::StatementsUnproven {
+            digests: digests.to_string(),
+            why,
+        }),
+        Ok((keys, changed)) if changed.is_empty() => Ok(SameQuestions::Statements {
+            digests: digests.to_string(),
+            keys,
+        }),
+        Ok((_, changed)) => Err(CompareRefusal::StatementsChanged {
+            family,
+            keys: changed,
+        }),
+    }
+}
+
+/// Key by key, whether a candidate issued the statements its baseline TIMED:
+/// `(identical, changed)`, each `changed` entry naming its key and what
+/// happened to it.
+///
+/// Only quotable baseline rows are asked about, because only they are judged
+/// ([`regressions_in_every`]). A candidate row that is ABSENT, or that skipped
+/// the key for a reason of its own (unparameterised, abandoned), is not a text
+/// question: the gate reports it as a regression, as it always has. A key the
+/// candidate's catalogue WITHDREW (`unmappable`) is a changed question.
+///
+/// # Errors
+/// When the question cannot be answered per key: the documents are of
+/// different engines or workloads, a timed baseline row recorded no statement,
+/// or the candidate issued none of the timed statements at all.
+fn statement_changes(
+    baseline: &Comparable,
+    candidate: &Comparable,
+) -> Result<(usize, Vec<String>), String> {
+    if baseline.engine != candidate.engine || baseline.workload != candidate.workload {
+        return Err(format!(
+            "a per-key answer is for one engine against itself, and these are {} ({}) \
+             and {} ({})",
+            baseline.engine, baseline.workload, candidate.engine, candidate.workload
+        ));
+    }
+    let mut same = 0;
+    let mut changed = Vec::new();
+    for base in baseline.rows.iter().filter(|r| r.quotable) {
+        let Some(was) = &base.statement else {
+            return Err(format!(
+                "the baseline recorded no statement for `{}`, so what it asked cannot be \
+                 set beside what the candidate asked",
+                base.key
+            ));
+        };
+        let Some(cand) = candidate.rows.iter().find(|r| r.key == base.key) else {
+            continue;
+        };
+        match &cand.statement {
+            Some(now) if now == was => same += 1,
+            Some(_) => changed.push(format!("{}: the statement text differs", base.key)),
+            None if cand.cause.as_deref() == Some("query_status_unmappable") => {
+                changed.push(format!(
+                    "{}: withdrawn -- the candidate's catalogue declares it unsupported",
+                    base.key
+                ));
+            }
+            None => {}
+        }
+    }
+    if same == 0 && changed.is_empty() {
+        return Err("the candidate issued none of the statements the baseline timed".into());
+    }
+    Ok((same, changed))
 }
 
 /// The rows a run contributes to a comparison table.
@@ -3126,6 +3487,7 @@ pub fn rows(run: &RunReport) -> Vec<Row> {
             cause: cause.as_ref().map(|c| c.code().to_string()),
             count: None,
             probe: None,
+            statement: None,
         });
     }
     for q in &run.queries {
@@ -3147,6 +3509,7 @@ pub fn rows(run: &RunReport) -> Vec<Row> {
             },
             count: q.count,
             probe: Some(q.probe.clone()),
+            statement: q.statement.clone(),
         });
     }
     out
@@ -4007,6 +4370,79 @@ mod tests {
         ));
     }
 
+    fn with_limit(mut r: RunReport, seconds: u64) -> RunReport {
+        r.fairness.seconds = seconds;
+        r
+    }
+
+    fn query_row(engine: &str, key: &str, ms: f64, status: &str) -> Row {
+        let ok = status == "ok";
+        Row {
+            engine: engine.into(),
+            key: key.into(),
+            clients: 1,
+            value: ms,
+            quotable: ok,
+            why: (!ok).then(|| format!("status {status}")),
+            cause: (!ok).then(|| format!("query_status_{status}")),
+            count: None,
+            probe: None,
+            statement: None,
+        }
+    }
+
+    #[test]
+    fn a_read_batterys_time_limit_is_not_a_fairness_knob() {
+        // The published comparison's LSQB documents: Engram at a 1,800 s
+        // limit, Neo4j at 900 s. Neo4j failed q3 outright, and Engram answered
+        // it in 2.4 s; no limit came near deciding anything.
+        let mut a = Comparable::from(&with_limit(run("engram", 1, 6), 1800));
+        let mut b = Comparable::from(&with_limit(run("neo4j", 1, 6), 900));
+        a.rows.push(query_row("engram", "q3", 2_385.0, "ok"));
+        b.rows.push(query_row("neo4j", "q3", f64::NAN, "error"));
+        assert_eq!(compare(&[&a, &b]), Ok(()));
+        // Every other knob is still a knob.
+        let c = Comparable::from(&with_limit(run("neo4j", 1, 16), 900));
+        assert!(matches!(
+            compare(&[&a, &c]),
+            Err(CompareRefusal::Fairness { .. })
+        ));
+    }
+
+    #[test]
+    fn a_row_a_time_limit_decided_is_refused_by_name() {
+        let mut a = Comparable::from(&with_limit(run("engram", 1, 6), 1800));
+        let mut b = Comparable::from(&with_limit(run("neo4j", 1, 6), 900));
+        a.rows.push(query_row("engram", "q9", 1_200_000.0, "ok"));
+        b.rows.push(query_row("neo4j", "q9", 900_000.0, "timeout"));
+        match compare(&[&a, &b]) {
+            Err(CompareRefusal::CeilingDecided { detail }) => {
+                assert!(detail.starts_with("q9: neo4j stopped at its 900 s limit"), "{detail}");
+                assert!(detail.contains("engram answered in 1200.0 s"), "{detail}");
+            }
+            other => panic!("a limit decided q9, got {other:?}"),
+        }
+        // Answered INSIDE the stopped engine's limit: the timeout is that
+        // engine's own, and the row is a fair comparison.
+        a.rows[0].value = 300_000.0;
+        assert_eq!(compare(&[&a, &b]), Ok(()));
+        assert!(ceiling_conflicts(&[&a, &b]).is_empty());
+    }
+
+    #[test]
+    fn a_stress_levels_length_is_still_a_knob() {
+        // On the stress lane `seconds` is the window throughput is measured
+        // over, and two windows are two measurements.
+        let mut s1 = with_limit(run("engram", 1, 6), 60);
+        let mut s2 = with_limit(run("neo4j", 1, 6), 120);
+        s1.workload = Workload::Stress;
+        s2.workload = Workload::Stress;
+        assert!(matches!(
+            compare(&[&Comparable::from(&s1), &Comparable::from(&s2)]),
+            Err(CompareRefusal::Fairness { .. })
+        ));
+    }
+
     #[test]
     fn a_comparison_refuses_a_different_catalogue_or_a_different_machine() {
         let a = run("engram", 1, 6);
@@ -4173,10 +4609,32 @@ mod tests {
         let e = Rig::from_spec("bench-ccx63:ccx63:8:none:8192", "sf1")
             .expect_err("shadowing a known rig must be refused");
         assert!(e.contains("is a known rig"), "got: {e}");
+        // One differing figure is enough to be a different machine.
+        let e = Rig::from_spec("bench-sf3-40:ccx63:48:44:143360", "sf3")
+            .expect_err("a known name with a different quota must be refused");
+        assert!(e.contains("is a known rig"), "got: {e}");
 
         // A scale that would not survive being compared as text.
         assert!(Rig::from_spec("main-pod-6cpu", "sf1 ").is_err());
         assert!(Rig::from_spec("main-pod-6cpu", "").is_err());
+    }
+
+    #[test]
+    fn the_comparison_lane_is_registered_and_its_inline_form_resolves_to_it() {
+        // The published comparison's figures, read off the containers: 48
+        // cores on the machine, 40 of them the quota, 140 GiB.
+        let named = Rig::from_spec("bench-sf3-40", "sf10").expect("the comparison lane is known");
+        assert_eq!(named.node_type, "ccx63");
+        assert_eq!(named.node_cores, 48);
+        assert_eq!(named.cpu_quota_cores, Some(40));
+        assert_eq!(named.mem_limit_mb, 143_360);
+        assert_eq!(named.scale, "sf10");
+        // Every recorded run gave the lane inline. Those specs must resolve
+        // to the same rig, or documents stamped before and after registering
+        // it would stop comparing.
+        let inline = Rig::from_spec("bench-sf3-40:ccx63:48:40:143360", "sf10")
+            .expect("an exact restatement of a known rig resolves to it");
+        assert_eq!(inline, named);
     }
 
     #[test]
@@ -4296,7 +4754,7 @@ mod tests {
         assert_eq!(parse(&nulled).expect("parses").rig, None);
     }
 
-    /// A machine that reads back exactly like the real bench pod did on
+    /// A machine that reads back exactly like the real benchmark machine did on
     /// 2026-09-09: `cpu.max` `600000 100000`, `memory.max` 42949672960,
     /// `/sys/devices/system/cpu/online` `0-15`.
     fn pod_machine() -> ObservedMachine {
@@ -4509,7 +4967,7 @@ mod tests {
     #[test]
     fn the_observation_reads_a_real_cgroup_layout_and_says_where_it_came_from() {
         // The READER, not just the rule. Fixture directories shaped like the
-        // bench pod's own /sys and /proc — the numbers are the ones read off
+        // benchmark machine's own /sys and /proc — the numbers are the ones read off
         // engram benchmark pod on 2026-09-09, not invented.
         let dir = std::env::temp_dir().join(format!("engram-rig-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4664,6 +5122,52 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_limit_is_the_smallest_on_the_way_up_from_the_processs_cgroup() {
+        // The server's default memory ceiling reads the process's own cgroup
+        // and every cgroup above it, up to the root its mount shows, and
+        // takes the smallest limit (ledger L-1692); the stamp records the
+        // same figure. Two layouts the mount's root alone misread: a root
+        // that says `max` over a cgroup that sets 1 GiB (read under WSL), and
+        // a pod's cgroup under a parent whose limit is lower than its own.
+        let dir = std::env::temp_dir().join(format!("engram-rig-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let layout = |name: &str, cgroup: &str, limits: &[(&str, &str)]| {
+            let (sys, procfs) = (dir.join(name).join("sys"), dir.join(name).join("proc"));
+            std::fs::create_dir_all(procfs.join("self")).expect("mkdir");
+            std::fs::write(procfs.join("self/cgroup"), cgroup).expect("w");
+            std::fs::write(procfs.join("meminfo"), "MemTotal:       64295972 kB\n").expect("w");
+            for (at, limit) in limits {
+                let d = sys.join("fs/cgroup").join(at);
+                std::fs::create_dir_all(&d).expect("mkdir");
+                std::fs::write(d.join("memory.max"), limit).expect("w");
+            }
+            observe_machine_at(&sys.display().to_string(), &procfs.display().to_string(), true)
+        };
+        let m = layout("wsl", "0::/engramprobe\n", &[("", "max\n"), ("engramprobe", "1073741824\n")]);
+        assert_eq!(m.mem_limit_mb, Some(1024), "the process's own cgroup's limit: {m:?}");
+        assert!(m.mem_limit_source.contains("/engramprobe/memory.max"), "{m:?}");
+        assert!(m.mem_limit_source.starts_with("override:"), "{m:?}");
+        let m = layout(
+            "parent",
+            "0::/kubepods/podabc\n",
+            &[("kubepods", "21474836480\n"), ("kubepods/podabc", "42949672960\n")],
+        );
+        assert_eq!(m.mem_limit_mb, Some(20 * 1024), "the parent's lower limit: {m:?}");
+        assert!(m.mem_limit_source.contains("/kubepods/memory.max"), "{m:?}");
+        // A pod's limit above its node's memory, which the process cannot
+        // reach: the server's ceiling is the machine's (ledger L-1786), and
+        // so is the stamp's.
+        let m = layout("above", "0::/\n", &[("", "137438953472\n")]);
+        assert_eq!(
+            m.mem_limit_mb,
+            Some(64_295_972 / 1024),
+            "a limit above the machine's memory was stamped as the ceiling: {m:?}"
+        );
+        assert!(m.mem_limit_source.contains("MemTotal, below cgroup-v2:memory.max"), "{m:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_cpu_list_is_counted_and_a_malformed_one_is_refused() {
         assert_eq!(count_cpu_list("0-15\n"), Some(16));
         assert_eq!(count_cpu_list("0"), Some(1));
@@ -4803,6 +5307,7 @@ mod regression_gate_tests {
             cause: None,
             count: None,
             probe: None,
+            statement: None,
         }
     }
 
@@ -5053,5 +5558,212 @@ mod regression_gate_tests {
             ],
         );
         assert!(parameter_mismatches(&base, &cand).is_empty());
+    }
+
+    // ── gate_compare: "same questions" asked key by key ─────────────────────
+
+    fn issued(key: &str, value: f64, text: &str) -> Row {
+        Row {
+            statement: Some(text.into()),
+            ..row(key, value, true)
+        }
+    }
+
+    fn withdrawn(key: &str) -> Row {
+        Row {
+            quotable: false,
+            why: Some("status unmappable".into()),
+            cause: Some("query_status_unmappable".into()),
+            ..row(key, f64::NAN, false)
+        }
+    }
+
+    fn under(family_digest: &str, rows: Vec<Row>) -> Comparable {
+        let mut d = doc("snb-bi", rows);
+        d.catalogue_family_digests
+            .insert("snb-bi".into(), family_digest.into());
+        d
+    }
+
+    #[test]
+    fn agreeing_digests_need_no_per_key_answer() {
+        let base = under("aaaa", vec![issued("bi1", 10.0, "MATCH (a) RETURN a")]);
+        let cand = under("aaaa", vec![issued("bi1", 11.0, "MATCH (b) RETURN b")]);
+        // The digest rule decides and is unchanged: equal digests are the
+        // same catalogue whatever the rows say.
+        assert_eq!(gate_compare(&base, &cand), Ok(SameQuestions::Digest));
+    }
+
+    #[test]
+    fn a_moved_digest_with_every_timed_statement_unchanged_still_gates() {
+        // The file moved (another dialect, a note, a verification record)
+        // and nothing the baseline timed did.
+        let base = under(
+            "3333333333333333",
+            vec![
+                issued("bi1", 10.0, "MATCH (m:Message) RETURN count(m)"),
+                issued("bi2a", 20.0, "MATCH (t:Tag) RETURN t"),
+                withdrawn("bi15"),
+            ],
+        );
+        let cand = under(
+            "4444444444444444",
+            vec![
+                issued("bi1", 10.5, "MATCH (m:Message) RETURN count(m)"),
+                issued("bi2a", 19.0, "MATCH (t:Tag) RETURN t"),
+                withdrawn("bi15"),
+            ],
+        );
+        // `compare` still refuses: a TABLE's rule is the digest.
+        assert!(matches!(
+            compare(&[&base, &cand]),
+            Err(CompareRefusal::CatalogueFamilyDigest { .. })
+        ));
+        match gate_compare(&base, &cand) {
+            Ok(SameQuestions::Statements { digests, keys }) => {
+                assert_eq!(keys, 2, "bi15 was never timed, so it is not asked about");
+                assert!(digests.contains("snb-bi"), "{digests}");
+            }
+            other => panic!("expected a per-key pass, got {other:?}"),
+        }
+        // And the gate that follows is the ordinary one.
+        assert!(regressions(&base, &cand, 0.10).is_empty());
+    }
+
+    #[test]
+    fn a_changed_timed_statement_refuses_every_key_and_names_it() {
+        let base = under(
+            "1111",
+            vec![
+                issued("bi1", 10.0, "MATCH (m:Message) RETURN count(m)"),
+                issued("bi2a", 20.0, "MATCH (t:Tag) RETURN t"),
+            ],
+        );
+        let cand = under(
+            "2222",
+            vec![
+                issued("bi1", 10.0, "MATCH (m:Message) RETURN count(m)"),
+                issued("bi2a", 20.0, "MATCH (t:Tag) RETURN t LIMIT 10"),
+            ],
+        );
+        match gate_compare(&base, &cand) {
+            Err(CompareRefusal::StatementsChanged { family, keys }) => {
+                assert_eq!(family, "snb-bi");
+                assert_eq!(keys.len(), 1, "{keys:?}");
+                assert!(keys[0].starts_with("bi2a:"), "{keys:?}");
+            }
+            other => panic!("a changed question must refuse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_key_the_candidates_catalogue_withdrew_is_a_changed_question() {
+        let base = under(
+            "1111",
+            vec![
+                issued("bi1", 10.0, "MATCH (a) RETURN a"),
+                issued("bi15", 50.0, "MATCH (p:Person) RETURN p"),
+            ],
+        );
+        let cand = under(
+            "2222",
+            vec![issued("bi1", 10.0, "MATCH (a) RETURN a"), withdrawn("bi15")],
+        );
+        match gate_compare(&base, &cand) {
+            Err(CompareRefusal::StatementsChanged { keys, .. }) => {
+                assert_eq!(keys.len(), 1);
+                assert!(keys[0].contains("withdrawn"), "{keys:?}");
+            }
+            other => panic!("expected a refusal naming bi15, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_key_the_candidate_skipped_for_its_own_reason_is_still_a_regression() {
+        // Not a text question: an unparameterised or abandoned row issued no
+        // statement because the RUN failed, and the gate has always called
+        // that a regression ("a shorter table is not a greener one").
+        let base = under(
+            "1111",
+            vec![
+                issued("bi1", 10.0, "MATCH (a) RETURN a"),
+                issued("bi2a", 20.0, "MATCH (t:Tag) RETURN t"),
+            ],
+        );
+        let skipped = Row {
+            cause: Some("query_status_unparameterised".into()),
+            ..row("bi2a", f64::NAN, false)
+        };
+        let cand = under("2222", vec![issued("bi1", 10.0, "MATCH (a) RETURN a"), skipped]);
+        assert!(matches!(
+            gate_compare(&base, &cand),
+            Ok(SameQuestions::Statements { keys: 1, .. })
+        ));
+        let r = regressions(&base, &cand, 0.10);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].key, "bi2a");
+    }
+
+    #[test]
+    fn a_baseline_that_recorded_no_statements_cannot_be_answered_per_key() {
+        // A document from before rows carried their statement: the digest
+        // refusal stands, and says why the fallback could not help.
+        let base = under("1111", vec![row("bi1", 10.0, true)]);
+        let cand = under("2222", vec![issued("bi1", 10.0, "MATCH (a) RETURN a")]);
+        match gate_compare(&base, &cand) {
+            Err(CompareRefusal::StatementsUnproven { digests, why }) => {
+                assert!(digests.contains("snb-bi"), "{digests}");
+                assert!(why.contains("bi1"), "{why}");
+            }
+            other => panic!("expected an unproven refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_per_key_answer_is_for_one_engine_only() {
+        let base = under("1111", vec![issued("bi1", 10.0, "MATCH (a) RETURN a")]);
+        let mut cand = under("2222", vec![issued("bi1", 10.0, "MATCH (a) RETURN a")]);
+        cand.engine = "neo4j".into();
+        assert!(matches!(
+            gate_compare(&base, &cand),
+            Err(CompareRefusal::StatementsUnproven { .. })
+        ));
+    }
+
+    #[test]
+    fn a_candidate_stopped_by_a_shorter_limit_is_refused_not_scored() {
+        // The baseline took 20 minutes under a 30-minute limit; the candidate
+        // ran with 15 and stopped. That is not a regression of the engine.
+        let mut base = doc("lsqb", vec![row("q9", 1_200_000.0, true)]);
+        base.fairness = r#"{"seconds":1800}"#.into();
+        let stopped = Row {
+            cause: Some("query_status_timeout".into()),
+            ..row("q9", 900_000.0, false)
+        };
+        let mut cand = doc("lsqb", vec![stopped]);
+        cand.fairness = r#"{"seconds":900}"#.into();
+        assert!(matches!(
+            gate_compare(&base, &cand),
+            Err(CompareRefusal::CeilingDecided { .. })
+        ));
+    }
+
+    #[test]
+    fn every_other_check_still_runs_before_the_text_question() {
+        // Per-key text must not become a way round the rig or the fairness
+        // block: those refusals come first, exactly as in `compare`.
+        let base = under("1111", vec![issued("bi1", 10.0, "MATCH (a) RETURN a")]);
+        let mut cand = under("2222", vec![issued("bi1", 10.0, "MATCH (a) RETURN a")]);
+        cand.fairness = r#"{"thread_cap": 6}"#.into();
+        assert!(matches!(
+            gate_compare(&base, &cand),
+            Err(CompareRefusal::Fairness { .. })
+        ));
+        let mut cand = under("2222", vec![issued("bi1", 10.0, "MATCH (a) RETURN a")]);
+        cand.rig = Some(r#"{"name": "elsewhere"}"#.into());
+        assert!(matches!(
+            gate_compare(&base, &cand),
+            Err(CompareRefusal::Rig { .. })
+        ));
     }
 }

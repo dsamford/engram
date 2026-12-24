@@ -35,7 +35,7 @@ fn rel(g: &Graph, a: u64, t: &str, b: u64, w: i64) -> u64 {
     g.create_rel(a, t, b, &m).expect("rel")
 }
 
-/// A hub with 600 LIKES and 400 MEMBER_OF edges out, 800 CREATED edges in,
+/// A hub with 600 LIKES and 400 FLOWS_INTO edges out, 800 CREATED edges in,
 /// and a handful of KNOWS each way — the shape of an SNB person's row.
 fn hub() -> (Graph, u64) {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
@@ -51,7 +51,7 @@ fn hub() -> (Graph, u64) {
     }
     for i in 0..400 {
         let f = make("Forum");
-        rel(&g, h, "MEMBER_OF", f, i);
+        rel(&g, h, "FLOWS_INTO", f, i);
     }
     for i in 0..800 {
         let m = make("Message");
@@ -78,7 +78,7 @@ fn only(g: &Graph, rels: Vec<u64>, types: &[&str]) -> Vec<u64> {
 fn a_typed_adjacency_read_equals_the_whole_row_filtered_in_order() {
     let (g, h) = hub();
     for dir in [Dir::Out, Dir::In, Dir::Both] {
-        for types in [&["KNOWS"][..], &["KNOWS", "LIKES"][..], &["CREATED", "MEMBER_OF"][..]] {
+        for types in [&["KNOWS"][..], &["KNOWS", "LIKES"][..], &["CREATED", "FLOWS_INTO"][..]] {
             let owned: Vec<String> = types.iter().map(|t| t.to_string()).collect();
             let all = g.incident_rel_ids(h, dir, None).expect("all");
             let (narrow, t) = engram_observe::with_trace(|| {

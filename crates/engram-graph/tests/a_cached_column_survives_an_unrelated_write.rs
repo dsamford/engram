@@ -94,7 +94,7 @@ fn corpus(index_first_name: bool) -> Graph {
 }
 
 /// A write that touches NEITHER Person's membership NOR `firstName`: it
-/// creates a Message. This is the platform mix's write, in miniature.
+/// creates a Message. This is an application mix's write, in miniature.
 fn unrelated_write(g: &Graph, seq: i64) {
     let mut m = BTreeMap::new();
     m.insert("id".to_string(), Value::Int(1_000_000 + seq));

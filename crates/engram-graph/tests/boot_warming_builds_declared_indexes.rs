@@ -145,12 +145,12 @@ fn warming_builds_the_composite_not_just_its_single_keys() {
     let g = graph();
     ddl(
         &g,
-        "CREATE INDEX u_ut FOR (n:UserDataNode) ON (n.userId, n.nodeType)",
+        "CREATE INDEX u_ut FOR (n:Alder) ON (n.userId, n.nodeType)",
     );
     for i in 0..32 {
         run(
             &g,
-            &format!("CREATE (:UserDataNode {{userId: 'u{i}', nodeType: 'note'}})"),
+            &format!("CREATE (:Alder {{userId: 'u{i}', nodeType: 'note'}})"),
         );
     }
 
@@ -209,6 +209,38 @@ fn warming_builds_declared_fulltext_indexes() {
         built >= 1,
         "warming built {built} fulltext index(es); one was declared."
     );
+}
+
+#[test]
+fn warming_builds_declared_vector_indexes_at_the_dimension_they_hold() {
+    let _warm = warm_guard();
+    // The last declared kind no warm pass covered: the first query of a
+    // vector index built it on the client's thread. One index declares its
+    // dimension; the other is warmed at the length of the vectors it holds.
+    let g = graph();
+    ddl(
+        &g,
+        "CREATE VECTOR INDEX declared FOR (d:Doc) ON d.e \
+         OPTIONS {indexConfig: {`vector.dimensions`: 3}}",
+    );
+    ddl(&g, "CREATE VECTOR INDEX inferred FOR (p:Para) ON p.e");
+    ddl(&g, "CREATE VECTOR INDEX empty FOR (x:Nothing) ON x.e");
+    for i in 0..20 {
+        run(&g, &format!("CREATE (:Doc {{e: [1.0, {i}.0, 0.5]}})"));
+        run(&g, &format!("CREATE (:Para {{e: [{i}.0, 1.0]}})"));
+    }
+    assert!(g.vector_index_stats("declared").is_empty(), "nothing built before the warm");
+
+    let before = counters::WARM_VECTOR_INDEXES.load(Relaxed);
+    let _ = g.warm();
+    let built = counters::WARM_VECTOR_INDEXES.load(Relaxed) - before;
+
+    assert_eq!(built, 2, "two indexes hold vectors; the third has nothing to build");
+    let declared = g.vector_index_stats("declared");
+    assert_eq!((declared.len(), declared[0].dim, declared[0].live), (1, 3, 20));
+    let inferred = g.vector_index_stats("inferred");
+    assert_eq!((inferred.len(), inferred[0].dim, inferred[0].live), (1, 2, 20));
+    assert!(g.vector_index_stats("empty").is_empty());
 }
 
 #[test]

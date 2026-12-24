@@ -1,0 +1,261 @@
+# Gate G4, availability: no tenant, and no unauthenticated peer, can stall
+# another tenant, lock it out, or make the server refuse it.
+#
+# Each entry reverts one fix the gate's test was built to hold, and the
+# phase of crates/engram-server/tests/no_tenant_can_stall_or_lock_out_another.rs
+# that the fix answers must fail. Its `expect` names the assertion that
+# fails there, after the phase's own words where one stretch of the message
+# holds both. Every assertion in a phase names the phase, so the phase's
+# words alone would take any failure in it, a 99th-percentile bound missed
+# on a loaded runner among them, for a kill. The tests beside it are the
+# fix's own, which fail more directly.
+
+[[canary]]
+name = "g4-a-realm-takes-every-connection-slot"
+gate = "G4"
+what = "one realm's sessions may hold every connection slot, so another realm's next connection is closed before its handshake (M41)"
+file = "crates/engram-authz/src/limit.rs"
+old = '''
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (per_realm == 0 || n < per_realm).then_some(n + 1))
+'''
+new = '''
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n + 1))
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "a_connection_past_its_principals_or_its_realms_cap_is_refused"
+
+# Phase (i): realm 1's sessions are refused only at the server's own cap,
+# in the server's words, not at the realm's share.
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "the most it serves at once"
+
+[[canary]]
+name = "g4-a-realm-runs-on-every-worker"
+gate = "G4"
+what = "one realm's statements may take every engine worker while another realm is served, so a neighbour's slow statements leave its short ones no worker (H11)"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    (workers > 1 && realms > 1).then(|| ((workers - 1) / (realms - 1)).max(1))
+'''
+new = '''
+    (workers > 1 && realms > 1 && false).then(|| ((workers - 1) / (realms - 1)).max(1))
+'''
+
+# Phase (i): realm 2's statement waits past the test's patience for a worker,
+# which the run helper reports in these words.
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "its worker is held"
+
+# H11's own tests of the share (the H11-workers fix stage's canary (A')):
+# every one that puts realm 1's statements on all the workers it may use,
+# or more. The two that do not still pass: the default worker count, and a
+# realm answered on a worker its neighbour leaves idle in any case.
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_long_statement_in_one_realm_does_not_stall_another_realms_short_query"
+fn = "a_long_statement_in_one_realm_does_not_stall_another_realms_short_query"
+expect = "its worker is held by another realm's statement"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_long_statement_in_one_realm_does_not_stall_another_realms_short_query"
+fn = "a_session_logged_on_before_a_neighbours_long_statements_is_still_answered"
+expect = "its worker is held by another realm's statement"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_long_statement_in_one_realm_does_not_stall_another_realms_short_query"
+fn = "one_realm_cannot_occupy_every_worker"
+expect = "its worker is held by another realm's statement"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_long_statement_in_one_realm_does_not_stall_another_realms_short_query"
+fn = "a_realm_declared_by_statement_divides_the_workers_too"
+expect = "its worker is held by another realm's statement"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_long_statement_in_one_realm_does_not_stall_another_realms_short_query"
+fn = "a_tenants_administrator_is_held_to_its_tenants_share_of_the_workers"
+expect = "was answered while realm 1's statements ran on every worker but one"
+
+[[canary]]
+name = "g4-a-token-is-throttled-by-the-source-alone"
+gate = "G4"
+what = "a bearer LOGON claims no principal for the throttle, so a neighbour's failures from a shared address back off another tenant's token logon there"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let claimed = sec.authenticator.claimed(&creds);
+'''
+new = '''
+        let claimed = creds.claimed().map(str::to_string);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "(ii) realm 1 floods failed logins: realm 2's bea's token LOGON was refused"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_neighbours_bad_tokens_do_not_delay_another_tenants_token_logon"
+
+# The gate catches this one because each phase logs realm 2's token user on
+# from an address she has never used BEFORE her logon at the shared address:
+# that logon's success clears what forged failures charged against her
+# everywhere, so in the other order the phase passes with the fix reverted.
+[[canary]]
+name = "g4-a-forged-token-backs-its-subject-off-everywhere"
+gate = "G4"
+what = "failures under a token's unverified claim back its subject off at every address, so a neighbour's forged tokens hold back another tenant's user wherever she has not logged on"
+file = "crates/engram-authz/src/throttle.rs"
+old = '''
+    !crate::authn::is_issued_claim(principal) && !crate::authn::is_certificate_claim(principal)
+'''
+new = '''
+    !crate::authn::is_certificate_claim(principal)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "(vii) realm 1 forges tokens naming realm 2's token user, from addresses of its own: realm 2's bea's token LOGON from an address she had never logged on from was refused"
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "throttling"
+fn = "a_forged_token_claiming_a_subject_does_not_hold_it_back_at_another_address"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_neighbours_forged_tokens_naming_a_subject_do_not_delay_it_from_another_address"
+
+[[canary]]
+name = "g4-a-flood-of-failed-logins-never-backs-off-its-source"
+gate = "G4"
+what = "failed logins are never charged to their source, so a flood against account after account is never slowed"
+file = "crates/engram-authz/src/throttle.rs"
+old = '''
+        if charge_source && counted(source) {
+'''
+new = '''
+        if false && charge_source && counted(source) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "no failed login was throttled, so the flood never backed off its source"
+
+[[canary]]
+name = "g4-the-program-is-one-throttled-source"
+gate = "G4"
+what = "every in-process connection is throttled as one counted source, so one caller's failed logons hold back every other caller's first logon"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            Origin::InProcess => engram_authz::uncounted_source(IN_PROCESS_SOURCE),
+'''
+new = '''
+            Origin::InProcess => IN_PROCESS_SOURCE.to_string(),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_in_process_session_and_a_loopback_peer_are_throttled_apart"
+fn = "failed_in_process_logons_do_not_hold_back_a_loopback_peers_logon"
+expect = "the program was held back as a source"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_in_process_session_and_a_loopback_peer_are_throttled_apart"
+fn = "in_process_logons_that_claim_no_principal_do_not_hold_back_a_loopback_peers_logon"
+expect = "the program was held back as a source"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_in_process_session_and_a_loopback_peer_are_throttled_apart"
+fn = "one_in_process_callers_failed_logons_do_not_hold_back_another_in_process_callers_logon"
+expect = "held back another in-process caller's first LOGON"
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_in_process_callers_failed_logons_hold_back_no_other_caller"
+fn = "one_callers_failed_logons_against_many_accounts_do_not_hold_back_another_callers_logon"
+
+# The gate's relative bounds (ledger L-1731): realm 2's 99th percentile, and
+# each of its LOGONs, are held to a bound past what a server with no
+# neighbours takes, asked in step, so a stall that ends is a finding too:
+# realm 2 answered a second late, never refused and never past the test's
+# patience. Every entry above kills through a refusal, or the ten seconds
+# after which a worker reads as held, so none shows the bounds catch one. No
+# fault of the serving code gives a delay confined to one realm, so these
+# put one in the seam a session passes at each RUN and at each LOGON's
+# answer (`stall_seam_for_test`, built into a test build alone). The server
+# with no neighbours serves realm 1 only, so it is never slowed with realm 2.
+
+[[canary]]
+name = "g4-one-realms-statements-answer-late"
+gate = "G4"
+what = "every twentieth statement realm 2 runs waits 900 ms first, a stall that ends, which neither a refusal nor a held worker shows"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+fn stall_seam_for_test(_realm: Realm, _at: Stall) {}
+'''
+new = '''
+fn stall_seam_for_test(realm: Realm, at: Stall) {
+    static STATEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if realm == Realm(2)
+        && at == Stall::Statement
+        && STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 20 == 0
+    {
+        std::thread::sleep(std::time::Duration::from_millis(900));
+    }
+}
+'''
+
+# With realm 1 idle, before any neighbour does anything: realm 2's short
+# statements miss the bound at the 99th percentile, the third slowest of 200.
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "at the 99th percentile (max"
+
+[[canary]]
+name = "g4-one-realms-logons-answer-late"
+gate = "G4"
+what = "every LOGON of realm 2's is answered 2.5 s late, a stall that ends, which neither a refusal nor the test's patience shows"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+fn stall_seam_for_test(_realm: Realm, _at: Stall) {}
+'''
+new = '''
+fn stall_seam_for_test(realm: Realm, at: Stall) {
+    if realm == Realm(2) && at == Stall::Logon {
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+    }
+}
+'''
+
+# With realm 1 idle: bea's token LOGON from a new address misses the LOGON
+# bound past what the server with no neighbours takes to log a client on.
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "a server with no neighbours took to log a client on by password"

@@ -174,9 +174,170 @@ pub fn parse_time_of_day(s: &str) -> Option<(i64, &str)> {
     Some((nanos, rest))
 }
 
+/// The greatest UTC offset, either way: 18:00, as in Neo4j (and in the
+/// `java.time` it stands on).
+pub const MAX_OFFSET_SECONDS: i32 = 18 * 3600;
+
+/// The first day a date has, in days from 1970-01-01: -999999999-01-01.
+pub const MIN_EPOCH_DAY: i64 = -365_243_219_162;
+
+/// The last day a date has, in days from 1970-01-01: 999999999-12-31.
+pub const MAX_EPOCH_DAY: i64 = 365_241_780_471;
+
+/// The nanoseconds of a day.
+pub const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+
+/// The seconds a duration's month counts as when its whole is asked to fit
+/// 64 bits: Neo4j's figure, measured at its edge (3,507,324,295,523 months
+/// are a duration and one more is not).
+pub const AVG_SECONDS_PER_MONTH: i64 = 2_629_746;
+
+/// A temporal's field out of the bounds a calendar and a clock have (ledger
+/// L-2271): the field, by the name Bolt gives it, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutOfBounds {
+    /// `days`, `seconds`, `nanoseconds`, `tz_offset_seconds`, `tz_id` or
+    /// `months`.
+    pub field: &'static str,
+    /// What it is, and what it may be.
+    pub why: String,
+}
+
+impl std::fmt::Display for OutOfBounds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "`{}` {}", self.field, self.why)
+    }
+}
+
+/// THE BOUNDS OF A TEMPORAL VALUE (ledger L-2271): the one place they are
+/// held. The Bolt decoder calls this for every temporal a client's
+/// structure makes, and every built-in's answer passes it, so text, a map
+/// and the wire agree on what a temporal may be. Anything that is no
+/// temporal is in bounds.
+///
+/// The bounds are Neo4j's where it has them, measured with constants:
+///
+/// - a DATE is within the years -999999999 to 999999999;
+/// - a TIME OF DAY is 0 to 86,399,999,999,999 nanoseconds;
+/// - the NANOSECONDS OF A SECOND are 0 to 999,999,999;
+/// - an OFFSET is within 18:00 of UTC;
+/// - a DATE-TIME's local date and time are within the same years as a date;
+/// - a ZONE ID is not empty;
+/// - a DURATION's nanoseconds are 0 to 999,999,999 (carried into its
+///   seconds, [`duration_of`]), and its whole, counted in seconds with a
+///   month as [`AVG_SECONDS_PER_MONTH`] and a day as 86,400, fits 64 bits,
+///   each product and each sum.
+pub fn check(v: &crate::value::Value) -> Result<(), OutOfBounds> {
+    use crate::value::Value;
+    fn out(field: &'static str, why: String) -> Result<(), OutOfBounds> {
+        Err(OutOfBounds { field, why })
+    }
+    fn nanos_of_day(nanos: i64) -> Result<(), OutOfBounds> {
+        if (0..NANOS_PER_DAY).contains(&nanos) {
+            return Ok(());
+        }
+        out("nanoseconds", format!("is {nanos}: a time of day is 0 to {} nanoseconds", NANOS_PER_DAY - 1))
+    }
+    fn nanos_of_second(nanos: i64) -> Result<(), OutOfBounds> {
+        if (0..1_000_000_000).contains(&nanos) {
+            return Ok(());
+        }
+        out("nanoseconds", format!("is {nanos}: the nanoseconds of a second are 0 to 999999999"))
+    }
+    fn offset(seconds: i32) -> Result<(), OutOfBounds> {
+        if (-MAX_OFFSET_SECONDS..=MAX_OFFSET_SECONDS).contains(&seconds) {
+            return Ok(());
+        }
+        out("tz_offset_seconds", format!("is {seconds}: an offset is within 18:00 of UTC, {MAX_OFFSET_SECONDS} seconds either way"))
+    }
+    fn local_second(seconds: Option<i64>) -> Result<(), OutOfBounds> {
+        match seconds {
+            Some(s) if (MIN_EPOCH_DAY * 86_400..=MAX_EPOCH_DAY * 86_400 + 86_399).contains(&s) => Ok(()),
+            _ => out("seconds", "is past the years -999999999 to 999999999 a date and time are within".to_string()),
+        }
+    }
+    match v {
+        Value::Date(days) if !(MIN_EPOCH_DAY..=MAX_EPOCH_DAY).contains(days) => {
+            out("days", format!("is {days}: a date is within the years -999999999 to 999999999"))
+        }
+        Value::LocalTime(nanos) => nanos_of_day(*nanos),
+        Value::Time { nanos, offset_seconds } => {
+            nanos_of_day(*nanos)?;
+            offset(*offset_seconds)
+        }
+        Value::LocalDateTime { epoch_seconds, nanos } => {
+            nanos_of_second(i64::from(*nanos))?;
+            local_second(Some(*epoch_seconds))
+        }
+        Value::DateTime {
+            epoch_seconds,
+            nanos,
+            offset_seconds,
+            zone,
+        } => {
+            nanos_of_second(i64::from(*nanos))?;
+            offset(*offset_seconds)?;
+            if zone.as_deref() == Some("") {
+                return out("tz_id", "is empty: it names no time zone".to_string());
+            }
+            local_second(epoch_seconds.checked_add(i64::from(*offset_seconds)))
+        }
+        Value::Duration {
+            months,
+            days,
+            seconds,
+            nanos,
+        } => {
+            nanos_of_second(i64::from(*nanos))?;
+            let Some(of_months) = months.checked_mul(AVG_SECONDS_PER_MONTH) else {
+                return out("months", format!("is {months}: past what a duration holds"));
+            };
+            let Some(of_days) = days.checked_mul(86_400) else {
+                return out("days", format!("is {days}: past what a duration holds"));
+            };
+            match of_months.checked_add(of_days).and_then(|whole| whole.checked_add(*seconds)) {
+                Some(_) => Ok(()),
+                None => out(
+                    "seconds",
+                    format!("is {seconds}, with {months} months and {days} days: the whole is past what a duration holds"),
+                ),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A DURATION FROM ITS FOUR FIELDS, its nanoseconds any 64-bit count (as
+/// Bolt carries them): carried into the seconds as Neo4j carries them
+/// (`{nanoseconds: 5000000000}` is five seconds; one nanosecond short of a
+/// second below zero is `-1` second and `999999999`), then held to
+/// [`check`].
+pub fn duration_of(months: i64, days: i64, seconds: i64, nanos: i64) -> Result<crate::value::Value, OutOfBounds> {
+    let Some(carried) = seconds.checked_add(nanos.div_euclid(1_000_000_000)) else {
+        return Err(OutOfBounds {
+            field: "seconds",
+            why: format!("is {seconds}, with {nanos} nanoseconds: together they are past what a duration holds"),
+        });
+    };
+    let v = crate::value::Value::Duration {
+        months,
+        days,
+        seconds: carried,
+        nanos: nanos.rem_euclid(1_000_000_000) as i32,
+    };
+    check(&v)?;
+    Ok(v)
+}
+
 /// A zone suffix: `Z`, `+HH:MM`, `-HH[:]MM`, `+HH`, or a bracketed zone id
 /// (`[America/New_York]` after an offset, as ISO/Neo4j prints). Returns
 /// (offset seconds, zone id, rest).
+///
+/// AN OFFSET IS HELD TO THE RANGE A CLOCK HAS (ledger L-2270), which is
+/// Neo4j's, measured: hours to 18, minutes and seconds under 60, and the
+/// whole within 18:00 either way. Anything else is `None`: `+19:00` and
+/// `+24:00` were read, `+01:60` became `+02:00`, and `+99:99` was read and
+/// written back as `+100:39`.
 pub fn parse_zone(s: &str) -> Option<(Option<i32>, Option<String>, &str)> {
     let (offset, rest) = if let Some(r) = s.strip_prefix('Z') {
         (Some(0), r)
@@ -196,6 +357,9 @@ pub fn parse_zone(s: &str) -> Option<(Option<i32>, Option<String>, &str)> {
             None => (0, r),
         };
         let secs = (h as i32) * 3600 + (m as i32) * 60 + (sec as i32);
+        if h > 18 || m > 59 || sec > 59 || secs > MAX_OFFSET_SECONDS {
+            return None;
+        }
         (Some(if sign == '-' { -secs } else { secs }), r)
     } else {
         (None, s)
@@ -358,8 +522,28 @@ pub fn format_date(days: i64) -> String {
     }
 }
 
-/// Format nanos-since-midnight as `HH:MM:SS[.fffffffff]` (trailing zeros
-/// trimmed to millisecond groups, as Neo4j prints).
+/// Format nanos-since-midnight as Cypher's `toString` writes a time of day
+/// (ledger L-2260), which is Neo4j's form: `HH:MM:SS` always, then the
+/// fraction's digits with no trailing zero. `10:30:00`, `10:30:15.5`,
+/// `10:30:15.000001`.
+pub fn format_time_of_day_in_full(nanos: i64) -> String {
+    let h = nanos / 3_600_000_000_000;
+    let m = (nanos / 60_000_000_000) % 60;
+    let s = (nanos / 1_000_000_000) % 60;
+    let n = nanos % 1_000_000_000;
+    let mut out = format!("{h:02}:{m:02}:{s:02}");
+    if n != 0 {
+        out.push('.');
+        out.push_str(format!("{n:09}").trim_end_matches('0'));
+    }
+    out
+}
+
+/// Format nanos-since-midnight in the openCypher TCK's canonical form:
+/// `HH:MM`, the seconds field only where it or the fraction is not zero,
+/// and the fraction in groups of three digits. What a result value is
+/// rendered as for the TCK's comparison; NOT what `toString` writes (see
+/// [`format_time_of_day_in_full`]).
 pub fn format_time_of_day(nanos: i64) -> String {
     let h = nanos / 3_600_000_000_000;
     let m = (nanos / 60_000_000_000) % 60;

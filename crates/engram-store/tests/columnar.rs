@@ -363,9 +363,18 @@ fn is_sealed_still_answers_for_blocked_rows() {
 fn sealed_ciphertext_stays_in_row_form() {
     let s = Store::new();
     // Sealed values are opaque bytes under the crypto layer's rules — the
-    // layout must not touch them, whatever they happen to decode as.
+    // layout must not touch them. (That it goes by the FLAG, whatever the bytes
+    // decode as, is pinned inside the crate: real ciphertext never decodes as
+    // a record, and nothing else can be passed as sealed any more.)
+    let mut sealer = engram_crypto::Sealer::new(
+        engram_crypto::derive_dek(&[7; 32], Realm(1)),
+        engram_crypto::StreamId(0),
+    );
+    let mut envs = Vec::new();
     for i in 0..COLUMNAR_MIN_ROWS as u32 + 8 {
-        s.put(&prefix(), &body(i), StoredValue::Sealed(head_record(i)))
+        let env = sealer.seal(&engram_crypto::Secret::new(head_record(i)));
+        envs.push(env.clone().into_vec());
+        s.put(&prefix(), &body(i), StoredValue::Sealed(env))
             .expect("put");
     }
     s.seal().expect("seal");
@@ -377,7 +386,7 @@ fn sealed_ciphertext_stays_in_row_form() {
     );
     assert_eq!(
         s.get(&prefix(), &body(2)),
-        Some(head_record(2)),
+        Some(envs[2].clone()),
         "reads unchanged"
     );
     assert_eq!(

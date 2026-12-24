@@ -1,0 +1,1 @@
+MATCH (p:Person) RETURN [x IN p.scores WHERE x > 3 | x * 2] AS doubled, [(p)-[:LIKES]->(m) | m.title] AS liked, CASE WHEN p.age < 18 THEN 'minor' WHEN p.age IS NULL THEN null ELSE 'adult' END AS band, reduce(t = 0, s IN p.scores | t + s) AS total

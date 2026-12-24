@@ -1,0 +1,1 @@
+MATCH (f:Forum) CALL { WITH f MATCH (f)-[:HAS_MEMBER]->(p:Person) RETURN p UNION WITH f MATCH (f)-[:HAS_MODERATOR]->(p:Person) RETURN p } RETURN f.title, count(p)

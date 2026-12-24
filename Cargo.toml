@@ -1,22 +1,21 @@
 [workspace]
 resolver = "3"
-members = ["crates/engram-observe", "crates/engram-runtime", "crates/engram-key", "crates/engram-store", "crates/engram-log", "crates/engram-sim", "crates/engram-exec", "crates/engram-crypto", "crates/engram-objstore", "crates/engram-blob", "crates/engram-proc", "crates/engram-cypher", "crates/engram-graph", "crates/engram-bolt", "crates/engram-server", "crates/engram-bench", "crates/engram-tck", "xtask"]
+members = ["crates/engram-observe", "crates/engram-runtime", "crates/engram-key", "crates/engram-store", "crates/engram-log", "crates/engram-sim", "crates/engram-exec", "crates/engram-crypto", "crates/engram-keystore", "crates/engram-authz", "crates/engram-audit", "crates/engram-bao", "crates/engram-oidc", "crates/engram-objstore", "crates/engram-blob", "crates/engram-proc", "crates/engram-cypher", "crates/engram-graph", "crates/engram-bolt", "crates/engram-server", "crates/engram-bench", "crates/engram-tck", "crates/engram", "crates/engram-capi", "crates/engram-test-tls", "xtask"]
 
 [workspace.package]
 edition = "2024"
 # ── ONE version for the whole workspace ────────────────────────────────────
 #
-# Every member inherits this (`version.workspace = true`). It was a literal in
-# all 17 manifests, which means a release bump is 17 edits and a missed one is a
+# Every member inherits this (`version.workspace = true`). A literal in each
+# manifest would make a release bump one edit per crate, and a missed one a
 # crate published at the wrong version — the kind of mistake that is permanent
 # on crates.io.
-version = "0.2.1"
+version = "0.3.0"
 # MIT, per the owner's decision: everything public, no open core.
 #
 # NOTE: the workspace declares the licence; the LICENSE file at the root is what
-# actually grants it, and that file needs a copyright HOLDER, which is still an
-# open decision. This field being right does not make the tree publishable on
-# its own.
+# actually grants it, and names the copyright holder. This field being right
+# does not make the tree publishable on its own.
 license = "MIT"
 # The public mirror. This string ends up in crates.io metadata, where it is
 # permanent — so it names the repository the published tree actually appears in,
@@ -37,7 +36,21 @@ repository = "https://github.com/dsamford/engram"
 # checks every member inherits this exact value, and CI additionally builds with
 # a toolchain pinned to it. A version number nothing verifies is documentation,
 # not a constraint.
-rust-version = "1.85"
+#
+# Why 1.88 (raised from 1.85 on 2026-09-28, at the owner's direction): 1.85 was
+# only the floor edition 2024 forces, and no consumer was recorded as needing
+# it. It began to cost: the fix for RUSTSEC-2026-0009 (`time` 0.3.47) needs
+# 1.88, so an MSRV-aware resolve kept the vulnerable version, and 0.2.1 had to
+# rewrite `let` chains, which 1.88 accepts. Raise it again when a fix or a
+# language feature needs it — deliberately, with a line here saying which.
+#
+# Why 1.89 (raised from 1.88 on 2026-10-05, remediation decision D13):
+# `std::fs::File::try_lock`, stabilised in 1.89, is how the key table is held
+# by one process at a time (remediation plan M19). The lock is the operating
+# system's, so a process that dies gives it back, and it needs neither
+# `unsafe` nor a dependency; the alternative, an exclusive lock FILE, is left
+# behind by every crash and needs a human to remove it.
+rust-version = "1.89"
 
 [workspace.dependencies]
 # ── Every internal dependency carries a VERSION as well as a path ───────────
@@ -49,23 +62,33 @@ rust-version = "1.85"
 # consumer of the published crate resolves.
 #
 # These must move together with `workspace.package.version`.
-engram-observe = { path = "crates/engram-observe", version = "0.2.1" }
-engram-runtime = { path = "crates/engram-runtime", version = "0.2.1" }
-engram-key = { path = "crates/engram-key", version = "0.2.1" }
-engram-store = { path = "crates/engram-store", version = "0.2.1" }
-engram-log = { path = "crates/engram-log", version = "0.2.1" }
-engram-sim = { path = "crates/engram-sim", version = "0.2.1" }
-engram-exec = { path = "crates/engram-exec", version = "0.2.1" }
-engram-crypto = { path = "crates/engram-crypto", version = "0.2.1" }
-engram-objstore = { path = "crates/engram-objstore", version = "0.2.1" }
-engram-blob = { path = "crates/engram-blob", version = "0.2.1" }
-engram-server = { path = "crates/engram-server", version = "0.2.1" }
-engram-bench = { path = "crates/engram-bench", version = "0.2.1" }
-engram-proc = { path = "crates/engram-proc", version = "0.2.1" }
-engram-cypher = { path = "crates/engram-cypher", version = "0.2.1" }
-engram-graph = { path = "crates/engram-graph", version = "0.2.1" }
-engram-bolt = { path = "crates/engram-bolt", version = "0.2.1" }
-engram-tck = { path = "crates/engram-tck", version = "0.2.1" }
+engram-observe = { path = "crates/engram-observe", version = "0.3.0" }
+engram-runtime = { path = "crates/engram-runtime", version = "0.3.0" }
+engram-key = { path = "crates/engram-key", version = "0.3.0" }
+engram-store = { path = "crates/engram-store", version = "0.3.0" }
+engram-log = { path = "crates/engram-log", version = "0.3.0" }
+engram-sim = { path = "crates/engram-sim", version = "0.3.0" }
+engram-exec = { path = "crates/engram-exec", version = "0.3.0" }
+engram-crypto = { path = "crates/engram-crypto", version = "0.3.0" }
+engram-objstore = { path = "crates/engram-objstore", version = "0.3.0" }
+engram-blob = { path = "crates/engram-blob", version = "0.3.0" }
+engram-server = { path = "crates/engram-server", version = "0.3.0" }
+engram-bench = { path = "crates/engram-bench", version = "0.3.0" }
+engram-proc = { path = "crates/engram-proc", version = "0.3.0" }
+engram-cypher = { path = "crates/engram-cypher", version = "0.3.0" }
+engram-graph = { path = "crates/engram-graph", version = "0.3.0" }
+engram-bolt = { path = "crates/engram-bolt", version = "0.3.0" }
+engram-tck = { path = "crates/engram-tck", version = "0.3.0" }
+engram-keystore = { path = "crates/engram-keystore", version = "0.3.0" }
+engram-authz = { path = "crates/engram-authz", version = "0.3.0" }
+engram-audit = { path = "crates/engram-audit", version = "0.3.0" }
+engram-bao = { path = "crates/engram-bao", version = "0.3.0" }
+engram-oidc = { path = "crates/engram-oidc", version = "0.3.0" }
+# The library: what a program that embeds Engram depends on.
+engram = { path = "crates/engram", version = "0.3.0" }
+# The C ABI over the library: `engram_c`, a shared library and a header, for
+# every language that can call C. Listed here so its own tests can name it.
+engram-capi = { path = "crates/engram-capi", version = "0.3.0" }
 
 # ── The one-`cc`-invocation purity rule ────────────────────────────────────
 #
@@ -105,6 +128,117 @@ regex = { version = "1", default-features = false, features = ["std", "unicode",
 regex-syntax = { version = "0.8", default-features = false, features = ["unicode"] }
 tz-rs = { version = "0.7", default-features = false, features = ["std"] }
 tzdb = { version = "0.7", default-features = false }
+# `getrandom` — `randomUUID()`'s 122 random bits, read from the operating
+# system on every call (engram-cypher only). Not key material: keys come from
+# the key ring's one audited source (`ring`). The same crate and version that
+# `ring`'s `SystemRandom` reads through, so the tree gains an edge, not a
+# package or a build script.
+getrandom = { version = "0.2", default-features = false }
+# ── Arrow and Parquet, for `engram-server export` and `import` (A7) ─────────
+#
+# Used by the server CLI's dataset commands; inside the serving process by
+# `engram.export.file`'s Parquet form, which encodes a label's decrypted
+# values before the file is sealed (parquet, arrow-array, arrow-schema); and
+# by `open-export`, which reads an opened Parquet export's footer to count its
+# rows (parquet). The engine never links them. Default features OFF, and
+# Snappy the only codec, because it is pure Rust and is what pyarrow writes by
+# default. zstd would bring a C build under the one-`cc` rule above for a
+# codec nobody here has asked for.
+parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
+arrow-array = { version = "60", default-features = false }
+arrow-schema = { version = "60", default-features = false }
+arrow-ipc = { version = "60", default-features = false }
+
+# ── Key management: the foundations, not a rewrite (security milestone §3) ──
+#
+# The owner's rule for this milestone: HTTP, authentication and key management
+# are areas where vetted, hardened crates are the foundation and nothing is
+# written in-tree that one of them does well. Each entry says what it is
+# trusted with.
+#
+# `zeroize` — the guarantee that key material, unlock keys and plaintext
+# buffers are overwritten on drop. A plain `fill(0)` before a free is a store
+# the optimiser may delete; `zeroize` is the volatile write that it may not.
+# RustCrypto, no dependencies, MSRV 1.85.
+zeroize = { version = "1", default-features = false, features = ["std"] }
+# `argon2` — the passphrase unlock source's KDF (argon2id). Password hashing is
+# exactly the code that must not be written in-tree: memory-hard, side-channel
+# conscious, parameterised. RustCrypto, pure Rust, MSRV 1.85. `password-hash`
+# for local-account verifiers as PHC strings, compared in constant time by the
+# crate; no `getrandom` — salts come from the injected `KeyRng`.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize", "password-hash"] }
+# `blahaj` — k-of-n Shamir secret sharing over GF(256), for the split unlock
+# source, so no single operator can unseal the keystore alone. The maintained
+# fork of `sharks`, zeroizing its memory. MIT. Built WITHOUT `std`, which is
+# what would pull in its own thread-local generator: the dealer draws its
+# coefficients from the injected `KeyRng` through `rand_core`'s trait, so every
+# byte of key material in the tree comes from one audited source.
+blahaj = { version = "0.6", default-features = false, features = ["zeroize_memory"] }
+# `rand_core` — the trait `blahaj`'s dealer takes a generator through, at the
+# version it names. The trait only: no generator, no `getrandom`.
+rand_core = { version = "0.6", default-features = false }
+
+# ── Transport and configuration (security milestone §4.1) ─────────────────
+#
+# `rustls` — TLS 1.2/1.3 and mutual TLS for Bolt. `ring` is the provider, the
+# same backend `engram-crypto` uses, and `default-features = false` is what
+# keeps `aws-lc-rs` (banned in deny.toml, a second `cc` build) out: losing FIPS
+# is the recorded cost. `std` for the stream types, `tls12` because drivers in
+# the field still negotiate 1.2. No `logging`: rustls would log through `log`.
+# Its `pki-types` re-export parses PEM, so no separate PEM crate.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# `rustls-webpki` — the certificate path verification rustls's client
+# verifier runs, called directly only to keep the path it finds, which rustls
+# does not report: the path's anchor names the authority a client
+# certificate's chain ended at, and so whether it is an administrative one
+# (remediation plan M2). The crate and version rustls already depends on, with
+# no provider of its own: the algorithms are `ring`'s, from rustls's provider.
+# `alloc` for revocation lists parsed once.
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
+# `x509-cert` — reads a VERIFIED client certificate's subject, SAN URIs (the
+# SPIFFE ID) and public key, which rustls deliberately does not expose. It
+# parses; it never decides trust — rustls's verifier already did. RustCrypto,
+# pure Rust.
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+# `toml` + `serde` — the configuration file, parsed by the server adapter only:
+# no engine crate reads configuration. `deny_unknown_fields` everywhere is the
+# point of a typed parse — a misspelt security key fails the boot.
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+
+# ── OpenBao (security milestone §6.1–§6.2) ──────────────────────────────────
+#
+# `ureq` — the HTTP client `engram-bao` talks to OpenBao through. Blocking,
+# because the custodian trait is synchronous and the adapter owns its threads:
+# no async runtime enters the tree for it. `rustls-no-provider` with the
+# provider set explicitly to `ring` on every agent, so neither `aws-lc-rs` nor
+# a bundled root store comes with it — OpenBao's authority is configured, never
+# assumed. `json` for request and response bodies. No gzip, no cookies.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "json"] }
+# `serde_json` — OpenBao's request and response bodies. The same crate `ureq`
+# already parses them with.
+serde_json = { version = "1", default-features = false, features = ["std"] }
+# `base64` — Transit's plaintext and associated data are base64 on the wire.
+# The version `ureq` already depends on.
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+# `rcgen` — the certificate signing request a server sends OpenBao PKI, so its
+# TLS private key is generated here and never leaves the process. `ring` for
+# the key, the same provider as everything else.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
+
+# ── OpenID Connect (security milestone §4.3) ────────────────────────────────
+#
+# `jsonwebtoken` — verifies the identity provider's signature on a bearer
+# token, and its expiry, audience and issuer. Signature verification is
+# exactly the code that must not be written in-tree. Version 9 verifies with
+# `ring`, the backend everything else uses; the default `use_pem` is for the
+# tests' stand-in provider. `engram-oidc` refuses the shared-secret algorithms
+# outright, so the crate's HMAC support is never reachable from a token.
+jsonwebtoken = { version = "9.3", default-features = false, features = ["use_pem"] }
+# `rustls-native-certs` — the operating system's roots, for an identity
+# provider behind a public certificate. Opt-in per issuer (`system_roots`);
+# a configured authority is used either way.
+rustls-native-certs = "0.8"
 
 [workspace.lints.rust]
 # ── Determinism, enforced by the compiler where it can be ──────────────────
@@ -135,6 +269,13 @@ private_intra_doc_links = "deny"
 [workspace.lints.clippy]
 disallowed_methods = "deny"
 disallowed_types = "deny"
+# Allowed at the MSRV raise to 1.88 (2026-09-28), when `let` chains became
+# available and this lint began asking for them at 330 sites written before
+# they existed. Rewriting them is churn with no change in behaviour, across
+# files other work is editing; new code may use `let` chains, and a site can be
+# collapsed whenever its file is touched. `cargo clippy --fix -- -A clippy::all
+# -W clippy::collapsible_if` converts them all when that is wanted.
+collapsible_if = "allow"
 
 [profile.release]
 debug = 1

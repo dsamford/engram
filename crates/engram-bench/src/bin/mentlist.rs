@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 //! Where does the MENTIONS top-30 aggregate spend its time?
 //!
-//! On the production mirror `MATCH (n:UserDataNode {userId: $u})-[:MENTIONS]->
+//! On the production mirror `MATCH (n:Alder {userId: $u})-[:DRIFTS_TO]->
 //! (e) RETURN e.name AS name, coalesce(e.type, 'unknown') AS type, count(*)
 //! AS cnt ORDER BY cnt DESC LIMIT toInteger(30)` runs 250–280 ms against
 //! Neo4j's ~210 (v161/v162): 37,273 point gets over the distinct ends (fix
@@ -51,7 +51,7 @@ fn seed(i: i64) -> BTreeMap<String, Value> {
         m.insert(k, v);
     }
     if i % 9 == 0 {
-        m.insert("abuseStatus".to_string(), Value::Str("clean".into()));
+        m.insert("cedarFrond".to_string(), Value::Str("clean".into()));
     }
     m.insert("classified".to_string(), Value::Bool(i % 3 != 0));
     m
@@ -80,8 +80,8 @@ struct Built {
 fn corpus(seeds: i64, ends: i64, outliers: i64, fillers_per_end: i64) -> Built {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     for src in [
-        "CREATE INDEX ud_user FOR (n:UserDataNode) ON (n.userId)",
-        "CREATE INDEX ud_user_type FOR (n:UserDataNode) ON (n.userId, n.nodeType)",
+        "CREATE INDEX ud_user FOR (n:Alder) ON (n.userId)",
+        "CREATE INDEX ud_user_type FOR (n:Alder) ON (n.userId, n.nodeType)",
     ] {
         let ddl = parse_any(src).expect("parse index");
         run_stmt(&g, &ddl, BTreeMap::new()).expect("index");
@@ -113,7 +113,7 @@ fn corpus(seeds: i64, ends: i64, outliers: i64, fillers_per_end: i64) -> Built {
     let mut edges = 0usize;
     for i in 0..seeds {
         let n = g
-            .create_node(&["UserDataNode".into()], &seed(i))
+            .create_node(&["Alder".into()], &seed(i))
             .expect("seed");
         let k = 1 + (i % 4);
         for j in 0..k {
@@ -124,23 +124,23 @@ fn corpus(seeds: i64, ends: i64, outliers: i64, fillers_per_end: i64) -> Built {
             } else {
                 end_ids[(((i * 7919) ^ (j * 104_729)) % ends) as usize]
             };
-            g.create_rel(n, "MENTIONS", target, &BTreeMap::new())
+            g.create_rel(n, "DRIFTS_TO", target, &BTreeMap::new())
                 .expect("mentions");
             edges += 1;
         }
         if !outlier_ids.is_empty() && i % 997 == 0 {
             let t = outlier_ids[(i / 997) as usize % outlier_ids.len()];
-            g.create_rel(n, "MENTIONS", t, &BTreeMap::new())
+            g.create_rel(n, "DRIFTS_TO", t, &BTreeMap::new())
                 .expect("mentions outlier");
             edges += 1;
         }
         if i % 19 == 0 {
             let o = g
-                .create_node(&["UserDataNode".into()], &other)
+                .create_node(&["Alder".into()], &other)
                 .expect("other seed");
             g.create_rel(
                 o,
-                "MENTIONS",
+                "DRIFTS_TO",
                 end_ids[(i % ends) as usize],
                 &BTreeMap::new(),
             )
@@ -200,12 +200,12 @@ fn main() {
         let q = parse_statement(src).expect("parse");
         run_query(&g, &q, params.clone()).expect("run").rows.len()
     };
-    let head = "MATCH (n:UserDataNode {userId: $u})-[:MENTIONS]->(e)";
+    let head = "MATCH (n:Alder {userId: $u})-[:DRIFTS_TO]->(e)";
     let tail = "count(*) AS cnt ORDER BY cnt DESC LIMIT toInteger(30)";
     let cases: &[(&str, String)] = &[
         (
             "seed-count",
-            "MATCH (n:UserDataNode {userId: $u}) RETURN count(n) AS n".to_string(),
+            "MATCH (n:Alder {userId: $u}) RETURN count(n) AS n".to_string(),
         ),
         ("hop-count", format!("{head} RETURN count(*) AS n")),
         (
@@ -233,13 +233,13 @@ fn main() {
         (
             "labelled-end",
             format!(
-                "MATCH (n:UserDataNode {{userId: $u}})-[:MENTIONS]->(e:Entity) RETURN e.name AS name, coalesce(e.type, 'unknown') AS type, {tail}"
+                "MATCH (n:Alder {{userId: $u}})-[:DRIFTS_TO]->(e:Entity) RETURN e.name AS name, coalesce(e.type, 'unknown') AS type, {tail}"
             ),
         ),
         (
             "email-seeds",
             format!(
-                "MATCH (n:UserDataNode {{userId: $u, nodeType: 'email'}})-[:MENTIONS]->(e) RETURN e.name AS name, coalesce(e.type, 'unknown') AS type, {tail}"
+                "MATCH (n:Alder {{userId: $u, nodeType: 'email'}})-[:DRIFTS_TO]->(e) RETURN e.name AS name, coalesce(e.type, 'unknown') AS type, {tail}"
             ),
         ),
     ];

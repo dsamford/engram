@@ -1,0 +1,77 @@
+# The gates of engram-graph's `AccessControl` subsystem that no earlier
+# registry file holds: a hidden label's node is bound by no pattern, a denied
+# property never leaves the engine, and one in a filter is refused by name.
+# Each breaks G2: a grant's deny is enforced end to end. The gate's other
+# canaries are g1-an-entity-parameter-is-taken-under-a-scope-that-hides-rows
+# (g1-client-values.toml), g2-set-prop-skips-the-write-choke-point and
+# g2-a-scope-without-delete-deletes (g2-enforcement.toml).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g2-an-anonymous-node-is-not-held-to-the-scope"
+gate = "G2"
+what = "a pattern's anonymous nodes are given a name and no visibility condition, so a session that may not see a label reaches a hidden node through an unnamed hop"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+                let x = self.named(&mut node.var, "node");
+                parts.extend(self.node_visible(&x, &node.labels));
+            }
+            return Ok(all_of(parts));
+'''
+new = '''
+                let anonymous = node.var.is_none();
+                let x = self.named(&mut node.var, "node");
+                if !anonymous {
+                    parts.extend(self.node_visible(&x, &node.labels));
+                }
+            }
+            return Ok(all_of(parts));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "authorization_below_the_statement"
+fn = "a_hidden_label_is_bound_by_no_pattern_whichever_way_it_is_reached"
+
+[[canary]]
+name = "g2-a-node-value-keeps-its-denied-property"
+gate = "G2"
+what = "the one site that builds the values a statement returns strips no denied property from them, so RETURN n carries a property the session's grants deny"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+    if !STRIPS.with(Cell::get) || props.is_empty() {
+        return props;
+    }
+'''
+new = '''
+    if !STRIPS.with(Cell::get) || props.len() < usize::MAX {
+        return props;
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "authorization_below_the_statement"
+fn = "a_denied_property_is_absent_in_whatever_the_statement_returns"
+
+[[canary]]
+name = "g2-a-denied-property-in-a-filter-reads-as-null"
+gate = "G2"
+what = "a denied property named in a filter reads as null, as it does in the final RETURN, instead of refusing the statement, so a filter over it silently answers nothing"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+            Expr::Prop(base, key) => {
+                if self.denied(key) {
+                    if ctx == Ctx::Final {
+'''
+new = '''
+            Expr::Prop(base, key) => {
+                if self.denied(key) {
+                    if ctx == Ctx::Final || ctx == Ctx::Value {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "authorization_below_the_statement"
+fn = "a_denied_property_in_any_other_position_is_refused_by_name_never_silently_nulled"

@@ -9,6 +9,10 @@
 //!
 //! This is the fourth instance of the mistake `Graph::warm` records: a
 //! structure every query uses, built lazily, on a path warming did not cover.
+//!
+//! The warm takes the counts from the structures it holds (ledger L-2654):
+//! its memberships and the outgoing table of every type, not three walks of
+//! the store; a graph that did not warm walks the store at its first read.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::Relaxed;
@@ -50,11 +54,21 @@ fn rebuilds(t: &engram_observe::Trace) -> u64 {
         .unwrap_or(0)
 }
 
+/// Count stores taken from the structures the graph holds.
+fn taken(t: &engram_observe::Trace) -> u64 {
+    t.counters().get("graph.count store taken from structures").copied().unwrap_or(0)
+}
+
 #[test]
 fn a_warmed_graph_answers_its_first_query_without_rebuilding_counts() {
     let g = reopened(&seeded());
     let (_, warm) = engram_observe::with_trace(|| g.warm());
-    assert_eq!(rebuilds(&warm), 1, "warming built the count store once");
+    assert_eq!(
+        (taken(&warm), rebuilds(&warm)),
+        (1, 0),
+        "warming took the count store once, from its structures, and walked none: {:?}",
+        warm.counters()
+    );
 
     let (rows, first) =
         engram_observe::with_trace(|| run(&g, "MATCH (t:TagClass) RETURN count(t) AS n"));
@@ -103,7 +117,7 @@ fn warming_a_graph_that_maintains_its_counts_rebuilds_nothing() {
     // warming it must not pay for a walk it does not need.
     let g = seeded();
     let (_, warm) = engram_observe::with_trace(|| g.warm());
-    assert_eq!(rebuilds(&warm), 0, "{:?}", warm.counters());
+    assert_eq!((taken(&warm), rebuilds(&warm)), (0, 0), "{:?}", warm.counters());
 }
 
 #[test]

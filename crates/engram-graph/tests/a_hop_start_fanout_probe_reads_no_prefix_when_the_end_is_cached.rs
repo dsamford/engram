@@ -5,12 +5,12 @@
 //! reads a fan-out it does need from the type's adjacency table.
 //!
 //! The production six-entity story overlap (`UNWIND $entities AS entName
-//! MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_
-//! STORY]->(s:NewsStory) WHERE … WITH s, count(DISTINCT entName) AS overlap
-//! RETURN s.storyId, overlap ORDER BY overlap DESC LIMIT 1`) walked the
+//! MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:PART_OF_
+//! STORY]->(s:Brook) WHERE … WITH s, count(DISTINCT entName) AS overlap
+//! RETURN s.chestnutBark, overlap ORDER BY overlap DESC LIMIT 1`) walked the
 //! prefix of every one of its 2,702 article starts — a store scan and, on
 //! the paged mirror, a block read each — before expanding it, to decide
-//! whether to warm a `storyId` column it had been reading from the cache
+//! whether to warm a `chestnutBark` column it had been reading from the cache
 //! all along: 173 ms against Neo4j's 26.
 //!
 //! The rows are pinned against a hand-computed answer; a hop whose end
@@ -69,9 +69,9 @@ fn corpus(tag: &str) -> (Graph, std::path::PathBuf) {
     let mut stories = Vec::new();
     for j in 0..STORIES {
         let mut m = BTreeMap::new();
-        m.insert("storyId".to_string(), Value::Str(format!("story-{j:04}")));
+        m.insert("chestnutBark".to_string(), Value::Str(format!("story-{j:04}")));
         m.insert("title".to_string(), Value::Str(format!("Story {j}")));
-        stories.push(g.create_node(&["NewsStory".into()], &m).expect("story"));
+        stories.push(g.create_node(&["Brook".into()], &m).expect("story"));
     }
     let mut entities = Vec::new();
     for e in 0..60i64 {
@@ -87,15 +87,15 @@ fn corpus(tag: &str) -> (Graph, std::path::PathBuf) {
     }
     for i in 0..ARTICLES {
         let mut m = BTreeMap::new();
-        m.insert("articleId".to_string(), Value::Str(format!("{i:032x}")));
+        m.insert("cedarWhorl".to_string(), Value::Str(format!("{i:032x}")));
         m.insert(
-            "classifiedAt".to_string(),
+            "chestnutSpan".to_string(),
             Value::Str(format!("2026-08-{:02}", 1 + i % 28)),
         );
-        let a = g.create_node(&["NewsArticle".into()], &m).expect("article");
+        let a = g.create_node(&["Basin".into()], &m).expect("article");
         g.create_rel(
             a,
-            "PART_OF_STORY",
+            "HIBERNATES_IN",
             stories[(i % STORIES) as usize],
             &BTreeMap::new(),
         )
@@ -103,7 +103,7 @@ fn corpus(tag: &str) -> (Graph, std::path::PathBuf) {
         if i % 10 == 0 {
             g.create_rel(
                 a,
-                "MENTIONS",
+                "DRIFTS_TO",
                 entities[(i / 10 % 3) as usize],
                 &BTreeMap::new(),
             )
@@ -112,7 +112,7 @@ fn corpus(tag: &str) -> (Graph, std::path::PathBuf) {
         for k in 0..2 {
             g.create_rel(
                 a,
-                "MENTIONS",
+                "DRIFTS_TO",
                 entities[(3 + (i * 7 + k * 31) % 57) as usize],
                 &BTreeMap::new(),
             )
@@ -152,7 +152,7 @@ fn expected() -> (String, i64) {
     (format!("story-{:04}", -best.1), best.0)
 }
 
-const OVERLAP: &str = "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WITH s, count(DISTINCT entName) AS overlap RETURN s.storyId AS storyId, overlap ORDER BY overlap DESC, storyId ASC LIMIT 1";
+const OVERLAP: &str = "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) WITH s, count(DISTINCT entName) AS overlap RETURN s.chestnutBark AS chestnutBark, overlap ORDER BY overlap DESC, chestnutBark ASC LIMIT 1";
 
 /// Warm (the story columns cached by the first run), the overlap walks no
 /// start's prefix: the probe is skipped for every article, and the store
@@ -186,17 +186,17 @@ fn b_a_wide_fanout_onto_cold_columns_still_warms_them() {
         m.insert("name".to_string(), Value::Str("Everyone".into()));
         g.create_node(&["Entity".into()], &m).expect("entity")
     };
-    let ids = rows(&g, "MATCH (a:NewsArticle) RETURN id(a) AS id");
+    let ids = rows(&g, "MATCH (a:Basin) RETURN id(a) AS id");
     for r in &ids {
         if let Value::Int(id) = r[0] {
-            g.create_rel(id as u64, "MENTIONS", wide, &BTreeMap::new())
+            g.create_rel(id as u64, "DRIFTS_TO", wide, &BTreeMap::new())
                 .expect("mention");
         }
     }
-    // A streaming top-k over the hop: `a` is demanded with `articleId`,
+    // A streaming top-k over the hop: `a` is demanded with `cedarWhorl`,
     // which nothing has cached, from one start fanning out to the whole
     // label — fix 83's case, still warmed.
-    let src = "MATCH (e:Entity {name: 'Everyone'})<-[:MENTIONS]-(a:NewsArticle) WITH a ORDER BY a.articleId LIMIT 3 RETURN a.articleId AS id";
+    let src = "MATCH (e:Entity {name: 'Everyone'})<-[:DRIFTS_TO]-(a:Basin) WITH a ORDER BY a.cedarWhorl LIMIT 3 RETURN a.cedarWhorl AS id";
     let (got, c) = traced(&g, src);
     assert_eq!(
         got,

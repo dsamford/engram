@@ -3,8 +3,9 @@
 //!
 //! # What this guards
 //!
-//! P-2 splits `fold_tail`'s driving rows across the installed [`ScopedExec`],
-//! one `FoldState` per worker, partials concatenated in morsel order. The
+//! P-2 splits `fold_tail`'s driving rows across the installed
+//! [`ScopedExec`](engram_graph::ScopedExec), one `FoldState` per worker,
+//! partials concatenated in morsel order. The
 //! claim is BYTE-IDENTITY with the serial loop — same kept rows, same folded
 //! weights, therefore same counts — which holds only while:
 //!
@@ -32,45 +33,14 @@
 use std::collections::BTreeMap;
 
 use engram_cypher::{Value, parse_statement};
-use engram_graph::{Graph, ScopedExec, run_query};
+use engram_graph::{Graph, run_query};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
 
-/// A REAL multi-thread executor for the test — the engine never spawns, so the
-/// production implementor lives in the server; tests bring their own.
-#[derive(Debug)]
-struct TestExec {
-    width: usize,
-}
+#[path = "support/morsel_exec.rs"]
+mod morsel_exec;
 
-impl ScopedExec for TestExec {
-    fn width(&self) -> usize {
-        self.width
-    }
-    fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
-        let threads = self.width.min(n).max(1);
-        if threads <= 1 {
-            for i in 0..n {
-                f(i);
-            }
-            return;
-        }
-        let cursor = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    loop {
-                        let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        f(i);
-                    }
-                });
-            }
-        });
-    }
-}
+use morsel_exec::TestExec;
 
 fn stmt(g: &Graph, src: &str) {
     let q = parse_statement(src).unwrap_or_else(|e| panic!("parse {src}: {e}"));
@@ -130,7 +100,7 @@ const QUERIES: &[&str] = &[
 ];
 
 fn with_parallel<R>(g: &Graph, width: usize, f: impl FnOnce() -> R) -> R {
-    g.set_exec(Some(std::sync::Arc::new(TestExec { width })));
+    g.set_exec(Some(std::sync::Arc::new(TestExec(width))));
     g.set_parallel_fold(true);
     g.set_parallel_min_rows(2);
     let out = f();

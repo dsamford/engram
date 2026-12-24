@@ -34,7 +34,7 @@ fn fixture() -> Graph {
     );
     stmt(
         &g,
-        "MATCH (a:Person {id: 1}), (b:City {id: 3}) CREATE (a)-[:LIVES_IN]->(b)",
+        "MATCH (a:Person {id: 1}), (b:City {id: 3}) CREATE (a)-[:DAMS]->(b)",
     );
     stmt(
         &g,
@@ -69,7 +69,7 @@ fn db_relationship_types_lists_exactly_the_live_types() {
         &g,
         "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType",
     ));
-    assert_eq!(types, vec!["KNOWS".to_string(), "LIVES_IN".to_string()]);
+    assert_eq!(types, vec!["DAMS".to_string(), "KNOWS".to_string()]);
 }
 
 #[test]

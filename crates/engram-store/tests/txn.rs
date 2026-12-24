@@ -11,6 +11,7 @@
 
 use engram_key::{KeyPrefix, Kind, Namespace, Partition, Realm};
 use engram_store::{Store, StoreError, StoredValue};
+use std::sync::{Arc, Barrier};
 
 fn pfx() -> KeyPrefix {
     KeyPrefix {
@@ -158,6 +159,12 @@ fn a_read_only_transaction_commits_without_publishing() {
 /// conflict. If the store serialized the RMWs correctly the counter equals
 /// THREADS*PER exactly — a lost update (the bug OCC exists to prevent) would
 /// leave it lower. This can only run because the store is `Send + Sync` now.
+///
+/// The threads are made to overlap, not trusted to: each one's first attempt
+/// reads the counter and then waits at a barrier until every thread has read
+/// it, so all of them hold the same snapshot before any commits. A loaded
+/// host that ran the threads one after another once let them never overlap,
+/// and the contention check below failed on a correct store.
 #[test]
 fn concurrent_read_modify_writes_do_not_lose_updates() {
     let s = Store::new();
@@ -171,11 +178,14 @@ fn concurrent_read_modify_writes_do_not_lose_updates() {
     const THREADS: usize = 8;
     const PER: usize = 50;
 
+    let overlap = Arc::new(Barrier::new(THREADS));
     let mut handles = Vec::with_capacity(THREADS);
     for _ in 0..THREADS {
         let s = s.clone();
+        let overlap = Arc::clone(&overlap);
         handles.push(std::thread::spawn(move || {
             let mut conflicts = 0u64;
+            let mut first_attempt = true;
             for _ in 0..PER {
                 loop {
                     let mut t = s.begin();
@@ -189,6 +199,11 @@ fn concurrent_read_modify_writes_do_not_lose_updates() {
                         StoredValue::Plain((cur + 1).to_le_bytes().to_vec()),
                     )
                     .expect("put");
+                    // Once per thread, before its first commit: no thread
+                    // commits until every one has read.
+                    if std::mem::take(&mut first_attempt) {
+                        overlap.wait();
+                    }
                     match t.commit() {
                         Ok(_) => break,
                         Err(StoreError::Conflict) => {
@@ -219,12 +234,13 @@ fn concurrent_read_modify_writes_do_not_lose_updates() {
         THREADS * PER,
         "every increment must survive — no lost updates ({total_conflicts} conflicts retried)"
     );
-    // The RMW is genuinely contended, so SOME commits must have lost the race
-    // and retried; a run with zero conflicts would mean the threads never
-    // actually overlapped and the test proved nothing.
+    // The RMW is contended by construction: every thread read the counter
+    // before any of them committed, so all but the first to commit lost that
+    // race and retried. Fewer conflicts would mean the threads never overlapped
+    // and the test proved nothing.
     assert!(
-        total_conflicts > 0,
-        "expected real contention — 0 conflicts means the threads never overlapped"
+        total_conflicts >= (THREADS - 1) as u64,
+        "expected real contention — {total_conflicts} conflicts means the threads never overlapped"
     );
 }
 
@@ -237,6 +253,12 @@ fn concurrent_read_modify_writes_do_not_lose_updates() {
 /// the TOTAL balance is conserved and no account goes negative. A lost update
 /// under concurrency would create or destroy money — this is the concurrent-WRITE
 /// contention workload the read-only benchmark corpus does not contain.
+///
+/// As in the counter test, every thread's first attempt reads and then waits
+/// until all have read, so the threads overlap however the host schedules
+/// them. Their first transfers are fixed by the seeds, and threads 0, 1, 4 and
+/// 7 share accounts 4 and 15 between them, and 2 and 6 share account 8: so
+/// some commits in that first round must conflict.
 #[test]
 fn concurrent_transfers_conserve_total_balance() {
     const ACCTS: u64 = 16;
@@ -249,9 +271,11 @@ fn concurrent_transfers_conserve_total_balance() {
         s.put(&pfx(), &acct_key(a), bal_bytes(START)).expect("seed");
     }
 
+    let overlap = Arc::new(Barrier::new(THREADS));
     let mut handles = Vec::with_capacity(THREADS);
     for tid in 0..THREADS {
         let s = s.clone();
+        let overlap = Arc::clone(&overlap);
         handles.push(std::thread::spawn(move || {
             // Deterministic per-thread xorshift PRNG — no clock, no rng crate, so
             // the workload is reproducible; the CONCURRENCY supplies the variety.
@@ -263,6 +287,7 @@ fn concurrent_transfers_conserve_total_balance() {
                 rng
             };
             let mut conflicts = 0u64;
+            let mut first_attempt = true;
             for _ in 0..PER {
                 let src = next() % ACCTS;
                 let mut dst = next() % ACCTS;
@@ -277,6 +302,9 @@ fn concurrent_transfers_conserve_total_balance() {
                     if sb >= amt {
                         t.put(&pfx(), &acct_key(src), bal_bytes(sb - amt)).unwrap();
                         t.put(&pfx(), &acct_key(dst), bal_bytes(db + amt)).unwrap();
+                    }
+                    if std::mem::take(&mut first_attempt) {
+                        overlap.wait();
                     }
                     match t.commit() {
                         Ok(_) => break,

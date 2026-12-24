@@ -1,0 +1,72 @@
+# An adjacency change recorded after a later-stamped one, under a gate of
+# GraphLayer's (ledger L-2550b).
+#
+# Such a change is filed at its log's epoch, above its own stamp, and the
+# maintenance pass cuts a repair short at a filing stamp: the table it leaves
+# can lack the change though its own stamp is below the cut. The change filter
+# is noted at the stamp the log files a change at, so a single node's read of
+# that table goes to the log; and a table a repair cut short is current for no
+# reader, whatever epoch the reader holds.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-the-adjacency-filter-notes-a-late-change-at-its-own-stamp"
+gate = "D3"
+what = "the change filter notes a commit's adjacency change at the commit's own stamp, so a node whose change was filed late, above a cut-short repair's stamp, is cleared by the filter and its row served from the table without the change"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                        self.adj_change_filter.note(k.0, e, filed, filed > ts);
+'''
+new = '''
+                        self.adj_change_filter.note(k.0, e, ts, filed < ts);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_adjacency_table_cut_short_below_a_late_entry_answers_as_the_records"
+fn = "a_single_node_read_of_a_table_cut_short_below_a_late_entry_answers_as_the_records"
+expect = "a1's :LINK row, read 1"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationship_merge_over_a_table_cut_below_a_late_entry_creates_it_once"
+fn = "an_autocommit_merge_creates_the_relationship_once"
+expect = "the MERGE created a1 -> b1 again"
+
+[[canary]]
+name = "d3-a-table-cut-short-is-taken-as-current"
+gate = "D3"
+what = "a table a repair cut short at a filing stamp is current for a reader whose epoch is at or below its stamp, so a reader that read its epoch before a later writer's record takes it without a change filed above the cut"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    snap.at >= epoch && !snap.value.partial
+'''
+new = '''
+    snap.at >= epoch
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_adjacency_table_cut_short_below_a_late_entry_answers_as_the_records"
+fn = "a_table_cut_short_below_a_late_entry_is_no_readers_current_table"
+expect = "takes the table cut short below it as current"
+
+[[canary]]
+name = "d3-a-whole-repair-never-outranks-a-cut-one"
+gate = "D3"
+what = "a whole repair that lands at the stamp of a table a repair cut short loses its publish to it, the published table standing at an equal stamp, so the cut table stays a reader's base and the whole one is never kept"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    !new.partial && published.partial
+'''
+new = '''
+    let _ = (new, published);
+    false
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_adjacency_table_cut_short_below_a_late_entry_answers_as_the_records"
+fn = "a_whole_repair_replaces_the_table_cut_short_at_its_own_stamp"
+expect = "did not replace the table cut short there"

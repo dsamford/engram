@@ -85,21 +85,21 @@ fn paged_corpus() -> (Graph, std::path::PathBuf) {
         m.insert("priority".to_string(), Value::Int(i % 7));
         m.insert("proposedAt".to_string(), Value::Int(1_000_000 - i));
         m.insert("title".to_string(), Value::Str(format!("proposal {i}")));
-        let p = g.create_node(&["Proposal".into()], &m).expect("proposal");
+        let p = g.create_node(&["Daisy".into()], &m).expect("proposal");
         filler(&g, i);
         for k in 0..((i / 3) % 3) {
             let mut am = BTreeMap::new();
             am.insert("id".to_string(), Value::Str(format!("art-{i}-{k}")));
             let a = g.create_node(&["Artifact".into()], &am).expect("artifact");
-            g.create_rel(p, "HAS_ARTIFACT", a, &BTreeMap::new())
+            g.create_rel(p, "SINGS_TO", a, &BTreeMap::new())
                 .expect("has");
             filler(&g, 10_000 + i * 3 + k);
         }
         if i % 2 == 0 {
             let mut rm = BTreeMap::new();
             rm.insert("id".to_string(), Value::Str(format!("repo-{}", i % 11)));
-            let r = g.create_node(&["Repo".into()], &rm).expect("repo");
-            g.create_rel(p, "FOR_REPO", r, &BTreeMap::new())
+            let r = g.create_node(&["Cinder".into()], &rm).expect("repo");
+            g.create_rel(p, "COURTS", r, &BTreeMap::new())
                 .expect("for");
             filler(&g, 20_000 + i);
         }
@@ -125,7 +125,7 @@ fn paged_corpus() -> (Graph, std::path::PathBuf) {
             Value::Str(format!("repo-{:04}", (i * 37) % 140)),
         );
         repos.push(
-            g.create_node(&["MRepo".into(), "ManagedRepo".into()], &m)
+            g.create_node(&["MRepo".into(), "Elm".into()], &m)
                 .expect("mrepo"),
         );
         filler(&g, 30_000 + i);
@@ -133,7 +133,7 @@ fn paged_corpus() -> (Graph, std::path::PathBuf) {
     for i in 0..80i64 {
         let mut m = BTreeMap::new();
         m.insert("id".to_string(), Value::Str(format!("proj-{i:03}")));
-        let p = g.create_node(&["KMProject".into()], &m).expect("project");
+        let p = g.create_node(&["Aster".into()], &m).expect("project");
         filler(&g, 40_000 + i);
         for k in 0..(1 + i % 3) {
             let r = repos[((i * 11 + k * 29) % 140) as usize];
@@ -141,7 +141,7 @@ fn paged_corpus() -> (Graph, std::path::PathBuf) {
             if (i + k) % 3 == 0 {
                 rm.insert("primary".to_string(), Value::Bool(true));
             }
-            g.create_rel(p, "TRACKS_REPO", r, &rm).expect("tracks");
+            g.create_rel(p, "WEAVES", r, &rm).expect("tracks");
         }
     }
     let store = g.shared_store();
@@ -156,13 +156,13 @@ fn paged_corpus() -> (Graph, std::path::PathBuf) {
     (Graph::new(store.clone(), Realm(1), Namespace(1)), dir)
 }
 
-const LISTING: &str = "MATCH (p:Proposal) WHERE p.status = $s \
-    OPTIONAL MATCH (p)-[:HAS_ARTIFACT]->(a:Artifact) \
-    OPTIONAL MATCH (p)-[:FOR_REPO]->(r:Repo) \
+const LISTING: &str = "MATCH (p:Daisy) WHERE p.status = $s \
+    OPTIONAL MATCH (p)-[:SINGS_TO]->(a:Artifact) \
+    OPTIONAL MATCH (p)-[:COURTS]->(r:Cinder) \
     WITH p, collect(DISTINCT a.id) AS ids, r.id AS rid \
     RETURN p, ids, rid ORDER BY p.priority DESC, p.proposedAt DESC LIMIT 25";
 
-const KM: &str = "MATCH (p:KMProject)-[t:TRACKS_REPO]->(lore:MRepo:ManagedRepo) \
+const KM: &str = "MATCH (p:Aster)-[t:WEAVES]->(lore:MRepo:Elm) \
     WHERE lore.provider = 'lore' AND coalesce(t.primary, false) = true \
     AND coalesce(lore.syncMode, 'onboarding') IN $modes \
     WITH DISTINCT lore \

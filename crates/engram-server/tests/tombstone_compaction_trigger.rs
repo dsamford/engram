@@ -12,18 +12,26 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
-
-use engram_bolt::client::Client;
 use engram_key::{Namespace, Realm};
 use engram_server::ServerConfig;
+use engram_server::config::SecurityConfig;
 use engram_server::counters::COMPACTIONS_ASKED_FOR_TOMBSTONES;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
 
-/// The counter is process-wide, so the two arms must not run concurrently.
+/// Each arm's server, stopped as its arm ends.
+#[path = "support/served.rs"]
+mod served;
+
+use served::{Served, serve_until_dropped};
+
+/// The counter is process-wide, so the two arms must not run concurrently,
+/// and each arm's server is stopped before its count is read: one left
+/// running sealed its quiescent tail into the next arm's window, and asked
+/// there (ledger L-1730).
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
@@ -40,27 +48,23 @@ fn scratch(tag: &str) -> PathBuf {
     p
 }
 
-fn serve_with(dir: &std::path::Path, cfg: ServerConfig) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+/// A server over `dir`'s log, configured with `cfg` and, as a deployment's
+/// is, with the harness's TLS (authentication off): stopped when it is
+/// dropped.
+fn serve_with(dir: &std::path::Path, cfg: ServerConfig) -> Served {
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
+    let cfg = ServerConfig {
+        security: Some(Arc::new(sec)),
+        ..cfg
+    };
     let wal = dir.join("engram.wal");
-    std::thread::spawn(move || {
-        let _ = engram_server::run_server_with_config(
-            listener,
-            move || {
-                let s = Store::open_wal(&wal).expect("open wal");
-                (s, Realm(1), Namespace(1))
-            },
-            cfg,
-        );
-    });
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(20));
-        if Client::connect(format!("127.0.0.1:{port}")).is_ok() {
-            return port;
-        }
-    }
-    panic!("server never came up");
+    serve_until_dropped(
+        move || {
+            let s = Store::open_wal(&wal).expect("open wal");
+            (s, Realm(1), Namespace(1))
+        },
+        cfg,
+    )
 }
 
 /// Create then delete, so the sealed set fills with tombstones.
@@ -86,7 +90,7 @@ fn tombstone_density_asks_for_compaction_and_the_count_only_arm_does_not() {
     let dir_off = scratch("off");
     let before_off = COMPACTIONS_ASKED_FOR_TOMBSTONES.load(Ordering::Relaxed);
     {
-        let port = serve_with(
+        let served = serve_with(
             &dir_off,
             ServerConfig {
                 workers: 1,
@@ -99,7 +103,7 @@ fn tombstone_density_asks_for_compaction_and_the_count_only_arm_does_not() {
                 ..ServerConfig::default()
             },
         );
-        let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+        let mut c = engram_test_tls::connect(format!("127.0.0.1:{}", served.port())).expect("connect");
         churn(&mut c, 300);
     }
     let off = COMPACTIONS_ASKED_FOR_TOMBSTONES.load(Ordering::Relaxed) - before_off;
@@ -114,7 +118,7 @@ fn tombstone_density_asks_for_compaction_and_the_count_only_arm_does_not() {
     let dir_on = scratch("on");
     let before_on = COMPACTIONS_ASKED_FOR_TOMBSTONES.load(Ordering::Relaxed);
     {
-        let port = serve_with(
+        let served = serve_with(
             &dir_on,
             ServerConfig {
                 workers: 1,
@@ -125,7 +129,7 @@ fn tombstone_density_asks_for_compaction_and_the_count_only_arm_does_not() {
                 ..ServerConfig::default()
             },
         );
-        let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+        let mut c = engram_test_tls::connect(format!("127.0.0.1:{}", served.port())).expect("connect");
         churn(&mut c, 300);
     }
     let on = COMPACTIONS_ASKED_FOR_TOMBSTONES.load(Ordering::Relaxed) - before_on;
@@ -146,7 +150,7 @@ fn a_tiny_store_does_not_ask_on_every_seal() {
     let dir = scratch("floor");
     let before = COMPACTIONS_ASKED_FOR_TOMBSTONES.load(Ordering::Relaxed);
     {
-        let port = serve_with(
+        let served = serve_with(
             &dir,
             ServerConfig {
                 workers: 1,
@@ -158,7 +162,7 @@ fn a_tiny_store_does_not_ask_on_every_seal() {
                 ..ServerConfig::default()
             },
         );
-        let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+        let mut c = engram_test_tls::connect(format!("127.0.0.1:{}", served.port())).expect("connect");
         churn(&mut c, 60);
     }
     let asked = COMPACTIONS_ASKED_FOR_TOMBSTONES.load(Ordering::Relaxed) - before;

@@ -80,6 +80,8 @@ const SRC: &str = "MATCH (countryX:Country {name: 'CX'}), (countryY:Country {nam
 #[test]
 fn ic3_datewindow_matches_general_and_interp() {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    // Off by default: the clause's node or list is run ahead (ledger L-2726).
+    g.set_prelude_hands_on_entities(true);
     let cx = node(&g, "Country", &[("name", s("CX"))]);
     let cy = node(&g, "Country", &[("name", s("CY"))]);
     let cz = node(&g, "Country", &[("name", s("CZ"))]); // decoy — never in [cx,cy]

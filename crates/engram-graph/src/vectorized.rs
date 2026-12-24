@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engram_cypher::ast::{BinOp, Expr};
-use engram_cypher::eval::{Scope, apply_scalar_fn, eval_with, is_aggregate_fn};
+use engram_cypher::eval::{Scope, apply_scalar_fn, comparison, eval_with, is_aggregate_fn};
 use engram_cypher::stmt::{Clause, RelDir, SingleQuery};
 use engram_cypher::value::{Truth, Value};
 use engram_observe::counted;
@@ -38,6 +38,10 @@ struct Plan {
 /// once instead of scanning it per needle (a shorter list scans as fast).
 const HASHED_LIST_MIN: usize = 8;
 
+/// What one pair a vectorised join holds, with its place in the distinct
+/// sets beside it: an estimate for the statement meter (ledger L-2056).
+const PAIR_BYTES: u64 = 64;
+
 /// Whether a comparison operator (its result is a Bool/Null truth value).
 fn is_cmp(op: BinOp) -> bool {
     matches!(
@@ -47,8 +51,9 @@ fn is_cmp(op: BinOp) -> bool {
 }
 
 /// A whitelist of expressions that fold to a constant with no bound variable —
-/// literals, a parameter (resolved from `params`), and arithmetic/negation over
-/// them. Anything else (a `Var`, a property, a call) is NOT constant.
+/// literals, a parameter (resolved from `params`), arithmetic/negation over
+/// them, and `timestamp()`, the statement's clock. Anything else (a `Var`, a
+/// property, any other call) is NOT constant.
 fn is_const(e: &Expr) -> bool {
     match e {
         Expr::Int(_)
@@ -60,8 +65,183 @@ fn is_const(e: &Expr) -> bool {
         Expr::Neg(x) => is_const(x),
         Expr::Bin(_, a, b) => is_const(a) && is_const(b),
         Expr::List(xs) => xs.iter().all(is_const),
+        // THE STATEMENT'S CLOCK (ledger L-2218): `timestamp()` is one value
+        // for every row of a statement, here and in the per-row evaluator
+        // alike (`Scope::now_ms`), so it is a constant to a column. It is
+        // evaluated when the statement runs and nothing keeps it past the
+        // statement: no memo of this crate that outlives one is keyed by a
+        // predicate (the hop count, end set and relationship property memos
+        // are keyed by labels, types and VALUES). No other call is admitted:
+        // not `rand()`, not `randomUUID()`, and not the zoned clock calls.
+        Expr::Call {
+            name,
+            args,
+            distinct: false,
+            star: false,
+        } if name == "timestamp" && args.is_empty() => true,
+        // A long arithmetic chain is arithmetic over its operands, though the
+        // parser writes it as a call (`Expr::as_fold`).
+        Expr::Call { .. } => e.as_fold().is_some_and(|fold| fold.operands().iter().all(is_const)),
         _ => false,
     }
+}
+
+/// How few of a chunk's rows must be left alive for a later conjunct to be
+/// evaluated over them alone, gathered: fewer than one in this many. With
+/// more alive the gather would copy most of the chunk to save little.
+const STAGE_GATHER_ONE_IN: usize = 8;
+
+/// A predicate's top-level conjuncts in the order [`chunk_hits`] evaluates
+/// them (ledger L-2218): presence tests of a column first, then comparisons
+/// of a column with a constant, then the rest; within a kind, as written.
+/// The cheap and often selective ones go first so that the rest are
+/// evaluated over few rows. The order changes no answer: a row is a hit
+/// only where EVERY conjunct answers True. Nor can it change WHICH error a
+/// statement raises, only whether the columns answer it: `eval_column`
+/// answers `None` for what it cannot evaluate, and the lane then declines
+/// to the per-member walk, which evaluates the predicate as it is written.
+/// Until the per-row evaluator's own rule for an `AND` with a false operand
+/// is Neo4j's (ledger L-2251), whether a guard such as `d <> 0 AND 10 / d >
+/// 5` is answered from the columns or raises on the walk depends on how
+/// many rows the guard leaves alive.
+pub(crate) fn conjuncts_in_stages(pred: &Expr) -> Vec<&Expr> {
+    fn column(e: &Expr) -> bool {
+        matches!(e, Expr::Var(v) if v.starts_with("__col_"))
+    }
+    fn rank(c: &Expr) -> u8 {
+        match c {
+            Expr::IsNull { of, .. } if column(of) => 0,
+            Expr::Bin(op, l, r) if is_cmp(*op) && ((column(l) && is_const(r)) || (is_const(l) && column(r))) => 1,
+            Expr::In(l, r) if column(l) && is_const(r) => 1,
+            _ => 2,
+        }
+    }
+    let mut out = pred.conjuncts();
+    out.sort_by_key(|c| rank(c));
+    out
+}
+
+/// THE ROWS OF ONE CHUNK THAT EVERY CONJUNCT ANSWERS TRUE FOR, ascending
+/// (ledger L-2218). `None` declines, as [`eval_column`] does.
+///
+/// # Why
+///
+/// An application's chit scan, `MATCH (e:Bramble) WHERE
+/// e.cinder_dew IS NOT NULL AND coalesce(e.cinder_spread, 0) <
+/// timestamp() AND (e.status = .. OR ..) RETURN ..`, has a presence test
+/// that keeps 144 of 672,681 members, and every other conjunct was
+/// evaluated over all of them: 175 ms with a literal for the clock where
+/// the presence test alone takes 10 and Neo4j the whole statement in 117.
+///
+/// # How
+///
+/// The first conjunct is evaluated over the chunk. A row it answers False
+/// for is dead. Each later conjunct is evaluated only for the rows still
+/// alive: over those rows alone, gathered, where they are fewer than one in
+/// [`STAGE_GATHER_ONE_IN`] of the chunk, and over the chunk otherwise, with
+/// only the alive rows' answers looked at. A row is a hit where every
+/// conjunct answered True.
+///
+/// # What a row's fate is
+///
+/// - FALSE from any conjunct ends the row: no later conjunct is asked about
+///   it, so a later conjunct's non-boolean for that row is not seen. That
+///   is Neo4j's answer for the row (`false AND <error>` is false there, in
+///   either order, measured on 5.26), and a change from the per-row
+///   evaluator here, which raises until its own rule changes.
+/// - UNKNOWN (a null) does not end it: the row is no hit, but a later
+///   conjunct is still asked, and its non-boolean declines the evaluation
+///   (`null AND <error>` raises in Neo4j).
+/// - A NON-BOOLEAN from a conjunct for a row still alive declines the whole
+///   evaluation, as before: the per-member path then raises or keeps.
+pub(crate) fn chunk_hits(conjuncts: &[&Expr], n: usize, view: &ColView<'_>, scope: &Scope<'_>) -> Option<Vec<usize>> {
+    let (first, rest) = conjuncts.split_first()?;
+    // The rows no conjunct has answered False for, ascending, and beside
+    // each whether every conjunct so far answered True for it.
+    let mut alive: Vec<usize> = Vec::new();
+    let mut all_true: Vec<bool> = Vec::new();
+    for (i, v) in eval_column(first, "", n, view, scope)?.iter().enumerate() {
+        match v.truth() {
+            Some(Truth::True) => {
+                alive.push(i);
+                all_true.push(true);
+            }
+            Some(Truth::False) => {}
+            Some(Truth::Unknown) => {
+                alive.push(i);
+                all_true.push(false);
+            }
+            None => return None,
+        }
+    }
+    for conjunct in rest {
+        if alive.is_empty() {
+            break;
+        }
+        let gathered: BTreeMap<String, Vec<Value>>;
+        let narrowed: ColView<'_>;
+        let few = alive.len().saturating_mul(STAGE_GATHER_ONE_IN) < n;
+        let answers = if few {
+            counted!("interp.columnar predicate asked a later conjunct of the rows left alive alone");
+            gathered = view.iter().map(|(k, col)| (k.clone(), alive.iter().map(|&i| col[i].clone()).collect())).collect();
+            narrowed = self::view(&gathered);
+            eval_column(conjunct, "", alive.len(), &narrowed, scope)?
+        } else {
+            eval_column(conjunct, "", n, view, scope)?
+        };
+        let mut kept = 0usize;
+        for at in 0..alive.len() {
+            let row = alive[at];
+            let answer = if few { &answers[at] } else { &answers[row] };
+            let still = match answer.truth() {
+                Some(Truth::True) => all_true[at],
+                Some(Truth::False) => continue,
+                Some(Truth::Unknown) => false,
+                None => return None,
+            };
+            alive[kept] = row;
+            all_true[kept] = still;
+            kept += 1;
+        }
+        alive.truncate(kept);
+        all_true.truncate(kept);
+    }
+    Some(alive.into_iter().zip(all_true).filter(|(_, hit)| *hit).map(|(row, _)| row).collect())
+}
+
+/// The rows of `0..n` that `pred` answers True for over `view`, ascending;
+/// `None` declines. With `stages` of several conjuncts
+/// ([`conjuncts_in_stages`]) they are judged a conjunct at a time, `chunk`
+/// rows at once ([`chunk_hits`]); with one, or none (the lever off), the
+/// predicate is evaluated whole over every row, where any row's
+/// non-boolean declines.
+pub(crate) fn true_rows(
+    pred: &Expr,
+    stages: &[&Expr],
+    n: usize,
+    view: &ColView<'_>,
+    chunk: usize,
+    scope: &Scope<'_>,
+) -> Option<Vec<usize>> {
+    let mut rows = Vec::new();
+    if stages.len() < 2 {
+        for (i, v) in eval_column(pred, "", n, view, scope)?.iter().enumerate() {
+            match v.truth() {
+                Some(Truth::True) => rows.push(i),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+        return Some(rows);
+    }
+    let mut lo = 0usize;
+    while lo < n {
+        let hi = n.min(lo + chunk.max(1));
+        let part: ColView<'_> = view.iter().map(|(k, col)| (k.clone(), &(*col)[lo..hi])).collect();
+        rows.extend(chunk_hits(stages, hi - lo, &part, scope)?.into_iter().map(|i| lo + i));
+        lo = hi;
+    }
+    Some(rows)
 }
 
 /// `count(*)` or `count(v)` for exactly `var`, non-DISTINCT.
@@ -113,6 +293,17 @@ fn where_props(e: &Expr, b_var: &str, out: &mut BTreeSet<String>) -> bool {
     }
 }
 
+/// The path of a pattern that is one path of one hop, unnamed, and not a
+/// `shortestPath(…)`: what every road here walks. A shortest path takes ONE of
+/// two relationships between two nodes, and the walk takes both (ledger
+/// L-2726).
+fn the_one_plain_hop(pattern: &engram_cypher::stmt::Pattern) -> Option<&engram_cypher::stmt::PathPattern> {
+    let [path] = pattern.paths.as_slice() else {
+        return None;
+    };
+    (path.var.is_none() && path.shortest.is_none() && path.hops.len() == 1).then_some(path)
+}
+
 fn recognise(sq: &SingleQuery) -> Option<Plan> {
     let (pattern, where_, proj) = match sq.clauses.as_slice() {
         [
@@ -137,11 +328,8 @@ fn recognise(sq: &SingleQuery) -> Option<Plan> {
     }
     // One path, one non-variable-length directed hop, no path/rel variable,
     // no rel props, an unpropertied start with labels, a named unpropertied end.
-    if pattern.paths.len() != 1 {
-        return None;
-    }
-    let path = &pattern.paths[0];
-    if path.var.is_some() || path.hops.len() != 1 || path.start.props.is_some() {
+    let path = the_one_plain_hop(pattern)?;
+    if path.start.props.is_some() {
         return None;
     }
     if path.start.labels.is_empty() {
@@ -157,7 +345,9 @@ fn recognise(sq: &SingleQuery) -> Option<Plan> {
         RelDir::Undirected => return None,
     };
     let b_var = b.var.as_deref()?.to_string();
-    if b.props.is_some() {
+    // One name for both ends is a node with a relationship to itself (ledger
+    // L-2726): the walk below would count every relationship.
+    if b.props.is_some() || path.start.var.as_deref() == Some(b_var.as_str()) {
         return None;
     }
     // The count must be over `*` or the end variable.
@@ -187,18 +377,13 @@ fn recognise(sq: &SingleQuery) -> Option<Plan> {
     })
 }
 
-/// One comparison, element-wise — EXACTLY `eval::bin`'s comparison arms
-/// (`l.eq3(r)`/`l.lt3(r)` → `to_value`), three-valued (Null → Null).
+/// One comparison, element-wise: the evaluator's own (`eval::comparison`),
+/// three-valued (Null → Null) and with a NaN unordered. Not a copy of its
+/// arms: a copy here lacked the NaN rule, and `WHERE n.v >= 99` kept the
+/// member whose `v` is NaN (ledger L-2261).
 fn compare(op: BinOp, l: &Value, r: &Value) -> Value {
-    match op {
-        BinOp::Eq => l.eq3(r).to_value(),
-        BinOp::Neq => (!l.eq3(r)).to_value(),
-        BinOp::Lt => l.lt3(r).to_value(),
-        BinOp::Ge => (!l.lt3(r)).to_value(),
-        BinOp::Gt => r.lt3(l).to_value(),
-        BinOp::Le => (!r.lt3(l)).to_value(),
-        _ => Value::Null, // unreachable: only comparison ops reach here
-    }
+    // Only the six comparison operators reach here (`is_cmp`).
+    comparison(op, l, r).unwrap_or(Value::Null)
 }
 
 /// Combine two boolean/null columns three-valued, EXACTLY as `eval_with`'s
@@ -223,7 +408,7 @@ fn combine3(l: &[Value], r: &[Value], f: fn(Truth, Truth) -> Truth) -> Option<Ve
 /// expression is that column (`n.prop`, a `__col_` local, the identity), an
 /// owned vector when it computed one. A column reference used to be
 /// `cols.get(..).cloned()` — every value of a 44k-row column cloned per
-/// reference, and a column of lists (`$a IN coalesce(g.affectedCountries,
+/// reference, and a column of lists (`$a IN coalesce(g.cedarBark,
 /// [])` over 44k events) cloned three times over: the aligned copy, the
 /// reference, the `coalesce`. Derefs to the slice, so every consumer indexes
 /// it as before; `into_owned` is the one place a copy is still made, and
@@ -297,7 +482,7 @@ pub(crate) fn eval_column<'a>(
             .get(crate::pipeline::NODE_IDENTITY_KEY)
             .map(|s| Col::Borrowed(s)),
         // A CONSTANT side is evaluated once and compared as a scalar, not
-        // broadcast into a column of `n` clones: `s.primaryTopic = $t` over
+        // broadcast into a column of `n` clones: `s.chestnutLoam = $t` over
         // a 21k-row label cloned the parameter string 21k times per
         // statement — half the cost of a one-conjunct count (fix 40).
         Expr::Bin(op, l, r) if is_cmp(*op) && is_const(r) => {
@@ -391,12 +576,34 @@ pub(crate) fn eval_column<'a>(
         // CONSTANT (no bound-var reference): fold it ONCE (the sole eval on a
         // constant, as every other arm folds constants) and broadcast the folded
         // list across the needle column. A non-const rhs (e.g. `friend IN
-        // friends` from a collect) DECLINES; a folded rhs that is neither a list
-        // nor null DECLINES too (the general path raises the same type error).
+        // friends` from a collect) is a column of its own, below; a folded rhs
+        // that is no list is a list of that one value, as below.
+        //
+        // THE LIST FIRST, as the per-row evaluator takes it (ledger L-2644):
+        // each row's list is had before the needle, a null list answers null
+        // and an empty one false, and the needle's column is evaluated only
+        // where some row's list has a member. One that cannot be evaluated
+        // over the column, its error among it, declines as before, and the
+        // per-row evaluator answers each row, asking a row's needle only
+        // against a list with a member.
         Expr::In(lhs, rhs) => {
-            let needle = eval_column(lhs, b_var, n, cols, scope)?;
+            // A literal that is no list is refused before the statement runs
+            // (ledger L-2644): declined, and the per-row evaluator refuses it.
+            if engram_cypher::eval::refuse_a_literal_that_is_no_list(rhs).is_some() {
+                return None;
+            }
+            // A null or an empty list decides alone; a list with a member, or
+            // a value that is no list and so is a list of that one value
+            // (ledger L-2644), asks the needle.
+            let needs = |list: &Value| match list {
+                Value::Null => false,
+                Value::List(items) => !items.is_empty(),
+                _ => true,
+            };
+            // What a row whose list decides alone is tested with: no needle is asked.
+            let no_needle = Value::Null;
             // `needle IN coalesce(<column of lists>, <const>)` — the production
-            // country-pair scans' `$a IN coalesce(g.affectedCountries, [])` —
+            // country-pair scans' `$a IN coalesce(g.cedarBark, [])` —
             // tests each needle against its OWN list, BORROWED: the row's
             // list where it is present, the constant where it is null. Exactly
             // `coalesce` then `IN`, per element, without the copy of every
@@ -416,38 +623,41 @@ pub(crate) fn eval_column<'a>(
                 {
                     let lists = eval_column(&args[0], b_var, n, cols, scope)?;
                     let fallback = eval_with(&args[1], scope, None).ok()?;
+                    let list_of = |i: usize| if matches!(lists[i], Value::Null) { &fallback } else { &lists[i] };
+                    let needle = needle_where_needed(lhs, b_var, n, cols, scope, (0..n).any(|i| needs(list_of(i))))?;
                     let mut out = Vec::with_capacity(n);
                     for i in 0..n {
-                        let list = if matches!(lists[i], Value::Null) {
-                            &fallback
-                        } else {
-                            &lists[i]
-                        };
-                        out.push(in_list(&needle[i], list)?);
+                        out.push(in_list(needle.as_ref().map_or(&no_needle, |c| &c[i]), list_of(i))?);
                     }
                     return Some(Col::Owned(out));
                 }
             }
             // A COLUMN of lists on the right — evaluates the rhs over the same
             // positions and tests each needle against its own list, with the
-            // same three-valued rule; a non-list, non-null element declines
-            // (the general path raises the type error).
+            // same three-valued rule; an element that is no list is a list of
+            // that one value (ledger L-2644).
             if !is_const(rhs) {
                 let lists = eval_column(rhs, b_var, n, cols, scope)?;
+                let needle = needle_where_needed(lhs, b_var, n, cols, scope, (0..n).any(|i| needs(&lists[i])))?;
                 let mut out = Vec::with_capacity(n);
                 for i in 0..n {
-                    out.push(in_list(&needle[i], &lists[i])?);
+                    out.push(in_list(needle.as_ref().map_or(&no_needle, |c| &c[i]), &lists[i])?);
                 }
                 return Some(Col::Owned(out));
             }
-            let list = match eval_with(rhs, scope, None).ok()? {
-                Value::Null => Value::Null, // a null list ⇒ Null for every needle
-                l @ Value::List(_) => l,
-                _ => return None, // a non-list constant — the general path errors
-            };
+            // A null list ⇒ Null for every needle; a constant that is no list
+            // is a list of that one value (ledger L-2644).
+            let list = eval_with(rhs, scope, None).ok()?;
+            // A null or an empty constant answers every row alone.
+            if !needs(&list) {
+                counted!("interp.columnar IN answered by its list alone: null or empty");
+                let answer = if matches!(list, Value::Null) { Value::Null } else { Value::Bool(false) };
+                return Some(Col::Owned(vec![answer; n]));
+            }
+            let needle = eval_column(lhs, b_var, n, cols, scope)?;
             // A constant list of STRINGS is indexed once and each string
             // needle is answered by one lookup — `in_list` compared every
-            // needle against every item (`NOT s.storyId IN $existingIds`
+            // needle against every item (`NOT s.chestnutBark IN $existingIds`
             // over 21k stories: 40 string compares a member). A null
             // needle against a non-empty list is Unknown, as `in_list`
             // answers it; anything else keeps the three-valued scan.
@@ -480,13 +690,23 @@ pub(crate) fn eval_column<'a>(
         // aggregate (`count`/`collect`/…), a `*`, a `DISTINCT`, or a NO-arg fn
         // (`rand()`/`timestamp()` — not a pure column function) DECLINES to the
         // general path, and any per-element evaluation error declines too (the
-        // general path then reproduces the identical error).
+        // general path then reproduces the identical error). So `coalesce`,
+        // whose every argument's column is evaluated here, declines where a
+        // later argument raises for a row an earlier one decided, and the
+        // general path, which stops at a row's first argument that is not
+        // null (ledger L-2642), answers it.
         Expr::Call {
             name,
             args,
             distinct,
             star,
         } if !*distinct && !*star && !args.is_empty() && !is_aggregate_fn(name) => {
+            // A Float written where the built-in wants an integer is refused by the per-row evaluator before anything
+            // is evaluated (ledger L-2365); a column applies the built-in to values, which no longer say a literal
+            // wrote them, so it declines, and the general path refuses it.
+            if engram_cypher::eval::refuse_a_float_literal_where_an_integer_is_wanted(name, args).is_some() {
+                return None;
+            }
             let arg_cols: Vec<Col<'_>> = args
                 .iter()
                 .map(|a| eval_column(a, b_var, n, cols, scope))
@@ -601,12 +821,32 @@ pub(crate) fn eval_column<'a>(
     }
 }
 
+/// The needle's column of an `IN` whose lists are had already (ledger
+/// L-2644): evaluated where `needed`, some row's list holding a member;
+/// `Some(None)` where none does, and every row is answered by its list
+/// alone (`in_list` of a null and an empty list asks no needle). `None`
+/// declines, as [`eval_column`] does.
+fn needle_where_needed<'a>(
+    lhs: &Expr,
+    b_var: &str,
+    n: usize,
+    cols: &'a ColView<'a>,
+    scope: &Scope<'_>,
+    needed: bool,
+) -> Option<Option<Col<'a>>> {
+    if !needed {
+        counted!("interp.columnar IN answered by its list alone: null or empty");
+        return Some(None);
+    }
+    eval_column(lhs, b_var, n, cols, scope).map(Some)
+}
+
 /// `needle IN list`, openCypher's three-valued membership (eval.rs
 /// `Expr::In`): any True ⇒ true; else any Unknown ⇒ null; else false. A
 /// null list is Null regardless of the needle; a null needle against a
 /// nonempty list is Unknown per element (⇒ Null), against `[]` false. A
-/// non-list, non-null `list` DECLINES (`None`) — the general path raises
-/// the type error.
+/// `list` that is no list is a list of that one value (ledger L-2644), as
+/// the per-row evaluator takes it: the needle's equality with it.
 fn in_list(needle: &Value, list: &Value) -> Option<Value> {
     match list {
         Value::Null => Some(Value::Null),
@@ -625,7 +865,7 @@ fn in_list(needle: &Value, list: &Value) -> Option<Value> {
                 Value::Bool(false)
             })
         }
-        _ => None,
+        one => Some(needle.eq3(one).to_value()),
     }
 }
 
@@ -633,7 +873,19 @@ fn in_list(needle: &Value, list: &Value) -> Option<Value> {
 /// include non-members) to `distinct` (sorted b ids): position i is
 /// `distinct[i]`'s value, or Null if the property is absent. O(|column| + |ids|).
 pub(crate) fn align(distinct: &[u64], column: &[(u64, Value)]) -> Vec<Value> {
-    let mut out = Vec::with_capacity(distinct.len());
+    align_into(Vec::with_capacity(distinct.len()), distinct, column)
+}
+
+/// [`align`] made with the room a cached copy is given past its length
+/// (ledger L-2626): a fold teaches it the members that join its label where
+/// it lies.
+pub(crate) fn align_with_room(distinct: &[u64], column: &[(u64, Value)]) -> Vec<Value> {
+    align_into(Vec::with_capacity(distinct.len() + crate::column_room(distinct.len())), distinct, column)
+}
+
+/// [`align`] into `out`, empty.
+fn align_into(mut out: Vec<Value>, distinct: &[u64], column: &[(u64, Value)]) -> Vec<Value> {
+    crate::work_outside_the_columns_lock("align");
     let mut ci = 0usize;
     for &id in distinct {
         while ci < column.len() && column[ci].0 < id {
@@ -653,6 +905,43 @@ fn zero(alias: &str) -> QueryResult {
         columns: vec![alias.to_string()],
         rows: vec![vec![Value::Int(0)]],
     }
+}
+
+#[cfg_attr(
+    not(any(test, feature = "race-hooks-for-test")),
+    allow(dead_code, reason = "EXPLAIN names the recogniser that may claim a statement (ledger L-2195)")
+)]
+/// Whether [`try_vectorized_hop_filter_count`] recognises `q` by its shape
+/// (ledger L-2195: [`crate::interp::may_claim`]).
+pub(crate) fn recognises_hop_filter_count(q: &SingleQuery) -> bool {
+    recognise(q).is_some()
+}
+
+#[cfg_attr(
+    not(any(test, feature = "race-hooks-for-test")),
+    allow(dead_code, reason = "EXPLAIN names the recogniser that may claim a statement (ledger L-2195)")
+)]
+/// Whether [`try_vectorized_hop_topk`] recognises `q` by its shape.
+pub(crate) fn recognises_hop_topk(q: &SingleQuery) -> bool {
+    recognise_topk(q).is_some()
+}
+
+#[cfg_attr(
+    not(any(test, feature = "race-hooks-for-test")),
+    allow(dead_code, reason = "EXPLAIN names the recogniser that may claim a statement (ledger L-2195)")
+)]
+/// Whether [`try_vectorized_unwind_hop_topk`] recognises `q` by its shape.
+pub(crate) fn recognises_unwind_hop_topk(q: &SingleQuery) -> bool {
+    recognise_unwind_topk(q).is_some()
+}
+
+#[cfg_attr(
+    not(any(test, feature = "race-hooks-for-test")),
+    allow(dead_code, reason = "EXPLAIN names the recogniser that may claim a statement (ledger L-2195)")
+)]
+/// Whether [`try_vectorized_collect_ic9_topk`] recognises `q` by its shape.
+pub(crate) fn recognises_collect_ic9_topk(q: &SingleQuery) -> bool {
+    recognise_collect_ic9(q).is_some()
 }
 
 pub(crate) fn try_vectorized_hop_filter_count(
@@ -684,6 +973,7 @@ pub(crate) fn try_vectorized_hop_filter_count(
     // Drive from A's adjacency (NOT the whole rel type). `pairs` is one entry
     // per matching (a,b) edge — b's multiplicity, which count(*) preserves.
     let mut pairs: Vec<u64> = Vec::new();
+    let mut held = crate::stmt_memory::Charge::new();
     let mut distinct_b: BTreeSet<u64> = BTreeSet::new();
     for a in a_ids.iter() {
         // Zero-copy forward adjacency straight from the cached CSR slice.
@@ -697,7 +987,7 @@ pub(crate) fn try_vectorized_hop_filter_count(
             pairs.push(b);
             distinct_b.insert(b);
         });
-        crate::interp::budget_check(graph, pairs.len())?;
+        crate::interp::held_check(graph, &mut held, pairs.len(), || PAIR_BYTES)?;
     }
     if distinct_b.is_empty() {
         return Ok(Some(zero(&plan.alias)));
@@ -734,7 +1024,7 @@ pub(crate) fn try_vectorized_hop_filter_count(
     // O(distinct_b), NOT O(pairs) — into a sorted `pass` set. A non-boolean
     // WHERE result (or an unvectorisable form) declines to the general path.
     let empty = engram_cypher::bindings::VarMap::new();
-    let scope = Scope::over(params, &empty, graph.wall_ms(), graph.zone_provider());
+    let scope = Scope::over(params, &empty, graph.statement_ms(), graph.zone_provider());
     let cview = view(&cols);
     let Some(result) = eval_column(&plan.where_, &plan.b_var, distinct.len(), &cview, &scope)
     else {
@@ -812,6 +1102,11 @@ pub(crate) fn key_side(
     if is_const(e) {
         return Some(Side::Const);
     }
+    // A NODE READ WHOLE IS ITS ID ALONE HERE (ledger L-2726): enough to compare
+    // it, and to ask `id()` or `elementId()` of it. Its labels and properties aren't there, so
+    // nothing below hands it to a function, or puts it in a value that is given
+    // out: `labels(b)` was empty, and `collect({n: b})` a node of nothing.
+    let whole = |x: &Expr| matches!(x, Expr::Var(v) if v == a_var || v == b_var);
     match e {
         Expr::Prop(base, key) => match base.as_ref() {
             Expr::Var(v) if v == a_var => {
@@ -864,6 +1159,9 @@ pub(crate) fn key_side(
             distinct: false,
             star: false,
         } if !args.is_empty() && !is_aggregate_fn(name) => {
+            if args.iter().any(whole) && !matches!(name.to_ascii_lowercase().as_str(), "id" | "elementid") {
+                return None;
+            }
             let mut side = Side::Const;
             for a in args {
                 side = merge_side(side, key_side(a, a_var, b_var, a_props, b_props)?)?;
@@ -879,6 +1177,10 @@ pub(crate) fn key_side(
             arms,
             otherwise,
         } => {
+            // Its subject and its conditions are compared; what it gives is given out.
+            if arms.iter().any(|(_, then)| whole(then)) || otherwise.as_deref().is_some_and(whole) {
+                return None;
+            }
             let mut side = Side::Const;
             if let Some(s) = subject {
                 side = merge_side(side, key_side(s, a_var, b_var, a_props, b_props)?)?;
@@ -901,6 +1203,9 @@ pub(crate) fn key_side(
         // projected get per hop end (6.3 ms against Neo4j's 0.9 on the mirror,
         // where the `count(gp)` spelling of the same chain ran in 0.5).
         Expr::Map(entries) => {
+            if entries.iter().any(|(_, v)| whole(v)) {
+                return None;
+            }
             let mut side = Side::Const;
             for (_, v) in entries {
                 side = merge_side(side, key_side(v, a_var, b_var, a_props, b_props)?)?;
@@ -908,6 +1213,9 @@ pub(crate) fn key_side(
             Some(side)
         }
         Expr::List(items) => {
+            if items.iter().any(whole) {
+                return None;
+            }
             let mut side = Side::Const;
             for v in items {
                 side = merge_side(side, key_side(v, a_var, b_var, a_props, b_props)?)?;
@@ -965,11 +1273,8 @@ fn recognise_topk(sq: &SingleQuery) -> Option<TopkPlan> {
     // One path, one fixed directed hop; no path/rel variable, no rel
     // props/length; unpropertied labelled start with a variable; named
     // unpropertied end.
-    if pattern.paths.len() != 1 {
-        return None;
-    }
-    let path = &pattern.paths[0];
-    if path.var.is_some() || path.hops.len() != 1 || path.start.props.is_some() {
+    let path = the_one_plain_hop(pattern)?;
+    if path.start.props.is_some() {
         return None;
     }
     if path.start.labels.is_empty() {
@@ -987,6 +1292,9 @@ fn recognise_topk(sq: &SingleQuery) -> Option<TopkPlan> {
     };
     let b_var = b.var.as_deref()?.to_string();
     if b.props.is_some() || a_var == b_var {
+        return None;
+    }
+    if crate::pipeline::orders_by_a_column_named_as_a_var(proj, false, |v| v == a_var || v == b_var) {
         return None;
     }
     // WHERE (optional): a b-only predicate `eval_column` handles; collect its
@@ -1187,7 +1495,7 @@ pub(crate) fn finish_topk(
     };
 
     let empty_vm = engram_cypher::bindings::VarMap::new();
-    let scope = Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
+    let scope = Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
 
     // THE VECTORISED FILTER: evaluate the WHERE column-at-a-time over distinct
     // b (O(distinct_b), not O(pairs)) into a sorted `pass` set — a non-boolean
@@ -1340,6 +1648,7 @@ pub(crate) fn try_vectorized_hop_topk(
     // the per-tuple `expand_var_length`. `pairs` carries b's multiplicity (one
     // entry per matching edge), exactly as the enumerating path does.
     let mut pairs: Vec<(u64, u64)> = Vec::new();
+    let mut held = crate::stmt_memory::Charge::new();
     let mut distinct_a_set: BTreeSet<u64> = BTreeSet::new();
     let mut distinct_b_set: BTreeSet<u64> = BTreeSet::new();
     for a in a_ids.iter() {
@@ -1356,7 +1665,7 @@ pub(crate) fn try_vectorized_hop_topk(
             distinct_a_set.insert(a);
             distinct_b_set.insert(b);
         });
-        crate::interp::budget_check(graph, pairs.len())?;
+        crate::interp::held_check(graph, &mut held, pairs.len(), || PAIR_BYTES)?;
     }
     if pairs.is_empty() {
         return Ok(Some(empty_out(graph)?));
@@ -1464,13 +1773,7 @@ fn unwind_stage2_plan(
     }
     // One path, one fixed directed hop; the start is the UNWIND-bound node
     // (var == alias, unlabelled, unpropertied); named unpropertied end.
-    if pattern.paths.len() != 1 {
-        return None;
-    }
-    let path = &pattern.paths[0];
-    if path.var.is_some() || path.hops.len() != 1 {
-        return None;
-    }
+    let path = the_one_plain_hop(pattern)?;
     if path.start.var.as_deref() != Some(f_var)
         || !path.start.labels.is_empty()
         || path.start.props.is_some()
@@ -1488,6 +1791,9 @@ fn unwind_stage2_plan(
     };
     let m_var = m.var.as_deref()?.to_string();
     if m.props.is_some() || m_var.as_str() == f_var {
+        return None;
+    }
+    if crate::pipeline::orders_by_a_column_named_as_a_var(proj, false, |v| v == f_var || v == m_var) {
         return None;
     }
     // WHERE (optional): an m-only predicate `eval_column` handles; collect its
@@ -1548,7 +1854,7 @@ pub(crate) fn try_vectorized_unwind_hop_topk(
     // list, handled by `run_unwind_stage2`); a non-list → the general path
     // errors, so DECLINE and let it.
     let empty_vm = engram_cypher::bindings::VarMap::new();
-    let scope = Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
+    let scope = Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
     let src = eval_with(&plan.source, &scope, None).map_err(RunError::Eval)?;
     let items = match src {
         Value::Null => Vec::new().into(),
@@ -1619,6 +1925,7 @@ fn run_unwind_stage2(
     // `expand_var_length` from a bound start (verified against interp.rs). One
     // `pairs` entry per matching edge, exactly as the enumerating path emits.
     let mut pairs: Vec<(u64, u64)> = Vec::new();
+    let mut held = crate::stmt_memory::Charge::new();
     let mut distinct_f_set: BTreeSet<u64> = BTreeSet::new();
     let mut distinct_m_set: BTreeSet<u64> = BTreeSet::new();
     for &f in &f_ids {
@@ -1635,7 +1942,7 @@ fn run_unwind_stage2(
             distinct_f_set.insert(f);
             distinct_m_set.insert(m);
         });
-        crate::interp::budget_check(graph, pairs.len())?;
+        crate::interp::held_check(graph, &mut held, pairs.len(), || PAIR_BYTES)?;
     }
     if pairs.is_empty() {
         return Ok(Some(empty_out(graph)?));

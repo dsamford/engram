@@ -1,0 +1,107 @@
+# The tests that reach a server in the clear, on purpose (the owner's
+# direction of 2026-10-13: every test runs over TLS).
+#
+# Production serves Bolt over TLS, with no development profile and no
+# plaintext allowance, so the suite does too: every test that talks to a
+# server connects through the shared harness, crates/engram-test-tls, which
+# completes and verifies a handshake before it hands a session back, and the
+# server it starts is configured as production's is, with [tls] set. A suite
+# that ran in the clear would test a transport no deployment runs, and a TLS
+# regression would fail nothing. The exceptions are the tests of the
+# plaintext policy itself — that plaintext is refused, that the development
+# profile is what allows it, the metrics listener's own rule, a server with
+# no configuration file — and one test of the plaintext transport a server
+# with no [tls] still serves on loopback, and each is here with why.
+# `cargo xtask hygiene` ("tests over TLS", xtask/src/plaintext_tests.rs)
+# fails on a site no line covers, on a line nothing matches, on a line that
+# is not well formed, and on a line that names a whole file.
+#
+# Rules:
+#   client           a Bolt Client connected over a socket of its own
+#                    (Client::connect, connect_as, connect_with_credentials)
+#                    or handed one (Client::over, over_in)
+#   raw-socket       TcpStream::connect or connect_timeout, or a socket2
+#                    socket's connect
+#   development      Profile::Development, a string that is exactly
+#                    "development" or sets profile = "development", and the
+#                    loopback administration switch
+#   allow-plaintext  allow_plaintext, as a name or in a string
+#   plaintext-only   run_server and run_server_with_workers, which cannot
+#                    serve TLS; an in-memory session told any transport but
+#                    the literal true (set_transport(false, or a variable);
+#                    a benchmark arm or server written tls: false or
+#                    ArmSpec::PLAINTEXT
+#   no-harness       a Bolt listener (a server started, a host or database
+#                    served, the server binary run on a listen address)
+#                    whose function does not configure the harness's [tls]:
+#                    names tls_section, unauthenticated_config,
+#                    write_server_files or a [tls] section, calls a helper
+#                    that does, or is handed its configuration by callers
+#                    that all do, followed through a shared test module's
+#                    helpers to whoever calls them; a ServerConfig with no
+#                    security that its function serves; a benchmark arm in
+#                    a file that never names engram_test_tls; and a C or
+#                    Python source that calls engram_database_serve with no
+#                    security option
+#   verifier         anything that replaces webpki's verification of the
+#                    server's certificate, in a test or anywhere in the
+#                    benchmark's source, where its tests' sessions are
+#                    begun. Never listed: a test that accepts a certificate
+#                    it did not verify tests nothing of TLS.
+#
+# One line per function: `path::fn | rule[,rule] | why`. A site belongs to
+# its innermost enclosing function, so an exception covers that function and
+# the rules it names, never a whole file. A helper's plaintext-only or
+# development site is its callers' too, each listed with it, since what the
+# helper makes is what they test. A raw-socket line to a peer that is not
+# Bolt names the peer.
+#
+# The measured plaintext arms of the benchmark (remediation plan P7) are not
+# here: they are not test code, which is all the rule reads. They are
+# engram-bench/src/floor.rs's PAIRS "tls" (ArmSpec::PLAINTEXT against the
+# TLS arm, on return-1, stream-under-64k and stream-over-64k, run by
+# `boltfloor --ab tls`) and engram-bench/src/tenancy.rs's connection scale
+# (`tenancy --connections`, every count measured on a TLS server and on a
+# plaintext one, ServerSpec { tls: false }). Their administration and
+# seeding cross no socket.
+
+crates/engram-server/tests/bolt_over_tls.rs::a_plaintext_bolt_client_on_a_tls_port_is_refused | raw-socket | a plaintext driver on a TLS port is refused: it writes Bolt's preamble on a raw socket and asserts it was never negotiated with, which only a plaintext socket can make
+crates/engram-server/tests/bolt_over_tls.rs::the_bootstrap_logon_needs_tls_outside_development | raw-socket,development | decision D11: over plaintext to a server without [tls], the bootstrap token is refused with a failure naming TLS and the development profile; under profile = "development" the same logon over plaintext from loopback is accepted
+crates/engram-server/tests/bolt_over_tls.rs::a_tls_handshake_stalled_after_its_client_hello_is_dropped_and_holds_nobody_else | raw-socket | TLS bytes written by hand, not plaintext Bolt: one real ClientHello and then silence, which must be dropped within its deadline; the harness completes every handshake, so the stall needs the raw socket
+crates/engram-server/tests/a_failed_tls_handshake_frees_its_unauthenticated_slot.rs::refuse | raw-socket | a plaintext probe, an HTTP health check and a garbage ClientHello written raw to the TLS port, each refused and closed: among the 9 and 70 refusals that must leave the address and the server accepting
+crates/engram-server/tests/no_tenant_can_stall_or_lock_out_another.rs::refused_handshake | raw-socket | gate G4's refused-handshake phase: the same plaintext probe, HTTP health check and garbage ClientHello written raw to the TLS port, each read to the server's close
+crates/engram-server/tests/a_refused_connection_is_held_for_seconds_and_a_source_to_its_share.rs::silent | raw-socket | peers that connect to the TLS port and say nothing, neither TLS nor Bolt: a source holding its share of the gate on unauthenticated connections and a flood of refusals past it, which must be closed at once or within the two seconds a refusal is given, however many wait
+crates/engram-server/tests/administration_over_the_wire.rs::an_administrative_statement_over_plaintext_loopback_is_refused_outside_development | raw-socket,development,no-harness | an administrative statement over plaintext loopback on a default-profile server, which has no [tls], is refused, and the refusal is asserted to name TLS and the development profile
+crates/engram-server/tests/administration_over_the_wire.rs::an_administrative_statement_over_plaintext_loopback_works_in_development | development,raw-socket,no-harness | the development profile is what lets an administrator administer over plaintext loopback, on a server with no [tls]: the role it creates is listed
+crates/engram-server/tests/the_configuration_file.rs::a_non_loopback_bind_refuses_plaintext_unless_the_file_allows_it_and_then_says_so | allow-plaintext | a plaintext bind off loopback is refused unless [transport] allow_plaintext, and then said as a weakened default; the xtask/surfaces.txt row for allow_plaintext
+crates/engram-server/tests/the_configuration_file.rs::the_production_profile_refuses_each_weakening | allow-plaintext | the production profile refuses transport.allow_plaintext by name, from the file and set on the parsed configuration
+crates/engram-server/tests/the_configuration_file.rs::the_development_profile_is_parsed_and_named_at_boot | development | the development profile parses, moves the configuration's digest, and is printed once at boot as a weakened default
+crates/engram-server/tests/the_configuration_file.rs::the_effective_configuration_has_a_digest_that_formatting_does_not_move_and_every_setting_does | allow-plaintext | allow_plaintext is one of the settings whose digest must differ
+crates/engram-server/tests/the_configuration_file.rs::the_built_in_defaults_are_the_secure_ones | allow-plaintext | the defaults have no plaintext allowance: !d.allow_plaintext
+crates/engram-server/tests/the_configuration_file.rs::a_full_file_parses_to_what_it_says | allow-plaintext | the full file writes every key, allow_plaintext = false among them, and asserts the parse
+crates/engram-server/tests/every_weakened_default_printed_at_boot_is_in_the_configuration_record.rs::every_weakened_default_printed_at_boot_is_in_the_configuration_record | allow-plaintext,raw-socket | its one plaintext boot: allow_plaintext and no [tls], on 0.0.0.0 on Unix, so the plaintext serving is printed and on the configuration record, and the boot is proved serving by a Bolt preamble in the clear; its other boots are TLS
+crates/engram-server/tests/every_weakened_default_printed_at_boot_is_in_the_configuration_record.rs::a_listener_served_after_the_boot_says_and_records_what_it_weakens | allow-plaintext,no-harness | allow_plaintext set and no [tls], served on 127.0.0.1 and 0.0.0.0: the plaintext serving is said and recorded
+crates/engram-server/tests/no_secret_reaches_stderr.rs::with_no_configuration_file_no_bootstrap_token_is_written_and_the_log_says_bootstrapping_needs_one_with_tls | no-harness | its premise is a server with no configuration file, which cannot have [tls] and so mints no bootstrap token (ledger L-944): it is booted and read, and nothing connects to it
+crates/engram-server/tests/a_metrics_listener_off_loopback_is_refused_unless_plaintext_is_allowed.rs::the_rule_refuses_off_loopback_and_reports_what_it_allows | allow-plaintext | the metrics listener's own rule: metrics_addr off loopback is refused naming allow_plaintext, and is reported as a weakened default when it is allowed
+crates/engram-server/tests/a_refused_boot_leaves_no_lock.rs::plaintext_off_loopback_is_refused_without_leaving_a_lock | no-harness | the refusal of plaintext off loopback: the binary on 0.0.0.0 with no [tls] is refused once its listener is bound, after the directory lock, and must leave no lock
+crates/engram-server/tests/every_counter_is_exported.rs::get | raw-socket | an HTTP GET to the metrics listener, which serves plaintext by its own rule: not Bolt
+crates/engram-server/tests/every_counter_is_exported.rs::a_client_that_trickles_its_request_does_not_hold_up_the_health_check | raw-socket | the metrics listener, plaintext HTTP by its own rule, not Bolt: a half-written request held open while a second GET /healthz is answered
+crates/engram-server/tests/every_server_thread_runs_under_a_named_view.rs::scrape_metrics | raw-socket | an HTTP GET to the metrics listener, plaintext by its own rule, not Bolt
+crates/engram-server/tests/a_growing_list_stands_within_what_it_is_charged_with_real_memory.rs::statement_bytes | raw-socket | an HTTP GET to the metrics listener, plaintext by its own rule on loopback, not Bolt: the statements' bytes read beside the process's memory as the lists grow; its statements go over TLS through the harness
+crates/engram-server/tests/the_metrics_say_the_store_and_wal_volumes_free_and_total_bytes.rs::scrape | raw-socket | an HTTP GET to the metrics listener, plaintext by its own rule on loopback, not Bolt: the volumes' figures as a monitor scrapes them
+crates/engram-server/tests/custodian_paths_against_a_live_openbao.rs::relay_one | raw-socket | OpenBao over HTTP, not Bolt: a TCP relay that cuts the custodian's path
+crates/engram-server/tests/custodian_paths_against_a_live_openbao.rs::to | raw-socket | OpenBao over HTTP, not Bolt: the probe for which loopback address the live OpenBao answers on
+crates/engram-server/tests/custodian_paths_against_a_live_openbao.rs::a_path_to_localhost_reaches_a_server_on_one_loopback_address | raw-socket | an HTTP stand-in for OpenBao on one loopback address, not Bolt: a path to localhost must reach it
+crates/engram-server/src/lib.rs::only_the_development_profile_lets_a_socket_keep_the_local_privileges_and_an_in_process_connection_always_does | development | a unit test of the origin rule: a loopback socket administers only under the development profile, and an in-process connection under either
+crates/engram-server/src/lib.rs::a_plaintext_reader_that_panics_leaves_no_session_behind | raw-socket,no-harness | the plaintext reader, a copy of the TLS reader's loop that serves a server with no [tls] on loopback: its panic must release its session and its place under the cap, which no test over TLS reaches
+crates/engram-bolt/tests/an_administrative_statement.rs::plaintext_session | plaintext-only | an in-memory session told its transport is plaintext, no socket: what the tests of the plaintext policy below drive
+crates/engram-bolt/tests/an_administrative_statement.rs::development_session | development,plaintext-only | an in-memory plaintext session under the development profile, no socket: the switch the plaintext tests below turn on
+crates/engram-bolt/tests/an_administrative_statement.rs::an_administrative_statement_needs_tls_and_its_refusal_is_on_the_record | plaintext-only | an administrative statement over plaintext off loopback is refused before the executor sees it, and the refusal is on the record; the same statement over TLS runs
+crates/engram-bolt/tests/an_administrative_statement.rs::an_administrative_statement_over_plaintext_loopback_is_refused_outside_development | development,plaintext-only | an in-memory session told it is plaintext from loopback: the refusal names TLS and the development profile
+crates/engram-bolt/tests/an_administrative_statement.rs::an_administrative_statement_over_plaintext_loopback_runs_in_the_development_profile | development,plaintext-only | the development profile is what lets plaintext from loopback administer, and off loopback it changes nothing
+crates/engram-bolt/tests/an_administrative_statement.rs::the_bootstrap_token_over_plaintext_loopback_is_refused_outside_development_without_being_spent | development,plaintext-only | an in-memory session over plaintext loopback refuses the bootstrap token without spending it, and the development profile then accepts the same token
+crates/engram/tests/a_database_is_served_over_bolt_and_stops_being_served.rs::serving_a_database_says_what_serving_there_weakens | allow-plaintext,no-harness | allow_plaintext set and no [tls], a database served on 0.0.0.0 says it serves plaintext there
+crates/engram/tests/a_database_is_served_over_bolt_and_stops_being_served.rs::a_database_without_security_served_off_loopback_says_so | no-harness | a database opened without security has no [tls] to serve; what is tested is that serving it on 0.0.0.0 says it serves plaintext there, unauthenticated, and on loopback says nothing
+crates/engram/tests/a_production_database_refuses_each_weakening_and_opens_with_split_unlock.rs::a_production_database_refuses_each_weakening_and_opens_with_split_unlock | allow-plaintext | a production database refuses transport.allow_plaintext by name before its directory is opened; no server runs
+crates/engram-bench/tests/the_authenticated_floor_arm_runs_as_its_principal.rs::the_tls_floor_arm_makes_one_handshake_a_client_and_the_plaintext_arm_none | plaintext-only | the P7 plaintext arm's identity (floor PAIRS "tls"): its round makes no TLS handshake, and a TLS spec refutes it; its TLS round stays TLS
+crates/engram-bench/tests/the_tenancy_arms_are_told_apart_by_what_fired.rs::a_connection_point_is_told_apart_by_its_handshakes_and_held_to_its_cap | plaintext-only | the plaintext connection point of the measured TLS-against-plaintext connection scale: no handshake on the plaintext point, and a point taken for the other transport is refuted

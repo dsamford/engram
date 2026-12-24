@@ -3,8 +3,8 @@
 //! columns without walking the span first, and one pass of point reads
 //! serves every property read.
 //!
-//! The production MENTIONS top-30 (`MATCH (n:UserDataNode {userId: $u})-
-//! [:MENTIONS]->(e) RETURN e.name, coalesce(e.type, 'unknown'), count(*) …
+//! The production MENTIONS top-30 (`MATCH (n:Alder {userId: $u})-
+//! [:DRIFTS_TO]->(e) RETURN e.name, coalesce(e.type, 'unknown'), count(*) …
 //! ORDER BY cnt DESC LIMIT 30`) names no label for its 37k ends, which are
 //! spread over the whole id space. Fix 93's covering-label discovery
 //! declined (an end outside every candidate label), and each of the two
@@ -29,7 +29,7 @@ const GATHER: &str = "graph.column point-gather";
 const DECLINED: &str = "store.column scan declined on rows visited";
 const DISCOVERED: &str = "interp.pipeline unlabelled var's label discovered from its members";
 
-const STMT: &str = "MATCH (n:UserDataNode {userId: $u})-[:MENTIONS]->(e) \
+const STMT: &str = "MATCH (n:Alder {userId: $u})-[:DRIFTS_TO]->(e) \
     RETURN e.name AS name, coalesce(e.type, 'unknown') AS type, count(*) AS cnt \
     ORDER BY cnt DESC, name ASC LIMIT toInteger(30)";
 
@@ -88,8 +88,8 @@ fn corpus(fillers: i64, outlier: bool) -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     g.set_columnar_column_budget_factor(2);
     for src in [
-        "CREATE INDEX ud_user FOR (n:UserDataNode) ON (n.userId)",
-        "CREATE INDEX ud_user_type FOR (n:UserDataNode) ON (n.userId, n.nodeType)",
+        "CREATE INDEX ud_user FOR (n:Alder) ON (n.userId)",
+        "CREATE INDEX ud_user_type FOR (n:Alder) ON (n.userId, n.nodeType)",
     ] {
         let ddl = parse_any(src).expect("parse ddl");
         run_stmt(&g, &ddl, BTreeMap::new()).expect("index");
@@ -120,13 +120,13 @@ fn corpus(fillers: i64, outlier: bool) -> Graph {
         m.insert("userId".to_string(), Value::Str("user-1".into()));
         m.insert("nodeType".to_string(), Value::Str("email".into()));
         m.insert("nodeId".to_string(), Value::Str(format!("node-{i:04}")));
-        let n = g.create_node(&["UserDataNode".into()], &m).expect("seed");
+        let n = g.create_node(&["Alder".into()], &m).expect("seed");
         for t in targets(i, outlier) {
             let end = match t {
                 Some(e) => ends[e as usize],
                 None => person.expect("outlier"),
             };
-            g.create_rel(n, "MENTIONS", end, &BTreeMap::new())
+            g.create_rel(n, "DRIFTS_TO", end, &BTreeMap::new())
                 .expect("mentions");
         }
     }
@@ -134,9 +134,9 @@ fn corpus(fillers: i64, outlier: bool) -> Graph {
     other.insert("userId".to_string(), Value::Str("user-2".into()));
     other.insert("nodeType".to_string(), Value::Str("email".into()));
     let o = g
-        .create_node(&["UserDataNode".into()], &other)
+        .create_node(&["Alder".into()], &other)
         .expect("other");
-    g.create_rel(o, "MENTIONS", ends[0], &BTreeMap::new())
+    g.create_rel(o, "DRIFTS_TO", ends[0], &BTreeMap::new())
         .expect("other mentions");
     g
 }

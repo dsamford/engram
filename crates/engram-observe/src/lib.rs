@@ -35,9 +35,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod log;
+mod client_text;
+
+pub use client_text::{ClientText, escape_for_log, is_log_control};
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 
 // ─── The four registered kinds ──────────────────────────────────────────────
 
@@ -64,16 +70,35 @@ pub struct CounterDecl(pub &'static str);
 /// shipped inert guards more than once: a regex mangled through two layers of
 /// quoting that could not match anything, and an audit that skipped the very
 /// site it appeared to clear. Both reported success.
+///
+/// A canary is the name of an entry in the executed canary registry,
+/// `xtask/canaries/*.toml`: the change itself, which `cargo xtask canaries`
+/// makes in a copy of the tree, and the tests that must fail under it. A
+/// sentence describing the change is never run, so it cannot notice that its
+/// test stopped checking what the gate claims. `cargo xtask d3` refuses a
+/// canary that names no entry.
+///
+/// [`Canary::new`] is its only constructor, since `d3` finds a canary by
+/// that call: one written as a struct literal would pass the gate with a
+/// sentence where the name goes.
+///
+/// ```compile_fail
+/// let _ = engram_observe::Canary { name: "skip the fsync and assert nothing" };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Canary {
-    /// What is broken to provoke the failure.
-    pub violation: &'static str,
+    name: &'static str,
 }
 
 impl Canary {
-    /// Declare a deliberate violation.
-    pub const fn new(violation: &'static str) -> Self {
-        Self { violation }
+    /// Declare a deliberate violation, by the name of its executed entry.
+    pub const fn new(name: &'static str) -> Self {
+        Self { name }
+    }
+
+    /// The name of the registry entry whose change breaks the gate.
+    pub const fn name(&self) -> &'static str {
+        self.name
     }
 }
 
@@ -147,6 +172,8 @@ impl fmt::Display for Kind {
 #[derive(Debug, Default, Clone)]
 pub struct Registration {
     crash_points: Vec<CrashPoint>,
+    /// Why the subsystem declares no crash point, when it says so.
+    no_crash_points: Option<&'static str>,
     sometimes: Vec<SometimesEvent>,
     counters: Vec<CounterDecl>,
     gates: Vec<Gate>,
@@ -162,6 +189,17 @@ impl Registration {
     #[must_use]
     pub fn crash_point(mut self, name: &'static str) -> Self {
         self.crash_points.push(CrashPoint(name));
+        self
+    }
+
+    /// Declare that the subsystem's code reaches no boundary a crash could
+    /// tear, and `why` (ledger L-1773): a layer that holds nothing durable, or
+    /// one whose boundaries another subsystem places where it calls it. Taken
+    /// in place of a crash point, which would otherwise be one no code passes,
+    /// so that a seed naming it injects nothing.
+    #[must_use]
+    pub fn no_crash_points(mut self, why: &'static str) -> Self {
+        self.no_crash_points = Some(why);
         self
     }
 
@@ -191,6 +229,12 @@ impl Registration {
         &self.crash_points
     }
 
+    /// Why the subsystem declares no crash point, if it said so
+    /// ([`Registration::no_crash_points`]).
+    pub fn no_crash_points_reason(&self) -> Option<&'static str> {
+        self.no_crash_points
+    }
+
     /// Declared `sometimes!` events.
     pub fn sometimes_events(&self) -> &[SometimesEvent] {
         &self.sometimes
@@ -213,7 +257,7 @@ impl Registration {
     /// omission reads as "introduced by the fix".
     pub fn missing(&self) -> Vec<Kind> {
         let mut out = Vec::new();
-        if self.crash_points.is_empty() {
+        if self.crash_points.is_empty() && self.no_crash_points.is_none() {
             out.push(Kind::CrashPoints);
         }
         if self.sometimes.is_empty() {
@@ -323,12 +367,32 @@ pub struct Trace {
     events: Vec<Event>,
     counters: BTreeMap<String, u64>,
     next_seq: u64,
+    /// Where the threads this trace's thread started under a [`Carry`] put
+    /// their traces as they end; taken in when [`with_trace`] returns.
+    carried: Option<Arc<Mutex<Vec<Trace>>>>,
+    /// A carried thread's trace: each name it recorded, with the tags it was
+    /// recorded under, so each is recorded once ([`Carry::run`]).
+    once: BTreeMap<String, u16>,
 }
 
 impl Trace {
     /// An empty trace.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// [`Trace::record`], the first time `name` is recorded under `tag`.
+    fn record_once(&mut self, tag: EventTag, name: &str) {
+        // A bit a tag: sixteen, and the vocabulary has eight.
+        let bit = 1u16 << (tag as u16);
+        match self.once.get_mut(name) {
+            Some(tags) if *tags & bit != 0 => return,
+            Some(tags) => *tags |= bit,
+            None => {
+                self.once.insert(name.to_string(), bit);
+            }
+        }
+        self.record(tag, name);
     }
 
     /// Record an observation.
@@ -346,6 +410,33 @@ impl Trace {
     pub fn count(&mut self, name: &str, by: u64) {
         *self.counters.entry(name.to_string()).or_insert(0) += by;
         self.record(EventTag::Count, name);
+    }
+
+    /// Take in what the threads started under a [`Carry`] fired and had ended
+    /// by now: their events after this trace's own, a thread's in its order
+    /// and the threads in the order they ended.
+    fn take_in_carried(&mut self) {
+        let Some(sink) = self.carried.take() else {
+            return;
+        };
+        let ended = std::mem::take(&mut *sink.lock().unwrap_or_else(PoisonError::into_inner));
+        for t in ended {
+            for e in t.events {
+                self.record(e.tag, e.name);
+            }
+        }
+    }
+
+    /// Increment a named counter and record no event: what
+    /// [`with_counters`] keeps. The name is allocated once, at the counter's
+    /// first increment.
+    fn add(&mut self, name: &str, by: u64) {
+        match self.counters.get_mut(name) {
+            Some(v) => *v += by,
+            None => {
+                self.counters.insert(name.to_string(), by);
+            }
+        }
     }
 
     /// The events, in order.
@@ -426,6 +517,15 @@ thread_local! {
     /// happens exactly as before, and when it is false the behaviour is the
     /// same no-op it always was.
     static TRACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the installed trace keeps counters alone ([`with_counters`]):
+    /// no event is recorded, and a counter's name is allocated once.
+    static COUNTS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the installed trace is a carried thread's ([`Carry::run`]):
+    /// it keeps what fired — a `sometimes!` that hit, a `reachable!`, a
+    /// violation, a crash point passed — once a name, and no counter, so a
+    /// server thread that runs for as long as its server does holds a set of
+    /// names, never an event an increment.
+    static HITS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a trace is installed on this thread — a plain flag read, so a hot
@@ -440,13 +540,100 @@ pub fn tracing() -> bool {
 /// Thread-local rather than global because D2 is single-threaded-per-shard: one
 /// shard, one trace, no cross-thread interleaving to make the order depend on
 /// the scheduler.
+///
+/// A thread `f` starts records into the trace too where it runs under a
+/// [`Carry`] taken here, and has ended before `f` returns: what it fired is
+/// taken in after this thread's own events.
 pub fn with_trace<T>(f: impl FnOnce() -> T) -> (T, Trace) {
     CURRENT.with(|c| *c.borrow_mut() = Some(Trace::new()));
     TRACING.with(|t| t.set(true));
+    HITS_ONLY.with(|h| h.set(false));
     let out = f();
-    let trace = CURRENT.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let mut trace = CURRENT.with(|c| c.borrow_mut().take()).unwrap_or_default();
     TRACING.with(|t| t.set(false));
+    trace.take_in_carried();
     (out, trace)
+}
+
+/// This thread's trace, handed to a thread it starts (ledger L-1774): what the
+/// started thread fires under [`Carry::run`] reaches the trace this thread's
+/// [`with_trace`] returns, once the started thread has ended.
+///
+/// A trace is thread-local, and a server refuses on the threads it starts —
+/// its accept loop, its connections' readers, its engine workers — so a test
+/// that traced the thread starting the server saw none of its refusals.
+/// Outside a trace, or under [`with_counters`] (whose counters are the
+/// statement's own thread's), a carry holds nothing and [`Carry::run`] is the
+/// work alone: a thread's start pays one thread-local read.
+///
+/// A started thread keeps what fired — each `sometimes!` that hit, each
+/// `reachable!` reached, each violation and crash point passed — once a
+/// name, and no counter and no miss: a server's threads run as long as it
+/// does, and a trace of every increment would grow with every statement it
+/// serves. The started threads' events follow the starter's, in the order
+/// the threads ended, which is the scheduler's: a carried trace says what
+/// fired, and its [`Trace::digest`] is no determinism gate's.
+#[derive(Debug, Default)]
+#[must_use = "a carry does nothing until the started thread runs its work under it"]
+pub struct Carry(Option<Arc<Mutex<Vec<Trace>>>>);
+
+/// This thread's trace, to hand to a thread it is about to start
+/// ([`Carry`]).
+pub fn carry() -> Carry {
+    if !tracing() || COUNTS_ONLY.with(std::cell::Cell::get) {
+        return Carry(None);
+    }
+    CURRENT.with(|c| Carry(c.borrow_mut().as_mut().map(|t| Arc::clone(t.carried.get_or_insert_with(Default::default)))))
+}
+
+impl Carry {
+    /// Run `f` on this thread, recording what it fires into a trace of its
+    /// own that is handed to the starter's when `f` ends, however it ends —
+    /// a panic included. A thread this one starts under a [`carry`] of its
+    /// own reaches the same trace. Whatever this thread had installed is put
+    /// back after.
+    pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        let Some(sink) = self.0 else {
+            return f();
+        };
+        struct Hand {
+            sink: Arc<Mutex<Vec<Trace>>>,
+            saved: Option<(Option<Trace>, bool, bool, bool)>,
+        }
+        impl Drop for Hand {
+            fn drop(&mut self) {
+                let mine = CURRENT.with(|c| c.borrow_mut().take());
+                if let Some((saved, tracing, only, hits)) = self.saved.take() {
+                    CURRENT.with(|c| *c.borrow_mut() = saved);
+                    TRACING.with(|t| t.set(tracing));
+                    COUNTS_ONLY.with(|c| c.set(only));
+                    HITS_ONLY.with(|h| h.set(hits));
+                }
+                if let Some(mut t) = mine {
+                    // A trace in the sink holding the sink would never be freed.
+                    t.carried = None;
+                    self.sink.lock().unwrap_or_else(PoisonError::into_inner).push(t);
+                }
+            }
+        }
+        let mine = Trace {
+            carried: Some(Arc::clone(&sink)),
+            ..Trace::default()
+        };
+        let saved = CURRENT.with(|c| c.borrow_mut().replace(mine));
+        let hand = Hand {
+            sink,
+            saved: Some((
+                saved,
+                TRACING.with(|t| t.replace(true)),
+                COUNTS_ONLY.with(|c| c.replace(false)),
+                HITS_ONLY.with(|h| h.replace(true)),
+            )),
+        };
+        let out = f();
+        drop(hand);
+        out
+    }
 }
 
 /// Run `f` with trace recording SUPPRESSED: the installed trace (if any) is set
@@ -464,17 +651,58 @@ pub fn with_suppressed_trace<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Run `f` keeping the counters it moves and nothing else, and return them
+/// with its result (ledger L-2195: what `PROFILE` reads of a statement's run).
+///
+/// [`with_trace`] records an event per increment, so a statement making a
+/// hundred million probes would hold a hundred million events; this keeps
+/// one entry per counter, its name allocated at its first increment, and
+/// records no event. Nesting-safe: a trace installed around it is set aside
+/// for `f` and put back however `f` ends, so a run's counters land in one
+/// recorder only.
+pub fn with_counters<T>(f: impl FnOnce() -> T) -> (T, BTreeMap<String, u64>) {
+    struct Restore(Option<(Option<Trace>, bool, bool)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some((saved, tracing, only)) = self.0.take() {
+                CURRENT.with(|c| *c.borrow_mut() = saved);
+                TRACING.with(|t| t.set(tracing));
+                COUNTS_ONLY.with(|c| c.set(only));
+            }
+        }
+    }
+    let saved = CURRENT.with(|c| c.borrow_mut().replace(Trace::new()));
+    let restore = Restore(Some((
+        saved,
+        TRACING.with(|t| t.replace(true)),
+        COUNTS_ONLY.with(|c| c.replace(true)),
+    )));
+    let out = f();
+    let counters = CURRENT.with(|c| c.borrow_mut().take()).map(|t| t.counters).unwrap_or_default();
+    drop(restore);
+    (out, counters)
+}
+
 /// Record into the installed trace, if there is one.
 ///
 /// Outside [`with_trace`] this is a no-op: production code carrying assertion
 /// macros must not pay for a recorder nobody installed.
 pub fn record(tag: EventTag, name: &str) {
-    if !tracing() {
+    if !tracing() || COUNTS_ONLY.with(std::cell::Cell::get) {
+        return;
+    }
+    // A carried thread's trace keeps what fired, once a name.
+    let hits = HITS_ONLY.with(std::cell::Cell::get);
+    if hits && matches!(tag, EventTag::SometimesMissed | EventTag::AlwaysHeld | EventTag::Count) {
         return;
     }
     CURRENT.with(|c| {
         if let Some(t) = c.borrow_mut().as_mut() {
-            t.record(tag, name);
+            if hits {
+                t.record_once(tag, name);
+            } else {
+                t.record(tag, name);
+            }
         }
     });
 }
@@ -484,9 +712,19 @@ pub fn count(name: &str, by: u64) {
     if !tracing() {
         return;
     }
+    let only = COUNTS_ONLY.with(std::cell::Cell::get);
+    // A carried thread's trace keeps no counter; under `with_counters` the
+    // statement's counters are kept whatever thread it runs on.
+    if !only && HITS_ONLY.with(std::cell::Cell::get) {
+        return;
+    }
     CURRENT.with(|c| {
         if let Some(t) = c.borrow_mut().as_mut() {
-            t.count(name, by);
+            if only {
+                t.add(name, by);
+            } else {
+                t.count(name, by);
+            }
         }
     });
 }

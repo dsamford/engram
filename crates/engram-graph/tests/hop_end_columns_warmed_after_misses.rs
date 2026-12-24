@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
-//! Fix 87: the KMProject dashboard's work items — `MATCH (p:KMProject)
-//! OPTIONAL MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WITH p,
+//! Fix 87: the Aster dashboard's work items — `MATCH (p:Aster)
+//! OPTIONAL MATCH (w:Anvil)-[:FORAGES_IN]->(p) WITH p,
 //! max(w.updatedAt) AS last …` — reach 1,338 items through 77 starts of
 //! about 17 ends each. No single start's fan-out is worth a whole-label
 //! column (fix 83's rule), yet the STATEMENT read a tenth of the label's
@@ -59,7 +59,7 @@ fn corpus() -> Graph {
         let mut m = BTreeMap::new();
         m.insert("id".to_string(), Value::Str(format!("proj-{k:03}")));
         m.insert("name".to_string(), Value::Str(format!("Project {k}")));
-        projects.push(g.create_node(&["KMProject".into()], &m).expect("project"));
+        projects.push(g.create_node(&["Aster".into()], &m).expect("project"));
     }
     for i in 0..12_000i64 {
         let mut m = BTreeMap::new();
@@ -83,11 +83,11 @@ fn corpus() -> Graph {
             )),
         );
         m.insert("blob".to_string(), Value::Str("b".repeat(300)));
-        let w = g.create_node(&["KMWorkItem".into()], &m).expect("item");
+        let w = g.create_node(&["Anvil".into()], &m).expect("item");
         if i < 1360 {
             g.create_rel(
                 w,
-                "BELONGS_TO_PROJECT",
+                "FORAGES_IN",
                 projects[(i / 17) as usize],
                 &BTreeMap::new(),
             )
@@ -97,7 +97,7 @@ fn corpus() -> Graph {
     g
 }
 
-const DASH: &str = "MATCH (p:KMProject) OPTIONAL MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) \
+const DASH: &str = "MATCH (p:Aster) OPTIONAL MATCH (w:Anvil)-[:FORAGES_IN]->(p) \
     WITH p, max(w.updatedAt) AS last RETURN p.id AS id, last ORDER BY last DESC, id";
 
 /// The dashboard's 1,360 ends: sixty-four projected reads, then the label's
@@ -133,8 +133,8 @@ fn a_the_dashboards_ends_warm_the_label_after_sixty_four_misses() {
 #[test]
 fn b_under_the_floor_the_projected_reads_stay() {
     let g = corpus();
-    let src = "MATCH (p:KMProject) WHERE p.id IN ['proj-000', 'proj-001', 'proj-002'] \
-        OPTIONAL MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) \
+    let src = "MATCH (p:Aster) WHERE p.id IN ['proj-000', 'proj-001', 'proj-002'] \
+        OPTIONAL MATCH (w:Anvil)-[:FORAGES_IN]->(p) \
         WITH p, max(w.updatedAt) AS last RETURN p.id AS id, last ORDER BY id";
     let want = general(&g, src);
     assert_eq!(want.len(), 3, "fixture");
@@ -150,15 +150,15 @@ fn b_under_the_floor_the_projected_reads_stay() {
 #[test]
 fn c_the_misses_are_counted_per_statement() {
     let g = corpus();
-    let two = "MATCH (p:KMProject) WHERE p.id IN ['proj-010', 'proj-011'] \
-        OPTIONAL MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) \
+    let two = "MATCH (p:Aster) WHERE p.id IN ['proj-010', 'proj-011'] \
+        OPTIONAL MATCH (w:Anvil)-[:FORAGES_IN]->(p) \
         WITH p, max(w.updatedAt) AS last RETURN p.id AS id, last ORDER BY id";
     for _ in 0..2 {
         let (_, c) = traced(&g, two);
         assert_eq!(count_of(&c, WARMED_MISSES), 0, "{c:?}");
     }
-    let four = "MATCH (p:KMProject) WHERE p.id IN ['proj-010', 'proj-011', 'proj-012', 'proj-013'] \
-        OPTIONAL MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) \
+    let four = "MATCH (p:Aster) WHERE p.id IN ['proj-010', 'proj-011', 'proj-012', 'proj-013'] \
+        OPTIONAL MATCH (w:Anvil)-[:FORAGES_IN]->(p) \
         WITH p, max(w.updatedAt) AS last RETURN p.id AS id, last ORDER BY id";
     let want = general(&g, four);
     let (got, c) = traced(&g, four);

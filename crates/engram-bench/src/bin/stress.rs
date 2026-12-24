@@ -32,6 +32,18 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+// THE ALLOCATOR THE SERVER RUNS ON (ledger L-1637). The benchmark machine runs this
+// binary built for musl, whose system allocator is a single arena: every
+// allocating thread queues on its one lock, and multi-GB churn collapses it
+// (engram-server's Cargo.toml). Here a client timing statements from many
+// threads on it times that lock too, into every latency it records.
+// engram-server installs mimalloc there, and so does every binary the pod's
+// build makes (`measurements/pod/build-v12-pod.sh` refuses one that does not).
+// musl-only; on every other target this compiles away.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -220,8 +232,8 @@ const SNB_SHAPES: &[Shape] = &[
 enum Dataset {
     Synthetic,
     Snb,
-    /// The SNB corpus again, read through the PLATFORM's access shapes — the
-    /// ones the production shadow reads (v163–v174) found engram behind Neo4j
+    /// The SNB corpus again, read through the application's access shapes — the
+    /// ones the replayed reads (v163–v174) found engram behind Neo4j
     /// on, transcribed onto the SNB schema so both engines answer them from
     /// the same bytes in the same window: a two-key seek under a DECLARED
     /// COMPOSITE index, a bare-`LIMIT` listing, a sought pick with a `NOT …
@@ -316,7 +328,7 @@ impl Dataset {
                 "CREATE INDEX snb_person_id IF NOT EXISTS FOR (n:Person) ON (n.id)",
                 "CREATE INDEX snb_message_id IF NOT EXISTS FOR (n:Message) ON (n.id)",
             ],
-            // The platform declares COMPOSITE indexes (`UserDataNode(userId,
+            // An application declares COMPOSITE indexes (`Alder(userId,
             // nodeType)`, `Commitment(userId, status)`, …) and single-key
             // ones beside them; the mirror loads that catalogue verbatim. The
             // same two kinds are declared here so a two-key seek is measured
@@ -382,8 +394,8 @@ const PLATFORM_LAST: [&str; 8] = [
     "Li", "Wang", "Zhang", "Khan", "Kumar", "Singh", "Silva", "Yang",
 ];
 
-/// Fifty literal ids from `key` up — the `NOT s.storyId IN $existingIds` and
-/// `p.id IN [...]` lists the platform sends (fix 110's held list, fix 114's
+/// Fifty literal ids from `key` up — the `NOT s.chestnutBark IN $existingIds` and
+/// `p.id IN [...]` lists an application sends (fix 110's held list, fix 114's
 /// newest-first pick). Rendered as a literal because the harness renders
 /// statements, not parameters, on both engines alike.
 fn platform_id_list(key: u64, space: u64) -> String {
@@ -394,11 +406,11 @@ fn platform_id_list(key: u64, space: u64) -> String {
     format!("[{}]", ids.join(", "))
 }
 
-/// The platform's read shapes on the SNB schema — see `Dataset::SnbPlatform`.
+/// An application's read shapes on the SNB schema — see `Dataset::SnbPlatform`.
 /// Each names the production fix it exercises so a regression in the
 /// per-shape table points at a mechanism.
 const SNB_PLATFORM_SHAPES: &[Shape] = &[
-    // `MATCH (n:UserDataNode {userId, nodeType: 'contact'}) RETURN count(n)`
+    // `MATCH (n:Alder {userId, nodeType: 'contact'}) RETURN count(n)`
     // — one probe of a declared composite (fix 115).
     Shape {
         name: "plat-composite-count",
@@ -411,7 +423,7 @@ const SNB_PLATFORM_SHAPES: &[Shape] = &[
         weight: 10,
         locality: Locality::Zipfian,
     },
-    // `MATCH (a:NewsArticle) RETURN a.articleId, a.title LIMIT 5000` — the
+    // `MATCH (a:Basin) RETURN a.cedarWhorl, a.title LIMIT 5000` — the
     // bare-LIMIT listing whose walk keeps its columns (fixes 82, 112) and
     // which returned null rows through v168 (fix 109).
     Shape {
@@ -709,9 +721,9 @@ const ALGO_SHAPES: &[Shape] = &[
 fn render_algo(shape: &Shape, key: u64, space: u64) -> String {
     let other = (key + space / 3 + 1) % space.max(1);
     match shape.name {
-        "algo-pagerank" => "CALL engram.algo.pagerank.stream({nodeLabels: ['Stress'],              relationshipTypes: ['LINK', 'SLINK'], maxIterations: 5})              YIELD score RETURN count(score) AS c"
+        "algo-pagerank" => "CALL engram.algo.pagerank.stream({nodeLabels: ['Stress'], relationshipTypes: ['LINK', 'SLINK'], maxIterations: 5}) YIELD score RETURN count(score) AS c"
             .to_string(),
-        "algo-wcc" => "CALL engram.algo.wcc.stream({nodeLabels: ['Stress'],              relationshipTypes: ['LINK', 'SLINK']}) YIELD componentId RETURN count(componentId) AS c"
+        "algo-wcc" => "CALL engram.algo.wcc.stream({nodeLabels: ['Stress'], relationshipTypes: ['LINK', 'SLINK']}) YIELD componentId RETURN count(componentId) AS c"
             .to_string(),
         "algo-kshortest" => format!(
             "MATCH (a:Stress {{k: {key}}}), (b:Stress {{k: {other}}}) \
@@ -720,7 +732,7 @@ fn render_algo(shape: &Shape, key: u64, space: u64) -> String {
              YIELD totalCost RETURN count(totalCost) AS c"
         ),
         // `stats` over the same projection: the computation without the rows.
-        "algo-stats" => "CALL engram.algo.wcc.stats({nodeLabels: ['Stress'],              relationshipTypes: ['LINK', 'SLINK']}) YIELD nodeCount, relationshipCount              RETURN nodeCount"
+        "algo-stats" => "CALL engram.algo.wcc.stats({nodeLabels: ['Stress'], relationshipTypes: ['LINK', 'SLINK']}) YIELD nodeCount, relationshipCount RETURN nodeCount"
             .to_string(),
         // A VARYING key, so results accumulate in the cache and its byte
         // budget is reached. A fixed key would overwrite in place and the
@@ -760,7 +772,7 @@ fn render_algo(shape: &Shape, key: u64, space: u64) -> String {
             key % 4
         ),
         "algo-allshortest" => format!(
-            "MATCH p = allShortestPaths((a:Stress {{k: {key}}})-[:LINK*1..4]->             (b:Stress {{k: {other}}})) RETURN count(p) AS c"
+            "MATCH p = allShortestPaths((a:Stress {{k: {key}}})-[:LINK*1..4]-> (b:Stress {{k: {other}}})) RETURN count(p) AS c"
         ),
         other => unreachable!("unknown algorithm shape {other}"),
     }
@@ -881,7 +893,7 @@ fn render_read(ds: Dataset, shape: &Shape, key: u64, space: u64) -> String {
                 "fb-loan-apply" => format!(
                     "MATCH (p:Person {{id: {person}}})-[:apply]->(l:Loan) RETURN count(l) AS c"
                 ),
-                "fb-amount-agg" => "MATCH (a:Account)-[t:transfer]->()                      RETURN a.accountLevel AS lvl, count(t) AS n ORDER BY n DESC LIMIT 10"
+                "fb-amount-agg" => "MATCH (a:Account)-[t:transfer]->() RETURN a.accountLevel AS lvl, count(t) AS n ORDER BY n DESC LIMIT 10"
                     .to_string(),
                 other => unreachable!("unknown finbench shape {other}"),
             }
@@ -2301,9 +2313,12 @@ profiles:"
                             // statement, traced or not; only the harness's own calls
                             // were slow. Reads only: a traced write would trace the
                             // commit path, which is not what a stall in a read mix asks.
-                            // The SERVER must permit the marker (`ENGRAM_TRACE_MARKER=1`);
-                            // without it the marker is an ordinary comment and the server
-                            // log says so once (security plan §2.13).
+                            // The SERVER must permit the marker: the harness's principal
+                            // holds `TRACE`, or, with authentication off, the server's
+                            // configuration file sets `marker = true` under `[trace]`
+                            // (`ENGRAM_TRACE_MARKER` is ignored). Without it the marker
+                            // is an ordinary comment and the server log says so once
+                            // (security plan §2.13).
                             static TRACE_READS: std::sync::OnceLock<bool> =
                                 std::sync::OnceLock::new();
                             let traced = *TRACE_READS

@@ -72,7 +72,7 @@ fn corpus() -> Graph {
             let mut t = BTreeMap::new();
             t.insert("order".to_string(), Value::Int(k));
             let tr = g.create_node(&["StudioTrack".into()], &t).expect("track");
-            g.create_rel(p, "CONTAINS_TRACK", tr, &BTreeMap::new())
+            g.create_rel(p, "GLIDES_TO", tr, &BTreeMap::new())
                 .expect("contains");
         }
     }
@@ -127,7 +127,7 @@ fn a_the_ordered_whole_node_listings_take_their_nodes() {
     let (got, c) = traced(
         &g,
         &format!(
-            "{HEAD} OPTIONAL MATCH (p)-[:CONTAINS_TRACK]->(t:StudioTrack) RETURN p, count(t) AS trackCount ORDER BY p.updatedAt DESC, p.id"
+            "{HEAD} OPTIONAL MATCH (p)-[:GLIDES_TO]->(t:StudioTrack) RETURN p, count(t) AS trackCount ORDER BY p.updatedAt DESC, p.id"
         ),
     );
     assert_eq!(got.iter().map(|r| id_of(&r[0])).collect::<Vec<_>>(), lean);
@@ -142,7 +142,7 @@ fn a_the_ordered_whole_node_listings_take_their_nodes() {
     let (got, c) = traced(
         &g,
         &format!(
-            "{HEAD} OPTIONAL MATCH (p)-[:CONTAINS_TRACK]->(t:StudioTrack) RETURN properties(p) AS p, count(t) AS trackCount ORDER BY p.updatedAt DESC, p.id"
+            "{HEAD} OPTIONAL MATCH (p)-[:GLIDES_TO]->(t:StudioTrack) RETURN properties(p) AS p, count(t) AS trackCount ORDER BY p.updatedAt DESC, p.id"
         ),
     );
     assert_eq!(got.iter().map(|r| id_of(&r[0])).collect::<Vec<_>>(), lean);
@@ -171,7 +171,7 @@ fn b_another_read_of_the_node_and_an_aggregate_key_keep_the_scope() {
     let (got, c) = traced(
         &g,
         &format!(
-            "{HEAD} OPTIONAL MATCH (p)-[:CONTAINS_TRACK]->(t:StudioTrack) RETURN p, count(t) AS trackCount ORDER BY trackCount DESC, p.id LIMIT 5"
+            "{HEAD} OPTIONAL MATCH (p)-[:GLIDES_TO]->(t:StudioTrack) RETURN p, count(t) AS trackCount ORDER BY trackCount DESC, p.id LIMIT 5"
         ),
     );
     assert_eq!(got.len(), 5);

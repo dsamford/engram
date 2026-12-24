@@ -1,0 +1,24 @@
+# A temporal value built from a zone alone is the statement's current
+# instant in that zone (ledger L-2668): `datetime({timezone: '+02:00'})` and
+# its siblings, as Neo4j documents them. It was built from the map's fields
+# alone, 1970-01-01 in the zone. The change below builds it so again.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-temporal-from-a-zone-alone-is-built-from-no-clock"
+gate = "D3"
+what = "a temporal value built from a zone alone is built from the map's fields, 1970-01-01 in the zone, whatever the statement's clock reads"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+            if m.len() == 1 && matches!(m.get("timezone"), Some(Value::Str(_))) {
+'''
+new = '''
+            if m.len() == 2 && matches!(m.get("timezone"), Some(Value::Str(_))) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_temporal_built_from_a_zone_alone_is_now_there"
+fn = "a_temporal_from_a_zone_alone_is_the_statements_now_in_that_zone"
+expect = "RETURN datetime({timezone: '+02:00'}).epochMillis"

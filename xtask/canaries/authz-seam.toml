@@ -1,0 +1,234 @@
+# The gates of engram-authz's `AuthzSeam` subsystem. A decision that lets
+# through what no grant admits, or what a deny forbids, is G2's (every pair a
+# grant can name is enforced); the shredded realm's refusal, the second
+# approver, the catalogue's codec and the login backoff are the subsystem's
+# own, D3. The gate "a condition is decided on a principal's whole
+# attributes" names g2-an-attribute-past-its-bound-compiles-a-policy, in
+# g2-enforcement.toml.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g2-absence-of-a-grant-is-an-allow"
+gate = "G2"
+what = "a request no grant covers is allowed instead of denied, so a session with no grants reads every namespace of its realm"
+file = "crates/engram-authz/src/policy.rs"
+old = '''
+        if allowed() {
+            Decision::Allow
+        } else {
+            Decision::Deny(Denial::NoGrant)
+        }
+'''
+new = '''
+        if allowed() {
+            Decision::Allow
+        } else {
+            Decision::Allow
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_policy_model"
+fn = "absence_is_a_denial"
+
+[[canary]]
+name = "g2-an-allow-is-consulted-before-a-deny"
+gate = "G2"
+what = "a request an allow covers is decided by the allow before any deny is read, so a denied property is readable to a session that holds a wider grant"
+file = "crates/engram-authz/src/policy.rs"
+old = '''
+        if let Some(&i) = first_deny {
+            if allowed() {
+'''
+new = '''
+        if let Some(&i) = first_deny.filter(|_| !allowed()) {
+            if allowed() {
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_policy_model"
+fn = "an_explicit_deny_beats_every_allow"
+
+[[canary]]
+name = "g2-a-deny-a-principal-cannot-decide-passes-it-over"
+gate = "G2"
+what = "a deny whose condition a principal's attributes cannot decide is passed over, as an allow's is, so a principal without the attribute a deny is conditioned on escapes it"
+file = "crates/engram-authz/src/model.rs"
+old = '''
+        !unknown || self.effect == Effect::Deny
+'''
+new = '''
+        !unknown
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_policy_model"
+fn = "a_deny_on_a_missing_attribute_applies_and_an_allow_does_not"
+
+[[canary]]
+name = "g2-the-server-scope-covers-a-realm"
+gate = "G2"
+what = "the server scope covers every realm's resources, so an administrator granted on the server reads any tenant's data"
+file = "crates/engram-authz/src/model.rs"
+old = '''
+            (Resource::Server, _) => false,
+'''
+new = '''
+            (Resource::Server, _) => true,
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "administration_is_not_a_cross_realm_read"
+fn = "an_admin_cannot_read_another_realms_data_however_it_is_granted"
+
+[[canary]]
+name = "g2-a-built-in-role-takes-a-data-grant"
+gate = "G2"
+what = "a data grant to a built-in role is taken, so a security administrator granted READ on a tenant's realm reads it"
+file = "crates/engram-authz/src/policy.rs"
+old = '''
+        if is_builtin && g.resource().realm().is_some() && g.action().is_data() {
+'''
+new = '''
+        if is_builtin && g.resource().realm().is_some() && g.action().is_data() && g.role().is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "administration_is_not_a_cross_realm_read"
+fn = "an_admin_cannot_read_another_realms_data_however_it_is_granted"
+
+[[canary]]
+name = "g2-a-server-administrator-takes-tenant-data-from-a-role"
+gate = "G2"
+what = "a principal holding a role that administers the server takes tenant data from a tenant role it also holds, so a security administrator bound to a tenant's reader role reads the tenant"
+file = "crates/engram-authz/src/policy.rs"
+old = '''
+            if administers_server && g.effect() == Effect::Allow && tenant_data {
+'''
+new = '''
+            if administers_server && g.effect() == Effect::Allow && tenant_data && g.role().is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "administration_is_not_a_cross_realm_read"
+fn = "a_server_administrator_reads_a_shared_namespace_it_is_granted_and_no_tenants_data"
+
+[[canary]]
+name = "d3-a-shredded-realm-is-decided-as-any-realm"
+gate = "D3"
+what = "a request in a shredded realm is decided by its grants as in any realm, so a reader of the shredded tenant is allowed what its grants say"
+file = "crates/engram-authz/src/policy.rs"
+old = '''
+            if self.shredded.contains(&r) {
+                sometimes!("authz.a request in a shredded realm was refused", true);
+'''
+new = '''
+            if self.shredded.contains(&r) && r.0 == u32::MAX {
+                sometimes!("authz.a request in a shredded realm was refused", true);
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_catalogue"
+fn = "a_shredded_realm_is_refused_to_every_session_and_can_be_granted_nothing"
+
+[[canary]]
+name = "d3-a-requester-approves-itself-from-another-issuer"
+gate = "D3"
+what = "a request's approver is compared with its requester by issuer and subject together, so the requester approves its own irreversible request by logging on through a second identity provider"
+file = "crates/engram-authz/src/catalogue.rs"
+old = '''
+        if approver.subject().eq_ignore_ascii_case(&self.requester.1) {
+'''
+new = '''
+        if approver.subject().eq_ignore_ascii_case(&self.requester.1) && approver.issuer() == self.requester.0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_catalogue"
+fn = "a_request_is_approved_by_a_second_principal_never_by_its_requester_under_any_issuer"
+
+[[canary]]
+name = "d3-a-catalogue-row-with-trailing-bytes-decodes"
+gate = "D3"
+what = "a catalogue row is decoded with bytes left over after its last field, so a row lengthened on disk is half-read and applied"
+file = "crates/engram-authz/src/catalogue.rs"
+old = '''
+        if !r.0.is_empty() {
+            return Err(CatalogueError::Malformed("trailing bytes"));
+'''
+new = '''
+        if !r.0.is_empty() && r.0.len() == usize::MAX {
+            return Err(CatalogueError::Malformed("trailing bytes"));
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_catalogue"
+fn = "a_corrupt_catalogue_row_is_refused_and_never_panics"
+
+[[canary]]
+name = "d3-a-success-clears-its-sources-backoff"
+gate = "D3"
+what = "a successful login clears its source's backoff as well as its principal's, so a source spraying passwords at many accounts resets itself by logging on to one it owns"
+file = "crates/engram-authz/src/throttle.rs"
+old = '''
+    pub fn record_success(&mut self, source: &str, principal: &str) {
+        let source = &*source_prefix(source);
+'''
+new = '''
+    pub fn record_success(&mut self, source: &str, principal: &str) {
+        let source = &*source_prefix(source);
+        self.sources.remove(&source.to_string());
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "throttling"
+fn = "a_success_clears_the_principal_but_never_the_source"
+expect = "one valid account does not reset a spraying source"
+
+[[canary]]
+name = "d3-a-failures-count-is-published-before-its-time"
+gate = "D3"
+what = "a failed login's count is published before the time of that failure, so a crash between the two leaves a count that locks the account against a time that says the lock is long past"
+file = "crates/engram-authz/src/authn.rs"
+old = '''
+                let next = s.failed(source, self.lockout, now_ms);
+                crash_point("authz.between_deciding_a_failure_and_publishing_it");
+'''
+new = '''
+                let next = s.failed(source, self.lockout, now_ms);
+                s.failures = next.failures;
+                crash_point("authz.between_deciding_a_failure_and_publishing_it");
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "authenticators"
+fn = "a_crash_while_counting_a_failure_never_tears_the_lockout"
+
+[[canary]]
+name = "d3-a-workload-certificate-steps-up-under-a-strong-binding"
+gate = "D3"
+what = "a certificate under a strong binding is taken whether or not an administrative authority the transport named issued it, so a workload authority, which can put the administrator's SPIFFE ID in a certificate it mints, steps a session up"
+file = "crates/engram-authz/src/authn.rs"
+old = '''
+        if b.strong && !administrative {
+'''
+new = '''
+        if b.strong && !administrative && now_ms == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "authenticators"
+fn = "a_strong_binding_requires_the_administrative_authority"

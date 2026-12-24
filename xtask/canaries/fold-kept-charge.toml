@@ -1,0 +1,83 @@
+# What the batch walk's and the vectorized pipeline's folds keep is charged as
+# they keep it, under a gate of GraphLayer's (ledger L-2622b1).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-b1-the-batch-walks-push-charges-nothing"
+gate = "D3"
+what = "the batch walk's push counts what it keeps and charges none of it, so a statement past its share keeps on folding until the memory reclaim stops it"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                self.uncharged.add(kept);
+                self.pushed.add(kept)?;
+            }
+'''
+new = '''
+                self.uncharged.add(kept);
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_the_batch_walk_and_the_pipeline_keep_is_charged"
+fn = "the_batch_walk_refuses_past_its_share_what_it_keeps"
+expect = "was not refused"
+
+[[canary]]
+name = "d3-b1-the-pipelines-fold-charges-nothing"
+gate = "D3"
+what = "the pipeline's fold counts what it keeps and charges none of it, so a statement past its share keeps on folding until the memory reclaim stops it"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+            let kept = acc.kept_since(seen, whole);
+            crate::stmt_memory::count_pipeline_kept(kept);
+            charge.add(kept)?;
+'''
+new = '''
+            let kept = acc.kept_since(seen, whole);
+            crate::stmt_memory::count_pipeline_kept(kept);
+            let _ = &charge;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_the_batch_walk_and_the_pipeline_keep_is_charged"
+fn = "the_pipeline_refuses_past_its_share_what_it_keeps"
+expect = "was not refused"
+
+[[canary]]
+name = "d3-b1-the-fold-drops-its-charge-at-its-return"
+gate = "D3"
+what = "a serial pipeline fold charges what it keeps to a charge of its own that goes as it returns, so from there until its rows are built the lists it collected stand uncharged"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        if fold_row_mult(&mut groups[gi].1, arg_vals, distinct, chunk, r, mult, kept)?.is_none() {
+'''
+new = '''
+        if fold_row_mult(&mut groups[gi].1, arg_vals, distinct, chunk, r, mult, &mut crate::stmt_memory::KeptCharge::new())?.is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pipeline::kept_until_the_rows_tests::a_serial_folds_kept_lists_stay_charged_until_its_rows_are_built"
+expect = "were not charged as its rows were about to be built"
+
+[[canary]]
+name = "d3-b1-a-morsels-charge-drops-at-its-closures-end"
+gate = "D3"
+what = "a parallel pipeline fold's morsel lets its charge go as its closure ends, so while its partial waits for the merge, and after, what its groups keep stands uncharged"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+                kept.take_over(morsel_kept)?;
+'''
+new = '''
+                let _ = (&kept, morsel_kept);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pipeline::kept_until_the_rows_tests::a_parallel_folds_kept_lists_stay_charged_until_its_rows_are_built"
+expect = "were not charged as its rows were about to be built"

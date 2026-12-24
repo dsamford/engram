@@ -2,7 +2,7 @@
 //! Fix 62: a bare carry's survivor (fix 57) is hydrated to what the
 //! CONTINUATION reads of it — a projected record — instead of the whole
 //! node. The inbox page's continuation reads a dozen of the email's
-//! properties and its HAS_ASK adjacency, never the body, yet each of its
+//! properties and its SPROUTS_FROM adjacency, never the body, yet each of its
 //! 1,000 survivors was decoded in full on the paged mirror (296–357 ms
 //! against Neo4j's 107–115 on v121, the stage already running). A bare
 //! use after the breaker keeps the full record.
@@ -51,7 +51,7 @@ const PROJECTED: &str = "interp.columnar stage hydrated a survivor projected to 
 const FULL: &str = "graph.nodes materialised in full";
 
 /// 3,000 emails of ONE user (the label is the user's, so no seek keeps the
-/// carry off the stage) with 3 KB bodies; a fifth have an EmailAsk.
+/// carry off the stage) with 3 KB bodies; a fifth have an Saffron.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let body: String = "b".repeat(3072);
@@ -71,21 +71,21 @@ fn corpus() -> Graph {
             )),
         );
         m.insert("rawData".to_string(), Value::Str(body.clone()));
-        let n = g.create_node(&["UserDataNode".into()], &m).expect("email");
+        let n = g.create_node(&["Alder".into()], &m).expect("email");
         if i % 5 == 0 {
             let mut a = BTreeMap::new();
             a.insert("resolved".to_string(), Value::Bool(i % 10 == 0));
-            let ask = g.create_node(&["EmailAsk".into()], &a).expect("ask");
-            g.create_rel(n, "HAS_ASK", ask, &BTreeMap::new())
+            let ask = g.create_node(&["Saffron".into()], &a).expect("ask");
+            g.create_rel(n, "SPROUTS_FROM", ask, &BTreeMap::new())
                 .expect("has ask");
         }
     }
     g
 }
 
-const PAGE: &str = "MATCH (n:UserDataNode {nodeType: 'email', userId: $u}) \
+const PAGE: &str = "MATCH (n:Alder {nodeType: 'email', userId: $u}) \
     WITH n ORDER BY n.createdAt DESC SKIP 100 LIMIT 100 \
-    OPTIONAL MATCH (n)-[:HAS_ASK]->(a:EmailAsk) \
+    OPTIONAL MATCH (n)-[:SPROUTS_FROM]->(a:Saffron) \
     WITH n, count(CASE WHEN a IS NOT NULL AND coalesce(a.resolved, false) = false THEN a END) AS openAsks \
     RETURN n.nodeId AS nodeId, n.subject AS subject, openAsks ORDER BY nodeId";
 
@@ -111,7 +111,7 @@ fn a_survivor_is_hydrated_to_what_the_continuation_reads() {
 #[test]
 fn a_bare_use_after_the_breaker_hydrates_in_full() {
     let g = corpus();
-    let src = "MATCH (n:UserDataNode {nodeType: 'email', userId: $u}) \
+    let src = "MATCH (n:Alder {nodeType: 'email', userId: $u}) \
         WITH n ORDER BY n.createdAt DESC LIMIT 20 \
         RETURN n ORDER BY n.nodeId";
     let want = general(&g, src);
@@ -131,9 +131,9 @@ fn a_bare_use_after_the_breaker_hydrates_in_full() {
 #[test]
 fn a_projected_survivor_still_passes_its_pattern_tests() {
     let g = corpus();
-    let src = "MATCH (n:UserDataNode {nodeType: 'email', userId: $u}) \
+    let src = "MATCH (n:Alder {nodeType: 'email', userId: $u}) \
         WITH n ORDER BY n.createdAt DESC LIMIT 30 \
-        MATCH (n:UserDataNode)-[:HAS_ASK]->(a:EmailAsk) \
+        MATCH (n:Alder)-[:SPROUTS_FROM]->(a:Saffron) \
         RETURN n.nodeId AS nodeId, a.resolved AS resolved ORDER BY nodeId";
     let want = general(&g, src);
     assert!(!want.is_empty());

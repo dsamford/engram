@@ -1,0 +1,49 @@
+# A gather in a transaction that has written nothing is split across the
+# executor, and one in a transaction that has written is not, under a gate of
+# GraphLayer's (ledger L-2684).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2684-a-writing-statements-start-is-gathered-on-one-thread"
+gate = "D3"
+what = "a gather of property values in any open transaction runs on the statement's one thread, so a writing statement's start over a label no index serves reads every member there"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        // ...` over a label no index serves, read every member on one thread,
+        // cold from the disk, where the same start in a read was split.
+        if ids.len() >= GATHER_SPLIT_MIN && !self.in_txn_with_writes() && !gathers_alone() {
+'''
+new = '''
+        // ...` over a label no index serves, read every member on one thread,
+        // cold from the disk, where the same start in a read was split.
+        if ids.len() >= GATHER_SPLIT_MIN && !self.in_txn() && !gathers_alone() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_read_of_known_ids_values_is_counted_by_its_road"
+fn = "a_seek_in_a_transaction_that_has_written_nothing_is_split"
+expect = "ran on one thread"
+
+[[canary]]
+name = "d3-l2684-a-gather-is-split-in-a-transaction-that-has-written"
+gate = "D3"
+what = "a gather of property values is split whatever the transaction has written, whose buffered writes a worker cannot see"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        // ...` over a label no index serves, read every member on one thread,
+        // cold from the disk, where the same start in a read was split.
+        if ids.len() >= GATHER_SPLIT_MIN && !self.in_txn_with_writes() && !gathers_alone() {
+'''
+new = '''
+        // ...` over a label no index serves, read every member on one thread,
+        // cold from the disk, where the same start in a read was split.
+        if ids.len() >= GATHER_SPLIT_MIN && !gathers_alone() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_read_of_known_ids_values_is_counted_by_its_road"
+fn = "a_transaction_whose_writes_came_to_nothing_has_written"
+expect = "was taken for one that has written nothing"

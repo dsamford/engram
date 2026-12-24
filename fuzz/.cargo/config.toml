@@ -1,0 +1,9 @@
+# Read by cargo run from this directory, as `cargo +nightly fuzz` is (see
+# Cargo.toml).
+[env]
+# The fuzz lane is built with a build identity, as a benchmark or pod build
+# is: without one, `engram_bolt::serving::BUILD_ID` is `None` and no HELLO
+# carries a `build` key, so the `bolt_logon` target's rule that an
+# unauthenticated peer is never told it could not fail. CI's fuzz jobs set the
+# same.
+ENGRAM_BUILD_ID = "fuzz"

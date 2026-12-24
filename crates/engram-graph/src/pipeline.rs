@@ -54,10 +54,11 @@ use engram_cypher::value::{Truth, Value};
 use engram_observe::counted;
 
 use crate::interp::{
-    AggItem, AggSite, NULL_ID, SiteAcc, VarKind, agg_key_of, budget_check, cmp_order_keys,
+    AggItem, AggSite, NULL_ID, SiteAcc, VarKind, agg_key_of, cmp_order_keys,
     column_name, conjuncts_of, contains_opaque, distinct_vars_of_proj, eval_count,
-    expr_has_aggregate, extract_aggregates, free_vars_of, plan_agg_projection, project_rows_tail,
-    prop_eq_index, rel_of, run_agg_return, run_agg_with,
+    expr_has_aggregate, expr_mentions, extract_aggregates, free_vars_of, plan_agg_projection,
+    project_rows_tail,
+    rel_of, run_agg_return, run_agg_with, subquery_mentions,
 };
 use crate::vectorized::{Side, eval_column, key_side, load_rel_columns, load_side_columns};
 use crate::{Dir, Graph, GraphError, QueryResult, RunError};
@@ -249,6 +250,28 @@ pub fn set_order_peak_search(enabled: bool) {
     ORDER_PEAK_SEARCH.with(|c| c.set(enabled));
 }
 
+/// Whether the plan dumps are written: `0` — as `ENGRAM_TRACE_PLAN` says, for
+/// an embedding nothing configured; `1` off and `2` on, as the server's
+/// configuration decided ([`set_trace_plan`]). Process-wide, where the levers
+/// above are per thread: the dump goes to the process's one log, and whether
+/// it does is the operator's decision, not a test's forcing.
+static TRACE_PLAN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Write — or never write — the plan each statement gets to stderr, whatever
+/// `ENGRAM_TRACE_PLAN` says. The server calls it with its configuration's
+/// `trace_plan`, so under a configuration file the variable is ignored.
+pub fn set_trace_plan(on: bool) {
+    TRACE_PLAN.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the plan dumps are on.
+fn trace_plan_enabled() -> bool {
+    match TRACE_PLAN.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => std::env::var_os("ENGRAM_TRACE_PLAN").is_some(),
+        n => n == 2,
+    }
+}
+
 /// Whether the peak-aware ordering search is on (this thread).
 pub fn order_peak_search_enabled() -> bool {
     ORDER_PEAK_SEARCH.with(Cell::get)
@@ -294,11 +317,7 @@ pub(crate) fn load_var_columns(
             VarKind::Node => {
                 let id_col: Vec<Value> = distinct
                     .iter()
-                    .map(|&id| Value::Node {
-                        id,
-                        labels: Vec::new(),
-                        props: BTreeMap::new(),
-                    })
+                    .map(|&id| crate::materialise::node(id, Vec::new(), BTreeMap::new()))
                     .collect();
                 cols.insert(NODE_IDENTITY_KEY.to_string(), id_col);
             }
@@ -328,14 +347,14 @@ pub(crate) fn load_var_columns_labelled(
     labels: Option<&[String]>,
     params: &BTreeMap<String, Value>,
 ) -> Result<Option<BTreeMap<String, Vec<Value>>>, RunError> {
-    // A var under several labels (`lore:Repo:ManagedRepo`) is a member of
+    // A var under several labels (`lore:Cinder:Elm`) is a member of
     // every one of them, so its columns read through the SMALLEST — the
     // cheapest whole-label walk that still holds every live id.
     let label = labels
         .filter(|l| !l.is_empty())
         .and_then(|l| l.iter().min_by_key(|x| graph.count_label_nodes(x)))
         .map(String::as_str);
-    // Fix 93: a var the pattern left UNLABELLED (`-[:MENTIONS]->(e)`) reads
+    // Fix 93: a var the pattern left UNLABELLED (`-[:DRIFTS_TO]->(e)`) reads
     // through the label its members all carry, discovered from the store.
     let discovered: Option<String> = match (kind, label) {
         (VarKind::Node, None)
@@ -387,11 +406,7 @@ pub(crate) fn load_var_columns_labelled(
                     if props.contains(NODE_IDENTITY_KEY) {
                         let id_col: Vec<Value> = distinct
                             .iter()
-                            .map(|&id| Value::Node {
-                                id,
-                                labels: Vec::new(),
-                                props: BTreeMap::new(),
-                            })
+                            .map(|&id| crate::materialise::node(id, Vec::new(), BTreeMap::new()))
                             .collect();
                         out.insert(NODE_IDENTITY_KEY.to_string(), id_col);
                     }
@@ -404,16 +419,12 @@ pub(crate) fn load_var_columns_labelled(
                     counted!("interp.pipeline bound-var columns read from the label column");
                     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
                     for (j, p) in real.iter().enumerate() {
-                        out.insert(p.clone(), crate::vectorized::align(distinct, &cols[j]));
+                        out.insert(p.clone(), crate::vectorized::align(distinct, cols[j].entries()));
                     }
                     if props.contains(NODE_IDENTITY_KEY) {
                         let id_col: Vec<Value> = distinct
                             .iter()
-                            .map(|&id| Value::Node {
-                                id,
-                                labels: Vec::new(),
-                                props: BTreeMap::new(),
-                            })
+                            .map(|&id| crate::materialise::node(id, Vec::new(), BTreeMap::new()))
                             .collect();
                         out.insert(NODE_IDENTITY_KEY.to_string(), id_col);
                     }
@@ -422,12 +433,48 @@ pub(crate) fn load_var_columns_labelled(
             }
         }
     }
-    load_var_columns(graph, kind, distinct, props)
+    // THE COLUMNS OF ITS DISTINCT IDS, WHERE THEIR READ WOULD BE REFUSED,
+    // ARE THE GENERAL PATH'S (ledger L-2636): the pipeline holds every
+    // distinct id's values at once, and past its statement's share with the
+    // pool full the read gives up there instead of being refused for the
+    // reading alone, and is noted on its statement. Never by an estimate:
+    // the general path may hold more. A read of the same columns over as
+    // many members as a noted one declines before it reads.
+    if !crate::stmt_memory::gives_up_for_its_room() {
+        return load_var_columns(graph, kind, distinct, props);
+    }
+    let real: Vec<String> = props.iter().filter(|p| p.as_str() != NODE_IDENTITY_KEY).cloned().collect();
+    let noted: Option<Vec<String>> = match (kind, label) {
+        (VarKind::Node, Some(label)) => Some(vec![label.to_string()]),
+        _ => None,
+    };
+    if let Some(labels) = &noted {
+        if crate::stmt_memory::gathering_gave_up_before(labels, &real, distinct.len()) {
+            counted!("interp.pipeline columns declined: they gave up past their statement's room before");
+            crate::stmt_memory::note_gathering_declined(crate::stmt_memory::GATHER_PIPELINE);
+            return Ok(None);
+        }
+    }
+    // A gather's refusal comes back as the graph's own error
+    // (`load_side_columns` wraps it), and the give-up reads it lifted
+    // (ledger L-2650).
+    let (read, given_up) = crate::stmt_memory::give_up_at_share(|| load_var_columns(graph, kind, distinct, props));
+    match crate::stmt_memory::finished_or_gave_up(read, given_up.is_some())? {
+        Some(read) => Ok(read),
+        None => {
+            counted!("interp.pipeline columns gave up past their statement's room: the general path answers");
+            crate::stmt_memory::note_gathering_given_up(crate::stmt_memory::GATHER_PIPELINE);
+            if let Some(labels) = &noted {
+                crate::stmt_memory::note_gathering_gave_up(labels, &real, distinct.len(), given_up.unwrap_or(0));
+            }
+            Ok(None)
+        }
+    }
 }
 
 /// Fix 93: the label EVERY one of `distinct` (node ids) carries, smallest
 /// first — or `None`. The production MENTIONS aggregate, `MATCH
-/// (n:UserDataNode {userId: $u})-[:MENTIONS]->(e) RETURN e.name, coalesce(
+/// (n:Alder {userId: $u})-[:DRIFTS_TO]->(e) RETURN e.name, coalesce(
 /// e.type, 'unknown'), count(*) … LIMIT 30`, names no label for its 37,270
 /// distinct ends, so their two properties were gathered by a record read
 /// each on every execution (277 ms against Neo4j's 208 on the mirror) —
@@ -723,6 +770,7 @@ impl DataChunk {
         // built here to be dropped there.
         closes: Option<&[u64]>,
     ) -> Result<DataChunk, RunError> {
+        let mut held = crate::stmt_memory::Charge::new();
         // Morsel-parallel path (opt-in lever, default OFF). Split the driving
         // rows into morsels, expand each independently through the graph's
         // installed `ScopedExec`, and concatenate the partials IN ORDER —
@@ -827,7 +875,7 @@ impl DataChunk {
         // driving row (`Graph::with_hop_table`) and walks each row's CSR
         // slice in place, back-to-front — the per-row accessor's visit order
         // exactly, without its per-visit epoch / gate / overlay / memo
-        // bookkeeping (~400 ns a row: the REPLIED_TO count from a 38k-email
+        // bookkeeping (~400 ns a row: the SOWS count from a 38k-email
         // seed spent 14–18 ms on it for 0 edges, Neo4j 1.6–1.9). An
         // undirected hop (two sides, a self-loop deduped between them), an
         // id past the table range, a writing transaction or a declined
@@ -856,7 +904,7 @@ impl DataChunk {
                         for e in t.slice(src).iter().rev() {
                             produced = take(r, base, e);
                         }
-                        budget_check(graph, produced)?;
+                        crate::interp::held_check(graph, &mut held, produced, || PIPELINE_ROW_BYTES)?;
                     }
                     Ok(true)
                 })?;
@@ -874,7 +922,7 @@ impl DataChunk {
                 graph.adjacent_slim_rev_for_each(src, dir, tokens, |e| {
                     produced = take(r, base, e);
                 });
-                budget_check(graph, produced)?;
+                crate::interp::held_check(graph, &mut held, produced, || PIPELINE_ROW_BYTES)?;
             }
         }
         crate::counters::MEMBERS_PROBES.fetch_add(probes, std::sync::atomic::Ordering::Relaxed);
@@ -921,6 +969,7 @@ impl DataChunk {
         reset_rels: bool,
         closes: Option<&[u64]>,
     ) -> Result<DataChunk, RunError> {
+        let mut held = crate::stmt_memory::Charge::new();
         let DataChunk {
             mut vars,
             mut var_kinds,
@@ -988,7 +1037,7 @@ impl DataChunk {
             // Refuse with the SAME error the serial path raises, without ever
             // merging the partials.
             counted!("interp.expand parallel over budget");
-            budget_check(graph, produced.load(std::sync::atomic::Ordering::Relaxed))?;
+            crate::interp::held_check(graph, &mut held, produced.load(std::sync::atomic::Ordering::Relaxed), || PIPELINE_ROW_BYTES)?;
         }
         let parts: Vec<ExpandCols> = slots
             .into_iter()
@@ -1017,7 +1066,7 @@ impl DataChunk {
             out_prov.extend(p_prov);
             out_w.extend(p_w);
         }
-        budget_check(graph, new_col.len())?;
+        crate::interp::held_check(graph, &mut held, new_col.len(), || PIPELINE_ROW_BYTES)?;
         out_ids.push(new_col);
         vars.push(new_var.to_string());
         var_kinds.push(VarKind::Node);
@@ -1072,6 +1121,7 @@ impl DataChunk {
         track_rels: bool,
         reset_rels: bool,
     ) -> Result<DataChunk, RunError> {
+        let mut held = crate::stmt_memory::Charge::new();
         let ncols = self.ids.len();
         let mut out_ids: Vec<Vec<u64>> = (0..ncols).map(|_| Vec::new()).collect();
         // A closing hop appends no NODE column (the target is already bound), but
@@ -1130,7 +1180,7 @@ impl DataChunk {
                         out_w.push(self.weights[r]);
                     }
                 }
-                budget_check(graph, out_ids[0].len())?;
+                crate::interp::held_check(graph, &mut held, out_ids[0].len(), || PIPELINE_ROW_BYTES)?;
                 continue;
             }
             // Zero-copy reverse adjacency, as `expand`: the closing hop walks the
@@ -1161,7 +1211,7 @@ impl DataChunk {
                     out_w.push(self.weights[r]);
                 }
             });
-            budget_check(graph, out_ids[0].len())?;
+            crate::interp::held_check(graph, &mut held, out_ids[0].len(), || PIPELINE_ROW_BYTES)?;
         }
         if counted_close {
             counted!("interp.pipeline semijoin counted close");
@@ -1226,6 +1276,7 @@ impl DataChunk {
         // it carries the end's labels, and never again.
         from_zero: bool,
     ) -> Result<DataChunk, RunError> {
+        let mut held = crate::stmt_memory::Charge::new();
         counted!("interp.pipeline var-length BFS ran");
         let walk = BfsWalk {
             src_vi,
@@ -1283,7 +1334,7 @@ impl DataChunk {
         if over.load(std::sync::atomic::Ordering::Relaxed) {
             // The walk passed the budget while producing: refuse with the SAME
             // error the budget raises everywhere, before merging anything.
-            budget_check(graph, produced.load(std::sync::atomic::Ordering::Relaxed))?;
+            crate::interp::held_check(graph, &mut held, produced.load(std::sync::atomic::Ordering::Relaxed), || PIPELINE_ROW_BYTES)?;
         }
         let mut out_ids: Vec<Vec<u64>> = (0..self.ids.len()).map(|_| Vec::new()).collect();
         let mut new_col: Vec<u64> = Vec::new();
@@ -1297,7 +1348,7 @@ impl DataChunk {
             out_prov.extend(p_prov);
             out_w.extend(p_w);
         }
-        budget_check(graph, new_col.len())?;
+        crate::interp::held_check(graph, &mut held, new_col.len(), || PIPELINE_ROW_BYTES)?;
         out_ids.push(new_col);
         let mut vars = self.vars;
         let mut var_kinds = self.var_kinds;
@@ -1461,7 +1512,7 @@ impl DataChunk {
             return Ok(None); // an id-span over the column budget
         };
         let empty_vm = VarMap::new();
-        let scope = Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
+        let scope = Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
         let view = crate::vectorized::view(&cols);
         let Some(truth) = eval_column(&pred.expr, &pred.var, distinct.len(), &view, &scope) else {
             return Ok(None);
@@ -1521,6 +1572,7 @@ impl DataChunk {
         carried: &[usize],
         distinct: bool,
     ) -> Result<DataChunk, RunError> {
+        let mut held = crate::stmt_memory::Charge::new();
         let ncols = carried.len();
         let vars: Vec<String> = carried.iter().map(|&i| self.vars[i].clone()).collect();
         let var_kinds: Vec<VarKind> = carried.iter().map(|&i| self.var_kinds[i]).collect();
@@ -1533,7 +1585,7 @@ impl DataChunk {
                 let id = self.ids[ci][r];
                 if seen.insert(id) {
                     out_ids[0].push(id);
-                    budget_check(graph, out_ids[0].len())?;
+                    crate::interp::held_check(graph, &mut held, out_ids[0].len(), || PIPELINE_ROW_BYTES)?;
                 }
             }
         } else if distinct {
@@ -1545,7 +1597,7 @@ impl DataChunk {
                     for (k, &ci) in carried.iter().enumerate() {
                         out_ids[k].push(self.ids[ci][r]);
                     }
-                    budget_check(graph, out_ids[0].len())?;
+                    crate::interp::held_check(graph, &mut held, out_ids[0].len(), || PIPELINE_ROW_BYTES)?;
                 }
             }
         } else {
@@ -1820,6 +1872,57 @@ fn classify_key(e: &Expr, vars: &[String], props: &mut [BTreeSet<String>]) -> Op
     None
 }
 
+/// Whether an ORDER BY of `proj` reads a name that is both a column made from
+/// something else and a bound variable: `RETURN n.k AS n ORDER BY n`. The column
+/// is meant, and the roads that rank rows by their ids read the variable (ledger
+/// L-2726).
+///
+/// Not where the column is the variable's own map, `properties(n) AS n` or
+/// `n {.*} AS n`, and the key reads it as `n.p` alone: that is one value from
+/// either. Nor, for a road that reads a key that is the bare name as the column
+/// (`bare_is_the_column`), such a key.
+pub(crate) fn orders_by_a_column_named_as_a_var(
+    proj: &Projection,
+    bare_is_the_column: bool,
+    is_var: impl Fn(&str) -> bool,
+) -> bool {
+    use engram_cypher::ast::MapProjectionItem;
+    proj.items.iter().any(|it| {
+        let Some(a) = it.alias.as_deref().filter(|a| is_var(a)) else {
+            return false;
+        };
+        let is = |e: &Expr| matches!(e, Expr::Var(v) if v == a);
+        let its_own_map = match &it.expr {
+            e if is(e) => return false,
+            Expr::Call { name, args, .. } => {
+                name.eq_ignore_ascii_case("properties") && matches!(args.as_slice(), [of] if is(of))
+            }
+            Expr::MapProjection { of, items } => {
+                is(of) && matches!(items.as_slice(), [MapProjectionItem::AllProperties])
+            }
+            _ => false,
+        };
+        proj.order.iter().any(|o| {
+            let one_value = (bare_is_the_column && is(&o.expr))
+                || (its_own_map && reads_its_properties_alone(&o.expr, a));
+            !one_value && expr_mentions_var(&o.expr, a)
+        })
+    })
+}
+
+/// Whether `e` reads `name` as `name.<property>` and in no other way.
+fn reads_its_properties_alone(e: &Expr, name: &str) -> bool {
+    if matches!(e, Expr::Prop(base, _) if matches!(base.as_ref(), Expr::Var(v) if v == name)) {
+        return true;
+    }
+    let (mut looked, mut alone) = (false, true);
+    crate::interp::for_each_child(e, &mut |c| {
+        looked = true;
+        alone = alone && reads_its_properties_alone(c, name);
+    });
+    if looked { alone } else { !expr_mentions_var(e, name) }
+}
+
 /// Resolve an ORDER BY key that is a bare reference to a projection ALIAS to the
 /// expression that alias projects, so the core top-k CLASSIFIES and EVALUATES the
 /// underlying expr rather than an unbindable name. `ORDER BY cd` under `RETURN
@@ -1960,8 +2063,7 @@ fn recognise_chain(pattern: &Pattern, where_opt: Option<&Expr>) -> Option<Chain>
     let combined = and_node_anchors(combined.as_ref(), &hc.node_anchors);
     let wheres = recognise_where_preds(combined.as_ref(), &hc.vars)?;
     let start_anchor = hc.start_anchor.as_ref().map(|(prop, val)| PropAnchor {
-        prop: prop.clone(),
-        values: vec![val.clone()],
+        cands: vec![(prop.clone(), crate::interp::SeekValues::Each(vec![val.clone()]))],
     });
     Some(Chain {
         a_labels: hc.a_labels,
@@ -2402,14 +2504,12 @@ fn collect_hops(
 /// Returns the combined predicate the recognizer's WHERE recognizer then reads,
 /// so an inline `(x {prop: val})` filters byte-identically. `None` stays `None`.
 fn and_node_anchors(where_opt: Option<&Expr>, anchors: &[Expr]) -> Option<Expr> {
-    let mut acc: Option<Expr> = where_opt.cloned();
-    for a in anchors {
-        acc = Some(match acc {
-            Some(w) => Expr::And(Box::new(w), Box::new(a.clone())),
-            None => a.clone(),
-        });
-    }
-    acc
+    // The WHERE, then an equality per key of each inline map — joined
+    // shallow (`Expr::join`), however many keys the statement wrote.
+    Expr::join(
+        where_opt.into_iter().chain(anchors).cloned(),
+        Expr::And,
+    )
 }
 
 /// A single scalar/param inline start-property map `(a:L {prop: val})` → the
@@ -2546,8 +2646,16 @@ fn where_slice(w: &Option<WherePred>) -> &[WherePred] {
 /// runs as a source `WherePred`, so this is a pure performance choice whose seed
 /// RESULT equals a whole-label scan then that filter, byte-for-byte.
 struct PropAnchor {
-    prop: String,
-    values: Vec<Expr>,
+    /// The seek candidates the WHERE offers, in its order (ledger L-2206):
+    /// the seed takes the first with a declared index on a label the
+    /// pattern requires, else the first.
+    cands: Vec<(String, crate::interp::SeekValues)>,
+}
+
+/// The anchor `where_` offers `var`'s scan: every seek candidate it carries.
+fn prop_anchor(where_: Option<&Expr>, var: &str) -> Option<PropAnchor> {
+    let cands = crate::interp::prop_eq_candidates(where_, var);
+    (!cands.is_empty()).then_some(PropAnchor { cands })
 }
 
 /// Recognise a two-variable NODE/REL IDENTITY (in)equality between two DISTINCT
@@ -2612,6 +2720,9 @@ fn recognise_core(sq: &SingleQuery) -> Option<CorePlan> {
 fn core_over_chain(chain: Chain, proj: &Projection) -> Option<CorePlan> {
     // A non-star, NON-DISTINCT projection with at least one item.
     if proj.star || proj.distinct || proj.items.is_empty() {
+        return None;
+    }
+    if orders_by_a_column_named_as_a_var(proj, false, |v| chain.vars.iter().any(|x| x == v)) {
         return None;
     }
     // ORDER BY keys: each single-var over any bound var (or const), non-opaque,
@@ -2749,6 +2860,20 @@ enum AggForm {
 /// byte-identical to `run_streaming`'s.
 type Group = (Vec<u64>, Vec<SiteAcc>);
 
+/// What one row of a column pipeline's chunk holds, an estimate for the
+/// statement meter (ledger L-2056): a few id columns, its provenance and its
+/// weight, eight bytes each.
+const PIPELINE_ROW_BYTES: u64 = 48;
+
+/// Bytes one id of a chunk's column holds.
+const ID_BYTES: u64 = 8;
+
+/// What one group of a column pipeline's fold holds: its row's ids and its
+/// accumulators, inline, and the vectors that hold them.
+fn fold_group_bytes(g: &Group) -> u64 {
+    (g.0.len() * 8 + g.1.len() * std::mem::size_of::<SiteAcc>() + 48) as u64
+}
+
 /// The property COLUMNS `reduce_agg_groups` loaded to FORM the groups, handed to
 /// `project_agg_groups` so it reuses them instead of re-gathering the same sparse
 /// point-loads for the group-key PROJECTION. `vi -> (sorted distinct ids, prop ->
@@ -2861,16 +2986,20 @@ fn recognise_aggregate(sq: &SingleQuery) -> Option<AggPlan> {
     // the pod as a second path and ~50 ns as the same path's final hop, with
     // identical per-leaf counters, and no reading of the fold could say why.
     // Whether `person2` folds or MATERIALISES is the kind of fact this prints.
-    if std::env::var_os("ENGRAM_TRACE_PLAN").is_some() {
+    // The names are the statement's — a backticked one can hold a `\r` or an
+    // escape sequence — so they are escaped for the log (remediation gate G9).
+    if trace_plan_enabled() {
         for (i, h) in plan.hops.iter().enumerate() {
-            let name = |vi: usize| plan.vars.get(vi).map(String::as_str).unwrap_or("?");
-            eprintln!(
+            let name = |vi: usize| {
+                engram_cypher::escape_for_log(plan.vars.get(vi).map(String::as_str).unwrap_or("?"))
+            };
+            engram_observe::log_debug!(
                 "[fold] hop {i}: {}-[{}]{}{} fold={} root_src={} track={} reset={} inline={} labels={:?}",
                 name(h.src),
-                h.types.join("|"),
+                engram_cypher::escape_for_log(&h.types.join("|")),
                 match h.tgt {
                     Some(t) => format!("->CLOSE {}", name(t)),
-                    None => format!("->{}", h.end_vi.map(name).unwrap_or("?")),
+                    None => format!("->{}", h.end_vi.map(name).unwrap_or_else(|| "?".into())),
                 },
                 if h.varlen.is_some() { " varlen" } else { "" },
                 h.fold,
@@ -2974,10 +3103,13 @@ fn aggregate_over_chain(
     // grouping-key vars. Any remaining free var must therefore be a grouping var,
     // else the template lacks it and the columnar path would diverge — decline.
     // (For well-formed Cypher aggregation this always holds; it guards the rest.)
+    // What a subquery in it names counts, a name it introduces among them
+    // (ledger L-2433): `{k: count(d), j: COUNT { (:S)-[:A]->(f) }}` over a
+    // template without `f` matched `f` afresh, every group the same count.
     for plan in &agg_items {
         if let AggItem::Agg { rewritten, .. } = plan {
             let mut fv = Vec::new();
-            free_vars_of(rewritten, &mut fv);
+            expr_mentions(rewritten, &mut fv)?;
             for v in &fv {
                 match chain.vars.iter().position(|x| x == v) {
                     Some(vi) if grouping_vars.contains(&vi) => {}
@@ -3071,10 +3203,10 @@ fn recognise_distinct(sq: &SingleQuery) -> Option<AggPlan> {
         ] => (pattern, where_.as_ref(), proj, None),
         // Fix 29: `MATCH … WITH DISTINCT <keys> [WHERE] RETURN <over the
         // keys> [ORDER BY … LIMIT …]` — the Form-A DISTINCT tail that only
-        // the multistage tails reached. The KMProject listing (`… WITH
+        // the multistage tails reached. The Aster listing (`… WITH
         // DISTINCT lore RETURN lore.orgId, … ORDER BY lore.repoId LIMIT
         // toInteger($limit)`) ran on the general path: two stages, every
-        // TRACKS_REPO relationship decoded in full, each repo projected
+        // WEAVES relationship decoded in full, each repo projected
         // twice — 2.1–2.6 ms on the mirror against Neo4j's 1.2.
         [
             Clause::Match {
@@ -3323,6 +3455,55 @@ enum KeyCol {
     Var(usize, Vec<Value>),
 }
 
+#[cfg_attr(
+    not(any(test, feature = "race-hooks-for-test")),
+    allow(dead_code, reason = "EXPLAIN names the recogniser that may claim a statement (ledger L-2195)")
+)]
+/// Whether [`plan_and_run_columnar`] may claim `q` by its shape, read without
+/// running anything (ledger L-2195: [`crate::interp::may_claim`]): its
+/// rewrites in its order, each re-offered, then its recognisers in order. The
+/// scalar prelude is not taken: it runs its prelude to rewrite, so a shape
+/// the pipeline claims only through it is not named.
+pub(crate) fn may_claim_pipeline(graph: &Graph, q: &SingleQuery) -> Result<bool, RunError> {
+    if !graph.columnar_scans_enabled() {
+        return Ok(false);
+    }
+    // elementId() over imported identities is the graph's to answer, and the
+    // pipeline's vectorized evaluation runs without it (ledger L-2348).
+    if graph.element_id_declines_query(q) {
+        return Ok(false);
+    }
+    if let Some(r) = normalise_renamed_unwind(q) {
+        return may_claim_pipeline(graph, &r);
+    }
+    if let Some(r) = normalise_varlen_then_fixed(q) {
+        return may_claim_pipeline(graph, &r);
+    }
+    if let Some(r) = normalise_where_first_tail(q) {
+        return may_claim_pipeline(graph, &r);
+    }
+    if let Some(r) = normalise_seekable_end_first(graph, q)? {
+        return may_claim_pipeline(graph, &r);
+    }
+    if let Some(r) = reroot_to_selective_end(graph, q) {
+        return may_claim_pipeline(graph, &r);
+    }
+    if let Some(r) = reorder_for_count_only(graph, q) {
+        return may_claim_pipeline(graph, &r);
+    }
+    Ok(constant_projection_parts(graph, q).is_some()
+        || recognise_ic5(q).is_some()
+        || recognise_optional(q).is_some()
+        || recognise_multistage(q).is_some()
+        || recognise_projected_aggregate(q).is_some()
+        || recognise_multistage_join(q).is_some()
+        || recognise_join(q).is_some()
+        || recognise_pipeline(q).is_some()
+        || recognise_aggregate(q).is_some()
+        || recognise_distinct(q).is_some()
+        || recognise_core(q).is_some())
+}
+
 /// The composable columnar operator: recognise the core read chain (single- OR
 /// multi-hop, single- OR multi-path) and run `scan -> expand* -> [filter] ->
 /// project`, expanding each step from its source var. Byte-identical
@@ -3487,7 +3668,7 @@ pub(crate) fn plan_and_run_columnar(
     // every other predicate applies at the earliest hop that binds its vars.
     // This path used to seed from `anchored_seed_ids`, expand EVERY seed and
     // only then apply the whole WHERE row by row: on the mirror `MATCH
-    // (t:ResearchTask {userId: $u})-[:PROPOSED_GRAPH_WRITE]->(p:GraphWrite
+    // (t:Lily {userId: $u})-[:ENCIRCLES]->(p:GraphWrite
     // Proposal {status: 'pending'}) RETURN p.id … LIMIT 25` walked all 517
     // tasks' adjacency and read 729 records per statement (6.7 ms against
     // Neo4j's 2.8) while the count over the same chain filtered its 416 seeds
@@ -3569,6 +3750,9 @@ fn creator_sorted_messages(
     if let Some(c) = graph.creator_msgs_get(&key) {
         return Ok(Some(c));
     }
+    // Read BEFORE the build, so a commit landing during it leaves what is
+    // kept already stale rather than current for a state it never saw.
+    let built_at = graph.cache_vintage();
     counted!("interp.pipeline date index built");
     let members = graph
         .members_all(msg_labels)
@@ -3580,6 +3764,7 @@ fn creator_sorted_messages(
     // every one starts at a member (`covers_every_source`).
     let mut from_members = 0u64;
     let creator_tokens = graph.type_tokens_peek(creator_types);
+    let mut several = false;
     if !members.is_empty() {
         let mut props: BTreeSet<String> = BTreeSet::new();
         props.insert(date_prop.to_string());
@@ -3594,6 +3779,7 @@ fn creator_sorted_messages(
             let mut creator: Option<u64> = None;
             graph.adjacent_slim_for_each(msg, Dir::Out, &creator_tokens, |e| {
                 from_members += 1;
+                several |= creator.is_some();
                 if creator.is_none() {
                     creator = Some(e.peer);
                 }
@@ -3621,6 +3807,11 @@ fn creator_sorted_messages(
             v.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         }
     }
+    // The list names one creator a message: a message with two has rows it
+    // doesn't hold (ledger L-2726).
+    if several {
+        return Ok(None);
+    }
     let covers_every_source = msg_labels.is_empty()
         || !matches!(&creator_tokens, Some(t) if t.is_empty())
             && from_members == graph.type_edge_count(&creator_tokens);
@@ -3630,7 +3821,7 @@ fn creator_sorted_messages(
         labels: msg_labels.to_vec(),
         covers_every_source,
     });
-    graph.creator_msgs_set(key, std::sync::Arc::clone(&arc));
+    graph.creator_msgs_set(built_at, key, std::sync::Arc::clone(&arc));
     Ok(Some(arc))
 }
 
@@ -3667,9 +3858,10 @@ fn date_bound_key(bound: &Value, index: &crate::CreatorMsgs) -> Option<engram_st
     match Graph::index_key_of(bound)? {
         k @ IndexKey::Int(_) if !index.floats => Some(k),
         k @ (IndexKey::Date(_)
-        | IndexKey::Time(_)
+        | IndexKey::Time(..)
         | IndexKey::LocalTime(_)
         | IndexKey::DateTime(..)
+        | IndexKey::ZonedDateTime(..)
         | IndexKey::LocalDateTime(..)) => Some(k),
         _ => None,
     }
@@ -3701,6 +3893,21 @@ fn ic2_date_order(proj: &Projection, message_var: &str) -> Option<String> {
     None
 }
 
+/// Whether the keys after the date are `message.id` ascending, or
+/// `toInteger` of it, alone: the order the merge cuts ties in.
+fn ic2_ties_by_id(proj: &Projection, message_var: &str) -> bool {
+    let [_, tie] = proj.order.as_slice() else {
+        return false;
+    };
+    let mut e = resolve_alias(&tie.expr, &proj.items);
+    if let Expr::Call { name, args, .. } = e {
+        if let ("tointeger", [of]) = (name.to_ascii_lowercase().as_str(), args.as_slice()) {
+            e = resolve_alias(of, &proj.items);
+        }
+    }
+    !tie.desc && prop_of_var(e) == Some((message_var, "id"))
+}
+
 /// The upper bound `T` from a `message.<date_prop> <= T` WHERE conjunct, if
 /// present — the VALUE; `date_bound_key` decides whether the index can rank it.
 fn ic2_date_upper_bound(
@@ -3716,7 +3923,7 @@ fn ic2_date_upper_bound(
                 if p == date_prop && matches!(b.as_ref(), Expr::Var(v) if v == message_var));
             if reads_date {
                 let empty_vm = VarMap::new();
-                let scope = Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
+                let scope = Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
                 return Ok(Some(eval_with(r, &scope, None).map_err(RunError::Eval)?));
             }
         }
@@ -3757,7 +3964,12 @@ fn try_ic2_ordered(
     ) else {
         return Ok(None);
     };
-    if h_knows.src != a_vi || plan.proj.limit.is_none() {
+    if h_knows.src != a_vi || h_creator.src != friend_vi || h_knows.tgt.is_some() || plan.proj.limit.is_none() {
+        return Ok(None);
+    }
+    // The anchor and the date's upper bound, and no condition beside them: the
+    // merge reads no other (ledger L-2726).
+    if plan.wheres.len() != 2 || !ic2_ties_by_id(&plan.proj, &h_creator.var) {
         return Ok(None);
     }
     let Some(date_prop) = ic2_date_order(&plan.proj, &h_creator.var) else {
@@ -3780,8 +3992,17 @@ fn try_ic2_ordered(
     };
 
     // Anchor person + its KNOWS friends (label-filtered, distinct).
-    let (persons, _) =
-        anchored_seed_ids(graph, &plan.a_labels, plan.start_anchor.as_ref(), params)?;
+    // The anchor is a condition as any other: a seed that wasn't sought is the
+    // whole label (ledger L-2726).
+    let anchored: Vec<WherePred> = plan.wheres.iter().filter(|w| w.var == plan.a_var).cloned().collect();
+    let anchor = plan.start_anchor.as_ref();
+    let Some(start) = build_chunk(graph, &plan.a_labels, &plan.a_var, &[], &anchored, anchor, params)? else {
+        return Ok(None);
+    };
+    let persons: Vec<u64> = start.selection.iter().map(|&r| start.ids[0][r]).collect();
+    if persons.len() > 1 {
+        return Ok(None); // every row below names one
+    }
     let knows_tokens = graph.type_tokens_peek(&h_knows.types);
     // Collect friends WITH KNOWS-edge MULTIPLICITY — do NOT dedup. A single-hop
     // `(person)-[:KNOWS]-(friend)` is undirected, and SNB stores KNOWS as a pair of
@@ -3861,7 +4082,7 @@ fn ic11_eq_anchor(
                 if matches!(b.as_ref(), Expr::Var(v) if v == var) {
                     let empty_vm = VarMap::new();
                     let scope =
-                        Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
+                        Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
                     let val = eval_with(r, &scope, None).map_err(RunError::Eval)?;
                     return Ok(Some((p.clone(), val)));
                 }
@@ -3872,22 +4093,24 @@ fn ic11_eq_anchor(
 }
 
 /// A `var.<prop> < <const>` conjunct in `wheres`, if present — the property and the
-/// integer bound (e.g. `workAt.workFrom < 2015`).
+/// bound, an integer or a float (e.g. `workAt.workFrom < 2015`). Each stored value is
+/// kept when Cypher's `<` against the bound is true ([`Value::lt3`]): an integer and a
+/// float compare by their values (ledger L-2459). Any other bound declines.
 fn ic11_lt_bound(
     wheres: &[WherePred],
     var: &str,
     graph: &Graph,
     params: &BTreeMap<String, Value>,
-) -> Result<Option<(String, i64)>, RunError> {
+) -> Result<Option<(String, Value)>, RunError> {
     for w in wheres {
         if let Expr::Bin(engram_cypher::ast::BinOp::Lt, l, r) = &w.expr {
             if let Expr::Prop(b, p) = l.as_ref() {
                 if matches!(b.as_ref(), Expr::Var(v) if v == var) {
                     let empty_vm = VarMap::new();
                     let scope =
-                        Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
+                        Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
                     return match eval_with(r, &scope, None).map_err(RunError::Eval)? {
-                        Value::Int(x) => Ok(Some((p.clone(), x))),
+                        v @ (Value::Int(_) | Value::Float(_)) => Ok(Some((p.clone(), v))),
                         _ => Ok(None),
                     };
                 }
@@ -3958,12 +4181,20 @@ fn try_ic11_semijoin(
         return Ok(None);
     };
     let loc_tokens = graph.type_tokens_peek(&h_loc.types);
+    // The anchor as Cypher's `=` takes it ([`Value::eq3`], true only; ledger L-2459):
+    // `42` names a country stored as `42.0`, and a null anchor names none.
     let countries: Vec<u64> = country_members
         .iter()
         .enumerate()
-        .filter(|(i, _)| name_col[*i] == cname_val)
+        .filter(|(i, _)| matches!(name_col[*i].eq3(&cname_val), Truth::True))
         .map(|(_, &c)| c)
         .collect();
+    // Every row binds ONE country (below), so two that answer the anchor are the
+    // general path's: a row would name the first for a company of the second, and a
+    // company located in both would be one row where the pattern makes two.
+    if countries.len() > 1 {
+        return Ok(None);
+    }
     // ONLY THE COMPANIES, AND FROM THE COMPANY SIDE WHEN THAT IS SMALLER.
     // `IS_LOCATED_IN` into a country is not only companies': at SNB SF10 every
     // MESSAGE is located in a country too, and China's in-adjacency (millions
@@ -3996,13 +4227,14 @@ fn try_ic11_semijoin(
         })
         .fold(0, u64::saturating_add);
     let mut company_set: BTreeSet<u64> = BTreeSet::new();
+    let mut twice = false;
     match (&company_members, company_count) {
         (Some(members), Some(n)) if n < in_degree => {
             counted!("interp.pipeline ic11 companies found from the company side");
             for comp in members.iter() {
                 graph.adjacent_slim_for_each(comp, Dir::Out, &loc_tokens, |e| {
                     if countries.contains(&e.peer) {
-                        company_set.insert(comp);
+                        twice |= !company_set.insert(comp);
                     }
                 });
             }
@@ -4014,11 +4246,16 @@ fn try_ic11_semijoin(
                         .as_ref()
                         .is_none_or(|m| graph.members_contains(m, e.peer))
                     {
-                        company_set.insert(e.peer);
+                        twice |= !company_set.insert(e.peer);
                     }
                 });
             }
         }
+    }
+    // A company related to the country twice is two rows of the pattern, and
+    // one of the set.
+    if twice {
+        return Ok(None);
     }
 
     // Stage 1: the DISTINCT KNOWS*1..2 friends (the SAME build the general path uses).
@@ -4079,12 +4316,7 @@ fn try_ic11_semijoin(
         return Ok(None);
     };
 
-    let country0 = country_members
-        .iter()
-        .enumerate()
-        .find(|&(i, _)| name_col[i] == cname_val)
-        .map(|(_, &c)| c)
-        .unwrap_or(NULL_ID);
+    let country0 = countries.first().copied().unwrap_or(NULL_ID);
     let (Some(friend_vi), Some(work_vi), Some(comp_vi), Some(country_vi)) = (
         core.vars.iter().position(|v| v == friend_var),
         core.vars.iter().position(|v| *v == workat_var),
@@ -4099,10 +4331,7 @@ fn try_ic11_semijoin(
         let pos = rels
             .binary_search(&rel)
             .expect("candidate rel is in the distinct set");
-        let keep = match &wf_col[pos] {
-            Value::Int(x) => *x < wf_bound,
-            _ => false,
-        };
+        let keep = matches!(wf_col[pos].lt3(&wf_bound), Truth::True);
         if !keep {
             continue;
         }
@@ -4260,7 +4489,7 @@ impl TopKAcc {
         // per-tuple `eval_expr` on the same key is structurally impossible for the
         // accepted forms (props/consts/three-valued booleans) — the same primitive.
         let empty_vm = VarMap::new();
-        let scope = Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
+        let scope = Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
         let mut keycols: Vec<KeyCol> = Vec::with_capacity(order.len());
         for (key, kref) in keys.iter().zip(&key_refs) {
             match kref {
@@ -4413,16 +4642,33 @@ fn site_push_value(
 }
 
 /// Fold live row `r` into a group's accumulators — one `SiteAcc::push` per site,
-/// in site order, exactly as `StreamProjector::push`'s per-site loop does.
+/// in site order, exactly as `StreamProjector::push`'s per-site loop does. What
+/// a push keeps is charged to `charge`, which its driver owns (ledger
+/// L-2622b1).
 fn fold_row(
     accs: &mut [SiteAcc],
     arg_vals: &[SiteArgVal],
     distinct: &[Vec<u64>],
     chunk: &DataChunk,
     r: usize,
+    charge: &mut crate::stmt_memory::KeptCharge,
 ) -> Result<(), RunError> {
     for (acc, av) in accs.iter_mut().zip(arg_vals) {
-        acc.push(site_push_value(av, distinct, chunk, r))?;
+        let v = site_push_value(av, distinct, chunk, r);
+        // What it keeps, counted by road (ledger L-2622, b0) and charged
+        // (L-2622b1).
+        let keeps = v.is_some() && acc.keeps_values();
+        let seen = if keeps { acc.distinct_kept() } else { None };
+        let whole = match &v {
+            Some(v) if keeps && acc.keeps_values_whole() => crate::stmt_memory::value_bytes(v),
+            _ => 0,
+        };
+        acc.push(v)?;
+        if keeps {
+            let kept = acc.kept_since(seen, whole);
+            crate::stmt_memory::count_pipeline_kept(kept);
+            charge.add(kept)?;
+        }
     }
     Ok(())
 }
@@ -4446,9 +4692,10 @@ fn fold_row_mult(
     chunk: &DataChunk,
     r: usize,
     mult: u64,
+    charge: &mut crate::stmt_memory::KeptCharge,
 ) -> Result<Option<()>, RunError> {
     if mult == 1 {
-        fold_row(accs, arg_vals, distinct, chunk, r)?;
+        fold_row(accs, arg_vals, distinct, chunk, r, charge)?;
         return Ok(Some(()));
     }
     let Ok(times) = i64::try_from(mult) else {
@@ -4458,8 +4705,23 @@ fn fold_row_mult(
         if !acc.folds_multiplicity() {
             return Ok(None);
         }
-        if !acc.push_times(site_push_value(av, distinct, chunk, r), times)? {
+        let v = site_push_value(av, distinct, chunk, r);
+        // What the `times` pushes keep, counted by road (ledger L-2622, b0)
+        // and charged (L-2622b1): a DISTINCT keeps the value once, any other
+        // that keeps its values `times` times.
+        let keeps = v.is_some() && acc.keeps_values();
+        let seen = if keeps { acc.distinct_kept() } else { None };
+        let whole = match &v {
+            Some(v) if keeps && acc.keeps_values_whole() => crate::stmt_memory::value_bytes(v),
+            _ => 0,
+        };
+        if !acc.push_times(v, times)? {
             return Err(count_fold_overflow());
+        }
+        if keeps {
+            let kept = if seen.is_some() { acc.kept_since(seen, whole) } else { whole.saturating_mul(mult) };
+            crate::stmt_memory::count_pipeline_kept(kept);
+            charge.add(kept)?;
         }
     }
     Ok(Some(()))
@@ -4491,7 +4753,7 @@ fn reduce_rows<'a>(folded: &'a Option<Vec<(usize, u64)>>, chunk: &'a DataChunk) 
 }
 
 /// Fix 107: when every grouping key and every aggregate argument reads ONE
-/// var — the production `(n:UserDataNode {userId: $u})-[:MENTIONS]->(e)
+/// var — the production `(n:Alder {userId: $u})-[:DRIFTS_TO]->(e)
 /// RETURN e.name, coalesce(e.type, 'unknown'), count(*) …` shape: 95k rows
 /// over 37k distinct ends — the rows are folded per DISTINCT id of that
 /// var, each with the number of rows (count-fold weights summed) it stands
@@ -4624,6 +4886,16 @@ fn try_bi7_rollup(
         || h1.types.len() != 1
         || h2.types.len() != 1
     {
+        return Ok(None);
+    }
+    // A hop that ENDS ON A NODE ALREADY BOUND keeps only the walks that come
+    // back to it, and the counts below keep no walk (ledger L-2726).
+    if h1.tgt.is_some() || h2.tgt.is_some() {
+        return Ok(None);
+    }
+    // TWO HOPS OF ONE PATH THAT SHARE A TYPE may not walk one relationship
+    // twice, and a count per node doesn't know which it was reached by.
+    if h1.track || h2.track {
         return Ok(None);
     }
     let (Some(vi_a), Some(vi_mid), Some(vi_far)) = (
@@ -5160,10 +5432,13 @@ fn run_distinct_over_chunk(
     // ZERO live rows ⇒ zero groups ⇒ zero DISTINCT rows. A DISTINCT projection
     // always has >=1 grouping key, so (unlike a global aggregate) an empty input
     // yields NO row — matching `run_streaming`.
+    // What its folds keep, charged until its rows are built (ledger
+    // L-2622b1).
+    let mut folds_kept = crate::stmt_memory::KeptCharge::new();
     let (groups, gkc): (Vec<Group>, GroupKeyCols) = if chunk.live() == 0 {
         (Vec::new(), GroupKeyCols::new())
     } else {
-        match reduce_agg_groups(graph, plan, params, chunk)? {
+        match reduce_agg_groups(graph, plan, params, chunk, &mut folds_kept)? {
             Some(g) => g,
             None => return Ok(None), // a column-budget / type decline
         }
@@ -5262,7 +5537,9 @@ fn bfs_row_slice(
     let member = |v: u64| walk.b_members.is_none_or(|m| m.contains(v));
     let mut counted_len = 0usize;
     'rows: for &r in selection {
-        if over.load(Ordering::Relaxed) {
+        // A statement told to stop walks no further source; the caller's
+        // budget check answers it as cancelled (`crate::cancel`).
+        if over.load(Ordering::Relaxed) || crate::cancel::cancel_requested() {
             break;
         }
         let src = chunk.ids[walk.src_vi][r];
@@ -5294,6 +5571,9 @@ fn bfs_row_slice(
         let mut frontier: Vec<u64> = vec![src];
         let mut depth = 0u64;
         while depth < walk.max && !frontier.is_empty() {
+            if crate::cancel::cancel_requested() {
+                break 'rows;
+            }
             depth += 1;
             let mut next: Vec<u64> = Vec::new();
             for &u in &frontier {
@@ -5346,7 +5626,7 @@ fn bfs_row_slice(
 /// materialised its whole partial and the combined check ran only after the
 /// merge — "identical pass/fail", but priced at exactly the memory the budget
 /// exists to prevent (LSQB q2's probe grew one worker's partial past 1.6 GiB
-/// and OOM-killed the 40 Gi bench pod). Workers add their per-row output here
+/// and OOM-killed the 40 Gi benchmark machine). Workers add their per-row output here
 /// and STOP once the shared total passes the budget — which is precisely the
 /// point the serial loop would have refused, so pass/fail is unchanged.
 #[allow(clippy::too_many_arguments)]
@@ -7028,7 +7308,7 @@ fn memo_ok_for(
 /// the general path can neither enumerate (it would have to visit that many
 /// walks) nor represent (`count(*)` accumulates in an `i64`). Declining to it
 /// would trade a clear refusal for an unbounded scan that cannot finish, so the
-/// fold REFUSES instead — the row-budget refusal (`budget_check`) is the
+/// fold REFUSES instead — the row-budget refusal (`held_check`) is the
 /// precedent and the same trade.
 fn count_fold_overflow() -> RunError {
     counted!("interp.pipeline count fold refused an overflow");
@@ -7861,6 +8141,41 @@ fn pred_holds(
 }
 
 #[cfg(test)]
+mod split_scope_tests {
+    //! What a walk's split may not leave behind (ledger L-2726): the WITH it puts
+    //! in carries the walk's end alone. No statement is known to reach a wrong
+    //! answer this way today, since the plans after it decline a walk past the
+    //! first clause and a map that reads a name; the rewrite declines by itself.
+
+    use super::*;
+    use engram_cypher::parse_statement;
+
+    fn splits(q: &str) -> bool {
+        match parse_statement(q).unwrap_or_else(|e| panic!("`{q}`: {e}")) {
+            engram_cypher::stmt::Query::Single(q) => normalise_varlen_then_fixed(&q).is_some(),
+            _ => panic!("`{q}` is one query"),
+        }
+    }
+
+    #[test]
+    fn a_walk_is_split_only_where_its_second_half_names_nothing_from_before() {
+        let after = "WITH DISTINCT b MATCH (b)-[:H]->(d) RETURN d.id AS d";
+        let walk = "MATCH (a:U {id: 1})-[:F*1..2]->(b)-[:G]->";
+        assert!(splits(&format!("{walk}(c) {after}")), "the premise: a walk and a hop are split");
+        assert!(
+            splits(&format!("MATCH (c:C)-[:G]->(x) WITH x {walk}(c) {after}")),
+            "a name a WITH has let go of is free again"
+        );
+        for before in ["MATCH (c:C)", "MATCH (c:C)-[:G]->(x) WITH x, c", "MATCH (x)-[c:G]->(y)", "UNWIND [1] AS c"] {
+            assert!(!splits(&format!("{before} {walk}(c) {after}")), "a name bound before was let go of: {before}");
+        }
+        assert!(!splits(&format!("MATCH (x:C) {walk}(c {{k: x.k}}) {after}")), "a map lost the name it reads");
+        assert!(!splits(&format!("{walk}(c {{k: a.k}}) {after}")), "a map lost the name it reads");
+        assert!(splits(&format!("{walk}(c {{k: 1}}) {after}")), "a map that reads no name is no reason");
+    }
+}
+
+#[cfg(test)]
 mod count_reorder_tests {
     //! The COUNT-ONLY REORDER's TERMINATION property, which no end-to-end test
     //! can observe: `plan_and_run_columnar` re-plans the rewritten query, so a
@@ -8008,14 +8323,14 @@ mod count_fold_tests {
         let arg_vals: Vec<SiteArgVal> = vec![SiteArgVal::Star];
         let distinct: Vec<Vec<u64>> = vec![Vec::new()];
         // 1 + i64::MAX overflows the accumulator: refuse.
-        let err = fold_row_mult(&mut accs, &arg_vals, &distinct, &chunk, 0, chunk.weights[0])
+        let err = fold_row_mult(&mut accs, &arg_vals, &distinct, &chunk, 0, chunk.weights[0], &mut crate::stmt_memory::KeptCharge::new())
             .expect_err("a total past i64 must refuse");
         assert!(is_overflow_refusal(&err), "{err:?}");
         // A weight that does not even fit `i64` on its own, likewise.
         let mut over = DataChunk::seed("a", vec![a]);
         over.weights = vec![i64::MAX as u64 + 1];
         let mut accs = vec![SiteAcc::CountStar(0)];
-        let err = fold_row_mult(&mut accs, &arg_vals, &distinct, &over, 0, over.weights[0])
+        let err = fold_row_mult(&mut accs, &arg_vals, &distinct, &over, 0, over.weights[0], &mut crate::stmt_memory::KeptCharge::new())
             .expect_err("a weight past i64 must refuse");
         assert!(is_overflow_refusal(&err), "{err:?}");
         // The largest total that fits is still accumulated exactly, and the
@@ -8023,7 +8338,7 @@ mod count_fold_tests {
         // decline — it is a plan the fold never builds, not an overflow.
         let mut accs = vec![SiteAcc::CountStar(0)];
         assert!(
-            fold_row_mult(&mut accs, &arg_vals, &distinct, &chunk, 0, chunk.weights[0])
+            fold_row_mult(&mut accs, &arg_vals, &distinct, &chunk, 0, chunk.weights[0], &mut crate::stmt_memory::KeptCharge::new())
                 .expect("no error")
                 .is_some()
         );
@@ -8123,7 +8438,7 @@ fn build_chunk_sym(
     // The seed var's OWN predicates, answered from the property-column
     // cache (or a seek) BEFORE the chunk exists, and then DROPPED: applied
     // as `WherePred`s they went through `load_var_columns`, which has no
-    // cache, so `MATCH (t:ResearchTask {userId: $u})-[:PROPOSED_GRAPH_WRITE]
+    // cache, so `MATCH (t:Lily {userId: $u})-[:ENCIRCLES]
     // ->(p) RETURN count(p)` point-gathered the whole label's `userId` (517
     // record reads) on every statement — 6.8 ms against Neo4j's 1.7 for the
     // 416 survivors. A SCANNED label filters as a whole-label walk (`over`
@@ -8141,10 +8456,7 @@ fn build_chunk_sym(
     let mut seed_ids = seed_ids;
     let mut rest: Option<Vec<WherePred>> = None;
     if !own.is_empty() {
-        let pred = own
-            .iter()
-            .map(|&i| wheres[i].expr.clone())
-            .reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))
+        let pred = Expr::join(own.iter().map(|&i| wheres[i].expr.clone()), Expr::And)
             .expect("non-empty");
         let over = if sought {
             Some(std::sync::Arc::new(seed_ids.clone()))
@@ -8214,6 +8526,7 @@ fn anchored_seed_ids(
     let scan = || -> Vec<u64> {
         let out: Vec<u64> = members.iter().collect();
         counted!("interp.pipeline anchored seed scanned the whole label");
+        crate::interp::SeedWon::Label.count();
         crate::counters::SEED_SCAN_ROWS
             .fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
         out
@@ -8233,31 +8546,52 @@ fn anchored_seed_ids(
     // The var-free anchor values (literals or params) evaluate once with an empty
     // binding scope. An eval failure (e.g. an unknown param) falls back to the
     // scan; the source `WherePred` then reproduces run_streaming's identical error.
-    let empty_vm = VarMap::new();
-    let scope = Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
-    let mut vals: Vec<Value> = Vec::with_capacity(anchor.values.len());
-    for e in &anchor.values {
-        match eval_with(e, &scope, None) {
-            Ok(v) => vals.push(v),
-            Err(_) => return Ok((scan(), false)),
+    // The anchor's key: its first candidate with a declared index on a label
+    // the pattern requires, else its first (ledger L-2206).
+    let mut pick = 0usize;
+    for (i, (k, _)) in anchor.cands.iter().enumerate() {
+        if graph.declared_scope_for(a_labels, k).map_err(RunError::Graph)?.is_some() {
+            pick = i;
+            break;
         }
     }
+    let Some((anchor_prop, anchor_values)) = anchor.cands.get(pick) else {
+        return Ok((scan(), false));
+    };
+    let empty_vm = VarMap::new();
+    let scope = Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
+    // An IN whose expression is null: the scan, whose WHERE answers it.
+    let vals: Vec<Value> = match anchor_values.evaluated(|e| eval_with(e, &scope, None)) {
+        Ok(Some(vals)) => vals,
+        _ => return Ok((scan(), false)),
+    };
     // A DECLARED index on a label this pattern requires is probed SCOPED — the
     // one rule every seek site follows (`Graph::declared_scope_for`).
     let scope = graph
-        .declared_scope_for(a_labels, &anchor.prop)
+        .declared_scope_for(a_labels, anchor_prop)
         .map_err(RunError::Graph)?;
+    let won = if scope.is_some() {
+        crate::interp::SeedWon::Declared
+    } else {
+        crate::interp::SeedWon::Undeclared
+    };
     let probed = match scope.as_deref() {
         Some(l) => {
             counted!("interp.pipeline anchored seed probed a declared scoped index");
             graph.index_probe_in_scoped(
-                &anchor.prop,
+                anchor_prop,
                 &vals,
                 Some(crate::PROPERTY_SEEK_MAX_PROBE),
                 Some(l),
             )
         }
-        None => graph.index_probe_in(&anchor.prop, &vals, Some(crate::PROPERTY_SEEK_MAX_PROBE)),
+        None => crate::interp::probe_in_undeclared(
+            graph,
+            anchor_prop,
+            &vals,
+            Some(crate::PROPERTY_SEEK_MAX_PROBE),
+            a_labels,
+        ),
     }
     .map_err(RunError::Graph)?;
     match probed {
@@ -8270,6 +8604,7 @@ fn anchored_seed_ids(
             // a large label a per-query 500k-element `BTreeSet` was the dominant
             // allocation and serialised the concurrent single-seed path.
             counted!("interp.pipeline anchored seed sought a property index");
+            won.count();
             Ok((
                 ids.into_iter()
                     .filter(|id| graph.members_contains(&members, *id))
@@ -8314,11 +8649,11 @@ const SEED_FROM_TABLE_RATIO: u64 = 16;
 /// one edge of the hop's type(s) in its direction, restricted to the seed
 /// label — or `None` when the first hop does not leave the seed var, is
 /// undirected / untyped / variable-length, the type is dense relative to the
-/// label, or no table may serve. `MATCH (n:UserDataNode {userId: $u})
-/// -[r:REPLIED_TO]->(t) RETURN count(r)` on the mirror: the `userId` seek
+/// label, or no table may serve. `MATCH (n:Alder {userId: $u})
+/// -[r:SOWS]->(t) RETURN count(r)` on the mirror: the `userId` seek
 /// names 38,297 of 38,614 emails (over the cap), so the seed scanned the
 /// label and evaluated the predicate 38,337 times, then expanded every
-/// email through a REPLIED_TO table holding a handful of edges — 9–14 ms
+/// email through a SOWS table holding a handful of edges — 9–14 ms
 /// against Neo4j's 1.0–1.7, which drives from the relationship type.
 fn hop_table_seed(
     graph: &Graph,
@@ -8346,8 +8681,8 @@ fn hop_table_seed(
         .map_err(RunError::Graph)?;
     // A type with NO edge at all seeds NOTHING: no member can expand, so
     // the label scan and its per-member predicate would be spent on an
-    // empty answer. The mirror's REPLIED_TO holds zero edges, and `(n:
-    // UserDataNode {userId: $u})-[:REPLIED_TO]->(t) RETURN count(r)` still
+    // empty answer. The mirror's SOWS holds zero edges, and `(n:
+    // Alder {userId: $u})-[:SOWS]->(t) RETURN count(r)` still
     // scanned 38k emails for it (12.8 ms against Neo4j's 1.5) on v116,
     // where this returned `None` for a zero count.
     if edges == 0 {
@@ -8444,8 +8779,10 @@ fn build_chunk_from_ids_labelled(
             Some(graph.members_all(&hop.labels).map_err(RunError::Graph)?)
         };
         let tokens = graph.type_tokens_peek(&hop.types);
-        if matches!(&tokens, Some(v) if v.is_empty()) {
-            empty = true; // a named type never minted — no adjacency for the hop
+        // A named type never minted: no adjacency for the hop, and no row. But
+        // a walk of `*0..` reaches its start by no relationship (ledger L-2726).
+        if matches!(&tokens, Some(v) if v.is_empty()) && !hop.from_zero {
+            empty = true;
         }
         hop_members.push(members);
         hop_tokens.push(tokens);
@@ -8624,10 +8961,13 @@ fn run_aggregate_over_chunk(
     // chunk would evaluate each aggregate arg column over an empty distinct set,
     // which `eval_column` declines — a spurious `Ok(None)` that would drop the
     // global-aggregate zero row. The general path also special-cases empty here.
+    // What its folds keep, charged until its rows are built (ledger
+    // L-2622b1).
+    let mut folds_kept = crate::stmt_memory::KeptCharge::new();
     let (groups, gkc): (Vec<Group>, GroupKeyCols) = if chunk.live() == 0 {
         (Vec::new(), GroupKeyCols::new())
     } else {
-        match reduce_agg_groups(graph, plan, params, chunk)? {
+        match reduce_agg_groups(graph, plan, params, chunk, &mut folds_kept)? {
             Some(g) => g,
             None => return Ok(None), // a column-budget / type decline
         }
@@ -8647,6 +8987,12 @@ fn finalize_agg_groups(
     gkc: GroupKeyCols,
     finish: FinishFn,
 ) -> Result<Option<QueryResult>, RunError> {
+    #[cfg(test)]
+    AFTER_FOLD.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
     // The grouping vars to materialise at output (a const key / a global
     // aggregate needs none).
     let mut gvi: BTreeSet<usize> = BTreeSet::new();
@@ -8753,12 +9099,14 @@ impl NativeKey {
 /// map lookups + per-site `push`, no per-row `eval_with` or row clone. Pushing in
 /// production order makes the fold byte-identical to `run_streaming`'s (sums,
 /// averages, min/max ties and `collect` encounter order alike). `Ok(None)` = a
-/// column-budget / type decline.
+/// column-budget / type decline. What its folds keep is charged to `kept`,
+/// which its caller holds until the rows are built (ledger L-2622b1).
 fn reduce_agg_groups(
     graph: &Graph,
     plan: &AggPlan,
     params: &BTreeMap<String, Value>,
     chunk: &DataChunk,
+    kept: &mut crate::stmt_memory::KeptCharge,
 ) -> Result<Option<(Vec<Group>, GroupKeyCols)>, RunError> {
     // Props each grouping-key COLUMN and each Col-arg site reads, per var. A Node
     // key/arg reads the id column only (a bare-var arg additionally needs the full
@@ -8871,7 +9219,7 @@ fn reduce_agg_groups(
     }
 
     let empty_vm = VarMap::new();
-    let scope = Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
+    let scope = Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
 
     // Precompute every grouping key as a gatherable column (or node id / const).
     let mut gkv: Vec<KeyVal> = Vec::with_capacity(plan.group_keys.len());
@@ -8916,14 +9264,13 @@ fn reduce_agg_groups(
             // byte-identical to the materialised node — no `graph.node` load. (A
             // DISTINCT count over a REL var is NOT in `count_node_vars`, so it
             // falls through to the materialised `node_cols` arm below.)
-            SiteArgPlan::Node(vi) if count_node_vars.contains(vi) => {
+            // THE COUNT ALONE (ledger L-2726): a `collect(b)`, `min(b)` or `max(b)`
+            // beside `count(DISTINCT b)` gives the node out, and takes it whole
+            // from the arm below.
+            SiteArgPlan::Node(vi) if site.name == "count" && count_node_vars.contains(vi) => {
                 let col: Vec<Value> = distinct[*vi]
                     .iter()
-                    .map(|&id| Value::Node {
-                        id,
-                        labels: Vec::new(),
-                        props: BTreeMap::new(),
-                    })
+                    .map(|&id| crate::materialise::node(id, Vec::new(), BTreeMap::new()))
                     .collect();
                 SiteArgVal::Gather(*vi, col)
             }
@@ -8966,7 +9313,8 @@ fn reduce_agg_groups(
     // in the order each distinct key is FIRST encountered; a new group starts with
     // fresh `SiteAcc`s (built from the plan's sites), and each row folds into its
     // group. Pushing in production order reproduces `run_streaming`'s fold exactly.
-    let mut groups: Vec<Group> = Vec::new();
+    // Every shape below folds through `fold_groups`, which only the KEY differs
+    // across — and which may fold across the installed executor (P3).
 
     // FAST PATH: a SINGLE node-identity grouping key (the common graph shape,
     // `WITH b, count(*)`). A node's canonical `agg_key` is `(tag 8, id)` —
@@ -8976,43 +9324,17 @@ fn reduce_agg_groups(
     // appended on first sight, in production row order).
     if let [KeyVal::Node(gvi)] = gkv.as_slice() {
         let gvi = *gvi;
-        let mut index: BTreeMap<u64, usize> = BTreeMap::new();
-        for (r, mult) in reduce_rows(&folded, chunk) {
-            let id = chunk.ids[gvi][r];
-            let gi = match index.get(&id) {
-                Some(&g) => g,
-                None => {
-                    index.insert(id, groups.len());
-                    groups.push((
-                        chunk.row_ids(r),
-                        plan.sites.iter().map(SiteAcc::for_site).collect(),
-                    ));
-                    budget_check(graph, groups.len())?;
-                    groups.len() - 1
-                }
-            };
-            if fold_row_mult(&mut groups[gi].1, &arg_vals, &distinct, chunk, r, mult)?.is_none() {
-                return Ok(None);
-            }
-        }
-        return Ok(Some((groups, GroupKeyCols::new())));
+        let groups = fold_groups(graph, kept, plan, &arg_vals, &distinct, chunk, &folded, |r, _| {
+            chunk.ids[gvi][r]
+        })?;
+        return Ok(groups.map(|g| (g, GroupKeyCols::new())));
     }
 
     // GLOBAL AGGREGATE: no grouping key — one group over ALL live rows, in
     // first-seen (every row folds into group 0).
     if gkv.is_empty() {
-        for (r, mult) in reduce_rows(&folded, chunk) {
-            if groups.is_empty() {
-                groups.push((
-                    chunk.row_ids(r),
-                    plan.sites.iter().map(SiteAcc::for_site).collect(),
-                ));
-            }
-            if fold_row_mult(&mut groups[0].1, &arg_vals, &distinct, chunk, r, mult)?.is_none() {
-                return Ok(None);
-            }
-        }
-        return Ok(Some((groups, GroupKeyCols::new())));
+        let groups = fold_groups(graph, kept, plan, &arg_vals, &distinct, chunk, &folded, |_, _| ())?;
+        return Ok(groups.map(|g| (g, GroupKeyCols::new())));
     }
 
     // FAST PATH: a SINGLE value-COLUMN grouping key whose every value is a
@@ -9029,38 +9351,23 @@ fn reduce_agg_groups(
             let vi = *vi;
             if col.iter().all(native_key_eligible) {
                 counted!("interp.pipeline aggregate native-key group-by");
-                let mut index: BTreeMap<NativeKey, usize> = BTreeMap::new();
-                for (r, mult) in reduce_rows(&folded, chunk) {
+                let groups = fold_groups(graph, kept, plan, &arg_vals, &distinct, chunk, &folded, |r, _| {
                     // An OPTIONAL null-fill row (fix 30): its key is Null, as
                     // `null.prop` is on the per-tuple path; the sentinel is
                     // not in the distinct set.
                     let id = chunk.ids[vi][r];
-                    let nk = if id == NULL_ID {
+                    if id == NULL_ID {
                         NativeKey::of(&Value::Null)
                     } else {
                         let pos = distinct[vi]
                             .binary_search(&id)
                             .expect("a live id is in its var's distinct set");
                         NativeKey::of(&col[pos])
-                    };
-                    let gi = match index.get(&nk) {
-                        Some(&g) => g,
-                        None => {
-                            index.insert(nk, groups.len());
-                            groups.push((
-                                chunk.row_ids(r),
-                                plan.sites.iter().map(SiteAcc::for_site).collect(),
-                            ));
-                            budget_check(graph, groups.len())?;
-                            groups.len() - 1
-                        }
-                    };
-                    if fold_row_mult(&mut groups[gi].1, &arg_vals, &distinct, chunk, r, mult)?
-                        .is_none()
-                    {
-                        return Ok(None);
                     }
-                }
+                })?;
+                let Some(groups) = groups else {
+                    return Ok(None);
+                };
                 // Same group-key column hand-off the general path builds below, so
                 // the projection reuses the loaded property column.
                 let mut gkc: GroupKeyCols = BTreeMap::new();
@@ -9087,8 +9394,7 @@ fn reduce_agg_groups(
         });
         if eligible {
             counted!("interp.pipeline aggregate native multi-key group-by");
-            let mut index: BTreeMap<Vec<NativeKey>, usize> = BTreeMap::new();
-            for (r, mult) in reduce_rows(&folded, chunk) {
+            let groups = fold_groups(graph, kept, plan, &arg_vals, &distinct, chunk, &folded, |r, _| {
                 let mut nk: Vec<NativeKey> = Vec::with_capacity(gkv.len());
                 for k in &gkv {
                     nk.push(match k {
@@ -9107,23 +9413,11 @@ fn reduce_agg_groups(
                         KeyVal::Const(v) => NativeKey::of(v),
                     });
                 }
-                let gi = match index.get(&nk) {
-                    Some(&g) => g,
-                    None => {
-                        index.insert(nk, groups.len());
-                        groups.push((
-                            chunk.row_ids(r),
-                            plan.sites.iter().map(SiteAcc::for_site).collect(),
-                        ));
-                        budget_check(graph, groups.len())?;
-                        groups.len() - 1
-                    }
-                };
-                if fold_row_mult(&mut groups[gi].1, &arg_vals, &distinct, chunk, r, mult)?.is_none()
-                {
-                    return Ok(None);
-                }
-            }
+                nk
+            })?;
+            let Some(groups) = groups else {
+                return Ok(None);
+            };
             let mut gkc: GroupKeyCols = BTreeMap::new();
             for gk in &plan.group_keys {
                 if let GroupKind::Col(vi) = gk.kind {
@@ -9137,10 +9431,10 @@ fn reduce_agg_groups(
 
     // GENERAL PATH: at least one value / const key, or multiple keys — the SAME
     // canonical serialization `run_streaming` uses (`agg_key_of`), one NaN nonce
-    // threaded across every row.
-    let mut index: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
-    let mut nonce = 0u64;
-    for (r, mult) in reduce_rows(&folded, chunk) {
+    // threaded across every row (across each morsel's rows, from a base of its
+    // own, when the fold runs on the executor: a NaN key never equals another,
+    // whatever its nonce, so only the nonces' distinctness matters).
+    let groups = fold_groups(graph, kept, plan, &arg_vals, &distinct, chunk, &folded, |r, nonce| {
         let mut key: Vec<Value> = Vec::with_capacity(gkv.len());
         for k in &gkv {
             key.push(match k {
@@ -9155,18 +9449,8 @@ fn reduce_agg_groups(
                 // distinct set.
                 KeyVal::Node(vi) if chunk.ids[*vi][r] == NULL_ID => Value::Null,
                 KeyVal::Node(vi) => match chunk.var_kinds[*vi] {
-                    VarKind::Node => Value::Node {
-                        id: chunk.ids[*vi][r],
-                        labels: Vec::new(),
-                        props: BTreeMap::new(),
-                    },
-                    VarKind::Rel => Value::Rel {
-                        id: chunk.ids[*vi][r],
-                        src: 0,
-                        dst: 0,
-                        rel_type: String::new(),
-                        props: BTreeMap::new(),
-                    },
+                    VarKind::Node => crate::materialise::node(chunk.ids[*vi][r], Vec::new(), BTreeMap::new()),
+                    VarKind::Rel => crate::materialise::rel(chunk.ids[*vi][r], 0, 0, String::new(), BTreeMap::new()),
                 },
                 KeyVal::Col(vi, _) if chunk.ids[*vi][r] == NULL_ID => Value::Null,
                 KeyVal::Col(vi, col) => {
@@ -9178,23 +9462,11 @@ fn reduce_agg_groups(
                 KeyVal::Const(v) => v.clone(),
             });
         }
-        let ser = agg_key_of(&key, &mut nonce);
-        let gi = match index.get(&ser) {
-            Some(&g) => g,
-            None => {
-                index.insert(ser, groups.len());
-                groups.push((
-                    chunk.row_ids(r),
-                    plan.sites.iter().map(SiteAcc::for_site).collect(),
-                ));
-                budget_check(graph, groups.len())?;
-                groups.len() - 1
-            }
-        };
-        if fold_row_mult(&mut groups[gi].1, &arg_vals, &distinct, chunk, r, mult)?.is_none() {
-            return Ok(None);
-        }
-    }
+        agg_key_of(&key, nonce)
+    })?;
+    let Some(groups) = groups else {
+        return Ok(None);
+    };
     // The group-key columns loaded above, so the projection reuses them.
     let mut gkc: GroupKeyCols = BTreeMap::new();
     for gk in &plan.group_keys {
@@ -9204,6 +9476,220 @@ fn reduce_agg_groups(
         }
     }
     Ok(Some((groups, gkc)))
+}
+
+/// The first-seen group-by fold every shape of [`reduce_agg_groups`] shares:
+/// each live row (with its multiplicity) keyed by `key_of`, a new key opening
+/// a group on first sight, each row folded into its group's accumulators.
+/// `key_of` also receives the NaN nonce `agg_key_of` threads across rows.
+/// `Ok(None)` when a row's fold declines (the general path then answers).
+///
+/// Across the installed executor when [`fold_groups_parallel`] applies, and
+/// otherwise serially — the two give the same groups, in the same order, with
+/// the same accumulators.
+#[allow(clippy::too_many_arguments)]
+fn fold_groups<K, F>(
+    graph: &Graph,
+    kept: &mut crate::stmt_memory::KeptCharge,
+    plan: &AggPlan,
+    arg_vals: &[SiteArgVal],
+    distinct: &[Vec<u64>],
+    chunk: &DataChunk,
+    folded: &Option<Vec<(usize, u64)>>,
+    key_of: F,
+) -> Result<Option<Vec<Group>>, RunError>
+where
+    K: Ord + Send,
+    F: Fn(usize, &mut u64) -> K + Sync,
+{
+    let mut held = crate::stmt_memory::Charge::new();
+    if let Some(done) = fold_groups_parallel(graph, kept, plan, arg_vals, distinct, chunk, folded, &key_of)? {
+        return Ok(done);
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut index: BTreeMap<K, usize> = BTreeMap::new();
+    let mut nonce = 0u64;
+    for (r, mult) in reduce_rows(folded, chunk) {
+        let key = key_of(r, &mut nonce);
+        let gi = match index.get(&key) {
+            Some(&g) => g,
+            None => {
+                index.insert(key, groups.len());
+                groups.push((
+                    chunk.row_ids(r),
+                    plan.sites.iter().map(SiteAcc::for_site).collect(),
+                ));
+                crate::interp::held_check(graph, &mut held, groups.len(), || groups.last().map_or(0, fold_group_bytes))?;
+                groups.len() - 1
+            }
+        };
+        if fold_row_mult(&mut groups[gi].1, arg_vals, distinct, chunk, r, mult, kept)?.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(groups))
+}
+
+/// One morsel's partial fold: its groups in first-seen order, each with the
+/// key it was opened under — or a decline.
+type MorselGroups<K> = Option<Vec<(K, Group)>>;
+
+/// One morsel's partial fold and what its groups' aggregates keep, charged on
+/// its worker and handed over to the fold's charge at the merge (ledger
+/// L-2622b1).
+type MorselFold<K> = (MorselGroups<K>, crate::stmt_memory::KeptCharge);
+
+#[cfg(test)]
+std::thread_local! {
+    /// What a test runs as a pipeline aggregation's rows are about to be
+    /// built, its fold done (ledger L-2622b1).
+    static AFTER_FOLD: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// P3 — [`fold_groups`] across the installed executor.
+///
+/// The rows split into contiguous MORSELS in production order. Each worker
+/// folds its morsel into groups of its own, first-seen within the morsel,
+/// and the partials are merged IN MORSEL ORDER through the accumulators' exact
+/// merge ([`SiteAcc::merges_exactly`]: a count sums, a DISTINCT count's sets
+/// union, a collect concatenates, a min or max keeps the earlier of equals).
+/// That reproduces the serial fold exactly:
+///
+/// * a key new to the merge was first seen in this morsel, at the place its
+///   first row has in production order, so groups keep first-seen order;
+/// * a group keeps the row ids of its first row (the earliest morsel's);
+/// * accumulators merge earlier into later, which is the order the serial
+///   loop folds them in.
+///
+/// `Ok(None)` when it does not apply, and the serial loop runs: the lever off
+/// ([`Graph::set_parallel_group_fold`]), no executor wider than one, inside a
+/// transaction (whose overlays are thread-local), a site whose partials do
+/// not merge exactly (a float sum or average: addition is not associative),
+/// or too few rows to share. `Ok(Some(None))` when a morsel's fold declined.
+/// An error is the earliest morsel's, which holds the earliest failing row.
+#[allow(clippy::too_many_arguments)]
+fn fold_groups_parallel<K, F>(
+    graph: &Graph,
+    kept: &mut crate::stmt_memory::KeptCharge,
+    plan: &AggPlan,
+    arg_vals: &[SiteArgVal],
+    distinct: &[Vec<u64>],
+    chunk: &DataChunk,
+    folded: &Option<Vec<(usize, u64)>>,
+    key_of: &F,
+) -> Result<Option<Option<Vec<Group>>>, RunError>
+where
+    K: Ord + Send,
+    F: Fn(usize, &mut u64) -> K + Sync,
+{
+    let mut held = crate::stmt_memory::Charge::new();
+    if !graph.parallel_group_fold_enabled() || graph.in_txn() {
+        return Ok(None);
+    }
+    let Some(exec) = graph.exec().filter(|e| e.width() > 1) else {
+        return Ok(None);
+    };
+    if !plan.sites.iter().all(SiteAcc::merges_exactly) {
+        counted!("interp.pipeline group fold kept serial: a site does not merge exactly");
+        return Ok(None);
+    }
+    let width = exec.width();
+    let rows: Vec<(usize, u64)> = reduce_rows(folded, chunk).collect();
+    if rows.len() < graph.parallel_min_rows().saturating_mul(width) {
+        return Ok(None);
+    }
+    let per = rows.len().div_ceil(width).max(1);
+    let morsels: Vec<&[(usize, u64)]> = rows.chunks(per).collect();
+    type Slot<K> = std::sync::Mutex<Option<Result<MorselFold<K>, RunError>>>;
+    let slots: Vec<Slot<K>> = morsels.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    exec.for_each(morsels.len(), &|m| {
+        let run = || -> Result<MorselFold<K>, RunError> {
+            let mut groups: Vec<Group> = Vec::new();
+            // Each morsel's groups, charged on its worker, to the
+            // statement's meter it carries.
+            let mut morsel_held = crate::stmt_memory::Charge::new();
+            // What the morsel's groups' aggregates keep, handed over at the
+            // merge (ledger L-2622b1).
+            let mut morsel_kept = crate::stmt_memory::KeptCharge::new();
+            let mut index: BTreeMap<K, usize> = BTreeMap::new();
+            // Each morsel numbers its NaN keys apart from every other's.
+            let mut nonce = (m as u64 + 1) << 40;
+            for &(r, mult) in morsels[m] {
+                let key = key_of(r, &mut nonce);
+                let gi = match index.get(&key) {
+                    Some(&g) => g,
+                    None => {
+                        index.insert(key, groups.len());
+                        groups.push((
+                            chunk.row_ids(r),
+                            plan.sites.iter().map(SiteAcc::for_site).collect(),
+                        ));
+                        // A morsel's groups are never more than the whole
+                        // fold's, so a morsel over the budget is a fold over it.
+                        crate::interp::held_check(graph, &mut morsel_held, groups.len(), || {
+                            groups.last().map_or(0, fold_group_bytes)
+                        })?;
+                        groups.len() - 1
+                    }
+                };
+                if fold_row_mult(&mut groups[gi].1, arg_vals, distinct, chunk, r, mult, &mut morsel_kept)?.is_none() {
+                    return Ok((None, morsel_kept));
+                }
+            }
+            // The keys back beside their groups, in first-seen order.
+            let mut keys: Vec<Option<K>> = std::iter::repeat_with(|| None).take(groups.len()).collect();
+            for (k, gi) in index {
+                keys[gi] = Some(k);
+            }
+            Ok((
+                Some(
+                    keys.into_iter()
+                        .zip(groups)
+                        .map(|(k, g)| (k.expect("every group has its key"), g))
+                        .collect(),
+                ),
+                morsel_kept,
+            ))
+        };
+        let out = run();
+        *slots[m].lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+    });
+    let mut groups: Vec<Group> = Vec::new();
+    let mut index: BTreeMap<K, usize> = BTreeMap::new();
+    for slot in slots {
+        let part = match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(Ok((Some(part), morsel_kept))) => {
+                // The morsel's charge handed over to the fold's, the meter not
+                // moved (ledger L-2622b1): what its groups keep stays charged
+                // once, through the merge and until the rows are built.
+                kept.take_over(morsel_kept)?;
+                part
+            }
+            Some(Ok((None, _))) => return Ok(Some(None)),
+            Some(Err(e)) => return Err(e),
+            None => {
+                return Err(RunError::Semantic(
+                    "internal: a group-fold morsel did not run".into(),
+                ));
+            }
+        };
+        for (k, g) in part {
+            match index.get(&k) {
+                Some(&i) => {
+                    for (a, b) in groups[i].1.iter_mut().zip(g.1) {
+                        a.merge(b)?;
+                    }
+                }
+                None => {
+                    index.insert(k, groups.len());
+                    groups.push(g);
+                    crate::interp::held_check(graph, &mut held, groups.len(), || groups.last().map_or(0, fold_group_bytes))?;
+                }
+            }
+        }
+    }
+    counted!("interp.pipeline group fold ran on the executor");
+    Ok(Some(Some(groups)))
 }
 
 /// Record that the pipeline produced the answer (distinguishes a real firing
@@ -9364,13 +9850,13 @@ fn recognise_optional(sq: &SingleQuery) -> Option<OptionalPlan> {
     // Fix 125 was tried here and REVERTED. It passed `true` for
     // `allow_start_anchor`, so an outer chain seeded by an inline map —
     // `MATCH (p:Person {id: K})-[:KNOWS]-(f)` — was accepted instead of
-    // declining. On the platform's `plat-optional-count` that looked like a
+    // declining. On an application's `plat-optional-count` that looked like a
     // large win: the vectorised left join claimed the shape and `store.gets`
     // fell from ~800 to 7 on the unit corpus.
     //
     // It also made this recogniser claim every OTHER inline-seeded OPTIONAL,
     // and `try_recognisers` runs BEFORE `fold_chain_counts`. So shapes the
-    // COUNT FOLD was serving well — `OPTIONAL MATCH (p)-[:CONTAINS_TRACK]->(t)
+    // COUNT FOLD was serving well — `OPTIONAL MATCH (p)-[:GLIDES_TO]->(t)
     // RETURN p, count(t)` and its kin — lost the fold and materialised a left
     // join instead. Seven existing tests failed, every one of them a test that
     // exists to pin the fold on exactly that shape.
@@ -10173,7 +10659,7 @@ enum MultiStageTail {
 /// trying it claims only this shape. Its STAGE 1 uses the SAME anchor +
 /// var-length + `Vec<WherePred>` conjunction machinery `recognise_multistage_join`
 /// does — an inline `(person:Person {id:$pid})` / `person.id = $pid` seek anchor
-/// (`s1_anchor` via `prop_eq_index`), a frontier-BFS var-length hop consumed
+/// (`s1_anchor` via `prop_anchor`), a frontier-BFS var-length hop consumed
 /// DISTINCT-only by the WITH, and a split conjunction WHERE including the two-var
 /// `person <> friend` — so IC9's stage 1 is recognised. DECLINES (byte-identical
 /// fallback): a WITH that aggregates / orders / pages / renames / projects a
@@ -10429,8 +10915,8 @@ fn recognise_multistage(sq: &SingleQuery) -> Option<MultiStagePlan> {
     // the WHERE on separately (exactly what `recognise_chain` does internally).
     // `allow_start_anchor` = the INLINE `(person:Person {id: val})` start anchor
     // (IC9's seed) — the SAME opt-in `recognise_multistage_join` uses. A
-    // HOPLESS stage 1 — `MATCH (t:ResearchTask {userId: $u}) WITH t MATCH
-    // (t)-[:PROPOSED_GRAPH_WRITE]->(p:GraphWriteProposal) RETURN count(p)` —
+    // HOPLESS stage 1 — `MATCH (t:Lily {userId: $u}) WITH t MATCH
+    // (t)-[:ENCIRCLES]->(p:Rosemary) RETURN count(p)` —
     // is a filtered scan carried into stage 2, exactly the OPTIONAL outer's
     // shape; it ran on the general path (416 seeds expanded one at a time,
     // 6.7 ms on the mirror) while the same hop written in ONE MATCH ran here
@@ -10439,7 +10925,7 @@ fn recognise_multistage(sq: &SingleQuery) -> Option<MultiStagePlan> {
     // DESUGAR the inline start anchor into a source-var equality `a.prop = val`
     // and AND it into the stage-1 WHERE, so the single split below carries BOTH
     // the anchor and any textual predicate (IC9's `person <> friend`). The seekable
-    // form is then picked out via `prop_eq_index` (interp's own detector) for the
+    // form is then picked out via `prop_anchor` (interp's own detector) for the
     // index-anchored scan; the equality still runs as a filter (byte-identical).
     let anchor_eq: Option<Expr> = hc1.start_anchor.as_ref().map(|(prop, val)| {
         Expr::Bin(
@@ -10463,8 +10949,7 @@ fn recognise_multistage(sq: &SingleQuery) -> Option<MultiStagePlan> {
     let s1_wheres = recognise_where_preds(combined_where.as_ref(), &hc1.vars)?;
     // The seekable source anchor for the scan seed, if the combined WHERE carries a
     // `a.prop = <var-free>` equality on the scan var (interp's `Seed::PropEq`).
-    let s1_anchor = prop_eq_index(combined_where.as_ref(), &hc1.a_var)
-        .map(|(prop, values)| PropAnchor { prop, values });
+    let s1_anchor = prop_anchor(combined_where.as_ref(), &hc1.a_var);
     // FRONTIER-BFS var-length in STAGE 1 (IC9's `KNOWS*1..2`): its end var must be
     // consumed DISTINCT-only by the WITH breaker — the SAME `frontier_ok` gate.
     // (A `WITH DISTINCT friend` carries `friend` distinct-only; a plain `WITH
@@ -10660,6 +11145,11 @@ fn recognise_index_topk(plan: &MultiStagePlan) -> Option<IndexTopkPlan> {
         return None;
     }
     let end_var = plan.carried.len(); // = 1
+    // The operator holds the carried nodes as a SET: a node carried twice has
+    // its rows twice (ledger L-2726).
+    if !plan.distinct {
+        return None;
+    }
 
     let MultiStageTail::Core(core) = &plan.tail else {
         return None;
@@ -10697,6 +11187,10 @@ fn recognise_index_topk(plan: &MultiStagePlan) -> Option<IndexTopkPlan> {
     if wv != end_name || wprop != order_prop {
         return None;
     }
+    // A bound that reads the end is another for each row.
+    if reads_a_name(rhs) {
+        return None;
+    }
 
     Some(IndexTopkPlan {
         end_var,
@@ -10731,7 +11225,7 @@ fn try_index_topk(
     // this declined on every IC9 run there and stage 2 gathered ~5M message
     // records to keep twenty (21 s against PostgreSQL's 0.5).
     let empty_vm = VarMap::new();
-    let scope = Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
+    let scope = Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
     let bound = eval_with(&itk.bound, &scope, None).map_err(RunError::Eval)?;
     let Some(upper) = Graph::index_key_of(&bound) else {
         counted!("interp.pipeline index-ordered topk declined: the bound is not orderable");
@@ -10771,6 +11265,17 @@ fn try_index_topk(
     else {
         return Ok(None); // operator declined (bail / non-int) → normal stage 2
     };
+    // THE END'S LABELS. The index holds every node with the property, whatever
+    // its label. Where every winner carries the labels, they are the winners
+    // among those that do; where one doesn't, it stands in another's place, and
+    // the expansion answers (ledger L-2726).
+    if let Some(hop) = core.hops.first().filter(|h| !h.labels.is_empty()) {
+        let labelled = graph.members_all(&hop.labels)?;
+        if winner_ids.iter().any(|m| !labelled.contains(*m)) {
+            counted!("interp.pipeline index-ordered topk declined: a winner lacks the end's label");
+            return Ok(None);
+        }
+    }
 
     // Build a 2-column stage-2 chunk (friend, message) for the winners: each
     // winner message's creator is its `op_dir` neighbour in the friend set, and
@@ -10923,7 +11428,7 @@ fn run_multistage(
     }
 }
 
-/// Driving rows per stage-2 batch in [`run_multistage_core_batched`]. The widened
+/// Driving rows per stage-2 batch in [`batched_core_last_stage`]. The widened
 /// chunk a batch materialises is bounded by `BATCH × per-row-fan-out`, so this
 /// trades a tighter memory bound (smaller) against per-batch key-column setup
 /// (larger). Chosen so the warm/resident benchmark's small driving sets stay a
@@ -11064,7 +11569,7 @@ fn date_cmp(
     // Whether the index can rank it is `date_bound_key`'s to say.
     let eval_int = |x: &Expr| -> Option<Value> {
         let vm = VarMap::new();
-        let scope = Scope::over(params, &vm, graph.wall_ms(), graph.zone_provider());
+        let scope = Scope::over(params, &vm, graph.statement_ms(), graph.zone_provider());
         match eval_with(x, &scope, None) {
             Ok(Value::Null) | Err(_) => None,
             Ok(v) => Some(v),
@@ -11160,6 +11665,11 @@ fn try_ic3_datewindow(
                 if date_prop.get_or_insert_with(|| prop.clone()) != &prop {
                     return Ok(None);
                 }
+                // A second bound on one side: the window holds one.
+                let held = if matches!(op, DateOp::Ge | DateOp::Gt) { &lo } else { &hi };
+                if held.is_some() {
+                    return Ok(None);
+                }
                 match op {
                     DateOp::Ge => lo = Some((val, true)),
                     DateOp::Gt => lo = Some((val, false)),
@@ -11240,7 +11750,10 @@ fn try_ic3_datewindow(
 
     // The SAME aggregate tail as `batched_agg_last_stage`, in a single pass (no
     // batch spanning) → projection/CASE/sum/HAVING/order/limit are byte-identical.
-    let Some((groups, gkc)) = reduce_agg_groups(graph, agg, params, &chunk)? else {
+    // What its folds keep, charged until its rows are built (ledger
+    // L-2622b1).
+    let mut folds_kept = crate::stmt_memory::KeptCharge::new();
+    let Some((groups, gkc)) = reduce_agg_groups(graph, agg, params, &chunk, &mut folds_kept)? else {
         return Ok(None);
     };
     counted!("interp.pipeline ic3 datewindow");
@@ -11258,6 +11771,9 @@ fn batched_agg_last_stage(
     hop_members: &[Option<crate::MembersView>],
     hop_tokens: &[Option<Vec<u32>>],
 ) -> Result<Option<QueryResult>, RunError> {
+    // What its folds keep, charged until its rows are built (ledger
+    // L-2622b1).
+    let mut folds_kept = crate::stmt_memory::KeptCharge::new();
     let mut all_groups: Vec<Group> = Vec::new();
     let mut seen: BTreeSet<Vec<u64>> = BTreeSet::new();
     let mut gkc_all: GroupKeyCols = GroupKeyCols::new();
@@ -11277,7 +11793,7 @@ fn batched_agg_last_stage(
             start = end;
             continue;
         }
-        let (groups, gkc) = match reduce_agg_groups(graph, agg, params, &bc)? {
+        let (groups, gkc) = match reduce_agg_groups(graph, agg, params, &bc, &mut folds_kept)? {
             Some(g) => g,
             None => return Ok(None), // a column-budget / type decline
         };
@@ -11473,8 +11989,7 @@ fn recognise_projected_aggregate(sq: &SingleQuery) -> Option<MultiStagePlan> {
         (None, w) => w,
     };
     let s1_wheres = recognise_where_preds(combined_where.as_ref(), &hc1.vars)?;
-    let s1_anchor = prop_eq_index(combined_where.as_ref(), &hc1.a_var)
-        .map(|(prop, values)| PropAnchor { prop, values });
+    let s1_anchor = prop_anchor(combined_where.as_ref(), &hc1.a_var);
 
     // The carry = bare bound vars of stage 1, in item order (mirror
     // `recognise_multistage`).
@@ -11603,10 +12118,49 @@ fn clauses_mention_var(clauses: &[Clause], name: &str) -> bool {
     clauses.iter().any(|c| clause_mentions_var(c, name))
 }
 
+/// Whether `e` mentions `name`, inside its subqueries, pattern predicates
+/// and pattern comprehensions too ([`expr_mentions`]); one that cannot be
+/// read mentions every name. Read with free variables alone, a name a
+/// subquery reads was "not mentioned": a constant item it read was dropped
+/// as dead, and a rename captured a name a subquery introduced (ledger
+/// L-2433).
 fn expr_mentions_var(e: &Expr, name: &str) -> bool {
-    let mut fv = Vec::new();
-    free_vars_of(e, &mut fv);
-    fv.iter().any(|v| v == name)
+    let mut m = Vec::new();
+    expr_mentions(e, &mut m).is_none() || m.iter().any(|v| v == name)
+}
+
+/// Whether a subquery, pattern predicate or pattern comprehension in these
+/// clauses mentions `name`, or one cannot be read. The rewrites below
+/// substitute and rename through [`substitute_aliases`], which leaves those
+/// forms as they are, so a rewrite of a name one of them mentions would
+/// leave it reading a name no longer bound (ledger L-2433).
+fn clauses_subquery_mention_var(clauses: &[Clause], name: &str) -> bool {
+    let sub = |e: &Expr| {
+        let mut m = Vec::new();
+        subquery_mentions(e, &mut m).is_none() || m.iter().any(|v| v == name)
+    };
+    let opt = |e: &Option<Expr>| e.as_ref().is_some_and(sub);
+    let proj = |p: &Projection| {
+        p.items.iter().any(|it| sub(&it.expr))
+            || p.order.iter().any(|o| sub(&o.expr))
+            || opt(&p.skip)
+            || opt(&p.limit)
+    };
+    clauses.iter().any(|c| match c {
+        Clause::Match { pattern, where_, .. } => {
+            opt(where_)
+                || pattern.paths.iter().any(|path| {
+                    opt(&path.start.props)
+                        || path.hops.iter().any(|(r, n)| {
+                            opt(&r.props) || opt(&n.props) || r.each.as_ref().is_some_and(|(_, x)| sub(x))
+                        })
+                })
+        }
+        Clause::With { proj: p, where_ } => proj(p) || opt(where_),
+        Clause::Unwind { expr, .. } => sub(expr),
+        Clause::Return { proj: p } => proj(p),
+        _ => true,
+    })
 }
 
 fn opt_expr_mentions_var(o: &Option<Expr>, name: &str) -> bool {
@@ -11844,6 +12398,17 @@ fn normalise_renamed_unwind(q: &SingleQuery) -> Option<SingleQuery> {
         if clauses_mention_var(tail, x) {
             return None;
         }
+        // Nor when a column there has either name: the rename would name it
+        // anew, or an ORDER BY would read it for the node (ledger L-2726).
+        if writes_the_name(tail, x, true) || writes_the_name(tail, f, true) {
+            return None;
+        }
+        // Nor when a subquery there reads `f`: the rename does not reach
+        // inside one, which would read `f` unbound (ledger L-2433).
+        if clauses_subquery_mention_var(tail, f) {
+            counted!("interp.pipeline rename declined: a subquery reads the unwound name");
+            return None;
+        }
         let renamed_tail = rename_var_clauses(tail, f, x)?;
         let mut clauses: Vec<Clause> = cl[..i + 1].to_vec();
         // The UNWIND now binds `x` (same name as the collected var).
@@ -11860,20 +12425,31 @@ fn normalise_renamed_unwind(q: &SingleQuery) -> Option<SingleQuery> {
 /// A scalar `Value` as a literal `Expr`, for substituting a single-row prelude
 /// binding into the rest of the query. Only SCALARS fold to a literal — a node,
 /// relationship, list, map or temporal has no literal form here, so its prelude
-/// DECLINES (the interp answers the original).
+/// DECLINES (the interp answers the original). So does a float the parser
+/// could not have written, a negative zero or a NaN: the query's parts are
+/// compared by `==` as the sites of its memos, which cannot tell the first
+/// from a zero nor the second from itself (ledger L-2428).
 fn value_to_literal_expr(v: &Value) -> Option<Expr> {
     match v {
         Value::Null => Some(Expr::Null),
         Value::Bool(b) => Some(Expr::Bool(*b)),
         Value::Int(i) => Some(Expr::Int(*i)),
+        Value::Float(f) if f.is_nan() || (*f == 0.0 && f.is_sign_negative()) => None,
         Value::Float(f) => Some(Expr::Float(*f)),
         Value::Str(s) => Some(Expr::Str(s.clone())),
         _ => None,
     }
 }
 
-/// A constant expression reads no bound variable.
+/// A constant expression reads no bound variable. Never one with a
+/// subquery, a pattern predicate or a pattern comprehension, whose reads
+/// free variables do not report: `WITH COUNT { (p)-->() } AS s, count(c) AS
+/// a` groups by a COUNT over `p`, and taking it for a constant dropped the
+/// grouping (ledger L-2433).
 fn expr_is_const(e: &Expr) -> bool {
+    if e.has_subquery() {
+        return false;
+    }
     let mut fv = Vec::new();
     free_vars_of(e, &mut fv);
     fv.is_empty()
@@ -12025,7 +12601,15 @@ fn drop_dead_const_with_items(clauses: &mut [Clause]) {
             })
             .map(|(_, it)| it.clone())
             .collect();
-        if !kept.is_empty() && kept.len() < proj.items.len() {
+        // The last grouping key stays, constant or not: without one an
+        // aggregate over no row is a row (ledger L-2726). But for a list that is
+        // unwound at once: that row's list is empty, and unwinds to no row.
+        let folds = kept.iter().any(|it| expr_has_aggregate(&it.expr));
+        let grouped = kept.iter().any(|it| !expr_has_aggregate(&it.expr));
+        let unwound = matches!((kept.as_slice(), tail.first()),
+            ([ProjItem { expr: Expr::Call { name, .. }, alias: Some(list), .. }], Some(Clause::Unwind { expr: Expr::Var(v), .. }))
+                if name == "collect" && v == list);
+        if !kept.is_empty() && kept.len() < proj.items.len() && (grouped || !folds || unwound) {
             proj.items = kept;
         }
     }
@@ -12101,6 +12685,13 @@ fn apply_seed_filter(
     }
 }
 
+/// Whether a path of `c` starts from `var` with a label not among `labels`.
+fn starts_with_another_label(c: &Clause, var: &str, labels: &[String]) -> bool {
+    matches!(c, Clause::Match { pattern, .. } if pattern.paths.iter().any(|p| {
+        p.start.var.as_deref() == Some(var) && p.start.labels.iter().any(|l| !labels.contains(l))
+    }))
+}
+
 /// Remove any WITH item that DEFINES `var` from clauses BEFORE `idx` — a carry of
 /// a prelude constant that is re-introduced (seed-filtered) at `idx`. Safe: the
 /// dropped item is a constant (a prelude binding), so a group/DISTINCT key it fed
@@ -12133,6 +12724,49 @@ fn prop_eq_of(e: &Expr) -> Option<(&str, &str, &Expr)> {
     None
 }
 
+/// Whether `clauses` read the list `name` as the right side of an `IN` and in
+/// no other way (ledger L-2726). A subquery isn't looked into: the caller has
+/// declined one that names it.
+fn only_in_reads(clauses: &[Clause], name: &str) -> bool {
+    fn expr(e: &Expr, name: &str) -> bool {
+        match e {
+            Expr::Var(v) => v != name,
+            Expr::In(l, r) if matches!(r.as_ref(), Expr::Var(v) if v == name) => expr(l, name),
+            _ => {
+                let (mut looked, mut ok) = (false, true);
+                crate::interp::for_each_child(e, &mut |c| {
+                    looked = true;
+                    ok = ok && expr(c, name);
+                });
+                if looked {
+                    return ok;
+                }
+                !expr_mentions_var(e, name)
+            }
+        }
+    }
+    let opt = |e: &Option<Expr>| e.as_ref().is_none_or(|e| expr(e, name));
+    let proj = |p: &Projection| {
+        !p.star
+            && p.items.iter().all(|it| expr(&it.expr, name))
+            && p.order.iter().all(|o| expr(&o.expr, name))
+            && opt(&p.skip)
+            && opt(&p.limit)
+    };
+    clauses.iter().all(|c| match c {
+        Clause::Match { pattern, where_, .. } => {
+            opt(where_)
+                && pattern.paths.iter().all(|path| {
+                    opt(&path.start.props) && path.hops.iter().all(|(r, n)| opt(&r.props) && opt(&n.props))
+                })
+        }
+        Clause::With { proj: p, where_ } => proj(p) && opt(where_),
+        Clause::Unwind { expr: e, .. } => expr(e, name),
+        Clause::Return { proj: p } => proj(p),
+        _ => false,
+    })
+}
+
 /// IC12's stage-1 collect-list prelude, served by anchoring on the WHERE value.
 ///
 /// Recognises `MATCH (a:LA)-[:types*0..]->(b:LB) WHERE a.prop=V OR b.prop=V
@@ -12162,7 +12796,8 @@ fn try_anchored_hierarchy_prelude(
         return Ok(None);
     }
     match rel.length {
-        Some(vl) if vl.min == Some(0) => {} // `*0..`
+        // `*0..` and no upper bound: the walk below has none.
+        Some(vl) if vl.min == Some(0) && vl.max.is_none() => {}
         _ => return Ok(None),
     }
     if anode.props.is_some() || bnode.props.is_some() {
@@ -12192,7 +12827,7 @@ fn try_anchored_hierarchy_prelude(
         return Ok(None);
     };
     let empty_vm = VarMap::new();
-    let scope = Scope::over(params, &empty_vm, graph.wall_ms(), graph.zone_provider());
+    let scope = Scope::over(params, &empty_vm, graph.statement_ms(), graph.zone_provider());
     let av = eval_with(a_val, &scope, None).map_err(RunError::Eval)?;
     let bv = eval_with(b_val, &scope, None).map_err(RunError::Eval)?;
     if av != bv {
@@ -12238,6 +12873,26 @@ fn try_anchored_hierarchy_prelude(
     }))
 }
 
+/// Whether what `e` gives is no plain value, as far as its form tells: a name
+/// (a node, a relationship or a path), a list, a map. One of another form that
+/// gives such a value is told by the value.
+fn gives_more_than_a_plain_value(e: &Expr) -> bool {
+    match e {
+        Expr::Var(_)
+        | Expr::List(_)
+        | Expr::Map(_)
+        | Expr::MapProjection { .. }
+        | Expr::ListComp { .. }
+        | Expr::PatternComp { .. }
+        | Expr::Slice { .. } => true,
+        Expr::Call { name, .. } => matches!(
+            name.to_ascii_lowercase().as_str(),
+            "collect" | "nodes" | "relationships" | "startnode" | "endnode" | "labels" | "keys" | "properties" | "range" | "split"
+        ),
+        _ => false,
+    }
+}
+
 /// A prelude rewrite: the re-planned query plus the params it injected.
 type PreludeRewrite = (SingleQuery, BTreeMap<String, Value>);
 
@@ -12272,6 +12927,16 @@ fn scalar_prelude_rewrite(
         || wp0.skip.is_some()
         || wp0.items.is_empty()
     {
+        return Ok(None);
+    }
+    // PLAIN VALUES ALONE, a null among them (ledger L-2726): one stands in the
+    // place of its name wherever the rest reads it. A node, a relationship, a
+    // list, a map or a path has no such form, and each way of putting one in left
+    // a reader without it. Told here by the form, so that the prelude of one
+    // that is left isn't run for nothing; and below by the value.
+    let whole = graph.prelude_hands_on_entities();
+    if !whole && wp0.items.iter().any(|it| gives_more_than_a_plain_value(&it.expr)) {
+        counted!("interp.pipeline scalar prelude declined: it hands on more than a plain value");
         return Ok(None);
     }
     // An aggregate item is allowed ONLY if it is a `collect(…)` — a GLOBAL collect
@@ -12330,6 +12995,40 @@ fn scalar_prelude_rewrite(
     }) {
         return Ok(None);
     }
+    // The substitution does not reach inside a subquery, a pattern predicate
+    // or a pattern comprehension, and the rest no longer binds the prelude's
+    // names: a rest where one reads such a name declines (ledger L-2433),
+    // where it was refused as reading a name out of scope.
+    if wp0.items.iter().enumerate().any(|(i, it)| {
+        let col = it
+            .alias
+            .clone()
+            .or_else(|| it.text.clone())
+            .unwrap_or_else(|| column_name(&it.expr, i));
+        clauses_subquery_mention_var(&cl[2..], &col)
+    }) {
+        counted!("interp.pipeline scalar prelude declined: a subquery reads its binding");
+        return Ok(None);
+    }
+    // The substitution puts the prelude's value in the place of its name
+    // everywhere below. A name written again there is another value, and a node
+    // named by a pattern before a path starts from it isn't put in at all: both
+    // decline (ledger L-2726).
+    let columns = wp0.items.iter().enumerate().map(|(i, it)| {
+        it.alias.clone().or_else(|| it.text.clone()).unwrap_or_else(|| column_name(&it.expr, i))
+    });
+    for col in columns {
+        // A plain value is no node: a path that starts from its name has none,
+        // where a name left alone in the pattern is any (ledger L-2742).
+        if !whole && starts_a_path_from(&cl[2..], &col) {
+            counted!("interp.pipeline scalar prelude declined: a path starts from its value");
+            return Ok(None);
+        }
+        if writes_the_name(&cl[2..], &col, false) || bound_before_its_start(&cl[2..], &col) {
+            counted!("interp.pipeline scalar prelude declined: its name is bound again");
+            return Ok(None);
+        }
+    }
     // Evaluate the prelude ONCE: `MATCH p0 [WHERE w0] RETURN <wp0 items, aliased>`.
     let eval_items: Vec<ProjItem> = wp0
         .items
@@ -12373,7 +13072,21 @@ fn scalar_prelude_rewrite(
     // IC12 stage 1: an anchored-hierarchy collect serves the same list far more
     // cheaply than scanning every `a`. Falls back to the general evaluation for
     // any other prelude shape.
-    let res = match try_anchored_hierarchy_prelude(graph, p0, w0.as_ref(), &wp0.items, params)? {
+    // Its list holds each node once, where the pattern's holds one for each
+    // walk: only where nothing but `IN` reads it can the two not be told apart
+    // (ledger L-2726). And it knows no LIMIT.
+    let as_a_set = wp0.limit.is_none()
+        && wp0
+            .items
+            .first()
+            .and_then(|it| it.alias.as_deref())
+            .is_some_and(|list| only_in_reads(&cl[2..], list));
+    let anchored = if as_a_set {
+        try_anchored_hierarchy_prelude(graph, p0, w0.as_ref(), &wp0.items, params)?
+    } else {
+        None
+    };
+    let res = match anchored {
         Some(r) => r,
         None => engram_observe::with_suppressed_trace(|| {
             crate::interp::run_query(
@@ -12406,6 +13119,7 @@ fn scalar_prelude_rewrite(
             Some(lit) => {
                 map.insert(col.clone(), lit);
             }
+            None if !whole => return Ok(None),
             None => match val {
                 Value::Node { .. } | Value::Rel { .. } => {
                     let pname = format!("\0__prelude_{col}");
@@ -12421,6 +13135,11 @@ fn scalar_prelude_rewrite(
                                 return Ok(None);
                             };
                             if anchor.labels.is_empty() {
+                                return Ok(None);
+                            }
+                            // The start takes the prelude's labels: one of its
+                            // own beside them would be lost.
+                            if starts_with_another_label(&cl[2 + idx], col, &anchor.labels) {
                                 return Ok(None);
                             }
                             seed_filters.push((col.clone(), anchor.labels.clone(), pname, idx));
@@ -12452,7 +13171,87 @@ fn scalar_prelude_rewrite(
         drop_var_from_carries_before(&mut rest, *idx, var);
     }
     drop_dead_const_with_items(&mut rest);
+    counted!("interp.pipeline scalar prelude served");
     Ok(Some((SingleQuery { clauses: rest }, ext_params)))
+}
+
+/// Whether `e` reads any name, in a subquery or a pattern of its own too.
+fn reads_a_name(e: &Expr) -> bool {
+    let mut reads = Vec::new();
+    expr_mentions(e, &mut reads).is_none() || !reads.is_empty()
+}
+
+/// The names in scope after `clauses`: the last WITH's columns, and what the
+/// clauses after it bind. `None` past a clause this doesn't read.
+fn names_in_scope(clauses: &[Clause]) -> Option<BTreeSet<String>> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for c in clauses {
+        match c {
+            Clause::Match { pattern, .. } => {
+                for path in &pattern.paths {
+                    names.extend(path.var.iter().chain(&path.start.var).cloned());
+                    names.extend(path.hops.iter().flat_map(|(r, n)| r.var.iter().chain(&n.var)).cloned());
+                }
+            }
+            Clause::Unwind { alias, .. } => {
+                names.insert(alias.clone());
+            }
+            Clause::With { proj, .. } => {
+                if !proj.star {
+                    names.clear();
+                }
+                names.extend(proj.items.iter().filter_map(|it| match (&it.alias, &it.expr) {
+                    (Some(a), _) => Some(a.clone()),
+                    (None, Expr::Var(v)) => Some(v.clone()),
+                    _ => None,
+                }));
+            }
+            _ => return None,
+        }
+    }
+    Some(names)
+}
+
+/// Whether a WITH, a RETURN or an UNWIND of `clauses` writes the name `name`,
+/// `own` saying whether a column that passes `name` on as itself counts.
+fn writes_the_name(clauses: &[Clause], name: &str, own: bool) -> bool {
+    clauses.iter().any(|c| match c {
+        Clause::With { proj, .. } | Clause::Return { proj } => proj
+            .items
+            .iter()
+            .any(|it| it.alias.as_deref() == Some(name) && (own || !matches!(&it.expr, Expr::Var(v) if v == name))),
+        Clause::Unwind { alias, .. } => alias == name,
+        _ => false,
+    })
+}
+
+/// Whether a pattern of `clauses` binds `name` where it was bound before them:
+/// as anything but the start of a path, before any path starts from it. A
+/// rewrite that binds a prelude's node by the first start leaves such a one
+/// free, and any node answers to it (ledger L-2726).
+fn bound_before_its_start(clauses: &[Clause], name: &str) -> bool {
+    let is = |v: &Option<String>| v.as_deref() == Some(name);
+    let mut started = false;
+    for c in clauses {
+        let Clause::Match { pattern, .. } = c else {
+            continue;
+        };
+        for path in &pattern.paths {
+            started |= is(&path.start.var);
+            if path.hops.iter().any(|(r, n)| is(&r.var) || (is(&n.var) && !started)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a path of `clauses` starts from `name`.
+fn starts_a_path_from(clauses: &[Clause], name: &str) -> bool {
+    clauses.iter().any(|c| match c {
+        Clause::Match { pattern, .. } => pattern.paths.iter().any(|p| p.start.var.as_deref() == Some(name)),
+        _ => false,
+    })
 }
 
 /// Split a VARLEN-then-FIXED pattern followed by `WITH DISTINCT <b, …>` (IC3's
@@ -12471,6 +13270,9 @@ fn scalar_prelude_rewrite(
 /// vars, and every WHERE conjunct falls cleanly into stage 1 (only `{a,b}`) or
 /// stage 2 (only `b` + fixed-hop end vars) — a cross-stage conjunct declines.
 fn try_split_varlen_then_fixed(cl: &[Clause], i: usize) -> Option<Vec<Clause>> {
+    // The WITH put in carries the walk's end alone: every other name in scope
+    // here is gone after it (ledger L-2726).
+    let in_scope = names_in_scope(&cl[..i])?;
     let Clause::Match {
         optional: false,
         pattern,
@@ -12499,6 +13301,27 @@ fn try_split_varlen_then_fixed(cl: &[Clause], i: usize) -> Option<Vec<Clause>> {
     }
     let b = node0.var.as_deref()?.to_string();
     if node0.props.is_some() {
+        return None;
+    }
+    // A HOP THAT COULD GO OVER A RELATIONSHIP OF THE WALK, whichever way the two
+    // point: one path never does, and apart they don't know of each other
+    // (ledger L-2726). A walk or a hop of no type may take any.
+    let meets = |r: &RelPattern| r.types.is_empty() || r.types.iter().any(|t| rel0.types.contains(t));
+    if rel0.types.is_empty() || path.hops[1..].iter().any(|(r, _)| meets(r)) {
+        return None;
+    }
+    // A hop that comes back to a node of the walk: the second stage would bind
+    // the name anew.
+    let walked = [path.start.var.as_deref(), Some(b.as_str())];
+    if path.hops[1..].iter().any(|(_, n)| n.var.is_some() && walked.contains(&n.var.as_deref())) {
+        return None;
+    }
+    // So with a node bound by a clause before: any node would answer to it.
+    if path.hops.iter().any(|(_, n)| n.var.as_ref().is_some_and(|v| in_scope.contains(v))) {
+        return None;
+    }
+    // And a map on a hop's end that reads a name.
+    if path.hops[1..].iter().any(|(_, n)| n.props.as_ref().is_some_and(reads_a_name)) {
         return None;
     }
     if path.hops[1..]
@@ -12553,10 +13376,7 @@ fn try_split_varlen_then_fixed(cl: &[Clause], i: usize) -> Option<Vec<Clause>> {
             return None; // a cross-stage conjunct — decline
         }
     }
-    let and_all = |ws: Vec<Expr>| -> Option<Expr> {
-        ws.into_iter()
-            .reduce(|acc, e| Expr::And(Box::new(acc), Box::new(e)))
-    };
+    let and_all = |ws: Vec<Expr>| -> Option<Expr> { Expr::join(ws, Expr::And) };
     // Stage 1: (a)-[varlen]-(b).
     let s1_match = Clause::Match {
         optional: false,
@@ -12659,8 +13479,8 @@ fn normalise_for_columnar(
 /// Fix 38: the statement's FIRST path, written from an unbound, unseekable
 /// start toward an end whose inline map is a constant on a DECLARED key,
 /// runs REVERSED — seeded by the end's seek, walked toward the start. The
-/// recognisers anchor on the start alone: `MATCH (g:GeopoliticalEvent)-
-/// [:DERIVES_FROM_STORY]->(s:NewsStory {storyId: $storyId}) RETURN
+/// recognisers anchor on the start alone: `MATCH (g:Crag)-
+/// [:BASKS_IN]->(s:Brook {chestnutBark: $chestnutBark}) RETURN
 /// properties(g) … LIMIT 1` scanned all 43,822 events and expanded each
 /// (43,822 adjacency probes, 57–65 ms on the mirror against Neo4j's 1.7)
 /// for the ONE story the seek names; the same pattern written from the
@@ -12710,9 +13530,9 @@ fn normalise_seekable_end_first(
 /// the same rows in the same order, since the RETURN projects the filtered,
 /// ordered, paged rows one to one and its ORDER BY sees the WITH's names — and
 /// the pair collapses to `WITH … WHERE … RETURN … ORDER BY … LIMIT …`, the
-/// Form-A shape the aggregate / OPTIONAL / DISTINCT tails recognise. The
-/// story tracker (`… WITH s, count(DISTINCT e) AS shared WHERE shared >= 1
-/// ORDER BY shared DESC LIMIT 5 RETURN s.storyId AS storyId, s.title AS
+/// Form-A shape the aggregate / OPTIONAL / DISTINCT tails recognise. A
+/// production read (`… WITH s, count(DISTINCT e) AS shared WHERE shared >= 1
+/// ORDER BY shared DESC LIMIT 5 RETURN s.chestnutBark AS chestnutBark, s.title AS
 /// title`) matched no recogniser and ran on the general path — 291 projected
 /// reads per statement against none for the same chain's count on the
 /// pipeline (1.8 ms on the mirror vs Neo4j's 0.8).
@@ -12756,6 +13576,17 @@ fn normalise_where_first_tail(q: &SingleQuery) -> Option<SingleQuery> {
     }
     // The filtering WITH carries no tail of its own (the parser moved it).
     if wp.star || !wp.order.is_empty() || wp.skip.is_some() || wp.limit.is_some() {
+        return None;
+    }
+    // Fused, the ORDER BY reads the RETURN's columns before the WITH's: a column
+    // that takes one of its names for something else would order instead
+    // (ledger L-2726).
+    let taken = |it: &ProjItem| {
+        it.alias.as_deref().is_some_and(|a| {
+            !matches!(&it.expr, Expr::Var(v) if v == a) && sp.order.iter().any(|o| expr_mentions_var(&o.expr, a))
+        })
+    };
+    if rp.items.iter().any(taken) {
         return None;
     }
     let fused = Projection {
@@ -13011,8 +13842,7 @@ fn recognise_pipeline(sq: &SingleQuery) -> Option<PipelinePlan> {
     };
     let combined0 = and_node_anchors(combined0.as_ref(), &hc0.node_anchors);
     let s0_wheres = recognise_where_preds(combined0.as_ref(), &hc0.vars)?;
-    let s0_anchor = prop_eq_index(combined0.as_ref(), &hc0.a_var)
-        .map(|(prop, values)| PropAnchor { prop, values });
+    let s0_anchor = prop_anchor(combined0.as_ref(), &hc0.a_var);
 
     let mut vars = hc0.vars.clone();
     let mut kinds = hc0.var_kinds.clone();
@@ -13261,7 +14091,7 @@ struct JoinPlan {
 
 /// Recognise `MATCH <chainA> [WHERE] MATCH <chainB> [WHERE] <group-by aggregate>
 /// [ORDER BY] [LIMIT]` (Form B RETURN or Form A WITH→RETURN) as a set-based hash
-/// join. The clause shape ([Match(non-opt), Match(non-opt), <tail>]) is disjoint
+/// join. The clause shape (`[Match(non-opt), Match(non-opt), <tail>]`) is disjoint
 /// from every other recognizer.
 ///
 /// ACCEPT only when the result is order-insensitive under the hash join's
@@ -13568,6 +14398,19 @@ fn run_join(
 /// nested loop's per-A-row re-scan does). The emitted ROW ORDER differs from the
 /// nested loop; `join_tail_order_safe` guarantees that is invisible downstream.
 fn hash_join_chunks(graph: &Graph, a: &DataChunk, b: &DataChunk) -> Result<DataChunk, RunError> {
+    let mut held = crate::stmt_memory::Charge::new();
+    // WHAT THE JOIN HOLDS BESIDES THE ROWS IT EMITS, charged to its
+    // statement's meter (ledger L-2056's review): the two sides it reads
+    // whole, each charged by the place that built it only while it was
+    // built, and the table it hashes the smaller into, as it grows. The
+    // table was counted nowhere: a join whose sides matched little held its
+    // whole build side unbounded by the statement's share and unseen by the
+    // reclaim's choice of whom to stop.
+    let mut sides = crate::stmt_memory::Charge::new();
+    if sides.counting() {
+        sides.set(chunk_held_bytes(a).saturating_add(chunk_held_bytes(b)))?;
+    }
+    let mut built = crate::stmt_memory::Charge::new();
     // Shared (a_idx, b_idx) in side-A var order — the fixed key order for build +
     // probe.
     let mut shared: Vec<(usize, usize)> = Vec::new();
@@ -13576,6 +14419,9 @@ fn hash_join_chunks(graph: &Graph, a: &DataChunk, b: &DataChunk) -> Result<DataC
             shared.push((ai, bi));
         }
     }
+    // A hashed row: its share of an entry — the key's ids and vector, the
+    // rows' vector, the tree's node — and its own place among the rows.
+    let hashed_row = HASH_ENTRY_BYTES + ID_BYTES * (shared.len() as u64 + 1);
     // Side B's NON-shared columns, in B order — the extra columns the join appends.
     let extra_b: Vec<usize> = (0..b.vars.len())
         .filter(|&bi| !a.vars.iter().any(|av| av == &b.vars[bi]))
@@ -13596,15 +14442,16 @@ fn hash_join_chunks(graph: &Graph, a: &DataChunk, b: &DataChunk) -> Result<DataC
             for (k, &bi) in extra_b.iter().enumerate() {
                 out_ids[a.vars.len() + k].push(b.ids[bi][$br]);
             }
-            budget_check(graph, out_ids[0].len())?;
+            crate::interp::held_check(graph, &mut held, out_ids[0].len(), || ID_BYTES * out_ids.len() as u64)?;
         }};
     }
 
     if a.live() <= b.live() {
         // HASH the smaller side A, PROBE with side B.
         let mut ht: BTreeMap<Vec<u64>, Vec<usize>> = BTreeMap::new();
-        for &ar in &a.selection {
+        for (i, &ar) in a.selection.iter().enumerate() {
             ht.entry(a_key(ar)).or_default().push(ar);
+            built.rows(i + 1, || hashed_row)?;
         }
         for &br in &b.selection {
             if let Some(ars) = ht.get(&b_key(br)) {
@@ -13616,8 +14463,9 @@ fn hash_join_chunks(graph: &Graph, a: &DataChunk, b: &DataChunk) -> Result<DataC
     } else {
         // HASH the smaller side B, PROBE with side A.
         let mut ht: BTreeMap<Vec<u64>, Vec<usize>> = BTreeMap::new();
-        for &br in &b.selection {
+        for (i, &br) in b.selection.iter().enumerate() {
             ht.entry(b_key(br)).or_default().push(br);
+            built.rows(i + 1, || hashed_row)?;
         }
         for &ar in &a.selection {
             if let Some(brs) = ht.get(&a_key(ar)) {
@@ -13652,6 +14500,17 @@ fn hash_join_chunks(graph: &Graph, a: &DataChunk, b: &DataChunk) -> Result<DataC
         prov: Vec::new(),
         weights: Vec::new(),
     })
+}
+
+/// What a hashed row's entry holds in a hash join's table besides its ids:
+/// the key's and the rows' vectors and the tree's node, an estimate from
+/// their layout.
+const HASH_ENTRY_BYTES: u64 = 80;
+
+/// What a chunk's id columns and selection hold.
+fn chunk_held_bytes(c: &DataChunk) -> u64 {
+    let ids = c.ids.iter().map(|col| col.capacity() as u64).fold(0u64, u64::saturating_add);
+    ids.saturating_add(c.selection.capacity() as u64).saturating_mul(ID_BYTES)
 }
 
 // ─── The FULL IC5 composite: stage-1 → WITH → two-MATCH JOIN ───────────────────
@@ -13720,6 +14579,11 @@ fn flip_dir(d: RelDir) -> RelDir {
     }
 }
 
+/// How many times fewer rows the terminal of a chain must seed, by the
+/// property sketches, before a start that seeds itself is displaced: an
+/// estimate is an estimate, and a near-tie keeps the source order.
+const STATS_REROOT_MARGIN: f64 = 4.0;
+
 /// Re-root a SINGLE-path chain pattern at its TERMINAL bound node var, reversing
 /// the hops so that var is the seed — the JOIN-ORDERING alternate for chainB. The
 /// chain `(n0)-[r1]->(n1)-…-[rk]->(nk)` re-rooted at `nk` becomes
@@ -13779,7 +14643,9 @@ fn flip_dir(d: RelDir) -> RelDir {
 ///
 ///  - the first clause is a non-OPTIONAL MATCH over a single fixed-length path
 ///    with no path variable (`reroot_single_path_at` declines the rest);
-///  - the start offers NO inline map of its own, so nothing is given up;
+///  - the start offers NO inline map of its own, so nothing is given up — or,
+///    with the property sketches on (`Graph::set_planner_statistics`), its
+///    map seeds at least `STATS_REROOT_MARGIN` times the terminal's rows;
 ///  - the terminal node offers one that `start_prop_anchor` accepts;
 ///  - the terminal's label is no larger than the start's.
 ///
@@ -13812,13 +14678,9 @@ fn reroot_to_selective_end(graph: &Graph, q: &SingleQuery) -> Option<SingleQuery
     if path.hops.iter().any(|(rel, _)| rel.length.is_some()) {
         return None;
     }
-    // The start must have nothing to seed itself with.
-    if path.start.props.is_some() {
-        return None;
-    }
     let (_, terminal) = path.hops.last().expect("non-empty checked above");
     let seed_var = terminal.var.as_deref()?;
-    // ...and the terminal must have an anchor the seed path can actually use.
+    // The terminal must have an anchor the seed path can actually use.
     // `start_prop_anchor` is the same acceptance test `collect_hops` applies to
     // a start, so a terminal it rejects would not become a seek after rerooting.
     start_prop_anchor(terminal.props.as_ref())?;
@@ -13831,8 +14693,27 @@ fn reroot_to_selective_end(graph: &Graph, q: &SingleQuery) -> Option<SingleQuery
             .min()
             .unwrap_or(u64::MAX)
     };
-    if size(terminal) > size(&path.start) {
-        return None;
+    match path.start.props.as_ref() {
+        // A start that seeds itself stays the start — unless the property
+        // sketches (P1, `Graph::set_planner_statistics`) say the terminal
+        // seeds at most a quarter as many rows: `{status: 'open'}` over half
+        // a label against `{id: 7}`. Without the sketches the two maps look
+        // alike, both point lookups, and the source order stands.
+        Some(start_props) => {
+            let s = graph.pattern_selectivity(&path.start.labels, start_props)?;
+            let t = graph.pattern_selectivity(&terminal.labels, terminal.props.as_ref()?)?;
+            let start_rows = size(&path.start) as f64 * s;
+            let terminal_rows = size(terminal) as f64 * t;
+            if terminal_rows * STATS_REROOT_MARGIN >= start_rows {
+                return None;
+            }
+            counted!("pipeline.chain rerooted by property statistics");
+        }
+        None => {
+            if size(terminal) > size(&path.start) {
+                return None;
+            }
+        }
     }
     let rerooted = reroot_single_path_at(pattern, seed_var)?;
     counted!("pipeline.chain rerooted for selectivity");
@@ -14345,9 +15226,12 @@ fn reorder_pattern(graph: &Graph, pattern: &Pattern) -> Option<Pattern> {
             // decided. Reasoning about this from label counts has been wrong
             // twice; the estimator's own numbers are the only way to see which
             // ordering it picked and what it thought that ordering cost.
-            if std::env::var_os("ENGRAM_TRACE_PLAN").is_some() {
-                eprintln!(
-                    "[plan] seed={seed_var} rows={seed_rows} paths={} peak={peak:.3e} total={total:.3e}",
+            // The names are the statement's, so they are escaped for the log
+            // (remediation gate G9).
+            if trace_plan_enabled() {
+                engram_observe::log_debug!(
+                    "[plan] seed={} rows={seed_rows} paths={} peak={peak:.3e} total={total:.3e}",
+                    engram_cypher::escape_for_log(&seed_var),
                     kept.len()
                 );
                 for (i, pp) in paths.iter().enumerate() {
@@ -14359,7 +15243,7 @@ fn reorder_pattern(graph: &Graph, pattern: &Pattern) -> Option<Pattern> {
                             n.var.as_deref().unwrap_or("_")
                         ));
                     }
-                    eprintln!("[plan]   {i}: {d}");
+                    engram_observe::log_debug!("[plan]   {i}: {}", engram_cypher::escape_for_log(&d));
                 }
             }
             return Some(Pattern { paths });
@@ -14568,6 +15452,53 @@ fn constant_only_items(proj: &Projection) -> bool {
         })
 }
 
+/// The parts of the shape [`constant_projection_over_count`] answers from
+/// the count alone, `MATCH … [OPTIONAL MATCH …]* RETURN <constants>`: the
+/// projection, the leading MATCH's pattern and WHERE, and the OPTIONAL MATCH
+/// clauses after it.
+type ConstantProjection<'q> = (&'q Projection, &'q Pattern, &'q Option<Expr>, &'q [Clause]);
+
+/// [`ConstantProjection`]'s parts of `q`, where it has that shape (ledger
+/// L-2195: read alike by the fold and by [`may_claim_pipeline`]).
+fn constant_projection_parts<'q>(graph: &Graph, q: &'q SingleQuery) -> Option<ConstantProjection<'q>> {
+    if !graph.const_projection_fold() {
+        return None;
+    }
+    // `MATCH … [OPTIONAL MATCH …]* RETURN <constants>`: one leading MATCH,
+    // any number of OPTIONAL MATCH clauses after it, then the projection.
+    // The OPTIONAL clauses ride along because the count-only pipeline's
+    // optional fold (operator D) emits exactly one row per outer row with
+    // weight `max(1, matches)` — the general path's row count to the row —
+    // and because the shape is what `lsqb` derives for q7: at SF3 its
+    // general-path enumeration materialises the HAS_TAG × LIKES fan-out
+    // past the 20M-row budget BEFORE `LIMIT 1` can stop it, so the probe
+    // errored where the count (through the fold) answered in 6 s.
+    let Some((Clause::Return { proj }, matches)) = q.clauses.split_last() else {
+        return None;
+    };
+    let Some((
+        Clause::Match {
+            optional: false,
+            pattern,
+            where_,
+        },
+        optionals,
+    )) = matches.split_first()
+    else {
+        return None;
+    };
+    if !optionals
+        .iter()
+        .all(|c| matches!(c, Clause::Match { optional: true, .. }))
+    {
+        return None;
+    }
+    if proj.star || proj.distinct || !proj.order.is_empty() || !constant_only_items(proj) {
+        return None;
+    }
+    Some((proj, pattern, where_, optionals))
+}
+
 /// Answer `MATCH <pattern> [WHERE] RETURN <literals/params> [SKIP s] [LIMIT k]`
 /// through the count fold: `n` = the pattern's match count, then the one
 /// constant row replayed `min(n − s, k)` times.
@@ -14612,41 +15543,9 @@ fn constant_projection_over_count(
     q: &SingleQuery,
     params: &BTreeMap<String, Value>,
 ) -> Result<Option<QueryResult>, RunError> {
-    if !graph.const_projection_fold() {
-        return Ok(None);
-    }
-    // `MATCH … [OPTIONAL MATCH …]* RETURN <constants>`: one leading MATCH,
-    // any number of OPTIONAL MATCH clauses after it, then the projection.
-    // The OPTIONAL clauses ride along because the count-only pipeline's
-    // optional fold (operator D) emits exactly one row per outer row with
-    // weight `max(1, matches)` — the general path's row count to the row —
-    // and because the shape is what `lsqb` derives for q7: at SF3 its
-    // general-path enumeration materialises the HAS_TAG × LIKES fan-out
-    // past the 20M-row budget BEFORE `LIMIT 1` can stop it, so the probe
-    // errored where the count (through the fold) answered in 6 s.
-    let Some((Clause::Return { proj }, matches)) = q.clauses.split_last() else {
+    let Some((proj, pattern, where_, optionals)) = constant_projection_parts(graph, q) else {
         return Ok(None);
     };
-    let Some((
-        Clause::Match {
-            optional: false,
-            pattern,
-            where_,
-        },
-        optionals,
-    )) = matches.split_first()
-    else {
-        return Ok(None);
-    };
-    if !optionals
-        .iter()
-        .all(|c| matches!(c, Clause::Match { optional: true, .. }))
-    {
-        return Ok(None);
-    }
-    if proj.star || proj.distinct || !proj.order.is_empty() || !constant_only_items(proj) {
-        return Ok(None);
-    }
     // SKIP/LIMIT must be integer constants/params — `eval_count` refuses
     // anything else, and a refusal here is the general path's refusal too.
     let skip = eval_count(graph, proj.skip.as_ref(), params, "SKIP")?.unwrap_or(0);
@@ -14713,9 +15612,9 @@ fn constant_projection_over_count(
     if let Some(k) = limit {
         r = r.min(k);
     }
-    // `budget_check` is the general path's own row budget; a replay that would
+    // `budget_admits` is the general path's own row budget; a replay that would
     // exceed it is declined so that path's refusal stands.
-    if budget_check(graph, r).is_err() {
+    if !crate::interp::budget_admits(graph, r) {
         return Ok(None);
     }
     counted!("pipeline.constant projection answered from the count");
@@ -14822,7 +15721,7 @@ fn recognise_multistage_join(sq: &SingleQuery) -> Option<MultiStageJoinPlan> {
     // DESUGAR the inline start anchor into a source-var equality `a.prop = val`
     // and AND it into the stage-1 WHERE, so the single split below carries BOTH
     // the anchor and any textual predicate (`person <> friend`). The seekable form
-    // is then picked out via `prop_eq_index` (interp's own detector) for the
+    // is then picked out via `prop_anchor` (interp's own detector) for the
     // index-anchored scan; the equality still runs as a filter (byte-identical).
     let anchor_eq: Option<Expr> = hc1.start_anchor.as_ref().map(|(prop, val)| {
         Expr::Bin(
@@ -14846,8 +15745,7 @@ fn recognise_multistage_join(sq: &SingleQuery) -> Option<MultiStageJoinPlan> {
     let s1_wheres = recognise_where_preds(combined_where.as_ref(), &hc1.vars)?;
     // The seekable source anchor for the scan seed, if the combined WHERE carries a
     // `a.prop = <var-free>` equality on the scan var (interp's `Seed::PropEq`).
-    let s1_anchor = prop_eq_index(combined_where.as_ref(), &hc1.a_var)
-        .map(|(prop, values)| PropAnchor { prop, values });
+    let s1_anchor = prop_anchor(combined_where.as_ref(), &hc1.a_var);
     // A stage-1 FRONTIER-BFS var-length hop (the IC5 shape) must be consumed
     // DISTINCT-only by the WITH breaker — the SAME `varlen_distinct_consumed` gate.
     if !varlen_distinct_consumed(&hc1.hops, wp) {
@@ -15305,8 +16203,7 @@ fn recognise_ic5(sq: &SingleQuery) -> Option<IC5Plan> {
         (None, w) => w,
     };
     let s1_wheres = recognise_where_preds(combined_where.as_ref(), &hc1.vars)?;
-    let s1_anchor = prop_eq_index(combined_where.as_ref(), &hc1.a_var)
-        .map(|(prop, values)| PropAnchor { prop, values });
+    let s1_anchor = prop_anchor(combined_where.as_ref(), &hc1.a_var);
     if !varlen_distinct_consumed(&hc1.hops, wp1) {
         return None;
     }
@@ -15481,6 +16378,17 @@ fn recognise_ic5(sq: &SingleQuery) -> Option<IC5Plan> {
     if !join_tail_order_safe(&tail) {
         return None;
     }
+    // THE ZERO-FILL GIVES EVERY FORUM A ROW WITHOUT A POST, one that has posts
+    // too (ledger L-2726). `count(post)` passes such a row over; a count of rows
+    // doesn't.
+    let counts_the_post = matches!(tail.site_args.as_slice(), [SiteArgPlan::Node(2)]);
+    if !counts_the_post || tail.sites.iter().any(|s| s.name != "count" || s.distinct) {
+        return None;
+    }
+    // And grouped by anything but the forum it is a group of its own.
+    if !matches!(tail.group_keys.as_slice(), [key] if matches!(key.kind, GroupKind::Node(1))) {
+        return None;
+    }
 
     Some(IC5Plan {
         s1_a_labels: hc1.a_labels,
@@ -15615,4 +16523,118 @@ fn run_ic5(
 
     // group-by-forum count(post) + ORDER BY postCount DESC, forum.id ASC LIMIT.
     run_aggregate_over_chunk(graph, &plan.tail, params, &combined, finish_ic5)
+}
+
+#[cfg(test)]
+mod kept_until_the_rows_tests {
+    //! What a pipeline aggregation's folds keep stays charged until its rows
+    //! are built (ledger L-2622b1): the statement's meter, read as the rows
+    //! are about to be built, holds the lists, folded serially and across an
+    //! executor whose morsels hand their charges over at the merge.
+
+    use super::*;
+    use engram_key::{Namespace, Realm};
+    use engram_store::Store;
+    use std::sync::Arc;
+
+    const HUBS: i64 = 12;
+    const PER_HUB: i64 = 2_000;
+    const VALUE: u64 = 72;
+    const Q: &str = "MATCH (a:Hub)-[:LINK]->(hub:Hub)-[:R]->(l:Leaf) RETURN hub.id AS h, collect(l.v) AS vs";
+    const PIPELINE: &str = "interp.pipeline aggregate native-key group-by";
+    const ON_THE_EXECUTOR: &str = "interp.pipeline group fold ran on the executor";
+
+    /// Four wide, its morsels run in order on the calling thread.
+    #[derive(Debug)]
+    struct InOrder;
+
+    impl crate::ScopedExec for InOrder {
+        fn width(&self) -> usize {
+            4
+        }
+
+        fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+            (0..n).for_each(f);
+        }
+    }
+
+    fn ddl(g: &Graph, q: &str) {
+        let s = engram_cypher::parse_any(q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));
+        crate::run_stmt(g, &s, BTreeMap::new()).unwrap_or_else(|e| panic!("`{q}`: {e:?}"));
+    }
+
+    fn world() -> Graph {
+        let g = Graph::new(Store::new(), Realm(2_625), Namespace(1));
+        ddl(&g, &format!("UNWIND range(0, {}) AS h CREATE (:Hub {{id: h}})", HUBS - 1));
+        ddl(&g, &format!("MATCH (a:Hub), (b:Hub) WHERE b.id = (a.id + 1) % {HUBS} CREATE (a)-[:LINK]->(b)"));
+        ddl(
+            &g,
+            &format!("MATCH (hub:Hub) UNWIND range(0, {}) AS k CREATE (hub)-[:R]->(:Leaf {{v: hub.id * {PER_HUB} + k}})", PER_HUB - 1),
+        );
+        g.set_columnar_scans(true);
+        g
+    }
+
+    /// One run of the aggregation: what its meter held as its rows were about
+    /// to be built, and its trace counters.
+    struct Folded {
+        held: u64,
+        counters: BTreeMap<String, u64>,
+    }
+
+    fn folded(g: &Graph) -> Folded {
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let at = std::rc::Rc::clone(&seen);
+        AFTER_FOLD.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || at.set(crate::stmt_memory::current().map_or(0, |m| m.held()))));
+        });
+        let q = engram_cypher::parse_any(Q).expect("parse");
+        // Metered: with no ceiling set a statement is given no meter of its own.
+        let meter = crate::stmt_memory::test_meter(9_201);
+        let (rows, t) = engram_observe::with_trace(|| {
+            crate::stmt_memory::with_meter(Some(meter), || crate::run_stmt(g, &q, BTreeMap::new()).map(|r| r.rows.len()))
+        });
+        AFTER_FOLD.with(|h| *h.borrow_mut() = None);
+        assert_eq!(rows.expect("answered"), HUBS as usize, "the fixture: a row a hub");
+        Folded { held: seen.get(), counters: t.counters().clone() }
+    }
+
+    fn ran(f: &Folded, counter: &str) -> bool {
+        f.counters.get(counter).copied().unwrap_or(0) > 0
+    }
+
+    /// A SERIAL FOLD'S KEPT LISTS STAY CHARGED UNTIL ITS ROWS ARE BUILT.
+    #[test]
+    fn a_serial_folds_kept_lists_stay_charged_until_its_rows_are_built() {
+        let g = world();
+        g.set_parallel_group_fold(false);
+        let f = folded(&g);
+        assert!(ran(&f, PIPELINE), "the fixture: the pipeline aggregate did not run: {:?}", f.counters);
+        let kept = (HUBS * PER_HUB) as u64 * VALUE;
+        // Less the values one fold had not told yet: under 1,024 of them.
+        assert!(
+            f.held + 1_024 * VALUE >= kept,
+            "a serial fold's kept lists were not charged as its rows were about to be built: {} of {kept} bytes",
+            f.held
+        );
+    }
+
+    /// A PARALLEL FOLD'S KEPT LISTS STAY CHARGED UNTIL ITS ROWS ARE BUILT:
+    /// four morsels, their charges handed over at the merge.
+    #[test]
+    fn a_parallel_folds_kept_lists_stay_charged_until_its_rows_are_built() {
+        let g = world();
+        g.set_exec(Some(Arc::new(InOrder)));
+        g.set_parallel_group_fold(true);
+        g.set_parallel_min_rows(1);
+        let f = folded(&g);
+        assert!(ran(&f, ON_THE_EXECUTOR), "the fixture: the group fold did not run on the executor: {:?}", f.counters);
+        let kept = (HUBS * PER_HUB) as u64 * VALUE;
+        // Less the values each of its four morsels had not told yet: under 1,024 of them.
+        assert!(
+            f.held + 4 * 1_024 * VALUE >= kept,
+            "a parallel fold's kept lists were not charged as its rows were about to be built: {} of {kept} bytes",
+            f.held
+        );
+    }
 }

@@ -1,0 +1,25 @@
+[package]
+name = "engram-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The audit chain: typed records, sealed payloads, pseudonymised subjects, retention, legal hold and truncation-evident beacons."
+
+# A record shape plus a chain discipline, not a sink: no clock (times are
+# arguments), no thread, no network. It must NOT depend on `engram-cypher`,
+# `engram-graph` or `engram-bolt` — a `Value` must not be encodable into a
+# record — and `cargo xtask hygiene` holds it to that.
+[dependencies]
+engram-key.workspace = true
+engram-log.workspace = true
+engram-observe.workspace = true
+engram-crypto.workspace = true
+# HMAC-SHA256 for the subject lookup handles; already on the c-deps allow-list.
+ring = "0.17"
+
+[dev-dependencies]
+engram-crypto = { workspace = true, features = ["deterministic-keys"] }
+
+[lints]
+workspace = true

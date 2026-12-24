@@ -6,9 +6,9 @@
 //! record; a bound start with no inline map is the row's own value; an
 //! anonymous hop walks adjacency keys alone.
 //!
-//! The production KMProject dashboard listing (`MATCH (p:KMProject) WHERE
-//! true OPTIONAL MATCH (:User {userId: $u})-[mm:MEMBER_OF]->(p) OPTIONAL
-//! MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WITH p, mm,
+//! The production Aster dashboard listing (`MATCH (p:Aster) WHERE
+//! true OPTIONAL MATCH (:User {userId: $u})-[mm:FLOWS_INTO]->(p) OPTIONAL
+//! MATCH (w:Anvil)-[:FORAGES_IN]->(p) WITH p, mm,
 //! max(w.updatedAt) AS lastItemAt RETURN properties(p), … 8 COUNT {} … 2
 //! comprehensions`) materialised 34,869 nodes and 16,780 relationships IN
 //! FULL per statement on the mirror — 1.1 s against Neo4j's 24 ms.
@@ -87,7 +87,7 @@ fn corpus() -> Graph {
             if k == 3 {
                 m.insert("state".to_string(), Value::Str("inactive".to_string()));
             }
-            g.create_rel(*u, "MEMBER_OF", p, &m).expect("member");
+            g.create_rel(*u, "FLOWS_INTO", p, &m).expect("member");
         }
     }
     for i in 0..4000i64 {
@@ -111,7 +111,7 @@ fn corpus() -> Graph {
         );
         m.insert("payload".to_string(), Value::Str("x".repeat(400)));
         let w = g.create_node(&["Item".into()], &m).expect("item");
-        g.create_rel(w, "BELONGS_TO", projs[(i % 20) as usize], &BTreeMap::new())
+        g.create_rel(w, "LEANS_ON", projs[(i % 20) as usize], &BTreeMap::new())
             .expect("belongs");
     }
     g
@@ -124,14 +124,14 @@ fn corpus() -> Graph {
 fn the_dashboard_listing_reads_one_property_per_item_not_the_record() {
     let g = corpus();
     let src = "MATCH (p:Proj) WHERE true \
-        OPTIONAL MATCH (:User {userId: $u})-[mm:MEMBER_OF]->(p) \
-        OPTIONAL MATCH (w:Item)-[:BELONGS_TO]->(p) \
+        OPTIONAL MATCH (:User {userId: $u})-[mm:FLOWS_INTO]->(p) \
+        OPTIONAL MATCH (w:Item)-[:LEANS_ON]->(p) \
         WITH p, mm, max(w.updatedAt) AS lastItemAt \
         RETURN p.id AS id, coalesce(mm.role, 'none') AS myRole, lastItemAt, \
-               COUNT { (:Item)-[:BELONGS_TO]->(p) } AS itemCount, \
-               COUNT { (wi:Item)-[:BELONGS_TO]->(p) WHERE NOT wi.status IN ['done'] } AS openCount, \
-               COUNT { (:User)-[am:MEMBER_OF]->(p) WHERE coalesce(am.state, 'active') = 'active' } AS memberCount, \
-               [ (iw:Item)-[:BELONGS_TO]->(p) WHERE iw.completedAt >= $windowStart | iw.itemId ][..2] AS recent \
+               COUNT { (:Item)-[:LEANS_ON]->(p) } AS itemCount, \
+               COUNT { (wi:Item)-[:LEANS_ON]->(p) WHERE NOT wi.status IN ['done'] } AS openCount, \
+               COUNT { (:User)-[am:FLOWS_INTO]->(p) WHERE coalesce(am.state, 'active') = 'active' } AS memberCount, \
+               [ (iw:Item)-[:LEANS_ON]->(p) WHERE iw.completedAt >= $windowStart | iw.itemId ][..2] AS recent \
         ORDER BY id";
     let (got, c) = traced(&g, src);
     assert_eq!(got.len(), 20);
@@ -195,7 +195,7 @@ fn the_dashboard_listing_reads_one_property_per_item_not_the_record() {
         count_of(&c, FULL) <= 3 * 20,
         "no fat item record read in full (the 20 projects a few times at most): {c:?}"
     );
-    // Fix 70: the label-only `COUNT { (:Item)-[:BELONGS_TO]->(p) }` bodies
+    // Fix 70: the label-only `COUNT { (:Item)-[:LEANS_ON]->(p) }` bodies
     // are answered from adjacency and membership alone, column-at-a-time
     // (4,000 of the 16,000 ends never bound at all). Fix 79: the
     // `openCount` body reads `status`, a column nothing had cached — it is
@@ -225,7 +225,7 @@ fn the_dashboard_listing_reads_one_property_per_item_not_the_record() {
     );
     assert!(
         count_of(&c, FULL_RELS) <= 60,
-        "only the named MEMBER_OF edges (their props are read), never the 4,000 anonymous BELONGS_TO: {c:?}"
+        "only the named FLOWS_INTO edges (their props are read), never the 4,000 anonymous LEANS_ON: {c:?}"
     );
 }
 
@@ -237,7 +237,7 @@ fn a_bare_use_still_comes_in_full() {
     let g = corpus();
     let full = rows(
         &g,
-        "MATCH (p:Proj {id: 'proj-07'}) OPTIONAL MATCH (w:Item)-[:BELONGS_TO]->(p) WITH w ORDER BY w.itemId LIMIT 2 RETURN properties(w) AS w",
+        "MATCH (p:Proj {id: 'proj-07'}) OPTIONAL MATCH (w:Item)-[:LEANS_ON]->(p) WITH w ORDER BY w.itemId LIMIT 2 RETURN properties(w) AS w",
     );
     assert_eq!(full.len(), 2);
     let Value::Map(m) = &full[0][0] else {
@@ -256,7 +256,7 @@ fn a_bare_use_still_comes_in_full() {
     // A property read after a bare carry: full, and correct.
     let got = rows(
         &g,
-        "MATCH (p:Proj {id: 'proj-07'}) OPTIONAL MATCH (w:Item)-[:BELONGS_TO]->(p) WITH p, w ORDER BY w.itemId LIMIT 3 RETURN w.itemId AS id, w.status AS s, size(w.payload) AS n",
+        "MATCH (p:Proj {id: 'proj-07'}) OPTIONAL MATCH (w:Item)-[:LEANS_ON]->(p) WITH p, w ORDER BY w.itemId LIMIT 3 RETURN w.itemId AS id, w.status AS s, size(w.payload) AS n",
     );
     assert_eq!(got.len(), 3);
     assert_eq!(
@@ -282,7 +282,7 @@ fn a_bare_use_still_comes_in_full() {
 #[test]
 fn a_property_read_two_clauses_later_is_in_the_demand() {
     let g = corpus();
-    let src = "MATCH (p:Proj {id: 'proj-07'}) OPTIONAL MATCH (w:Item)-[:BELONGS_TO]->(p) WITH p, w WHERE w.status = 'open' WITH p, w ORDER BY w.itemId WITH p, collect(w) AS ws RETURN p.id AS id, size(ws) AS n, [x IN ws | x.updatedAt][0] AS firstAt";
+    let src = "MATCH (p:Proj {id: 'proj-07'}) OPTIONAL MATCH (w:Item)-[:LEANS_ON]->(p) WITH p, w WHERE w.status = 'open' WITH p, w ORDER BY w.itemId WITH p, collect(w) AS ws RETURN p.id AS id, size(ws) AS n, [x IN ws | x.updatedAt][0] AS firstAt";
     let got = rows(&g, src);
     assert_eq!(got.len(), 1);
     assert_eq!(got[0][0], Value::Str("proj-07".into()));
@@ -294,7 +294,7 @@ fn a_property_read_two_clauses_later_is_in_the_demand() {
         "item-0007's updatedAt"
     );
     // A pattern reusing `w` later is an identity use; the far end's map keys are read.
-    let src2 = "MATCH (p:Proj {id: 'proj-07'}) OPTIONAL MATCH (w:Item)-[:BELONGS_TO]->(p) WITH w ORDER BY w.itemId LIMIT 1 MATCH (w)-[:BELONGS_TO]->(q:Proj {color: 'blue'}) RETURN q.id AS q, w.itemId AS w";
+    let src2 = "MATCH (p:Proj {id: 'proj-07'}) OPTIONAL MATCH (w:Item)-[:LEANS_ON]->(p) WITH w ORDER BY w.itemId LIMIT 1 MATCH (w)-[:LEANS_ON]->(q:Proj {color: 'blue'}) RETURN q.id AS q, w.itemId AS w";
     assert_eq!(
         rows(&g, src2),
         vec![vec![

@@ -1,10 +1,10 @@
 #![allow(non_snake_case)]
-//! Fix 35 (v110): a MULTI-LABEL node source (`(r:Repo:ManagedRepo)`) reads
+//! Fix 35 (v110): a MULTI-LABEL node source (`(r:Cinder:Elm)`) reads
 //! its property columns through its SMALLEST label's property-column cache
 //! entry, restricted to the intersection, and a whole walk KEEPS what it
 //! gathered when the intersection is that label whole. Before this the
 //! cache was consulted only for a single-label source: the two-label
-//! ManagedRepo listing re-gathered its 143 records on every statement
+//! Elm listing re-gathered its 143 records on every statement
 //! (`store.gets` 143 per run, 1.8 ms against Neo4j's 1.7) while the
 //! one-label spelling of the same list was served from the cache.
 //!
@@ -59,8 +59,8 @@ fn reads(c: &BTreeMap<String, u64>) -> u64 {
     GATHER_OR_WALK.iter().map(|k| count_of(c, k)).sum()
 }
 
-/// 240 `:Repo:ManagedRepo` (every ManagedRepo is a Repo) beside 80 plain
-/// `:Repo`, each followed by a `:Filler` so the labels interleave; and a
+/// 240 `:Cinder:Elm` (every Elm is a Repo) beside 80 plain
+/// `:Cinder`, each followed by a `:Filler` so the labels interleave; and a
 /// STRICT-SUBSET pair — 50 `:Tagged` of which 30 are also `:Thing`, beside
 /// 200 `:Thing` — where the smallest label is NOT the intersection.
 fn corpus() -> Graph {
@@ -88,7 +88,7 @@ fn corpus() -> Graph {
         );
         if i % 3 != 0 {
             m.insert(
-                "autonomyLevel".to_string(),
+                "chestnutTone".to_string(),
                 Value::Str(if i % 6 == 1 {
                     "unmanaged".into()
                 } else {
@@ -97,9 +97,9 @@ fn corpus() -> Graph {
             );
         }
         let labels: Vec<String> = if i % 4 == 3 {
-            vec!["Repo".into()]
+            vec!["Cinder".into()]
         } else {
-            vec!["Repo".into(), "ManagedRepo".into()]
+            vec!["Cinder".into(), "Elm".into()]
         };
         g.create_node(&labels, &m).expect("repo");
         filler(&g, i);
@@ -124,10 +124,10 @@ fn corpus() -> Graph {
 fn a_two_label_projection_reads_through_its_smallest_label_and_is_served_next() {
     let g = corpus();
     for src in [
-        "MATCH (r:Repo:ManagedRepo) RETURN r.repoId AS id ORDER BY id",
-        "MATCH (r:Repo:ManagedRepo) WHERE r.provider = 'lore' RETURN count(r) AS n",
-        "MATCH (r:Repo:ManagedRepo) WHERE r.autonomyLevel IS NOT NULL RETURN count(r) AS n",
-        "MATCH (r:Repo:ManagedRepo) WHERE r.provider = 'lore' AND coalesce(r.autonomyLevel, 'unmanaged') <> 'unmanaged' \
+        "MATCH (r:Cinder:Elm) RETURN r.repoId AS id ORDER BY id",
+        "MATCH (r:Cinder:Elm) WHERE r.provider = 'lore' RETURN count(r) AS n",
+        "MATCH (r:Cinder:Elm) WHERE r.chestnutTone IS NOT NULL RETURN count(r) AS n",
+        "MATCH (r:Cinder:Elm) WHERE r.provider = 'lore' AND coalesce(r.chestnutTone, 'unmanaged') <> 'unmanaged' \
          RETURN properties(r) AS r ORDER BY r.orgId, r.fullName LIMIT toInteger($limit)",
     ] {
         let g2 = corpus();
@@ -154,10 +154,10 @@ fn a_two_label_projection_reads_through_its_smallest_label_and_is_served_next() 
 #[test]
 fn the_one_label_and_two_label_spellings_share_the_cache() {
     let g = corpus();
-    let one = "MATCH (r:ManagedRepo) RETURN r.repoId AS id ORDER BY id";
-    let two = "MATCH (r:Repo:ManagedRepo) RETURN r.repoId AS id ORDER BY id";
+    let one = "MATCH (r:Elm) RETURN r.repoId AS id ORDER BY id";
+    let two = "MATCH (r:Cinder:Elm) RETURN r.repoId AS id ORDER BY id";
     let want = general(&g, one);
-    assert_eq!(general(&g, two), want, "every ManagedRepo is a Repo");
+    assert_eq!(general(&g, two), want, "every Elm is a Repo");
     let (r1, c1) = traced(&g, one);
     assert_eq!(r1, want);
     assert!(count_of(&c1, KEPT) > 0, "{c1:?}");
@@ -230,14 +230,14 @@ fn a_strict_subset_intersection_reads_through_but_is_not_kept_as_the_label() {
 #[test]
 fn a_commit_retires_the_two_label_keep() {
     let src =
-        "MATCH (r:Repo:ManagedRepo) WHERE r.provider = 'lore' RETURN r.repoId AS id ORDER BY id";
+        "MATCH (r:Cinder:Elm) WHERE r.provider = 'lore' RETURN r.repoId AS id ORDER BY id";
     let g = corpus();
     let (before, c1) = traced(&g, src);
     assert!(count_of(&c1, THROUGH_SMALLEST) > 0, "{c1:?}");
     let mut m = BTreeMap::new();
     m.insert("repoId".to_string(), Value::Str("repo-9999".to_string()));
     m.insert("provider".to_string(), Value::Str("lore".to_string()));
-    g.create_node(&["Repo".into(), "ManagedRepo".into()], &m)
+    g.create_node(&["Cinder".into(), "Elm".into()], &m)
         .expect("new repo");
     let want = general(&g, src);
     assert_eq!(want.len(), before.len() + 1);

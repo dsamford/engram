@@ -1,0 +1,221 @@
+# A gathering of columns its statement would be refused for gives up
+# instead, under a gate of GraphLayer's (ledger L-2636).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2636-the-aggregate-walk-is-not-held-to-its-room"
+gate = "D3"
+what = "the aggregate walk is not held to its statement's room before it begins: a column past the room is read whole until the backstop gives it up, every run reading to the share and throwing it away"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                let past_room = walk_past_room(graph, &plan.source, &plan.reads, m.len());
+'''
+new = '''
+                let past_room: Option<(u64, u64)> = None;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_wide_column_past_its_room_is_walked_in_the_batches_its_room_holds"
+expect = "was not walked in the batches its room holds"
+
+[[canary]]
+name = "d3-l2636-the-aggregate-walk-has-no-backstop"
+gate = "D3"
+what = "the aggregate walk the estimate let through reads whole without giving up at its share, so a sample that misled the estimate, or a room that shrank as it read, ends in the statement's refusal"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            let batchable = matches!(plan.source, Source::Nodes { .. })
+                && graph.columnar_agg_batch_enabled()
+                && crate::stmt_memory::gives_up_for_its_room();
+'''
+new = '''
+            let batchable = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_sample_narrow_where_the_rest_is_wide_ends_in_the_backstops_batches_never_in_a_refusal"
+expect = "a wrong sample ended in a refusal"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_room_that_shrinks_as_the_column_is_gathered_ends_in_batches_never_in_a_refusal"
+expect = "a room that shrank as the column was read ended in a refusal"
+
+[[canary]]
+name = "d3-l2636-a-batch-past-its-room-is-not-halved"
+gate = "D3"
+what = "a batch of the aggregate walk is read without giving up at its share, so a batch sized by a sample that misled it, or past a room that shrank, ends in the statement's refusal instead of being halved"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                    let loaded = if end - at > 1 && crate::stmt_memory::gives_up_for_its_room() {
+'''
+new = '''
+                    let loaded = if false {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_batch_past_its_room_among_wide_texts_lying_together_is_halved_never_refused"
+expect = "a batch past its room was refused"
+
+[[canary]]
+name = "d3-l2636-a-road-has-no-backstop"
+gate = "D3"
+what = "a walk on the roads that leave a gathering to the general path reads without giving up at its share, so a statement whose general path would answer is refused for the walk's gathering"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+    let (walked, given_up) =
+        crate::stmt_memory::give_up_at_share(|| load_walk_budgeted(graph, source, reads, over, budget_rows, params));
+'''
+new = '''
+    let (walked, given_up) = (load_walk_budgeted(graph, source, reads, over, budget_rows, params), None::<u64>);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_projections_predicate_past_its_share_is_left_to_the_general_road"
+expect = "a projection's predicate past its share was refused"
+
+[[canary]]
+name = "d3-l2636-a-gathering-gives-up-inside-a-read-that-gives-up"
+gate = "D3"
+what = "a gathering gives up for its room inside a read that gives up at its share already, so the gathering's give-up takes the statement to the general path where that read's road was the statement's"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+    giving_up().is_none() && gathering_room().is_some()
+'''
+new = '''
+    gathering_room().is_some()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_gathering_gives_up_for_its_room_only_where_no_read_around_it_does"
+expect = "a gathering inside a read that gives up at its share gives up itself"
+
+[[canary]]
+name = "d3-l2636-an-aggregate-walk-batched-for-its-room-is-not-counted"
+gate = "D3"
+what = "an aggregate walk taken in batches for its room is not counted, so the server never shows how often a statement was walked in batches"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                        crate::stmt_memory::AGGREGATE_WALKS_BATCHED_FOR_ROOM
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+'''
+new = '''
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_wide_column_past_its_room_is_walked_in_the_batches_its_room_holds"
+expect = "the walk batched for its room was not counted"
+
+[[canary]]
+name = "d3-l2636-a-gathering-given-up-is-not-counted"
+gate = "D3"
+what = "a gathering given up at its share is not counted, so the server never shows how often a statement went on in batches or on the general path where it would have been refused"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+    if let Some(n) = GATHERINGS_GIVEN_UP_AT_SHARE.get(road) {
+        n.fetch_add(1, Relaxed);
+    }
+'''
+new = '''
+    let _ = road;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_projections_predicate_past_its_share_is_left_to_the_general_road"
+expect = "a projection's predicate past its share did not give up there"
+
+[[canary]]
+name = "d3-l2636-a-refused-gather-is-not-counted"
+gate = "D3"
+what = "a column gather refused with its statement is not counted, so the server never shows a refusal for a gathering that still happens"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+    if matches!(e, RunError::StatementMemory { .. }) && giving_up().is_none() {
+        COLUMN_GATHERS_REFUSED.fetch_add(1, Relaxed);
+    }
+'''
+new = '''
+    let _ = e;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_gather_still_refused_with_its_statement_is_counted"
+expect = "a refused gather was not counted"
+
+[[canary]]
+name = "d3-l2636-a-pipelines-wrapped-refusal-is-not-its-give-up"
+gate = "D3"
+what = "a read's give-up reads its error as its road handed it on, so a give-up a road hands on wrapped as the graph's or an expression's error, as the pipeline's column read does, is not taken for one, and goes on up as the statement's refusal"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        Err(e) => match e.lifted() {
+'''
+new = '''
+        Err(e) => match e {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_give_up_its_road_wrapped_is_taken_for_one"
+expect = "was not taken for one"
+
+[[canary]]
+name = "d3-l2636-a-note-declines-a-gathering-that-fits"
+gate = "D3"
+what = "a statement's note declines every later gathering of the same columns, whatever its members, so a smaller read that would fit is sent to its per-member road for nothing"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+            && u128::from(n.reached) * members as u128 / (n.members.max(1) as u128) >= u128::from(room)
+'''
+new = '''
+            && u128::from(n.reached) * members as u128 / (n.members.max(1) as u128) >= u128::from(room).min(0)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_gathering_noted_as_given_up_declines_one_as_large_and_not_one_that_fits"
+expect = "declined a gathering that fits"
+
+[[canary]]
+name = "d3-l2636-the-estimate-ignores-its-measure"
+gate = "D3"
+what = "a column's estimate ignores what a walk in batches measured of it, so a column its room holds that its sample put past the room is walked in batches on every run, keeping nothing, and never served from the cache; and a measure a write outgrew is never measured again"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if let Some(held) = self.prop_member_bytes_held(label, prop) {
+'''
+new = '''
+        if let Some(held) = self.prop_member_bytes_held(label, prop).filter(|_| false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_column_its_room_holds_that_its_sample_put_past_it_is_kept_on_its_next_run"
+expect = "again by the sample's estimate, and is never kept"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_measure_a_write_outgrew_ends_in_batches_never_in_a_refusal_and_is_measured_again"
+expect = "the measure did not let the next run walk whole"

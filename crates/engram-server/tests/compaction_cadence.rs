@@ -34,7 +34,7 @@
 //! # What this file does NOT establish
 //!
 //! Whether the floor is *needed* on a real corpus. That is a 30-minute paged
-//! SF1 soak on the bench pod, and no number in this programme has been taken
+//! SF1 soak on the benchmark machine, and no number in this programme has been taken
 //! from the pod yet. This file makes the rule's inputs measurable and proves
 //! the mechanism works; the decision itself is a pod measurement and is
 //! recorded as outstanding rather than assumed either way.
@@ -43,15 +43,25 @@
 
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use engram_bolt::client::Client;
 use engram_graph::Graph;
 use engram_key::{Namespace, Realm};
 use engram_server::ServerConfig;
+use engram_server::config::SecurityConfig;
 use engram_server::counters::{PAGED_COMPACTIONS, PAGED_COMPACTIONS_BY_CADENCE};
+use engram_server::host::{Host, HostOptions, ServerHandle};
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
+
+/// Authentication off and the harness's TLS: every server here is configured
+/// as a deployment's is.
+fn security() -> Option<Arc<SecurityConfig>> {
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
+    Some(Arc::new(sec))
+}
 
 /// The counters are process-wide, so the arms must not run concurrently.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -67,15 +77,56 @@ fn scratch(tag: &str) -> PathBuf {
     p
 }
 
+/// A server an arm started, stopped when it is dropped: the arm's window ends
+/// with it. The counters are the process's, so a server left running after
+/// its arm counted what it went on doing in every window after it — with its
+/// directory removed under it, a compaction every tick (ledger L-1624).
+struct Served {
+    host: Host,
+    handle: ServerHandle,
+    port: u16,
+}
+
+impl Served {
+    fn start(store: Store, cfg: ServerConfig) -> Served {
+        let host = Host::start(
+            move || (store, Realm(1), Namespace(1)),
+            cfg,
+            HostOptions {
+                stop_poll: Duration::from_millis(25),
+                ..HostOptions::default()
+            },
+        )
+        .expect("the server boots");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = host.serve(listener).expect("serve");
+        Served { host, handle, port }
+    }
+
+    fn connect(&self) -> Client {
+        engram_test_tls::connect(format!("127.0.0.1:{}", self.port)).expect("connect")
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.handle.shutdown(Duration::from_secs(10));
+        let report = self.host.shutdown(Duration::from_secs(10));
+        if !std::thread::panicking() {
+            assert!(report.still_running.is_empty(), "an arm's server did not stop: {report:?}");
+        }
+    }
+}
+
 /// A PAGED server — the mode the cadence governs. A resident store compacts on
 /// its own schedule and is not what §5.2 emits from.
-fn serve_paged(dir: &std::path::Path, interval: Option<Duration>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+fn serve_paged(dir: &std::path::Path, interval: Option<Duration>) -> Served {
     let paged = dir.join("paged");
     std::fs::create_dir_all(&paged).expect("paged dir");
     let cache = engram_store::paged::BlockCache::new(8 << 20);
     let cfg = ServerConfig {
+        security: security(),
         workers: 1,
         // Seal often, so segments accumulate and there is something to merge.
         seal_after_versions: 64,
@@ -91,26 +142,37 @@ fn serve_paged(dir: &std::path::Path, interval: Option<Duration>) -> u16 {
         paged_spill_cache: Some(cache),
         ..ServerConfig::default()
     };
-    std::thread::spawn(move || {
-        let _ = engram_server::run_server_with_config(
-            listener,
-            move || (Store::new(), Realm(1), Namespace(1)),
-            cfg,
-        );
-    });
-    for _ in 0..200 {
-        std::thread::sleep(Duration::from_millis(20));
-        if Client::connect(format!("127.0.0.1:{port}")).is_ok() {
-            return port;
-        }
-    }
-    panic!("server never came up");
+    Served::start(Store::new(), cfg)
 }
 
 fn write_some(c: &mut Client, n: u64) {
     for i in 0..n {
         c.run(&format!("CREATE (:C {{k: {i}}})")).expect("create");
     }
+}
+
+/// An arm's server is stopped when its arm ends, so nothing it does is
+/// counted in the next arm's window. The counters are the process's, and a
+/// server left running after its arm — its directory removed under it —
+/// went on compacting into the windows of the arms after it: under a loaded
+/// host 26 compactions were counted where none were expected, and 17
+/// (ledger L-1624).
+#[test]
+fn an_arms_server_compacts_nothing_once_its_arm_has_ended() {
+    let _serial = serial();
+    let dir = scratch("ended");
+    {
+        // Ended the moment its last write is answered, as a loaded host's
+        // arm ends with its server's maintenance still behind.
+        let server = serve_paged(&dir, Some(Duration::from_millis(1)));
+        let mut c = server.connect();
+        write_some(&mut c, 400);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let ended = PAGED_COMPACTIONS.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = PAGED_COMPACTIONS.load(Ordering::Relaxed) - ended;
+    assert_eq!(after, 0, "{after} compaction(s) were counted after the arm whose server made them had ended");
 }
 
 /// THE MECHANISM AND ITS CONTROL, as a pair.
@@ -122,16 +184,13 @@ fn write_some(c: &mut Client, n: u64) {
 #[test]
 fn the_cadence_floor_compacts_a_store_neither_volume_trigger_asks_about() {
     let _serial = serial();
-    // Earlier tests' servers are never stopped; let a leaked multi-segment store
-    // finish its one remaining floor compaction before this window opens.
-    std::thread::sleep(Duration::from_millis(1500));
 
     // ── The arm WITHOUT a floor: no trigger can fire, so nothing compacts.
     let dir_off = scratch("off");
     let before_off = PAGED_COMPACTIONS.load(Ordering::Relaxed);
     {
-        let port = serve_paged(&dir_off, None);
-        let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+        let server = serve_paged(&dir_off, None);
+        let mut c = server.connect();
         write_some(&mut c, 400);
         std::thread::sleep(Duration::from_millis(600));
     }
@@ -149,8 +208,8 @@ fn the_cadence_floor_compacts_a_store_neither_volume_trigger_asks_about() {
     let before_on = PAGED_COMPACTIONS.load(Ordering::Relaxed);
     let before_cad = PAGED_COMPACTIONS_BY_CADENCE.load(Ordering::Relaxed);
     {
-        let port = serve_paged(&dir_on, Some(Duration::from_millis(1)));
-        let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+        let server = serve_paged(&dir_on, Some(Duration::from_millis(1)));
+        let mut c = server.connect();
         write_some(&mut c, 400);
         std::thread::sleep(Duration::from_millis(600));
     }
@@ -185,16 +244,11 @@ fn the_cadence_floor_compacts_a_store_neither_volume_trigger_asks_about() {
 fn the_floor_does_not_rewrite_an_already_compacted_store() {
     let _serial = serial();
     let dir = scratch("single");
-    // The servers of earlier tests are never stopped, and since the floor also
-    // reaches a store that STOPPED writing, a leaked multi-segment store can
-    // compact once more in the background. Let those settle (each ends at one
-    // segment and then never fires again) before this window opens.
-    std::thread::sleep(Duration::from_millis(1500));
     let before = PAGED_COMPACTIONS.load(Ordering::Relaxed);
     {
         // No writes at all: nothing is ever sealed, so the sealed set stays
         // at or below one segment however long the floor waits.
-        let _port = serve_paged(&dir, Some(Duration::from_millis(1)));
+        let _server = serve_paged(&dir, Some(Duration::from_millis(1)));
         std::thread::sleep(Duration::from_millis(500));
     }
     let n = PAGED_COMPACTIONS.load(Ordering::Relaxed) - before;
@@ -219,7 +273,6 @@ fn the_floor_does_not_rewrite_an_already_compacted_store() {
 #[test]
 fn the_floor_reaches_a_store_that_never_writes() {
     let _serial = serial();
-    std::thread::sleep(Duration::from_millis(1500));
 
     // A multi-segment paged directory, made directly: rows, several seals,
     // spilled to disk, the resident store dropped.
@@ -250,7 +303,7 @@ fn the_floor_reaches_a_store_that_never_writes() {
         n
     }
 
-    fn serve_readonly(dir: &std::path::Path, interval: Option<Duration>) -> u16 {
+    fn serve_readonly(dir: &std::path::Path, interval: Option<Duration>) -> Served {
         let paged = dir.join("paged");
         let (store, cache) = Store::open_paged_dir(&paged, 8 << 20).expect("open paged dir");
         assert!(
@@ -258,9 +311,8 @@ fn the_floor_reaches_a_store_that_never_writes() {
             "reopened with {} segment(s)",
             store.segment_count()
         );
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
         let cfg = ServerConfig {
+            security: security(),
             workers: 1,
             seal_after_versions: 64,
             compact_after_segments: usize::MAX,
@@ -271,41 +323,35 @@ fn the_floor_reaches_a_store_that_never_writes() {
             paged_spill_cache: Some(cache),
             ..ServerConfig::default()
         };
-        std::thread::spawn(move || {
-            let _ = engram_server::run_server_with_config(
-                listener,
-                move || (store, Realm(1), Namespace(1)),
-                cfg,
-            );
-        });
-        for _ in 0..200 {
-            std::thread::sleep(Duration::from_millis(20));
-            if Client::connect(format!("127.0.0.1:{port}")).is_ok() {
-                return port;
-            }
-        }
-        panic!("server never came up");
+        Served::start(store, cfg)
     }
 
     // Control: no floor, no writes -> nothing may compact.
     let dir_off = scratch("ro-off");
     prepare(&dir_off);
     let before_off = PAGED_COMPACTIONS.load(Ordering::Relaxed);
-    let _p = serve_readonly(&dir_off, None);
+    let server = serve_readonly(&dir_off, None);
     std::thread::sleep(Duration::from_millis(800));
+    drop(server);
     let off = PAGED_COMPACTIONS.load(Ordering::Relaxed) - before_off;
     assert_eq!(
         off, 0,
         "a read-only multi-segment store with no floor must not compact ({off})"
     );
 
-    // The floor: the same store, only ever read, compacts on an idle tick.
+    // The floor: the same store, only ever read, compacts on an idle tick —
+    // waited for, not given a fixed window, so a loaded host's late tick is
+    // not read as the floor never firing.
     let dir_on = scratch("ro-on");
     prepare(&dir_on);
     let before_on = PAGED_COMPACTIONS.load(Ordering::Relaxed);
     let before_cad = PAGED_COMPACTIONS_BY_CADENCE.load(Ordering::Relaxed);
-    let _p = serve_readonly(&dir_on, Some(Duration::from_millis(100)));
-    std::thread::sleep(Duration::from_millis(1200));
+    let server = serve_readonly(&dir_on, Some(Duration::from_millis(100)));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while PAGED_COMPACTIONS.load(Ordering::Relaxed) == before_on && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
     let on = PAGED_COMPACTIONS.load(Ordering::Relaxed) - before_on;
     let by_cadence = PAGED_COMPACTIONS_BY_CADENCE.load(Ordering::Relaxed) - before_cad;
     eprintln!(
@@ -321,4 +367,330 @@ fn the_floor_reaches_a_store_that_never_writes() {
     );
     let _ = std::fs::remove_dir_all(&dir_off);
     let _ = std::fs::remove_dir_all(&dir_on);
+}
+
+/// A RESTART COUNTS THE CADENCE FROM THE STORE'S LAST COMPACTION (batch 3p,
+/// D1).
+///
+/// The floor's last compaction was this process's alone, `None` at every
+/// start, and `None` counted as overdue: every restart of a multi-segment
+/// store compacted at its first tick, however lately the store had been
+/// compacted. On a loaded server each restart ran a full compaction of 13 to 15
+/// minutes into its warm. A store compacted a moment ago, with segments
+/// sealed since, is reopened under an hour's floor and is not compacted; the
+/// control, the same store under a floor shorter than its compaction's age,
+/// is.
+#[test]
+fn a_restart_counts_the_cadence_from_the_stores_last_compaction() {
+    let _serial = serial();
+
+    // A store fully compacted, then written and sealed twice more: its
+    // directory holds the compaction's `-full` output and two segments
+    // above it.
+    fn prepare(dir: &std::path::Path) {
+        let paged = dir.join("paged");
+        std::fs::create_dir_all(&paged).expect("paged dir");
+        let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+        let cache = engram_store::paged::BlockCache::new(8 << 20);
+        let write = |from: u64| {
+            for i in 0..50u64 {
+                let q = engram_cypher::parse_statement(&format!("CREATE (:C {{k: {}}})", from + i)).expect("parse");
+                engram_graph::run_query(&g, &q, Default::default()).expect("create");
+            }
+            g.shared_store().seal().expect("seal");
+        };
+        for round in 0..3u64 {
+            write(round * 100);
+        }
+        g.shared_store().spill_sealed_into(&paged, &cache).expect("spill");
+        g.shared_store().compact_paged_to_dir(&paged, &cache).expect("compact");
+        for round in 3..5u64 {
+            write(round * 100);
+        }
+        g.shared_store().spill_sealed_into(&paged, &cache).expect("spill");
+        let full = std::fs::read_dir(&paged)
+            .expect("list")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with("-full.seg"))
+            .count();
+        assert_eq!(full, 1, "the fixture: the compaction's output is in the directory");
+    }
+
+    // An hour's floor, the store compacted a moment ago: no compaction in
+    // sixty ticks.
+    let dir = scratch("restart");
+    prepare(&dir);
+    let before = PAGED_COMPACTIONS.load(Ordering::Relaxed);
+    let server = reopen_under_floor(&dir, Duration::from_secs(3600));
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(server);
+    let restarted = PAGED_COMPACTIONS.load(Ordering::Relaxed) - before;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        restarted, 0,
+        "a store compacted a moment ago was compacted {restarted} time(s) at its restart under an hour's floor"
+    );
+
+    // The control: a floor shorter than the compaction's age is overdue.
+    let dir = scratch("restart-due");
+    prepare(&dir);
+    std::thread::sleep(Duration::from_millis(400));
+    let before = PAGED_COMPACTIONS.load(Ordering::Relaxed);
+    let before_cad = PAGED_COMPACTIONS_BY_CADENCE.load(Ordering::Relaxed);
+    let server = reopen_under_floor(&dir, Duration::from_millis(200));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while PAGED_COMPACTIONS.load(Ordering::Relaxed) == before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
+    let due = PAGED_COMPACTIONS.load(Ordering::Relaxed) - before;
+    let by_cadence = PAGED_COMPACTIONS_BY_CADENCE.load(Ordering::Relaxed) - before_cad;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(due > 0, "the control: a store compacted longer ago than its floor was not compacted");
+    assert_eq!(due, by_cadence, "the control's compaction is the cadence's");
+}
+
+/// The paged store under `dir` reopened and served under a cadence floor of
+/// `interval`, with no other trigger: the segment count never asks, nor do
+/// tombstones.
+fn reopen_under_floor(dir: &std::path::Path, interval: Duration) -> Served {
+    let paged = dir.join("paged");
+    let (store, cache) = Store::open_paged_dir(&paged, 8 << 20).expect("open paged dir");
+    assert!(store.segment_count() > 1, "the fixture: reopened with {} segment(s)", store.segment_count());
+    let cfg = ServerConfig {
+        security: security(),
+        workers: 1,
+        seal_after_versions: 64,
+        compact_after_segments: usize::MAX,
+        tombstone_ratio: 1.0,
+        maintenance_tick: Duration::from_millis(25),
+        compact_max_interval: Some(interval),
+        paged_dir: Some(paged),
+        paged_spill_cache: Some(cache),
+        ..ServerConfig::default()
+    };
+    Served::start(store, cfg)
+}
+
+/// The files in `paged` whose names `keep` accepts.
+fn files_named(paged: &std::path::Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    std::fs::read_dir(paged)
+        .expect("list")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_str().is_some_and(&keep))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Set `path`'s modification time `by` into the past, as a file written then.
+fn set_back(path: &std::path::Path, by: Duration) {
+    let then = std::time::SystemTime::now() - by;
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open, to set its time")
+        .set_modified(then)
+        .expect("set its time");
+}
+
+/// A RESTART COUNTS THE CADENCE FROM A YOUNG MERGE AS FROM A FOLD (the
+/// security session's finding, 2026-12-06).
+///
+/// The restart read only the newest `-full` file. So a store folded longer
+/// ago than its floor, and young-merged since, was compacted at the first
+/// tick after its restart, though its last compaction had only just run. On
+/// A loaded server that put a 636 s fold on the end of a warm, 2 h 47 min after a
+/// young merge, under a 4 h floor.
+///
+/// The test: a store folded two hours ago (its output's time set back), then
+/// young-merged a moment ago, with a segment spilled since. Reopened under an
+/// hour's floor, it is not compacted. The control is the same store with the
+/// young merge's output set back two hours too. Reopened under the same
+/// floor, it is compacted, by the cadence: the spill's fresh `seg-<seq>.seg`
+/// does not count as a compaction.
+#[test]
+fn a_restart_counts_the_cadence_from_a_young_merge_as_from_a_fold() {
+    let _serial = serial();
+    const LONG_AGO: Duration = Duration::from_secs(2 * 3600);
+
+    // A store folded, then two segments sealed and young-merged, then one
+    // more sealed and spilled above the merge's output. Its directory ends
+    // holding the fold's `-full` file, the merge's `-young-` file and the
+    // spill's segment, with the fold's time set two hours back. Returns the
+    // young merge's output.
+    fn prepare(dir: &std::path::Path) -> PathBuf {
+        let paged = dir.join("paged");
+        std::fs::create_dir_all(&paged).expect("paged dir");
+        {
+            let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+            let cache = engram_store::paged::BlockCache::new(8 << 20);
+            let write = |from: u64| {
+                for i in 0..50u64 {
+                    let q = engram_cypher::parse_statement(&format!("CREATE (:C {{k: {}}})", from + i)).expect("parse");
+                    engram_graph::run_query(&g, &q, Default::default()).expect("create");
+                }
+                g.shared_store().seal().expect("seal");
+            };
+            for round in 0..3u64 {
+                write(round * 100);
+            }
+            g.shared_store().spill_sealed_into(&paged, &cache).expect("spill");
+            g.shared_store().compact_paged_to_dir(&paged, &cache).expect("fold");
+            for round in 3..5u64 {
+                write(round * 100);
+            }
+            g.shared_store().spill_sealed_into(&paged, &cache).expect("spill");
+            let merged = g.shared_store().compact_paged_young(&paged, &cache).expect("young merge");
+            assert!(merged.is_some(), "the fixture: the young merge ran");
+            write(500);
+            g.shared_store().spill_sealed_into(&paged, &cache).expect("spill");
+        }
+        let full = files_named(&paged, |n| n.ends_with("-full.seg"));
+        let young = files_named(&paged, |n| n.contains("-young-") && n.ends_with(".seg"));
+        let spilled = files_named(&paged, |n| {
+            n.starts_with("seg-") && n.ends_with(".seg") && !n.ends_with("-full.seg") && !n.contains("-young-")
+        });
+        assert_eq!(full.len(), 1, "the fixture: the fold's output is in the directory: {full:?}");
+        assert_eq!(young.len(), 1, "the fixture: the young merge's output is in the directory: {young:?}");
+        assert!(!spilled.is_empty(), "the fixture: a spilled segment is above the merge");
+        set_back(&full[0], LONG_AGO);
+        young[0].clone()
+    }
+
+    // An hour's floor; the fold two hours old, the young merge a moment
+    // old: no compaction in sixty ticks. `Served::start` returns once the
+    // boot has adopted the sidecar and ended its warm: `Host::start` runs
+    // the boot, which opens both gates before it returns. So every one of
+    // the sixty ticks could start a compaction the floor asked for.
+    let dir = scratch("restart-young");
+    prepare(&dir);
+    let before = PAGED_COMPACTIONS.load(Ordering::Relaxed);
+    let server = reopen_under_floor(&dir, Duration::from_secs(3600));
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(server);
+    let restarted = PAGED_COMPACTIONS.load(Ordering::Relaxed) - before;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        restarted, 0,
+        "a store young-merged a moment ago, folded two hours ago, was compacted {restarted} time(s) at its \
+         restart under an hour's floor"
+    );
+
+    // The control: the young merge two hours old as well. The fresh spill
+    // alone does not hold the floor off.
+    let dir = scratch("restart-young-due");
+    let young = prepare(&dir);
+    set_back(&young, LONG_AGO);
+    let before = PAGED_COMPACTIONS.load(Ordering::Relaxed);
+    let before_cad = PAGED_COMPACTIONS_BY_CADENCE.load(Ordering::Relaxed);
+    let server = reopen_under_floor(&dir, Duration::from_secs(3600));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while PAGED_COMPACTIONS.load(Ordering::Relaxed) == before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
+    let due = PAGED_COMPACTIONS.load(Ordering::Relaxed) - before;
+    let by_cadence = PAGED_COMPACTIONS_BY_CADENCE.load(Ordering::Relaxed) - before_cad;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        due > 0,
+        "the control: a store whose last compaction is two hours old, with a fresh spill, was not compacted \
+         under an hour's floor"
+    );
+    assert_eq!(due, by_cadence, "the control's compaction is the cadence's");
+}
+
+/// A multi-segment paged directory under `dir`: rows in four seals, spilled
+/// to disk, the resident store dropped. How many segments it holds.
+fn four_spilled_segments(dir: &std::path::Path) -> usize {
+    let paged = dir.join("paged");
+    std::fs::create_dir_all(&paged).expect("paged dir");
+    let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    for round in 0..4u64 {
+        for i in 0..50u64 {
+            let q = engram_cypher::parse_statement(&format!("CREATE (:C {{k: {}}})", round * 100 + i)).expect("parse");
+            engram_graph::run_query(&g, &q, Default::default()).expect("create");
+        }
+        g.shared_store().seal().expect("seal");
+    }
+    let cache = engram_store::paged::BlockCache::new(8 << 20);
+    g.shared_store().spill_sealed_into(&paged, &cache).expect("spill")
+}
+
+/// The log, held at the boot's line saying its warm has ended — before the
+/// boot tells the maintenance thread so — for `hold`, as a long warm holds
+/// it: `held` says the line came, and `during` how many paged compactions
+/// started while it was held. Every other line is dropped while the sink is
+/// installed.
+struct HeldAtTheWarm {
+    hold: Duration,
+    held: Arc<std::sync::atomic::AtomicBool>,
+    during: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl engram_observe::log::LogSink for HeldAtTheWarm {
+    fn log(&self, _: engram_observe::log::Level, line: &str) {
+        if !line.contains("[engram-server] warmed in ") {
+            return;
+        }
+        self.held.store(true, Ordering::SeqCst);
+        let before = PAGED_COMPACTIONS.load(Ordering::SeqCst);
+        std::thread::sleep(self.hold);
+        self.during.store(PAGED_COMPACTIONS.load(Ordering::SeqCst) - before, Ordering::SeqCst);
+    }
+}
+
+/// NO PAGED COMPACTION STARTS DURING THE BOOT'S WARM, AND ONE STARTS AT THE
+/// FIRST TICK AFTER IT (batch 3p, D1). On a loaded server every restart ran a full
+/// compaction of 13 to 15 minutes into its warm, holding the warm's reads
+/// behind its rewrite. A store of four segments past `compact_after_segments
+/// = 2` and a cadence floor overdue at every tick, its boot held for a
+/// second at the end of its warm with the maintenance thread ticking every
+/// 10 ms: no compaction starts while the boot is held, by the segment count
+/// or the floor, and one starts once the boot has said its warm is over.
+#[test]
+fn no_paged_compaction_starts_during_the_boots_warm_and_one_starts_after_it() {
+    let _serial = serial();
+    let dir = scratch("warm-gate");
+    let segments = four_spilled_segments(&dir);
+    assert!(segments > 2, "the fixture: {segments} segment(s), not past a count of 2");
+    let paged = dir.join("paged");
+    let (store, cache) = Store::open_paged_dir(&paged, 8 << 20).expect("open paged dir");
+    let cfg = ServerConfig {
+        security: security(),
+        workers: 1,
+        compact_after_segments: 2,
+        // A store that writes nothing has a storage pass only by the floor:
+        // overdue at every tick.
+        compact_max_interval: Some(Duration::from_millis(1)),
+        maintenance_tick: Duration::from_millis(10),
+        paged_dir: Some(paged),
+        paged_spill_cache: Some(cache),
+        ..ServerConfig::default()
+    };
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let during = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sink = Arc::new(HeldAtTheWarm {
+        hold: Duration::from_secs(1),
+        held: Arc::clone(&held),
+        during: Arc::clone(&during),
+    });
+    let before_sink = engram_observe::log::set_sink(Some(sink as Arc<dyn engram_observe::log::LogSink>));
+    let before = PAGED_COMPACTIONS.load(Ordering::SeqCst);
+    let server = Served::start(store, cfg);
+    engram_observe::log::set_sink(before_sink);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while PAGED_COMPACTIONS.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let after = PAGED_COMPACTIONS.load(Ordering::SeqCst) - before;
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(held.load(Ordering::SeqCst), "the premise: the boot never said its warm had ended");
+    assert_eq!(
+        during.load(Ordering::SeqCst),
+        0,
+        "a paged compaction started while the boot's warm held it, past a segment count of 2"
+    );
+    assert!(after > 0, "no paged compaction started once the warm was over, with the segment count past its trigger");
 }

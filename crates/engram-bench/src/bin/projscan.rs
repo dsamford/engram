@@ -2,8 +2,8 @@
 //! Where does a filtered LIMIT projection over a cached label spend its
 //! time? (fix 40 attribution.)
 //!
-//! On the production mirror `MATCH (s:NewsStory) WHERE s.primaryTopic = $t
-//! AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff RETURN s.storyId
+//! On the production mirror `MATCH (s:Brook) WHERE s.chestnutLoam = $t
+//! AND s.status <> 'stale' AND s.acornHue > $cutoff RETURN s.chestnutBark
 //! LIMIT 5` answers in 90 ms against Neo4j's 2.6 with every column served
 //! from the property-column cache — the cost is the per-member scope bind
 //! and `eval_with` over 20k members. The counts over the same columns run
@@ -34,9 +34,9 @@ fn story(i: i64, n: i64) -> BTreeMap<String, Value> {
     // has them (the loader appended in creation order).
     let recent = i >= n - n / 12;
     for (k, v) in [
-        s("storyId", format!("{i:08x}-e45b-4d74-be66-f213{i:012x}")),
+        s("chestnutBark", format!("{i:08x}-e45b-4d74-be66-f213{i:012x}")),
         s(
-            "primaryTopic",
+            "chestnutLoam",
             if i % 50 == 0 {
                 "Sports".into()
             } else {
@@ -52,7 +52,7 @@ fn story(i: i64, n: i64) -> BTreeMap<String, Value> {
             },
         ),
         s(
-            "lastUpdatedAt",
+            "acornHue",
             if recent {
                 format!(
                     "2026-09-0{}T{:02}:{:02}:00.000Z",
@@ -85,18 +85,18 @@ fn story(i: i64, n: i64) -> BTreeMap<String, Value> {
 
 fn corpus(n: i64) -> (Graph, std::path::PathBuf) {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
-    ddl(&g, "CREATE INDEX story_id FOR (s:NewsStory) ON (s.storyId)");
+    ddl(&g, "CREATE INDEX story_id FOR (s:Brook) ON (s.chestnutBark)");
     ddl(
         &g,
-        "CREATE INDEX story_pub FOR (s:NewsStory) ON (s.publishedAt)",
+        "CREATE INDEX story_pub FOR (s:Brook) ON (s.publishedAt)",
     );
     for i in 0..n {
-        g.create_node(&["NewsStory".into()], &story(i, n))
+        g.create_node(&["Brook".into()], &story(i, n))
             .expect("story");
         if i % 3 == 0 {
             let mut f = BTreeMap::new();
             f.insert("eventId".to_string(), Value::Str(format!("evt-{i}")));
-            g.create_node(&["GeopoliticalEvent".into()], &f)
+            g.create_node(&["Crag".into()], &f)
                 .expect("event");
         }
     }
@@ -113,7 +113,7 @@ fn corpus(n: i64) -> (Graph, std::path::PathBuf) {
 fn params() -> BTreeMap<String, Value> {
     let mut p = BTreeMap::new();
     p.insert(
-        "primaryTopic".to_string(),
+        "chestnutLoam".to_string(),
         Value::Str("Business and Finance".into()),
     );
     p.insert(
@@ -140,43 +140,43 @@ fn main() {
     println!("stories {n}, iters {iters}, paged store {}", dir.display());
     let p = params();
     const PRED: &str =
-        "s.primaryTopic = $primaryTopic AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff";
+        "s.chestnutLoam = $chestnutLoam AND s.status <> 'stale' AND s.acornHue > $cutoff";
     let shapes: Vec<(&str, String)> = vec![
         (
             "topic count",
-            "MATCH (s:NewsStory) WHERE s.primaryTopic = $primaryTopic RETURN count(s) AS n".into(),
+            "MATCH (s:Brook) WHERE s.chestnutLoam = $chestnutLoam RETURN count(s) AS n".into(),
         ),
         (
             "cutoff count",
-            "MATCH (s:NewsStory) WHERE s.lastUpdatedAt > $cutoff RETURN count(s) AS n".into(),
+            "MATCH (s:Brook) WHERE s.acornHue > $cutoff RETURN count(s) AS n".into(),
         ),
         (
             "3-conjunct count",
-            format!("MATCH (s:NewsStory) WHERE {PRED} RETURN count(s) AS n"),
+            format!("MATCH (s:Brook) WHERE {PRED} RETURN count(s) AS n"),
         ),
         (
             "bare LIMIT 5",
-            format!("MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId LIMIT 5"),
+            format!("MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark LIMIT 5"),
         ),
         (
             "ORDER BY DESC LIMIT 5",
             format!(
-                "MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId ORDER BY s.lastUpdatedAt DESC LIMIT 5"
+                "MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark ORDER BY s.acornHue DESC LIMIT 5"
             ),
         ),
         (
             "NOT IN + ORDER BY LIMIT 5",
             format!(
-                "MATCH (s:NewsStory) WHERE {PRED} AND NOT s.storyId IN $existingIds RETURN s.storyId AS storyId, s.title AS title ORDER BY s.lastUpdatedAt DESC LIMIT 5"
+                "MATCH (s:Brook) WHERE {PRED} AND NOT s.chestnutBark IN $existingIds RETURN s.chestnutBark AS chestnutBark, s.title AS title ORDER BY s.acornHue DESC LIMIT 5"
             ),
         ),
         (
             "no-pred LIMIT 5",
-            "MATCH (s:NewsStory) RETURN s.storyId AS storyId LIMIT 5".into(),
+            "MATCH (s:Brook) RETURN s.chestnutBark AS chestnutBark LIMIT 5".into(),
         ),
         (
             "all matching (no limit)",
-            format!("MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId"),
+            format!("MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark"),
         ),
     ];
     for (label, src) in &shapes {

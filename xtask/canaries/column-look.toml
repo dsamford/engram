@@ -1,0 +1,123 @@
+# Who may copy a cached property column, under a gate of GraphLayer's
+# (ledger L-2626).
+#
+# A reader that may not copy a column, a seek, the ends of a hop or a walk
+# over part of a label, declines its fold at its look, before it reads a
+# node, where it could not land it: more than 256 notes pending, a statement
+# holding the column, a noted node below the column's last that the column
+# does not hold, or the flag a reader before it set where it found what only a
+# copy takes. A serve copies a column at most twice for commits landing during
+# its copies before it walks its label.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-key-read-reads-its-notes-before-it-declines"
+gate = "D3"
+what = "a key read with more than 256 notes pending reads or decodes every noted node before it finds it may not land them, where it would decline at its look"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+    if e.pending.len() > IN_PLACE_MAX {
+"""
+new = """
+    if e.pending.len() > IN_PLACE_MAX * 4 {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "look_tests::a_key_read_with_more_than_256_notes_pending_declines_before_it_reads_one"
+expect = "a key read read its noted nodes before it declined"
+
+[[canary]]
+name = "d3-a-key-read-sets-no-flag"
+gate = "D3"
+what = "a key read that found what only a copy takes sets no flag, so every key read after it reads the noted nodes again to decline them"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                        e.needs_copy = true;
+"""
+new = """
+                        e.needs_copy = false;
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "look_tests::after_a_key_read_finds_a_removal_the_next_declines_without_reading"
+expect = "the first key read set no flag"
+
+[[canary]]
+name = "d3-the-flag-outlives-the-copy"
+gate = "D3"
+what = "a landing leaves the flag of a reader that may not copy, so after a copy brought the column up to date every key read still declines it"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+    e.folds += 1;
+    e.needs_copy = false;
+}
+"""
+new = """
+    e.folds += 1;
+}
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "look_tests::after_a_key_read_finds_a_removal_the_next_declines_without_reading"
+expect = "the copy of a read of the whole label left the flag"
+
+[[canary]]
+name = "d3-the-look-takes-a-node-below-the-last-for-one-it-holds"
+gate = "D3"
+what = "the look lets a key read past a noted node below the column's last that the column does not hold, so the read reads its nodes only to decline at its landing"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+    e.pending.iter().any(|n| below(n.id)).then_some(DeclineWhy::Copy(CopyWhy::Inserted))
+"""
+new = """
+    e.pending.iter().any(|n| below(n.id) && n.id == u64::MAX).then_some(DeclineWhy::Copy(CopyWhy::Inserted))
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "look_tests::thirty_key_reads_on_a_column_with_an_inserted_node_decline_at_their_look"
+expect = "a key read read its nodes before it declined"
+
+[[canary]]
+name = "d3-a-declined-hop-loads-its-label-whole"
+gate = "D3"
+what = "a hop that declined a column's fold reads the label whole for a column of its own, where it would gather its own ends"
+file = "crates/engram-graph/src/batch.rs"
+old = """
+                    if declined || graph.count_label_nodes(l) > graph.whole_label_read_max() {
+"""
+new = """
+                    if graph.count_label_nodes(l) > graph.whole_label_read_max() {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "look_tests::thirty_hop_reads_on_a_column_with_an_inserted_node_gather_their_own_ends"
+expect = "a hop loaded its label's column whole"
+
+[[canary]]
+name = "d3-a-serve-copies-without-a-bound"
+gate = "D3"
+what = "a serve copies a column for every commit landing during its copies, chasing writes that come faster than the column is copied"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+const COPIES_BEFORE_A_WALK: usize = 2;
+"""
+new = """
+const COPIES_BEFORE_A_WALK: usize = usize::MAX;
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "look_tests::a_serve_copies_at_most_twice_for_commits_landing_during_its_copies"
+expect = "the serve made more than two copies lost to commits"

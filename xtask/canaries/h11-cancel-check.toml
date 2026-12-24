@@ -1,0 +1,62 @@
+# H11's cancellation, under gate G4: a statement told to stop, by its
+# timeout, its client's RESET or disconnect, or its session ending, stops
+# within a second of its flag, so a tenant's runaway statement holds its
+# engine worker no longer than that.
+#
+# The engine reads the flag at checkpoints inside the loops that run long,
+# and only a loop's own checkpoint can stop it while it runs. This entry
+# takes the variable-length expansion's out and keeps the row budget and the
+# statement's meter it shares a call with: the checkpoint runs under a flag of its own that is
+# never set. crates/engram-graph/tests/a_cancelled_statement_stops_within_a_
+# second_of_its_flag.rs is the corpus, and its deep-expansion shapes must
+# run on past their second.
+
+[[canary]]
+name = "g4-a-variable-length-expansion-never-reads-its-flag"
+gate = "G4"
+what = "the depth-first variable-length expansion never reads its statement's flag, so a walk over a dense graph runs on long after it was told to stop"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        held_check(graph, &mut held, budget_count, || {
+            (std::mem::size_of::<State>() + 16 * (s.depth as usize + 1)) as u64
+        })?;
+'''
+new = '''
+        crate::cancel::with_cancel(Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))), || {
+            held_check(graph, &mut held, budget_count, || {
+                (std::mem::size_of::<State>() + 16 * (s.depth as usize + 1)) as u64
+            })
+        })?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_cancelled_statement_stops_within_a_second_of_its_flag"
+fn = "a_deep_variable_length_expansion_stops_within_a_second_of_its_flag"
+expect = "still running 1s after its flag was set"
+
+# The row budget and the statement's meter share each materialising site's
+# checkpoint, `held_check` (ledger L-2056): a site that checks its row count
+# alone charges the meter nothing, and the statement's memory grows past every
+# figure the governor weighs. The hygiene rule row_budget_checks_pass_their_
+# bytes holds every site to `held_check`; this entry puts a bare row-count
+# check back at the columnar projection's (ledger L-2076).
+
+[[canary]]
+name = "g4-a-columnar-projection-checks-its-row-count-alone"
+gate = "G4"
+what = "the columnar projection checks its rows against the row budget alone and charges the statement's meter nothing for what they hold, so its memory grows past every figure the governor weighs"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+    held_check(graph, held, rows.len(), || rows.last().map_or(0, |r| crate::stmt_memory::values_bytes(r)))
+}
+'''
+new = '''
+    let _ = held;
+    crate::interp::row_budget_check(graph, rows.len())
+}
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = "a row-budget checkpoint passes no bytes"

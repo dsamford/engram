@@ -167,6 +167,43 @@ fn compaction_lowers_the_ratio_it_was_triggered_by() {
 /// Synthesised by rewriting a v3 footer down to v2: drop the two count fields,
 /// stamp version 2, re-hash. That is exactly the layout the previous build
 /// wrote, so this is a real compatibility test and not a mock of one.
+/// Re-hash every data block of a current-format segment `bytes` as format 4
+/// and older hashed one — BLAKE3 of the block's bytes alone — so its footer
+/// can be rewritten as an older version's. Format 5 binds each block's hash
+/// to the segment and the block's place; an older reader checks the bare
+/// hash. The blocks are found through the file's own index, which every
+/// version lays out alike.
+fn rehash_blocks_as_legacy(bytes: &mut [u8]) {
+    fn uvarint(b: &[u8], at: &mut usize) -> u64 {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let byte = b[*at];
+            *at += 1;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return v;
+            }
+            shift += 7;
+        }
+    }
+    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8"));
+    // The current footer: 136 bytes, the index offset first.
+    let footer = bytes.len() - 136;
+    let mut at = u64_at(bytes, footer) as usize;
+    let n = uvarint(bytes, &mut at);
+    let mut blocks = Vec::new();
+    for _ in 0..n {
+        let klen = uvarint(bytes, &mut at) as usize;
+        at += klen;
+        blocks.push((u64_at(bytes, at) as usize, u64_at(bytes, at + 8) as usize));
+        at += 16;
+    }
+    for (offset, len) in blocks {
+        let h = *blake3::hash(&bytes[offset..offset + len]).as_bytes();
+        bytes[offset + len..offset + len + 32].copy_from_slice(&h);
+    }
+}
+
 #[test]
 fn a_v2_footer_still_opens_and_simply_says_nothing_about_tombstones() {
     let dir = {
@@ -187,20 +224,23 @@ fn a_v2_footer_still_opens_and_simply_says_nothing_about_tombstones() {
     s.seal();
     s.into_paged(&dir, 8 << 20).expect("into_paged");
 
-    // Rewrite every segment file's footer as v2.
+    // Rewrite every segment file's footer as v2, and its blocks' hashes as
+    // v2 computed them.
     let mut rewritten = 0;
     for entry in std::fs::read_dir(&dir).expect("read_dir") {
         let path = entry.expect("entry").path();
         if path.extension().and_then(|e| e.to_str()) != Some("seg") {
             continue;
         }
-        let bytes = std::fs::read(&path).expect("read");
-        // v3 footer: [.. fields .., tombstones(8), versions(8), ver(4), magic(8), hash(32)]
+        let mut bytes = std::fs::read(&path).expect("read");
+        rehash_blocks_as_legacy(&mut bytes);
+        // v5 footer: [.. fields .., tombstones(8), versions(8), index hash(32),
+        // flags(4), ver(4), magic(8), hash(32)]
         let n = bytes.len();
-        let v3_len = 8 + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 8 + 32;
-        assert!(n > v3_len, "the fixture must have a full footer");
-        let body = &bytes[..n - v3_len];
-        let f = &bytes[n - v3_len..];
+        let v5_len = 8 + 8 + 8 + 8 + 8 + 8 + 8 + 32 + 4 + 4 + 8 + 32;
+        assert!(n > v5_len, "the fixture must have a full footer");
+        let body = &bytes[..n - v5_len];
+        let f = &bytes[n - v5_len..];
         // Keep the first five u64 fields; drop tombstones + versions.
         let keep = &f[..40];
         let mut out = Vec::with_capacity(n);
@@ -208,7 +248,7 @@ fn a_v2_footer_still_opens_and_simply_says_nothing_about_tombstones() {
         out.extend_from_slice(keep);
         out.extend_from_slice(&2u32.to_le_bytes()); // FORMAT_VERSION = 2
         out.extend_from_slice(&f[f.len() - 40..f.len() - 32]); // magic
-        let hashed = out.len() - (n - v3_len);
+        let hashed = out.len() - (n - v5_len);
         let _ = hashed;
         let start = out.len() - (40 + 4 + 8);
         let h = blake3::hash(&out[start..]);

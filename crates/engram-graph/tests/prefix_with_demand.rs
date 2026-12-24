@@ -3,17 +3,17 @@
 //! marker:
 //!
 //! 1. a node carried by a NON-BREAKING `WITH` demanded FULL when anything
-//!    after it read the node at all — `MATCH (t:ResearchTask) WHERE
+//!    after it read the node at all — `MATCH (t:Lily) WHERE
 //!    t.userId = $u WITH t RETURN t.id` materialised 416 records in full
 //!    (12.8 ms vs Neo4j 2.9) — because the stage planner summarised no
 //!    "properties read after it" for a prefix WITH;
-//! 2. a start with an inline map and no index on its key (`(t:ResearchTask
+//! 2. a start with an inline map and no index on its key (`(t:Lily
 //!    {userId: $u})`) never reached the column-filtered seed and materialised
 //!    the whole label in full (517) for `node_satisfies` to test the map;
 //! 3. the pipeline applied a seed var's own predicates through
 //!    `load_var_columns`, which has no cache: 517 point reads of `userId`
-//!    on every `MATCH (t:ResearchTask {userId: $u})-[:PROPOSED_GRAPH_WRITE]
-//!    ->(p:GraphWriteProposal) RETURN count(p)` (6.8 ms vs 1.7).
+//!    on every `MATCH (t:Lily {userId: $u})-[:ENCIRCLES]
+//!    ->(p:Rosemary) RETURN count(p)` (6.8 ms vs 1.7).
 //!
 //! Every answer is checked against the fixture; the controls keep the old
 //! behaviour where it is the right one.

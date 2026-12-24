@@ -1,0 +1,65 @@
+# The result ledger: unpulled results are charged to their principal, and on
+# a server with no security to an allowance of their own, until the records
+# a PULL sent are written (P-result-ledger, ledger L-854). A session that
+# parks results without bound, or has them given back before its client has
+# them, holds memory every other tenant's statements need — gate G4.
+#
+# Both changes were applied and restored in lane-c, each failing the tests
+# named here. Each builds without a warning, as CI builds.
+
+[[canary]]
+name = "g4-an-unauthenticated-result-is-held-to-nothing"
+gate = "G4"
+what = "a result of a session that does not authenticate is charged to no allowance, so on a server with no security configuration a client parks results without bound, on one connection or many"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            (None, None) => ledger.hold_unauthenticated(bytes),
+'''
+new = '''
+            (None, None) => ledger.hold_unauthenticated(0),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_principals_unpulled_results_are_held_to_its_allowance"
+fn = "an_unauthenticated_servers_unpulled_results_are_held_to_an_allowance"
+expect = "a client parked results without bound"
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_in_process_result_is_charged_to_its_principal_only_until_it_is_taken"
+fn = "an_unauthenticated_in_process_result_is_held_to_the_allowance_only_until_it_is_taken"
+expect = "was kept under an allowance of one MiB"
+
+[[canary]]
+name = "g4-a-partly-pulled-result-is-given-back-before-it-is-written"
+gate = "G4"
+what = "the records a PULL sends from a result are given back to its principal's allowance as they are encoded, before the reply that carries them is written, so a client that stops reading keeps them in memory charged to nobody"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                        self.auth.unwritten.push(hold.part(freed));
+'''
+new = '''
+                        hold.give_back(freed);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_principals_unpulled_results_are_held_to_its_allowance"
+fn = "a_result_pulled_in_part_and_reset_stays_charged_until_it_is_written"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_principals_unpulled_results_are_held_to_its_allowance"
+fn = "a_connection_that_stops_sending_with_records_unread_leaves_them_charged"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "unpulled_results_count_against_their_principal_and_are_released_at_logoff"
+fn = "a_stream_that_sent_records_keeps_its_charge_until_they_are_written_however_it_ends"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "unpulled_results_count_against_their_principal_and_are_released_at_logoff"
+fn = "a_partly_pulled_result_gives_back_its_records_once_they_are_written"
+expect = "records a PULL sent were given back before their reply was written"

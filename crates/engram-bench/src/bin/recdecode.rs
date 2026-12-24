@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 //! Where does a FULL-RECORD listing spend its time?
 //!
-//! On the production mirror `MATCH (r:ManagedRepo) RETURN properties(r)`
+//! On the production mirror `MATCH (r:Elm) RETURN properties(r)`
 //! (143 records, ~32 properties each) answers in 7.6 ms against Neo4j's
 //! 4.2, and the traced decomposition (v109) put it in the per-record CPU
 //! path, not in the store: `count(properties(r))` — decode, no encode —
@@ -9,7 +9,7 @@
 //! ~24 µs per full decode and ~13 µs per node encode.
 //!
 //! This bin times each stage in isolation on a paged store holding a
-//! ManagedRepo-shaped label (32 mixed properties, fillers interleaved so
+//! Elm-shaped label (32 mixed properties, fillers interleaved so
 //! the label is sparse in the id space), so a lever is chosen from a
 //! number rather than from a reading of the code:
 //!
@@ -58,7 +58,7 @@ fn record(i: i64) -> BTreeMap<String, Value> {
             },
         ),
         s(
-            "autonomyLevel",
+            "chestnutTone",
             if i % 6 == 1 {
                 "unmanaged".into()
             } else {
@@ -72,10 +72,10 @@ fn record(i: i64) -> BTreeMap<String, Value> {
             format!("https://github.example.com/org-{}/repo-{i}", i % 9),
         ),
         s(
-            "loreProjectId",
+            "cinderThaw",
             format!("{i:08x}-b338-4020-ba04-31e41079{i:04x}"),
         ),
-        s("loreRepoId", format!("{i:032x}")),
+        s("acornSilt", format!("{i:032x}")),
         s(
             "__mid",
             format!("4:92c0b34c-{i:04x}-4a5b-8c6d-{i:012x}:{i}"),
@@ -95,10 +95,10 @@ fn record(i: i64) -> BTreeMap<String, Value> {
                 "lorem ipsum dolor sit amet ".repeat(4)
             ),
         ),
-        s("installationId", format!("{}", 1_000_000 + i)),
+        s("chestnutSheen", format!("{}", 1_000_000 + i)),
         s("webhookSecretRef", format!("secret/webhook-{i}")),
         s(
-            "ownerUserId",
+            "acornHusk",
             format!("{i:08x}-933d-472b-9d3a-5d2408e8a06b"),
         ),
         s(
@@ -146,7 +146,7 @@ fn corpus(records: i64) -> (Graph, Vec<u64>, std::path::PathBuf) {
     let mut ids = Vec::new();
     for i in 0..records {
         ids.push(
-            g.create_node(&["Repo".into(), "ManagedRepo".into()], &record(i))
+            g.create_node(&["Cinder".into(), "Elm".into()], &record(i))
                 .expect("repo"),
         );
         for k in 0..40i64 {
@@ -256,23 +256,23 @@ fn main() {
         buf.len()
     });
     for (label, src) in [
-        ("query-id", "MATCH (r:ManagedRepo) RETURN id(r) AS id"),
-        ("query-bare", "MATCH (r:ManagedRepo) RETURN r"),
+        ("query-id", "MATCH (r:Elm) RETURN id(r) AS id"),
+        ("query-bare", "MATCH (r:Elm) RETURN r"),
         (
             "query-props",
-            "MATCH (r:ManagedRepo) RETURN properties(r) AS r",
+            "MATCH (r:Elm) RETURN properties(r) AS r",
         ),
         (
             "query-count",
-            "MATCH (r:ManagedRepo) RETURN count(properties(r)) AS n",
+            "MATCH (r:Elm) RETURN count(properties(r)) AS n",
         ),
         (
             "query-3props",
-            "MATCH (r:ManagedRepo) RETURN r.repoId AS id, r.fullName AS name, r.provider AS p",
+            "MATCH (r:Elm) RETURN r.repoId AS id, r.fullName AS name, r.provider AS p",
         ),
         (
             "query-2label",
-            "MATCH (r:Repo:ManagedRepo) RETURN properties(r) AS r",
+            "MATCH (r:Cinder:Elm) RETURN properties(r) AS r",
         ),
     ] {
         let q = parse_statement(src).expect("parse");

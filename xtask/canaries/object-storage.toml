@@ -1,0 +1,203 @@
+# The gates of engram-objstore's `ObjectStorage` subsystem: tier bytes are
+# ciphertext per realm, an object opens only as what it was stored as,
+# corrupt bytes never reach a caller, discovery never rewinds, vector segments
+# stay on tier 0, and an under-answered presence query refuses. An object
+# that opens as another, or a root a writer rewound, is G6's; the rest are the
+# subsystem's own, D3.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-tier-object-is-stored-in-the-clear"
+gate = "D3"
+what = "the uploader puts a segment's plaintext on the tier in place of its envelope, so a tenant's rows are readable by whoever can list the bucket"
+file = "crates/engram-objstore/src/seal.rs"
+old = '''
+    tier.put(&name, envelope.into_vec())
+'''
+new = '''
+    tier.put(&name, {
+        let _ = envelope;
+        plain.expose().to_vec()
+    })
+'''
+
+[[canary.must_fail]]
+package = "engram-objstore"
+test = "sealed"
+fn = "the_tier_holds_zero_plaintext_bytes_of_any_tenant"
+expect = "plaintext marker is readable in the bucket"
+
+[[canary]]
+name = "d3-every-realm-derives-one-tier-key"
+gate = "D3"
+what = "a realm's key is derived without the realm, so every realm's segments are sealed under one key and one tenant's key opens another's segment fetched from the tier"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+    let info = realm.0.to_be_bytes();
+    let info_refs = [&info[..]];
+'''
+new = '''
+    let info = 0u32.to_be_bytes();
+    let info_refs = [&info[..]];
+'''
+
+[[canary.edit]]
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+    Dek::from_bytes(
+        KeyId::new(realm, KeyEpoch::DERIVED),
+        key_bytes,
+    )
+'''
+new = '''
+    Dek::from_bytes(
+        KeyId::new(Realm(realm.0 & 0), KeyEpoch::DERIVED),
+        key_bytes,
+    )
+'''
+
+[[canary.must_fail]]
+package = "engram-objstore"
+test = "sealed"
+fn = "the_wrong_realms_key_cannot_open_a_fetched_segment"
+expect = "expected the sealed refusal"
+
+[[canary]]
+name = "g6-a-tier-chunks-binding-leaves-out-its-blob"
+gate = "G6"
+what = "a chunk stored on the tier is sealed without its blob's id in the binding, so a writer to the bucket puts a chunk of another blob of the same length at its index and it opens as this blob's"
+file = "crates/engram-objstore/src/seal.rs"
+old = '''
+                b.push(2);
+                b.extend_from_slice(blob);
+'''
+new = '''
+                b.push(2);
+                let _ = blob;
+'''
+
+[[canary.must_fail]]
+package = "engram-objstore"
+test = "sealed"
+fn = "a_chunk_from_another_blob_of_the_same_length_refuses"
+
+[[canary]]
+name = "d3-fetched-bytes-skip-their-content-check"
+gate = "D3"
+what = "a fetch hands the bytes to the key without checking them against their content name, so a flipped byte is reported as a refused key, not as corrupt bytes, and a scrubber without the key cannot tell"
+file = "crates/engram-objstore/src/seal.rs"
+old = '''
+    if blake3::hash(&bytes).as_bytes() != hash {
+'''
+new = '''
+    if blake3::hash(&bytes).as_bytes() != hash && bytes.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-objstore"
+test = "sealed"
+fn = "a_flipped_byte_is_CORRUPT_and_the_bytes_are_withheld"
+expect = "expected corrupt"
+
+[[canary]]
+name = "g6-discovery-takes-a-root-below-its-floor"
+gate = "G6"
+what = "discovery takes the newest listed root even when it is older than the local floor, so a listing cut short, or a bucket a writer rolled back, rewinds the store to an older root"
+file = "crates/engram-objstore/src/beacon.rs"
+old = '''
+        if newest < floor {
+'''
+new = '''
+        if newest < floor && floor == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-objstore"
+test = "beacon"
+fn = "a_truncated_listing_below_the_floor_REFUSES_instead_of_rewinding"
+expect = "expected the stale refusal"
+
+[[canary]]
+name = "g6-discovery-steps-down-past-an-unfetchable-root"
+gate = "G6"
+what = "discovery takes the next-oldest listed root when the newest is listed but cannot be fetched, which is the rewind with extra steps"
+file = "crates/engram-objstore/src/beacon.rs"
+old = '''
+    let bytes = tier
+        .get(&ObjectName::Beacon { seq: newest })
+        .await
+'''
+new = '''
+    let mut older: Vec<u64> = seqs.iter().copied().filter(|s| *s < newest).collect();
+    older.sort_unstable();
+    let mut newest = newest;
+    let mut fetched = tier.get(&ObjectName::Beacon { seq: newest }).await;
+    while matches!(fetched, Err(TierError::NotFound)) {
+        let Some(next) = older.pop() else { break };
+        newest = next;
+        fetched = tier.get(&ObjectName::Beacon { seq: newest }).await;
+    }
+    let bytes = fetched
+'''
+
+[[canary.must_fail]]
+package = "engram-objstore"
+test = "beacon"
+fn = "a_listed_but_unfetchable_newest_beacon_is_INDETERMINATE_never_the_next_oldest"
+expect = "expected indeterminate"
+
+[[canary]]
+name = "d3-a-policy-routes-vectors-to-tier-1"
+gate = "D3"
+what = "a placement policy that sends vector segments to tier 1 is taken when it sends plain segments there too, so a server boots with its latency-critical vectors on the object store"
+file = "crates/engram-objstore/src/seal.rs"
+old = '''
+        if vector == Placement::Tier1 {
+'''
+new = '''
+        if vector == Placement::Tier1 && plain != Placement::Tier1 {
+'''
+
+[[canary.must_fail]]
+package = "engram-objstore"
+test = "sealed"
+fn = "a_policy_routing_vectors_to_tier_1_REFUSES_TO_EXIST"
+
+[[canary]]
+name = "d3-a-vector-segment-is-uploaded"
+gate = "D3"
+what = "the uploader takes a vector segment whatever the policy places it on, so a vector index leaves tier 0"
+file = "crates/engram-objstore/src/seal.rs"
+old = '''
+    if policy.placement(kind) != Placement::Tier1 {
+'''
+new = '''
+    if policy.placement(kind) != Placement::Tier1 && kind != SegmentKind::Vector {
+'''
+
+[[canary.must_fail]]
+package = "engram-objstore"
+test = "sealed"
+fn = "a_vector_segment_handed_to_the_uploader_is_refused_BEFORE_any_byte_moves"
+expect = "expected the pin refusal"
+
+[[canary]]
+name = "d3-a-presence-shortfall-reads-as-present"
+gate = "D3"
+what = "a presence answer shorter than its question is padded with present, the protocol's default reading, so the upload skips a chunk that was never stored"
+file = "crates/engram-objstore/src/lib.rs"
+old = '''
+    let answers = tier.present(&names).await?;
+    if answers.len() != names.len() {
+'''
+new = '''
+    let mut answers = tier.present(&names).await?;
+    answers.resize(names.len(), true);
+    if answers.len() != names.len() {
+'''
+
+[[canary.must_fail]]
+package = "engram-objstore"
+test = "tier"
+fn = "an_under_answered_presence_query_is_INDETERMINATE_not_present"

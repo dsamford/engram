@@ -1,0 +1,74 @@
+[package]
+name = "engram-keystore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The built-in key custodian: root keys at rest, unlocked from a file, a variable, a passphrase or k-of-n shares."
+
+[dependencies]
+engram-crypto.workspace = true
+engram-key.workspace = true
+engram-observe.workspace = true
+# For `sync_parent_dir`, the one rule every rename keeps: the keystore and the
+# key table publish by rename, and a rename is durable only once its directory
+# is synced (remediation plan M18). Already beneath every crate that opens a
+# keystore; trusted with nothing but a directory sync.
+engram-log.workspace = true
+ring = "0.17"
+zeroize.workspace = true
+argon2.workspace = true
+blahaj.workspace = true
+rand_core.workspace = true
+
+# Windows only (remediation plan M17, decision D5): Microsoft's own bindings to
+# the Win32 API, pure Rust — its imports are `raw-dylib`, so there is no build
+# script, no C and no import library (`cargo xtask c-deps`). Trusted with
+# learning the account this process runs as (OpenProcessToken,
+# GetTokenInformation), reading who an open file's access control list lets
+# read or change it (GetSecurityInfo), giving a file of keys or the keys
+# directory left open to others the owner-only list (SetKernelObjectSecurity),
+# creating the keystore's secret files with that list (CreateFileW,
+# CreateDirectoryW), asking which volume and file a path names
+# (GetVolumeInformationByHandleW, GetFileInformationByHandle) — the checks the
+# Unix build makes with a file's mode and owner and its device and inode — and
+# renaming the keystore, the key table and its ledger with the rename written
+# through to disk before it returns (MoveFileExW with MOVEFILE_WRITE_THROUGH),
+# the durability the Unix build has from syncing the directory, and, where
+# another process holds the file a rename replaces open, renaming with POSIX
+# semantics as the standard library's rename does (SetFileInformationByHandle
+# with FileRenameInfoEx, its flags from Win32_System_WindowsProgramming), and,
+# where that is refused too, naming the processes that hold it, so the
+# refusal says what to close (RmStartSession, RmRegisterResources, RmGetList
+# and RmEndSession, Win32_System_RestartManager, which links rstrtmgr.dll as
+# every Windows since Vista ships it). The version is the one `errno` and
+# `schannel` already lock, so the lock file gains no crate.
+# Every call is in src/windows.rs, the one file of this crate `unsafe` is
+# written in (`cargo xtask unsafe-fence`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_RestartManager",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[dev-dependencies]
+engram-crypto = { workspace = true, features = ["deterministic-keys"] }
+
+# The allocator the server runs on, in the measurements the benchmark machine runs
+# from this crate's test binaries built for musl (measurements/pod/
+# build-v12-pod.sh, which refuses one built without it): musl's own allocator
+# is a single arena whose lock concurrent allocation contends on
+# (engram-server's Cargo.toml), so a figure taken on it would not be the
+# server's. Trusted with those test binaries' heap; a C library, allow-listed
+# in xtask's c-deps gate as `libmimalloc-sys`, and already beneath the server.
+[target.'cfg(target_env = "musl")'.dev-dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
+[lints]
+workspace = true

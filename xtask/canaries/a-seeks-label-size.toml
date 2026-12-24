@@ -1,0 +1,22 @@
+# A seek of a declared key that finds nothing asks nothing of its label's
+# size, under a gate of GraphLayer's (ledger L-2687).
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2687-a-seek-that-finds-nothing-asks-its-labels-size"
+gate = "D3"
+what = "a seek of a declared key asks its label's size before it knows it found something, so each row of a batch MERGE counts the rows its transaction has made, every one again after each commit beside it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    let size_first = if scope.is_none() { size() } else { None };
+'''
+new = '''
+                    let size_first = size();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_seek_that_finds_nothing_does_not_ask_its_labels_size"
+fn = "a_batch_merge_of_new_keys_counts_none_of_its_rows"
+expect = "a seek that found nothing counted its transaction's rows"

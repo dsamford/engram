@@ -1,0 +1,158 @@
+# A full pool refuses its largest excess alone, under a gate of GraphLayer's
+# (ledger L-2534, the image's pre-gate).
+#
+# What a statement refused at its own sizing or refused from another thread
+# holds leaves the pool's reckoning before it is marked (one stopped for
+# memory is counted until it lets go or ends):
+# a marked one is passed over by every ranking, so a sizing must read the
+# pool without it. And a sizing reads the pool once more after its ranking,
+# before it refuses itself or another: one refused between its reading and
+# its ranking is passed over, and has left the pool.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-refused-statement-is-marked-before-it-leaves"
+gate = "D3"
+what = "a statement refused at its own sizing is marked refused before what it holds leaves the pool's reckoning, so a sizing between the two passes it over, reads the pool full with it and is refused in its place"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        let leaves = self.leaves_at_refusal(held);
+        self.leave(leaves);
+        // ONE REFUSED RUN, ONE REFUSAL (ledger L-2438): its other workers'
+'''
+new = '''
+        let leaves = self.leaves_at_refusal(held);
+        // ONE REFUSED RUN, ONE REFUSAL (ledger L-2438): its other workers'
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        if self.refused.swap(true, AcqRel) {
+            self.unleave(leaves);
+            counted!("graph.a statement already refused past its share was refused again by another of its workers");
+'''
+new = '''
+        if self.refused.swap(true, AcqRel) {
+            counted!("graph.a statement already refused past its share was refused again by another of its workers");
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        if let Some(hook) = AFTER_OWN_MARK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+'''
+new = '''
+        if let Some(hook) = AFTER_OWN_MARK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        self.leave(leaves);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_statement_refused_at_its_own_sizing_has_left_the_pool_before_another_can_pass_it_over"
+expect = "a sizing between the mark and the count was refused in the refused statement's place"
+
+[[canary]]
+name = "d3-a-sizing-refuses-itself-on-the-reading-before-the-ranking"
+gate = "D3"
+what = "a sizing that finds itself the largest excess is refused on what the pool held before its ranking, so one refused between the reading and the ranking, passed over by it, still fills the pool and the sizing is refused for memory that has left"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+                Largest::Itself => {
+                    let now = pool_held();
+                    if now <= pool {
+                        return Ok(());
+                    }
+                    holding = now;
+                }
+'''
+new = '''
+                Largest::Itself => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_sizing_judges_itself_on_the_pool_as_it_stands_once_the_ranking_is_done"
+expect = "a sizing that read the pool full before another's refusal was refused on that reading"
+
+[[canary]]
+name = "d3-a-sizing-refuses-another-on-the-reading-before-the-ranking"
+gate = "D3"
+what = "a sizing that finds another the largest excess refuses it on what the pool held before its ranking, so with one refused between the reading and the ranking a second statement is refused for memory that has left"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+                Largest::Other(other, other_share) => {
+                    if pool_held() <= pool {
+                        return Ok(());
+                    }
+'''
+new = '''
+                Largest::Other(other, other_share) => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_sizing_refuses_another_only_on_the_pool_as_it_stands_once_the_ranking_is_done"
+expect = "a sizing that read the pool full before another's refusal refused a second statement on that reading"
+
+[[canary]]
+name = "d3-a-sizing-counts-a-refused-statement-again"
+gate = "D3"
+what = "a sizing of a statement already refused, by another of its workers' sizing or from another thread, keeps its own count, so what it holds leaves the pool's reckoning twice and others size past a full pool"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        if self.refused.swap(true, AcqRel) {
+            self.unleave(leaves);
+            counted!("graph.a statement already refused past its share was refused again by another of its workers");
+'''
+new = '''
+        if self.refused.swap(true, AcqRel) {
+            counted!("graph.a statement already refused past its share was refused again by another of its workers");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_statement_past_its_share_is_refused_once_however_many_of_its_workers_meet_it"
+expect = "a later worker's sizing counted the refused statement as leaving again"
+
+[[canary]]
+name = "d3-a-stopped-statement-leaves-the-pool-at-its-stop"
+gate = "D3"
+what = "a stop for memory counts what it takes as leaving at once, so the pool is judged without a stopped statement that holds its memory until it unwinds, and another's sizing goes on past memory not yet let go of"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        let held = self.held();
+        self.flag.store(true, Release);
+'''
+new = '''
+        let held = self.held();
+        self.leave(held);
+        self.flag.store(true, Release);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_statement_a_stop_has_taken_counts_in_the_pool_until_it_lets_go_or_ends"
+expect = "a stopped statement was counted as leaving at its stop"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_statement_refused_at_its_own_sizing_and_then_stopped_is_counted_as_leaving_once"
+expect = "a statement refused at its own sizing and then stopped was counted as leaving"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_statement_stopped_as_its_own_sizing_refuses_it_is_counted_as_leaving_once"
+expect = "a statement stopped as its own sizing refused it was counted as leaving"

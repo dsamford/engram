@@ -1,0 +1,91 @@
+# The gate of engram-server's `AdminSeam` subsystem that no earlier registry
+# file holds: an irreversible operation waits for a second principal, and its
+# requester's own approval is refused. It is the administration's own, D3.
+# The catalogue's comparison of an approver with its requester, by subject
+# under any issuer, is d3-a-requester-approves-itself-from-another-issuer
+# (authz-seam.toml).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-requester-approves-its-own-request"
+gate = "D3"
+what = "an approval skips the same-principal refusal, so a key administrator's own approval of its DESTROY KEYS shreds the realm on one principal's word"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        if let Err(e) = req.check_approver(cx.caller.principal, cx.caller.now_ms) {
+'''
+new = '''
+        if let Err(e) = req
+            .check_approver(cx.caller.principal, cx.caller.now_ms)
+            .or_else(|e| if e == engram_authz::ApprovalError::SamePrincipal { Ok(()) } else { Err(e) })
+        {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "every_administrative_event_is_declared_and_fires"
+fn = "every_administrative_event_is_declared_and_fires"
+expect = "approved its own"
+
+# Over single sign-on too: an operator from the identity provider requests
+# an organisation's binding and a shred, and its own approval of either is
+# refused (ledger L-1204).
+[[canary.must_fail]]
+package = "engram-server"
+test = "single_sign_on"
+fn = "a_local_administrator_approves_what_an_operator_from_the_issuer_requests"
+expect = "does not approve its own"
+
+# A change of the key table's custodian reads the data directory's witness
+# and writes none (P-custodian-migration): the build that served the table
+# before — the release candidate, which reads witness formats it knows — reads
+# the directory after. The change is the step after the switch alone, where
+# the table is held and a witness written through it would land: the checks
+# before the switch read a table opened read-only, which refuses any write,
+# so a change there would fail the test on the change's refusal, not on the
+# witness's bytes.
+[[canary]]
+name = "d3-a-custodian-change-writes-the-witness"
+gate = "D3"
+what = "the proof after a change of the key table's custodian holds the table, held for the change, to the data directory's witness, writing it in this build's format, which the build that served the table before cannot read"
+file = "crates/engram-server/src/keystore.rs"
+old = '''
+        if let Err(e) = self.held_to_its_witness(&ring, &table, SERVES_AFTER) {
+'''
+new = '''
+        if let Err(e) = crate::at_rest::witness_key_table(&ring, &table, &self.data_dir).map(|_| ()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_key_table_changes_custodian_by_ceremony"
+fn = "the_custodian_change_writes_no_witness_and_the_next_boot_finds_it_current"
+expect = "the change wrote the data directory's witness"
+
+# A copy of a store whose keys OpenBao holds, served elsewhere with `[keys]
+# anchor_mount` naming a KV mount of its own (P-custodian-migration, L-2060),
+# holds its key table to its record there alone: its first boot finds
+# nothing at its own place for a table that records holding its generation
+# at its source's, treats the table as restored — every fence closed — and
+# writes nothing at the source's record.
+[[canary]]
+name = "d3-a-copy-records-its-table-at-the-sources-place"
+gate = "D3"
+what = "a key table is held to its record in OpenBao at the default KV mount whatever anchor_mount names, so a copy of a store served elsewhere takes its source's record for its own, finds its table current there, is not treated as restored, and hands out the nonce streams its source hands out"
+file = "crates/engram-server/src/at_rest.rs"
+old = '''
+    let anchor = OpenBaoAnchor::new(crate::bao::client(conn)?, anchor_mount, prefix)?;
+    table.anchor(Arc::new(anchor)).map(Some).map_err(|e| e.to_string())
+'''
+new = '''
+    let _ = anchor_mount;
+    let anchor = OpenBaoAnchor::new(crate::bao::client(conn)?, "secret", prefix)?;
+    table.anchor(Arc::new(anchor)).map(Some).map_err(|e| e.to_string())
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_copy_of_an_openbao_store_opens_elsewhere"
+fn = "a_copy_booted_at_its_own_anchor_writes_nothing_at_the_sources"
+expect = "did not treat its table as restored at its own place"

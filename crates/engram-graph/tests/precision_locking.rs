@@ -281,10 +281,10 @@ fn an_oversized_delta_skips_the_pass_rather_than_truncating_it() {
     assert_eq!(seen, 1);
 
     // The phantom, plus enough concurrent commits to push the delta past the
-    // cap. Each statement writes several rows, so a few thousand statements
-    // is comfortably over 4,096 keys.
+    // cap. The cap counts the node records the pass would read (ledger
+    // L-2451), one a statement here, so 4,200 statements are over 4,096.
     stmt(&t2, "CREATE (:P {tag: 'x', n: 99})");
-    for i in 0..2_500i64 {
+    for i in 0..4_200i64 {
         stmt(&t2, &format!("CREATE (:Filler {{k: {i}}})"));
     }
 
@@ -332,5 +332,47 @@ fn the_lever_off_records_nothing() {
         engram_store::PHANTOM_CONFLICTS.load(std::sync::atomic::Ordering::Relaxed),
         before,
         "the off arm must not reach the predicate validator at all"
+    );
+}
+
+/// A commit checked by its predicates writes no count of the store's handle
+/// (ledger L-1648). The guard a transaction's restrictions become re-reads
+/// each row committed after its snapshot, and it kept its own clone of the
+/// store's handle to read them by: taken through the graph at every commit
+/// that recorded a restriction, every `MATCH ... CREATE`, an increment and a
+/// decrement of a count every worker's writes write, the shared write L-1461
+/// took off key resolution. The commit lends the guard the store it holds
+/// under its latch instead.
+///
+/// The guard still runs, over a delta of one non-matching row, and the
+/// commit still lands: what the counters say is of a commit the guard
+/// checked.
+#[test]
+fn a_commit_checked_by_its_predicates_clones_no_store_handle() {
+    let _serial = serial();
+    let store = Store::new();
+    let t1 = graph_on(&store);
+    let t2 = graph_on(&store);
+    t1.set_precision_locking(true);
+    t2.set_precision_locking(true);
+
+    stmt(&t1, "CREATE (:P {tag: 'x', n: 1})");
+    let txn = t1.open_txn();
+    let (txn, _) = run_in(&t1, txn, "MATCH (n:P {tag: 'x'}) CREATE (:Seen {n: n.n})");
+    // A row committed after T1's snapshot that its predicate does not match.
+    stmt(&t2, "CREATE (:P {tag: 'y', n: 2})");
+
+    let (committed, trace) = engram_observe::with_trace(|| t1.commit_owned(txn));
+    committed.expect("no committed row matches T1's predicate");
+    let counter = |name: &str| trace.counters().get(name).copied().unwrap_or(0);
+    assert_eq!(
+        counter("store.validate ran a predicate over the delta"),
+        1,
+        "the commit's predicates were not checked over its delta, so its clones say nothing"
+    );
+    assert_eq!(
+        counter("graph.store handles cloned through the graph"),
+        0,
+        "a commit checked by its predicates cloned the store's shared handle for its guard"
     );
 }

@@ -1,0 +1,89 @@
+# A run of point reads answers at one point whatever is sealed or compacted
+# while it reads (ledger L-2717): a key the tail does not hold is looked for in
+# a sealed set loaded after that look, and the point is pinned.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2717-a-run-of-reads-keeps-the-set-it-began-with"
+gate = "D3"
+what = "a run of point reads looks for every key in the sealed set it began with, so a seal in the middle hides the rows it moved from the rest of the run, and a column kept from it lacks them for every later reader"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                if !std::sync::Arc::ptr_eq(&sealed, &self.sealed()) {
+'''
+new = '''
+                if ts == 0 && !std::sync::Arc::ptr_eq(&sealed, &self.sealed()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_run_of_reads_answers_at_one_point"
+fn = "a_seal_in_the_middle_hides_nothing"
+expect = "a run across a seal"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_run_of_reads_answers_at_one_point"
+fn = "two_seals_in_one_run_hide_nothing"
+expect = "a run across two seals"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_read_across_a_seal_lacks_no_row"
+fn = "a_column_kept_from_a_read_across_a_seal_holds_every_row"
+expect = "the read and the column kept from it"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_read_across_a_seal_lacks_no_row"
+fn = "a_column_warmed_across_a_seal_holds_every_row"
+expect = "a column warmed across a seal"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_read_across_a_seal_lacks_no_row"
+fn = "a_gather_split_over_the_workers_across_a_seal_lacks_no_row"
+expect = "a gather split over the workers"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_read_across_a_seal_lacks_no_row"
+fn = "a_write_whose_rows_are_read_across_a_seal_changes_them_all"
+expect = "a write whose rows were read across a seal"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_read_across_a_seal_lacks_no_row"
+fn = "a_write_by_columns_kept_across_a_seal_leaves_no_row_and_writes_no_old_value"
+expect = "a write by columns kept across a seal went wrong"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_read_across_a_seal_lacks_no_row"
+fn = "a_fold_whose_nodes_are_read_across_a_seal_leaves_the_column_right"
+expect = "a column folded across a seal holds old values"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_read_across_a_seal_lacks_no_row"
+fn = "a_vector_index_built_across_a_seal_holds_every_row"
+expect = "a vector index built across a seal"
+
+[[canary]]
+name = "d3-l2717-a-run-of-reads-does-not-pin-its-point"
+gate = "D3"
+what = "a run of point reads that takes the sealed set again does not pin its point, so a compaction in the middle retires the version of a key written again since, and the run reads it absent or newer"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let (ts, _pin) = if tail_versions { self.pin_walk(ts) } else { (clock, None) };
+'''
+new = '''
+        let (ts, _pin) = if tail_versions && ts == 0 { self.pin_walk(ts) } else { (clock, None) };
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_run_of_reads_answers_at_one_point"
+fn = "a_seal_and_a_compaction_in_the_middle_take_nothing_the_point_needs"
+expect = "a run across a compaction"

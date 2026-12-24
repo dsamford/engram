@@ -11,39 +11,16 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use engram_cypher::{Value, parse_any, parse_statement};
-use engram_graph::{Graph, ScopedExec, run_query, run_stmt};
+use engram_graph::{Graph, run_query, run_stmt};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
 
-/// The test-lane threaded executor — the server's shape.
-struct TestExec(usize);
+#[path = "support/morsel_exec.rs"]
+mod morsel_exec;
 
-impl ScopedExec for TestExec {
-    fn width(&self) -> usize {
-        self.0
-    }
-
-    fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
-        let threads = self.0.min(n).max(1);
-        let cursor = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    loop {
-                        let i = cursor.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        f(i);
-                    }
-                });
-            }
-        });
-    }
-}
+use morsel_exec::TestExec;
 
 fn ddl(g: &Graph, q: &str) {
     let s = parse_any(q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));

@@ -1,9 +1,9 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
-//! Where does the NewsArticle classification aggregate spend its time?
+//! Where does the Basin classification aggregate spend its time?
 //!
-//! On the production mirror `MATCH (a:NewsArticle)-[:PART_OF_STORY]->
-//! (s:NewsStory) WHERE a.classifiedAt IS NOT NULL AND a.pubDate >=
-//! $pubDateCutoff AND (a.abuseStatus IS NULL OR a.abuseStatus IN ['clean',
+//! On the production mirror `MATCH (a:Basin)-[:HIBERNATES_IN]->
+//! (s:Brook) WHERE a.chestnutSpan IS NOT NULL AND a.pubDate >=
+//! $pubDateCutoff AND (a.cedarFrond IS NULL OR a.cedarFrond IN ['clean',
 //! 'approved']) AND s.status IS NOT NULL RETURN s.status AS key,
 //! count(DISTINCT a) AS n` answers five groups in 145 ms (Neo4j 457) with
 //! 94,606 expressions evaluated in its trace — per row of something. This
@@ -38,7 +38,7 @@ fn iso(day: i64, minute: i64) -> String {
 fn article(i: i64) -> BTreeMap<String, Value> {
     let mut m = BTreeMap::new();
     for (k, v) in [
-        s("articleId", format!("{i:032x}")),
+        s("cedarWhorl", format!("{i:032x}")),
         s("title", format!("Article {i}: {}", "a headline ".repeat(3))),
         s("url", format!("https://news.example.net/{i}")),
         s("pubDate", iso(i % 120, i % 1440)),
@@ -51,20 +51,20 @@ fn article(i: i64) -> BTreeMap<String, Value> {
     }
     if i % 5 != 0 {
         m.insert(
-            "classifiedAt".to_string(),
+            "chestnutSpan".to_string(),
             Value::Str(iso(i % 120 + 1, i % 1440)),
         );
     }
     match i % 20 {
         0..=13 => {}
         14..=17 => {
-            m.insert("abuseStatus".to_string(), Value::Str("clean".into()));
+            m.insert("cedarFrond".to_string(), Value::Str("clean".into()));
         }
         18 => {
-            m.insert("abuseStatus".to_string(), Value::Str("approved".into()));
+            m.insert("cedarFrond".to_string(), Value::Str("approved".into()));
         }
         _ => {
-            m.insert("abuseStatus".to_string(), Value::Str("quarantined".into()));
+            m.insert("cedarFrond".to_string(), Value::Str("quarantined".into()));
         }
     }
     m.insert(
@@ -76,7 +76,7 @@ fn article(i: i64) -> BTreeMap<String, Value> {
 
 fn story(j: i64) -> BTreeMap<String, Value> {
     let mut m = BTreeMap::new();
-    m.insert("storyId".to_string(), Value::Str(format!("story-{j:08x}")));
+    m.insert("chestnutBark".to_string(), Value::Str(format!("story-{j:08x}")));
     m.insert("title".to_string(), Value::Str(format!("Story {j}")));
     if j % 10 != 0 {
         m.insert(
@@ -102,7 +102,7 @@ fn corpus(articles: i64, stories: i64) -> (Graph, std::path::PathBuf) {
     let mut story_ids = Vec::with_capacity(stories as usize);
     for j in 0..stories {
         story_ids.push(
-            g.create_node(&["NewsStory".into()], &story(j))
+            g.create_node(&["Brook".into()], &story(j))
                 .expect("story"),
         );
     }
@@ -126,11 +126,11 @@ fn corpus(articles: i64, stories: i64) -> (Graph, std::path::PathBuf) {
     }
     for i in 0..articles {
         let a = g
-            .create_node(&["NewsArticle".into()], &article(i))
+            .create_node(&["Basin".into()], &article(i))
             .expect("article");
         if i % 10 != 9 {
             let sid = story_ids[((i * 7919) % stories) as usize];
-            g.create_rel(a, "PART_OF_STORY", sid, &BTreeMap::new())
+            g.create_rel(a, "HIBERNATES_IN", sid, &BTreeMap::new())
                 .expect("part of story");
         }
         // Every 22nd article mentions one of the six names; every article
@@ -138,7 +138,7 @@ fn corpus(articles: i64, stories: i64) -> (Graph, std::path::PathBuf) {
         if i % 22 == 0 {
             g.create_rel(
                 a,
-                "MENTIONS",
+                "DRIFTS_TO",
                 entity_ids[(i / 22 % 6) as usize],
                 &BTreeMap::new(),
             )
@@ -147,7 +147,7 @@ fn corpus(articles: i64, stories: i64) -> (Graph, std::path::PathBuf) {
         for k in 0..2 {
             g.create_rel(
                 a,
-                "MENTIONS",
+                "DRIFTS_TO",
                 entity_ids[(6 + (i * 13 + k * 101) % 394) as usize],
                 &BTreeMap::new(),
             )
@@ -215,28 +215,28 @@ fn main() {
         let q = parse_statement(src).expect("parse");
         run_query(&g, &q, params.clone()).expect("run").rows.len()
     };
-    let a_pred = "a.classifiedAt IS NOT NULL AND a.pubDate >= $pubDateCutoff AND (a.abuseStatus IS NULL OR a.abuseStatus IN ['clean', 'approved'])";
+    let a_pred = "a.chestnutSpan IS NOT NULL AND a.pubDate >= $pubDateCutoff AND (a.cedarFrond IS NULL OR a.cedarFrond IN ['clean', 'approved'])";
     let cases: &[(&str, String)] = &[
-        ("seed-count", format!("MATCH (a:NewsArticle) WHERE {a_pred} RETURN count(a) AS n")),
-        ("label-group", format!("MATCH (a:NewsArticle) WHERE {a_pred} RETURN a.source AS key, count(a) AS n")),
-        ("label-group-dist", format!("MATCH (a:NewsArticle) WHERE {a_pred} RETURN a.source AS key, count(DISTINCT a) AS n")),
-        ("label-group-coal", format!("MATCH (a:NewsArticle) WHERE {a_pred} RETURN coalesce(a.abuseStatus, 'none') AS key, count(*) AS n")),
-        ("hop-count", format!("MATCH (a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WHERE {a_pred} RETURN count(*) AS n")),
-        ("hop-s-pred", format!("MATCH (a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WHERE {a_pred} AND s.status IS NOT NULL RETURN count(*) AS n")),
-        ("group-count", format!("MATCH (a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WHERE {a_pred} AND s.status IS NOT NULL RETURN s.status AS key, count(a) AS n")),
-        ("orig", format!("MATCH (a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WHERE {a_pred} AND s.status IS NOT NULL RETURN s.status AS key, count(DISTINCT a) AS n")),
-        ("no-or", String::from("MATCH (a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WHERE a.classifiedAt IS NOT NULL AND a.pubDate >= $pubDateCutoff AND s.status IS NOT NULL RETURN s.status AS key, count(DISTINCT a) AS n")),
-        ("global-distinct", format!("MATCH (a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WHERE {a_pred} AND s.status IS NOT NULL RETURN count(DISTINCT a) AS n")),
-        ("overlap-6", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WHERE a.classifiedAt IS NOT NULL AND a.classifiedAt >= $pubDateCutoff WITH s, count(DISTINCT entName) AS overlap RETURN s.storyId AS storyId, overlap ORDER BY overlap DESC LIMIT 1".to_string()),
-        ("overlap-hop", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle) RETURN count(*) AS n".to_string()),
-        ("overlap-2hop", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) RETURN count(*) AS n".to_string()),
-        ("overlap-where-null", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WHERE a.classifiedAt IS NOT NULL RETURN count(*) AS n".to_string()),
-        ("overlap-where-cmp", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WHERE a.classifiedAt >= $pubDateCutoff RETURN count(*) AS n".to_string()),
-        ("overlap-agg-only", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WITH s, count(DISTINCT entName) AS overlap RETURN s.storyId AS storyId, overlap ORDER BY overlap DESC LIMIT 1".to_string()),
-        ("overlap-agg-count", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WITH s, count(*) AS overlap RETURN s.storyId AS storyId, overlap ORDER BY overlap DESC LIMIT 1".to_string()),
-        ("overlap-agg-noorder", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WITH s, count(*) AS overlap RETURN s.storyId AS storyId, overlap".to_string()),
-        ("overlap-agg-withorder", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WITH s, count(*) AS overlap ORDER BY overlap DESC LIMIT 1 RETURN s.storyId AS storyId, overlap".to_string()),
-        ("overlap-agg-idkey", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:MENTIONS]-(a:NewsArticle)-[:PART_OF_STORY]->(s:NewsStory) WITH s.storyId AS storyId, count(*) AS overlap RETURN storyId, overlap ORDER BY overlap DESC LIMIT 1".to_string()),
+        ("seed-count", format!("MATCH (a:Basin) WHERE {a_pred} RETURN count(a) AS n")),
+        ("label-group", format!("MATCH (a:Basin) WHERE {a_pred} RETURN a.source AS key, count(a) AS n")),
+        ("label-group-dist", format!("MATCH (a:Basin) WHERE {a_pred} RETURN a.source AS key, count(DISTINCT a) AS n")),
+        ("label-group-coal", format!("MATCH (a:Basin) WHERE {a_pred} RETURN coalesce(a.cedarFrond, 'none') AS key, count(*) AS n")),
+        ("hop-count", format!("MATCH (a:Basin)-[:HIBERNATES_IN]->(s:Brook) WHERE {a_pred} RETURN count(*) AS n")),
+        ("hop-s-pred", format!("MATCH (a:Basin)-[:HIBERNATES_IN]->(s:Brook) WHERE {a_pred} AND s.status IS NOT NULL RETURN count(*) AS n")),
+        ("group-count", format!("MATCH (a:Basin)-[:HIBERNATES_IN]->(s:Brook) WHERE {a_pred} AND s.status IS NOT NULL RETURN s.status AS key, count(a) AS n")),
+        ("orig", format!("MATCH (a:Basin)-[:HIBERNATES_IN]->(s:Brook) WHERE {a_pred} AND s.status IS NOT NULL RETURN s.status AS key, count(DISTINCT a) AS n")),
+        ("no-or", String::from("MATCH (a:Basin)-[:HIBERNATES_IN]->(s:Brook) WHERE a.chestnutSpan IS NOT NULL AND a.pubDate >= $pubDateCutoff AND s.status IS NOT NULL RETURN s.status AS key, count(DISTINCT a) AS n")),
+        ("global-distinct", format!("MATCH (a:Basin)-[:HIBERNATES_IN]->(s:Brook) WHERE {a_pred} AND s.status IS NOT NULL RETURN count(DISTINCT a) AS n")),
+        ("overlap-6", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) WHERE a.chestnutSpan IS NOT NULL AND a.chestnutSpan >= $pubDateCutoff WITH s, count(DISTINCT entName) AS overlap RETURN s.chestnutBark AS chestnutBark, overlap ORDER BY overlap DESC LIMIT 1".to_string()),
+        ("overlap-hop", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin) RETURN count(*) AS n".to_string()),
+        ("overlap-2hop", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) RETURN count(*) AS n".to_string()),
+        ("overlap-where-null", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) WHERE a.chestnutSpan IS NOT NULL RETURN count(*) AS n".to_string()),
+        ("overlap-where-cmp", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) WHERE a.chestnutSpan >= $pubDateCutoff RETURN count(*) AS n".to_string()),
+        ("overlap-agg-only", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) WITH s, count(DISTINCT entName) AS overlap RETURN s.chestnutBark AS chestnutBark, overlap ORDER BY overlap DESC LIMIT 1".to_string()),
+        ("overlap-agg-count", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) WITH s, count(*) AS overlap RETURN s.chestnutBark AS chestnutBark, overlap ORDER BY overlap DESC LIMIT 1".to_string()),
+        ("overlap-agg-noorder", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) WITH s, count(*) AS overlap RETURN s.chestnutBark AS chestnutBark, overlap".to_string()),
+        ("overlap-agg-withorder", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) WITH s, count(*) AS overlap ORDER BY overlap DESC LIMIT 1 RETURN s.chestnutBark AS chestnutBark, overlap".to_string()),
+        ("overlap-agg-idkey", "UNWIND $entities AS entName MATCH (e:Entity {name: entName})<-[:DRIFTS_TO]-(a:Basin)-[:HIBERNATES_IN]->(s:Brook) WITH s.chestnutBark AS chestnutBark, count(*) AS overlap RETURN chestnutBark, overlap ORDER BY overlap DESC LIMIT 1".to_string()),
     ];
     for (label, src) in cases {
         time(label, iters, || run(src));

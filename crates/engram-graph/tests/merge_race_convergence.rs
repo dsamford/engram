@@ -126,7 +126,10 @@ fn concurrent_merges_of_one_value_all_succeed_and_converge() {
     use std::sync::Arc;
     let g = Arc::new(graph());
     ddl(&g, "CREATE CONSTRAINT mu FOR (n:M) REQUIRE n.u IS UNIQUE");
-    ddl(&g, "CREATE INDEX m_u FOR (n:M) ON (n.u)");
+    // The constraint's own index covers its schema, and a second one is made
+    // no more, as Neo4j makes none (ledger L-2167): IF NOT EXISTS is answered
+    // with nothing, and the MERGE is answered from the constraint's markers.
+    ddl(&g, "CREATE INDEX m_u IF NOT EXISTS FOR (n:M) ON (n.u)");
 
     for round in 0..12i64 {
         let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));

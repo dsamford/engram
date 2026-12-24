@@ -1,0 +1,28 @@
+# The reclaim line's order where no room is lent, under a gate of
+# ServerSeam's (ledger L-2534).
+#
+# Where no test lends the block cache's room, the line refuses the
+# statements past their share for all that is past the target before the
+# first tier moves: the memory a cut of the cache frees comes back late, so a
+# statement borrowing past its share beside a warm cache is refused before
+# the cache is cut.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-the-lines-order-is-the-lent-rooms-without-the-room"
+gate = "D3"
+what = "with no room lent the line counts the first tier before it refuses, so a statement borrowing past its share beside a warm cache runs on while the cache is cut, its memory coming back late"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+            let short = if engram_graph::stmt_memory::lends_cache_room() { need.saturating_sub(first_tier) } else { need };
+'''
+new = '''
+            let short = need.saturating_sub(first_tier);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::where_no_room_is_lent_a_borrower_past_its_share_is_refused_at_the_line_before_the_cache_is_cut"
+expect = "the block cache was cut before a borrower past its share was refused, with no room lent"

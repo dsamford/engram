@@ -1,0 +1,26 @@
+[package]
+name = "engram-authz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Identity and authorization: principals, authenticators, the grant model, session policy, and login throttling."
+
+# No clock, no thread, no network: time is an argument (`now_ms`) and
+# randomness is the injected `KeyRng`, so the simulation drives this crate
+# exactly as the server does.
+[dependencies]
+engram-key.workspace = true
+engram-observe.workspace = true
+engram-crypto.workspace = true
+argon2.workspace = true
+zeroize.workspace = true
+# SHA-256 of a claimed principal's name, so the login throttle's entries are
+# one size whatever a client claims; already on the c-deps allow-list.
+ring = "0.17"
+
+[dev-dependencies]
+engram-crypto = { workspace = true, features = ["deterministic-keys"] }
+
+[lints]
+workspace = true

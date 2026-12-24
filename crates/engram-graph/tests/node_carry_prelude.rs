@@ -16,6 +16,8 @@ use engram_store::Store;
 
 fn g() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    // Off by default: the clause's node or list is run ahead (ledger L-2726).
+    g.set_prelude_hands_on_entities(true);
     let mk = |label: &str, props: &[(&str, Value)]| {
         let mut m = BTreeMap::new();
         for (k, v) in props {

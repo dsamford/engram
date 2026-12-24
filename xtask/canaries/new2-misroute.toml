@@ -1,0 +1,47 @@
+# NEW-2's misroute, under gate G3: nothing one tenant observes depends on
+# another's data. A statement reads, writes and opens keys only within its
+# key view (NEW-1), so a graph that answers to one namespace while its rows
+# are another's, the routing fault the view exists to refuse, is refused
+# by name and returns nothing of the other namespace.
+#
+# The change admits every prefix at the store's read entry. Rows still in
+# the tail are held in the clear, so a misrouted read answers with the
+# other namespace's values: crates/engram-graph/tests/a_misrouted_statement_
+# reads_nothing_of_another_namespace.rs must report it answered, for a read,
+# a procedure and a read through USE NAMESPACE. Its write test is not named:
+# a write is held at the store's write entry, which this change leaves be.
+
+[[canary]]
+name = "g3-the-store-reads-a-prefix-outside-the-key-view"
+gate = "G3"
+what = "the store's read entry admits a row of any prefix, whatever the statement's key view names, so a misrouted graph reads another namespace's rows"
+file = "crates/engram-store/src/key_view.rs"
+old = '''
+pub(crate) fn admit_read(views: &ViewsRequired, prefix: &KeyPrefix) -> bool {
+    admit_read_at(views, prefix.realm, prefix.namespace)
+}
+'''
+new = '''
+pub(crate) fn admit_read(views: &ViewsRequired, prefix: &KeyPrefix) -> bool {
+    let _ = (views, prefix);
+    true
+}
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_misrouted_statement_reads_nothing_of_another_namespace"
+fn = "a_misrouted_read_is_refused_in_the_tail_and_in_sealed_pages_serially_and_on_six_workers"
+expect = "was answered through a misrouted graph"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_misrouted_statement_reads_nothing_of_another_namespace"
+fn = "a_misrouted_procedure_call_is_refused_in_the_tail_and_in_sealed_pages"
+expect = "was answered through a misrouted graph"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_misrouted_statement_reads_nothing_of_another_namespace"
+fn = "a_misroute_through_use_namespace_is_refused"
+expect = "was answered through a misrouted graph"

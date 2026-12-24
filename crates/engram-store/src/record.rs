@@ -114,6 +114,13 @@ impl Record {
         out
     }
 
+    /// The bytes [`Record::encode`] makes, without making them: what a
+    /// writer holds to the store's bound before it writes anything of the
+    /// record (ledger L-2402).
+    pub fn encoded_len(&self) -> usize {
+        self.props.values().fold(4usize, |n, v| n.saturating_add(4).saturating_add(v.len()))
+    }
+
     /// Decode a record, keeping every property — understood or not.
     pub fn decode(buf: &[u8]) -> Result<Self, RecordError> {
         let count = u32::from_le_bytes(
@@ -159,7 +166,7 @@ impl Record {
     /// bytes), so a corrupt record is refused here exactly as it is there;
     /// only the copying differs. A projected node materialisation used to
     /// decode the whole record — one `Vec` per property, thirty for a
-    /// platform `ManagedRepo` — and then name every property before checking
+    /// platform `Elm` — and then name every property before checking
     /// whether it was wanted: ~15 µs per row for two properties, against
     /// Neo4j's ~7. The record layer already knew how to skip; this is that
     /// knowledge applied to more than one property at a time.
@@ -504,5 +511,28 @@ mod projected_tests {
             Record::decode_projected(&enc, &[9]),
             Err(RecordError::DuplicateProperty(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod the_encoded_length {
+    use super::*;
+
+    /// What `encoded_len` says is what `encode` makes, for an empty record,
+    /// one property, several, one replaced by a longer value and one removed
+    /// (ledger L-2402).
+    #[test]
+    fn the_encoded_length_is_the_encodings() {
+        let mut r = Record::new();
+        assert_eq!(r.encoded_len(), r.encode().len());
+        r.set(PropertyId(3), vec![7; 10]);
+        assert_eq!(r.encoded_len(), r.encode().len());
+        r.set(PropertyId(1), vec![1; 300]);
+        r.set(PropertyId(9), Vec::new());
+        assert_eq!(r.encoded_len(), r.encode().len());
+        r.set(PropertyId(3), vec![8; 1_000]);
+        assert_eq!(r.encoded_len(), r.encode().len());
+        r.remove(PropertyId(1));
+        assert_eq!(r.encoded_len(), r.encode().len());
     }
 }

@@ -1,0 +1,403 @@
+# H11's engine workers, under gate G4: while more than one tenant's realm is
+# served, one realm's sessions run on at most `workers - 1` engine workers,
+# so a neighbour's long statements leave another realm a worker.
+#
+# The share itself, taken away, is the G4 entry
+# `g4-a-realm-runs-on-every-worker` (xtask/canaries/g4.toml), which names
+# the tests of crates/engram-server/tests/a_long_statement_in_one_realm_does_
+# not_stall_another_realms_short_query.rs it fails. These two take away what
+# the share is counted by: the realm a session acts in, and the live count of
+# the tenants served.
+
+[[canary]]
+name = "g4-a-tenants-administrator-acts-in-the-system-realm"
+gate = "G4"
+what = "a tenant's administrator, bound to no graph, acts in the system realm instead of its tenant's, so its statements take a worker share of their own beside its tenant's"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let acts_in = proven
+            .or(realm.filter(|r| realms.contains(r)))
+            .unwrap_or(engram_authz::SYSTEM_REALM);
+'''
+new = '''
+        let acts_in = proven
+            .unwrap_or(engram_authz::SYSTEM_REALM);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_long_statement_in_one_realm_does_not_stall_another_realms_short_query"
+fn = "a_tenants_administrator_is_held_to_its_tenants_share_of_the_workers"
+# The session's own assertion, which a debug build makes on the engine
+# worker as the statement is dispatched, names it first.
+expect = "acts in the tenant it was counted against"
+
+# One change, two gates' worth of shares: the realm count the engine workers'
+# share reads is the one the connection caps and the realm-wide limits read,
+# so a tenant declared by statement leaves both undivided.
+[[canary]]
+name = "g4-a-tenant-declared-by-statement-is-not-counted"
+gate = "G4"
+what = "a namespace declared by statement is served without recounting the tenants, so a second tenant onboarded at run time leaves the first holding every worker, every connection slot and the whole realm-wide rate"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        self.realms.set(tenant_realms(&next, &retired));
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_long_statement_in_one_realm_does_not_stall_another_realms_short_query"
+fn = "a_realm_declared_by_statement_divides_the_workers_too"
+expect = "its worker is held by another realm's statement"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "one_realm_cannot_hold_every_connection_slot"
+fn = "the_tenants_dividing_the_server_are_counted_as_it_serves_them"
+expect = "realm 1 holds six of eight slots and logged on a seventh beside a declared second tenant"
+
+# The administrators' own allowance (the owner's decision of 2026-10-17, item
+# 54): an administrator's statement, bound to no graph, runs on a worker of
+# its own and never on the one the last tenant would find; and a tenant's
+# turn kept on its worker gives it up to an administrator's statement held.
+
+[[canary]]
+name = "g4-an-administrators-statement-takes-the-last-tenants-worker"
+gate = "G4"
+what = "an administrator's statement runs whenever fewer than its allowance run, so beside one tenant on its full share it takes the last worker, and the other tenant finds none"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        admins <= ADMIN_WORKERS && (busy_tenants >= room.tenants || tenants + admins < room.workers)
+'''
+new = '''
+        let _ = (busy_tenants, tenants, room);
+        admins <= ADMIN_WORKERS
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::a_long_administrative_statement_leaves_the_last_tenant_a_worker"
+expect = "an administrator's statement took the last of the four workers, beside tenant 1's three"
+
+[[canary]]
+name = "g4-a-kept-turn-passes-an-administrators-statement-held"
+gate = "G4"
+what = "a tenant's turn that ends with its next statement already come keeps its worker past an administrator's statement held for one, so a tenant on its full share that pipelines holds every administrator back for as long as it sends"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            && (turns.realm == engram_authz::SYSTEM_REALM
+                || (self.admin.held.load(Ordering::SeqCst) > 0
+                    && self.admin.running.load(Ordering::SeqCst) < ADMIN_WORKERS));
+'''
+new = '''
+            && turns.realm == engram_authz::SYSTEM_REALM;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::a_tenants_pipelined_turn_gives_its_worker_up_to_an_administrators_statement_held"
+expect = "tenant 1's turn kept its worker past an administrator's statement held for one"
+
+# The dispatch at thousands of tenants (the owner's item 48), under the one
+# lock every turn taken from the queue takes: a count of the sessions a worker
+# could take stops at a session for every worker (ledger L-1643), and the
+# weighing of every realm's turns beside an administrator's statement lets go
+# of the counts nothing holds any more (ledger L-1718).
+
+[[canary]]
+name = "g4-the-count-of-sessions-to-take-walks-every-realm-held"
+gate = "G4"
+what = "the count of the sessions a worker could take walks every realm held instead of stopping at a session for every worker, so past the workers, at ten thousand tenants, every turn taken from the queue walks ten thousand realms under the dispatch's one lock"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            if held >= workers {
+                break;
+            }
+'''
+# `workers` kept in use, so the change builds under CI's `-D warnings`.
+new = '''
+            let _ = workers;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::at_ten_thousand_tenants_a_pick_looks_at_a_few_of_the_realms_held_not_all"
+expect = "a pick and its count looked at the realms held"
+
+[[canary]]
+name = "g4-the-turn-counts-of-tenants-come-and-gone-are-kept-for-good"
+gate = "G4"
+what = "no count of a realm's running turns is ever let go of, neither by the weighing of every realm's turns nor by the turns taken from the queue, so once thousands of tenants have come and gone the map holds every one of their counts for the life of the process, and each turn weighed beside an administrator's statement walks them all under the dispatch's one lock"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        Arc::strong_count(t) == 1
+            && t.running.load(Ordering::SeqCst) == 0
+            && t.held.load(Ordering::SeqCst) == 0
+            && t.served.load(Ordering::Relaxed) <= floor
+'''
+new = '''
+        let _ = (t, floor);
+        false
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::after_ten_thousand_tenants_have_come_and_gone_a_turn_beside_an_administrator_walks_few_counts"
+expect = "realms' counts, after 10000 tenants had come and gone"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::while_no_administrator_acts_the_counts_of_ten_thousand_tenants_come_and_gone_are_let_go_of"
+expect = "O(realms ever served) for the life of the process"
+
+# Ledger L-1806: where nothing weighs every realm's turns — no administrator
+# acting, or the tenants outnumbering the workers — the turns taken from the
+# queue let go of the counts nothing needs.
+[[canary]]
+name = "g4-the-turn-counts-are-let-go-of-only-beside-an-administrator"
+gate = "G4"
+what = "the turns taken from the queue let go of no count, so only the weighing beside an administrator's statement does, and a server where no administrator acts, or whose tenants outnumber its workers, keeps the count of every realm it ever served"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        if self.counts() {
+            s.let_go_some();
+        }
+'''
+new = '''
+        if self.counts() && s.closed {
+            s.let_go_some();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::while_no_administrator_acts_the_counts_of_ten_thousand_tenants_come_and_gone_are_let_go_of"
+expect = "O(realms ever served) for the life of the process"
+
+# Ledger L-1806: a count made again after it was let go of ranks its realm as
+# served when its session came, so letting counts go moves no realm ahead.
+[[canary]]
+name = "g4-a-realm-counted-afresh-ranks-as-never-served"
+gate = "G4"
+what = "a realm's count made afresh ranks the realm as never served while realms take turns, so a tenant whose count was let go of goes before every realm waiting, among them those that waited since before its last turn, by ending its sessions and opening new ones"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            served: std::sync::atomic::AtomicU64::new(since),
+'''
+new = '''
+            served: std::sync::atomic::AtomicU64::new(since.min(0)),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::a_tenant_whose_count_was_let_go_of_does_not_go_before_a_realm_waiting_since_before_its_last_turn"
+expect = "went before realm 3, which had waited since before realm 1's"
+
+# The other half of the rule: a count a session's inbox holds is kept.
+[[canary]]
+name = "g4-a-turn-count-a-sessions-inbox-holds-is-let-go-of"
+gate = "G4"
+what = "a count no turn runs in and no session is held for is let go of while a session's inbox still holds it, so a hand-off to that session's last worker admits it under a count no longer in the map, the queue makes its realm a second count for its next session, and the realm runs past its share"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        Arc::strong_count(t) == 1
+            && t.running.load(Ordering::SeqCst) == 0
+'''
+new = '''
+        t.running.load(Ordering::SeqCst) == 0
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::a_count_a_sessions_inbox_holds_is_not_let_go_of_beside_an_administrators_statement"
+expect = "tenant 1 ran past its share of one worker"
+
+# Ledger L-1806: a count is kept while a session of its realm waits in the
+# queue from before the realm's last turn.
+[[canary]]
+name = "g4-a-count-is-let-go-of-while-a-session-waits-from-before-its-last-turn"
+gate = "G4"
+what = "a count nothing holds is let go of while a session of its realm waits in the queue from before the realm's last turn, so the count made again for that session ranks the realm as served when the session came, and it goes before a realm served before its last turn"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            && t.served.load(Ordering::Relaxed) <= floor
+'''
+new = '''
+            && t.served.load(Ordering::Relaxed) <= u64::MAX.max(floor)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::a_count_is_kept_while_a_session_of_its_realm_waits_from_before_its_last_turn"
+expect = "went before realm 3, served before realm 1's last turn"
+
+# Ledger L-1806, the review's burst case: the turn that ends a session's hold
+# on its realm's count gives the count back, and it goes once nothing else
+# holds it, whether the close went by the queue or past it.
+[[canary]]
+name = "g4-a-count-is-let-go-of-only-by-the-turns-taken-from-the-queue"
+gate = "G4"
+what = "a session's close gives its realm's count back to no one, so only the turns taken from the queue let counts go, two at each: ten thousand sessions open at once and then closed past the queue, as on a server with a worker idle, leave their ten thousand counts, and keep them for good while every turn goes past the queue"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        dispatch.let_go_of([dropped, counted]);
+'''
+# Both still used, so the change builds under CI's `-D warnings`.
+new = '''
+        let _ = (dropped, counted);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::when_ten_thousand_tenants_sessions_open_together_close_their_counts_are_let_go_of"
+expect = "the counts of the most realms ever in use at once"
+
+# Ledger L-1806: a count nothing needs at its session's close but for a
+# session waiting from before its realm's last turn is let go of at the first
+# turn taken from the queue once that session has been served.
+[[canary]]
+name = "g4-the-counts-kept-for-a-waiting-session-are-left-to-the-sweep"
+gate = "G4"
+what = "a count nothing needs at its session's close but for a session waiting from before its realm's last turn is not kept for the turn that serves that session, so only the sweep of two counts a turn lets it go: ten thousand sessions closed in their turns while one waited from before them leave their counts for five thousand turns more"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                self.let_go_later.insert((t.served.load(Ordering::Relaxed), realm));
+'''
+new = '''
+                let _ = &self.let_go_later;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::the_counts_kept_for_a_session_waiting_from_before_their_last_turns_are_let_go_of_once_it_is_served"
+expect = "each left for the turns taken from the queue to reach"
+
+# Ledger L-1831: a thread's memo of the adjacency tables it read keeps no
+# table of a graph dropped or a view finished; an engine worker about to park
+# lets go of the tables nothing else holds and keeps its graphs' current
+# ones, which cost no memory of their own; and a worker idle past its grace
+# lets go of every one. The memo is a thread's own, and no share counts what
+# it keeps.
+[[canary]]
+name = "g4-an-idle-worker-keeps-the-adjacency-tables-its-memo-holds"
+gate = "G4"
+what = "an engine worker idle past its grace keeps the adjacency tables its thread's memo holds, so a worker standing idle keeps alive, past any share that counts them, the tables its last statements read, among them any table their graph replaced, or any graph dropped, while it was parked"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                            engram_graph::let_go_of_this_threads_adjacency_tables();
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::a_worker_idle_past_its_grace_lets_go_of_every_adjacency_table_its_memo_holds"
+expect = "a worker idle past its grace kept the adjacency table its graph still held"
+
+[[canary]]
+name = "g4-a-parked-worker-lets-go-of-the-adjacency-tables-its-graph-still-holds"
+gate = "G4"
+what = "an engine worker lets go of every adjacency table its memo holds at every park, its graphs' current tables too, which frees no memory: below saturation, where a worker that served only sockets parks whenever nothing waits, nearly every statement looks each table it reads up again and files it, writing counts every worker shares"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            engram_graph::let_go_of_this_threads_adjacency_tables_nothing_else_holds();
+'''
+new = '''
+            engram_graph::let_go_of_this_threads_adjacency_tables();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::a_worker_parked_a_moment_keeps_the_adjacency_tables_its_graph_still_holds"
+expect = "a worker parked a moment let go of the adjacency table its graph still held"
+
+[[canary]]
+name = "g4-a-parked-worker-keeps-the-adjacency-tables-of-a-graph-dropped-elsewhere"
+gate = "G4"
+what = "an engine worker about to park lets go of no adjacency table its memo holds, so until its idle grace ends it keeps the tables of a graph dropped on another thread, and those its graphs replaced, past any share that counts them"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            engram_graph::let_go_of_this_threads_adjacency_tables_nothing_else_holds();
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::a_worker_about_to_park_lets_go_of_the_adjacency_tables_of_a_graph_dropped_elsewhere"
+expect = "a worker parked holding the adjacency table of a graph dropped on another thread"
+
+[[canary]]
+name = "g4-a-thread-about-to-park-keeps-a-table-only-its-memo-holds"
+gate = "G4"
+what = "a thread about to park lets go of no table its memo holds but those of graphs dropped, so a table its graph has replaced, which only the thread's memo holds, stays alive while the thread stands parked"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        for _ in 0..set.let_go_where(|e| std::sync::Arc::strong_count(&e.snap) == 1) {
+'''
+new = '''
+        for _ in 0..set.let_go_where(|e| std::sync::Arc::strong_count(&e.snap) == 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "adj_memo_tests::a_thread_about_to_park_keeps_the_tables_their_graph_holds_and_lets_go_of_those_nothing_else_holds"
+expect = "the thread's memo kept a table its graph had replaced, which nothing else held"
+
+[[canary]]
+name = "g4-a-dropped-graphs-tables-stay-in-the-dropping-threads-memo"
+gate = "G4"
+what = "a graph dropped, or a transaction's view finished, leaves its adjacency tables in the memo of the thread that dropped it, which never serves them again, as no graph has that id, and keeps them until it reads other tables"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            for _ in 0..set.let_go_where(|e| e.graph == self.graph_id) {
+'''
+new = '''
+            for _ in 0..set.let_go_where(|e| e.graph == self.graph_id && e.graph == 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "adj_memo_tests::a_graph_dropped_leaves_no_table_in_the_memo_of_the_thread_that_drops_it"
+expect = "the thread's memo kept a table of a graph dropped on it"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "adj_memo_tests::a_view_finished_leaves_no_table_in_the_memo_of_the_thread_that_ends_it"
+expect = "the thread's memo kept a table of a view finished on it"
+
+[[canary]]
+name = "g4-a-dropped-graphs-tables-stay-in-another-threads-memo"
+gate = "G4"
+what = "a statement does not let go of its thread's memos of the tables of graphs dropped since, so a thread whose statements read only tables it holds already keeps a dropped graph's tables for as long as it runs"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    crate::let_go_of_memos_of_graphs_gone();
+'''
+# The function still named, so the change builds under CI's `-D warnings`.
+new = '''
+    let _ = crate::let_go_of_memos_of_graphs_gone as fn();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "adj_memo_tests::a_graph_dropped_leaves_no_table_in_another_threads_memo_past_its_next_statement"
+expect = "a thread's memo kept a table of a graph dropped on another thread past its next statement"

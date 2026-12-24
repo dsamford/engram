@@ -1,92 +1,122 @@
 # Tuning guide
 
-Organised by the symptom you have, not by the flag you might want. The
-[CLI reference](./cli.md) is the field-by-field list; this page is what to
-reach for and why.
+Start from the symptom. Each section says how to confirm the cause, what to change, and what the change costs. The
+[CLI reference](./cli.md) lists every flag, and [Counters and observability](./observability.md) every metric.
+
+| Symptom | First metric to look at | Section |
+|---|---|---|
+| The first query after a restart is slow | The `warmed in` line | [First query](#my-first-query-after-a-restart-is-slow) |
+| Writes stall now and then | `engram_flusher_slow_syncs_total`, `engram_range_folds_by_reader_total` | [Stalls](#writes-stall-periodically) |
+| Every session pauses at once | `engram_flusher_slow_syncs_total` | [Pauses](#every-session-pausing-at-once) |
+| Write throughput is low | `engram_log_fsyncs_total` | [Slow writes](#writes-are-slower-than-they-should-be) |
+| Reads are slow | `engram_seed_scan_rows_total`, `engram_adj_fell_to_walk_total` | [Slow reads](#reads-are-slower-than-they-should-be) |
+| Short queries wait behind long ones | `queue` in `engram_statement_phase_micros_total` | [Waiting for a worker](#short-queries-wait-behind-long-ones) |
+| Many conflicts and retries | `engram_bolt_won_at_total` | [Conflicts](#conflicts-are-high) |
+| The graph is larger than memory | `engram_memory_adjacency_bytes`, `engram_store_paged_block_misses_total` | [Paged mode](#my-graph-is-bigger-than-ram) |
+| Queries are refused, or memory grows | `engram_memory_admission`, `engram_memory_unattributed_bytes` | [Refused queries and memory](./tuning-memory.md) |
+| Connections drop after five minutes | `engram_server_connections_closed_idle_total` | [Idle connections](#connections-drop-after-five-minutes) |
+| CPU is idle, or fully used, under load | `engram_cgroup_cpu_throttled_periods_total` | [Parallelism](#parallelism) |
 
 ## Before you change anything
 
-**Measure, then change one thing.** This project's own house rules are worth
-borrowing wholesale:
+1. Change one thing for each measurement.
+2. Use a flag where there is one. Most mechanisms have a `--no-*` flag, so you can compare the same binary with and
+   without it. Comparing two builds measures everything that differs between them.
+3. Write down what you expect before you run.
+4. Compare on the same host, at the same time, from the same data.
 
-1. One change per measurement — a run that moves two things attributes neither.
-2. Use the lever, not a rebuild — most mechanisms have a `--no-*` flag, so an
-   A/B has a real control. Not all do: a ratchet test freezes the remaining
-   debt at 40 levers the server cannot set, and the list may only shrink. If
-   the mechanism you want to test has no flag, comparing two binaries credits
-   the whole delta between them to one change.
-3. Write the prediction down *before* the run. A number explained afterwards
-   explains anything.
-4. Compare in the same window, on the same host, from the same snapshot.
-
-The stderr counters are the instrument. They print every 30 s and only when
-something moves — see [Operations](../using/operations.md).
-
----
+The metrics and the [periodic log lines](./observability-logs.md) are the instruments.
 
 ## "My first query after a restart is slow"
 
-**Check the `warmed in` startup line.**
+**Confirm.** Find this line in the start's log:
 
 ```text
-[engram-server] warmed in <ms> ms: <n> nodes, <n> out-edges, <n> in-edges, <n> adjacency table(s) holding <MB> MB …
+[engram-server] warmed in <ms> ms: <n> nodes, <n> out-edges, <n> in-edges, <n> adjacency table(s) holding <MB> MB in <MB> MB allocated, <n> more adopted from disk holding <MB> MB; …
 ```
 
-Engram builds [derived structures](../architecture/derived-structures.md)
-before it accepts connections precisely so this does not happen. If warming is
-disabled, the first query pays for building them over the whole corpus.
+**Cause.** The server builds its [derived structures](../architecture/derived-structures.md) before it accepts
+connections: this is the *warm*. Full-text indexes and property columns follow once it accepts them, and a query that
+needs a full-text index sooner waits for it. If the warm is off, or left something out, the first query that needs a structure
+builds it.
 
-Warming is on by default and has no CLI flag to disable it; if you are
-embedding the server, check `warm_caches` in
-[`ServerConfig`](./server-config.md).
+| What the line says | What to do |
+|---|---|
+| There is no such line | The warm is off. No server flag does that. In an embedding, set `warm_caches` in [`ServerConfig`](./server-config.md) |
+| `left to readers past the build line=` above 0 | Memory was at or past 80% of the ceiling as the server warmed. It kept what it loaded from disk, built no adjacency table, and left memberships and the trigram, full-text, vector and sparse indexes to their first readers. Raise the ceiling, or lower `--paged-cache-mb` |
+| The warm itself is long | Read its last part, the time by phase |
 
-If warming itself is too slow, that number tells you what it is spending, and
-in paged mode the derived sidecar lets a restart adopt structures from disk
-rather than rebuild them.
+The phases, in milliseconds:
 
----
+```text
+by phase: memberships <n> in <ms> ms, counts in <ms> ms, range <n> adopted (<n> over an older set, caught up) and <n> built in <ms> ms, composite <n> in <ms> ms, trigram <n> in <ms> ms, fulltext <n> in <ms> ms, vector <n> in <ms> ms, sparse <n> in <ms> ms, adjacency out <n> kept, <n> repaired, <n> retracted and <n> rebuilt in <ms> ms (walked: <why>), adjacency in <n> kept, <n> repaired, <n> retracted and <n> rebuilt in <ms> ms (walked: <why>), property columns <n> of <n> in <ms> ms
+```
+
+A paged server saves its structures beside the segments and loads them at the next start. `adopted`, `kept` and
+`repaired` are the cheap outcomes, and `built` and `rebuilt` the expensive ones.
+
+- `over an older set` means the file was saved for an earlier set of segments and then caught up.
+- `retracted` means a table for one relationship type could not be repaired. Reads of that type use the table of all
+  types until a background thread builds it again. The same is true of a type the file did not hold.
+- A direction is walked, which reads every relationship, only when its table of all types is missing or cannot be
+  repaired. `(walked: …)` says why: `no untyped table`, or `the untyped table's repair refused` with a reason: its
+  change log was too short, too many nodes changed, or a repair would have cost more.
+- `not walked past the build line` means memory was short, and `walk stopped` that a stop interrupted it.
+
+**Change.** On a paged server, call `engram.checkpoint` before a planned stop, so the saved structures are current:
+see [Checkpointing](../using/operations-maintenance.md#checkpointing). An embedding reads the same phases from `Graph::warm_timed`.
 
 ## "Writes stall periodically"
 
-**The most likely cause is the derived-structure refresh.**
+**Confirm.** `engram_range_folds_by_reader_total`, `engram_members_folds_by_reader_total` or
+`engram_adj_repair_beat_the_walk_total` rising says that readers are paying for upkeep.
+`engram_server_maintenance_refresh_runs_total` standing still says that a refresh pass has not come back.
 
-Every adjacency table and membership snapshot catches up from a change log. If
-that catch-up happens on a *reader*, one unlucky query pays for every write
-since the last read. After a write-only burst with no reader between, the first
-read afterwards stalls for as long as the whole catch-up takes.
+**Cause.** Adjacency tables, memberships and indexes catch up from change logs. After a burst of writes, whoever reads
+first would pay for all of it. A background refresh does that work instead. It is on by default, and it costs the
+writers some throughput while they write.
 
-The maintenance thread exists to prevent that, and it is on by default:
-
-| flag | default | effect |
+| Flag | Default | Effect |
 |---|---|---|
-| `--refresh-after-writes N` | 8192 | commit-clock **stamps** between refreshes; a Bolt write statement is about three |
-| `--maintenance-tick-secs N` | 5 | the tick, as a floor under refresh frequency |
-| `--refresh-pass-rows N` | 250000 | rows one pass may re-read before deferring the rest |
+| `--refresh-after-writes N` | 8192 | Commit stamps between refreshes. A Bolt write statement takes about three |
+| `--maintenance-tick-secs N` | 5 | The longest time between refreshes |
+| `--refresh-pass-rows N` | 250000 | Rows one pass may re-read, over every graph. The rest waits for the next pass |
 
-The pass is now bounded rather than open-ended. It shares its row budget max-min
-across every stale table instead of taking one unbounded repair; it runs on its
-own thread rather than at the tail of the storage loop, where a spill or a
-compaction could hold it up; it prices a repair from its change logs' lengths
-rather than by walking them; it does not meter a membership catch-up the label's
-log already covers, because that catch-up re-reads no rows; and a reader
-publishes its overlay for the pass to fold rather than folding it on the query
-thread. Five `--no-*` arms cover those five, and they are listed in the
-[CLI reference](./cli.md) — A/B controls rather than settings, with the default
-being the measured configuration. What each one does is on
-[Derived structures](../architecture/derived-structures.md).
+**Change.**
 
-Two more mechanisms have no arm at all: past its cap a change log drops the
-oldest half rather than the whole log, and a property log's cap is set in
-proportion to the index it protects.
+- Readers pay for folds: refresh more often, with a lower `--refresh-after-writes`. Each pass takes less, and writers pay
+  a little more.
+- Passes are too heavy: lower `--refresh-pass-rows`. Structures stay behind for longer.
+- Nothing reads until the load is over: `--no-derived-refresh` moves the whole cost to the first reader, where it is
+  cheaper for that load.
 
-**The trade is real**: the refresh that spares the reader its stall is work the
-writers pay for during a write burst, whether or not anything reads. If your
-workload is write-only and nothing reads until later, `--no-derived-refresh`
-moves the cost back to the reader, where in that shape it is cheaper.
+How a pass shares its rows is on [Derived structures](../architecture/derived-structures.md). The flags that switch
+parts of it off are for comparison only.
 
-Watch `derived_refreshed` and `refresh_runs` in the counters.
+### Every session pausing at once
 
----
+**Confirm.** `engram_flusher_slow_syncs_total` rises, and the log says `a group-commit sync holding`.
+
+**Cause.** Every commit's reply waits for one thread's sync of the write-ahead log. On a disk the log shares, that sync
+waits behind whatever else is queued: a spilled segment, a compaction's output, a saved structure. A sync that is slow
+with nothing like that being written is the storage itself, or another process on the same disk.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--wal-dir DIR` | Beside the segments | Puts the log on a disk of its own. No bulk write is then ahead of its sync |
+| `--background-write-mb-per-sec N` | 64 | The rate a spill, a compaction and a saved structure are written at. Lower leaves the log more of the disk, and makes a compaction take longer |
+| `--background-sync-mb N` | 32 | MiB in each synced piece of a compaction or a saved structure. A spilled segment is synced once, at its end |
+
+**Change.** Give the log its own disk first. Lower the rate next.
+
+Do not lower the piece size to improve latency on a busy server. Each piece's sync is a device flush that the log's sync
+queues behind. With 2 MiB pieces the longest sync during a compaction is shorter. But under a write load, on a
+network-attached volume, the server loses 37 to 56% of its throughput while the compaction runs, and its median and
+95th-percentile latencies rise. Larger pieces do the reverse.
+
+A graph's structures are saved only while that graph is idle, and the save stops at its first write. One resting graph's
+save can still run while other tenants write, at the background rate. A compaction saves them when it ends, at the same
+rate. See [Paged mode](../architecture/paged-mode.md).
 
 ## "My graph is bigger than RAM"
 
@@ -94,235 +124,191 @@ Watch `derived_refreshed` and `refresh_runs` in the counters.
 engram-server 127.0.0.1:7687 --paged-dir ./paged --paged-cache-mb 8192
 ```
 
-Sealed segments spill to disk and are read block-by-block, so the **working
-set** rather than the corpus sets the memory floor.
+[Paged mode](../using/durability.md#paged) keeps segments on disk and reads blocks through a cache, so memory must hold
+the part of the graph you use. It is as durable as `--data-dir`.
 
-> **This is the bigger-than-RAM mode, and it is durable.** `DIR/engram.wal`
-> fronts the unsealed tail — every acknowledged write is `fsync`ed before the
-> acknowledgement and replayed on open — so paged mode trades layout against
-> `--data-dir`, not durability. What the file holds is the tail rather than the
-> history: a spill checkpoints it behind the segments it wrote, so the WAL
-> rotates and recovery means the segments and the WAL together. See
-> [Durability and recovery](../using/durability.md).
+**Confirm** that the cache is the limit:
 
-Sizing the cache: the memory line reports `cache resident/budget` alongside
-everything else the engine accounts for. If resident sits at budget and
-`unattributed` is small, the cache is the constraint and more helps. If
-`adjacency` dominates, the cache is not your problem.
+| What you see | Meaning |
+|---|---|
+| `cache` at its budget, `engram_store_paged_block_misses_total` rising | A larger cache helps |
+| `engram_store_paged_blocks_missed_distinct_last_hour` far below the misses | The same blocks are read again and again. A larger cache helps |
+| `adjacency` is the largest term | The cache is not the problem |
+| `cache target` below the budget | Memory pressure is holding the cache down. See [Sizing the block cache](./tuning-memory.md#sizing-the-block-cache) |
 
-`--compact-every S` puts a *time* floor under full compaction. It matters
-because a paged compaction **emits the adjacency CSRs and membership bases**,
-so it is also how those refresh on a low-write workload.
+Compaction has two settings:
 
----
+| Flag | Default | Effect |
+|---|---|---|
+| `--compact-every S` | Off | Compacts at least this often. It counts from the last compaction of either kind, across restarts |
+| `--compact-fold-percent P` | 25 | How large the young segments may grow, as a share of the base, before a compaction rewrites the base. Lower rewrites more. Higher leaves reads more segments to look in |
+
+No compaction starts during the warm. Each one's log line says what asked for it and which kind it is.
 
 ## "Conflicts are high"
 
-Look at the attempt distribution:
+**Confirm.** Read the attempt fields of the [counters line](./observability-logs.md#counters):
 
 ```text
 won@1=… won@2=… won@3-4=… won@5-8=… won@9+=… max_attempts=…
 txn_conflicts=… autocommit_reruns=… escalations=… escalated_losses=…
 ```
 
-Healthy is heavily weighted to `won@1`.
+A healthy server has nearly everything in `won@1`.
 
-| what you see | what it means | what to do |
+| What you see | Cause | Change |
 |---|---|---|
-| weight in `won@3+` | genuine contention on shared keys | make sure escalation is on (it is by default) |
-| high `escalations` | contenders are queueing on FIFO locks rather than racing | this is the system working |
-| conflicts on relationship writes to one hub | guard rows | keep the guard exemption on — that shape is what it exists for |
-| conflicts you cannot explain | a wide read set | narrow the statement; validation covers reads as well as writes |
+| Weight in `won@3-4` or later | Statements contend on the same keys | Write to the shared node less often, or batch. Escalation, on by default, already queues them |
+| `escalations` high | Contenders wait in a queue instead of racing | Nothing: this is the remedy working |
+| `engram_bolt_conflict_class_total{class="0"}` high | Relationship writes to one busy node | Keep the guard exemption on |
+| Conflicts you cannot place | A statement reads widely and then writes. Reads are validated too | Narrow its `MATCH` |
+| `engram_label_wide_restrictions_past_the_cap_total` rising | A transaction reads by more than 10,000 values of one label | Split it |
 
-`ENGRAM_CONFLICT_ESCALATION=0` and `--no-guard-exemption` are the A/B controls,
-not settings.
-
----
+`ENGRAM_CONFLICT_ESCALATION=0` and `--no-guard-exemption` exist for comparison only.
 
 ## "Writes are slower than they should be"
 
-**Check group commit is on.** It batches a worker's inbox, holds every reply,
-pays one `fsync`, then releases them. With one client it degrades to one fsync
-per write and costs nothing; with eight, the fsync is long enough that all
-eight share it.
+**Confirm.** Subtract `engram_audit_batches_total` from `engram_log_fsyncs_total`, because the first series counts the
+audit chain's syncs, and compare the rest with the write rate. About one sync a write, with many clients writing, means
+that syncs are not shared.
 
-Without it every write pays its own fsync, so write throughput stays flat as
-writers are added. `--no-group-commit` restores that, and exists for the A/B
-only.
+**Cause and change.**
 
-Then:
+- [Group commit](../using/durability.md#group-commit) is off: remove `--no-group-commit`. With it, writers added do not
+  add throughput.
+- The disk syncs faster than a statement runs. Then nothing queues behind a sync, and a worker's clients each pay for
+  one. More `--workers` lets more statements share it.
+- One client writes at a time. One sync a write is then the floor. Send several writes in one transaction.
 
-| flag | default | when to change |
+| Flag | Default | When to change it |
 |---|---|---|
-| `--id-reservation N` | 256 | raise for a bulk-ish write load — it removes a global mutex from N−1 of every N allocations |
-| `--workers N` | 1 | raise to use more cores; connections pin by `id % workers` |
-| `--seal-after N` | 65536 | a large tail is served from behind the write latch |
+| `--id-reservation N` | 256 | Raise it for heavy creation. New ids then take a global lock once in N |
+| `--workers N` | One for each CPU available | Raise it when `queue` time is high, lower it to leave CPU to parallel queries |
+| `--seal-after N` | 65536 | Lower it if reads slow down while you write: see below |
 
-And for a genuine corpus load, use `--bulk-ingest` —
-see [Loading data at scale](../using/bulk-loading.md).
-
----
+To load a large graph, use [bulk ingest](../using/bulk-loading.md).
 
 ## "Reads are slower than they should be"
 
-**Is the tail sealed?** Every read of a store with a non-empty tail takes the
-latch writers hold, so an unsealed corpus is served from behind the write
-lock. The tail seals once at startup and then on
-`--seal-after`.
+Work down this list.
 
-**Are derived tables serving, or is every read walking?** This is what
-`stale_served` versus `stale_declined` answers, and nothing else does: the same
-ops/s can mean either.
+1. **Is an index used?** Trace the statement with [`trace_plan`](./observability-tracing.md#per-statement-tracing), or
+   watch `engram_seed_scan_rows_total`. A `MATCH` seeks a range index when its label has at least 512 nodes and the
+   predicate selects at most 2,048 of them, and fewer than a sixteenth. Otherwise it scans, which is cheaper. `--no-property-seek`
+   forces the scan, so you can compare.
+2. **Is the index there?** `engram_seeks_scanned_for_a_let_go_index_total` rising means memory pressure took it. See
+   [Refused queries and memory](./tuning-memory.md).
+3. **Are adjacency tables serving?** Compare `engram_adj_stale_served_unmoved_total` with
+   `engram_adj_stale_declined_to_walk_total`. If reads mostly walk, refresh more often
+   with a lower `--refresh-after-writes`, or give the server more memory.
+4. **Is the write tail large?** Rows not yet sealed are read under a lock that writers hold.
+   `engram_store_span_rows_under_latches_total` shows it. The tail is sealed at the start and then every `--seal-after`
+   versions. A lower value makes more segments and more compaction.
+5. **Are there many segments?** A point read looks through segments from the newest. `engram_store_segments` should stay
+   near `--compact-after` (default 8).
+6. **Does it run in parallel?** See [Parallelism](#parallelism).
 
-**Is an index being used?** An anchored `MATCH` seeks a range index only when
-the label is large enough (512 nodes) and the predicate selective enough (16×).
-`--no-property-seek` forces the scan, so an A/B tells you whether the seek is
-helping.
+## "Short queries wait behind long ones"
 
-**Segment count.** A point read walks segments newest-first, so
-`--compact-after` (default 8) bounds it.
+**Confirm.** The `queue` phase grows in `engram_statement_phase_micros_total`, or the log says `a turn waited`.
 
----
+**Cause.** `--workers` statements run at once. Three mechanisms already limit the wait:
 
-## "A query is refused"
+| Mechanism | What it does |
+|---|---|
+| Standby workers | When a statement has held a worker for 3 ms and a session waits, a standby worker is called. `--standby-workers N` sets how many: as many as `--workers` by default, `0` for none. None is called while memory is short |
+| The lane | Two workers serve short turns that read nothing, such as logins, `BEGIN`, `COMMIT` and writes. An embedding sets `lane_workers` |
+| A tenant's share | With R tenants served, each runs on at most max(1, ⌊(N − 1)/(R − 1)⌋) of N workers at once, and on N − 1 with two tenants. One tenant cannot take every worker |
 
-```text
-row budget exceeded: the statement materialised more than <share> intermediate
-rows (its share of <budget> across <n> statement(s) in flight); it would
-exhaust memory rather than stream
-```
+**Change.** Raise `--workers` while CPU is free. If it is not, shorten the long statements, or lower
+`--query-parallelism` so that each takes fewer CPUs. If the log line says `held at a share`, one tenant's own load is the
+cause.
 
-Working as intended. The alternative is the OOM killer, which refuses nothing
-and takes every other session with it.
-
-The budget is derived from the process's memory ceiling unless `--row-budget`
-names one (the startup line says which, and from what), and it is shared:
-each statement in flight gets an equal part of it, never less than 1,000,000
-rows (or the whole budget, if that is smaller). So a statement that passes
-alone can be refused under concurrency.
-
-Fix the statement — `LIMIT`, or aggregate rather than returning rows, since
-`count(*)` is answered by a fold that never materialises what it counts. Only
-raise `--row-budget` when you know the statement. See
-[Result paging](../using/result-paging.md).
-
-A different refusal comes from the memory ceiling, `--memory-max-mb`:
-
-```text
-memory ceiling reached: the process holds <MiB> MiB of a <MiB> MiB ceiling. …
-```
-
-That statement did nothing wrong: it waited 30 s for resident memory to fall
-below the ceiling and it did not. The pressure is somewhere else — caches,
-derived structures, or a corpus larger than the ceiling — and the memory line
-below says which.
-
----
+If `behind` grows instead of `queue`, the client is sending statements behind its own. Use more connections.
 
 ## "Connections drop after five minutes"
 
-`--read-timeout-secs` defaults to 300 and reaps a connection **quiet** for that
-long. A client waiting on a long analytical query is quiet.
+**Confirm.** `engram_server_connections_closed_idle_total` rises.
 
-Raise it, or set `0` to disable — accepting that it is the slowloris guard.
+**Cause.** `--read-timeout-secs` (default 300) closes a connection that has sent nothing for that long and has nothing
+running or waiting. A client waiting for a long query is not idle: the statement timeout bounds that instead.
 
----
-
-## "Memory grows without bound"
-
-Read the memory line and find which term moves:
-
-```text
-memory: cache <n>/<budget> MB, adjacency <n> MB in <n> table(s), memberships <n> MB in <n> label(s),
-range indexes <n> MB in <n> index(es), property columns <n> MB in <n> column(s); rss <n> MB, unattributed <n> MB
-```
-
-| term growing | cause |
-|---|---|
-| `cache` | bounded by `--paged-cache-mb`; it is meant to reach budget |
-| `adjacency` | scales with `(type, direction)` pairs traversed; `--adj-overlay-fold` and `--degree-table-after` govern how much is built |
-| `property columns` | bounded by `--prop-column-budget-mb` (512 MiB by default) |
-| `unattributed` | **the one to worry about** — RSS the engine cannot account for |
-| none of them, but RSS grows | the in-memory commit log, if `--keep-full-log` is set |
-
-`--keep-full-log` retains the whole commit log — about **150 B per version**,
-growing with the corpus. It is needed only by a change-data-capture consumer.
-
-Per-statement RSS growth above 32 MiB is reported by statement, so a single
-inflating query names itself.
-
----
+**Change.** Raise it, or keep connections alive from the driver's pool. `0` turns it off. **It also protects against
+clients that open connections and send nothing**, so prefer a longer time to none.
 
 ## Parallelism
 
-Off by default. `ENGRAM_QUERY_PARALLELISM=6` installs a morsel pool of that
-width and enables parallel `expand`, the parallel count fold and the
-graph-algorithm fixpoint lane; the full list of what it arms, and what `=1`
-does, is on [Environment variables](./environment.md).
+Queries run in parallel by default, as wide as the CPUs available to the process, a container's quota included. A width
+below 2 turns it off.
 
-It is byte-identical to the serial path — partials are concatenated in morsel
-order — and query execution does not parallelise inside an explicit
-transaction, because the read-your-writes overlays and the OCC read set are
-thread-local. The graph-algorithm fixpoint is the deliberate exception: its
-morsel body reads the already-materialised projection and touches neither the
-store nor an overlay, so that hazard cannot arise and the gate is not copied.
+```sh
+engram-server 127.0.0.1:7687 --data-dir ./data --query-parallelism 6
+```
 
-Within a parallel run, the parallel **count fold** changes only the statements
-the count fold drives; a statement it does not drive runs the same either way.
-`ENGRAM_NO_PARALLEL_FOLD=1` is the A/B arm within a parallel run.
+The parallel parts are expansion, the count fold, group-by and the graph algorithms: see
+[Environment variables](./environment.md) for the full list. Results are identical to serial execution. Inside an
+explicit transaction queries run serially, and only graph algorithms run in parallel.
 
-Turning the whole layer on or off is a different comparison, and it is the one
-`ENGRAM_QUERY_PARALLELISM` decides. Measure it on your own workload against
-width 1 rather than assuming it helps: a statement can be slower in parallel
-than serially, and one that is is worth reporting.
+**`--workers` is a different setting.** Workers are how many statements run at once. Parallelism is how many threads one
+statement may use.
 
-### Width is not the only knob — the slot budget is
+**Confirm.** Read `engram_thread_runqueue_wait_micros_total` and the throttling ratio
+(`engram_cgroup_cpu_throttled_periods_total` over `engram_cgroup_cpu_periods_total`).
 
-The width is per statement, so C concurrent clients used to mean up to
-`C × width` morsel workers against whatever CPU the process actually has. Once
-those exceed the cores, adding clients makes every statement slower — throughput
-peaks and falls, and the tail lengthens. Writes do not parallelise the same way,
-so write profiles never multiply.
+| What you see | Change |
+|---|---|
+| Throttling, or a growing run-queue wait | Lower the width, or raise the CPU quota |
+| An analytical query is slow and CPU is idle | Check the quota the container has: the default width follows it |
+| One query is slower than with width 1 | Some are: a statement whose cost is one serial fold can lose. Compare against `--query-parallelism 1`, and report it |
 
-`ENGRAM_PARALLEL_SLOTS` bounds the total: a process-wide budget, defaulting to
-the width, that a statement draws from and never waits for. Finding it empty
-means running serially, which is what the engine did before parallelism existed,
-so one analytical statement is unaffected and the second concurrent one stops
-contending. Setting it to `width × clients` restores the old behaviour and is
-its A/B arm.
+### Many clients share one budget
 
-When you test it, look for throughput up **and** tail latency down at the same
-client count: that is what separates removing contention from trading one for
-the other. And expect nothing from it with one client — a lone statement always
-finds the whole budget free, so the slot budget is a concurrency mechanism and
-not a speed-up.
+All statements draw from one budget of parallel slots, equal to the width by default. A statement that finds it empty
+runs serially at once and does not wait. So one analytical query gets the whole width, and a second beside it runs
+serially. Without the budget, clients times width threads would compete for the same CPUs, and every statement would slow
+down.
 
----
+`ENGRAM_PARALLEL_SLOTS` sets the budget. Raise it only if CPU is idle with several clients. Then expect both higher
+throughput and lower tail latency: if only one improves, you have moved the contention. With a single client it changes
+nothing.
+
+With several tenants' graphs open, each holds at most `realm_parallel_percent` of the width: see
+[The configuration file](./configuration.md).
+
+`ENGRAM_NO_PARALLEL_FOLD=1` turns off only the parallel count fold, for comparison.
 
 ## Isolation
 
-`--precision-locking` closes phantoms by validating each transaction's
-node-pattern predicates against rows committed since its snapshot.
+**Precision locking** is on by default. It prevents phantoms for the [conditions that are recorded](../using/transactions-isolation.md#conditions-that-are-recorded): at commit it tests the node patterns a transaction read,
+and the relationships its hops walked, against rows committed since the transaction began. A commit that would have seen
+different rows is refused, and retried.
 
-It is an **isolation upgrade and a behaviour change**: it aborts statements
-that currently commit. Expect more conflicts. Turn it on deliberately.
+**The cost** is more conflicts when many writers read the same rows: measured, 10% fewer operations a second at 32
+clients writing one hot node, and within 1% on the read families.
 
----
+`--no-precision-locking` turns it off. **Phantoms are then possible for every condition.** Use it only if your application tolerates them.
+See [Transactions and isolation](../using/transactions.md).
 
-## The levers that are not settings
+## Flags that are not settings
 
-Most of the flag surface exists so one mechanism can be switched off and
-measured against its own control. They are listed separately in the
-[CLI reference](./cli.md), and several are documented as *slower* —
-`--single-flight-repair` measured slower than the default and exists as a
-control, not a setting.
+Most `--no-*` flags switch off one mechanism so that it can be measured against its own control. Several are slower than
+the default. The [CLI reference](./cli.md) lists them apart. If you reach for one to fix a problem, check this page
+first.
 
-If you are reaching for one of those outside an A/B, you probably want a
-different flag.
+## In the source
+
+| What | Where |
+|---|---|
+| Defaults | [`crates/engram-server/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/lib.rs): `ServerConfig` |
+| Workers, shares, the lane and standby workers | The same file: `Dispatch`, `call_standby` |
+| Seek thresholds | [`crates/engram-graph/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/lib.rs): `PROPERTY_SEEK_MIN_LABEL`, `PROPERTY_SEEK_SELECTIVITY` |
+| Pacing of bulk writes | [`crates/engram-server/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/lib.rs): `PACE_SLICE` |
+| Precision locking | [`crates/engram-graph/src/precision.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/precision.rs) |
+| Tests | [`crates/engram-server/tests/a_turn_that_waited_names_what_the_workers_ran.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/tests/a_turn_that_waited_names_what_the_workers_ran.rs) |
 
 ## Next
 
-- [Server CLI](./cli.md) — every flag with its default.
-- [Compiled-in constants](./constants.md) — the thresholds you cannot set.
-- [Counters and observability](./observability.md) — the instrument.
-- [How Engram is measured](../measurements/index.md) — the discipline.
+- [Refused queries and memory](./tuning-memory.md)
+- [Server CLI](./cli.md)
+- [Compiled-in constants](./constants.md): thresholds you cannot set
+- [How Engram is measured](../measurements/index.md)

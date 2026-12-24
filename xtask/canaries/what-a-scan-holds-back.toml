@@ -1,0 +1,85 @@
+# What a column's read that may still decline holds back until it has ended:
+# in pieces, told whole to its look, and in the order it was read (ledger
+# L-2722), under a gate of GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2722-a-read-is-told-its-entries-not-what-they-take"
+gate = "D3"
+what = "a read's look is told the bytes of the entries it holds back, not the pieces they stand in, so a statement's meter counts less than it holds"
+file = "crates/engram-store/src/held_back.rs"
+old = '''
+            self.taken += piece.capacity();
+'''
+new = '''
+            self.taken += piece.capacity().min(17);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "held_back::tests::what_it_says_it_holds_is_what_its_allocations_take"
+expect = "after 1 entries of 0 bytes"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_scan_that_may_decline_holds_back_little_and_says_so"
+fn = "the_look_is_told_what_is_held_back_and_that_is_little_more_than_the_entries"
+expect = "less than the"
+
+[[canary]]
+name = "d3-l2722-a-piece-grows-with-what-is-held"
+gate = "D3"
+what = "each piece takes as much as is held already, without a bound, so a long read has as much room unused as it uses"
+file = "crates/engram-store/src/held_back.rs"
+old = 'self.taken.clamp(FIRST, PIECE).max(need)'
+new = 'self.taken.max(FIRST).max(need).max(PIECE >> 9)'
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "held_back::tests::it_grows_by_pieces_and_leaves_little_of_them_unused"
+expect = "it grew as one list grows"
+
+[[canary]]
+name = "d3-l2722-values-apart-come-back-last-first"
+gate = "D3"
+what = "the values that stand apart are handed over from the last, so an entry is answered with another's value"
+file = "crates/engram-store/src/held_back.rs"
+old = '''
+        let mut apart = self.apart.into_iter();
+'''
+new = '''
+        let mut apart = self.apart.into_iter().rev();
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "held_back::tests::entries_of_every_length_come_back_in_order_and_whole"
+expect = "the first entry that did not come back as it was held"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_scan_that_may_decline_holds_back_little_and_says_so"
+fn = "a_read_that_may_decline_answers_as_one_that_may_not"
+expect = "the column of a paged segment"
+
+[[canary]]
+name = "d3-l2722-a-declined-read-hands-over-what-it-held"
+gate = "D3"
+what = "a read that declines hands its caller what it held back, and the caller's other path reads the same entries again"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                drop(held_back);
+'''
+new = '''
+                held_back.hand_over(f);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_scan_that_may_decline_holds_back_little_and_says_so"
+fn = "a_read_that_declines_at_its_last_entry_hands_nothing_over"
+expect = "a declined read handed entries over"

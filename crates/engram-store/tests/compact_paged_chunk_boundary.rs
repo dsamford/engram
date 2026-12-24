@@ -36,7 +36,7 @@
 //! `SegmentWriter::push` documents "Keys MUST arrive in ascending order" and
 //! guards it with a `debug_assert!` (sst.rs:284-288). Pushing a key twice
 //! violates that invariant: in a debug build the assertion fires, and in the
-//! release builds the bench pod runs it silently writes duplicate keys into a
+//! release builds the benchmark machine runs it silently writes duplicate keys into a
 //! segment that is supposed to be sorted and unique — inflating `entry_count`,
 //! `versions` and `tombstones`, which are what the delete-aware compaction
 //! trigger reads.

@@ -1,0 +1,60 @@
+[package]
+name = "engram-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Engram's C ABI: the library as `engram_c`, a shared library and one header, for every language that can call C."
+# NOT PUBLISHED YET. This crate is the C face of the `engram` library crate,
+# and that crate's package name is still the owner's decision (it is taken on
+# crates.io by an unrelated crate; docs/library-plan.md, D1). A C ABI
+# published before the library it wraps would pin a name the library has not
+# been given. What ships meanwhile is the built library and `include/engram.h`.
+publish = false
+
+[lib]
+# `engram_c`, not `engram`: this crate is built on the library crate, whose name
+# is `engram`, and two crates of one name cannot be linked into one program.
+# It is also the file a C program links: `engram_c.dll`, `libengram_c.so`.
+name = "engram_c"
+# `cdylib` is what a C program links. `rlib` is what this crate's own tests
+# link, so they call the exported functions as Rust sees them — with the
+# compiler checking every signature — and so a Rust program that wants the C
+# surface in-process (a binding's test harness) can have it.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The library. Everything this crate does, it does by calling it: there is no
+# second way into the engine here.
+engram.workspace = true
+# The PackStream codec. The compatible encoding is the Bolt server's own
+# encoder, called; parameters are decoded by the decoder a server reads a
+# client with, so what Bolt refuses in a parameter is refused here by the
+# same code.
+engram-bolt.workspace = true
+# The engine's value type: what a row holds and what the encoder walks.
+engram-cypher.workspace = true
+# The D3 registration, and the process's log sink.
+engram-observe.workspace = true
+# The handle table's slots: a lookup loads its object with no lock, so two
+# threads on two sessions never meet on one. Pure Rust, no build script;
+# already beneath the store, the graph and the server.
+arc-swap = "1"
+
+[dev-dependencies]
+# Finds the C compiler and runs it, for the conformance harness and the
+# examples: the test is a C program compiled against the real header and
+# linked against the built library. A dev-dependency only — nothing C is
+# compiled into this crate, and there is no build script. Already in the
+# lockfile, beneath `ring`.
+cc = "1"
+# The tests' TLS (crates/engram-test-tls): the authority each test binary
+# mints, the [tls] a served database is opened with, and the clients that
+# verify it, which every test reaching a listener connects through. By path
+# and without a version, so `cargo publish` leaves it out of the published
+# crate. Its one procedural macro, `rustversion`, is arc-swap's, already
+# beneath this crate.
+engram-test-tls = { path = "../engram-test-tls" }
+
+[lints]
+workspace = true

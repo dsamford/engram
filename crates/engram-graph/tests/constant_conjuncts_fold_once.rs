@@ -3,7 +3,7 @@
 //! NULL`, the parameter guard the production visibility statements wrap
 //! around every equality — is a per-statement constant. It used to reach
 //! every recogniser as an ordinary conjunct: the pipeline declined the
-//! AcceptanceCriterion listing on its two guards alone and the general
+//! Warbler listing on its two guards alone and the general
 //! path filtered 4,229 members per member (3.0 ms on the mirror) where the
 //! unguarded spelling ran the pipeline in 0.14. Folded once, the guarded
 //! statement takes the path the unguarded one takes.
@@ -68,7 +68,7 @@ const FOLDED: &str = "interp.constant conjunct folded";
 const EXPRESSIONS: &str = "cypher.expressions evaluated";
 
 /// 2,000 acceptance criteria over 100 proposals, 200 test cases, every
-/// criterion of the first 50 proposals VERIFIED_BY one of them; no index.
+/// criterion of the first 50 proposals SILTS_INTO one of them; no index.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let mut cases = Vec::new();
@@ -79,7 +79,7 @@ fn corpus() -> Graph {
             "orgId".into(),
             s(if t % 5 == 0 { "other" } else { "default" }),
         );
-        cases.push(g.create_node(&["TestCase".into()], &m).expect("tc"));
+        cases.push(g.create_node(&["Tansy".into()], &m).expect("tc"));
     }
     for i in 0..2000i64 {
         let proposal = i % 100;
@@ -92,22 +92,22 @@ fn corpus() -> Graph {
             s(if k % 4 == 3 { "other" } else { "default" }),
         );
         let id = g
-            .create_node(&["AcceptanceCriterion".into()], &m)
+            .create_node(&["Warbler".into()], &m)
             .expect("ac");
         if proposal < 50 {
             let case = ((k * 13 + proposal) % 200) as usize;
-            g.create_rel(id, "VERIFIED_BY", cases[case], &BTreeMap::new())
+            g.create_rel(id, "SILTS_INTO", cases[case], &BTreeMap::new())
                 .expect("verified");
         }
     }
     g
 }
 
-const GUARDED: &str = "MATCH (ac:AcceptanceCriterion {proposalId: $proposalId})-[v:VERIFIED_BY]->(tc:TestCase) \
+const GUARDED: &str = "MATCH (ac:Warbler {proposalId: $proposalId})-[v:SILTS_INTO]->(tc:Tansy) \
     WHERE ($viewerOrgId IS NOT NULL AND ac.orgId = $viewerOrgId) AND ($viewerOrgId IS NOT NULL AND tc.orgId = $viewerOrgId) \
     RETURN ac.id AS criterionId, tc.id AS caseId";
 
-const UNGUARDED: &str = "MATCH (ac:AcceptanceCriterion {proposalId: $proposalId})-[v:VERIFIED_BY]->(tc:TestCase) \
+const UNGUARDED: &str = "MATCH (ac:Warbler {proposalId: $proposalId})-[v:SILTS_INTO]->(tc:Tansy) \
     WHERE ac.orgId = $viewerOrgId AND tc.orgId = $viewerOrgId \
     RETURN ac.id AS criterionId, tc.id AS caseId";
 
@@ -174,20 +174,20 @@ fn b_a_null_guard_empties_the_statement_without_a_scan() {
 fn c_with_where_folds_and_a_non_boolean_constant_still_raises() {
     let g = corpus();
     let p = params("repo:proposal-7", Some("default"));
-    let with_form = "MATCH (ac:AcceptanceCriterion {proposalId: $proposalId}) WITH ac WHERE $viewerOrgId IS NOT NULL RETURN count(ac) AS n";
+    let with_form = "MATCH (ac:Warbler {proposalId: $proposalId}) WITH ac WHERE $viewerOrgId IS NOT NULL RETURN count(ac) AS n";
     assert_eq!(run(&g, with_form, &p), vec![vec![Value::Int(20)]]);
     let (got, c) = traced(&g, with_form, &p);
     assert_eq!(got, vec![vec![Value::Int(20)]]);
     assert_eq!(count_of(&c, FOLDED), 1, "{c:?}");
 
-    let non_boolean = "MATCH (ac:AcceptanceCriterion {proposalId: $proposalId}) WHERE 1 AND ac.orgId = $viewerOrgId RETURN count(ac) AS n";
+    let non_boolean = "MATCH (ac:Warbler {proposalId: $proposalId}) WHERE 1 AND ac.orgId = $viewerOrgId RETURN count(ac) AS n";
     let q = parse_statement(non_boolean).unwrap();
     assert!(
         run_query(&g, &q, p.clone()).is_err(),
         "a number is not a predicate, folded or not"
     );
 
-    let subquery = "MATCH (ac:AcceptanceCriterion {proposalId: $proposalId}) WHERE EXISTS { MATCH (:TestCase {id: 'tc-1'}) } AND ac.orgId = $viewerOrgId RETURN count(ac) AS n";
+    let subquery = "MATCH (ac:Warbler {proposalId: $proposalId}) WHERE EXISTS { MATCH (:Tansy {id: 'tc-1'}) } AND ac.orgId = $viewerOrgId RETURN count(ac) AS n";
     let want = general(&g, subquery, &p);
     let (got, c) = traced(&g, subquery, &p);
     assert_eq!(got, want);

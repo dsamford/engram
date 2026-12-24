@@ -1,0 +1,40 @@
+[package]
+name = "engram-bao"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "OpenBao integration: Transit as a key custodian, KV for secret references, and PKI certificates signed from a local CSR. An adapter crate: it owns a clock, a thread and the network."
+
+# An ADAPTER, the `engram-objstore` precedent: network code lives here, never
+# in an engine crate, and the simulation never links it — which is what keeps
+# `cargo xtask determinism` honest while this crate reads clocks and spawns
+# the thread that renews its token.
+[dependencies]
+engram-crypto.workspace = true
+engram-key.workspace = true
+engram-observe.workspace = true
+ureq.workspace = true
+rustls.workspace = true
+# To name a TLS refusal in words: webpki's error, which rustls passes through
+# for a chain it has no variant for (a distrusted key). The version rustls
+# itself uses.
+rustls-webpki.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+rcgen.workspace = true
+zeroize.workspace = true
+
+# The in-process OpenBao stand-in the tests serve (`tests/support/mock.rs`,
+# shared with the server's tests by path) signs CSRs, which needs rcgen's
+# parser. Test-only: dev-dependency features never reach the shipped build.
+[dev-dependencies]
+rcgen = { workspace = true, features = ["x509-parser"] }
+# The mock's certificates live for seconds, so renewal can be watched.
+time = { version = "0.3", default-features = false, features = ["std"] }
+# The OpenBao stand-in seals its Transit ciphertexts with a sealer of its own,
+# outside any key ring (remediation plan L6).
+engram-crypto = { workspace = true, features = ["sealers-for-test"] }
+
+[lints]
+workspace = true

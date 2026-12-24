@@ -143,6 +143,9 @@ fn what_must_not_be_pushed_is_not() {
         // rand() would be evaluated twice: this conjunct must not move, though
         // the deterministic one beside it may
         "rand() >= 0.0 AND friend.id >= 0",
+        // rand() inside a CASE is rand() still: the conjunct reads only
+        // message2, so it would otherwise be pushed (ledger L-2192)
+        "CASE WHEN rand() >= 0.0 THEN message2.day = 3 ELSE false END",
     ] {
         let q = format!(
             "MATCH (tag:Tag {{name: 'hot'}}) MATCH {leg} WHERE {pred} \

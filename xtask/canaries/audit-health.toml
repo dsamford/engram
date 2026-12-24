@@ -1,0 +1,139 @@
+# The audit trail says what it lost, and what it was told (remediation plan
+# M33 and M34, and audit-ops; ledger L-775, L-751 and L-809), under gates of
+# AuditSeam's: a lazy event dropped is counted into the next durable record,
+# an export out past its threshold is recorded, the trail's health is on the
+# periodic counters line an operator reads, every weakened default said at
+# boot is on the configuration's record, and a chain holding records of a
+# format this build cannot read still opens, verifies and rotates.
+#
+# The first three are M34's suggested gates and canaries (M33+M34/health);
+# the fourth breaks M33's ratchet, whose test also carries its own negative
+# arm; the fifth is the hand canary audit-ops' L-180 was proved by. Each
+# change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-dropped-lazy-event-is-reported-only-at-the-stop"
+gate = "D3"
+what = "the trail's thread does not take the count of lazy events dropped while its channel was full as it writes the records after them, so the next record says nothing of the loss and only the record the stop writes counts it, however long the trail runs on"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+        take_losses(&health.losses, &mut log);
+        let now_ms = crate::unix_ms();
+'''
+new = '''
+        let now_ms = crate::unix_ms();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_audit_trail"
+fn = "a_dropped_lazy_event_is_reported_in_the_next_record"
+expect = "the loss is not on the first record written after it"
+
+[[canary]]
+name = "d3-an-export-target-is-never-out"
+gate = "D3"
+what = "an export target that fails to deliver is never marked out, so an outage past its threshold writes no record and moves no gauge, and records stop leaving the server unsaid"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+    let _ = out_since.compare_exchange(0, at_ms.max(1), Ordering::AcqRel, Ordering::Acquire);
+'''
+new = '''
+    let _ = (out_since, at_ms);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_audit_trail"
+fn = "an_export_outage_past_its_threshold_is_audited"
+
+[[canary]]
+name = "d3-the-counters-line-leaves-out-the-audit-health"
+gate = "D3"
+what = "the periodic counters line names the audit trail's health counters under other names, so an operator reading the log finds no audit_records, audit_lazy_dropped or audit_durable_refused there"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        "{line} audit_records={} audit_lazy_dropped={} audit_durable_refused={} \
+'''
+new = '''
+        "{line} records={} lazy_dropped={} durable_refused={} \
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_audit_health_counters_appear_in_the_counters_line"
+fn = "the_audit_health_counters_appear_in_the_counters_line"
+expect = "the counters line does not name"
+
+[[canary]]
+name = "d3-a-weakening-said-at-boot-is-left-off-the-record"
+gate = "D3"
+what = "the configuration's audit record carries every weakened default the boot said but the first, so one weakening is printed on stderr and on no record"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                    weakened: weakened.clone(),
+'''
+new = '''
+                    weakened: weakened.iter().skip(1).cloned().collect(),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "every_weakened_default_printed_at_boot_is_in_the_configuration_record"
+fn = "every_weakened_default_printed_at_boot_is_in_the_configuration_record"
+expect = "printed at boot and not recorded"
+
+[[canary]]
+name = "d3-a-record-of-an-unknown-format-refuses-its-chain"
+gate = "D3"
+what = "a chain's start is refused when a privileged record before it is of a format this build cannot decode, so a server rolled back to an older build cannot open, verify or rotate the trail a newer one wrote"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+        let event = match open_entry(cipher, e) {
+            Ok(r) => r.event,
+            // Without the key nothing can be said; a record that does not
+            // open under it names nothing.
+            Err(AuditError::Key(k)) => return Err(AuditError::Key(k)),
+            Err(_) => continue,
+        };
+        match event {
+            AuditEvent::Rotated { below } if below == anchor.first_seq => return Ok(true),
+'''
+new = '''
+        let event = match open_entry(cipher, e) {
+            Ok(r) => r.event,
+            // Without the key nothing can be said; a record that does not
+            // open under it names nothing.
+            Err(AuditError::Key(k)) => return Err(AuditError::Key(k)),
+            Err(AuditError::Malformed) => return Err(AuditError::Malformed),
+            Err(_) => continue,
+        };
+        match event {
+            AuditEvent::Rotated { below } if below == anchor.first_seq => return Ok(true),
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "a_chain_holding_counted_records_opens_where_their_format_is_unknown"
+fn = "a_chain_holding_counted_records_opens_verifies_and_rotates_where_their_format_is_unknown"
+expect = "a rotated chain holding a record this reader cannot decode was refused"
+
+[[canary]]
+name = "d3-the-stops-export-waits-on-its-own-write"
+gate = "D3"
+what = "the stop exports only when its own last pass wrote, so a last pass's records whose run of the files began past the export are left out of it, and a record reporting a lost event never leaves the server (ledger L-2552)"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+    table.save(&mut log, cipher.as_ref(), crate::unix_ms(), true, &health);
+    if log.sink_failed().is_none() {
+'''
+new = '''
+    table.save(&mut log, cipher.as_ref(), crate::unix_ms(), true, &health);
+    if wrote && log.sink_failed().is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_audit_trail"
+fn = "a_record_written_after_the_last_export_is_exported_as_the_trail_closes"
+expect = "a record written after the last export was left out of the export at the trail's close"

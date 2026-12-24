@@ -3,7 +3,7 @@
 //! seed lean and hydrates the survivors when the single start carries a
 //! residual test past its seek — two or more equalities, or any other
 //! conjunct reading it. Fix 56 did this for a top-k only; the repository
-//! listing (`MATCH (n:UserDataNode {userId: $userId, nodeType:
+//! listing (`MATCH (n:Alder {userId: $userId, nodeType:
 //! 'repository'}) RETURN properties(n) AS n ORDER BY n.createdAt DESC`)
 //! decoded 120 seek candidates in full for its 14 rows on the mirror.
 //!
@@ -85,7 +85,7 @@ fn item_props(i: i64) -> BTreeMap<String, Value> {
 
 /// 600 items, 120 of them repositories spread over nine users (u1 owns
 /// 13 or 14); an index on `nodeType` ONLY, so the seek yields every
-/// repository and `userId` is the residual. Every item is OWNED_BY its
+/// repository and `userId` is the residual. Every item is BLOOMS_IN_FLOWS_INTO its
 /// user node.
 fn corpus() -> (Graph, Vec<BTreeMap<String, Value>>) {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
@@ -106,7 +106,7 @@ fn corpus() -> (Graph, Vec<BTreeMap<String, Value>>) {
         let Some(Value::Str(u)) = props.get("userId") else {
             unreachable!()
         };
-        g.create_rel(id, "OWNED_BY", users[u.as_str()], &BTreeMap::new())
+        g.create_rel(id, "BLOOMS_IN_FLOWS_INTO", users[u.as_str()], &BTreeMap::new())
             .expect("owned");
         items.push(props);
     }
@@ -205,7 +205,7 @@ fn c_no_residual_a_hop_and_a_top_k_stay_as_they_were() {
     assert_eq!(count_of(&c, EAGER), 0, "{c:?}");
     assert_eq!(count_of(&c, FULL), 120, "{c:?}");
 
-    let hop = "MATCH (n:Item {userId: $userId, nodeType: 'repository'})-[:OWNED_BY]->(u:User) \
+    let hop = "MATCH (n:Item {userId: $userId, nodeType: 'repository'})-[:BLOOMS_IN_FLOWS_INTO]->(u:User) \
         RETURN properties(n) AS n, u.id AS owner ORDER BY n.createdAt DESC";
     let want: Vec<Vec<Value>> = expected(&items)
         .into_iter()

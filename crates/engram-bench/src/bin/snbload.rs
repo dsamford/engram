@@ -1,5 +1,9 @@
-//! `snbload <corpus dir> <bolt addr> [--match-on id|gid] [--neo4j]` — load an
-//! SNB corpus into ANY Bolt server.
+//! `snbload <corpus dir> <bolt addr> [--match-on id|gid] [--neo4j]
+//! [--auth basic:<user>:<password-file>] [--tls <ca.pem> [--tls-name <name>]]` —
+//! load an SNB corpus into ANY Bolt server: one that authenticates nobody, or
+//! a secured one over TLS as a tenant's account (the Bolt floor's flags,
+//! `engram_bench::floor::TARGET_FLAGS`), whose corpus lands in that tenant's
+//! realm.
 //!
 //! # Why this exists when `load_export` already loads a corpus
 //!
@@ -93,6 +97,18 @@
 //! asked for, and the write profiles would then be paying to maintain it.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
+// THE ALLOCATOR THE SERVER RUNS ON (ledger L-1637). The benchmark machine runs this
+// binary built for musl, whose system allocator is a single arena: every
+// allocating thread queues on its one lock, and multi-GB churn collapses it
+// (engram-server's Cargo.toml). Here a loader timing its batches on it times
+// that lock too, into every rate it records. engram-server installs mimalloc
+// there, and so does every binary the pod's build makes
+// (`measurements/pod/build-v12-pod.sh` refuses one that does not). musl-only;
+// on every other target this compiles away.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -777,11 +793,13 @@ fn node_rec(m: &BTreeMap<String, Value>, unloadable: &mut usize) -> NodeRec {
 
 fn usage() -> ! {
     eprintln!("usage: snbload <corpus dir> <bolt addr> [--match-on id|gid] [--neo4j]");
+    eprintln!("         [--auth basic:<user>:<password-file>] [--tls <ca.pem> [--tls-name <name>]]");
     eprintln!("  loads an SNB corpus (nodes.jsonl + rels.jsonl) over Bolt.");
     eprintln!("  --match-on id   (default) relationships match on the dense integer 'id'");
     eprintln!("  --match-on gid  relationships match on the corpus id string");
     eprintln!("  --neo4j         await index population before the relationship pass even");
     eprintln!("                  when the server's HELLO agent does not say 'Neo4j/'");
+    eprintln!("  --auth, --tls   log on as that account, over TLS trusting that authority");
     std::process::exit(2);
 }
 
@@ -808,6 +826,10 @@ fn main() {
             ("--neo4j", _) => {
                 neo4j_flag = true;
                 i += 1;
+            }
+            // How the loader reaches the server and logs on: read whole below.
+            (flag, Some(_)) if engram_bench::floor::TARGET_FLAGS.contains(&flag) => {
+                i += 2;
             }
             (flag, _) => {
                 eprintln!("[snbload] unknown or incomplete option {flag:?}");
@@ -836,7 +858,11 @@ fn main() {
             )
         }
         None => {
-            let c = match Client::connect(&addr) {
+            let target = engram_bench::floor::target_from_args(&addr, &args).unwrap_or_else(|e| {
+                eprintln!("[snbload] {e}");
+                std::process::exit(2);
+            });
+            let c = match target.connect(0) {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("[snbload] cannot reach {addr}: {e}");

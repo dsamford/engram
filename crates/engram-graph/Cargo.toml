@@ -13,14 +13,135 @@ engram-key.workspace = true
 engram-observe.workspace = true
 engram-proc.workspace = true
 engram-store.workspace = true
+# Column encryption (security milestone §6.5): the key ring's column keys,
+# and the column envelope. Already beneath the store; named here because the
+# graph encrypts and opens property values itself.
+engram-crypto.workspace = true
+# For `sync_parent_dir`, the one rule every rename keeps (remediation plan
+# M18): the derived and retrieval sidecars publish by rename. Already beneath
+# the store; named here because the graph writes those files itself.
+engram-log.workspace = true
 # Lock-free atomic-Arc swap for the epoch-keyed read caches: readers load the
 # built cache with no lock (the D2-revision read-scaling refactor), so many
 # workers no longer bounce a RwLock reader-count. Pure Rust, no build script.
 arc-swap = "1"
 
+[features]
+# `Graph::misroute_for_test`: points a graph's rows at another namespace's
+# while it still answers to its own — the routing fault the key view exists to
+# refuse (remediation plan NEW-1, NEW-2), made on purpose. For this crate's
+# tests and the simulation ONLY: nothing on the serving path enables it, and
+# the hygiene gate fails any other crate that enables it outside a
+# [dev-dependencies] table or names the hook.
+misroute-for-test = []
+# `set_stats_built_hook_for_test`, `set_persist_race_hook_for_test` and
+# `set_index_build_race_hook_for_test`: run a test's step between a property
+# sketch's build and its keeping, inside a retrieval or range-index persist
+# between its definition check and its write, and inside a term, trigram or
+# range index's build or a property column's keeping, between its look at
+# its properties and its slot or lock (or, for a range index served from
+# disk, the store's handing it over) — where an ENCRYPT or a DROP INDEX
+# lands in production; `set_commit_window_hook_for_test`: inside a commit
+# between its rows becoming visible and the graph noting it, where a reader on
+# another worker lands; `set_column_rewrite_hook_for_test` and
+# `set_schema_declare_hook_for_test`: before a rewrite of an encrypted
+# property's values opens its next batch, and inside a declaration of an index
+# or a constraint between its look for an encrypted property and its write,
+# where an administrator's change lands (the NEW-7 review); and
+# `set_merge_race_hook_for_test`: inside a MERGE between its empty match and
+# its create, where another writer's commit lands; `set_commit_record_hook_for_test`,
+# `set_refresh_hook_for_test` and `set_range_catch_up_hook_for_test`: inside a
+# commit after its rows are visible and before its change-log entries are
+# recorded, around every refresh pass, and inside a range-index catch-up
+# between taking its delta and reading it (ledger L-1521);
+# `set_catch_up_section_hook_for_test`: inside a term, trigram, vector,
+# relationship-vector or sparse index's catch-up between its first look at a
+# change log and its stamp (ledger L-1520); and
+# `set_cdc_chunk_hook_for_test` and `set_constraint_build_hook_for_test`:
+# inside a change-feed read between two chunks of the log, and inside a
+# constraint's online build before its first batch;
+# `set_refused_sidecar_set_aside_hook_for_test`: fails the removal, the
+# rename aside or the directory's sync of a derived sidecar a start refused as
+# ahead of its store, where the disk refuses them in production (ledger
+# L-1913, L-1954); `set_made_room_hook_for_test`: inside a range index
+# adoption's catch-up between the undeclared indexes it let go of for room
+# and its hold on that room, where another build lands (ledger L-2152);
+# `set_column_gather_hook_for_test`: inside a whole-label column gather,
+# before its first read or before a column is kept, where another session's
+# commit lands (ledger L-2305); `set_predicates_built_hook_for_test`: inside an
+# owned transaction's commit, between its predicates' build and their test
+# under the store's latch, where another session mints a name the transaction
+# read with no token (ledger L-2373); `set_build_members_read_hook_for_test`:
+# inside the build of a label's index, once the label's members are read and
+# before the index is published, where a commit that was visible as the build
+# began records (ledger L-2565); and
+# test's items that run
+# no caller's code but are no report either (ledger L-1674, L-1723):
+# `cut_range_fold_steps_for_test`, which cuts a maintenance fold's step,
+# `ensure_range_index_for_test`, `range_index_len_for_test`,
+# `range_index_probe_for_test` and `range_index_rows_and_a_build_for_test`,
+# which build a range index over any property, declared or not, and
+# `set_compaction_csr_for_test`, which turns a compaction's emitted bases off
+# for the differential that compares them; `with_one_site_address_for_test`,
+# which has every site of a statement's memos asked at one address,
+# `sites_held_for_test`, the count of the sites a thread's registry holds,
+# `run_as_a_helper_for_test`, which runs a morsel worker's part of a run on the
+# calling thread with its own statement closed (ledger L-2428), and
+# `with_statement_charge_for_test`, which runs a metered statement whose one
+# place holds the bytes a test gives it (ledger L-2534). For tests (this crate's,
+# and engram-bolt's, engram-server's and the library's through their
+# [dev-dependencies]) and the simulation ONLY, held by the same hygiene fence
+# as `misroute-for-test` (the review of #29), which also refuses a hook no
+# fence entry holds, and by hygiene pair 8.
+race-hooks-for-test = []
+# MEASUREMENT ONLY (remediation plan V12, RP3's two-build arm): engram-cypher's
+# switch of the same name, and this crate's own checkpoint (`cancel::check`)
+# with it — every cancellation checkpoint compiled to nothing. A build with it
+# runs statements nothing can stop. Held to measurement builds by the hygiene
+# gate, as engram-cypher's is.
+no-cancel-checkpoints = ["engram-cypher/no-cancel-checkpoints"]
+# MEASUREMENT ONLY (remediation plan V12, RP6): the `levers` module, whose
+# per-thread levers take the commit word down to the one increment RP6
+# budgeted, and hand the morsel executor out without its statement, for a
+# same-binary A/B. Each lever is off until a test pulls it, so this crate's
+# own tests build with it; a pulled one serves a kept cache while a commit is
+# publishing. The hygiene gate refuses it anywhere else.
+commit-word-levers = []
+# MEASUREMENT ONLY (remediation plan V12, RP6's +8-byte arm): a `Graph` eight
+# bytes larger, the size the commit sequence's word added, for the second
+# build of a two-build A/B. Held by the hygiene gate as the switches above are.
+graph-pad-for-measurement = []
+
 [dev-dependencies]
+# A key ring for the keyed schema dictionary's tests.
+engram-crypto.workspace = true
+engram-log.workspace = true
 engram-proc.workspace = true
 engram-runtime.workspace = true
+# The keystore and the durable key table the server seals at rest under, for
+# the isolation differential's sealed arm (remediation plan V1): its stores
+# are sealed and reopened under keys kept on disk, as the server's are.
+# Trusted with test keys only; already beneath the server.
+engram-keystore.workspace = true
+# This crate itself, with the misroute hook, for the fault-injection tests, and
+# the commit word's levers, for the arm identity of their A/B.
+engram-graph = { workspace = true, features = ["misroute-for-test", "race-hooks-for-test", "commit-word-levers"] }
+# The seam that holds the store's log latch from outside it, for the test that
+# a share step does not wait on it (ledger L-2032); and the seam that lowers
+# the point reads a commit's validation makes of rows deleted under its range
+# reads, for the test of its cap (ledger L-2522). Tests only, held out of
+# every serving build by the hygiene fence.
+engram-store = { workspace = true, features = ["fault-hooks-for-test"] }
+
+# The allocator the server runs on, in the measurements the benchmark machine runs
+# from this crate's test binaries built for musl (measurements/pod/
+# build-v12-pod.sh, which refuses one built without it): musl's own allocator
+# is a single arena whose lock concurrent allocation contends on
+# (engram-server's Cargo.toml), so a figure taken on it would not be the
+# server's. Trusted with those test binaries' heap; a C library, allow-listed
+# in xtask's c-deps gate as `libmimalloc-sys`, and already beneath the server.
+[target.'cfg(target_env = "musl")'.dev-dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [lints]
 workspace = true

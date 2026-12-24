@@ -19,7 +19,7 @@ use engram_observe::{counted, sometimes};
 
 use super::Refusal;
 use super::kernels;
-use super::modes::{AlgoConfig, AlgoResult, AlgoValues, Mode};
+use super::modes::{AlgoConfig, AlgoResult, AlgoValues, ComputedFrom, Mode};
 use crate::scoped_exec::{ScopedExec, SerialExec};
 use crate::{Dir, Graph, GraphError};
 
@@ -112,7 +112,7 @@ impl Algorithm {
     /// Whether the algorithm's cost is `O(V x E)` rather than `O(V + E)`.
     ///
     /// Only all-pairs algorithms answer yes, and they are priced against
-    /// [`WORK_CEILING`] as well as the node and edge ceilings — because a
+    /// [`crate::algo::WORK_CEILING`] as well as the node and edge ceilings — because a
     /// projection well inside both of those is still days of work when every
     /// vertex is a source. A ceiling that cannot fire for the algorithm most
     /// able to run away is not a ceiling.
@@ -146,7 +146,7 @@ impl Graph {
         let timing = phase_timing_on();
         let t0 = phase_clock(timing);
         let named = match &cfg.named {
-            Some(h) => Some(super::graph::named_projection(h).map_err(AlgoError::Semantic)?),
+            Some(h) => Some(self.named_projection(h).map_err(AlgoError::Semantic)?),
             None => None,
         };
         let (nodes, edges) = match &named {
@@ -162,7 +162,7 @@ impl Graph {
                 .map_err(AlgoError::Refused)?,
         };
         if let Some(t0) = t0 {
-            eprintln!("[algo-timing] price {:?}", t0.elapsed());
+            engram_observe::log_debug!("[algo-timing] price {:?}", t0.elapsed());
         }
         if alg.is_all_pairs() {
             // `V x E`, saturating: the product overflows a u64 long before it
@@ -184,10 +184,25 @@ impl Graph {
         let t1 = phase_clock(timing);
         let g = match named {
             Some(g) => super::graph::AlgoProjection::new(g),
-            None => self.algo_graph(&cfg.projection).map_err(AlgoError::Graph)?,
+            None => self.algo_graph(&cfg.projection).map_err(|e| match e {
+                GraphError::Cancelled => AlgoError::Cancelled,
+                e => AlgoError::Graph(e),
+            })?,
         };
+        if crate::cancel::cancel_requested() {
+            return Err(AlgoError::Cancelled);
+        }
+        // WHAT THE RUN HOLDS, charged to its statement's meter before a
+        // kernel runs (ledger L-2056's review): the projection's arrays and
+        // the per-node state the algorithm keeps, as its price reckons them,
+        // and the reverse once a kernel has built it. Charged nowhere, an
+        // algorithm's working set was memory the server could neither bound
+        // by the statement's share nor see when it chose whom to stop.
+        let state = (g.len() as u64).saturating_mul(alg.state_bytes());
+        let mut held = crate::stmt_memory::Charge::new();
+        held.set(g.bytes().saturating_add(state)).map_err(AlgoError::from_run)?;
         if let Some(t1) = t1 {
-            eprintln!(
+            engram_observe::log_debug!(
                 "[algo-timing] build {:?} ({} vertices)",
                 t1.elapsed(),
                 g.len()
@@ -199,7 +214,7 @@ impl Graph {
         let t2 = phase_clock(timing);
         let ids = g.ids.clone();
         if let Some(t2) = t2 {
-            eprintln!("[algo-timing] ids {:?}", t2.elapsed());
+            engram_observe::log_debug!("[algo-timing] ids {:?}", t2.elapsed());
         }
 
         // THE SIZE FLOOR, applied here because this is the first point that
@@ -330,15 +345,36 @@ impl Graph {
             Algorithm::Closeness => AlgoValues::Float(kernels::closeness(&g)),
         };
         if let Some(t3) = t3 {
-            eprintln!(
+            engram_observe::log_debug!(
                 "[algo-timing] kernel {:?} ({}, width {})",
                 t3.elapsed(),
                 alg.name(),
                 exec.width()
             );
         }
+        // A kernel told to stop returned what it had: never an answer, and
+        // never a result a mutate would keep (`crate::cancel`).
+        if crate::cancel::cancel_requested() {
+            return Err(AlgoError::Cancelled);
+        }
+        // The reverse a pull kernel built is held with the projection.
+        if g.reversed_built() {
+            held.set(g.bytes().saturating_mul(2).saturating_add(state)).map_err(AlgoError::from_run)?;
+        }
 
         counted!("algo.runs");
+        // A projection built from rows lives only in the statement that
+        // built it — this one — so what that statement could read is what
+        // the running scope lets it, less the encrypted properties it holds
+        // no DECRYPT on (remediation plan H13).
+        let computed_from = match &cfg.named {
+            Some(_) => ComputedFrom::RowsReadingAllBut({
+                let mut unread = crate::access::current().map(|s| s.denied_props.clone()).unwrap_or_default();
+                unread.extend(self.withheld_names().into_keys());
+                unread
+            }),
+            None => ComputedFrom::Properties(cfg.projection.weight.iter().cloned().collect()),
+        };
         Ok(AlgoResult {
             algorithm: full,
             ids,
@@ -349,6 +385,7 @@ impl Graph {
             converged,
             outside: g.outside,
             extra,
+            computed_from,
         })
     }
 
@@ -380,7 +417,8 @@ impl Graph {
     /// impossible, rather than to be careful about.
     ///
     /// The values describe snapshot `result.as_of` and land at whatever commit
-    /// this reaches, so both stamps are reported. GDS returns one summary and
+    /// this reaches, so both stamps are reported, each in the graph's own
+    /// commit sequence ([`Graph::commit_seq`]). GDS returns one summary and
     /// never mentions that the scores describe a graph that no longer exists.
     pub fn algo_write_back(
         &self,
@@ -437,7 +475,7 @@ impl Graph {
                 );
             }
         }
-        Ok((written, self.store.now_ts()))
+        Ok((written, self.commit_seq()))
     }
 }
 
@@ -450,6 +488,26 @@ pub enum AlgoError {
     Semantic(String),
     /// The graph could not be read.
     Graph(GraphError),
+    /// The statement was told to stop while the algorithm ran
+    /// ([`crate::cancel`]); nothing it computed is answered.
+    Cancelled,
+    /// What the run holds took its statement past its share of what the
+    /// server allows statements while it is short of memory
+    /// ([`crate::stmt_memory`]): answered as [`crate::RunError::StatementMemory`].
+    StatementMemory {
+        /// What the statement held, in MB: its own figure, and no other.
+        held_mb: u64,
+    },
+}
+
+impl AlgoError {
+    /// A charge's refusal, as the algorithm's.
+    fn from_run(e: crate::RunError) -> AlgoError {
+        match e {
+            crate::RunError::StatementMemory { held_mb } => AlgoError::StatementMemory { held_mb },
+            _ => AlgoError::Cancelled,
+        }
+    }
 }
 
 impl std::fmt::Display for AlgoError {
@@ -458,6 +516,8 @@ impl std::fmt::Display for AlgoError {
             AlgoError::Refused(r) => write!(f, "{r}"),
             AlgoError::Semantic(m) => write!(f, "{m}"),
             AlgoError::Graph(e) => write!(f, "{e}"),
+            AlgoError::Cancelled => write!(f, "the statement was cancelled"),
+            AlgoError::StatementMemory { held_mb } => write!(f, "{}", crate::RunError::StatementMemory { held_mb: *held_mb }),
         }
     }
 }
@@ -476,9 +536,25 @@ pub(crate) fn phase_clock(on: bool) -> Option<std::time::Instant> {
     on.then(std::time::Instant::now)
 }
 
-/// Whether `ENGRAM_ALGO_TIMING=1` asks for the phase report.
+/// Whether the phase report is on: 0 = nobody has said, so the variable
+/// decides; 1 = off; 2 = on. Process-wide, as the report's one log is.
+static PHASE_TIMING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Write the phase report, or never write it, whatever `ENGRAM_ALGO_TIMING`
+/// says. A host that boots a database calls it with what IT decided, so a
+/// database embedded in a program is not switched by that program's
+/// environment; with no call, the variable decides, as it always did.
+pub fn set_phase_timing(on: bool) {
+    PHASE_TIMING.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the phase report is asked for: by [`set_phase_timing`], or, where
+/// nothing called it, by `ENGRAM_ALGO_TIMING=1`.
 pub(crate) fn phase_timing_on() -> bool {
-    std::env::var("ENGRAM_ALGO_TIMING").as_deref() == Ok("1")
+    match PHASE_TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => std::env::var("ENGRAM_ALGO_TIMING").as_deref() == Ok("1"),
+        n => n == 2,
+    }
 }
 
 /// One algorithm's mode, parsed from a procedure name's last segment.

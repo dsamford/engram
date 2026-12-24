@@ -1,0 +1,180 @@
+# The gates of engram-capi's `CAbi` subsystem, the C ABI, and of the two
+# xtask gates that hold its source: a handle that names nothing, or another
+# kind, is refused; two threads on one object are told busy; a panic stops at
+# the boundary; every value survives the full encoding; `unsafe` stays in its
+# fence and every export is one guarded call; and the header, the snapshot
+# and the error codes are the source's. Each is the ABI's own, D3. The gate
+# that a parameter is what Bolt would take is G1's:
+# g1-the-c-abi-decodes-a-callers-entity (g1-client-values.toml).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-handle-is-looked-up-by-its-slot-alone"
+gate = "D3"
+what = "a handle is looked up by its slot alone, the generation it was issued under ignored, so a freed handle reaches the object that took its slot"
+file = "crates/engram-capi/src/safe/handles.rs"
+old = '''
+    (entry.handle == handle).then_some(entry)
+'''
+new = '''
+    (entry.handle == handle || index_of(entry.handle) == index_of(handle)).then_some(entry)
+'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+lib = true
+fn = "safe::handles::tests::canary_a_lookup_by_slot_alone_hands_a_freed_handle_the_object_that_took_its_slot"
+expect = "and the lookup as it is refuses it"
+
+[[canary]]
+name = "d3-a-handle-is-looked-up-without-its-kind"
+gate = "D3"
+what = "a handle is looked up without comparing its kind, so a writer is found where a session was asked for"
+file = "crates/engram-capi/src/safe/handles.rs"
+old = '''
+        return Err(stale(&wanted(kinds)));
+    };
+    if !kinds.contains(&entry.kind) {
+'''
+new = '''
+        return Err(stale(&wanted(kinds)));
+    };
+    if !kinds.contains(&entry.kind) && kinds.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+lib = true
+fn = "safe::handles::tests::canary_a_lookup_that_ignores_the_kind_takes_a_handle_of_any_kind"
+expect = "of another kind"
+
+[[canary]]
+name = "d3-a-latch-waits-for-its-holder"
+gate = "D3"
+what = "an object's latch is taken with a lock that waits, so a second thread's call on a session is kept for as long as the first is inside instead of answered busy"
+file = "crates/engram-capi/src/safe/objects.rs"
+old = '''
+        match self.0.try_lock() {
+            Ok(mut held) => match held.as_mut() {
+'''
+new = '''
+        match self.0.lock().map_err(TryLockError::Poisoned) {
+            Ok(mut held) => match held.as_mut() {
+'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+lib = true
+fn = "safe::objects::tests::a_second_caller_is_answered_busy_at_once_and_never_kept_waiting"
+expect = "the second caller was kept waiting"
+
+[[canary]]
+name = "d3-an-export-body-runs-unguarded"
+gate = "D3"
+what = "an export's body runs with nothing to catch its panic, so the panic unwinds out of the call, which in a C-ABI function is an abort"
+file = "crates/engram-capi/src/safe/guard.rs"
+old = '''
+    match catch_unwind(AssertUnwindSafe(body)) {
+'''
+new = '''
+    match Ok::<_, Box<dyn std::any::Any + Send>>(body()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+lib = true
+fn = "safe::guard::tests::a_panic_is_a_status_and_a_fixed_message_and_never_its_payload"
+
+[[canary]]
+name = "d3-a-path-is-written-as-its-list"
+gate = "D3"
+what = "the full encoding writes a path as the bare list of its elements, as the compatible one does on purpose, so a path is read back as a list"
+file = "crates/engram-capi/src/safe/eve.rs"
+old = '''
+            Value::Path(values) => {
+                depth.open()?;
+                struct_header(SIG_PATH_FULL, 1, out);
+                stack.push(Task::Close);
+                items(values, &mut depth, &mut stack, out)?;
+'''
+new = '''
+            Value::Path(values) => {
+                if values.len() == usize::MAX {
+                    depth.open()?;
+                    struct_header(SIG_PATH_FULL, 1, out);
+                    stack.push(Task::Close);
+                }
+                items(values, &mut depth, &mut stack, out)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+lib = true
+fn = "safe::eve::tests::canary_a_path_written_as_its_list_is_read_back_as_a_list_and_not_a_path"
+
+# ─── The fence, and the ABI's record ──────────────────────────────────────────
+
+[[canary]]
+name = "d3-the-fence-misses-an-include"
+gate = "D3"
+what = "the unsafe fence reports no `include!`, so another file's text compiles in place where no rule that reads this file sees it"
+file = "xtask/src/unsafe_fence.rs"
+old = '''
+        if is_ident(tokens.get(i), "include") && is_punct(tokens.get(i + 1), '!') && is_open(tokens.get(i + 2)) {
+'''
+new = '''
+        if is_ident(tokens.get(i), "include") && is_punct(tokens.get(i + 1), '!') && is_open(tokens.get(i + 2)) && i == usize::MAX {
+'''
+
+[[canary.must_fail]]
+xtask = "unsafe-fence"
+
+[[canary]]
+name = "d3-the-fence-misses-work-after-an-exports-guard"
+gate = "D3"
+what = "the unsafe fence takes an export that does something after its guarded call, so work outside the guard can panic into C"
+file = "xtask/src/unsafe_fence.rs"
+old = '''
+    if matching(tokens, call_open) + 1 != body_close {
+'''
+new = '''
+    if matching(tokens, call_open) + 1 != body_close && body_close == usize::MAX {
+'''
+
+[[canary.must_fail]]
+xtask = "unsafe-fence"
+
+[[canary]]
+name = "d3-the-abi-check-takes-an-undocumented-export"
+gate = "D3"
+what = "the ABI check renders an export with no documentation, so the header carries a function whose comment says nothing of it"
+file = "xtask/src/capi_abi.rs"
+old = '''
+    if docs.is_empty() {
+        return Err(format!("export `{name}` has no documentation: its comment is the header's"));
+'''
+new = '''
+    if docs.is_empty() && name.is_empty() {
+        return Err(format!("export `{name}` has no documentation: its comment is the header's"));
+'''
+
+[[canary.must_fail]]
+xtask = "capi-abi"
+
+[[canary]]
+name = "d3-a-bless-with-no-snapshot-is-taken"
+gate = "D3"
+what = "a bless with no snapshot to judge the change against is taken, so deleting the snapshot lets any change to the ABI through at its version"
+file = "xtask/src/capi_abi.rs"
+old = '''
+                        if previous.is_none() {
+'''
+new = '''
+                        if previous.is_none() && !bless {
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "capi_abi::tests::a_bless_with_no_snapshot_to_judge_against_is_refused"

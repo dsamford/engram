@@ -112,6 +112,14 @@ impl VarMap {
         self.entries.len()
     }
 
+    /// What the row holds on the heap, in bytes: its bindings' vector, each
+    /// name, and what each value holds ([`Value::heap_bytes`]). The engine's
+    /// statement meter sizes a materialised row by it (ledger L-2056).
+    pub fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<(String, Value)>()
+            + self.entries.iter().map(|(k, v)| k.capacity() + v.heap_bytes()).sum::<usize>()
+    }
+
     /// Whether there are none.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

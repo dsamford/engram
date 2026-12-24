@@ -1,0 +1,153 @@
+# A sizing that jumped past the pool the block cache has given, judged after
+# its first cut, under a gate of GraphLayer's (ledger L-2534's second review).
+#
+# A cut evicts a step at most. A sizing that jumped further was judged with
+# one step given and refused as the full pool's largest excess, though within
+# its share of the whole pool and the cache had the room to give. Its cuts are
+# finished inside it, a step at a time, before it is judged.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-jump-is-judged-after-one-step"
+gate = "D3"
+what = "a sizing past the pool given after its first cut is judged there, its further cuts never made, so a statement within its share of the whole pool that jumped past a step is refused while the cache has room to give"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+            (pool, holding) = self.cut_on(pool, holding, samples)?;
+'''
+new = '''
+            let _ = samples;
+            (pool, holding) = (pool, pool_held());
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+    fn cut_on(&self, mut given: u64, mut holding: u64, mut seen: u64) -> Result<(u64, u64), RunError> {
+'''
+new = '''
+    #[allow(dead_code)]
+    fn cut_on(&self, mut given: u64, mut holding: u64, mut seen: u64) -> Result<(u64, u64), RunError> {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_sizings_cut_of_the_cache_is_a_step_at_most_and_a_readers_blocks_do_not_stop_the_cuts"
+fn = "a_sizing_that_jumps_past_the_pool_given_is_cut_a_step_at_a_time_and_answered"
+expect = "a sizing within its share that jumped past the pool given was refused"
+
+# A step given nothing ends the cuts whether or not a sample landed before it,
+# and whether or not it cut (ledger L-2534's third review: a step that cut
+# ends nothing). A sample between two steps takes the grant ledger down by
+# what it read; where the process's memory has not shown what the cuts freed,
+# the pool given after it is less than before, and the next step, given a
+# step, leaves it no more than it was: ended there, a statement within its
+# share is refused. Both reads of the sample count stay in the condition, and
+# the cut is read, so the build warns of nothing.
+
+[[canary]]
+name = "d3-a-sample-between-steps-ends-the-cuts"
+gate = "D3"
+what = "a sizing's cuts end at a step that leaves the pool given no more than it was, though a sample landed before that step and lowered it, so a statement within its share is refused while the cache has room to give"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+            if !cut && now <= given && samples == seen {
+'''
+new = '''
+            let _ = cut;
+            if now <= given && (samples == seen || samples != seen) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_sizings_cut_of_the_cache_is_a_step_at_most_and_a_readers_blocks_do_not_stop_the_cuts"
+fn = "a_sample_between_two_steps_does_not_end_the_cuts"
+expect = "a sample between two steps ended the cuts and the statement was refused"
+
+# The count of samples read again as the further cuts begin, after the first
+# cut gave the pool they start from: a sample between the two is taken for
+# none, and a step it left no more than it was ends them. The count read
+# again is the greater of the two, so the value passed in is read and the
+# build warns of nothing.
+
+[[canary]]
+name = "d3-a-sample-before-the-further-cuts-is-missed"
+gate = "D3"
+what = "a sizing's further cuts count samples from where they begin, not from before its first cut, so a sample landing between the two is taken for none and a step it left no more than it was ends them, refusing a statement within its share"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        run_cut_step_hook(0);
+        for _ in 0..rounds {
+'''
+new = '''
+        run_cut_step_hook(0);
+        seen = seen.max(POOL_SAMPLES.load(Acquire));
+        for _ in 0..rounds {
+'''
+
+# A step that cut ends the cuts again where it leaves the pool given no more
+# than it was (the rule before ledger L-2534's third review), for the missed
+# sample to end them: a step that cut ends nothing now, whatever the samples.
+
+[[canary.edit]]
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+            if !cut && now <= given && samples == seen {
+'''
+new = '''
+            let _ = cut;
+            if now <= given && samples == seen {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_sizings_cut_of_the_cache_is_a_step_at_most_and_a_readers_blocks_do_not_stop_the_cuts"
+fn = "a_sample_between_the_first_cut_and_the_rest_does_not_end_the_cuts"
+expect = "a sample after the first cut ended the cuts and the statement was refused"
+
+# A lowering whose own loop evicted nothing latches the cuts again (ledger
+# L-2534's third review): readers' admissions into the shards the loop had
+# not reached evicted each down to the lowered target first, and the cache,
+# with hundreds of megabytes left, was taken for one at its floor.
+
+[[canary]]
+name = "d3-a-lowering-whose-own-evictions-were-none-latches"
+gate = "D3"
+what = "a lowering of the block cache whose own loop evicted nothing, the readers' admissions having evicted for its target, is taken for a cache at its floor: the cuts latch, the pool is published without the room, and a statement within its share is refused while the cache holds hundreds of megabytes"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+            if low.by == 0 {
+'''
+new = '''
+            if low.by == 0 || low.own == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_sizings_cut_of_the_cache_is_a_step_at_most_and_a_readers_blocks_do_not_stop_the_cuts"
+fn = "a_lowering_the_readers_evicted_for_is_given_its_fall_and_latches_nothing"
+expect = "a sizing whose lowerings the readers evicted for was refused"
+
+# A lowering credited only what its own loop evicted, less what readers held
+# (the rule before ledger L-2534's third review): what readers' admissions
+# evicted for its target is credited to no one, the cuts lower the target
+# further than they give, and reach the floor short of the jump.
+
+[[canary]]
+name = "d3-a-lowering-is-credited-by-its-own-evictions"
+gate = "D3"
+what = "a lowering of the block cache is credited what its own loop evicted, not what its target fell, so what readers' admissions evicted for it is given to no one and a statement within its share is refused at the floor"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+            freed = freed.saturating_add(low.given() as u64);
+'''
+new = '''
+            freed = freed.saturating_add(low.own.saturating_sub(low.pinned) as u64);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_sizings_cut_of_the_cache_is_a_step_at_most_and_a_readers_blocks_do_not_stop_the_cuts"
+fn = "a_lowering_the_readers_evicted_half_for_is_given_its_whole_fall"
+expect = "a sizing credited only what its lowerings' own loops evicted was refused"

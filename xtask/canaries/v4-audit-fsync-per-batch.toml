@@ -1,0 +1,91 @@
+# V4, under gate G5: audited events share their fsync (security plan P6,
+# remediation plan V4).
+#
+# Every denial, failed login and administrative record is durable before its
+# reply, and the audit thread makes it so: it drains everything queued,
+# appends it and syncs the chain once. A trail that syncs each record on its
+# own is bound by the disk's fsync latency, so one tenant's refusals hold up
+# every other tenant's durable records queued behind them, and the audit path
+# is one queue for everyone again.
+#
+# The test, crates/engram-server/tests/n_audited_denials_cost_fewer_than_n_fsyncs.rs,
+# has 64 principals each make a denied write at once, over the wire, and
+# counts the chain's fsyncs (engram_log::FSYNCS, with the data in memory),
+# the audit thread's batches (audit::counters::BATCHES) and the beacons
+# published. Unchanged it measured 64 denials in 2 batches and 2 fsyncs.
+#
+# The first change syncs after each append: the batches stay few and the
+# fsyncs become one a record, so fsyncs no longer equal batches. The second
+# takes one record a pass, as a thread that never drains its channel would:
+# each fsync still covers its batch, and there is one batch a denial. The
+# third publishes a beacon as each record is appended, through
+# `AuditLog::beacon`, which syncs the chain first, so each record costs an
+# fsync again while the batches stay few, and every fsync is one a batch or
+# a beacon took (it measured 64 denials in 2 batches, 66 fsyncs and 64
+# beacons, on Windows and in WSL). The test bounds the beacons by the clock's
+# rate, which fails first, and the fsyncs by N. The change is made in
+# `append` because that is where a beacon would follow each record: since
+# L-1179 the count's beacon is published by the sync, after the chain's
+# fsync, so a lowered `beacon_every` adds a beacon a batch and no fsync of
+# its own, which the accounting refuses (fewer fsyncs than batches and
+# beacons), not N fsyncs.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g5-each-audit-record-is-synced-on-its-own"
+gate = "G5"
+what = "the audit thread syncs the chain after each record it appends, so N audited events cost N fsyncs and every tenant's durable records wait behind another's at the disk's fsync rate"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+                let r = log.append(m.at_ms, m.realm, actor, m.connection, m.event);
+'''
+new = '''
+                let r = log.append(m.at_ms, m.realm, actor, m.connection, m.event);
+                let _ = log.sync();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "n_audited_denials_cost_fewer_than_n_fsyncs"
+fn = "n_audited_denials_cost_fewer_than_n_fsyncs"
+expect = "a batch costs one fsync however many records it holds"
+
+[[canary]]
+name = "g5-the-audit-thread-takes-one-record-a-pass"
+gate = "G5"
+what = "the audit thread takes one record from its channel a pass instead of draining what is queued, so every record is a batch and an fsync of its own"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+        while batch.len() - aside < most {
+            match rx.try_recv().inspect(|_| health.shares.taken_off(1)) {
+'''
+new = '''
+        while batch.len() == aside {
+            match rx.try_recv().inspect(|_| health.shares.taken_off(1)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "n_audited_denials_cost_fewer_than_n_fsyncs"
+fn = "n_audited_denials_cost_fewer_than_n_fsyncs"
+expect = "the audit thread synced each record on its own"
+
+[[canary]]
+name = "g5-a-beacon-follows-each-audit-record"
+gate = "G5"
+what = "the audit log publishes a beacon as each record is appended, whatever beacon_every says, and a beacon syncs the chain first, so N audited events cost N fsyncs and N beacons again while the batches stay few"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+        self.since_beacon += 1;
+'''
+new = '''
+        self.since_beacon += 1;
+        let _ = self.beacon();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "n_audited_denials_cost_fewer_than_n_fsyncs"
+fn = "n_audited_denials_cost_fewer_than_n_fsyncs"
+expect = "a beacon, and its fsync, was published for each record"

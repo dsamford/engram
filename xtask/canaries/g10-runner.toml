@@ -1,0 +1,221 @@
+# G10, executed canaries: the runner is held to its own rule.
+#
+# A runner that counted a surviving canary as caught, passed a run with a
+# survivor in it, accepted an entry whose site has moved — in a run, or in the
+# check `cargo xtask all` makes — took a gate with no canary as covered,
+# counted a test that fails anyway as a catch, made its changes in the working
+# tree, or ran only the first of the tests an entry names would report every
+# gate's canary as executed and prove nothing. Each entry below breaks one of
+# those eight decisions in xtask/src/canaries.rs, or the ninth, that the
+# shards the scheduled lane runs hold every entry, or the tenth, that every
+# probe builds with warnings denied, as CI builds, and the self-test that
+# pins the decision must fail.
+#
+# Each change builds without a warning: CI builds with `-D warnings`, and a
+# change that does not build is not a kill. Since ledger L-1653 the runner
+# denies warnings in each probe's build itself, so a local run judges a
+# change that only warns as CI does.
+
+[[canary]]
+name = "g10-a-passing-test-counts-as-caught"
+gate = "G10"
+what = "a test that still passes under a canary's change is counted as having caught it"
+file = "xtask/src/canaries.rs"
+old = '''
+    matches!(j, Judgement::Failed(_) | Judgement::Crashed(_))
+'''
+new = '''
+    matches!(j, Judgement::Failed(_) | Judgement::Crashed(_) | Judgement::Passed)
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "canaries::tests::a_canary_whose_test_still_passes_fails_the_canary_run"
+expect = "a canary whose test still passes was counted as caught"
+
+[[canary]]
+name = "g10-a-surviving-canary-passes-the-run"
+gate = "G10"
+what = "the run's verdict names only the canaries no test judged, not the ones that survived"
+file = "xtask/src/canaries.rs"
+old = '''
+        .filter(|(_, o)| !matches!(o, Outcome::Killed(_)))
+'''
+new = '''
+        .filter(|(_, o)| !matches!(o, Outcome::Killed(_) | Outcome::Survived(_)))
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "canaries::tests::a_canary_whose_test_still_passes_fails_the_run"
+expect = "a canary whose test still passes passed the run"
+
+[[canary]]
+name = "g10-a-site-its-file-does-not-hold-is-accepted"
+gate = "G10"
+what = "an entry whose old text is not in its file is accepted, so its change changes nothing"
+file = "xtask/src/canaries.rs"
+old = '''
+        if found != 1 {
+'''
+new = '''
+        if found > 1 {
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "canaries::tests::an_entry_whose_text_is_not_in_the_file_is_refused"
+expect = "an entry whose text is not in its file was accepted"
+
+[[canary]]
+name = "g10-a-gate-with-no-canary-counts-as-covered"
+gate = "G10"
+what = "the every-gate check reports the gates that have a canary instead of those that have none"
+file = "xtask/src/canaries.rs"
+old = '''
+        .filter(|g| !canaries.iter().any(|c| c.gate == *g))
+'''
+new = '''
+        .filter(|g| canaries.iter().any(|c| c.gate == *g))
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "canaries::tests::a_gate_with_no_executed_canary_fails_the_registry"
+expect = "a gate with no canary went unreported"
+
+[[canary]]
+name = "g10-a-test-that-fails-anyway-counts-as-caught"
+gate = "G10"
+what = "a test that fails on the unchanged copy is not held back, so its failing under the change counts as a catch"
+file = "xtask/src/canaries.rs"
+old = '''
+            let failed = (j != Judgement::Passed).then(|| j.describe());
+'''
+new = '''
+            let failed = (j == Judgement::TimedOut(0)).then(|| j.describe());
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "canaries::tests::a_canary_whose_test_fails_without_its_change_is_not_a_kill"
+expect = "a canary whose test fails without its change was counted as a kill"
+
+[[canary]]
+name = "g10-the-change-is-made-in-the-working-tree"
+gate = "G10"
+what = "each canary's change is made and run in the working tree, then put back, instead of in the copy"
+file = "xtask/src/canaries.rs"
+old = '''
+            match Applied::apply(c, &tree) {
+'''
+new = '''
+            match Applied::apply(c, root) {
+'''
+
+[[canary.edit]]
+file = "xtask/src/canaries.rs"
+old = '''
+                        let (j, secs) = run_probe(p, &tree, &target, &log, &budget);
+'''
+new = '''
+                        let (j, secs) = run_probe(p, root, &target, &log, &budget);
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "canaries::tests::every_canary_makes_its_test_fail"
+expect = "the run edited the working tree, if only to put it back"
+
+[[canary]]
+name = "g10-only-an-entrys-first-test-is-run"
+gate = "G10"
+what = "only the first test an entry names is run under its change, so a test after it that still passes goes unseen"
+file = "xtask/src/canaries.rs"
+old = '''
+                    for (k, p) in c.must_fail.iter().enumerate() {
+'''
+new = '''
+                    for (k, p) in c.must_fail.iter().enumerate().take(1) {
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "canaries::tests::a_canary_whose_test_still_passes_fails_the_gate"
+expect = "a canary one of whose tests still passes passed the gate"
+
+# The registry's static check, the one `cargo xtask all` runs, takes every
+# entry's site on trust: an entry whose code has moved passes the developer
+# loop and is found only by the scheduled run, as a canary that changed
+# nothing.
+[[canary]]
+name = "g10-the-registry-check-skips-the-sites"
+gate = "G10"
+what = "the registry check `cargo xtask all` runs no longer holds each entry to its site, so an entry whose old text has left its file passes it"
+file = "xtask/src/canaries.rs"
+old = '''
+    refused.extend(sites(&registry.canaries, &read));
+'''
+new = '''
+    refused.extend(sites(&registry.canaries, &read).into_iter().take(0));
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "canaries::tests::a_canary_whose_old_text_is_no_longer_in_its_file_fails_the_registry"
+expect = "an entry whose old text is no longer in its file passed the registry"
+
+# The scheduled lane runs the registry as shards, one job each (ledger
+# L-755): between them the shards must run every entry once, or an entry the
+# dealing loses is run by no job and its canary is never executed, though
+# every job passes.
+[[canary]]
+name = "g10-a-shard-deals-out-no-file-for-the-largest"
+gate = "G10"
+what = "the shards are dealt every registry file of the selection but the largest, so no shard runs that file's entries and every shard's job passes without them"
+file = "xtask/src/canaries.rs"
+old = '''
+    for (file, size) in files {
+        let to = (0..n).min_by_key(|&s| (load[s], s)).unwrap_or(0);
+'''
+new = '''
+    for (file, size) in files.into_iter().skip(1) {
+        let to = (0..n).min_by_key(|&s| (load[s], s)).unwrap_or(0);
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "canaries::tests::the_shards_of_a_registry_hold_every_entry_once_and_each_file_whole"
+expect = "an entry is in none or in two"
+
+# CI builds with `-D warnings`, so there a change that only warns does not
+# build, and no test judges it. A runner that built its probes with the flags
+# it was started with, and no more, would count that change killed in a run
+# started without the flag, and pass what the scheduled lane judges unbuilt:
+# sixteen entries got through that way once (ledger L-1653).
+[[canary]]
+name = "g10-a-probe-builds-with-warnings-allowed"
+gate = "G10"
+what = "a probe's build takes the flags the runner was started with and does not deny warnings, so a run started without `-D warnings` counts a change that only warns as killed, where CI does not build it"
+file = "xtask/src/canaries.rs"
+old = '''
+    flags.push("-D warnings");
+'''
+new = '''
+    flags.push("");
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "canaries::tests::a_probe_is_built_with_warnings_denied_whatever_its_environment_holds"
+expect = "a probe's build was not held to -D warnings"

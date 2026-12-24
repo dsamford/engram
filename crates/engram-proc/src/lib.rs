@@ -129,6 +129,98 @@ impl ProcMode {
     }
 }
 
+/// What a procedure acts on, which decides who may call it (remediation plan
+/// H3, decision D2).
+///
+/// A [`Graph`] procedure reads or writes the graph the session is bound to,
+/// and is decided like any statement on it: its [`ProcMode`] says whether it
+/// needs READ, WRITE or SCHEMA there. A [`Server`] procedure acts on the store
+/// every tenant shares — a checkpoint seals, spills and syncs the whole of it,
+/// and reports store-wide counts — so no grant on a tenant's graph reaches it:
+/// it needs the server administrator's role, and a tenant's session is refused
+/// it.
+///
+/// [`Graph`]: Scope::Graph
+/// [`Server`]: Scope::Server
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The session's graph.
+    Graph,
+    /// The whole server: the store every tenant shares.
+    Server,
+}
+
+/// What a call reads of the graph's properties by name, declared so that a
+/// session that may not read some of them is held to it (remediation plan
+/// M10).
+///
+/// A statement's own expressions are held to the session's scope before it
+/// runs — `r.fee` is refused anywhere but the final `RETURN` of a session
+/// that may not read `fee` — but a procedure reads properties the statement
+/// never spells as an expression: an algorithm builds its projection from the
+/// weight its configuration names, and a full-text or vector query reads the
+/// properties its index covers. Each entry says which, and the engine holds
+/// the call to the scope by what it says. One that says nothing is refused to
+/// every session held to a scope, and the catalogue test refuses to let one
+/// in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyReads {
+    /// Not declared. What the call reads cannot be checked, so it is refused
+    /// to every session held to a scope; no catalogue entry may be this, and
+    /// the catalogue test proves none is.
+    Undeclared,
+    /// No property, whatever the call names.
+    NoProperty,
+    /// The properties its configuration map names under these keys, each
+    /// value a property's name or a list of them.
+    ConfigKeys(&'static [&'static str]),
+    /// The properties of the index whose name is the argument at this
+    /// position.
+    IndexArg(usize),
+    /// Whatever the cached algorithm results it serves or lists were
+    /// computed from. A result is cached for the graph, not for the statement
+    /// that computed it, so it can reach a session that computed nothing; the
+    /// result records what it was computed from, and is held to the scope by
+    /// that.
+    CachedResult,
+    /// The graph's property names: a name the session may not read is left
+    /// out of what it answers.
+    PropertyNames,
+    /// The property named by the argument at this position.
+    PropertyArg(usize),
+    /// The properties of every index its specification names. The indexes
+    /// are named inside nested maps (a hybrid search's sources), so no
+    /// argument position says which: the call holds each index as it
+    /// resolves the name, as a search of that index alone would be held.
+    NamedIndexes,
+    /// Any property of the graph, named where no declaration can follow it:
+    /// a change feed of every property. Refused to a session that may not
+    /// read every property, so it fails closed.
+    WholeGraph,
+    /// Every property of the entities it returns, each read as `RETURN n`
+    /// or `RETURN r` reads it — an export of a label's nodes or a type's
+    /// relationships. The call holds what it reads to the running
+    /// statement's scope itself, entity by entity, as `MATCH` is held: a
+    /// label the scope denies, or a type it does not show, is refused by
+    /// name, an entity it hides is left out, and a property it denies is
+    /// dropped from every entity as it is from a returned node. To the
+    /// column check it yields every encrypted property the session opens,
+    /// as [`PropertyReads::WholeGraph`] does.
+    AsReturned,
+    /// What the statement text at this argument position reads. The call
+    /// runs it as a statement of its own, under the running statement's scope
+    /// and every check the engine gives one, and an adapter authorizes its
+    /// text as it would the statement itself — so it is held as it runs, not
+    /// by a declaration of what it names.
+    InnerStatement(usize),
+}
+
+/// The configuration keys every graph algorithm names a property by: the
+/// relationship weight its projection is built from, and the property its
+/// `write` mode writes. The algorithms' configuration parser accepts both for
+/// every algorithm, so every entry that parses one declares both.
+pub const ALGO_PROPERTY_KEYS: &[&str] = &["relationshipWeightProperty", "writeProperty"];
+
 /// Everything the engine knows about one procedure, other than how to run it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcedureSignature {
@@ -155,6 +247,10 @@ pub struct ProcedureSignature {
     pub outputs: &'static [ProcColumn],
     /// Whether the call may mutate, and what.
     pub mode: ProcMode,
+    /// What it acts on: the session's graph, or the whole server.
+    pub scope: Scope,
+    /// What it reads of the graph's properties by name.
+    pub properties: PropertyReads,
     /// One line, used to generate the reference documentation.
     pub description: &'static str,
 }
@@ -248,6 +344,10 @@ const fn c(name: &'static str, ty: ProcType) -> ProcColumn {
     ProcColumn { name, ty }
 }
 
+/// What every algorithm entry that parses an algorithm configuration reads:
+/// the properties it names under [`ALGO_PROPERTY_KEYS`].
+const ALGO: PropertyReads = PropertyReads::ConfigKeys(ALGO_PROPERTY_KEYS);
+
 /// Every procedure the engine implements, **sorted by name**.
 ///
 /// Sortedness is what [`lookup`]'s binary search assumes, and it is proven by
@@ -256,14 +356,109 @@ const fn c(name: &'static str, ty: ProcType) -> ProcColumn {
 /// scan would have hidden.
 pub const CATALOG: &[ProcedureSignature] = &[
     ProcedureSignature {
+        name: "ai.text.embedbatch",
+        display: "ai.text.embedBatch",
+        args: &[
+            a("resources", ProcType::List),
+            a("provider", ProcType::Str),
+            opt("configuration", ProcType::Map),
+        ],
+        outputs: &[
+            c("index", ProcType::Int),
+            c("resource", ProcType::Str),
+            c("vector", ProcType::Any),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
+        description: "Embed a list of texts with an installed embedding provider, in one \
+                      call: one row per text, its position, the text and its VECTOR<FLOAT32>.",
+    },
+    ProcedureSignature {
         name: "db.awaitindexes",
         display: "db.awaitIndexes",
         args: &[opt("timeOutSeconds", ProcType::Int)],
         outputs: &[c("ok", ProcType::Bool)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
         description: "Returns true immediately. Index builds here are single-flight on the read \
                       path rather than background jobs, so there is nothing to await; the \
                       procedure exists because drivers call it on connect.",
+    },
+    ProcedureSignature {
+        name: "db.cdc.current",
+        display: "db.cdc.current",
+        args: &[],
+        outputs: &[c("id", ProcType::Str)],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
+        description: "The change identifier after this graph's last committed change: a query \
+                      from it returns only later changes.",
+    },
+    ProcedureSignature {
+        name: "db.cdc.earliest",
+        display: "db.cdc.earliest",
+        args: &[],
+        outputs: &[c("id", ProcType::Str)],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
+        description: "The oldest change identifier the feed can still answer from.",
+    },
+    ProcedureSignature {
+        name: "db.cdc.query",
+        display: "db.cdc.query",
+        args: &[
+            a("from", ProcType::Str),
+            opt("selectors", ProcType::List),
+            opt("options", ProcType::Map),
+        ],
+        outputs: &[
+            c("id", ProcType::Str),
+            c("txId", ProcType::Str),
+            c("seq", ProcType::Int),
+            c("metadata", ProcType::Map),
+            c("event", ProcType::Map),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::WholeGraph,
+        description: "The changes to this graph's nodes and relationships from a change \
+                      identifier, oldest first: at most `limit` (10,000) of them, filtered by \
+                      Neo4j's selectors, with property values only under `{includeValues: true}`.",
+    },
+    ProcedureSignature {
+        name: "db.create.setnodevectorproperty",
+        display: "db.create.setNodeVectorProperty",
+        args: &[
+            a("node", ProcType::Node),
+            a("key", ProcType::Str),
+            a("vector", ProcType::Any),
+        ],
+        outputs: &[],
+        mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
+        description: "Set a node property to a vector in its compact form: a VECTOR<FLOAT32>, \
+                      from a list of numbers or any VECTOR, written as SET writes it.",
+    },
+    ProcedureSignature {
+        name: "db.create.setrelationshipvectorproperty",
+        display: "db.create.setRelationshipVectorProperty",
+        args: &[
+            a("relationship", ProcType::Rel),
+            a("key", ProcType::Str),
+            a("vector", ProcType::Any),
+        ],
+        outputs: &[],
+        mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
+        description: "Set a relationship property to a vector in its compact form: a \
+                      VECTOR<FLOAT32>, from a list of numbers or any VECTOR, written as SET \
+                      writes it.",
     },
     ProcedureSignature {
         name: "db.index.fulltext.querynodes",
@@ -271,11 +466,16 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[
             a("indexName", ProcType::Str),
             a("queryString", ProcType::Str),
+            opt("options", ProcType::Map),
         ],
         outputs: &[c("node", ProcType::Node), c("score", ProcType::Float)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::IndexArg(0),
         description: "Full-text search over a declared fulltext index, returning each matching \
-                      node with its relevance score.",
+                      node with its relevance score, best first. `options` takes `skip` and \
+                      `limit`, applied to the ranking; with a limit only the best `skip + \
+                      limit` matches are selected and materialised.",
     },
     ProcedureSignature {
         name: "db.index.vector.querynodes",
@@ -287,8 +487,25 @@ pub const CATALOG: &[ProcedureSignature] = &[
         ],
         outputs: &[c("node", ProcType::Node), c("score", ProcType::Float)],
         mode: ProcMode::Read,
-        description: "Approximate nearest-neighbour search over a declared vector index, by \
-                      cosine similarity.",
+        scope: Scope::Graph,
+        properties: PropertyReads::IndexArg(0),
+        description: "Nearest-neighbour search over a declared vector index, by the index's \
+                      similarity function, scored on Neo4j's [0, 1] scale.",
+    },
+    ProcedureSignature {
+        name: "db.index.vector.queryrelationships",
+        display: "db.index.vector.queryRelationships",
+        args: &[
+            a("indexName", ProcType::Str),
+            a("numberOfNearestNeighbours", ProcType::Int),
+            a("query", ProcType::List),
+        ],
+        outputs: &[c("relationship", ProcType::Rel), c("score", ProcType::Float)],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::IndexArg(0),
+        description: "Nearest-neighbour search over a declared RELATIONSHIP vector index \
+                      (`FOR ()-[r:T]-()`), scored on Neo4j's [0, 1] scale.",
     },
     ProcedureSignature {
         name: "db.labels",
@@ -296,6 +513,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[],
         outputs: &[c("label", ProcType::Str)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
         description: "Every node label in use.",
     },
     ProcedureSignature {
@@ -304,6 +523,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[],
         outputs: &[c("propertyKey", ProcType::Str)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::PropertyNames,
         description: "Every property key in use.",
     },
     ProcedureSignature {
@@ -312,6 +533,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[],
         outputs: &[c("relationshipType", ProcType::Str)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
         description: "Every relationship type in use.",
     },
     ProcedureSignature {
@@ -324,6 +547,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
             c("edition", ProcType::Str),
         ],
         mode: ProcMode::Dbms,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
         description: "The server's name, version and edition, as a driver expects it on connect.",
     },
     ProcedureSignature {
@@ -332,6 +557,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Exact betweenness centrality by Brandes' algorithm: how many shortest paths run through each node. Cost is O(V x E), so a projection well inside the node and edge ceilings can still be refused against the all-pairs work ceiling. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -340,6 +567,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Exact betweenness centrality by Brandes' algorithm: how many shortest paths run through each node. Cost is O(V x E), so a projection well inside the node and edge ceilings can still be refused against the all-pairs work ceiling. One summary row.",
     },
     ProcedureSignature {
@@ -348,6 +577,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("score", ProcType::Float), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Exact betweenness centrality by Brandes' algorithm: how many shortest paths run through each node. Cost is O(V x E), so a projection well inside the node and edge ceilings can still be refused against the all-pairs work ceiling. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -356,6 +587,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Exact betweenness centrality by Brandes' algorithm: how many shortest paths run through each node. Cost is O(V x E), so a projection well inside the node and edge ceilings can still be refused against the all-pairs work ceiling. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -364,6 +597,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Unweighted hop distance from a source node. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -372,6 +607,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Unweighted hop distance from a source node. One summary row.",
     },
     ProcedureSignature {
@@ -380,6 +617,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("depth", ProcType::Int), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Unweighted hop distance from a source node. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -388,6 +627,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Unweighted hop distance from a source node. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -396,6 +637,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Closeness centrality in the Wasserman-Faust form: how near a node is to every node it can reach, scaled by the fraction of the graph it reaches so a small tight cluster does not outrank the whole graph. Cost is O(V x E), priced against the all-pairs work ceiling. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -404,6 +647,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Closeness centrality in the Wasserman-Faust form: how near a node is to every node it can reach, scaled by the fraction of the graph it reaches so a small tight cluster does not outrank the whole graph. Cost is O(V x E), priced against the all-pairs work ceiling. One summary row.",
     },
     ProcedureSignature {
@@ -412,6 +657,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("score", ProcType::Float), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Closeness centrality in the Wasserman-Faust form: how near a node is to every node it can reach, scaled by the fraction of the graph it reaches so a small tight cluster does not outrank the whole graph. Cost is O(V x E), priced against the all-pairs work ceiling. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -420,6 +667,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Closeness centrality in the Wasserman-Faust form: how near a node is to every node it can reach, scaled by the fraction of the graph it reaches so a small tight cluster does not outrank the whole graph. Cost is O(V x E), priced against the all-pairs work ceiling. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -428,6 +677,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Degree centrality, weighted when a relationship weight property is given. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -436,6 +687,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Degree centrality, weighted when a relationship weight property is given. One summary row.",
     },
     ProcedureSignature {
@@ -444,6 +697,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("degree", ProcType::Float), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Degree centrality, weighted when a relationship weight property is given. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -452,6 +707,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Degree centrality, weighted when a relationship weight property is given. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -460,6 +717,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("index", ProcType::Int), c("sourceNode", ProcType::Int), c("targetNode", ProcType::Int), c("totalCost", ProcType::Float), c("nodeIds", ProcType::List), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "The k shortest LOOPLESS routes between two nodes, by Yen's algorithm. Needs `sourceNode` and `targetNode`; `k` defaults to 1. Stream only — a route is not a per-node value, so there is nothing for the other three modes to write or summarise. Returns fewer than k rows when the graph holds fewer distinct routes.",
     },
     ProcedureSignature {
@@ -468,6 +727,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Communities by synchronous label propagation. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -476,6 +737,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Communities by synchronous label propagation. One summary row.",
     },
     ProcedureSignature {
@@ -484,6 +747,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("communityId", ProcType::Int), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Communities by synchronous label propagation. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -492,6 +757,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Communities by synchronous label propagation. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -500,6 +767,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "The local clustering coefficient of each node. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -508,6 +777,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "The local clustering coefficient of each node. One summary row.",
     },
     ProcedureSignature {
@@ -516,6 +787,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("coefficient", ProcType::Float), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "The local clustering coefficient of each node. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -524,6 +797,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "The local clustering coefficient of each node. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -532,6 +807,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Communities by Louvain modularity optimisation. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -540,6 +817,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Communities by Louvain modularity optimisation. One summary row.",
     },
     ProcedureSignature {
@@ -548,6 +827,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("communityId", ProcType::Int), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Communities by Louvain modularity optimisation. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -556,6 +837,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Communities by Louvain modularity optimisation. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -564,6 +847,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "PageRank over a projection, by the power method. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -572,6 +857,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "PageRank over a projection, by the power method. One summary row.",
     },
     ProcedureSignature {
@@ -580,6 +867,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("score", ProcType::Float), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "PageRank over a projection, by the power method. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -588,6 +877,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "PageRank over a projection, by the power method. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -596,6 +887,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("projection", ProcType::Str), c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("outsideProjection", ProcType::Int), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
         description: "Build an in-memory projection from ROWS: `{name, nodeLabels, edges, orientation}`, where `edges` is a list of `{source, target, weight}`. Writes nothing. Lives until its statement ends; pass the YIELDed `projection` handle to an algorithm as `projection:`. Vertices come from `nodeLabels`, so an isolated node is still in the graph; a missing or non-numeric weight is refused, never defaulted.",
     },
     ProcedureSignature {
@@ -604,6 +897,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[a("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("dropped", ProcType::Bool)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Remove a cached algorithm result.",
     },
     ProcedureSignature {
@@ -612,6 +907,10 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[],
         outputs: &[c("mutateKey", ProcType::Str), c("algorithm", ProcType::Str), c("asOf", ProcType::Int), c("nodeCount", ProcType::Int), c("bytes", ProcType::Int), c("stale", ProcType::Bool)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        // It lists each result by what that result was computed from, only
+        // the ones `result.stream` would serve the session.
+        properties: PropertyReads::CachedResult,
         description: "Every cached algorithm result, with the snapshot it describes.",
     },
     ProcedureSignature {
@@ -620,6 +919,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[a("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("value", ProcType::Any), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::CachedResult,
         description: "Stream a cached algorithm result by its key.",
     },
     ProcedureSignature {
@@ -628,6 +929,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Strongly connected components by Kosaraju's two-pass algorithm: which nodes can reach each other FOLLOWING the arrows, where weakly connected components ignores direction. Components are labelled by their smallest node id, as WCC labels them, so the two are comparable. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -636,6 +939,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Strongly connected components by Kosaraju's two-pass algorithm: which nodes can reach each other FOLLOWING the arrows, where weakly connected components ignores direction. Components are labelled by their smallest node id, as WCC labels them, so the two are comparable. One summary row.",
     },
     ProcedureSignature {
@@ -644,6 +949,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("componentId", ProcType::Int), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Strongly connected components by Kosaraju's two-pass algorithm: which nodes can reach each other FOLLOWING the arrows, where weakly connected components ignores direction. Components are labelled by their smallest node id, as WCC labels them, so the two are comparable. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -652,6 +959,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Strongly connected components by Kosaraju's two-pass algorithm: which nodes can reach each other FOLLOWING the arrows, where weakly connected components ignores direction. Components are labelled by their smallest node id, as WCC labels them, so the two are comparable. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -660,6 +969,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Weighted shortest distance from a source node, by Dijkstra. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -668,6 +979,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Weighted shortest distance from a source node, by Dijkstra. One summary row.",
     },
     ProcedureSignature {
@@ -676,6 +989,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("distance", ProcType::Float), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Weighted shortest distance from a source node, by Dijkstra. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -684,6 +999,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Weighted shortest distance from a source node, by Dijkstra. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -692,6 +1009,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "How many triangles each node takes part in. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -700,6 +1019,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "How many triangles each node takes part in. One summary row.",
     },
     ProcedureSignature {
@@ -708,6 +1029,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("triangleCount", ProcType::Int), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "How many triangles each node takes part in. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -716,6 +1039,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "How many triangles each node takes part in. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -724,6 +1049,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("mutateKey", ProcType::Str), c("nodeCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Weakly connected components, labelled by each component's smallest node id. Publishes into the result cache under a key; touches no keyspace row.",
     },
     ProcedureSignature {
@@ -732,6 +1059,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeCount", ProcType::Int), c("relationshipCount", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("distribution", ProcType::Map), c("outsideProjection", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Weakly connected components, labelled by each component's smallest node id. One summary row.",
     },
     ProcedureSignature {
@@ -740,6 +1069,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("nodeId", ProcType::Int), c("node", ProcType::Node), c("componentId", ProcType::Int), c("asOf", ProcType::Int)],
         mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Weakly connected components, labelled by each component's smallest node id. One row per node, ascending by node id.",
     },
     ProcedureSignature {
@@ -748,6 +1079,8 @@ pub const CATALOG: &[ProcedureSignature] = &[
         args: &[opt("config", ProcType::Map)],
         outputs: &[c("writeProperty", ProcType::Str), c("nodesWritten", ProcType::Int), c("iterations", ProcType::Int), c("converged", ProcType::Bool), c("asOf", ProcType::Int), c("committedAt", ProcType::Int)],
         mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: ALGO,
         description: "Weakly connected components, labelled by each component's smallest node id. Persists as a node property, after the computation. The whole write-back is ONE atomic statement — `writeBatchSize` bounds the chunk the write loop works in, not a transaction boundary — so a failure leaves nothing behind rather than half a graph annotated.",
     },
     ProcedureSignature {
@@ -761,7 +1094,296 @@ pub const CATALOG: &[ProcedureSignature] = &[
             c("tail", ProcType::Int),
         ],
         mode: ProcMode::Write,
-        description: "Forces a checkpoint and reports what it moved.",
+        scope: Scope::Server,
+        properties: PropertyReads::NoProperty,
+        description: "Forces a checkpoint of the whole store and reports what it moved. Acts on every tenant's data at once, so only a server administrator may call it.",
+    },
+    ProcedureSignature {
+        name: "engram.constraints.check",
+        display: "engram.constraints.check",
+        args: &[],
+        outputs: &[
+            c("constraint", ProcType::Str),
+            c("state", ProcType::Str),
+            c("members", ProcType::Int),
+            c("noMarkerOwed", ProcType::Int),
+            c("unmarked", ProcType::Int),
+            c("shared", ProcType::Int),
+            c("mismatched", ProcType::Int),
+            c("sample", ProcType::List),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::WholeGraph,
+        description: "Checks the markers of every uniqueness and key constraint of the graph, member by member: \
+                      by constraint, the members with no marker, those whose tuple another member's marker \
+                      holds, and those whose marker names another owner.",
+    },
+    ProcedureSignature {
+        name: "engram.export.file",
+        display: "engram.export.file",
+        args: &[
+            a("label", ProcType::Str),
+            a("file", ProcType::Str),
+            opt("options", ProcType::Map),
+        ],
+        outputs: &[
+            c("file", ProcType::Str),
+            c("rows", ProcType::Int),
+            c("sealed", ProcType::Bool),
+            c("keyId", ProcType::Str),
+            c("decrypted", ProcType::List),
+            c("withheld", ProcType::List),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::AsReturned,
+        description: "Writes the nodes of a label — every property, or `{properties: [...]}` — to the file of that name in the server's export directory ([export] dir), one JSON object per node or, with `{format: 'parquet'}`, a Parquet file of one row per node; with `{relationships: true}` the first argument names a relationship type, and the file holds its relationships as JSON lines. Reports what it wrote. Each is read as `RETURN n` reads it, under the session's scope. Sealed under the graph's own key by default; `{cleartext: true}` writes it in the clear, and needs DECRYPT on every encrypted property it holds. Needs the EXPORT grant on the graph, and is on the audit trail with the encrypted properties that left decrypted.",
+    },
+    ProcedureSignature {
+        name: "engram.export.nodes",
+        display: "engram.export.nodes",
+        args: &[a("label", ProcType::Str), opt("options", ProcType::Map)],
+        outputs: &[
+            c("id", ProcType::Int),
+            c("elementId", ProcType::Str),
+            c("labels", ProcType::List),
+            c("properties", ProcType::Map),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::AsReturned,
+        description: "Streams the nodes of a label to the client, one row per node — every property, or `{properties: [...]}` — in the clear, as any result is: each read as `RETURN n` reads it, an encrypted property only to a session holding DECRYPT on it, and what the session's scope hides left out. On the audit trail with the encrypted properties that left decrypted.",
+    },
+    ProcedureSignature {
+        name: "engram.export.relationships",
+        display: "engram.export.relationships",
+        args: &[a("type", ProcType::Str), opt("options", ProcType::Map)],
+        outputs: &[
+            c("id", ProcType::Int),
+            c("elementId", ProcType::Str),
+            c("type", ProcType::Str),
+            c("startId", ProcType::Int),
+            c("endId", ProcType::Int),
+            c("properties", ProcType::Map),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::AsReturned,
+        description: "Streams the relationships of a type to the client, one row per relationship — its ends, and every property or `{properties: [...]}` — in the clear, as any result is: each read as `RETURN r` reads it, an encrypted property only to a session holding DECRYPT on it, and what the session's scope hides left out. On the audit trail with the encrypted properties that left decrypted.",
+    },
+    ProcedureSignature {
+        name: "engram.follower.advance",
+        display: "engram.follower.advance",
+        args: &[a("stream", ProcType::Str), a("appliedThrough", ProcType::Int)],
+        outputs: &[
+            c("below", ProcType::Int),
+            c("moved", ProcType::Bool),
+            c("cleared", ProcType::Int),
+            c("unapplied", ProcType::Int),
+        ],
+        mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
+        description: "Raise the caller's follower stream's mark so every seq at or under appliedThrough \
+                      reads as applied, and clear the seq rows under it; never lowers it. Yields the mark \
+                      (every seq below `below` applied), whether it moved, the rows cleared, and the seqs \
+                      passed with no row (never applied: a gap in the follower's log). The follower role of \
+                      the graph's realm.",
+    },
+    ProcedureSignature {
+        name: "engram.follower.streams",
+        display: "engram.follower.streams",
+        args: &[],
+        outputs: &[
+            c("stream", ProcType::Str),
+            c("below", ProcType::Int),
+            c("first", ProcType::Int),
+            c("pending", ProcType::Int),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
+        description: "The caller's follower streams in this graph, where each stands: every seq below \
+                      `below` applied, the lowest seq it applied, and the seqs applied at or above the mark. \
+                      The follower role of the graph's realm.",
+    },
+    ProcedureSignature {
+        name: "engram.fulltext.search",
+        display: "engram.fulltext.search",
+        args: &[
+            a("indexName", ProcType::Str),
+            a("query", ProcType::Str),
+            opt("options", ProcType::Map),
+        ],
+        outputs: &[
+            c("node", ProcType::Node),
+            c("id", ProcType::Int),
+            c("elementId", ProcType::Str),
+            c("score", ProcType::Float),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::IndexArg(0),
+        description: "Fulltext search, as the SEARCH clause runs it: `{skip, limit}` options, and \
+                      a null query yields no rows.",
+    },
+    ProcedureSignature {
+        name: "engram.identity.adopt",
+        display: "engram.identity.adopt",
+        args: &[a("node", ProcType::Node), a("elementId", ProcType::Str)],
+        outputs: &[c("node", ProcType::Node)],
+        mode: ProcMode::Write,
+        scope: Scope::Graph,
+        properties: PropertyReads::NoProperty,
+        description: "Give a node an imported identity: the element id it had elsewhere (a Neo4j \
+                      elementId), which elementId() then answers and a seek by element id finds. Set \
+                      once, unique in the graph, never engram's own n:/r: form; over Bolt, the \
+                      tenant_admin role of the graph's realm. Yields the node.",
+    },
+    ProcedureSignature {
+        name: "engram.rerank.maxsim",
+        display: "engram.rerank.maxsim",
+        args: &[
+            a("query", ProcType::Any),
+            a("candidates", ProcType::List),
+            opt("options", ProcType::Map),
+        ],
+        outputs: &[c("node", ProcType::Node), c("score", ProcType::Float)],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::ConfigKeys(&["property"]),
+        description: "Late interaction's rerank next to the data: each candidate's token \
+                      matrix (the `property` option) scored against the query's by MaxSim, \
+                      the best `k` returned best first. No matrix leaves the engine.",
+    },
+    ProcedureSignature {
+        name: "engram.search.hybrid",
+        display: "engram.search.hybrid",
+        args: &[a("spec", ProcType::Map)],
+        outputs: &[
+            c("node", ProcType::Node),
+            c("score", ProcType::Float),
+            c("rrf", ProcType::Float),
+            c("sources", ProcType::List),
+            c("ranks", ProcType::Map),
+            c("overlap", ProcType::Float),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::NamedIndexes,
+        description: "Several searches of one query — vector (several indexes of one space \
+                      merged by score) and fulltext — fused by reciprocal rank, as the \
+                      application's seed stage fuses them.",
+    },
+    ProcedureSignature {
+        name: "engram.snapshot.list",
+        display: "engram.snapshot.list",
+        args: &[],
+        outputs: &[
+            c("name", ProcType::Str),
+            c("bookmark", ProcType::Str),
+            c("expiresInSeconds", ProcType::Int),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Server,
+        properties: PropertyReads::NoProperty,
+        description: "Every pinned point-in-time snapshot, by name.",
+    },
+    ProcedureSignature {
+        name: "engram.snapshot.pin",
+        display: "engram.snapshot.pin",
+        args: &[a("name", ProcType::Str), a("ttlSeconds", ProcType::Int)],
+        outputs: &[c("name", ProcType::Str), c("bookmark", ProcType::Str)],
+        mode: ProcMode::Read,
+        scope: Scope::Server,
+        properties: PropertyReads::NoProperty,
+        description: "Pin the graph as it stands now under a name, for ttlSeconds, and return \
+                      the bookmark to read it at: compaction keeps every version it can read.",
+    },
+    ProcedureSignature {
+        name: "engram.snapshot.release",
+        display: "engram.snapshot.release",
+        args: &[a("name", ProcType::Str)],
+        outputs: &[c("released", ProcType::Bool)],
+        mode: ProcMode::Read,
+        scope: Scope::Server,
+        properties: PropertyReads::NoProperty,
+        description: "Release a pinned snapshot.",
+    },
+    ProcedureSignature {
+        name: "engram.snapshot.run",
+        display: "engram.snapshot.run",
+        args: &[
+            a("bookmark", ProcType::Str),
+            a("statement", ProcType::Str),
+            opt("params", ProcType::Map),
+        ],
+        outputs: &[c("value", ProcType::Map)],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::InnerStatement(1),
+        description: "Run a read statement against the graph as it stood at a bookmark's \
+                      point, yielding each row as a map.",
+    },
+    ProcedureSignature {
+        name: "engram.sparse.search",
+        display: "engram.sparse.search",
+        args: &[
+            a("indexName", ProcType::Str),
+            a("query", ProcType::Any),
+            a("k", ProcType::Int),
+            opt("options", ProcType::Map),
+        ],
+        outputs: &[c("node", ProcType::Node), c("score", ProcType::Float)],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::IndexArg(0),
+        description: "The best `k` nodes of a SPARSE index by dot product with the query \
+                      (a SPARSE, or its {term: weight} map), best first; `{idf: true}` \
+                      weighs each query term by its inverse document frequency.",
+    },
+    ProcedureSignature {
+        name: "engram.stats.property",
+        display: "engram.stats.property",
+        args: &[a("label", ProcType::Str), a("property", ProcType::Str)],
+        outputs: &[
+            c("rows", ProcType::Int),
+            c("nonNull", ProcType::Int),
+            c("distinct", ProcType::Float),
+            c("nullFraction", ProcType::Float),
+            c("mostCommon", ProcType::List),
+            c("histogram", ProcType::List),
+            c("types", ProcType::Map),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::PropertyArg(1),
+        description: "The planner's sketch of one property over one label: its rows, \
+                      distinct values (HyperLogLog), most common values with their \
+                      shares, and equi-depth histogram bounds.",
+    },
+    ProcedureSignature {
+        name: "engram.vector.search",
+        display: "engram.vector.search",
+        args: &[
+            a("indexName", ProcType::Str),
+            a("k", ProcType::Int),
+            a("query", ProcType::List),
+            opt("options", ProcType::Map),
+        ],
+        outputs: &[
+            c("node", ProcType::Node),
+            c("id", ProcType::Int),
+            c("elementId", ProcType::Str),
+            c("score", ProcType::Float),
+        ],
+        mode: ProcMode::Read,
+        scope: Scope::Graph,
+        properties: PropertyReads::IndexArg(0),
+        description: "Vector search filtered INSIDE the index: `{filter: [[prop, op, value], …] or \
+                      {prop: value}, space}`, over the properties the index declared with WITH. \
+                      Returns min(k, matching) rows. A null query yields no rows.",
     },
 ];
 

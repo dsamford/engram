@@ -2,8 +2,8 @@
 //! Fix 64: the streaming matcher reuses a BOUND start that has no inline
 //! map to test — the executor's rule since fix 51, never applied on the
 //! streaming path, which re-materialised the row's node under the stage
-//! projection on every row. The UserTrack listing (`MATCH (n:UserTrack
-//! {userId: $userId}) OPTIONAL MATCH (n)-[:PERFORMED_BY]->(a:UserArtist)
+//! projection on every row. The Rapids listing (`MATCH (n:Rapids
+//! {userId: $userId}) OPTIONAL MATCH (n)-[:OVERHANGS]->(a:Azalea)
 //! RETURN properties(n) AS n, a.title AS artist ORDER BY n.createdAt DESC`)
 //! decoded every track in full TWICE: 1,668 full decodes for 834 rows on
 //! the mirror (2.2 ms against Neo4j's 0.6).
@@ -85,34 +85,34 @@ fn track_props(i: i64) -> BTreeMap<String, Value> {
     m
 }
 
-/// 600 UserTrack nodes (300 of them u1's, interleaved with three other
-/// users'; every fourth also `Media`), 20 UserArtist nodes, a PERFORMED_BY
+/// 600 Rapids nodes (300 of them u1's, interleaved with three other
+/// users'; every fourth also `Media`), 20 Azalea nodes, a OVERHANGS
 /// from every track except each seventh (the OPTIONAL null).
 fn corpus() -> (Graph, Vec<Track>) {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
-    ddl(&g, "CREATE INDEX ut_user FOR (n:UserTrack) ON (n.userId)");
+    ddl(&g, "CREATE INDEX ut_user FOR (n:Rapids) ON (n.userId)");
     let mut artists = Vec::new();
     for j in 0..20i64 {
         let mut m = BTreeMap::new();
         m.insert("id".into(), s(&format!("artist-{j}")));
         m.insert("title".into(), s(&format!("Artist {j}")));
-        artists.push(g.create_node(&["UserArtist".into()], &m).expect("artist"));
+        artists.push(g.create_node(&["Azalea".into()], &m).expect("artist"));
     }
     let mut tracks = Vec::new();
     for i in 0..600i64 {
         let props = track_props(i);
         let media = i % 4 == 0;
         let labels: Vec<String> = if media {
-            vec!["UserTrack".into(), "Media".into()]
+            vec!["Rapids".into(), "Media".into()]
         } else {
-            vec!["UserTrack".into()]
+            vec!["Rapids".into()]
         };
         let id = g.create_node(&labels, &props).expect("track");
         let artist = if i % 7 == 0 {
             None
         } else {
             let j = (i % 20) as usize;
-            g.create_rel(id, "PERFORMED_BY", artists[j], &BTreeMap::new())
+            g.create_rel(id, "OVERHANGS", artists[j], &BTreeMap::new())
                 .expect("performed");
             Some(format!("Artist {j}"))
         };
@@ -148,8 +148,8 @@ fn expected(tracks: &[Track], keep: impl Fn(&Track) -> bool) -> Vec<Vec<Value>> 
         .collect()
 }
 
-const ORIG: &str = "MATCH (n:UserTrack {userId: $userId}) \
-    OPTIONAL MATCH (n)-[:PERFORMED_BY]->(a:UserArtist) \
+const ORIG: &str = "MATCH (n:Rapids {userId: $userId}) \
+    OPTIONAL MATCH (n)-[:OVERHANGS]->(a:Azalea) \
     RETURN properties(n) AS n, a.title AS artist ORDER BY n.createdAt DESC";
 
 #[test]
@@ -186,8 +186,8 @@ fn b_a_map_or_a_read_path_variable_keeps_the_re_read() {
 
     // `size(nodes(p)) > 0` holds for every match, so the rows are the same.
     let pathed = ORIG.replace(
-        "OPTIONAL MATCH (n)-[:PERFORMED_BY]->(a:UserArtist)",
-        "OPTIONAL MATCH p = (n)-[:PERFORMED_BY]->(a:UserArtist) WHERE size(nodes(p)) > 0",
+        "OPTIONAL MATCH (n)-[:OVERHANGS]->(a:Azalea)",
+        "OPTIONAL MATCH p = (n)-[:OVERHANGS]->(a:Azalea) WHERE size(nodes(p)) > 0",
     );
     assert_ne!(pathed, ORIG, "the replacement must apply");
     let want = expected(&tracks, |_| true);
@@ -203,7 +203,7 @@ fn b_a_map_or_a_read_path_variable_keeps_the_re_read() {
 
 /// A pattern label the bound node does not list falls back to the re-read,
 /// which decides from the node's full label set: `(n:Media)` reports an
-/// artist for the Media tracks only, `(n:UserArtist)` for none.
+/// artist for the Media tracks only, `(n:Azalea)` for none.
 #[test]
 fn c_a_label_the_bound_node_lacks_falls_back_to_the_re_read() {
     let (g, tracks) = corpus();
@@ -224,7 +224,7 @@ fn c_a_label_the_bound_node_lacks_falls_back_to_the_re_read() {
     // tracks pass the label test on the row's own value.
     assert_eq!(count_of(&c, REUSED), 150, "{c:?}");
 
-    let foreign = ORIG.replace("OPTIONAL MATCH (n)-", "OPTIONAL MATCH (n:UserArtist)-");
+    let foreign = ORIG.replace("OPTIONAL MATCH (n)-", "OPTIONAL MATCH (n:Azalea)-");
     let want = expected(&tracks, |_| false);
     let (got, c) = traced(&g, &foreign);
     assert_eq!(got, want);

@@ -1,0 +1,319 @@
+# Gate G6, the integrity model (decision D4): a writer who can change a
+# sealed directory's files but holds no key cannot make the server accept a
+# value, row, index, grant or derived structure it did not write. The gate is
+# registered on engram-store's `Store` subsystem.
+#
+# The first nine are the canaries M20 and NEW-4 were proved by on 2026-10-05
+# and 2026-10-06, each once a change made in the working tree by hand and put
+# back; the tenth is NEW-5's, the derived sidecar's MAC, run as that item's
+# failing first. Each entry takes one check away, and the test that plants
+# what the check refuses must fail.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g6-a-value-in-the-clear-is-replayed"
+gate = "G6"
+what = "a sealed store replays a value it finds in the clear in its log, so a keyless writer appends a value the store never sealed and the store answers it"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            && !value.is_empty()
+            && self.inner.at_rest.is_some()
+'''
+new = '''
+            && !value.is_empty()
+            && false
+            && self.inner.at_rest.is_some()
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_file_a_keyless_writer_changed_is_refused"
+fn = "a_value_in_the_clear_is_refused_by_a_store_that_seals"
+expect = "a sealed store replayed a value in the clear"
+
+[[canary]]
+name = "g6-a-sealed-segment-is-hashed-without-its-key"
+gate = "G6"
+what = "a sealed store's segment hashes are unkeyed BLAKE3, so a keyless writer edits a block or the index and recomputes every hash the only way it can, and the store reads it"
+file = "crates/engram-store/src/sst.rs"
+old = '''
+            Digest::Keyed(k) => k.hasher(),
+'''
+new = '''
+            Digest::Keyed(_k) => blake3::Hasher::new(),
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_file_a_keyless_writer_changed_is_refused"
+fn = "a_sealed_stores_reader_rejects_a_block_hashed_without_its_key"
+expect = "a block re-hashed without the key was read"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_file_a_keyless_writer_changed_is_refused"
+fn = "a_segment_with_a_tampered_index_entry_or_max_key_is_refused"
+expect = "every unkeyed hash recomputed: a segment whose index was tampered with opened"
+
+[[canary]]
+name = "g6-the-log-is-opened-without-its-beacons"
+gate = "G6"
+what = "a sealed store opens its log without walking its beacons, so a structural row a keyless writer inserted or appended is replayed as the store's own"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let Some(ar) = at_rest.filter(|ar| !ar.opting_in()) else {
+'''
+new = '''
+        let Some(ar) = at_rest.filter(|_| false) else {
+'''
+
+# The opt-in's own path walks the beacons too (since the review of the
+# follow-up L-1308), so a store sent down it with its keys still checks them:
+# the walk is taken out there as well.
+[[canary.edit]]
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            if let Some(ar) = at_rest {
+                let walk = Self::walk_beacons(anchor, entries, ar).map_err(OpenWalError::Recover)?;
+'''
+new = '''
+            if let Some(ar) = at_rest.filter(|_| false) {
+                let walk = Self::walk_beacons(anchor, entries, ar).map_err(OpenWalError::Recover)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_file_a_keyless_writer_changed_is_refused"
+fn = "a_record_inserted_before_a_beacon_refuses_the_open"
+expect = "a log with a record inserted by a keyless writer opened"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_file_a_keyless_writer_changed_is_refused"
+fn = "a_record_appended_after_the_last_beacon_is_not_replayed"
+expect = "a structural row appended to the log by a keyless writer was replayed"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_file_transplanted_between_namespaces_or_realms_is_refused"
+fn = "a_structural_row_copied_within_its_namespace_moves_no_count"
+expect = "a membership row copied inside its namespace moved the count"
+
+[[canary]]
+name = "g6-the-index-region-is-not-checked"
+gate = "G6"
+what = "a segment's sparse index is not checked against the hash its footer holds, so a tampered first key or maximum key misdirects every read without one block failing its hash"
+file = "crates/engram-store/src/sst.rs"
+old = '''
+    match (f.index_digest, f.digest.index(f.seq, index_region)) {
+'''
+new = '''
+    match (f.index_digest.and(None::<[u8; 32]>), f.digest.index(f.seq, index_region)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_file_a_keyless_writer_changed_is_refused"
+fn = "a_segment_with_a_tampered_index_entry_or_max_key_is_refused"
+expect = "a plaintext store, FirstKey: a segment whose index was tampered with opened"
+
+[[canary]]
+name = "g6-a-sidecar-in-the-clear-is-adopted-in-a-sealed-store"
+gate = "G6"
+what = "a sealed store takes a range-index sidecar it finds in the clear, so a keyless writer plants an index image, binding and all, and the store serves it"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                    if store.inner.at_rest.is_some() && !bytes.starts_with(SEALED_PARTS_SIDECAR_MAGIC) {
+'''
+new = '''
+                    if false && store.inner.at_rest.is_some() && !bytes.starts_with(SEALED_PARTS_SIDECAR_MAGIC) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_persisted_index_is_never_served_to_another_namespace"
+fn = "a_range_index_image_planted_in_the_clear_with_its_binding_in_a_sealed_store_is_refused"
+expect = "the file in the clear is seen and refused, not silently skipped"
+
+[[canary]]
+name = "g6-a-sidecar-an-earlier-build-wrote-is-counted-as-a-stranger"
+gate = "G6"
+what = "a range-index sidecar an earlier build sealed, whose index may lack a node of its label, is not told by its mark: the open counts it as a file in the clear and deletes it, and does not say why every index is built again (ledger L-2565)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                    if starts_with_one_of(&bytes, &EARLIER_SEALED_SIDECAR_MAGICS) {
+'''
+new = '''
+                    if starts_with_one_of(&bytes, &EARLIER_SEALED_SIDECAR_MAGICS) && false {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "an_open_says_what_it_did_with_each_range_index_sidecar"
+fn = "a_sidecar_of_an_earlier_format_is_not_loaded_and_is_counted"
+
+[[canary]]
+name = "g6-a-blind-rows-marker-is-not-checked"
+gate = "G6"
+what = "a blind-index row is taken whatever its marker opens to, so a row a keyless writer copied under another node's id answers that node's lookup"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            if engram_crypto::open_bound(key, &marker, &binding).is_ok() {
+'''
+new = '''
+            if true || engram_crypto::open_bound(key, &marker, &binding).is_ok() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_keyless_file_writer_cannot_make_the_server_accept_what_it_did_not_write"
+fn = "a_blind_row_planted_under_another_node_id_is_not_served"
+expect = "a replayed stream: the graph answers as its control"
+
+[[canary]]
+name = "g6-a-settled-catalogue-is-taken-for-an-unsettled-one"
+gate = "G6"
+what = "a settled catalogue is opened as if it had never been settled, so a row a keyless writer moved under another key is moved back and applied"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+    let was_settled = sealed && store.get(&settled_prefix, SETTLED_BODY).is_some();
+'''
+new = '''
+    let was_settled = false && sealed && store.get(&settled_prefix, SETTLED_BODY).is_some();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "administration_across_a_restart"
+fn = "a_catalogue_row_under_another_key_is_refused_once_the_catalogue_was_settled"
+expect = "a settled catalogue moved a row under another key and applied it"
+
+[[canary]]
+name = "g6-a-sealed-log-with-no-beacon-opens-empty"
+gate = "G6"
+what = "a sealed log whose records no beacon covers at all is opened with them dropped, so a keyless writer who replaces the log empties the store instead of being refused"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        if anchor.first_seq == 0 && walk.covered == 0 && !entries.is_empty() {
+'''
+new = '''
+        if false && anchor.first_seq == 0 && walk.covered == 0 && !entries.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_file_a_keyless_writer_changed_is_refused"
+fn = "a_sealed_log_with_records_and_no_beacon_at_all_is_refused_not_emptied"
+expect = "a sealed log with no beacon opened"
+
+[[canary]]
+name = "g6-a-keyed-segments-clear-value-is-decoded"
+gate = "G6"
+what = "a keyed segment's block decodes a value in the clear as one, so a keyless writer who knows the format puts a value the store never sealed in a segment it reads"
+file = "crates/engram-store/src/sst.rs"
+old = '''
+fn refuse_clear_at(check: &BlockCheck, offset: u64) -> Option<u64> {
+    if check.clear {
+'''
+new = '''
+fn refuse_clear_at(check: &BlockCheck, offset: u64) -> Option<u64> {
+    if check.clear || true {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "sst::tests::a_keyed_segment_holding_a_value_in_the_clear_is_refused_at_decode"
+expect = "a keyed segment's value in the clear was not refused as one"
+
+[[canary]]
+name = "g6-a-derived-sidecars-toc-is-hashed-without-the-key"
+gate = "G6"
+what = "a sealed store checks a derived sidecar's table of contents with an unkeyed hash, so another graph's file, its check recomputed by a writer without the key, is adopted as this graph's topology"
+file = "crates/engram-graph/src/derived_sidecar.rs"
+old = '''
+        TocKey::Keyed(mac) => mac.mac(TOC_MAC_DOMAIN, &bytes),
+'''
+new = '''
+        TocKey::Keyed(mac) => {
+            let _ = (mac, TOC_MAC_DOMAIN);
+            *blake3::hash(&bytes).as_bytes()
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_derived_sidecar_renamed_to_another_graph_is_refused"
+fn = "a_store_sealed_at_rest::a_derived_sidecar_renamed_to_another_graph_is_refused"
+expect = "its check recomputed without the key, was adopted"
+
+# A replica holding the keys admits a value in the clear only where an
+# authentic adoption beacon covers it (L-1855): a batch beacon covers only
+# what a store that seals wrote, and that store writes no value in the clear.
+[[canary]]
+name = "g6-a-keyed-replica-admits-a-value-in-the-clear-under-any-beacon"
+gate = "G6"
+what = "a replica holding the keys admits a value in the clear wherever an authentic beacon of any kind covers it, so a plaintext primary's log under batch beacons, or a value a holder of the keys put after an opt-in's adoption beacon, is applied as the store's own"
+file = "crates/engram-store/src/replica.rs"
+old = '''
+        let clear_until = |walk: &engram_log::BeaconWalk| self.next_seq + walk.adopted as u64;
+'''
+new = '''
+        let clear_until = |walk: &engram_log::BeaconWalk| self.next_seq + walk.covered as u64;
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_file_a_keyless_writer_changed_is_refused"
+fn = "a_replica_holding_the_keys_admits_a_value_in_the_clear_only_where_an_adoption_beacon_covers_it"
+expect = "applied a value in the clear no adoption beacon covers"
+
+[[canary]]
+name = "g6-a-keyed-replica-admits-a-value-in-the-clear-anywhere"
+gate = "G6"
+what = "a replica holding the keys admits every value in the clear it applies, so a value no adoption beacon covers is applied as the store's own"
+file = "crates/engram-store/src/replica.rs"
+old = '''
+            self.store.apply_replicated_admitting(e, e.seq < self.clear_until).map_err(|r| match r {
+'''
+new = '''
+            self.store.apply_replicated_admitting(e, e.seq < self.clear_until || true).map_err(|r| match r {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_file_a_keyless_writer_changed_is_refused"
+fn = "a_replica_holding_the_keys_admits_a_value_in_the_clear_only_where_an_adoption_beacon_covers_it"
+expect = "applied a value in the clear no adoption beacon covers"
+
+# A replica holding the keys checks a batch's beacons only over a chain
+# recomputed from its head: a beacon's MAC covers the hash the record before
+# it carries, and `walk_beacons` takes a `VerifiedRun`, which
+# `VerifiedRun::verify` builds only for a chain that recomputes (L-2045). Let
+# it build one over a broken chain and the beacons are checked over the
+# hashes the batch says its records have. The apply's own chain check still
+# meets the break, so what the change lets through is every record before it.
+[[canary]]
+name = "g6-a-keyed-replica-checks-its-beacons-over-hashes-it-did-not-recompute"
+gate = "G6"
+what = "a replica holding the keys checks a batch's beacons over the hashes the batch says its records have, before it recomputes their chain, so records a keyless writer changed before an authentic beacon, the chain recomputed up to the record before it, are applied and served until the apply meets the break: a structural row planted under a batch beacon, or an adopted value changed in the clear under an adoption beacon"
+file = "crates/engram-log/src/lib.rs"
+old = '''
+            ChainVerify::Broken { seq } => Err(ChainFault::Broken { seq }),
+'''
+new = '''
+            ChainVerify::Broken { .. } => Ok(VerifiedRun { anchor, entries }),
+'''
+
+[[canary.must_fail]]
+package = "engram-log"
+test = "a_beacon_is_checked_only_over_a_chain_its_records_hash_to"
+fn = "a_run_with_a_record_changed_under_its_stored_hash_is_refused_before_a_beacon_is_checked"
+expect = "the changed record is the chain's break"
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_file_a_keyless_writer_changed_is_refused"
+fn = "a_replica_holding_the_keys_applies_nothing_of_a_batch_whose_chain_breaks_before_an_authentic_beacon"
+expect = "records of a batch whose chain breaks before an authentic beacon were applied"

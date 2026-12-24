@@ -1,0 +1,136 @@
+# A follower replay's statements see the clock its BEGIN names, and nothing
+# after the transaction does (ledger L-2666).
+#
+# `engram.follower`'s `at` is held by the transaction alone and installed
+# around each of its statements' runs, on the statement's thread and on every
+# worker of it; every evaluation scope reads the statement's clock; an `at`
+# more than five minutes past the server's clock is refused; and every
+# refusal of the carrier names it. Each change below breaks one of those.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-replays-clock-is-kept-past-its-transaction"
+gate = "D3"
+what = "the clock a replay named is kept for every statement after it, on every connection: the next transaction after a COMMIT, a ROLLBACK, a RESET, a failure, a lost connection or a refused BEGIN, and another session beside it, read the replay's clock"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let clock_at = self.txn_snapshot.as_ref().and_then(|s| s.clock_at);
+'''
+new = '''
+        let clock_at = {
+            static KEPT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+            if let Some(at) = self.txn_snapshot.as_ref().and_then(|s| s.clock_at) {
+                KEPT.store(at, std::sync::atomic::Ordering::Relaxed);
+            }
+            Some(KEPT.load(std::sync::atomic::Ordering::Relaxed)).filter(|at| *at != i64::MIN)
+        };
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_follower_replay_sees_the_clock_it_names"
+fn = "the_named_clock_ends_with_its_transaction_however_it_ends"
+expect = "the replay's clock stood"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_follower_replay_sees_the_clock_it_names"
+fn = "a_lost_connection_and_a_refused_begin_leave_no_clock"
+expect = "the replay's clock stood"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_follower_replay_sees_the_clock_it_names"
+fn = "another_session_beside_a_replay_reads_the_servers_clock"
+expect = "the replay's clock stood"
+
+[[canary]]
+name = "d3-a-statements-clock-stays-on-its-thread"
+gate = "D3"
+what = "the clock a statement's run named stays on its thread once the run is over, so the next statement on the thread reads it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            STATEMENT_CLOCK.with(|c| c.set(self.0));
+'''
+new = '''
+            STATEMENT_CLOCK.with(|c| c.set(self.0.or(c.get())));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_statement_sees_the_clock_its_transaction_names"
+fn = "the_named_clock_is_the_runs_alone"
+expect = "the graph's own clock after the run"
+
+[[canary]]
+name = "d3-a-worker-reads-the-graphs-own-clock"
+gate = "D3"
+what = "a morsel worker of a statement whose transaction named a clock reads the graph's own clock instead"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        self.inner.for_each(n, &|i| with_statement_clock(Some(at), || f(i)));
+'''
+new = '''
+        self.inner.for_each(n, &|i| with_statement_clock(Some(at).filter(|_| n == 0), || f(i)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_statement_sees_the_clock_its_transaction_names"
+fn = "every_worker_of_the_run_reads_the_named_clock"
+expect = "the folded stage's clock"
+
+[[canary]]
+name = "d3-an-evaluation-reads-the-graphs-own-clock"
+gate = "D3"
+what = "an evaluation scope reads the graph's own clock, which a replay's statement evaluated there would take for its own"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+    let scope = Scope::over(params, &empty, graph.statement_ms(), graph.zone_provider());
+'''
+new = '''
+    let scope = Scope::over(params, &empty, graph.wall_ms(), graph.zone_provider());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_statement_clock_is_read_at_every_evaluation"
+fn = "the_graphs_own_clock_is_read_only_where_the_engine_keeps_its_own_time"
+expect = "the graph's own clock is read where a statement's evaluation may run"
+
+[[canary]]
+name = "d3-a-replays-clock-has-no-bound-ahead"
+gate = "D3"
+what = "a replay may name a clock any distance past the server's, so a value no clock reads opens a transaction"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+const FOLLOWER_AT_AHEAD_MS: i64 = 5 * 60 * 1000;
+'''
+new = '''
+const FOLLOWER_AT_AHEAD_MS: i64 = i64::MAX / 4;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_follower_replay_sees_the_clock_it_names"
+fn = "every_refusal_of_the_carrier_names_it"
+expect = "at past the bound: the BEGIN opened"
+
+[[canary]]
+name = "d3-a-refusal-of-the-carrier-does-not-name-it"
+gate = "D3"
+what = "a replay begun in read access mode is refused with a text that does not name engram.follower, which a follower takes for a refused statement and passes"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                "`engram.follower`: a follower replay writes: begin it in write access mode".into(),
+'''
+new = '''
+                "a follower replay writes: begin it in write access mode".into(),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_follower_replay_sees_the_clock_it_names"
+fn = "every_refusal_of_the_carrier_names_it"
+expect = "read access mode: the refusal does not name the carrier"

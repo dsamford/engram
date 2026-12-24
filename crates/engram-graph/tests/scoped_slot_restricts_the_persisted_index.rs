@@ -63,7 +63,7 @@ fn corpus() -> (Store, Vec<u64>, Realm, Namespace) {
 fn a_scoped_slot_takes_the_persisted_index_restricted_to_its_label() {
     let (store, small_pending, realm, ns) = corpus();
     assert_eq!(small_pending.len(), 4, "0, 3, 6, 9");
-    let dir = std::env::temp_dir().join("engram_scoped_slot_persisted");
+    let dir = std::env::temp_dir().join(format!("engram_scoped_slot_persisted-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
     let _ = store.into_paged(&dir, 1024 * 1024).expect("into_paged");

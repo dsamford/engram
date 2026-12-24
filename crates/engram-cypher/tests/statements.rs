@@ -13,7 +13,7 @@ fn single(src: &str) -> Vec<Clause> {
 #[test]
 fn a_full_read_query_parses_with_every_piece_in_place() {
     let clauses = single(
-        "MATCH (n:User {id: $id})-[r:OWNS]->(m:Doc) WHERE m.title CONTAINS 'x' \
+        "MATCH (n:User {id: $id})-[r:WADES_IN]->(m:Doc) WHERE m.title CONTAINS 'x' \
          RETURN n.name AS name, m ORDER BY m.title DESC SKIP 1 LIMIT 10",
     );
     assert_eq!(clauses.len(), 2);
@@ -33,7 +33,7 @@ fn a_full_read_query_parses_with_every_piece_in_place() {
     assert!(path.start.props.is_some());
     let (rel, end) = &path.hops[0];
     assert_eq!(rel.var.as_deref(), Some("r"));
-    assert_eq!(rel.types, vec!["OWNS"]);
+    assert_eq!(rel.types, vec!["WADES_IN"]);
     assert_eq!(rel.dir, RelDir::Out);
     assert_eq!(end.labels, vec!["Doc"]);
     let Clause::Return { proj } = &clauses[1] else {
@@ -48,14 +48,14 @@ fn a_full_read_query_parses_with_every_piece_in_place() {
 
 #[test]
 fn multi_label_multi_type_and_undirected() {
-    let clauses = single("MATCH (m:Bio:Protein)-[:BINDS|INHIBITS|ACTIVATES]-(x) RETURN x");
+    let clauses = single("MATCH (m:Chestnut:Peony)-[:BINDS|INHIBITS|ACTIVATES]-(x) RETURN x");
     let Clause::Match { pattern, .. } = &clauses[0] else {
         panic!()
     };
     let path = &pattern.paths[0];
     assert_eq!(
         path.start.labels,
-        vec!["Bio", "Protein"],
+        vec!["Chestnut", "Peony"],
         "multi-label is an AND"
     );
     let (rel, _) = &path.hops[0];
@@ -173,6 +173,46 @@ fn merge_with_both_on_arms() {
         matches!(&on_create[1], SetItem::Labels { labels, .. } if labels == &vec!["Fresh".to_string()])
     );
     assert_eq!(on_match.len(), 1);
+}
+
+/// A `MERGE` node or relationship whose properties are a parameter, or any
+/// other expression than a map literal, is refused as Neo4j refuses it, at
+/// the properties (ledger L-2528). A map literal reading a parameter is
+/// read, and so is a parameter map anywhere but a `MERGE`'s pattern.
+#[test]
+fn a_parameter_map_in_a_merge_is_refused_where_it_stands() {
+    let words = "Parameter maps cannot be used in `MERGE` patterns (use a literal map instead, e.g. `{id: $param.id}`)";
+    for (what, src, props) in [
+        ("a node's", "MERGE (n:L $m)", "$m"),
+        ("a relationship's", "MATCH (a), (b) MERGE (a)-[r:R $m]->(b)", "$m"),
+        ("the node a hop ends at", "MATCH (a) MERGE (a)-[r:R]->(n:L $m)", "$m"),
+        ("a named path's", "MATCH (a) MERGE p = (a)-[:R]->(:L $m)", "$m"),
+        ("a parameter's member", "MERGE (n:L $m.k)", "$m"),
+        ("a map literal's member", "MERGE (n:L {m: {k: 1}}.m)", "{m:"),
+        ("in a FOREACH", "FOREACH (x IN [1] | MERGE (n:L $m))", "$m"),
+        ("in a subquery", "CALL { MERGE (n:L $m) } RETURN 1 AS one", "$m"),
+    ] {
+        let at = src.find(props).expect("the properties are in the statement");
+        match parse_statement(src) {
+            Err(e @ ParseError::MergeParameterMap { .. }) => {
+                assert_eq!(e, ParseError::MergeParameterMap { at }, "{what}: `{src}`");
+                assert_eq!(e.to_string(), format!("{words} at byte {at}"), "{what}: `{src}`");
+            }
+            other => panic!("{what}: a MERGE by a parameter map parsed, or was refused otherwise: `{src}`: {other:?}"),
+        }
+    }
+    for src in [
+        "MERGE (n:L {k: $m.k})",
+        "MATCH (a), (b) MERGE (a)-[r:R {k: $p}]->(b)",
+        "MERGE (n:L {k: 1}) ON CREATE SET n = $m",
+        "CREATE (n:L $m)",
+        "MATCH (a) CREATE (a)-[:R $m]->(:L $m)",
+        "MATCH (n:L $m) RETURN n",
+    ] {
+        if let Err(e) = parse_statement(src) {
+            panic!("`{src}` is refused: {e}");
+        }
+    }
 }
 
 #[test]
@@ -301,7 +341,7 @@ fn the_two_live_procedures() {
 
 #[test]
 fn exists_and_count_subqueries_in_expressions() {
-    let clauses = single("MATCH (n) WHERE EXISTS { (n)-[:OWNS]->(:Doc) } RETURN n");
+    let clauses = single("MATCH (n) WHERE EXISTS { (n)-[:WADES_IN]->(:Doc) } RETURN n");
     let Clause::Match {
         where_: Some(w), ..
     } = &clauses[0]
@@ -445,8 +485,8 @@ fn graph_dependent_expressions_refuse_in_scalar_eval_by_name() {
 // Neo4j (5.26) accepts WITH's ORDER BY / SKIP / LIMIT AFTER its WHERE, and the two
 // orders mean different things: the canonical form limits then filters, this form
 // filters then orders/limits, and its ORDER BY sees only the projected names. It
-// parses as the filtering WITH plus a `WITH *` carrying the tail -- the shape the
-// platform's story-tracker query has, the first read the shadow instrument refused.
+// parses as the filtering WITH plus a `WITH *` carrying the tail -- the shape of a
+// production read, the first a comparison run refused.
 #[test]
 fn with_where_before_order_by_desugars_to_a_star_with_carrying_the_tail() {
     let clauses = single(

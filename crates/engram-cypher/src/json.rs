@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::eval::MAX_VALUE_DEPTH;
 use crate::value::Value;
 
 /// Render a value as JSON. Null renders as `null`; floats use Rust's
@@ -51,6 +52,12 @@ fn write_json(v: &Value, out: &mut String) {
             }
             out.push('}');
         }
+        // A VECTOR is its coordinates, as a JSON array of numbers.
+        Value::Vector(v) => write_json(&Value::List(v.to_values().into()), out),
+        // A MATRIX is its rows, decoded: an array of arrays of numbers.
+        Value::Matrix(m) => write_json(&crate::eval::matrix_as_list(m), out),
+        // A SPARSE value is its `{term: weight}` map.
+        Value::Sparse(s) => write_json(&s.to_map(), out),
         // apoc.convert.toJson on a node/relationship renders the PROPERTY
         // map — APOC's behaviour, and the only lossless JSON reading.
         Value::Node { props, .. } | Value::Rel { props, .. } => {
@@ -77,17 +84,106 @@ fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// Why a document was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonError {
+    /// It is not JSON: what was expected, and where.
+    Malformed(String),
+    /// It nests deeper than a value may ([`MAX_VALUE_DEPTH`]) — refused at
+    /// the bracket that would open the level past the limit, whatever the
+    /// rest of the text holds.
+    Nesting {
+        /// Byte offset of that bracket.
+        at: usize,
+    },
+}
+
+impl std::fmt::Display for JsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JsonError::Malformed(what) => write!(f, "{what}"),
+            JsonError::Nesting { at } => write!(
+                f,
+                "JSON nested more than {MAX_VALUE_DEPTH} deep (MAX_VALUE_DEPTH) at byte {at}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for JsonError {}
+
+impl From<String> for JsonError {
+    fn from(what: String) -> Self {
+        JsonError::Malformed(what)
+    }
+}
+
 /// Parse JSON into a value. Strict: trailing input, bad escapes and malformed
-/// numbers refuse with a position.
+/// numbers refuse with a position, and so does a document nested deeper than
+/// [`MAX_VALUE_DEPTH`].
 pub fn from_json(src: &str) -> Result<Value, String> {
+    parse_json(src).map_err(|e| e.to_string())
+}
+
+/// As [`from_json`], saying WHY a document was refused — so that a caller
+/// can tell one that is too deep to be a value from one that is not JSON.
+pub fn parse_json(src: &str) -> Result<Value, JsonError> {
     let b = src.as_bytes();
     let mut i = 0usize;
     let v = parse_value(b, &mut i)?;
     skip_ws(b, &mut i);
     if i != b.len() {
-        return Err(format!("trailing input at byte {i}"));
+        return Err(JsonError::Malformed(format!("trailing input at byte {i}")));
     }
     Ok(v)
+}
+
+/// The values of every array `src` spells, at every depth, counted without building one (ledger L-2367): what
+/// [`parse_json`] would build, charged before it builds it (`charge_before_building`). A map's entries are not
+/// counted, as the list rule counts no map's. For text that is not JSON the count is of what it would have spelled,
+/// and the parse refuses it after.
+///
+/// One pass over the bytes. It holds a flag for each container still open, no more than the parser holds (a
+/// document deeper than [`MAX_VALUE_DEPTH`] is refused by the parse).
+pub(crate) fn array_values(src: &str) -> usize {
+    let b = src.as_bytes();
+    let mut count = 0usize;
+    // For each container still open: whether it is an array.
+    let mut arrays: Vec<bool> = Vec::new();
+    // An array was just opened, and the next value read is its first.
+    let mut first = false;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if !matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b']' | b'}' | b',') && first {
+            count = count.saturating_add(1);
+            first = false;
+        }
+        match c {
+            b'"' => {
+                // A string: its contents are no structure, escapes and all.
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'[' => {
+                if arrays.len() <= MAX_VALUE_DEPTH {
+                    arrays.push(true);
+                }
+                first = true;
+            }
+            b'{' if arrays.len() <= MAX_VALUE_DEPTH => arrays.push(false),
+            b']' | b'}' => {
+                first = false;
+                arrays.pop();
+            }
+            b',' if arrays.last() == Some(&true) => count = count.saturating_add(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    count
 }
 
 fn skip_ws(b: &[u8], i: &mut usize) {
@@ -96,64 +192,119 @@ fn skip_ws(b: &[u8], i: &mut usize) {
     }
 }
 
-fn parse_value(b: &[u8], i: &mut usize) -> Result<Value, String> {
+/// A container whose closing bracket has not been read yet.
+enum Open {
+    /// `[`, and the elements read so far.
+    List(Vec<Value>),
+    /// `{`, the entries read so far, and the key whose value is being read.
+    Map(BTreeMap<String, Value>, String),
+}
+
+/// A key and its colon: `"k" :`, leaving the cursor at the value.
+fn parse_key(b: &[u8], i: &mut usize) -> Result<String, String> {
     skip_ws(b, i);
-    match b.get(*i) {
-        None => Err("unexpected end of JSON".into()),
-        Some(b'n') => lit(b, i, "null", Value::Null),
-        Some(b't') => lit(b, i, "true", Value::Bool(true)),
-        Some(b'f') => lit(b, i, "false", Value::Bool(false)),
-        Some(b'"') => Ok(Value::Str(parse_string(b, i)?)),
-        Some(b'[') => {
-            *i += 1;
-            let mut items = Vec::new();
-            skip_ws(b, i);
-            if b.get(*i) == Some(&b']') {
+    let key = parse_string(b, i)?;
+    skip_ws(b, i);
+    if b.get(*i) != Some(&b':') {
+        return Err(format!("expected `:` at byte {i}", i = *i));
+    }
+    *i += 1;
+    Ok(key)
+}
+
+/// Read one value — a loop over the text, not a recursion into it.
+///
+/// # Why not the obvious recursive reader
+///
+/// This was one: a list's elements were read by calling the reader again. A
+/// document is TEXT, and text nests as deep as it is long — the argument of
+/// `apoc.convert.fromJsonList($s)` is a string parameter, which PackStream
+/// carries as a scalar, so no limit on the wire sees inside it. On the
+/// declared 4 MiB stack, unoptimised, 2,000 `[` in a row overflowed the
+/// reader — the process, not the statement — and 1,500 came back as a list
+/// nested 1,500 deep, twelve times past [`MAX_VALUE_DEPTH`], which
+/// everything that then handled the value recursed into in its turn.
+///
+/// So the containers still open are kept in a list (`open`), and a bracket
+/// that would open one more than [`MAX_VALUE_DEPTH`] refuses the document
+/// there. The reader's own stack is one frame however deep the text goes,
+/// and what it returns is within the limit by construction: nothing a caller
+/// forgets to check can let a deeper value through.
+fn parse_value(b: &[u8], i: &mut usize) -> Result<Value, JsonError> {
+    let mut open: Vec<Open> = Vec::new();
+    loop {
+        // A value begins here: a scalar, an empty container, or a container
+        // to open — after which the next value is its first.
+        skip_ws(b, i);
+        let mut value = match b.get(*i) {
+            None => return Err(JsonError::Malformed("unexpected end of JSON".into())),
+            Some(b'n') => lit(b, i, "null", Value::Null)?,
+            Some(b't') => lit(b, i, "true", Value::Bool(true))?,
+            Some(b'f') => lit(b, i, "false", Value::Bool(false))?,
+            Some(b'"') => Value::Str(parse_string(b, i)?),
+            Some(bracket @ (b'[' | b'{')) => {
+                // An empty container is a level too: `[[]]` nests two deep.
+                if open.len() >= MAX_VALUE_DEPTH {
+                    return Err(JsonError::Nesting { at: *i });
+                }
+                let (close, list) = if *bracket == b'[' { (b']', true) } else { (b'}', false) };
                 *i += 1;
-                return Ok(Value::List(items.into()));
-            }
-            loop {
-                items.push(parse_value(b, i)?);
                 skip_ws(b, i);
-                match b.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b']') => {
-                        *i += 1;
-                        return Ok(Value::List(items.into()));
+                if b.get(*i) == Some(&close) {
+                    *i += 1;
+                    if list { Value::List(Vec::new().into()) } else { Value::Map(BTreeMap::new()) }
+                } else {
+                    open.push(if list {
+                        Open::List(Vec::new())
+                    } else {
+                        Open::Map(BTreeMap::new(), parse_key(b, i)?)
+                    });
+                    continue;
+                }
+            }
+            Some(_) => parse_number(b, i)?,
+        };
+        // A value is complete. It belongs to the innermost open container —
+        // which a `,` continues and a closing bracket completes, making it
+        // the value that belongs to the one around it, and so on outwards.
+        loop {
+            let Some(container) = open.last_mut() else {
+                return Ok(value);
+            };
+            let closed = match container {
+                Open::List(items) => {
+                    items.push(value);
+                    skip_ws(b, i);
+                    match b.get(*i) {
+                        Some(b',') => false,
+                        Some(b']') => true,
+                        _ => return Err(format!("expected `,` or `]` at byte {i}", i = *i).into()),
                     }
-                    _ => return Err(format!("expected `,` or `]` at byte {i}", i = *i)),
                 }
-            }
-        }
-        Some(b'{') => {
-            *i += 1;
-            let mut map = BTreeMap::new();
-            skip_ws(b, i);
-            if b.get(*i) == Some(&b'}') {
-                *i += 1;
-                return Ok(Value::Map(map));
-            }
-            loop {
-                skip_ws(b, i);
-                let key = parse_string(b, i)?;
-                skip_ws(b, i);
-                if b.get(*i) != Some(&b':') {
-                    return Err(format!("expected `:` at byte {i}", i = *i));
-                }
-                *i += 1;
-                map.insert(key, parse_value(b, i)?);
-                skip_ws(b, i);
-                match b.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b'}') => {
-                        *i += 1;
-                        return Ok(Value::Map(map));
+                Open::Map(map, key) => {
+                    map.insert(std::mem::take(key), value);
+                    skip_ws(b, i);
+                    match b.get(*i) {
+                        Some(b',') => false,
+                        Some(b'}') => true,
+                        _ => return Err(format!("expected `,` or `}}` at byte {i}", i = *i).into()),
                     }
-                    _ => return Err(format!("expected `,` or `}}` at byte {i}", i = *i)),
                 }
+            };
+            *i += 1;
+            if !closed {
+                // The next element — and, in a map, its key first.
+                if let Open::Map(_, key) = container {
+                    *key = parse_key(b, i)?;
+                }
+                break;
             }
+            value = match open.pop() {
+                Some(Open::List(items)) => Value::List(items.into()),
+                Some(Open::Map(map, _)) => Value::Map(map),
+                None => unreachable!("the container just closed was open"),
+            };
         }
-        Some(_) => parse_number(b, i),
     }
 }
 

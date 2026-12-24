@@ -136,8 +136,14 @@ fn the_BI4_shape_adds_back_the_rows_with_no_messages() {
     let r = run(
         &g,
         "MATCH (f:Forum) \
-         CALL {            WITH f            MATCH (f)-[:HAS_MEMBER]->(p:Person)<-[:HAS_CREATOR]-(m:Message)            RETURN p, count(DISTINCT m) AS messageCount \
-         UNION ALL            WITH f            MATCH (f)-[:HAS_MEMBER]->(p:Person)            RETURN p, 0 AS messageCount \
+         CALL { \
+         WITH f \
+         MATCH (f)-[:HAS_MEMBER]->(p:Person)<-[:HAS_CREATOR]-(m:Message) \
+         RETURN p, count(DISTINCT m) AS messageCount \
+         UNION ALL \
+         WITH f \
+         MATCH (f)-[:HAS_MEMBER]->(p:Person) \
+         RETURN p, 0 AS messageCount \
          } \
          RETURN p.id AS personId, sum(messageCount) AS messageCount \
          ORDER BY personId",

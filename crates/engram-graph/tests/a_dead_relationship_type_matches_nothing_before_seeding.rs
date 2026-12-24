@@ -2,8 +2,8 @@
 //! Fix 101: a hop over a relationship type with NO live relationship can
 //! match nothing, so a MATCH that requires it yields no row before any
 //! start is seeded, and an OPTIONAL hop over it never expands. The
-//! production thread-depth aggregate, `MATCH (n:UserDataNode {userId,
-//! nodeType: 'email'})-[:PART_OF_THREAD]->(t) WHERE … WITH t, count(n) AS
+//! production thread-depth aggregate, `MATCH (n:Alder {userId,
+//! nodeType: 'email'})-[:ERODES]->(t) WHERE … WITH t, count(n) AS
 //! depth RETURN avg(depth), max(depth), count(t)`, seeded a user's 38k
 //! emails and probed 18k of them for a type that holds no relationship on
 //! the mirror: 68–110 ms against Neo4j's 1.3, for one row of nulls.
@@ -56,14 +56,14 @@ const SKIPPED: &str =
 const GETS: &str = "store.gets";
 const EXPRS: &str = "cypher.expressions evaluated";
 
-/// The composite index, 3,000 emails of user 1 (`abuseStatus` on every
-/// third), two threads of user 2, and PART_OF_THREAD minted by one edge
+/// The composite index, 3,000 emails of user 1 (`cedarFrond` on every
+/// third), two threads of user 2, and ERODES minted by one edge
 /// that is then deleted — the type exists and holds no relationship.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     ddl(
         &g,
-        "CREATE INDEX udn_user_type FOR (n:UserDataNode) ON (n.userId, n.nodeType)",
+        "CREATE INDEX udn_user_type FOR (n:Alder) ON (n.userId, n.nodeType)",
     );
     for i in 0..3000i64 {
         let mut m = BTreeMap::new();
@@ -72,11 +72,11 @@ fn corpus() -> Graph {
         m.insert("nodeId".to_string(), Value::Str(format!("mail-{i:05}")));
         if i % 3 == 0 {
             m.insert(
-                "abuseStatus".to_string(),
+                "cedarFrond".to_string(),
                 Value::Str(if i % 9 == 0 { "rejected" } else { "clean" }.into()),
             );
         }
-        g.create_node(&["UserDataNode".into()], &m).expect("email");
+        g.create_node(&["Alder".into()], &m).expect("email");
     }
     for k in ["a", "b"] {
         let mut m = BTreeMap::new();
@@ -86,13 +86,13 @@ fn corpus() -> Graph {
     }
     ddl(
         &g,
-        "MATCH (a:Thread {k: 'a'}), (b:Thread {k: 'b'}) CREATE (a)-[:PART_OF_THREAD]->(b)",
+        "MATCH (a:Thread {k: 'a'}), (b:Thread {k: 'b'}) CREATE (a)-[:ERODES]->(b)",
     );
-    ddl(&g, "MATCH (:Thread)-[r:PART_OF_THREAD]->() DELETE r");
+    ddl(&g, "MATCH (:Thread)-[r:ERODES]->() DELETE r");
     assert_eq!(
         rows(
             &g,
-            "MATCH ()-[r:PART_OF_THREAD]->() RETURN count(r) AS n",
+            "MATCH ()-[r:ERODES]->() RETURN count(r) AS n",
             &params("user-1")
         ),
         vec![vec![Value::Int(0)]],
@@ -101,8 +101,8 @@ fn corpus() -> Graph {
     g
 }
 
-const ORIG: &str = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:PART_OF_THREAD]->(t) \
-    WHERE n.abuseStatus IS NULL OR n.abuseStatus IN ['clean', 'approved'] \
+const ORIG: &str = "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:ERODES]->(t) \
+    WHERE n.cedarFrond IS NULL OR n.cedarFrond IN ['clean', 'approved'] \
     WITH t, count(n) AS depth RETURN avg(depth) AS avgDepth, max(depth) AS maxDepth, count(t) AS threadCount";
 
 /// The thread-depth aggregate answers its row of nulls without seeding;
@@ -117,14 +117,14 @@ fn a_a_match_over_the_dead_type_answers_before_seeding() {
     assert!(count_of(&c, EXPRS) < 20, "no row evaluated: {c:?}");
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:PART_OF_THREAD]->(t) RETURN count(*) AS n",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:ERODES]->(t) RETURN count(*) AS n",
         &params("user-1"),
     );
     assert_eq!(got, vec![vec![Value::Int(0)]]);
     assert!(count_of(&c, GETS) < 20, "{c:?}");
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:PART_OF_THREAD]->(t) RETURN n.nodeId AS id, t.k AS k ORDER BY id LIMIT 5",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:ERODES]->(t) RETURN n.nodeId AS id, t.k AS k ORDER BY id LIMIT 5",
         &params("user-1"),
     );
     assert!(got.is_empty());
@@ -139,7 +139,7 @@ fn a_a_match_over_the_dead_type_answers_before_seeding() {
 #[test]
 fn b_an_optional_hop_over_the_dead_type_keeps_its_rows_and_never_expands() {
     let g = corpus();
-    let src = "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'}) OPTIONAL MATCH (n)-[:PART_OF_THREAD]->(t) \
+    let src = "MATCH (n:Alder {userId: $userId, nodeType: 'email'}) OPTIONAL MATCH (n)-[:ERODES]->(t) \
          RETURN count(n) AS emails, count(t) AS threads";
     let (got, c) = traced(&g, src, &params("user-1"));
     assert_eq!(got, vec![vec![Value::Int(3000), Value::Int(0)]]);
@@ -158,7 +158,7 @@ fn b_an_optional_hop_over_the_dead_type_keeps_its_rows_and_never_expands() {
     assert_eq!(adjacency(&c), 0, "no adjacency read for a dead type: {c:?}");
     ddl(
         &g,
-        "MATCH (a:Thread {k: 'a'}), (b:Thread {k: 'b'}) CREATE (a)-[:PART_OF_THREAD]->(b)",
+        "MATCH (a:Thread {k: 'a'}), (b:Thread {k: 'b'}) CREATE (a)-[:ERODES]->(b)",
     );
     let (got, c) = traced(&g, src, &params("user-1"));
     assert_eq!(got, vec![vec![Value::Int(3000), Value::Int(0)]]);
@@ -177,19 +177,19 @@ fn c_a_zero_length_hop_a_live_type_and_a_same_statement_create_keep_the_walk() {
     let g = corpus();
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'email'})-[:PART_OF_THREAD*0..1]->(t) RETURN count(*) AS n",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'email'})-[:ERODES*0..1]->(t) RETURN count(*) AS n",
         &params("user-1"),
     );
     assert_eq!(got, vec![vec![Value::Int(3000)]]);
     assert_eq!(count_of(&c, DEAD) + count_of(&c, SKIPPED), 0, "{c:?}");
     ddl(
         &g,
-        "MATCH (a:Thread {k: 'a'}), (b:Thread {k: 'b'}) CREATE (a)-[:PART_OF_THREAD]->(b)",
+        "MATCH (a:Thread {k: 'a'}), (b:Thread {k: 'b'}) CREATE (a)-[:ERODES]->(b)",
     );
     assert_eq!(
         rows(
             &g,
-            "MATCH ()-[r:PART_OF_THREAD]->() RETURN count(r) AS n",
+            "MATCH ()-[r:ERODES]->() RETURN count(r) AS n",
             &params("user-1")
         ),
         vec![vec![Value::Int(1)]],
@@ -205,16 +205,16 @@ fn c_a_zero_length_hop_a_live_type_and_a_same_statement_create_keep_the_walk() {
     assert!(count_of(&c, EXPRS) >= 3000, "the seeds are walked: {c:?}");
     let got = rows(
         &g,
-        "MATCH (a:Thread {k: 'a'})-[:PART_OF_THREAD]->(b) RETURN b.k AS k",
+        "MATCH (a:Thread {k: 'a'})-[:ERODES]->(b) RETURN b.k AS k",
         &params("user-2"),
     );
     assert_eq!(got, vec![vec![Value::Str("b".into())]]);
     // Dead again, then created and matched inside one statement.
-    ddl(&g, "MATCH (:Thread)-[r:PART_OF_THREAD]->() DELETE r");
+    ddl(&g, "MATCH (:Thread)-[r:ERODES]->() DELETE r");
     let (got, c) = traced(
         &g,
-        "MATCH (a:Thread {k: 'a'}), (b:Thread {k: 'b'}) CREATE (a)-[:PART_OF_THREAD]->(b) \
-         WITH a MATCH (a)-[:PART_OF_THREAD]->(x) RETURN x.k AS k",
+        "MATCH (a:Thread {k: 'a'}), (b:Thread {k: 'b'}) CREATE (a)-[:ERODES]->(b) \
+         WITH a MATCH (a)-[:ERODES]->(x) RETURN x.k AS k",
         &params("user-2"),
     );
     assert_eq!(got, vec![vec![Value::Str("b".into())]]);

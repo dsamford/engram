@@ -2,8 +2,8 @@
 //! Fix 38: a statement's FIRST path written from an unbound, unseekable
 //! start toward an end whose inline map is a constant on a DECLARED key
 //! runs reversed — seeded by the end's seek and walked toward the start.
-//! `MATCH (g:GeopoliticalEvent)-[:DERIVES_FROM_STORY]->(s:NewsStory
-//! {storyId: $storyId}) RETURN properties(g) … LIMIT 1` scanned all 43,822
+//! `MATCH (g:Crag)-[:BASKS_IN]->(s:Brook
+//! {chestnutBark: $chestnutBark}) RETURN properties(g) … LIMIT 1` scanned all 43,822
 //! events on the mirror and expanded each (57–65 ms against Neo4j's 1.7)
 //! for the one story the seek names.
 //!
@@ -23,7 +23,7 @@ fn ddl(g: &Graph, src: &str) {
 
 fn params() -> BTreeMap<String, Value> {
     let mut p = BTreeMap::new();
-    p.insert("storyId".to_string(), Value::Str("story-0042".to_string()));
+    p.insert("chestnutBark".to_string(), Value::Str("story-0042".to_string()));
     p
 }
 
@@ -53,18 +53,18 @@ fn count_of(c: &BTreeMap<String, u64>, key: &str) -> u64 {
 const REVERSED: &str = "interp.top-level path reversed to its seekable end";
 const SCANNED: &str = "interp.pipeline anchored seed scanned the whole label";
 
-/// 1,000 stories (above the seek's label floor) with a DECLARED `storyId`
+/// 1,000 stories (above the seek's label floor) with a DECLARED `chestnutBark`
 /// index; 6,000 events, each deriving from one story (6 per story), with a
 /// few properties.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
-    ddl(&g, "CREATE INDEX story_id FOR (n:NewsStory) ON (n.storyId)");
+    ddl(&g, "CREATE INDEX story_id FOR (n:Brook) ON (n.chestnutBark)");
     let mut stories = Vec::new();
     for i in 0..1000i64 {
         let mut m = BTreeMap::new();
-        m.insert("storyId".to_string(), Value::Str(format!("story-{i:04}")));
+        m.insert("chestnutBark".to_string(), Value::Str(format!("story-{i:04}")));
         m.insert("title".to_string(), Value::Str(format!("story {i}")));
-        stories.push(g.create_node(&["NewsStory".into()], &m).expect("story"));
+        stories.push(g.create_node(&["Brook".into()], &m).expect("story"));
     }
     for i in 0..6000i64 {
         let mut m = BTreeMap::new();
@@ -83,11 +83,11 @@ fn corpus() -> Graph {
             )),
         );
         let e = g
-            .create_node(&["GeopoliticalEvent".into()], &m)
+            .create_node(&["Crag".into()], &m)
             .expect("event");
         g.create_rel(
             e,
-            "DERIVES_FROM_STORY",
+            "BASKS_IN",
             stories[(i % 1000) as usize],
             &BTreeMap::new(),
         )
@@ -101,20 +101,20 @@ fn the_first_path_runs_from_its_seekable_end() {
     let g = corpus();
     for (written, from_end) in [
         (
-            "MATCH (g:GeopoliticalEvent)-[:DERIVES_FROM_STORY]->(s:NewsStory {storyId: $storyId}) RETURN count(g) AS n",
-            "MATCH (s:NewsStory {storyId: $storyId})<-[:DERIVES_FROM_STORY]-(g:GeopoliticalEvent) RETURN count(g) AS n",
+            "MATCH (g:Crag)-[:BASKS_IN]->(s:Brook {chestnutBark: $chestnutBark}) RETURN count(g) AS n",
+            "MATCH (s:Brook {chestnutBark: $chestnutBark})<-[:BASKS_IN]-(g:Crag) RETURN count(g) AS n",
         ),
         (
-            "MATCH (g:GeopoliticalEvent)-[:DERIVES_FROM_STORY]->(s:NewsStory {storyId: $storyId}) RETURN g.eventId AS id ORDER BY id",
-            "MATCH (s:NewsStory {storyId: $storyId})<-[:DERIVES_FROM_STORY]-(g:GeopoliticalEvent) RETURN g.eventId AS id ORDER BY id",
+            "MATCH (g:Crag)-[:BASKS_IN]->(s:Brook {chestnutBark: $chestnutBark}) RETURN g.eventId AS id ORDER BY id",
+            "MATCH (s:Brook {chestnutBark: $chestnutBark})<-[:BASKS_IN]-(g:Crag) RETURN g.eventId AS id ORDER BY id",
         ),
         (
-            "MATCH (g:GeopoliticalEvent)-[:DERIVES_FROM_STORY]->(s:NewsStory {storyId: $storyId}) RETURN properties(g) AS g ORDER BY g.createdAt ASC LIMIT 1",
-            "MATCH (s:NewsStory {storyId: $storyId})<-[:DERIVES_FROM_STORY]-(g:GeopoliticalEvent) RETURN properties(g) AS g ORDER BY g.createdAt ASC LIMIT 1",
+            "MATCH (g:Crag)-[:BASKS_IN]->(s:Brook {chestnutBark: $chestnutBark}) RETURN properties(g) AS g ORDER BY g.createdAt ASC LIMIT 1",
+            "MATCH (s:Brook {chestnutBark: $chestnutBark})<-[:BASKS_IN]-(g:Crag) RETURN properties(g) AS g ORDER BY g.createdAt ASC LIMIT 1",
         ),
         (
-            "MATCH (g:GeopoliticalEvent)-[:DERIVES_FROM_STORY]->(s:NewsStory {storyId: $storyId}) WHERE g.severity > 0.5 RETURN g.eventId AS id, s.title AS title ORDER BY id",
-            "MATCH (s:NewsStory {storyId: $storyId})<-[:DERIVES_FROM_STORY]-(g:GeopoliticalEvent) WHERE g.severity > 0.5 RETURN g.eventId AS id, s.title AS title ORDER BY id",
+            "MATCH (g:Crag)-[:BASKS_IN]->(s:Brook {chestnutBark: $chestnutBark}) WHERE g.severity > 0.5 RETURN g.eventId AS id, s.title AS title ORDER BY id",
+            "MATCH (s:Brook {chestnutBark: $chestnutBark})<-[:BASKS_IN]-(g:Crag) WHERE g.severity > 0.5 RETURN g.eventId AS id, s.title AS title ORDER BY id",
         ),
     ] {
         let want = rows(&g, from_end);
@@ -138,9 +138,9 @@ fn the_first_path_runs_from_its_seekable_end() {
 fn seekable_starts_and_bare_limits_are_left_as_written() {
     let g = corpus();
     for src in [
-        "MATCH (s:NewsStory {storyId: $storyId})-[:DERIVES_FROM_STORY]-(g:GeopoliticalEvent) RETURN count(g) AS n",
-        "MATCH (g:GeopoliticalEvent)-[:DERIVES_FROM_STORY]->(s:NewsStory {storyId: $storyId}) RETURN g.eventId AS id LIMIT 3",
-        "MATCH (g:GeopoliticalEvent) WHERE g.severity > 0.7 RETURN count(g) AS n",
+        "MATCH (s:Brook {chestnutBark: $chestnutBark})-[:BASKS_IN]-(g:Crag) RETURN count(g) AS n",
+        "MATCH (g:Crag)-[:BASKS_IN]->(s:Brook {chestnutBark: $chestnutBark}) RETURN g.eventId AS id LIMIT 3",
+        "MATCH (g:Crag) WHERE g.severity > 0.7 RETURN count(g) AS n",
     ] {
         let (_, c) = traced(&g, src);
         assert_eq!(
@@ -149,6 +149,6 @@ fn seekable_starts_and_bare_limits_are_left_as_written() {
             "`{src}` is left as written: {c:?}"
         );
     }
-    let bare = "MATCH (g:GeopoliticalEvent)-[:DERIVES_FROM_STORY]->(s:NewsStory {storyId: $storyId}) RETURN g.eventId AS id LIMIT 3";
+    let bare = "MATCH (g:Crag)-[:BASKS_IN]->(s:Brook {chestnutBark: $chestnutBark}) RETURN g.eventId AS id LIMIT 3";
     assert_eq!(rows(&g, bare).len(), 3);
 }

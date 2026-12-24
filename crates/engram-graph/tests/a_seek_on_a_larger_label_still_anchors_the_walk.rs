@@ -21,13 +21,16 @@ use engram_store::Store;
 const TURNED: &str =
     "interp.path driven from its index-servable end: the seek answered under a larger label";
 
-/// 400 accounts (every tenth `kind: 'rare'`, the rest `kind: 'common'`), 200
-/// loans, each loan depositing into two accounts; account 7 takes five
-/// deposits from loans 0-4 and one more from a loan outside the time window.
+/// 1,200 accounts (every tenth `kind: 'rare'`, the rest `kind: 'common'`),
+/// past the seek's label floor of 512 nodes, under which no seek of an
+/// undeclared key is asked (the partition's index it would build reads every
+/// node record); 200 loans, each depositing into two of the first 400
+/// accounts; account 7 takes five deposits from loans 0-4 and one more from a
+/// loan outside the time window.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let mut accounts = Vec::new();
-    for i in 0..400i64 {
+    for i in 0..1_200i64 {
         let mut m = BTreeMap::new();
         m.insert("id".to_string(), Value::Int(i));
         m.insert(
@@ -125,7 +128,7 @@ fn a_one_row_seek_turns_the_walk_round_under_a_larger_label() {
     assert_eq!(got, vec![vec![Value::Int(0)]]);
 }
 
-/// A seek that answers more than 1/64th of the start's label -- 360 common
+/// A seek that answers more than 1/64th of the start's label -- 1,080 common
 /// accounts against 200 loans -- keeps the written direction.
 #[test]
 fn b_a_wide_seek_under_a_larger_label_keeps_the_written_direction() {

@@ -1,0 +1,152 @@
+# V13, the hostile cases over a real socket (remediation plan V13, ledger
+# L-1199): the step-7 cases run against a server engram-server boots, over
+# TLS, not only through the session in process.
+#
+# Nine changes were run and reverted by hand when V13 was built, each making
+# its socket test fail. Two of them make the same change as entries already
+# here, whose in-process tests they extend, so those tests are named on the
+# entries in bolt-wire.toml (`g4-a-message-before-logon-is-held-to-the-sessions-cap`
+# for the one-mebibyte LOGON, `g4-a-message-before-logon-has-no-value-cap`
+# for the ten-thousand-key HELLO). Six more are below.
+#
+# An eighth, the authenticator's precheck skipped before a LOGON is handed
+# over, is not an entry, and the precheck is gone (ledger L-1658): since M7 a
+# locked account is verified against the decoy, as an unknown one is, and no
+# authenticator refused anything in its precheck, so the change altered
+# nothing a test could see.
+#
+# A peer nobody has identified holding a megabyte of credential, a LOGON
+# that waits on its verdict past its bound, and a LOGON and LOGOFF storm
+# that leaves connection holds and streams behind, are each a way for one
+# peer to take what other tenants need — gate G4.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g4-a-credential-four-times-its-cap-is-read"
+gate = "G4"
+what = "a LOGON's principal or credential is refused unread only past four times its cap, so a peer nobody has identified hands the authenticator and the throttle a quarter of a mebibyte of name or password, and its one-mebibyte credential is buffered whole"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            .any(|k| text(k).is_some_and(|v| v.len() > crate::session::MAX_CREDENTIAL_BYTES));
+'''
+new = '''
+            .any(|k| text(k).is_some_and(|v| v.len() > 4 * crate::session::MAX_CREDENTIAL_BYTES));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_hostile_session_cases_hold_over_a_real_socket"
+fn = "a_one_mebibyte_logon_credential_over_a_socket_is_refused_and_the_server_keeps_serving"
+
+[[canary]]
+name = "g4-logoff-keeps-the-previous-principals-streams"
+gate = "G4"
+what = "LOGOFF leaves the previous principal's open streams in place, so a storm of LOGON and LOGOFF on one connection piles up results charged to principals no longer logged on"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                // pulling the previous one's rows or committing its writes.
+                // No message is part assembled here (this one was taken whole);
+                // cleared so that stays so (ledger L-2399).
+                self.assembling = Vec::new();
+                self.end_streams();
+'''
+new = '''
+                // pulling the previous one's rows or committing its writes.
+                // No message is part assembled here (this one was taken whole);
+                // cleared so that stays so (ledger L-2399).
+                self.assembling = Vec::new();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_hostile_session_cases_hold_over_a_real_socket"
+fn = "a_logon_logoff_storm_over_a_socket_leaves_nothing_behind_and_the_server_keeps_serving"
+
+[[canary]]
+name = "g4-a-principals-last-connection-hold-is-kept"
+gate = "G4"
+what = "a principal's last connection hold is never removed from the caps' table when it is let go, so the principal's count stays at one with no connection open, and a storm of LOGON and LOGOFF leaves an entry for every principal it named"
+file = "crates/engram-authz/src/limit.rs"
+old = '''
+                Some(_) => {
+                    principals.remove(&self.principal);
+                }
+'''
+new = '''
+                Some(_) => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_hostile_session_cases_hold_over_a_real_socket"
+fn = "a_logon_logoff_storm_over_a_socket_leaves_nothing_behind_and_the_server_keeps_serving"
+
+[[canary]]
+name = "d3-the-first-wire-refusals-go-unnamed"
+gate = "D3"
+what = "a connection refused at the wire is named in the operator's log only at every thousandth refusal, not at the process's first five, so the hostile cases a server meets first are dropped with nothing an operator reads"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    if n <= 5 || n.is_multiple_of(1000) {
+'''
+new = '''
+    if n.is_multiple_of(1000) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_hostile_session_cases_hold_over_a_real_socket"
+fn = "a_one_mebibyte_logon_credential_over_a_socket_is_refused_and_the_server_keeps_serving"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "hostile_cases_over_a_socket"
+fn = "the_hostile_cases_are_refused_by_name_over_a_socket"
+
+[[canary]]
+name = "g4-a-logon-whose-connection-closed-is-verified-anyway"
+gate = "G4"
+what = "a LOGON handed over to be verified is verified even once its session has ended, so a client that hands over credentials and closes its connection spends key stretching and a provider round trip, and holds a place among those verifying, after it is gone"
+file = "crates/engram-bolt/src/session.rs"
+old = '''
+        if self.ended.load(Ordering::Acquire) {
+'''
+new = '''
+        if false && self.ended.load(Ordering::Acquire) {
+'''
+
+# The session's own test hands LOGONs over and ends their sessions. The
+# socket test's three wrong passwords once never waited: one address may
+# hold half the queue's places, and of five it held two, so they were
+# refused at once for their address's share and the check had nothing to
+# keep (ledger L-1657). With ten places they wait, their connections close,
+# and verified they lock alice out.
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_logon_whose_session_has_ended_is_not_verified"
+expect = "a LOGON whose session had ended was verified"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "hostile_cases_over_a_socket"
+fn = "a_logon_waiting_for_its_verdict_is_bounded_and_is_not_verified_once_its_connection_closes"
+expect = "a LOGON whose connection had closed was verified"
+
+[[canary]]
+name = "g4-a-first-logon-behind-its-verdict-is-held-to-the-sessions-cap"
+gate = "G4"
+what = "what a peer sends behind its first LOGON while the LOGON is verified is held to the session's message cap, not the pre-authentication cap, so a peer nobody has identified buffers megabytes while its credential is checked"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                        let (cap, when) = if self.auth.authenticated_before {
+'''
+new = '''
+                        let (cap, when) = if true || self.auth.authenticated_before {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "hostile_cases_over_a_socket"
+fn = "a_logon_waiting_for_its_verdict_is_bounded_and_is_not_verified_once_its_connection_closes"

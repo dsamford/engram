@@ -12,6 +12,11 @@
 //! What this deliberately is NOT yet: the identical-decoded-values run —
 //! that needs the incumbent's data beside the engine, and pretending parse
 //! rate is that number is the exact claim the plan rejects.
+//!
+//! The corpus is the application's statements, so it is kept outside the
+//! tree (ledger L-2405): its path is the one argument, `compat CORPUS.jsonl`,
+//! and the report, which quotes statements of it, is written beside it as
+//! `compat-report.json`.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
@@ -20,9 +25,10 @@ use std::collections::BTreeMap;
 use engram_cypher::{Value, json, parse_any};
 
 fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "measurements/corpus.jsonl".to_string());
+    let Some(path) = std::env::args().nth(1) else {
+        eprintln!("usage: compat CORPUS.jsonl (the corpus is kept outside the tree)");
+        std::process::exit(2);
+    };
     let raw = std::fs::read_to_string(&path).expect("read the corpus");
     let mut total = 0usize;
     let mut sites_total = 0i64;
@@ -138,9 +144,7 @@ fn main() {
         ),
     );
     let out = json::to_json(&Value::Map(doc));
-    std::fs::write("measurements/compat-report.json", &out).expect("write report");
-    println!(
-        "\nreport written to measurements/compat-report.json ({} bytes)",
-        out.len()
-    );
+    let report = std::path::Path::new(&path).with_file_name("compat-report.json");
+    std::fs::write(&report, &out).expect("write report");
+    println!("\nreport written to {} ({} bytes)", report.display(), out.len());
 }

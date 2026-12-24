@@ -190,20 +190,26 @@ fn a_write_no_longer_materialises_the_NODES_of_its_match() {
     let c = trace.counters();
     let get = |k: &str| c.get(k).copied().unwrap_or(0);
 
-    assert_eq!(
-        get("store.puts"),
-        1,
-        "the statement writes exactly one property"
-    );
+    // Outside a transaction, the one property is set in a transaction of its
+    // own (ledger L-2182): one commit, and no write besides.
+    assert_eq!(get("store.puts"), 0, "the statement writes nothing outside its set's commit");
+    assert_eq!(get("store.txn commits"), 1, "the statement writes its one property in one commit");
     assert_eq!(
         get("graph.nodes materialised in full"),
         0,
         "the anonymous endpoints are read by nothing and must not be decoded"
     );
+    // And the match ends at the one row its WITH keeps (ledger L-2335): the
+    // ends it does bind, a few, are bound leanly.
     assert!(
-        get("interp.matcher bound a hop end bare") > 1_000,
+        get("interp.matcher bound a hop end bare") >= 1,
         "they must be bound leanly instead, got {}",
         get("interp.matcher bound a hop end bare")
+    );
+    assert_eq!(
+        get("interp.a MATCH on the clause loop stopped once the WITH after it had the rows it keeps"),
+        1,
+        "the match must end at the one row its WITH keeps"
     );
 }
 
@@ -257,60 +263,56 @@ fn is_it_the_write_to_r_or_ANY_write_in_the_statement() {
     }
 }
 
-/// A GAP, pinned as a gap — an executable specification for the fix.
+/// A GAP THAT WAS PINNED HERE AS A GAP, and is closed (ledger L-2232).
 ///
-/// `mat_end` already prunes an end nothing reads and rejects a non-member from
-/// the label's membership without reading a record. Every such skip is guarded
-/// by `!graph.in_txn_with_writes()`, and that guard is **statement-wide**: a
-/// statement that creates a brand-new, unrelated `:Zzz` node materialises the
-/// whole `(:P)-[:T]->(:P)` pattern in full, exactly as one that writes the
-/// matched relationship does.
+/// A statement that creates a brand-new, unrelated `:Zzz` node after its
+/// MATCH materialised the whole `(:P)-[:T]->(:P)` pattern in full, exactly
+/// as one that wrote the matched relationship did. This file blamed the
+/// `in_txn_with_writes` guard on `mat_end`'s skips, and pinned the gap as
+/// that guard's. The cause was the demand: a CREATE reads whatever it can
+/// name, the demand walk answers it with "everything", and that was carried
+/// back through `WITH r LIMIT 1` to the MATCH, where it bound the two
+/// anonymous ends in full. The WITH passes on `r` alone, so the CREATE can
+/// name nothing of the ends, and a later demand of everything is now held to
+/// what the WITH passes on.
 ///
-/// The guard's REASON is real — inside a writing transaction the overlay's
-/// buffered labels must win over a membership snapshot that predates them —
-/// but it only applies to entities the transaction actually touched. A newly
-/// created `:Zzz` cannot change `:P` membership or a `:T` record.
-///
-/// The machinery for a narrower guard exists: `Txn::writes` is a BTreeMap in
-/// logical-key order and `pending_body_prefix_present` already range-scans it,
-/// so "has this transaction written under THIS prefix" is answerable. What it
-/// needs is the correct prefix set per guard site — and a guard that wrongly
-/// says "untouched" serves STALE DATA, which is worse than being slow. That is
-/// why this is a specification here rather than a change.
-///
-/// **When this test fails, the guard has been narrowed — read it and delete
-/// it.** Asserted on counters, which are deterministic, not on timings.
+/// The guard is as it was, and is not the gap: with the write buffered
+/// BEFORE the MATCH, in the same statement, the pattern's ends are not
+/// decoded either. Both are held here, on counters, which are deterministic.
 #[test]
-fn an_UNRELATED_write_STILL_disables_the_read_sides_pruning() {
-    let g = graph_with(4_000);
-    // The write touches a brand-new node of a label the pattern never mentions.
-    let q = "MATCH (:P)-[r:T]->(:P) WITH r LIMIT 1 CREATE (:Zzz {k: 1}) RETURN count(*) AS n";
-    let s = parse_statement(q).expect("parses");
-    let (_, trace) = engram_observe::with_trace(|| {
-        run_query(&g, &s, BTreeMap::new()).expect("runs");
-    });
-    let nodes = trace
-        .counters()
-        .get("graph.nodes materialised in full")
-        .copied()
-        .unwrap_or(0);
-    assert!(
-        nodes > 1_000,
-        "KNOWN GAP: creating an unrelated `:Zzz` node should not force the \
-         `(:P)-[:T]->(:P)` pattern to be materialised in full, yet {nodes} \
-         nodes were decoded. If this is now small, the `in_txn_with_writes` \
-         guard has been narrowed to what the transaction actually touched -- \
-         delete this test."
-    );
+fn an_UNRELATED_write_no_longer_binds_the_matchs_ends_in_full() {
+    for (what, q) in [
+        (
+            "after the MATCH and its WITH",
+            "MATCH (:P)-[r:T]->(:P) WITH r LIMIT 1 CREATE (:Zzz {k: 1}) RETURN count(*) AS n",
+        ),
+        (
+            "before the MATCH",
+            "CREATE (:Zzz {k: 1}) WITH 1 AS one MATCH (:P)-[r:T]->(:P) WITH r LIMIT 1 RETURN count(*) AS n",
+        ),
+    ] {
+        let g = graph_with(4_000);
+        // The write touches a brand-new node of a label the pattern never mentions.
+        let s = parse_statement(q).expect("parses");
+        let (rows, trace) = engram_observe::with_trace(|| run_query(&g, &s, BTreeMap::new()).expect("runs").rows);
+        assert_eq!(rows, [vec![engram_cypher::Value::Int(1)]], "{what}");
+        let nodes = trace
+            .counters()
+            .get("graph.nodes materialised in full")
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            nodes < 100,
+            "{what}: creating an unrelated `:Zzz` node decoded {nodes} nodes in full: the CREATE's demand of \
+             everything reached the MATCH's anonymous ends again"
+        );
+        let made = run_query(&g, &parse_statement("MATCH (z:Zzz) RETURN z.k").expect("parses"), BTreeMap::new())
+            .expect("runs")
+            .rows;
+        assert_eq!(made, [vec![engram_cypher::Value::Int(1)]], "{what}: the node was created once");
+    }
 }
 
-/// Is the cost the WRITE, or the columnar machinery being switched off?
-///
-/// `Graph::columnar_scans_enabled()` is
-/// `self.columnar_scans.get() && !self.in_txn_with_writes()` — a MASTER SWITCH
-/// that turns every columnar path off inside any writing statement. If that is
-/// the cause, a READ with columnar scans disabled by hand will pay the same
-/// cost as the write, with no write anywhere in it.
 #[test]
 #[ignore = "diagnostic, not an assertion — run with --ignored --nocapture"]
 fn is_the_cost_the_write_or_the_columnar_switch() {

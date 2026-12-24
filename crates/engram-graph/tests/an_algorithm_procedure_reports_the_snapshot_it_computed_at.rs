@@ -59,21 +59,132 @@ fn corpus(g: &Graph) -> Vec<u64> {
 
 #[test]
 fn an_algorithm_procedure_reports_the_snapshot_it_computed_at() {
+    // THE SNAPSHOT IS THE GRAPH'S OWN COMMIT SEQUENCE (H4), and this test
+    // changed with it, deliberately. It asserted only `asOf > 0`, which the
+    // store's commit clock — the value `asOf` was — satisfies as well, and
+    // that clock is moved by every tenant sharing the store. What a snapshot
+    // stamp must do is move with THIS graph's commits and nothing else, so
+    // that is what is pinned: equal to the graph's own sequence, still for a
+    // read, and advanced by a write of its own. That it is still for another
+    // graph's commits is `an_algorithm_procedure_reveals_no_other_realms_commits`.
     let g = g();
     corpus(&g);
-    let r = run(
-        &g,
-        "CALL engram.algo.pageRank.stream({nodeLabels: ['N']}) \
-         YIELD nodeId, score, asOf RETURN nodeId, score, asOf",
-    );
+    let q = "CALL engram.algo.pageRank.stream({nodeLabels: ['N']}) \
+             YIELD nodeId, score, asOf RETURN nodeId, score, asOf";
+    let r = run(&g, q);
     assert_eq!(r.rows.len(), 6);
+    let seq = g.commit_seq() as i64;
+    assert!(seq > 0, "building the corpus committed");
     for row in &r.rows {
-        assert!(
-            matches!(row[2], Value::Int(t) if t > 0),
-            "every row carries the snapshot it describes: {row:?}",
+        assert_eq!(
+            row[2],
+            Value::Int(seq),
+            "every row carries the snapshot it describes, as its graph's commit sequence",
         );
         assert!(matches!(row[1], Value::Float(_)));
     }
+    assert_eq!(as_of(&g, q), seq, "a read commits nothing, so the snapshot stands");
+    node(&g, "newcomer");
+    assert!(as_of(&g, q) > seq, "a commit of the graph's own moves it");
+}
+
+/// The `asOf` column of every row `src` answers, which must agree.
+fn as_of(g: &Graph, src: &str) -> i64 {
+    let r = run(g, src);
+    let col = r
+        .columns
+        .iter()
+        .position(|c| c == "asOf")
+        .unwrap_or_else(|| panic!("`{src}` yields no asOf: {:?}", r.columns));
+    let mut seen = r.rows.iter().map(|row| match row[col] {
+        Value::Int(t) => t,
+        ref other => panic!("asOf is not an integer: {other:?}"),
+    });
+    let first = seen.next().unwrap_or_else(|| panic!("`{src}` answered no rows"));
+    assert!(seen.all(|t| t == first), "one computation, one snapshot: `{src}`");
+    first
+}
+
+/// H4: `asOf` was the store's commit clock, which every tenant's commits move.
+/// A tenant calling a read-mode procedure twice learned how many commits every
+/// OTHER tenant made in between — the leak the sealed bookmark exists to close,
+/// reopened through a YIELD column. The snapshot a procedure reports is now
+/// its own graph's commit sequence, so realm 2 committing, in any way, moves
+/// nothing realm 1 is told.
+#[test]
+fn an_algorithm_procedure_reveals_no_other_realms_commits() {
+    let store = Store::new();
+    let mine = Graph::new(store.clone(), Realm(1), Namespace(1));
+    let theirs = Graph::new(store, Realm(2), Namespace(1));
+    corpus(&mine);
+    corpus(&theirs);
+    let calls = [
+        "CALL engram.algo.pageRank.stream({nodeLabels: ['N']}) YIELD nodeId, asOf RETURN nodeId, asOf",
+        "CALL engram.algo.wcc.stats({nodeLabels: ['N']}) YIELD asOf RETURN asOf",
+        "MATCH (a:N {name: 'n0'}), (b:N {name: 'n5'}) \
+         CALL engram.algo.kshortestpaths.stream({nodeLabels: ['N'], sourceNode: id(a), \
+           targetNode: id(b), k: 1}) YIELD asOf RETURN asOf",
+        "MATCH (a:N)-[:R]->(b:N) WITH collect({source: id(a), target: id(b), weight: 1.0}) AS e \
+         CALL engram.algo.project({name: 'p', nodeLabels: ['N'], edges: e}) YIELD asOf RETURN asOf",
+    ];
+    run(
+        &mine,
+        "CALL engram.algo.wcc.mutate({nodeLabels: ['N'], mutateKey: 'kept'}) \
+         YIELD asOf RETURN asOf",
+    );
+    let listed = |g: &Graph| {
+        run(g, "CALL engram.algo.result.list() YIELD asOf, stale RETURN asOf, stale").rows
+    };
+    let before: Vec<i64> = calls.iter().map(|q| as_of(&mine, q)).collect();
+    let list_before = listed(&mine);
+
+    // The neighbour commits every way there is: direct writes, a transaction,
+    // an algorithm's write-back.
+    for i in 0..5 {
+        node(&theirs, &format!("theirs-{i}"));
+    }
+    theirs.begin_txn().expect("begin");
+    node(&theirs, "in a transaction");
+    theirs.commit_txn().expect("commit");
+    run(
+        &theirs,
+        "CALL engram.algo.degree.write({nodeLabels: ['N'], writeProperty: 'deg'}) \
+         YIELD nodesWritten RETURN nodesWritten",
+    );
+
+    let after: Vec<i64> = calls.iter().map(|q| as_of(&mine, q)).collect();
+    assert_eq!(
+        before, after,
+        "realm 1's asOf moved with realm 2's commits: it counts every tenant's writes"
+    );
+    assert_eq!(
+        list_before,
+        listed(&mine),
+        "a kept result's asOf and staleness describe realm 1's own graph alone"
+    );
+    // The write-back's receipt carries H4's second stamp, `committedAt`,
+    // which was the store's clock after the write: realm 2's commits above
+    // put that well past realm 1's own sequence, so only realm 1's sequence
+    // is equal to it.
+    let receipt = run(
+        &mine,
+        "CALL engram.algo.degree.write({nodeLabels: ['N'], writeProperty: 'deg'}) \
+         YIELD asOf, committedAt RETURN asOf, committedAt",
+    );
+    let (Value::Int(snapshot), Value::Int(committed)) = (&receipt.rows[0][0], &receipt.rows[0][1])
+    else {
+        panic!("both stamps must be integers: {:?}", receipt.rows[0]);
+    };
+    assert_eq!(*snapshot, before[0], "a write's asOf is realm 1's own sequence too");
+    assert_eq!(
+        *committed,
+        mine.commit_seq() as i64,
+        "realm 1's committedAt counted realm 2's commits: it is the store's clock"
+    );
+    assert!(committed > snapshot, "the write-back is realm 1's own commit, so it moves the stamp");
+    // And the stamp is still a stamp: realm 1's own commit moves it.
+    node(&mine, "mine");
+    assert!(as_of(&mine, calls[0]) > before[0], "a commit of its own must move asOf");
 }
 
 #[test]
@@ -215,9 +326,16 @@ fn write_persists_the_scores_and_reports_both_stamps() {
     let (Value::Int(as_of), Value::Int(committed)) = (&r.rows[0][1], &r.rows[0][2]) else {
         panic!("both stamps must be integers: {:?}", r.rows[0]);
     };
+    // Both in the graph's own sequence (H4): `committed >= as_of` alone held
+    // for the store's clock too, which never trails the graph's sequence.
+    assert_eq!(
+        *committed,
+        g.commit_seq() as i64,
+        "the values landed at the graph's own commit, not the store's clock",
+    );
     assert!(
-        committed >= as_of,
-        "the values describe snapshot {as_of} and landed at {committed}",
+        committed > as_of,
+        "the values describe snapshot {as_of} and landed at {committed}, a later commit",
     );
 
     // And the property is an ordinary property afterwards.
@@ -370,7 +488,8 @@ fn every_algorithm_is_reachable_in_every_mode() {
             String::new()
         };
         let stmt = format!(
-            "CALL engram.algo.{alg}.{mode}({{nodeLabels: ['N'], relationshipTypes: ['R']             {source}{extra}}})"
+            "CALL engram.algo.{alg}.{mode}({{nodeLabels: ['N'], relationshipTypes: ['R'] \
+             {source}{extra}}})"
         );
         let r = engram_graph::run_query(
             &g,

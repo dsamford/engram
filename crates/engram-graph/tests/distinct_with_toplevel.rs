@@ -1,12 +1,12 @@
 #![allow(non_snake_case)]
 //! Fix 29 (v105): `MATCH … WITH DISTINCT <keys> [WHERE] RETURN <over the keys>
 //! ORDER BY … LIMIT …` is recognised at the TOP level. The Form-A DISTINCT
-//! tail existed but only the multistage tails reached it, so the KMProject
-//! listing — `MATCH (p:KMProject)-[t:TRACKS_REPO]->(lore:Repo:ManagedRepo)
+//! tail existed but only the multistage tails reached it, so the Aster
+//! listing — `MATCH (p:Aster)-[t:WEAVES]->(lore:Cinder:Elm)
 //! WHERE lore.provider = 'lore' AND coalesce(t.primary, false) = true AND
 //! coalesce(lore.syncMode, 'onboarding') IN $modes WITH DISTINCT lore RETURN
 //! lore.orgId AS orgId, … ORDER BY lore.repoId LIMIT toInteger($limit)` — ran
-//! on the general path: two stages, every TRACKS_REPO relationship decoded in
+//! on the general path: two stages, every WEAVES relationship decoded in
 //! full, each repo projected twice (2.1–2.6 ms on the mirror vs Neo4j's 1.2).
 //!
 //! Every answer is checked against the general path's (columnar paths off).
@@ -56,7 +56,7 @@ const TOPLEVEL: &str = "interp.pipeline distinct WITH tail recognised at the top
 const FULL: &str = "graph.nodes materialised in full";
 const REL_FULL: &str = "graph.rels materialised in full";
 
-/// 80 `:KMProject`, 140 `:Repo:ManagedRepo` (provider lore / github,
+/// 80 `:Aster`, 140 `:Cinder:Elm` (provider lore / github,
 /// syncMode push / onboarding / absent, defaultBranch on two of three), each
 /// project tracking one to three repos with `primary` true on some, false or
 /// absent on the rest; several projects share a repo so DISTINCT matters.
@@ -95,14 +95,14 @@ fn corpus() -> Graph {
             m.insert("defaultBranch".to_string(), Value::Str("trunk".into()));
         }
         repos.push(
-            g.create_node(&["Repo".into(), "ManagedRepo".into()], &m)
+            g.create_node(&["Cinder".into(), "Elm".into()], &m)
                 .expect("repo"),
         );
     }
     for i in 0..80i64 {
         let mut m = BTreeMap::new();
         m.insert("id".to_string(), Value::Str(format!("proj-{i:03}")));
-        let p = g.create_node(&["KMProject".into()], &m).expect("project");
+        let p = g.create_node(&["Aster".into()], &m).expect("project");
         for k in 0..(1 + i % 3) {
             let r = repos[((i * 11 + k * 29) % 140) as usize];
             let mut rm = BTreeMap::new();
@@ -115,13 +115,13 @@ fn corpus() -> Graph {
                 }
                 _ => {}
             }
-            g.create_rel(p, "TRACKS_REPO", r, &rm).expect("tracks");
+            g.create_rel(p, "WEAVES", r, &rm).expect("tracks");
         }
     }
     g
 }
 
-const LISTING: &str = "MATCH (p:KMProject)-[t:TRACKS_REPO]->(lore:Repo:ManagedRepo) \
+const LISTING: &str = "MATCH (p:Aster)-[t:WEAVES]->(lore:Cinder:Elm) \
     WHERE lore.provider = 'lore' AND coalesce(t.primary, false) = true \
     AND coalesce(lore.syncMode, 'onboarding') IN $modes \
     WITH DISTINCT lore \
@@ -156,19 +156,19 @@ fn the_km_listing_runs_on_the_pipeline_and_decodes_nothing_in_full() {
 fn distinct_with_variants_agree_on_the_pipeline() {
     let g = corpus();
     for src in [
-        "MATCH (p:KMProject)-[:TRACKS_REPO]->(lore:ManagedRepo) \
+        "MATCH (p:Aster)-[:WEAVES]->(lore:Elm) \
          WITH DISTINCT lore.orgId AS orgId RETURN orgId ORDER BY orgId",
-        "MATCH (p:KMProject)-[:TRACKS_REPO]->(lore:ManagedRepo) \
+        "MATCH (p:Aster)-[:WEAVES]->(lore:Elm) \
          WITH DISTINCT lore WHERE lore.provider = 'lore' RETURN lore.repoId AS r ORDER BY r DESC LIMIT 7",
-        "MATCH (p:KMProject)-[:TRACKS_REPO]->(lore:ManagedRepo) \
+        "MATCH (p:Aster)-[:WEAVES]->(lore:Elm) \
          WITH DISTINCT lore, p.id AS pid RETURN pid, lore.repoId AS r ORDER BY pid, r SKIP 3 LIMIT 10",
-        "MATCH (p:KMProject)-[:TRACKS_REPO]->(lore:ManagedRepo) \
+        "MATCH (p:Aster)-[:WEAVES]->(lore:Elm) \
          WITH DISTINCT lore RETURN lore ORDER BY lore.repoId LIMIT 5",
         // DISTINCT is by the NODE, not by the projected value: many repos
         // share a provider, and every distinct repo keeps its own row. (The
         // gathered stand-in was a bare map once, and three property-identical
         // nodes collapsed into one row.)
-        "MATCH (p:KMProject)-[:TRACKS_REPO]->(lore:ManagedRepo) \
+        "MATCH (p:Aster)-[:WEAVES]->(lore:Elm) \
          WITH DISTINCT lore RETURN lore.provider AS provider ORDER BY provider",
     ] {
         let want = general(&g, src);
@@ -186,9 +186,9 @@ fn distinct_with_variants_agree_on_the_pipeline() {
 fn shapes_outside_the_class_still_agree() {
     let g = corpus();
     for src in [
-        "MATCH (p:KMProject)-[:TRACKS_REPO]->(lore:ManagedRepo) \
+        "MATCH (p:Aster)-[:WEAVES]->(lore:Elm) \
          WITH lore RETURN lore.repoId AS r ORDER BY r LIMIT 5",
-        "MATCH (p:KMProject)-[:TRACKS_REPO]->(lore:ManagedRepo) \
+        "MATCH (p:Aster)-[:WEAVES]->(lore:Elm) \
          WITH DISTINCT lore RETURN count(lore) AS n",
     ] {
         let want = general(&g, src);
@@ -197,7 +197,7 @@ fn shapes_outside_the_class_still_agree() {
         assert_eq!(count_of(&c, TOPLEVEL), 0, "`{src}`: {c:?}");
     }
     // A RETURN over a dropped var refuses on both paths.
-    let src = "MATCH (p:KMProject)-[:TRACKS_REPO]->(lore:ManagedRepo) WITH DISTINCT lore RETURN p.id AS id";
+    let src = "MATCH (p:Aster)-[:WEAVES]->(lore:Elm) WITH DISTINCT lore RETURN p.id AS id";
     let q = parse_statement(src).expect("parse");
     let on = run_query(&g, &q, params()).is_err();
     g.set_columnar_scans(false);

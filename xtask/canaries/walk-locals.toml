@@ -1,0 +1,366 @@
+# A loop over a columnar walk names the walk's columns once, before its rows,
+# under a gate of GraphLayer's (ledger L-2673).
+#
+# Named again for every row, a filter over a whole label formats a name a
+# column for each of its members, on the statement's one thread. The other
+# three hold what the loops must keep: a missing value is bound as null over
+# the row before's, a member the seed's filter raises for is the WHERE's, and
+# the filter reads its statement's stop as it judges.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-seeds-column-filter-names-its-columns-a-member"
+gate = "D3"
+what = "the seed's column filter names its walk's columns again for every member it judges"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+    let names = walk.locals_for(&reads);
+    let mut walk_slots = 0;
+    for mi in 0..walk.members.len() {
+        // A label is judged whole in this loop: the statement's stop is read
+        // in it, not after it.
+        if crate::cancel::every(mi as u32) {
+            crate::cancel::check()?;
+        }
+        let id = walk.members[mi];
+        scope.locals.truncate(walk_slots);
+        walk.bind_named(graph, &reads, &names, &mut scope, mi, id)?;
+'''
+new = '''
+    let mut walk_slots = 0;
+    for mi in 0..walk.members.len() {
+        // A label is judged whole in this loop: the statement's stop is read
+        // in it, not after it.
+        if crate::cancel::every(mi as u32) {
+            crate::cancel::check()?;
+        }
+        let id = walk.members[mi];
+        scope.locals.truncate(walk_slots);
+        let names = walk.locals_for(&reads);
+        walk.bind_named(graph, &reads, &names, &mut scope, mi, id)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "the_seeds_column_filter_names_its_columns_once"
+expect = "the seed's column filter: its walks' locals were named"
+
+[[canary]]
+name = "d3-an-aggregates-walk-names-its-columns-a-member"
+gate = "D3"
+what = "the columnar aggregate's walk names its columns again for every member it folds"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                let names = walk.locals_for(&plan.reads);
+                let mut walk_slots = 0;
+                for mi in 0..walk.members.len() {
+                    let id = walk.members[mi];
+                    scope.locals.truncate(walk_slots);
+                    walk.bind_named(graph, &plan.reads, &names, scope, mi, id)?;
+'''
+new = '''
+                let mut walk_slots = 0;
+                for mi in 0..walk.members.len() {
+                    let id = walk.members[mi];
+                    scope.locals.truncate(walk_slots);
+                    let names = walk.locals_for(&plan.reads);
+                    walk.bind_named(graph, &plan.reads, &names, scope, mi, id)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "the_aggregates_walk_names_its_columns_once"
+expect = "the aggregate's walk: its walks' locals were named"
+
+[[canary]]
+name = "d3-a-projections-first-phase-names-its-columns-a-member"
+gate = "D3"
+what = "the columnar projection's first phase names its walk's columns again for every member it judges"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                    let names = pwalk.locals_for(phase1_reads);
+                    for c in order {
+                        if done {
+                            break;
+                        }
+                        // Fix 109: a chunk visited out of id order places
+                        // the bind cursors at its first member first.
+                        if both_ends {
+                            pwalk.seek_cursors(pwalk.members[c * PRED_CHUNK]);
+                        }
+                        for mi in c * PRED_CHUNK..n.min((c + 1) * PRED_CHUNK) {
+                            let id = pwalk.members[mi];
+                            scope.locals.clear();
+                            pwalk.bind_named(graph, phase1_reads, &names, &mut scope, mi, id)?;
+'''
+new = '''
+                    for c in order {
+                        if done {
+                            break;
+                        }
+                        // Fix 109: a chunk visited out of id order places
+                        // the bind cursors at its first member first.
+                        if both_ends {
+                            pwalk.seek_cursors(pwalk.members[c * PRED_CHUNK]);
+                        }
+                        for mi in c * PRED_CHUNK..n.min((c + 1) * PRED_CHUNK) {
+                            let id = pwalk.members[mi];
+                            scope.locals.clear();
+                            let names = pwalk.locals_for(phase1_reads);
+                            pwalk.bind_named(graph, phase1_reads, &names, &mut scope, mi, id)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "the_projections_two_phases_name_their_columns_once_each"
+expect = "the projection's two phases: its walks' locals were named"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "the_projections_one_phase_names_its_columns_once"
+expect = "the projection's one phase: its walks' locals were named"
+
+[[canary]]
+name = "d3-a-projections-second-phase-names-its-columns-a-survivor"
+gate = "D3"
+what = "the columnar projection's second phase names its walk's columns again for every survivor it projects"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                        let names = walk.locals_for(&plan.reads);
+                        for mi in 0..walk.members.len() {
+                            let id = walk.members[mi];
+                            scope.locals.clear();
+                            walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
+                            project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
+'''
+new = '''
+                        for mi in 0..walk.members.len() {
+                            let id = walk.members[mi];
+                            scope.locals.clear();
+                            let names = walk.locals_for(&plan.reads);
+                            walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
+                            project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "the_projections_two_phases_name_their_columns_once_each"
+expect = "the projection's two phases: its walks' locals were named"
+
+[[canary]]
+name = "d3-a-projections-hits-name-their-columns-a-hit"
+gate = "D3"
+what = "the columnar projection names its walk's columns again for every hit its column-at-a-time predicate kept"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                        let names = pwalk.locals_for(&plan.reads);
+                        for mi in hits {
+                            let id = pwalk.members[mi];
+                            scope.locals.clear();
+                            pwalk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
+'''
+new = '''
+                        for mi in hits {
+                            let id = pwalk.members[mi];
+                            scope.locals.clear();
+                            let names = pwalk.locals_for(&plan.reads);
+                            pwalk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "a_projections_hits_name_their_columns_once"
+expect = "the projection's hits: its walks' locals were named"
+
+[[canary]]
+name = "d3-a-streamed-filters-window-names-its-columns-a-member"
+gate = "D3"
+what = "a streamed capped filter names its window's columns again for every member it judges"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            let names = walk.locals_for(reads);
+            for mi in 0..walk.members.len() {
+                let id = walk.members[mi];
+                scope.locals.clear();
+                walk.bind_named(graph, reads, &names, scope, mi, id)?;
+'''
+new = '''
+            for mi in 0..walk.members.len() {
+                let id = walk.members[mi];
+                scope.locals.clear();
+                let names = walk.locals_for(reads);
+                walk.bind_named(graph, reads, &names, scope, mi, id)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "a_streamed_filters_windows_and_its_narrow_walk_name_their_columns_once_each"
+expect = "the streamed filter: its walks' locals were named"
+
+[[canary]]
+name = "d3-a-streamed-filters-narrow-walk-names-its-columns-a-member"
+gate = "D3"
+what = "the walk a streamed filter judges its narrow conjuncts from names its columns again for every member"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            walk.bind_named(graph, &self.reads, names, scope, mi, id)?;
+'''
+new = '''
+            *names = walk.locals_for(&self.reads);
+            walk.bind_named(graph, &self.reads, names, scope, mi, id)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "a_streamed_filters_windows_and_its_narrow_walk_name_their_columns_once_each"
+expect = "the streamed filter: its walks' locals were named"
+
+[[canary]]
+name = "d3-a-stages-share-names-its-columns-a-member"
+gate = "D3"
+what = "a worker's share of a columnar stage's fold names its walk's columns again for every member"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            let names = walk.locals_for(&plan.reads);
+            for mi in 0..walk.members.len() {
+                let id = walk.members[mi];
+                scope.locals.clear();
+                walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
+                if let Some(pred) = pred_per_row {
+'''
+new = '''
+            for mi in 0..walk.members.len() {
+                let id = walk.members[mi];
+                scope.locals.clear();
+                let names = walk.locals_for(&plan.reads);
+                walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
+                if let Some(pred) = pred_per_row {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "a_stages_shares_name_their_columns_once_each"
+expect = "the stage's shares: its walks' locals were named"
+
+[[canary]]
+name = "d3-a-hops-relationships-name-their-columns-a-row"
+gate = "D3"
+what = "the hop aggregate names its relationships' columns again for every relationship"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+    let r_names = r_walk.locals_for(&plan.r_reads);
+    for ri in 0..ends.len() {
+        let (src, dst) = ends[ri];
+        let (a_id, b_id) = if plan.out { (src, dst) } else { (dst, src) };
+        if let Some(m) = &a_members {
+            if !m.contains(a_id) {
+                continue;
+            }
+        }
+        if let Some(m) = &b_members {
+            if !m.contains(b_id) {
+                continue;
+            }
+        }
+        scope.locals.clear();
+        let rel_id = r_walk.members[ri];
+        r_walk.bind_named(graph, &plan.r_reads, &r_names, &mut scope, ri, rel_id)?;
+'''
+new = '''
+    for ri in 0..ends.len() {
+        let (src, dst) = ends[ri];
+        let (a_id, b_id) = if plan.out { (src, dst) } else { (dst, src) };
+        if let Some(m) = &a_members {
+            if !m.contains(a_id) {
+                continue;
+            }
+        }
+        if let Some(m) = &b_members {
+            if !m.contains(b_id) {
+                continue;
+            }
+        }
+        scope.locals.clear();
+        let rel_id = r_walk.members[ri];
+        let r_names = r_walk.locals_for(&plan.r_reads);
+        r_walk.bind_named(graph, &plan.r_reads, &r_names, &mut scope, ri, rel_id)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "a_hops_relationships_name_their_columns_once"
+expect = "the hop's relationships: its walks' locals were named"
+
+[[canary]]
+name = "d3-a-walks-bind-leaves-a-missing-value-as-the-row-before-had-it"
+gate = "D3"
+what = "a walk's bind passes over a value its member lacks, so a loop that keeps its locals judges the member by the value of the one before it"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            } else {
+                Value::Null
+            };
+            scope.bind(&names.props[ci], v);
+'''
+new = '''
+            } else {
+                continue;
+            };
+            scope.bind(&names.props[ci], v);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "a_member_without_a_value_is_never_judged_by_the_value_of_the_one_before"
+expect = "answered otherwise than the general path"
+
+[[canary]]
+name = "d3-a-seeds-column-filter-drops-a-member-its-conjuncts-raise-for"
+gate = "D3"
+what = "the seed's column filter drops a member its conjuncts raise an error of value for, so a statement the WHERE refuses is answered without that member"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                counted!("interp.seed column filter kept a member its conjuncts raised for: the WHERE decides it");
+                keep.push(id);
+'''
+new = '''
+                counted!("interp.seed column filter kept a member its conjuncts raised for: the WHERE decides it");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "a_member_its_predicate_raises_for_is_left_to_the_where"
+expect = "answered otherwise than the general path"
+
+[[canary]]
+name = "d3-a-seeds-column-filter-reads-no-stop"
+gate = "D3"
+what = "the seed's column filter reads no stop as it judges, so a statement stopped part way through a label judges the rest of it first"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        // A label is judged whole in this loop: the statement's stop is read
+        // in it, not after it.
+        if crate::cancel::every(mi as u32) {
+            crate::cancel::check()?;
+        }
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_loop_over_a_walk_names_its_columns_once"
+fn = "a_stop_part_way_through_the_seeds_column_filter_ends_it_there"
+expect = "members after its statement's stop"

@@ -1,16 +1,20 @@
 #![allow(non_snake_case)]
 #![allow(clippy::disallowed_methods)]
-//! Real sockets, real bytes: the adapter driven exactly as a driver would.
+//! Real sockets, real bytes: the adapter driven exactly as a driver would,
+//! over TLS, as a deployment serves it.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+use std::sync::Arc;
 
-use engram_bolt::client::Client;
 use engram_bolt::{Decoder, Pack};
 use engram_cypher::Value;
 use engram_key::{Namespace, Realm};
+use engram_server::config::SecurityConfig;
+use engram_server::{ServerConfig, run_server_with_config};
 use engram_store::Store;
+use engram_test_tls::{Stream, pki};
 
 /// The real driver's handshake bytes (manifest probe + ranges).
 const DRIVER_HANDSHAKE: [u8; 20] = [
@@ -18,11 +22,32 @@ const DRIVER_HANDSHAKE: [u8; 20] = [
     0x00, 0x00, 0x00, 0x00,
 ];
 
+/// A server with authentication off and the harness's TLS, serving the
+/// default coordinate and namespaces 7 and 8 of its realm — under a
+/// configuration only declared coordinates are served — all of them under
+/// one realm, so they share one graph cache as an embedding's coordinates do.
 fn start_server() -> std::net::SocketAddr {
+    let text = format!(
+        "{}
+[[namespace]]
+realm = 1
+namespace = 7
+
+[[namespace]]
+realm = 1
+namespace = 8
+",
+        pki().unauthenticated_config()
+    );
+    let sec = SecurityConfig::parse(&text).expect("the test configuration parses");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let cfg = ServerConfig {
+        security: Some(Arc::new(sec)),
+        ..ServerConfig::from_env()
+    };
     std::thread::spawn(move || {
-        let _ = engram_server::run_server(listener, || (Store::new(), Realm(1), Namespace(1)));
+        let _ = run_server_with_config(listener, || (Store::new(), Realm(1), Namespace(1)), cfg);
     });
     addr
 }
@@ -45,7 +70,7 @@ fn str_field(s: &str) -> Pack {
 }
 
 /// Read from the socket until `n` complete messages have arrived.
-fn read_messages(stream: &mut TcpStream, n: usize) -> Vec<(u8, Vec<Pack>)> {
+fn read_messages(stream: &mut Stream, n: usize) -> Vec<(u8, Vec<Pack>)> {
     let mut raw = Vec::new();
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
@@ -87,12 +112,12 @@ fn parse_messages(bytes: &[u8]) -> Vec<(u8, Vec<Pack>)> {
     out
 }
 
-fn connect_ready(addr: std::net::SocketAddr) -> TcpStream {
-    let mut s = TcpStream::connect(addr).expect("connect");
+fn connect_ready(addr: std::net::SocketAddr) -> Stream {
+    let mut s = engram_test_tls::stream(addr).expect("connect");
     s.write_all(&DRIVER_HANDSHAKE).expect("handshake out");
     let mut reply = [0u8; 4];
     s.read_exact(&mut reply).expect("handshake in");
-    assert_eq!(reply, [0, 0, 8, 5], "negotiated 5.8 over TCP");
+    assert_eq!(reply, [0, 0, 8, 5], "negotiated 5.8 over TLS");
     s.write_all(&msg(0x01, vec![map_field(BTreeMap::new())]))
         .expect("hello");
     let r = read_messages(&mut s, 1);
@@ -104,8 +129,8 @@ fn connect_ready(addr: std::net::SocketAddr) -> TcpStream {
     s
 }
 
-fn connect_ready_ns(addr: std::net::SocketAddr, namespace: i64) -> TcpStream {
-    let mut s = TcpStream::connect(addr).expect("connect");
+fn connect_ready_ns(addr: std::net::SocketAddr, namespace: i64) -> Stream {
+    let mut s = engram_test_tls::stream(addr).expect("connect");
     s.write_all(&DRIVER_HANDSHAKE).expect("handshake out");
     let mut reply = [0u8; 4];
     s.read_exact(&mut reply).expect("handshake in");
@@ -121,7 +146,7 @@ fn connect_ready_ns(addr: std::net::SocketAddr, namespace: i64) -> TcpStream {
     s
 }
 
-fn run_pull(s: &mut TcpStream, q: &str, expect_msgs: usize) -> Vec<(u8, Vec<Pack>)> {
+fn run_pull(s: &mut Stream, q: &str, expect_msgs: usize) -> Vec<(u8, Vec<Pack>)> {
     let mut bytes = msg(
         0x10,
         vec![
@@ -155,7 +180,7 @@ fn a_whole_session_over_a_REAL_socket() {
             Value::Str("Ada".into()),
             Value::List(vec![Value::Int(1), Value::Int(2)].into()),
         ],
-        "identical decoded values, through TCP"
+        "identical decoded values, through TLS"
     );
     assert_eq!(r[2].0, 0x70, "stream summary");
 }
@@ -181,7 +206,7 @@ fn two_connections_share_ONE_shard() {
 fn an_http_probe_dies_alone_and_the_server_lives_on() {
     let addr = start_server();
     // The misdirected client: an HTTP request on the Bolt port.
-    let mut h = TcpStream::connect(addr).expect("connect");
+    let mut h = engram_test_tls::stream(addr).expect("connect");
     h.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         .expect("http");
     let mut buf = [0u8; 64];
@@ -304,7 +329,7 @@ fn the_reusable_bolt_client_round_trips_over_a_real_socket() {
     // the harness — a framing or handshake regression fails HERE, not silently
     // as a benchmark that measures nothing.
     let addr = start_server();
-    let mut c = Client::connect(addr).expect("client reaches Ready");
+    let mut c = engram_test_tls::connect(addr).expect("client reaches Ready");
 
     // Multiple RECORDs, decoded to their row Values — no data needed.
     let rows = c.query("UNWIND [1, 2, 3] AS x RETURN x").expect("unwind");

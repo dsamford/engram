@@ -1,0 +1,383 @@
+# The docs-to-surface register (remediation plan G7).
+#
+# A row for every capability the book's using and reference chapters name:
+# each administrative statement, each key of the configuration file, each
+# engram-server subcommand and command-like flag, and each procedure, with
+# the surface that reaches it and the end-to-end test that drives it there.
+# A capability the book describes and
+# nothing in the server reaches is a promise the server breaks; this register
+# is how such a promise fails a gate instead of a reader.
+#
+# `cargo xtask docs` fails on:
+#   - a capability a page names with no row here, by its page and line;
+#   - a line of a `cypher` block that opens with a statement the
+#     administrative grammar does not have: a capitalised word the query
+#     language lacks, or two capitalised words that are neither one of its
+#     heads (ORDER BY, CREATE INDEX, ...) nor a statement of the grammar;
+#   - a statement form of the grammar (each backticked form in the doc of a
+#     variant of AdminCmd, crates/engram-cypher/src/admin.rs) that no row
+#     matches, and a variant whose doc writes no form;
+#   - a row with no surface, a surface that is not one of those below, or no
+#     test;
+#   - a test that is neither the server's (crates/engram-server) nor the
+#     library's (crates/engram): an engine crate's test calls the engine's
+#     own API, with no session, principal or grant between them;
+#   - a test that does not exist, is not a #[test], is ignored (a
+#     cfg_attr(..., ignore) included), is compiled out by a #[cfg] other than
+#     a platform's, or sits in a file cargo does not build as a test;
+#   - a test that never reaches the row's surface itself: in the strings the
+#     test, or a fn, const or static of its file it names, sends or writes
+#     (not a comment, a struct's field or another test in the file), a
+#     statement's words, a key's TOML assignment and its section's header,
+#     each word of a subcommand or a flag as a string of the command line,
+#     or a procedure's name;
+#   - a row no page names (but a procedure's, which the catalogue holds), a
+#     key the table its section is read into has no field for, a subcommand
+#     the server's source never matches, a flag the CLI never parses, and a
+#     procedure the catalogue does not declare;
+#   - a procedure of the catalogue with no row, and a CALL in a `cypher`
+#     block of a procedure the catalogue does not declare;
+#   - more or fewer configuration-parse rows than the allowance
+#     (PARSE_LEVEL_ROWS in xtask/src/docs.rs), or rows with a listed reason
+#     than theirs (UNTESTED_ROWS): a new one needs the allowance raised
+#     beside it, in the open, and a row moved off it lowers it.
+#
+# Surfaces:
+#   statement      an administrative statement, over Bolt or through the
+#                  library, written as its capitalised words with `…` where
+#                  the statement has more. A row holds every statement of its
+#                  form that it matches (ALTER PROPERTY … DECRYPT FORCE holds
+#                  ALTER PROPERTY p ON GRAPH r/n DECRYPT FORCE), and a mention
+#                  of its opening words (DESTROY KEYS for DESTROY KEYS FOR
+#                  REALM). One form of the grammar can take several rows.
+#   configuration  a key of the configuration file: `[section] key`, or `key`
+#                  at the top of the file. Its test serves from a file that
+#                  sets the key and shows the server acting on it.
+#   configuration-parse
+#                  a key whose test reads it back from the parsed
+#                  configuration, or from what the boot reports, and that no
+#                  test yet shows the server acting on: debt, counted on the
+#                  gate's line and held to its allowance
+#   cli            an engram-server subcommand: its one or two words
+#   flag           a command-like engram-server flag, one the CLI reference
+#                  says does its work and exits rather than setting how the
+#                  server serves (--hash-password): the long flag
+#   procedure      a procedure a CALL reaches, by the name the catalogue
+#                  (crates/engram-proc/src/lib.rs) declares. Every procedure
+#                  the catalogue declares needs a row, named by the book or
+#                  not: the book names the algorithms as a grid.
+#
+# The test is path::fn, the path from the repository's root, in the
+# server's crate or the library's. A statement's test sends it, a key's test
+# sets it in a configuration file, a subcommand's or a flag's test runs the
+# binary with it, and a procedure's test sends a CALL of it over Bolt to a
+# server or through the library, and checks what it answers. In place of a
+# test a row may give a listed reason, `untested: why`, counted on the
+# gate's line and held to its allowance (UNTESTED_ROWS in xtask/src/docs.rs),
+# as parse-level rows are. A row holds a statement's form
+# and its words; that each concrete statement the book shows is one the
+# parser takes is crates/engram-cypher's
+# every_administrative_statement_the_book_shows_is_one_the_grammar_takes.
+#
+# capability | surface | end-to-end test
+
+# ── Administrative statements ──────────────────────────────────────────────
+CREATE ROLE | statement | crates/engram-server/tests/administration_over_the_wire.rs::a_tenant_cannot_squat_another_realms_role_name
+DROP ROLE | statement | crates/engram-server/tests/administration_over_the_wire.rs::drop_role_reveals_no_other_realms_roles
+SHOW ROLES | statement | crates/engram-server/tests/administration_over_the_wire.rs::drop_role_reveals_no_other_realms_roles
+GRANT | statement | crates/engram-server/tests/administration_over_the_wire.rs::a_tenants_data_is_granted_by_that_tenant_alone_and_revocation_bites_at_the_next_statement
+DENY | statement | crates/engram-server/tests/authorization_below_the_statement_over_the_wire.rs::authorization_below_the_statement_holds_over_the_wire
+REVOKE | statement | crates/engram-server/tests/administration_across_a_restart.rs::a_revoked_grant_stays_revoked_across_an_at_rest_opt_in_and_a_restart
+GRANT ROLE | statement | crates/engram-server/tests/administration_over_the_wire.rs::a_grant_record_names_its_role_resource_and_grantee
+REVOKE ROLE | statement | crates/engram-server/tests/administration_over_the_wire.rs::a_tenants_data_is_granted_by_that_tenant_alone_and_revocation_bites_at_the_next_statement
+SHOW PRIVILEGES | statement | crates/engram-server/tests/single_sign_on.rs::show_privileges_names_roles_a_token_confers
+REVOKE SESSIONS FOR USER | statement | crates/engram-server/tests/administration_over_the_wire.rs::a_time_boxed_grant_stops_working_at_its_expiry_and_revoke_sessions_ends_every_session
+CREATE NAMESPACE | statement | crates/engram-server/tests/a_cross_namespace_read_is_authorized_per_source.rs::a_cross_namespace_read_is_authorized_per_source
+SHOW NAMESPACES | statement | crates/engram-server/tests/a_cross_namespace_read_is_authorized_per_source.rs::a_cross_namespace_read_is_authorized_per_source
+DROP NAMESPACE | statement | crates/engram-server/tests/dropping_a_namespace_shreds_it_and_spares_its_sibling.rs::drop_namespace_shreds_one_namespace_and_leaves_its_sibling
+DROP REALM | statement | crates/engram-server/tests/dropping_a_namespace_shreds_it_and_spares_its_sibling.rs::drop_realm_shreds_every_namespace_and_frees_its_declaration
+SET LEGAL HOLD ON REALM | statement | crates/engram-server/tests/administration_over_the_wire.rs::a_legal_hold_set_by_statement_stops_rotation_for_its_realm
+RELEASE LEGAL HOLD ON REALM | statement | crates/engram-server/tests/administration_over_the_wire.rs::releasing_a_legal_hold_needs_a_second_approver
+SHOW LEGAL HOLDS | statement | crates/engram-server/tests/administration_over_the_wire.rs::the_legal_holds_in_force_are_listed_to_a_security_administrator_and_the_auditor
+BACKUP STORE TO | statement | crates/engram-server/tests/administration_over_the_wire.rs::the_server_administrator_backs_up_a_paged_store_by_statement_while_it_serves
+SHOW BACKUP | statement | crates/engram-server/tests/administration_over_the_wire.rs::the_server_administrator_backs_up_a_paged_store_by_statement_while_it_serves
+ERASE SUBJECT | statement | crates/engram-server/tests/an_erasure_by_statement_pseudonymises_its_subject_and_the_chain_verifies.rs::an_erasure_by_statement_pseudonymises_its_subject_and_the_chain_verifies
+BIND ORG | statement | crates/engram-server/tests/single_sign_on.rs::single_sign_on_binds_each_organisation_to_its_own_realm_and_nothing_crosses
+UNBIND ORG | statement | crates/engram-server/tests/single_sign_on.rs::unbinding_an_organisation_ends_its_open_sessions_at_the_next_statement
+ROTATE KEYS FOR REALM | statement | crates/engram-server/tests/administration_over_the_wire.rs::a_rotation_by_statement_reaches_a_new_generation_and_old_values_still_read
+DESTROY KEYS FOR REALM | statement | crates/engram-server/tests/administration_over_the_wire.rs::destroying_a_tenants_keys_waits_for_a_second_key_administrator_and_spares_its_neighbour
+BIND REALM … KEYS | statement | crates/engram-server/tests/openbao_end_to_end.rs::a_realm_is_bound_only_to_its_own_customer_key
+UNBIND REALM … KEYS | statement | crates/engram-server/tests/openbao_end_to_end.rs::a_customer_held_key_takes_only_its_realm_offline_when_revoked_and_back_when_restored
+APPROVE REQUEST | statement | crates/engram-server/tests/administration_over_the_wire.rs::releasing_a_legal_hold_needs_a_second_approver
+SHOW REQUESTS | statement | crates/engram-server/tests/administration_over_the_wire.rs::destroying_a_tenants_keys_waits_for_a_second_key_administrator_and_spares_its_neighbour
+CREATE COLUMN KEY | statement | crates/engram-server/tests/column_encryption_over_the_wire.rs::a_column_is_encrypted_granted_searched_and_audited_over_the_wire
+ROTATE COLUMN KEY | statement | crates/engram-server/tests/column_encryption_over_the_wire.rs::a_column_is_encrypted_granted_searched_and_audited_over_the_wire
+ROTATE COLUMN KEY … RESEAL | statement | crates/engram-server/tests/column_encryption_across_a_restart.rs::a_resealed_column_survives_a_restart_with_its_key_whole
+DROP COLUMN KEY … CASCADE | statement | crates/engram-server/tests/column_encryption_over_the_wire.rs::a_shred_during_a_backfill_leaves_no_plaintext_value
+ALTER PROPERTY … ENCRYPT | statement | crates/engram-server/tests/column_encryption_over_the_wire.rs::a_column_is_encrypted_granted_searched_and_audited_over_the_wire
+ALTER PROPERTY … DECRYPT FORCE | statement | crates/engram-server/tests/column_encryption_over_the_wire.rs::a_column_is_encrypted_granted_searched_and_audited_over_the_wire
+ALTER PROPERTY … AUDIT READS | statement | crates/engram-server/tests/column_encryption_over_the_wire.rs::a_column_is_encrypted_granted_searched_and_audited_over_the_wire
+ALTER PROPERTY … NO AUDIT READS | statement | crates/engram-server/tests/column_encryption_over_the_wire.rs::an_auditor_changes_nothing
+ALTER LABEL … ENCRYPT | statement | crates/engram-server/tests/column_encryption_over_the_wire.rs::a_column_is_encrypted_granted_searched_and_audited_over_the_wire
+SHOW ENCRYPTED PROPERTIES | statement | crates/engram-server/tests/column_encryption_over_the_wire.rs::a_column_is_encrypted_granted_searched_and_audited_over_the_wire
+
+# ── The configuration file ─────────────────────────────────────────────────
+profile | configuration | crates/engram-server/tests/the_configuration_file.rs::the_production_profile_refuses_each_weakening
+[tls] certificate | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_driver_completes_bolt_over_tls_and_is_answered
+[tls] private_key | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_driver_completes_bolt_over_tls_and_is_answered
+[tls] client_auth | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_client_without_a_certificate_is_refused_when_one_is_required_and_admitted_when_optional
+[tls] client_ca | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_client_certificate_from_another_authority_is_refused
+[tls] admin_client_ca | configuration | crates/engram-server/tests/bolt_over_tls.rs::an_administrator_steps_up_with_a_strong_certificate_and_a_password_alone_is_refused
+[tls] crls | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_revoked_client_certificate_is_refused_and_its_unrevoked_sibling_is_not
+[tls] min_version | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_tls_1_2_client_is_accepted_by_default_and_refused_when_the_floor_is_1_3
+[tls] reload_interval_secs | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_replaced_certificate_is_served_to_new_handshakes_without_a_restart
+[tls.bao_pki] mount | configuration | crates/engram-server/tests/openbao_end_to_end.rs::the_servers_certificate_is_issued_from_the_pki_mount_the_file_names
+[tls.bao_pki] role | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_tls_certificate_from_openbao_pki_serves_and_is_renewed_before_it_expires
+[tls.bao_pki] common_name | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_tls_certificate_from_openbao_pki_serves_and_is_renewed_before_it_expires
+[tls.bao_pki] alt_names | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_tls_certificate_from_openbao_pki_serves_and_is_renewed_before_it_expires
+[tls.bao_pki] ttl | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_tls_certificate_from_openbao_pki_serves_and_is_renewed_before_it_expires
+[transport] allow_plaintext | configuration | crates/engram-server/tests/every_weakened_default_printed_at_boot_is_in_the_configuration_record.rs::every_weakened_default_printed_at_boot_is_in_the_configuration_record
+[export] dir | configuration | crates/engram-server/tests/an_export_is_a_statement_under_its_principals_keys_and_grants.rs::a_file_export_goes_only_to_the_export_directory
+[[namespace]] realm | configuration | crates/engram-server/tests/an_undeclared_namespace_refuses_rather_than_being_created_empty.rs::a_namespace_declared_in_the_file_is_served_and_isolated_from_the_default
+[[namespace]] namespace | configuration | crates/engram-server/tests/an_undeclared_namespace_refuses_rather_than_being_created_empty.rs::a_namespace_declared_in_the_file_is_served_and_isolated_from_the_default
+[[namespace]] role | configuration | crates/engram-server/tests/one_realm_cannot_hold_every_connection_slot.rs::the_tenants_dividing_the_server_are_counted_as_it_serves_them
+[auth] mode | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_driver_completes_bolt_over_tls_and_is_answered
+[auth] allow_off_loopback | configuration | crates/engram-server/tests/every_weakened_default_printed_at_boot_is_in_the_configuration_record.rs::a_listener_served_after_the_boot_says_and_records_what_it_weakens
+[auth] max_token_lifetime_secs | configuration | crates/engram-server/tests/single_sign_on.rs::a_token_valid_for_longer_than_the_files_maximum_is_refused
+[auth] login_deadline_secs | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::an_unauthenticated_connection_is_dropped_at_its_deadline_and_an_authenticated_one_is_not
+[auth] unauthenticated_connections | configuration | crates/engram-server/tests/an_unauthenticated_flood_leaves_slots_for_authenticated_clients.rs::an_unauthenticated_flood_leaves_slots_for_authenticated_clients
+[auth] unauthenticated_per_source | configuration | crates/engram-server/tests/an_unauthenticated_flood_leaves_slots_for_authenticated_clients.rs::an_unauthenticated_flood_leaves_slots_for_authenticated_clients
+[auth] lockout_failures | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_local_account_locks_after_as_many_failures_as_the_file_allows
+[auth] lockout_minutes | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_lockout_of_no_minutes_never_locks_a_local_account
+[auth] admin_step_up | configuration | crates/engram-server/tests/single_sign_on.rs::a_local_administrator_approves_what_an_operator_from_the_issuer_requests
+[auth] dual_control | configuration | crates/engram-server/tests/administration_over_the_wire.rs::with_dual_control_off_one_key_administrator_shreds_and_the_boot_says_it_is_weakened
+[auth] request_window_hours | configuration | crates/engram-server/tests/administration_over_the_wire.rs::a_request_waits_for_its_approval_as_long_as_the_file_says
+[auth] bootstrap_minutes | configuration | crates/engram-server/tests/no_secret_reaches_stderr.rs::the_bootstrap_token_is_written_to_an_owner_only_file_not_the_log
+[auth] bootstrap_token_file | configuration | crates/engram-server/tests/no_secret_reaches_stderr.rs::the_bootstrap_token_file_setting_places_the_token
+[[auth.local]] subject | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_local_account_logs_in_over_the_wire_and_may_do_only_what_it_is_granted
+[[auth.local]] verifier | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_local_account_logs_in_over_the_wire_and_may_do_only_what_it_is_granted
+[[auth.local]] realms | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_statement_before_logon_is_refused_and_so_is_a_realm_the_account_cannot_prove
+[[auth.local]] roles | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_local_account_logs_in_over_the_wire_and_may_do_only_what_it_is_granted
+[[auth.certificate]] spiffe | configuration | crates/engram-server/tests/bolt_over_tls.rs::an_administrator_steps_up_with_a_strong_certificate_and_a_password_alone_is_refused
+[[auth.certificate]] subject_dn | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_certificate_bound_by_its_subject_or_its_key_logs_on_into_its_realms_and_no_other
+[[auth.certificate]] spki_sha256 | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_certificate_bound_by_its_subject_or_its_key_logs_on_into_its_realms_and_no_other
+[[auth.certificate]] subject | configuration | crates/engram-server/tests/bolt_over_tls.rs::an_administrator_steps_up_with_a_strong_certificate_and_a_password_alone_is_refused
+[[auth.certificate]] realms | configuration | crates/engram-server/tests/bolt_over_tls.rs::a_certificate_bound_by_its_subject_or_its_key_logs_on_into_its_realms_and_no_other
+[[auth.certificate]] roles | configuration | crates/engram-server/tests/bolt_over_tls.rs::an_administrator_steps_up_with_a_strong_certificate_and_a_password_alone_is_refused
+[[auth.certificate]] strong | configuration | crates/engram-server/tests/bolt_over_tls.rs::an_administrator_steps_up_with_a_strong_certificate_and_a_password_alone_is_refused
+[[auth.role]] name | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_local_account_logs_in_over_the_wire_and_may_do_only_what_it_is_granted
+[[auth.role]] realm | configuration | crates/engram-server/tests/authorization_below_the_statement_over_the_wire.rs::authorization_below_the_statement_holds_over_the_wire
+[[auth.grant]] role | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_local_account_logs_in_over_the_wire_and_may_do_only_what_it_is_granted
+[[auth.grant]] effect | configuration | crates/engram-server/tests/authorization_below_the_statement_over_the_wire.rs::authorization_below_the_statement_holds_over_the_wire
+[[auth.grant]] action | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_local_account_logs_in_over_the_wire_and_may_do_only_what_it_is_granted
+[[auth.grant]] resource | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_local_account_logs_in_over_the_wire_and_may_do_only_what_it_is_granted
+[[auth.grant]] valid_until_ms | configuration | crates/engram-server/tests/a_grant_from_the_file_stops_working_at_its_expiry.rs::a_grant_from_the_file_stops_working_at_its_valid_until_ms
+[[auth.bind]] issuer | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_binding_in_the_file_gives_an_identity_its_role
+[[auth.bind]] subject | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_binding_in_the_file_gives_an_identity_its_role
+[[auth.bind]] role | configuration | crates/engram-server/tests/authentication_over_the_wire.rs::a_binding_in_the_file_gives_an_identity_its_role
+[[oidc.issuer]] issuer | configuration | crates/engram-server/tests/single_sign_on.rs::single_sign_on_binds_each_organisation_to_its_own_realm_and_nothing_crosses
+[[oidc.issuer]] audiences | configuration | crates/engram-server/tests/single_sign_on.rs::single_sign_on_binds_each_organisation_to_its_own_realm_and_nothing_crosses
+[[oidc.issuer]] jwks_uri | configuration | crates/engram-server/tests/single_sign_on.rs::an_issuers_jwks_uri_is_where_its_keys_are_fetched_without_discovery
+[[oidc.issuer]] ca | configuration | crates/engram-server/tests/single_sign_on.rs::an_issuers_ca_is_the_authority_its_https_endpoints_are_verified_against
+[[oidc.issuer]] system_roots | configuration | crates/engram-server/tests/single_sign_on.rs::single_sign_on_binds_each_organisation_to_its_own_realm_and_nothing_crosses
+[[oidc.issuer]] algorithms | configuration | crates/engram-server/tests/single_sign_on.rs::a_token_signed_in_an_algorithm_its_issuer_does_not_list_is_refused_at_logon
+[[oidc.issuer]] org_claim | configuration | crates/engram-server/tests/single_sign_on.rs::an_issuers_org_claim_is_where_a_tokens_organisation_is_read
+[[oidc.issuer]] roles_claim | configuration | crates/engram-server/tests/single_sign_on.rs::an_issuers_roles_claim_is_where_a_tokens_roles_are_read
+[[oidc.issuer]] metadata_claim | configuration | crates/engram-server/tests/single_sign_on.rs::an_issuers_metadata_claim_is_where_a_tokens_metadata_is_read
+[[oidc.issuer]] strong_amr | configuration | crates/engram-server/tests/single_sign_on.rs::an_issuers_strong_amr_decides_which_logins_step_up
+[[oidc.issuer]] strong_acr | configuration | crates/engram-server/tests/single_sign_on.rs::an_issuers_strong_acr_decides_which_logins_step_up
+[[oidc.issuer]] leeway_secs | configuration | crates/engram-server/tests/single_sign_on.rs::an_issuers_leeway_is_the_skew_its_tokens_validity_is_given
+[[oidc.issuer]] admin_orgs | configuration | crates/engram-server/tests/single_sign_on.rs::a_security_administrator_binding_its_own_org_to_a_realm_reads_nothing_there
+[[oidc.issuer]] introspection | configuration | crates/engram-server/tests/an_unreachable_identity_provider_does_not_stall_the_engine.rs::an_unreachable_identity_provider_does_not_stall_the_engine
+[oidc.issuer.introspection] endpoint | configuration | crates/engram-server/tests/an_unreachable_identity_provider_does_not_stall_the_engine.rs::an_unreachable_identity_provider_does_not_stall_the_engine
+[oidc.issuer.introspection] client_id | configuration | crates/engram-server/tests/an_unreachable_identity_provider_does_not_stall_the_engine.rs::an_unreachable_identity_provider_does_not_stall_the_engine
+[oidc.issuer.introspection] client_secret | configuration | crates/engram-server/tests/an_unreachable_identity_provider_does_not_stall_the_engine.rs::an_unreachable_identity_provider_does_not_stall_the_engine
+[oidc.issuer.introspection] cache_secs | configuration | crates/engram-server/tests/single_sign_on.rs::an_introspection_answer_is_kept_as_long_as_cache_secs_says
+[keys] keystore | configuration | crates/engram-server/tests/a_refused_boot_leaves_no_lock.rs::a_keystore_that_does_not_open_is_refused_without_leaving_a_lock
+[keys] unlock_file | configuration | crates/engram-server/tests/a_refused_boot_leaves_no_lock.rs::unlock_material_beside_the_data_is_refused_without_leaving_a_lock
+[keys] unlock_env | configuration | crates/engram-server/tests/every_weakened_default_printed_at_boot_is_in_the_configuration_record.rs::an_unlock_key_in_an_environment_variable_is_on_the_configuration_record
+[keys] unlock_passphrase | configuration | crates/engram-server/tests/root_rotation_and_unlock_changes_are_reachable.rs::a_keystore_made_with_an_empty_passphrase_is_moved_off_it_by_a_change_of_unlock
+[keys] unlock_shares | configuration | crates/engram-server/tests/no_secret_reaches_stderr.rs::the_keystore_shares_never_reach_stderr
+[keys] allow_colocated_unlock | configuration | crates/engram-server/tests/every_weakened_default_printed_at_boot_is_in_the_configuration_record.rs::every_weakened_default_printed_at_boot_is_in_the_configuration_record
+[keys] rotate_every_days | configuration | crates/engram-server/tests/a_column_key_rotates_on_its_configured_period.rs::the_bookmark_key_rotates_on_its_own_period
+[keys] root_rotation_days | configuration | crates/engram-server/tests/root_rotation_and_unlock_changes_are_reachable.rs::a_scheduled_root_rotation_is_audited
+[keys] verify_backup_within_days | configuration | crates/engram-server/tests/every_weakened_default_printed_at_boot_is_in_the_configuration_record.rs::the_backup_reminder_is_as_old_as_the_file_says
+[keys] custodian | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_server_whose_every_key_openbao_wraps_serves_across_a_restart_and_refuses_to_start_without_it
+[keys] transit_mount | configuration | crates/engram-server/tests/openbao_end_to_end.rs::the_servers_transit_keys_are_at_the_mount_and_under_the_prefix_the_file_names
+[keys] transit_prefix | configuration | crates/engram-server/tests/openbao_end_to_end.rs::the_servers_transit_keys_are_at_the_mount_and_under_the_prefix_the_file_names
+[keys] anchor_mount | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_key_table_is_anchored_at_the_kv_mount_the_file_names
+[keys] max_resident_keys | configuration | crates/engram-server/tests/the_resident_key_cache_is_sized_by_the_configuration.rs::a_served_server_unwraps_again_only_the_keys_its_cache_had_no_room_for
+[keys] column_rotation_days | configuration | crates/engram-server/tests/a_column_key_rotates_on_its_configured_period.rs::a_column_key_rotates_on_its_configured_period
+[keys] bookmark_rotation_days | configuration | crates/engram-server/tests/a_column_key_rotates_on_its_configured_period.rs::the_bookmark_key_rotates_on_its_own_period
+[[keys.tenant]] name | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_realm_is_bound_only_to_its_own_customer_key
+[[keys.tenant]] key | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_realm_is_bound_only_to_its_own_customer_key
+[[keys.tenant]] realm | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_realm_is_bound_only_to_its_own_customer_key
+[[keys.tenant]] mount | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_tenants_key_is_asked_at_its_mount_in_its_namespace_and_the_servers_in_its_own
+[[keys.tenant]] namespace | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_tenants_key_is_asked_at_its_mount_in_its_namespace_and_the_servers_in_its_own
+[encryption] at_rest | configuration | crates/engram-server/tests/a_sealed_data_directory_cannot_be_served_in_plaintext.rs::the_served_binary_keeps_a_plaintext_directory_until_it_opts_in_and_then_cannot_go_back
+[audit] enabled | configuration | crates/engram-server/tests/a_default_install_keeps_an_audit_trail.rs::a_trail_turned_off_in_the_file_is_kept_nowhere
+[audit] allow_unaudited | configuration | crates/engram-server/tests/a_default_install_keeps_an_audit_trail.rs::an_unaudited_server_serves_off_loopback_only_when_the_file_allows_it
+[audit] dir | configuration | crates/engram-server/tests/the_audit_trail.rs::a_failed_login_record_names_its_source_and_claimed_principal_pseudonymously
+[audit] beacons | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trail_whose_beacon_file_was_deleted_refuses_the_next_boot
+[audit] beacon_every | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trail_beacons_as_often_as_it_is_told
+[audit] beacon_interval_secs | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trail_beacons_on_the_interval_it_is_given
+[audit] retention_days | configuration | crates/engram-server/tests/administration_across_a_restart.rs::a_legal_hold_survives_a_restart
+[audit] retention | configuration | crates/engram-server/tests/administration_across_a_restart.rs::a_class_kept_for_its_own_retention_outlasts_the_trails_rotation
+[audit] rotation_interval_secs | configuration | crates/engram-server/tests/administration_across_a_restart.rs::a_legal_hold_survives_a_restart
+[audit] full_policy | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_fail_open_trail_logs_clients_on_while_its_disk_is_stalled
+[audit] queue | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trail_with_no_room_refuses_a_logon_at_once_and_takes_them_again_once_drained
+[audit] export_subjects | configuration | crates/engram-server/tests/the_audit_trail.rs::a_pseudonymous_export_names_no_address_and_no_subject
+[audit] export_outage_secs | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trails_export_outage_past_its_threshold_is_audited
+[audit] subjects_per_tenant | configuration | crates/engram-server/tests/a_new_identity_past_its_tenants_subject_limit_is_refused_by_name.rs::a_new_identity_past_its_tenants_subject_limit_is_refused_by_name
+[[audit.export]] kind | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trail_streams_to_a_syslog_collector_octet_counted
+[[audit.export]] path | configuration | crates/engram-server/tests/the_audit_trail.rs::a_failed_login_record_names_its_source_and_claimed_principal_pseudonymously
+[[audit.export]] address | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trail_streams_to_a_syslog_collector_octet_counted
+[[audit.export]] tls | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trails_tls_collector_that_never_answers_its_handshake_is_out
+[[audit.export]] ca | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trails_tls_collector_is_trusted_only_under_the_authority_its_ca_names
+[bao] address | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_server_whose_every_key_openbao_wraps_serves_across_a_restart_and_refuses_to_start_without_it
+[bao] ca | configuration | crates/engram-server/tests/openbao_end_to_end.rs::an_https_openbao_is_verified_against_the_authority_bao_ca_names
+[bao] namespace | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_tenants_key_is_asked_at_its_mount_in_its_namespace_and_the_servers_in_its_own
+[bao] timeout_secs | configuration | crates/engram-server/tests/openbao_end_to_end.rs::an_openbao_request_waits_no_longer_than_the_files_timeout
+[bao] verify_every_secs | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_customer_held_key_takes_only_its_realm_offline_when_revoked_and_back_when_restored
+[bao.auth] method | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_server_whose_every_key_openbao_wraps_serves_across_a_restart_and_refuses_to_start_without_it
+[bao.auth] mount | configuration | crates/engram-server/tests/openbao_end_to_end.rs::the_server_logs_in_by_approle_at_the_mount_with_the_credentials_the_file_names
+[bao.auth] role_id | configuration | crates/engram-server/tests/openbao_end_to_end.rs::the_server_logs_in_by_approle_at_the_mount_with_the_credentials_the_file_names
+[bao.auth] secret_id | configuration | crates/engram-server/tests/openbao_end_to_end.rs::the_server_logs_in_by_approle_at_the_mount_with_the_credentials_the_file_names
+[bao.auth] role | configuration | crates/engram-server/tests/openbao_end_to_end.rs::the_server_logs_in_by_kubernetes_as_the_role_with_the_token_the_file_names
+[bao.auth] jwt_file | configuration | crates/engram-server/tests/openbao_end_to_end.rs::the_server_logs_in_by_kubernetes_as_the_role_with_the_token_the_file_names
+[bao.auth] token | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_server_whose_every_key_openbao_wraps_serves_across_a_restart_and_refuses_to_start_without_it
+[limits] statements_per_second | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::a_statement_past_its_principals_rate_is_refused_at_once_with_the_time_to_retry
+[limits] statement_burst | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::a_statement_past_its_principals_rate_is_refused_at_once_with_the_time_to_retry
+[limits] rows_per_second | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::a_principal_returned_more_rows_than_its_rate_is_refused_its_next_statement
+[limits] rows_burst | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::a_principal_returned_more_rows_than_its_rate_is_refused_its_next_statement
+[limits] concurrent_statements | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::concurrent_statements_bounds_one_principals_statements_running_at_once
+[limits] realm_statements_per_second | configuration | crates/engram-server/tests/one_realm_cannot_hold_every_connection_slot.rs::the_tenants_dividing_the_server_are_counted_as_it_serves_them
+[limits] realm_statement_burst | configuration | crates/engram-server/tests/one_realm_cannot_hold_every_connection_slot.rs::the_tenants_dividing_the_server_are_counted_as_it_serves_them
+[limits] realm_rows_per_second | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::realm_rows_per_second_and_burst_hold_a_realms_principals_to_one_rate
+[limits] realm_rows_burst | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::realm_rows_per_second_and_burst_hold_a_realms_principals_to_one_rate
+[limits] realm_concurrent_statements | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::realm_concurrent_statements_bounds_a_realms_principals_together
+[limits] connections_per_principal | configuration | crates/engram-server/tests/a_connections_origin_decides_its_throttle_its_privileges_and_its_caps.rs::an_in_process_connection_takes_no_place_under_the_connection_caps_and_a_socket_still_does
+[limits] realm_connection_percent | configuration | crates/engram-server/tests/one_realm_cannot_hold_every_connection_slot.rs::a_realms_share_of_the_connections_is_the_percentage_the_file_sets
+[limits] unpulled_results_mb | configuration | crates/engram-server/tests/a_principals_unpulled_results_are_held_to_its_allowance.rs::a_principals_unpulled_results_are_held_to_its_allowance
+[limits] expired_stream_drain_secs | configuration | crates/engram-server/tests/bolt_over_tls.rs::with_the_expired_stream_setting_at_0_a_stream_stops_at_its_credentials_expiry
+[limits] tracked_principals | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::tracked_principals_bounds_the_identities_the_limiter_keeps
+[limits] audit_every_seconds | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::audit_every_seconds_is_how_often_one_identitys_refusals_are_recorded
+[limits] realm_parallel_percent | configuration | crates/engram-server/tests/a_realm_holds_at_most_its_share_of_the_parallel_workers.rs::a_realm_holds_at_most_the_share_of_the_parallel_workers_the_file_gives_it
+[limits] statement_timeout_seconds | configuration | crates/engram-server/tests/a_running_statement_is_stopped_from_outside_its_worker.rs::a_statement_past_the_timeout_its_configuration_file_sets_is_cancelled
+[limits] list_values | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::the_list_allowance_an_operator_sets_is_held_over_the_wire
+[[limits.realm]] realm | configuration | crates/engram-server/tests/a_running_statement_is_stopped_from_outside_its_worker.rs::a_realms_own_statement_timeout_bounds_its_statements_and_no_other_realms
+[[limits.realm]] statement_timeout_seconds | configuration | crates/engram-server/tests/a_running_statement_is_stopped_from_outside_its_worker.rs::a_realms_own_statement_timeout_bounds_its_statements_and_no_other_realms
+[trace] marker | configuration | crates/engram-server/tests/no_statement_text_reaches_a_log_line.rs::a_traced_statement_is_logged_as_its_shape_with_control_characters_escaped
+[diagnostics] trace_statements | configuration | crates/engram-server/tests/no_statement_text_reaches_a_log_line.rs::a_traced_statement_is_logged_as_its_shape_with_control_characters_escaped
+[diagnostics] trace_counters | configuration | crates/engram-server/tests/no_statement_text_reaches_a_log_line.rs::trace_counters_traces_every_statement_with_its_counters
+[diagnostics] trace_plan | configuration | crates/engram-server/tests/no_statement_text_reaches_a_log_line.rs::a_traced_statement_is_logged_as_its_shape_with_control_characters_escaped
+[diagnostics] trace_statement_text | configuration | crates/engram-server/tests/no_statement_text_reaches_a_log_line.rs::trace_statement_text_writes_a_traced_statements_text_instead_of_its_shape
+[diagnostics] slow_statement_ms | configuration | crates/engram-server/tests/a_slow_statement_is_named_by_its_phases_and_never_its_literals.rs::a_slow_statement_is_named_by_its_phases_its_kind_and_its_shape
+[diagnostics] type_check | configuration | crates/engram-server/tests/the_type_check_in_report_mode_changes_no_answer.rs::report_mode_counts_and_names_what_neo4j_refuses_and_answers_as_off_does
+
+# ── engram-server subcommands ──────────────────────────────────────────────
+audit verify | cli | crates/engram-server/tests/the_audit_trail.rs::keyless_audit_verify_exits_with_its_own_code
+audit quarantine | cli | crates/engram-server/tests/the_audit_trail.rs::a_broken_chain_is_quarantined_and_the_new_chain_names_it
+keystore init | cli | crates/engram-server/tests/no_secret_reaches_stderr.rs::a_keystore_init_writes_k_of_n_shares_any_k_of_which_open_it
+keystore rotate-root | cli | crates/engram-server/tests/root_rotation_and_unlock_changes_are_reachable.rs::a_root_rotation_from_the_cli_rewraps_every_row
+keystore change-unlock | cli | crates/engram-server/tests/root_rotation_and_unlock_changes_are_reachable.rs::changing_to_a_split_unlock_retires_the_old_file
+keystore change-custodian | cli | crates/engram-server/tests/a_key_table_changes_custodian_by_ceremony.rs::the_ceremony_and_the_server_need_nothing_outside_their_policies
+open-export | cli | crates/engram-server/tests/an_export_is_a_statement_under_its_principals_keys_and_grants.rs::a_sealed_file_export_opens_only_with_its_keys
+backup | cli | crates/engram-server/tests/a_backup_of_an_encrypted_directory_restores_with_its_keys.rs::the_commands_take_the_keys_from_the_configuration
+verify-backup | cli | crates/engram-server/tests/a_backup_of_an_encrypted_directory_restores_with_its_keys.rs::the_commands_take_the_keys_from_the_configuration
+restore | cli | crates/engram-server/tests/a_backup_of_an_encrypted_directory_restores_with_its_keys.rs::the_commands_take_the_keys_from_the_configuration
+export | cli | crates/engram-server/tests/a_dataset_round_trips_through_parquet_and_arrow.rs::the_export_and_import_subcommands_round_trip_a_label
+import | cli | crates/engram-server/tests/a_dataset_round_trips_through_parquet_and_arrow.rs::the_export_and_import_subcommands_round_trip_a_label
+
+# ── Command-like flags ─────────────────────────────────────────────────────
+--hash-password | flag | crates/engram-server/tests/the_command_like_flags_do_their_work_and_exit.rs::the_hash_password_flag_prints_a_verifier_the_password_logs_on_with
+--verify-keystore-backup | flag | crates/engram-server/tests/a_keystore_backup_is_verified_without_starting_a_server.rs::the_cli_verifies_a_backup_records_it_and_refuses_a_bad_one
+--help | flag | crates/engram-server/tests/the_command_like_flags_do_their_work_and_exit.rs::the_help_flag_prints_the_usage_and_exits
+--version | flag | crates/engram-server/tests/the_command_like_flags_do_their_work_and_exit.rs::the_version_flag_prints_the_version_and_exits
+
+# ── Procedures ─────────────────────────────────────────────────────────────
+ai.text.embedBatch | procedure | crates/engram-server/tests/an_embedding_provider_speaks_the_openai_shape_with_capability_tokens.rs::a_served_provider_answers_a_batch_sent_over_bolt
+db.awaitIndexes | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
+db.cdc.current | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_change_feed_reports_what_was_committed_since_a_position
+db.cdc.earliest | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_change_feed_reports_what_was_committed_since_a_position
+db.cdc.query | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_change_feed_reports_what_was_committed_since_a_position
+db.create.setNodeVectorProperty | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_vector_procedures_write_vectors_and_search_them
+db.create.setRelationshipVectorProperty | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_vector_procedures_write_vectors_and_search_them
+db.index.fulltext.queryNodes | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_text_procedures_rank_what_they_find
+db.index.vector.queryNodes | procedure | crates/engram-server/tests/socket.rs::two_connections_share_ONE_graph
+db.index.vector.queryRelationships | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_vector_procedures_write_vectors_and_search_them
+db.labels | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
+db.propertyKeys | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
+db.relationshipTypes | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
+dbms.components | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
+engram.algo.betweenness.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.betweenness.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.betweenness.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.betweenness.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.bfs.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.bfs.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.bfs.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.bfs.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.closeness.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.closeness.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.closeness.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.closeness.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.degree.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.degree.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.degree.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.degree.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.kShortestPaths.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_routes_come_back_cheapest_first_from_the_store_and_from_rows
+engram.algo.labelPropagation.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.labelPropagation.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.labelPropagation.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.labelPropagation.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.localClusteringCoefficient.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.localClusteringCoefficient.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.localClusteringCoefficient.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.localClusteringCoefficient.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.louvain.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.louvain.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.louvain.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.louvain.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.pageRank.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.pageRank.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.pageRank.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.pageRank.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.project | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_routes_come_back_cheapest_first_from_the_store_and_from_rows
+engram.algo.result.drop | procedure | crates/engram-server/tests/an_algorithm_write_mode_is_reachable_over_bolt.rs::mutate_and_its_result_surface_are_reachable_over_bolt
+engram.algo.result.list | procedure | crates/engram-server/tests/an_algorithm_write_mode_is_reachable_over_bolt.rs::mutate_and_its_result_surface_are_reachable_over_bolt
+engram.algo.result.stream | procedure | crates/engram-server/tests/an_algorithm_write_mode_is_reachable_over_bolt.rs::mutate_and_its_result_surface_are_reachable_over_bolt
+engram.algo.scc.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.scc.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.scc.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.scc.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.sssp.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.sssp.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.sssp.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.sssp.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.triangleCount.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.triangleCount.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.triangleCount.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.triangleCount.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.wcc.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.wcc.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.wcc.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.wcc.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.checkpoint | procedure | crates/engram-server/tests/paged_serving.rs::a_checkpoint_puts_the_tail_on_disk_and_says_so
+engram.constraints.check | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_constraints_markers_are_checked_by_constraint
+engram.export.file | procedure | crates/engram-server/tests/an_export_is_a_statement_under_its_principals_keys_and_grants.rs::a_sealed_file_export_opens_only_with_its_keys
+engram.export.nodes | procedure | crates/engram-server/tests/an_export_is_a_statement_under_its_principals_keys_and_grants.rs::a_key_holder_exports_a_sealed_graph_in_cleartext_over_bolt
+engram.export.relationships | procedure | crates/engram-server/tests/an_export_is_a_statement_under_its_principals_keys_and_grants.rs::an_export_of_a_relationship_type_is_held_to_its_principals_keys_and_grants
+engram.identity.adopt | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::an_adopted_identity_is_the_nodes_element_id
+engram.follower.advance | procedure | crates/engram-server/tests/a_follower_replay_applies_once.rs::a_follower_replay_applies_once_and_its_record_is_the_follower_roles_alone
+engram.follower.streams | procedure | crates/engram-server/tests/a_follower_replay_applies_once.rs::a_follower_replay_applies_once_and_its_record_is_the_follower_roles_alone
+engram.fulltext.search | procedure |crates/engram/tests/every_procedure_answers_through_the_library.rs::the_text_procedures_rank_what_they_find
+engram.rerank.maxsim | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_rerank_returns_what_scoring_each_candidate_by_hand_returns
+engram.search.hybrid | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_hybrid_search_answers_as_fusing_its_searches_by_hand
+engram.snapshot.list | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_named_snapshot_is_pinned_read_listed_and_released
+engram.snapshot.pin | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_named_snapshot_is_pinned_read_listed_and_released
+engram.snapshot.release | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_named_snapshot_is_pinned_read_listed_and_released
+engram.snapshot.run | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_named_snapshot_is_pinned_read_listed_and_released
+engram.sparse.search | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_text_procedures_rank_what_they_find
+engram.stats.property | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_propertys_sketch_counts_its_values
+engram.vector.search | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_vector_procedures_write_vectors_and_search_them

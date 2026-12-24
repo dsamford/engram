@@ -5,8 +5,8 @@
 //! matcher then clones several more times per evaluation.
 //!
 //! The production KM work-item listing (`… RETURN properties(w) AS w,
-//! [(w)-[:BELONGS_TO_PROJECT]->(p:KMProject) | p.id][0] AS projectId,
-//! [(parent:KMWorkItem)-[:HAS_EPIC|HAS_TASK|HAS_CHILD]->(w) | parent.id][0]
+//! [(w)-[:FORAGES_IN]->(p:Aster) | p.id][0] AS projectId,
+//! [(parent:Anvil)-[:TENDS|TWINES_ROUND|WANDERS_TO]->(w) | parent.id][0]
 //! AS parentId …`) binds `w` in FULL for its 197 survivors, and its two
 //! comprehensions per row cost 22 of the statement's 34 ms on the mirror;
 //! locally the cost tracked `w`'s property count (7× for 12× the
@@ -66,16 +66,16 @@ const LEAN: &str = "interp.subquery seeded with a lean row";
 
 /// 40 projects × 60 work items with fat records (a 2 KB description and
 /// twelve fields); every item after a project's first ten has a parent
-/// among those ten. `KMProject.id` is declared, as on the mirror.
+/// among those ten. `Aster.id` is declared, as on the mirror.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
-    ddl(&g, "CREATE INDEX kmp_id FOR (n:KMProject) ON (n.id)");
+    ddl(&g, "CREATE INDEX kmp_id FOR (n:Aster) ON (n.id)");
     let mut projects = Vec::new();
     for pi in 0..40i64 {
         let mut m = BTreeMap::new();
         m.insert("id".into(), s(&format!("proj-{pi}")));
         m.insert("name".into(), s(&format!("Project {pi}")));
-        projects.push(g.create_node(&["KMProject".into()], &m).expect("project"));
+        projects.push(g.create_node(&["Aster".into()], &m).expect("project"));
     }
     let mut firsts: Vec<Vec<u64>> = vec![Vec::new(); 40];
     for i in 0..2_400i64 {
@@ -96,14 +96,14 @@ fn corpus() -> Graph {
         for k in 0..12 {
             m.insert(format!("field{k}"), s(&format!("value {k} of {i}")));
         }
-        let w = g.create_node(&["KMWorkItem".into()], &m).expect("item");
-        g.create_rel(w, "BELONGS_TO_PROJECT", projects[pi], &BTreeMap::new())
+        let w = g.create_node(&["Anvil".into()], &m).expect("item");
+        g.create_rel(w, "FORAGES_IN", projects[pi], &BTreeMap::new())
             .expect("rel");
         if firsts[pi].len() >= 10 {
             let parent = firsts[pi][(i as usize / 40) % 10];
             g.create_rel(
                 parent,
-                ["HAS_EPIC", "HAS_TASK", "HAS_CHILD"][(i % 3) as usize],
+                ["TENDS", "TWINES_ROUND", "WANDERS_TO"][(i % 3) as usize],
                 w,
                 &BTreeMap::new(),
             )
@@ -115,11 +115,11 @@ fn corpus() -> Graph {
     g
 }
 
-const HEAD: &str = "MATCH (w:KMWorkItem) WHERE true AND EXISTS { (w)-[:BELONGS_TO_PROJECT]->(:KMProject {id: $projectId}) } RETURN ";
+const HEAD: &str = "MATCH (w:Anvil) WHERE true AND EXISTS { (w)-[:FORAGES_IN]->(:Aster {id: $projectId}) } RETURN ";
 const TAIL: &str = " ORDER BY w.sortOrder ASC SKIP toInteger($offset) LIMIT toInteger($limit)";
-const A: &str = "[(w)-[:BELONGS_TO_PROJECT]->(p:KMProject) | p.id][0] AS projectId";
+const A: &str = "[(w)-[:FORAGES_IN]->(p:Aster) | p.id][0] AS projectId";
 const B: &str =
-    "[(parent:KMWorkItem)-[:HAS_EPIC|HAS_TASK|HAS_CHILD]->(w) | parent.id][0] AS parentId";
+    "[(parent:Anvil)-[:TENDS|TWINES_ROUND|WANDERS_TO]->(w) | parent.id][0] AS parentId";
 
 /// The production listing: both comprehensions seeded lean, once per row
 /// each, and the answer byte-identical to the whole-row control.
@@ -144,7 +144,7 @@ fn a_the_km_listing_seeds_both_comprehensions_lean() {
 fn b_what_the_body_reads_of_the_node_survives() {
     let g = corpus();
     let prop = format!(
-        "{HEAD}[(w)-[:BELONGS_TO_PROJECT]->(p:KMProject) | w.title + ' in ' + p.name][0] AS label{TAIL}"
+        "{HEAD}[(w)-[:FORAGES_IN]->(p:Aster) | w.title + ' in ' + p.name][0] AS label{TAIL}"
     );
     let want = control(&g, &prop);
     let (got, c) = traced(&g, &prop);
@@ -152,7 +152,7 @@ fn b_what_the_body_reads_of_the_node_survives() {
     assert!(got.iter().all(|r| matches!(&r[0], Value::Str(t) if t.starts_with("Work item ") && t.ends_with(" in Project 7"))), "first rows: {:?}", &got[..2]);
     assert_eq!(count_of(&c, LEAN), 60, "{c:?}");
 
-    let whole = format!("{HEAD}[(w)-[:BELONGS_TO_PROJECT]->(p:KMProject) | w][0] AS again{TAIL}");
+    let whole = format!("{HEAD}[(w)-[:FORAGES_IN]->(p:Aster) | w][0] AS again{TAIL}");
     let want = control(&g, &whole);
     let (got, c) = traced(&g, &whole);
     assert_eq!(got, want);
@@ -168,7 +168,7 @@ fn b_what_the_body_reads_of_the_node_survives() {
     );
 
     let filtered = format!(
-        "{HEAD}[(w)-[:BELONGS_TO_PROJECT]->(p:KMProject) WHERE w.status = 'todo' | p.id] AS todo{TAIL}"
+        "{HEAD}[(w)-[:FORAGES_IN]->(p:Aster) WHERE w.status = 'todo' | p.id] AS todo{TAIL}"
     );
     let want = control(&g, &filtered);
     let (got, c) = traced(&g, &filtered);
@@ -189,7 +189,7 @@ fn b_what_the_body_reads_of_the_node_survives() {
 fn c_the_patterns_inline_maps_are_part_of_the_demand() {
     let g = corpus();
     let on_bound = format!(
-        "{HEAD}[(w {{status: 'todo'}})-[:BELONGS_TO_PROJECT]->(p:KMProject) | p.id] AS todo{TAIL}"
+        "{HEAD}[(w {{status: 'todo'}})-[:FORAGES_IN]->(p:Aster) | p.id] AS todo{TAIL}"
     );
     let want = control(&g, &on_bound);
     let (got, c) = traced(&g, &on_bound);
@@ -207,7 +207,7 @@ fn c_the_patterns_inline_maps_are_part_of_the_demand() {
     );
 
     let correlated = format!(
-        "{HEAD}[(w)-[:BELONGS_TO_PROJECT]->(p:KMProject {{id: w.projectRef}}) | p.name][0] AS name{TAIL}"
+        "{HEAD}[(w)-[:FORAGES_IN]->(p:Aster {{id: w.projectRef}}) | p.name][0] AS name{TAIL}"
     );
     let want = control(&g, &correlated);
     let (got, c) = traced(&g, &correlated);
@@ -227,8 +227,8 @@ fn d_exists_and_count_bodies_seed_lean_too() {
     let g = corpus();
     let src = format!(
         "{HEAD}properties(w) AS w, \
-         COUNT {{ (w)-[:HAS_EPIC|HAS_TASK|HAS_CHILD]->(c:KMWorkItem) WHERE c.status = w.status }} AS same, \
-         EXISTS {{ (w)-[:HAS_EPIC|HAS_TASK|HAS_CHILD]->(:KMWorkItem) }} AS isParent{TAIL}"
+         COUNT {{ (w)-[:TENDS|TWINES_ROUND|WANDERS_TO]->(c:Anvil) WHERE c.status = w.status }} AS same, \
+         EXISTS {{ (w)-[:TENDS|TWINES_ROUND|WANDERS_TO]->(:Anvil) }} AS isParent{TAIL}"
     );
     let want = control(&g, &src);
     let (got, c) = traced(&g, &src);

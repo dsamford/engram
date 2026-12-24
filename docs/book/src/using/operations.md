@@ -1,248 +1,212 @@
 # Operations
 
-Running an Engram server day to day: what it tells you, what to watch, and what
-to do when something looks wrong.
+How to run an `engram-server` day to day: start it, check it, stop it, upgrade it, size it, and handle the common
+incidents. Security comes first: accounts, TLS and the audit trail are set in the
+[configuration file](../reference/configuration.md), and a server started without one refuses every login. See
+[Security posture](./security.md).
 
-> Before anything else: there is no authentication and no TLS, so operating
-> Engram safely is mostly about the boundary you put around it. See
-> [Security posture](./security.md).
+| Page | Answers |
+|---|---|
+| This page | Start, check, stop, upgrade, size, and what to do in an incident |
+| [Background work](./operations-maintenance.md) | What the maintenance threads do, and how to checkpoint |
+| [Embedding providers](./operations-embedding-providers.md) | How to connect `ai.text.embed` to a model server |
+| [Backup and restore](./backup-restore.md) | Runbooks for both |
+| [Durability and recovery](./durability.md) | Storage modes, and what a crash costs |
+| [Counters and observability](../reference/observability.md) | Metrics and alerts |
+| [Tuning guide](../reference/tuning.md) | Performance, by symptom |
+
+```mermaid
+flowchart LR
+    A["Start"] --> B["Warm: load and build indexes"]
+    B --> C["listening on: ready"]
+    C --> D["Serve"]
+    D -->|"SIGTERM"| E["Finish statements, sync, release lock"]
+    D -->|"Log refuses a write"| F["Stop, exit 3"]
+    E --> G["Exit 0"]
+    G --> A
+    F -->|"Repair the disk"| A
+```
 
 ## Starting
 
 ```sh
-engram-server 127.0.0.1:7687 --data-dir ./data
+engram-server 127.0.0.1:7687 --config /etc/engram/engram.toml \
+  --data-dir /var/lib/engram/data --metrics-addr 127.0.0.1:9464
 ```
 
-Three lines on startup, each worth reading:
+Read these lines every time:
 
-```text
-[engram-server] listening on bolt://127.0.0.1:7687
-[engram-server] durable: ./data/engram.wal
-[engram-server] warmed in 340 ms: 1482301 nodes, 5290114 out-edges, 5290114 in-edges,
-                318 adjacency table(s) holding 4894 MB in 7640 MB allocated
-```
-
-The third is the one to keep an eye on. Engram builds its
-[derived structures](../architecture/derived-structures.md) **before** the
-listener accepts, so your first query does not pay for the whole corpus.
-Deferring that work moves it into the first queries of a run, which then produce
-almost nothing until it is done.
-
-A server that starts fast and then stalls its first user is worse than one that
-takes a few more seconds to say it is ready. If startup is slower than you
-want, that number tells you what it is spending.
-
-## What it prints while running
-
-Two lines, every 30 seconds, and **only when something moved**. An unchanging
-system is silent.
-
-Both carry a wall-clock stamp between the prefix and the label — `t=` followed
-by Unix milliseconds — which is what lets a counters line be lined up against a
-trace taken outside the server.
-
-### Counters
-
-```text
-[engram-server] t=<unix ms> counters: txn_conflicts=… autocommit_reruns=… won@1=… won@2=…
-won@3-4=… won@5-8=… won@9+=… max_attempts=… escalations=… escalated_losses=…
-fsyncs=… adj_built=… adj_repaired=… derived_refreshed=… refresh_runs=…
-span_excl=… span_free=… span_rows_excl=… stale_served=… stale_declined=…
-idx_builds=… idx_catchups=… idx_folds=… mem_caught=… mem_built=… mem_folds=…
-mem_flat=… mem_flat_rows=… mem_probes=… mem_bitmaps=… seed_scan_rows=…
-```
-
-The ones worth knowing:
-
-| counter | what a high value means |
+| Line | Check |
 |---|---|
-| `txn_conflicts`, `autocommit_reruns` | contention; statements are re-running |
-| `won@1` vs `won@9+` | the attempt distribution — healthy is weighted to `won@1` |
-| `escalations`, `escalated_losses` | contenders were moved onto FIFO locks instead of racing |
-| `fsyncs` | durability cost; compare against your write rate to see group commit working |
-| `adj_built` vs `adj_repaired` | rebuilding adjacency from scratch versus catching it up incrementally — repairs are cheap, builds are not |
-| `stale_served` vs `stale_declined` | whether readers are being served from derived tables or falling back to walking the store |
-| `span_excl`, `span_free` | span reads that excluded writers versus those that ran latch-free |
+| `memory ceiling:` | The figure is what you meant to give it. By default it is the container's limit, or the machine's memory |
+| `configuration:` | The right file, profile and digest |
+| `WEAKENED DEFAULT:` | One line for each setting less safe than the default. In production, expect none you did not choose |
+| `durable:` or `paged:` | The right directory. If you see `in-memory only`, nothing is saved |
+| `warmed in` | The number of nodes and relationships is what you expect |
+| `listening on bolt://…` | Printed last. **The server is ready** |
 
-That `stale_served` / `stale_declined` pair is the most useful diagnostic on
-the line, and the source says why: the same ops/s can mean the tables are
-serving *or* that every read is walking the store, and only this pair
-distinguishes them. Throughput alone cannot.
+The server builds its [derived structures](../architecture/derived-structures.md) before it is ready, so the first
+query does not pay for them. A large graph takes longer to start. If the start is too slow, see
+[the tuning guide](../reference/tuning.md#my-first-query-after-a-restart-is-slow).
 
-### Memory
+On Windows the server can run as a service: start it with `--service` from the service manager. On Linux, run it under
+systemd or in a container, and set `MIMALLOC_ALLOW_THP=0` in its environment: see
+[why](../reference/tuning-memory.md#unattributed-stays-high-on-linux-transparent-huge-pages).
+
+## Check that it is healthy
+
+| Question | How to ask |
+|---|---|
+| Is it ready? | Run a query, such as `RETURN 1` |
+| Is it alive? | `GET /healthz` on the metrics address: `200` and `ok`, or `503` and the reason |
+| Is it well? | The [alerts](../reference/observability.md#what-to-alert-on) |
+
+```sh
+curl -fsS http://127.0.0.1:9464/healthz
+```
 
 ```text
-[engram-server] t=<unix ms> memory: cache 3812/4096 MB, adjacency 4894 MB in 318 table(s),
-memberships 210 MB in 457 label(s), range indexes 88 MB in 12 index(es),
-property columns 512 MB in 40 column(s); rss 11204 MB, unattributed 1688 MB
+ok
 ```
 
-Printed only when a term moves by more than 64 MiB.
-
-**`unattributed` is the number to watch.** It is process RSS minus everything
-the engine can account for. A large or growing unattributed figure means memory
-is going somewhere the accounting does not cover — allocator fragmentation, or
-a leak worth investigating.
-
-Per-statement RSS growth above 32 MiB is separately reported by statement, so a
-single query that inflates the heap names itself.
-
-## Tracing a specific problem
-
-| what you want | how |
-|---|---|
-| see every statement as it arrives | `ENGRAM_TRACE_STATEMENTS=1` |
-| dump per-statement counters, biggest first | `ENGRAM_TRACE_COUNTERS=1` |
-| see the plan a statement got | `ENGRAM_TRACE_PLAN=1` |
-| let a client trace **one** statement | start the server with `ENGRAM_TRACE_MARKER=1`, then prefix the statement with `/* engram:trace */` |
-
-That last one is the good one — it traces a single query without turning the
-firehose on for a whole server. It needs the permission because the client
-chooses the marker and the server pays for it; without it the marker is an
-ordinary comment, and the log says so once.
-
-## The maintenance threads
-
-Two background threads do the work that must not happen on a query's critical
-path.
-
-The **storage** thread:
-
-- **compacts**, when segments reach `--compact-after` (default 8) or the
-  tombstone ratio crosses its threshold;
-- **spills** sealed segments to disk in paged mode;
-- **truncates the log**, releasing the in-memory commit log at a seal.
-
-The **refresh** thread refreshes derived structures, so readers find current
-structures rather than one unlucky reader paying to catch everything up.
-
-Each ticks every `--maintenance-tick-secs` (default 5), and each is additionally
-asked after `--refresh-after-writes` commit stamps (default 8192, roughly 2,700
-Bolt write statements) — with the split on, the ask goes down a channel of its
-own, so it cannot queue behind a compaction.
-
-**They are two threads because they used to be one, and it mattered.** A paged
-compaction runs for minutes, and the refresh sat at the tail of the same loop,
-so it could not start until the compaction returned. Measured on the bench pod
-with 99 segments on disk, `refresh_runs` was frozen at 20 through a 70-second
-window while `adj_repaired` climbed from 58 to 2,282. A frozen `refresh_runs`
-does not mean the pass ran and found nothing: the counter is incremented at the
-*end* of a pass, so a pass that finds nothing still increments it, and this one
-had not come back. `--no-split-maintenance` puts the refresh back on the storage
-loop, which is the arm that measurement compares against.
-
-A refresh pass is bounded by `--refresh-pass-rows` (default 250,000), shared
-across the stale tables it repairs, so the length of a stall tracks the budget
-rather than the backlog. The other levers that shape it are on by default and
-are described in the [CLI reference](../reference/cli.md).
-
-That refresh is why a write-only burst followed by a read is *usually* fine.
-`--no-derived-refresh` turns it off and makes the next reader pay — it is the
-A/B arm for the write stall the refresh can itself cause.
-
-## Checkpointing
-
-Paged mode only:
-
-```cypher
-CALL engram.checkpoint() YIELD spilled, segments, resident, tail
-RETURN spilled, segments, resident, tail
-```
-
-This is what a drain-before-shutdown hook calls. It is not what makes paged mode
-durable: `paged/engram.wal` fronts the tail and is `fsync`ed before every
-acknowledgement, so a preStop hook that never ran costs no acknowledged write.
-What the call does is seal the tail and spill every resident sealed segment into
-the paged directory, so `resident` falls and `segments` rises. It does **not**
-rotate the WAL — only the boot spill and the maintenance thread's storage pass
-checkpoint the log behind the segments they wrote — so it bounds the resident
-set at shutdown rather than shortening the next start.
-See [Durability and recovery](./durability.md).
-
-Refused outside paged mode rather than silently doing nothing.
+Use `/healthz` as a liveness check and a query as a readiness check. While the server is short of memory it refuses
+queries but stays healthy, and restarting it would only cost you the warm. The metrics listener has no authentication,
+so keep it on loopback or a private network.
 
 ## Restarting
 
-1. Stop the process. In paged mode a checkpoint first bounds what is resident;
-   it neither shortens the next start nor is what keeps acknowledged writes.
-2. Start it with the **same** `--data-dir` or `--paged-dir`.
-3. Read the third startup line to confirm what came back.
+1. On a paged server, [checkpoint](./operations-maintenance.md#checkpointing) first. It shortens the next start. It is
+   not needed for safety.
+2. Send SIGTERM, or SIGINT (Ctrl-C). On Windows use Ctrl-Break, or stop the service.
+3. Wait for the process to end. Allow at least 30 seconds before you kill it, and two minutes or more for a large paged
+   store.
+4. Start it with the **same** directory flags, and check the `warmed in` line.
 
-**A stale `LOCK` after a hard kill is expected.** The message names the pid
-that held it:
+What a stop does: it gives running statements five seconds and then cancels them, syncs the log, closes the audit trail,
+ends every thread, and releases the directory's lock.
 
-```text
-[engram-server] the data directory is locked by another process (pid 78972).
-If that process is NOT running, the lock is stale — remove ./data/LOCK and
-start again.
+**A paged server then writes index files, for up to sixty seconds.** These are the declared range indexes that the next
+start would otherwise have to build. All data is safe by then. If the server is killed during this minute, the next start
+builds those indexes and nothing else is lost. The log says how many files were written, and why any were not. A
+Windows service does not write them at its stop. A program that embeds Engram does so only if it asks, with
+`Host::shutdown_for_index_files` and then `Host::write_index_files`.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Everything finished |
+| 1 | Something did not finish in time, or the start was refused. If a thread could not be ended, the lock is kept and the log says so |
+| 2 | The start was refused for its flags or configuration |
+| 3 | A write-ahead log refused a write, and the server stopped itself. See [below](#incidents) |
+
+If the part before the index files takes over 25 seconds, the process ends with status 1. A second signal ends it at once.
+
+**A kill is safe for data.** Acknowledged writes are in the log, and the next start takes over the lock that was left. It
+costs the end of the audit trail its last beacon, the record that makes a cut to the trail visible.
+
+**On Windows, closing the console window, logging off or shutting down** leaves about five seconds. The server uses four
+of them to close the audit trail and then exits, with status 0, or 1 if a beacon was not written. The next start recovers
+the data as after a kill. Windows does not always send the event at a logoff or shutdown: see
+[Known limits](../known-limits.md).
+
+To check that a trail was closed properly, run:
+
+```sh
+engram-server audit verify /var/lib/engram/data.audit --config /etc/engram/engram.toml
 ```
 
-Confirm the pid is gone before removing it. Two servers on one store interleave
-their log records and leave a hash chain no recovery can verify.
+Its `verified:` line gives the number of records and the head, and `beacon:` the beacon file it read. The last line of
+that file must give the same number and head. The file is `DATA.audit.beacons` for a server started without `--config`.
+With one, it is beside the configuration file, named after the chain, unless `[audit] beacons` names another.
+
+## Upgrade
+
+**A newer version may change the files, and an older one may then refuse them. Your copy from before is the only way
+back.**
+
+1. Read the [release notes](../release-notes.md). The [changelog](https://github.com/dsamford/engram/blob/main/CHANGELOG.md)
+   has the detail, and the notes for versions you skip.
+2. Verify the new binary: see [Security posture](./security.md).
+3. Take a [backup](./backup-restore.md), or stop the server and copy its directory. Copy the keys and the audit trail
+   too: they are beside the directory.
+4. Try the new version on a restored copy, with your configuration file and your most important queries.
+5. Checkpoint, stop, replace the binary, and start.
+6. Check the start's lines, then the alerts. The first start may take longer, because saved indexes from another version
+   are built again.
+
+To go back, stop the new version and start the old one **on the copy**. Writes made since the upgrade are lost.
 
 ## Sizing
 
-| dimension | what sets it |
+| Resource | What sets it |
 |---|---|
-| Memory, paged mode | `--paged-cache-mb` plus the derived structures — the memory line breaks this down |
-| Memory, resident mode | the corpus, plus derived structures |
-| Threads | `2 × connections + --workers + 3` |
-| Connections | `--max-connections`, default 512 — each costs two OS threads |
+| Memory, resident | The whole graph, plus the derived structures, plus what queries hold |
+| Memory, paged | `--paged-cache-mb`, plus the derived structures, plus what queries hold at the busiest moment. Together they must stay under 80% of `--memory-max-mb`: see [Sizing the block cache](../reference/tuning-memory.md#sizing-the-block-cache). Add a copy of the largest structure while structures are saved (an adjacency table: hundreds of MB to about 1 GB at SF3), for up to four tenants at once while memory is under half the ceiling, and for one above it |
+| Disk, paged | Twice the store, and a tenth more. A full compaction writes the store again before it removes its inputs |
+| Disk, resident | The log, which keeps every version until an erasure rewrites it |
+| Disk, backups | One copy more than you keep, plus the [reserve](./backup-restore.md#on-a-schedule) |
+| Threads | Two for each connection. `--workers`, as many standby workers again, two for short turns and two for logins. Then the background threads, and the parallel workers of running queries |
+| Connections | `--max-connections` (512). Each takes two threads and a socket |
+| Open files | The connections, up to 64 more for refusals waiting to be answered, and the store's, the audit trail's and the listeners' files |
 
-The constant is three fixed threads: storage maintenance, derived refresh, and
-the reporter that prints the counters and memory lines. It is `+2` under either
-`--no-split-maintenance` or `--no-derived-refresh`, because the refresh thread
-is spawned only when both are on.
+The adjacency tables are often the largest structure. They grow with the relationship types and directions that queries
+use, not with the size of the graph alone. The [memory line](../reference/observability-logs.md#memory) shows every
+part.
 
-The adjacency figure in the memory line is often the largest single term, and
-it scales with the number of `(relationship type, direction)` pairs actually
-traversed, not with the corpus alone.
+The background threads are: storage maintenance, refresh and its pool, index folds and adjacency builds, saving of
+structures, statistics, the log's flusher, the memory reclaim, the signal watcher, and the statement watchdog. A metrics
+address, a compaction, a backup schedule, an audit trail, key rotation and TLS each add their own while in use.
 
-## When something looks wrong
+## Logs
 
-| symptom | first thing to check |
+The log is on standard error. Collect it with your platform's log service: Engram does not rotate it. Two lines repeat
+every 30 seconds while something changes: `counters:` and `memory:`. [Log lines](../reference/observability-logs.md)
+explains both and lists the lines worth alerting on.
+
+To follow one statement, or all of them, see
+[Per-statement tracing](../reference/observability-tracing.md#per-statement-tracing).
+
+**What is not logged.** The [audit trail](../reference/configuration-audit.md#audit) records logins, denials, administration,
+key events, and reads of columns marked `AUDIT READS`. Statements that were allowed are otherwise recorded nowhere.
+
+## Incidents
+
+| What you see | Do this first |
 |---|---|
-| first query after restart is slow | the `warmed in` line — is warming being skipped? |
-| writes stall periodically | `--refresh-after-writes`, and the `derived_refreshed` counter |
-| conflicts are high | `won@N` distribution; consider whether escalation is on |
-| memory grows without bound | the `unattributed` term; `--keep-full-log` retains the whole commit log |
-| a query is refused | the row budget — see [Result paging](./result-paging.md) |
-| connections drop after 5 minutes | `--read-timeout-secs`; a client waiting on a long query is quiet |
-| analytical queries are slower than you expected | `ENGRAM_QUERY_PARALLELISM` — off unless you set it, and there is no flag for it; see [Environment](../reference/environment.md) |
+| Clients get `MemoryPoolOutOfMemoryError` | Read the largest term of the memory line. See [Statements are refused for memory](../reference/tuning-memory.md#statements-are-refused-for-memory). Do not restart: the server is protecting itself |
+| The process exited with status 3, or the log says `FATAL:` | The log's disk is full or failing. Free space or repair it, then start again. Nothing acknowledged is lost. See [A write-ahead log that refuses a write](./durability.md#a-write-ahead-log-that-refuses-a-write) |
+| You suspect the disk returned wrong data | **Do not start the server.** Copy the directory, and check the copy. See [What a start does with the log](./durability.md#what-a-start-does-with-the-log) |
+| `the data directory is locked by another process` | Another server is using it. Find that one. Remove `LOCK` only on a filesystem without file locks, after a crash. See [The directory lock](./durability.md#the-directory-lock) |
+| `REFUSED: the log … is not the one` | The log and the segments do not belong together. Check `--wal-dir`. See [What a start refuses](./durability.md#what-a-start-refuses) |
+| The kernel killed the process | `--memory-max-mb` is above what the container may use, or is 0. Set it to the container's limit or less |
+| Every session pauses together | The log's disk is slow. See [Every session pauses at once](../reference/tuning.md#every-session-pausing-at-once) |
+| One query is slow | `/statement-shapes`, then [Reads are slow](../reference/tuning.md#reads-are-slower-than-they-should-be) |
+| Analytical queries are slower than expected | The width follows the CPU quota. See [Parallelism](../reference/tuning.md#parallelism) |
+| `row budget exceeded` | See [the row budget](../reference/tuning-memory.md#the-row-budget-refuses-a-query) |
+| Connections drop after five minutes | `--read-timeout-secs`. See [Idle connections](../reference/tuning.md#connections-drop-after-five-minutes) |
+| Connections refused, `ConnectionLimitExceeded` | Raise `--max-connections`, or pool connections in the client |
+| `/healthz` says `degraded: thread(s)` | A server thread failed. Keep the log, report it, and restart |
+| The store's disk fills | `engram_store_volume_free_bytes`. Compaction needs free space to reclaim any: add space, or restore to a larger volume |
+| `engram_server_history_purge_held_ms` above 0 | A long reader keeps erased values on disk. End it |
 
-That last row is worth a paragraph, because it is the largest performance lever
-the server has and nothing else on this page mentions it.
-`ENGRAM_QUERY_PARALLELISM=N` installs a morsel-parallel pool of width N and arms
-parallel expand, the algorithm lane and the count fold; a value below 2 installs
-nothing. There is **no CLI flag** — `--workers` is connection concurrency, not
-query parallelism — so a default install runs every analytical query
-single-threaded. Every Engram figure on the
-[comparison page](../measurements/three-engines-sf3-sf10.md) ran with it set to
-40, the container's CPU quota.
+## What does not exist
 
-Two things stop it being a free switch. The morsel budget is process-wide rather
-than per statement, so a second concurrent statement may be granted no workers
-by design rather than multiplying into `clients × width` threads against a fixed
-CPU quota. And not every statement gains: a query whose cost is one serial
-fold can run slower split than whole, which is part of why this is a lever
-rather than a default.
+- **No push of metrics**, and no `tracing` integration. Metrics are pulled.
+- **No readiness endpoint.** Ready is "a query answers".
+- **No rolling upgrade or failover.** One process serves a directory.
 
-The [Tuning guide](../reference/tuning.md) is organised by symptom and goes
-further on each.
+## In the source
 
-## What does not exist yet
-
-- **No Prometheus or OpenTelemetry export.** Observability is the stderr lines
-  above plus the trace instruments.
-- **No health endpoint.** Liveness is "the port accepts a connection"; readiness
-  is "a query answers".
-- **No backup tooling.** Stop the server and copy the directory.
-- **No audit log.** Nothing records who did what.
-
-See [Roadmap](../roadmap.md).
+| What | Where |
+|---|---|
+| Flags and the start's checks | [`crates/engram-server/src/main.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/main.rs) |
+| Stopping, and exit statuses | [`crates/engram-server/src/process.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/process.rs): `serve_until_stopped`, `STOP_GRACE`, `EXIT_LOG_REFUSED` |
+| Signals and the stop's bound | [`crates/engram-server/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/lib.rs): `stop_on_termination_signals`, `SIGNALLED_STOP_BOUND` |
+| Windows service and console | [`crates/engram-server/src/service.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/service.rs), [`console.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/console.rs) |
+| Health | [`crates/engram-server/src/metrics.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/metrics.rs): `health` |
+| Tests | [`a_terminated_server_leaves_no_lock_and_restarts_cleanly.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/tests/a_terminated_server_leaves_no_lock_and_restarts_cleanly.rs), [`a_latched_wal_stops_the_server_rather_than_dropping_writes.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/tests/a_latched_wal_stops_the_server_rather_than_dropping_writes.rs) |
 
 ## Next
 
-- [Tuning guide](../reference/tuning.md) — symptom-first.
-- [Counters and observability](../reference/observability.md) — every counter.
-- [Durability and recovery](./durability.md) — what survives a crash.
+- [Background work](./operations-maintenance.md)
+- [Backup and restore](./backup-restore.md)
+- [Tuning guide](../reference/tuning.md)

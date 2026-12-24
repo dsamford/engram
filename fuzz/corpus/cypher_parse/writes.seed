@@ -1,0 +1,1 @@
+CREATE (a:Person {name: 'Ann', born: date('1987-02-03')})-[:KNOWS {since: 2001}]->(b:Person {name: 'Bo'}) SET a.tags = ['x', 'y'], b += {city: 'Oslo'} REMOVE a.temp DETACH DELETE b

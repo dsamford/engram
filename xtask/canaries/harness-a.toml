@@ -1,0 +1,173 @@
+# V12/harness-a, the Bolt floor measures what its arm names (remediation plan
+# V12, ledger L-1011), under a gate of BoltWire's.
+#
+# A figure is quoted for the arm it names: an authenticated arm's statements
+# each run as its principal, a client that cannot log on times nothing, a
+# round with its bookmarks withheld is handed none, a pair's probe times only
+# the realm it proves, the allowance probe takes only the allowance's own
+# refusal, and only the bench builds with a measurement switch. An arm that
+# measured something else would put the cost of security, or its absence, on
+# the wrong side of a budget.
+#
+# The first two and the eighth make the change their names say. The fourth to
+# the seventh put back the code each test was proved failing against before
+# its fix (V12/harness-a's failing-first runs); the fourth also holds open the
+# race that code opened, so its kill does not depend on the runner's CPUs.
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-statement-begun-as-a-principal-is-not-counted"
+gate = "D3"
+what = "a statement begun under a principal is not counted as one, so the floor's authenticated arm cannot tell its statements ran authenticated from a server that ran them unauthenticated"
+file = "crates/engram-bolt/src/statements.rs"
+old = '''
+            crate::counters::STATEMENTS_BEGUN_AS_A_PRINCIPAL.add(1);
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-bench"
+test = "the_authenticated_floor_arm_runs_as_its_principal"
+fn = "the_authenticated_floor_arm_runs_as_its_principal"
+expect = "every statement of the authenticated arm began under its principal"
+
+[[canary]]
+name = "d3-the-client-takes-a-refused-logon-as-connected"
+gate = "D3"
+what = "the Bolt client ignores LOGON's reply, so a refused LOGON connects and the statements behind it are sent on a connection that is not logged on"
+file = "crates/engram-bolt/src/client.rs"
+old = '''
+        c.expect_success("LOGON")?;
+'''
+new = '''
+        let _ = c.expect_success("LOGON");
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_client_logs_on_with_a_password_before_it_runs"
+fn = "a_refused_logon_is_an_error_and_nothing_is_run_behind_it"
+expect = "a refused LOGON connected"
+
+[[canary]]
+name = "d3-a-withheld-bookmark-is-handed-out"
+gate = "D3"
+what = "the measurement switch that withholds bookmarks does nothing, so the floor's round without bookmarks is handed sealed ones and times the sealed arm under the other's name"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+    BOOKMARKS_WITHHELD.store(on, std::sync::atomic::Ordering::Relaxed);
+'''
+new = '''
+    let _ = on;
+    BOOKMARKS_WITHHELD.store(false, std::sync::atomic::Ordering::Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-bench"
+test = "the_authenticated_floor_arm_runs_as_its_principal"
+fn = "a_round_with_its_bookmarks_withheld_is_handed_none_and_is_not_the_sealed_arm"
+expect = "no reply was handed a sealed bookmark"
+
+[[canary]]
+name = "d3-a-refused-client-counts-as-ready-before-its-refusal"
+gate = "D3"
+what = "boltfloor counts a client ready before it records that its LOGON was refused, so the run can start its clock with the refusal missing and time the clients that did log on"
+file = "crates/engram-bench/src/bin/boltfloor.rs"
+old = '''
+                if let Err(e) = &c {
+                    eprintln!("[boltfloor] {e}");
+                    refused.store(true, Ordering::Relaxed);
+                    errs.fetch_add(1, Ordering::Relaxed);
+                }
+                ready.fetch_add(1, Ordering::Release);
+'''
+new = '''
+                ready.fetch_add(1, Ordering::Release);
+                if let Err(e) = &c {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    eprintln!("[boltfloor] {e}");
+                    refused.store(true, Ordering::Relaxed);
+                    errs.fetch_add(1, Ordering::Relaxed);
+                }
+'''
+
+# The reordering opens a race, and the change holds it open. With the
+# refusal recorded only after the client counts as ready, whether the run
+# starts its clock without it is up to the scheduler: built at opt-level 2
+# on this Windows host the test failed 10 runs of 10 on every CPU and 0 of
+# 10 held to two, where the refused client records its refusal before the
+# main thread looks. So a refused client waits 200 ms between the two, the
+# interleaving the order allows, and the test fails on any runner, however
+# few its CPUs.
+[[canary.must_fail]]
+package = "engram-bench"
+test = "the_authenticated_floor_arm_runs_as_its_principal"
+fn = "boltfloor_times_nothing_when_a_client_cannot_log_on"
+
+[[canary]]
+name = "d3-the-external-floor-takes-a-clear-bookmark-as-authenticated"
+gate = "D3"
+what = "boltfloor's check that a server it did not boot authenticated its clients looks for a bookmark naming no point instead of any clear bookmark, so credentials a server without security never checked are timed as an authenticated arm"
+file = "crates/engram-bench/src/bin/boltfloor.rs"
+old = '''
+        Some(b) if b.starts_with("eg:") => Err(format!(
+'''
+new = '''
+        Some(b) if b.starts_with("eg:none") => Err(format!(
+'''
+
+[[canary.must_fail]]
+package = "engram-bench"
+test = "the_authenticated_floor_arm_runs_as_its_principal"
+fn = "boltfloor_refuses_credentials_a_server_without_security_did_not_check"
+
+[[canary]]
+name = "d3-a-one-realm-probe-times-another-realm"
+gate = "D3"
+what = "a pair whose probe proves its mechanism in one realm times another tenant's clients beside it when the realms are asked for on the command line, and quotes figures no probe describes"
+file = "crates/engram-bench/src/floor.rs"
+old = '''
+    if let (Some(why), true) = (other_realm, tenants != pair.tenants) {
+'''
+new = '''
+    if let (Some(why), true) = (other_realm, opts.tenants.is_none() && tenants != pair.tenants) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bench"
+test = "the_authenticated_floor_arm_runs_as_its_principal"
+fn = "a_pair_whose_probe_reads_one_realm_refuses_to_time_another"
+
+[[canary]]
+name = "d3-any-failure-is-taken-for-the-allowance"
+gate = "D3"
+what = "the allowance probe takes any failure of its first arm for the allowance's own refusal, so a dropped connection or a timeout proves an allowance that never refused anything"
+file = "crates/engram-bench/src/floor.rs"
+old = '''
+    matches!(ra, Err(e) if e.to_string().contains(&named)) && matches!(rb, Ok(n) if *n == rows)
+'''
+new = '''
+    ra.is_err() && !named.is_empty() && matches!(rb, Ok(n) if *n == rows)
+'''
+
+[[canary.must_fail]]
+package = "engram-bench"
+lib = true
+fn = "floor::tests::the_allowance_probe_takes_only_the_allowances_own_refusal"
+
+[[canary]]
+name = "d3-a-build-takes-a-measurement-switch-beside-a-fenced-feature"
+gate = "D3"
+what = "the hygiene fence admits the bench's build whenever any measurement switch exists, so a bench built with the misrouting hook or another fenced feature beside them passes as a measurement build"
+file = "xtask/src/hygiene.rs"
+old = '''
+    if MEASUREMENT_SWITCHES.contains(&feature) {
+'''
+new = '''
+    if !MEASUREMENT_SWITCHES.is_empty() || feature.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "hygiene::tests::the_bench_may_build_with_a_measurement_switch_and_with_no_other_fenced_feature"

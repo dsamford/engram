@@ -1,189 +1,200 @@
 # Bolt and PackStream
 
-Engram's wire protocol is **Bolt**, encoded with **PackStream v2**. This page
-is the message-level detail; [Connecting](../using/connecting.md) is what you
-need to use a driver.
+Engram's network protocol is **Bolt**, the one Neo4j uses, with values encoded in **PackStream**. You need this
+page to write a client, read a packet capture or work on the server. To use an existing driver, read
+[Connecting](../using/connecting.md) instead.
 
-The protocol machine is **sans-io**: `BoltServer::feed(&[u8]) -> Vec<u8>`. It
-never touches a socket. `engram-server` is the adapter that does, and that
-separation is why the protocol can be tested without a network.
+| page | answers |
+|---|---|
+| this page | How does a connection open? Which messages exist, and in which state is each valid? |
+| [Running statements over Bolt](./bolt-statements.md) | What do the extras do? How are results paged, stopped, counted, explained and traced? |
+| [Values over Bolt](./bolt-types.md) | How is each value encoded, and what is lost? What are the size limits? |
+
+## A connection from start to finish
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    C->>S: 60 60 B0 17, then four version proposals
+    S->>C: the chosen version
+    C->>S: HELLO
+    S->>C: SUCCESS (server agent, connection_id)
+    C->>S: LOGON (credentials)
+    S->>C: SUCCESS
+    C->>S: RUN, PULL
+    S->>C: SUCCESS (fields), RECORD ..., SUCCESS (bookmark)
+    C->>S: GOODBYE
+```
+
+The diagram shows a session that runs one statement on Bolt 5.1 or later. `RUN` and `PULL` can be sent
+together without waiting.
 
 ## The handshake
 
-```text
-client → 60 60 B0 17            the magic preamble
-client → 16 bytes               four version proposals
-server →  4 bytes               the chosen version
-```
+The client sends 20 bytes: the magic `60 60 B0 17`, then four proposals of four bytes each. The server answers
+with the four bytes of the version it chose.
 
-Engram offers two:
+| version | support |
+|---|---|
+| Bolt 6.0 | yes |
+| Bolt 5.0 to 5.8 | yes |
+| anything else | refused, and the connection closes |
 
-```text
-6.0.0    5.8.8
-```
+A proposal is a range: `00 range minor major`. The server takes the first proposal that overlaps what it offers,
+and picks the highest version in the overlap. 5.0 is the lowest because that is where `element_id` begins.
 
-**A wrong magic is refused at four bytes**, not after all twenty. Waiting for
-the full preamble would leave a misdirected HTTP client hanging rather than
-failing legibly.
+A wrong magic is refused after four bytes, so an HTTP client that reaches the port fails at once.
 
-**Manifest negotiation** is supported: a client proposing `00 00 01 FF` gets a
-manifest reply rather than a fallback.
+**Manifest negotiation.** A client that proposes `00 00 01 FF` receives every version the server offers
+(`6.0`, and `5.8` down to `5.0`) and an empty set of capabilities, then names its choice. Choosing a version
+that was not offered, or any capability, is refused.
 
 ## Messages
 
-### Client → server
+Each message is a PackStream structure, sent in chunks of at most 65,535 bytes and ended by an empty chunk.
 
-| message | tag | |
+### Client to server
+
+| message | tag | what it does |
 |---|---|---|
-| `HELLO` | `0x01` | opens the session; carries `user_agent` and optional `realm`/`namespace` |
-| `LOGON` | `0x6A` | credentials — **accepted, not verified** |
-| `LOGOFF` | `0x6B` | |
-| `RUN` | `0x10` | a statement, its parameters, and extras |
-| `PULL` | `0x3F` | `{n, qid}` — fetch records |
-| `DISCARD` | `0x2F` | the same walk with records suppressed |
-| `BEGIN` | `0x11` | start an explicit transaction |
-| `COMMIT` | `0x12` | |
-| `ROLLBACK` | `0x13` | |
-| `RESET` | `0x0F` | return the session to a known state |
-| `ROUTE` | `0x66` | routing table — answered, but there is one server |
+| `HELLO` | `0x01` | opens the session. Carries `user_agent` and, optionally, the integers `realm` and `namespace`. Before Bolt 5.1 it also carries the credentials |
+| `LOGON` | `0x6A` | sends credentials: `basic`, `bearer`, or none with a verified client certificate. See [`[auth]`](configuration-auth.md#auth) |
+| `LOGOFF` | `0x6B` | ends the login, closes open results and rolls back an open transaction |
+| `RUN` | `0x10` | runs a statement, with parameters and [extras](./bolt-statements.md#extras) |
+| `PULL` | `0x3F` | fetches records: `{n, qid}` |
+| `DISCARD` | `0x2F` | the same, without sending the records |
+| `BEGIN` | `0x11` | starts an explicit transaction, with extras |
+| `COMMIT` | `0x12` | publishes the transaction's writes |
+| `ROLLBACK` | `0x13` | discards them |
+| `RESET` | `0x0F` | clears a failure, closes open results and rolls back an open transaction |
+| `ROUTE` | `0x66` | asks for a routing table |
 | `TELEMETRY` | `0x54` | accepted and ignored |
-| `GOODBYE` | `0x02` | |
+| `GOODBYE` | `0x02` | closes the connection, in any state |
 
-### Server → client
+`ROUTE` names one address, `localhost:7687`, as router, reader and writer for the database `neo4j`, with a `ttl`
+of 300. That is right only for a client on the server's own host and default port, so use `bolt://` rather than
+`neo4j://`.
 
-| message | tag | |
+### Server to client
+
+| message | tag | meaning |
 |---|---|---|
-| `SUCCESS` | `0x70` | with metadata: fields, `has_more`, `bookmark`, … |
+| `SUCCESS` | `0x70` | it worked, with metadata below |
 | `RECORD` | `0x71` | one result row |
-| `IGNORED` | `0x7E` | sent while the session is in a failed state until `RESET` |
-| `FAILURE` | `0x7F` | the status map — see [Errors](./errors.md) |
+| `IGNORED` | `0x7E` | the session has failed and waits for `RESET` |
+| `FAILURE` | `0x7F` | the [failure map](./errors.md#what-a-client-receives) |
 
-### Ordering
-
-`RUN` before `LOGON` is **refused**. That is the part a driver depends on, so
-drivers behave normally — but it is sequencing, not authentication. There is no
-authentication.
-
-## Paging with `PULL`
-
-```text
-PULL {n: 1000}          fetch up to 1000 records from the most recent stream
-PULL {n: -1}            fetch all remaining
-PULL {n: 1000, qid: 3}  from a specific stream
-```
-
-`qid = -1` or absent means the most recent stream — the implicit-stream case
-every autocommit session uses. Explicit qids are needed only for concurrent
-streams inside one transaction.
-
-The terminating `SUCCESS` carries either:
-
-- **`has_more: true`** — the stream is not drained; pull again; or
-- **`bookmark: "eg:<commit_ts>"`** — the stream is finished.
-
-> **A driver's fetch size does not bound server memory.** The rows are
-> materialised before the first is sent. See
-> [Result paging](../using/result-paging.md).
-
-## PackStream v2
-
-The value encoding. Markers are one byte, with small values packed into the
-marker itself.
-
-| type | how |
+| `SUCCESS` of | metadata |
 |---|---|
-| null, boolean | single marker bytes |
-| integer | tiny ints in the marker, then `INT_8`/`16`/`32`/`64` |
-| float | IEEE-754 double |
-| string, list, map | length in the marker for small sizes, then 8/16/32-bit length |
-| structure | a tag byte plus fields — nodes, relationships, temporals |
+| `HELLO` | `server`, `connection_id`, and `protocol_version` after a manifest negotiation |
+| `RUN` | `fields`, `qid`, `t_first`, and from Bolt 5.8 `db` |
+| `BEGIN` | from Bolt 5.8, `db` |
+| `PULL`, `DISCARD` | `has_more`, or at the end `t_last`, `bookmark` and, when something changed, [`stats`](./bolt-statements.md#what-a-statement-changed) |
+| `COMMIT` | `bookmark` |
 
-Engram encodes `Node` and `Relationship` as the structures drivers expect, and
-the full temporal set — date, time, local time, datetime in both the
-zone-offset and zone-id forms, local datetime and duration.
+`t_first` and `t_last` are the statement's
+[server time](observability-tracing.md#a-statements-server-time-in-its-summary).
 
-Three gaps in that sentence are worth having in writing, because a driver
-wired against the list above would otherwise find them at runtime:
+## Session states
 
-- **A `Path` is sent as a plain list** of its alternating nodes and
-  relationships, not as the Bolt `Path` structure. The signature is declared
-  and emitted nowhere, so a driver does not reconstruct a path object from it.
-  The dedicated structure is a follow-up; nothing round-trips a path through
-  Bolt today.
-- **`Point2D`, `Point3D` and `UnboundRelationship` have signature constants
-  and no codec.** Neither an encoder nor a decoder mentions them, so they are
-  reserved tags rather than supported types — stated as an absence rather than
-  discovered.
-- **`Vector` (Bolt 6.0) is decode-only.** A client may send one as a
-  parameter, and it becomes a plain list of numbers because the engine has no
-  vector-typed value; the server never emits one.
-
-## Limits
-
-These bound what one connection can do to the process. They are policy, not
-protocol.
-
-| limit | value | why |
-|---|---|---|
-| `MAX_MESSAGE_BYTES` | **64 MiB** | the largest single message a session assembles |
-| `MAX_DEPTH` | **64** | PackStream nesting — an unbounded recursion used to abort the process |
-| `MAX_EXPR_DEPTH` | **64** | Cypher expression nesting |
-| `MIN_PARSER_STACK_BYTES` | **4 MiB** | the stack a thread must have for the depth bound to be *reachable* rather than academic |
-| per-connection inflight | **8 MiB** | backpressure; the reader parks rather than growing an unbounded queue |
-| `RSS_GROWTH_REPORT_BYTES` | **32 MiB** | a statement growing the heap by more than this names itself in the log |
-
-The parser-stack constant is the subtle one: a depth bound you cannot reach
-before overflowing the stack is not a bound, so the minimum stack is declared
-alongside it.
-
-## Autocommit retries
-
-An autocommit write statement runs as a read-validated transaction and retries
-on conflict, up to `RETRIES = 4096`, with an escalated-loss bound of 32.
-
-Counters track the outcome: `AUTOCOMMIT_RERUNS`, `WON_AT[5]` (the attempt
-distribution), `ESCALATIONS` and `ESCALATED_LOSSES` — all of them on the
-periodic counters line. See [Counters and observability](./observability.md).
-
-A six-way **conflict-class** breakdown is recorded on every conflict as well,
-classifying the conflicting key by its row family — but it is not printed
-anywhere and no trace exposes it. Today only the tests read it, so reading it
-on a running server means adding it to that line first.
-
-## Tracing one statement
-
-On a server started with `ENGRAM_TRACE_MARKER=1`, prefix a query with the trace
-marker and only that statement is traced:
-
-```cypher
-/* engram:trace */ MATCH (p:Person) RETURN count(p)
+```mermaid
+stateDiagram-v2
+    [*] --> Handshake
+    Handshake --> ManifestPending: manifest proposed
+    Handshake --> Negotiated: version chosen
+    ManifestPending --> Negotiated: version named
+    Negotiated --> AwaitingLogon: HELLO, Bolt 5.1+
+    Negotiated --> Ready: HELLO, Bolt 5.0
+    AwaitingLogon --> Authenticating: LOGON
+    Authenticating --> Ready: verified
+    Authenticating --> Closed: refused
+    Ready --> AwaitingLogon: LOGOFF
+    Ready --> Failed: FAILURE
+    Failed --> Ready: RESET
 ```
 
-Better than `ENGRAM_TRACE_COUNTERS`, which turns the firehose on for a whole
-server. Without the permission the marker is an ordinary comment: the marker is
-the client's choice and a traced statement's cost is the server's, so honouring
-it is the operator's decision.
+The diagram shows a session's states. `GOODBYE` or a broken connection closes it from any of them. With
+authentication off, `LOGON` leads straight to `Ready`.
 
-## The server agent
+| state | accepts |
+|---|---|
+| `Negotiated` | `HELLO` |
+| `AwaitingLogon` | `LOGON` |
+| `Ready` | `RUN`, `PULL`, `DISCARD`, `BEGIN`, `COMMIT`, `ROLLBACK`, `ROUTE`, `TELEMETRY`, `LOGOFF`, `RESET` |
+| `Failed` | `RESET`. Everything else is answered `IGNORED` |
 
-`HELLO`'s response announces `engram/<version>` — deliberately honest rather
-than impersonating Neo4j. Drivers negotiate on the handshake version, not on
-this string, so answering truthfully costs nothing a driver depends on.
+`COMMIT` and `ROLLBACK` with no open transaction succeed and change nothing.
 
-It is overridable (`BoltServer::set_server_agent`) because "no driver reads it"
-is a claim about drivers that have been tested, and the compatibility matrix is
-open.
+A message that its state does not accept, or that is not in the table, gets no `FAILURE`: the connection closes.
+See [Wire refusals](./errors-process.md#wire-refusals).
 
-## The client
+### Logging on
 
-`engram_bolt::client::Client` is a minimal synchronous Bolt client, used by the
-benchmark harnesses and the integration tests. It is not a general-purpose
-driver — it sends an empty parameter map, for instance — but it is a compact
-reference for what a session looks like.
+- `HELLO` claims a realm and namespace. With authentication on, `LOGON` verifies the credentials and binds the
+  session to that graph, or refuses both and closes the connection. With it off, `HELLO` binds the graph and
+  `LOGON`'s credentials are not checked.
+- A `HELLO` before Bolt 5.1 must carry credentials when authentication is on, or come over a connection with a
+  verified client certificate.
+- Messages sent behind the first `LOGON` wait for it. Together they may be at most 64 KiB, or the connection
+  closes without a reply. Behind a later `LOGON`, the usual message limit applies.
+- After `LOGOFF`, the session has no graph until the next `LOGON` binds one. With authentication off it keeps
+  the one `HELLO` bound. The connection still counts toward the
+  [connection limits](configuration-limits.md#limits) of the identity that last used it.
+- An administrator's session may be bound to no graph. It runs administrative statements and
+  [`engram.checkpoint`](./procedures-operations.md#engramcheckpoint), and is refused anything that needs a graph.
 
-## Next
+With authentication on, every `RUN`, `BEGIN`, `COMMIT` and `ROUTE` first checks that the credential has not
+expired and the session has not been revoked, and picks up changed grants. `COMMIT` also decides again the
+rights its writes were made under. See
+[After logging in](./errors-conditions.md#after-logging-in).
 
-- [Connecting](../using/connecting.md) — using a driver.
-- [Result paging](../using/result-paging.md) — why fetch size is not a memory
-  bound.
-- [Errors](./errors.md) — the status map.
+## What the server tells a client about itself
+
+| when | `server` |
+|---|---|
+| authentication off, in `HELLO` | `engram/<version>` |
+| authentication on, in `HELLO` | `engram` |
+| authentication on, in `LOGON`, or in `HELLO` before Bolt 5.1 | `engram/<version>` |
+
+Some drivers, such as the Python driver's 5.x releases, refuse a server whose agent does not start with `Neo4j/`. See
+[Connecting](../using/connecting.md). A program that embeds the protocol can change the agent with
+`BoltServer::set_server_agent`. `engram-server` has no setting for it.
+
+Before authentication, a client learns only the agent, `protocol_version` and `connection_id`: `bolt-` and 32
+random hex digits, so clients cannot count each other. Two more keys follow a login, or appear in `HELLO` when
+authentication is off:
+
+- `engram_serving`: the block cache size, per-statement parallelism and worker count. In `LOGON`'s reply with
+  authentication on.
+- `engram_build`: the build's identity, only in builds compiled with `ENGRAM_BUILD_ID`, and only in `HELLO` with
+  authentication off.
+
+## Two parts of `engram-bolt` you can reuse
+
+**The protocol without a network.** `BoltServer::feed(&[u8]) -> Result<Vec<u8>, WireError>` takes bytes and
+returns bytes. It never touches a socket, which is how the protocol is tested. `engram-server` connects it to
+sockets.
+
+**A small client.** `engram_bolt::client::Client` is a synchronous Bolt 5.0 to 5.8 client, used by the tests and
+benchmarks. It runs one statement at a time.
+
+| call | what it does |
+|---|---|
+| `run`, `run_fetching`, `query`, `query_with` | run one statement and read its result |
+| `begin`, `commit`, `rollback` | an explicit transaction. After `commit`, `last_bookmark` holds its bookmark |
+| `execute_write` | a managed transaction: runs your work again when it is refused with a retryable code, up to a number of attempts you set |
+| `client::failure_code` | the status code inside an error |
+| `server::a_driver_retries` | whether a driver retries a code: every `Neo.TransientError` except `Neo.TransientError.Transaction.Terminated` |
+
+After a refusal, the client sends `RESET` itself, so it is ready for the next statement.
+
+## In the source
+
+| What | Where |
+|---|---|
+| states, messages, handshake and routing | [`crates/engram-bolt/src/server.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/server.rs): `BoltServer`, `State`, `OFFERED`, `handshake`, `handle` |
+| the encoding | [`crates/engram-bolt/src/packstream.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/packstream.rs): `Decoder`, `encode_value_for` |
+| what a server says about how it serves | [`crates/engram-bolt/src/serving.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/serving.rs): `ServingHint`, `BUILD_ID` |
+| the client | [`crates/engram-bolt/src/client.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/client.rs): `Client` |
+| tests | [`wire.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/tests/wire.rs), [`hostile.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/tests/hostile.rs), [`an_authenticating_session.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/tests/an_authenticating_session.rs) |

@@ -1,0 +1,72 @@
+# A MERGE between two bound nodes whose relationship has a map is matched from
+# the pair, and records what the general matcher records, under a gate of
+# GraphLayer's (ledger L-2686).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2686-a-merge-with-a-map-takes-any-relationship-of-its-pair"
+gate = "D3"
+what = "a MERGE between two bound nodes takes a relationship of their pair that its map does not match, so it matches where it must create"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if !rel_satisfies(graph, &rel, &rel_pat.props, &r, params)? {
+                continue;
+            }
+            graph.note_node_read(to);
+'''
+new = '''
+            let _ = rel_satisfies(graph, &rel, &rel_pat.props, &r, params)?;
+            graph.note_node_read(to);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_merge_with_a_map_between_bound_nodes_reads_neither_whole"
+fn = "every_map_answers_and_leaves_what_the_general_matcher_does"
+expect = "a MERGE's rows are not the general matcher's"
+
+[[canary]]
+name = "d3-l2686-a-merge-with-a-map-is-left-to-the-general-matcher"
+gate = "D3"
+what = "a MERGE of a relationship with a map between two bound nodes takes the general matcher, which reads both nodes whole at every row"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if rel_pat.length.is_some() || rel_pat.each.is_some() || rel_pat.types.len() != 1 {
+        return Ok(None);
+    }
+    let mapped = rel_pat.props.is_some();
+'''
+new = '''
+    if rel_pat.length.is_some() || rel_pat.each.is_some() || rel_pat.types.len() != 1 || rel_pat.props.is_some() {
+        return Ok(None);
+    }
+    let mapped = rel_pat.props.is_some();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_merge_with_a_map_between_bound_nodes_reads_neither_whole"
+fn = "a_batch_that_finds_its_relationships_reads_no_node_whole"
+expect = "a MERGE with a map was left to the general matcher"
+
+[[canary]]
+name = "d3-l2686-a-merge-with-a-map-does-not-record-its-end"
+gate = "D3"
+what = "a MERGE that finds its relationship by its map does not record its end as read, so its commit stands beside a write of that node that refused it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            graph.note_node_read(to);
+        }
+        if let Some(v) = &rel_pat.var {
+'''
+new = '''
+        }
+        if let Some(v) = &rel_pat.var {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_merge_with_a_map_between_bound_nodes_reads_neither_whole"
+fn = "a_merge_that_found_its_relationship_is_refused_by_what_refused_it"
+expect = "its commit's fate is not the general matcher's"

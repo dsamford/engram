@@ -1,0 +1,28 @@
+# An admission counted past its need by any overshoot, under a gate of the
+# store's (ledger L-2576).
+#
+# Whole blocks are evicted, so nearly every admission past a full shard frees
+# part of a block more than it needs. Counted, every eviction ticks the count
+# of admissions that drained past their need, and a live server's metric
+# says nothing. Only an admission past its need by more than the last block
+# it evicted is counted, and its bytes by the same rule.
+#
+# The last block's size stays read, so the build warns of nothing.
+
+[[canary]]
+name = "d3-every-overshoot-of-an-admission-is-counted"
+gate = "D3"
+what = "an admission is counted past its need by any overshoot, part of its last block included, so nearly every eviction ticks the count and it tells no drain apart"
+file = "crates/engram-store/src/paged.rs"
+old = '''
+            if past > last {
+'''
+new = '''
+            if past > last.min(0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "paged::block_returns_wiring::an_admission_past_its_need_by_part_of_a_block_counts_nothing"
+expect = "an admission past its need by part of a block was counted"

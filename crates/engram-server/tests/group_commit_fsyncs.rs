@@ -13,16 +13,23 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use engram_bolt::client::Client;
 use engram_key::{Namespace, Realm};
 use engram_log::FSYNCS;
 use engram_server::ServerConfig;
+use engram_server::config::SecurityConfig;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
+
+/// Each test's server, stopped as its test ends.
+#[path = "support/served.rs"]
+mod served;
+
+use served::{Served, serve_until_dropped};
 
 fn scratch(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -32,8 +39,9 @@ fn scratch(tag: &str) -> PathBuf {
     p
 }
 
-/// Start a durable server in this process on an ephemeral port.
-fn serve(dir: &std::path::Path, group_commit: bool, workers: usize) -> u16 {
+/// Start a durable server in this process on an ephemeral port, over TLS:
+/// stopped when the test drops it ([`Served`]).
+fn serve(dir: &std::path::Path, group_commit: bool, workers: usize) -> Served {
     serve_with(
         dir,
         ServerConfig {
@@ -44,27 +52,19 @@ fn serve(dir: &std::path::Path, group_commit: bool, workers: usize) -> u16 {
     )
 }
 
-fn serve_with(dir: &std::path::Path, cfg: ServerConfig) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+/// [`serve`] with the configuration `cfg`, given authentication off and the
+/// harness's TLS.
+fn serve_with(dir: &std::path::Path, mut cfg: ServerConfig) -> Served {
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
+    cfg.security = Some(Arc::new(sec));
     let wal = dir.join("engram.wal");
-    std::thread::spawn(move || {
-        let _ = engram_server::run_server_with_config(
-            listener,
-            move || {
-                let s = Store::open_wal(&wal).expect("open wal");
-                (s, Realm(1), Namespace(1))
-            },
-            cfg,
-        );
-    });
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(20));
-        if Client::connect(format!("127.0.0.1:{port}")).is_ok() {
-            return port;
-        }
-    }
-    panic!("in-process server did not come up");
+    serve_until_dropped(
+        move || {
+            let s = Store::open_wal(&wal).expect("open wal");
+            (s, Realm(1), Namespace(1))
+        },
+        cfg,
+    )
 }
 
 /// The measured write: the same attached insert the stress harness issues —
@@ -103,8 +103,8 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 fn a_single_client_pays_exactly_one_fsync_per_statement() {
     let _serial = serial();
     let dir = scratch("single");
-    let port = serve(&dir, true, 1);
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+    let served = serve(&dir, true, 1);
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{}", served.port())).expect("connect");
     c.run("CREATE (:Person {id: 0})").expect("seed");
     write(&mut c, 0); // warm: token minting, index, first-touch costs
 
@@ -122,6 +122,7 @@ fn a_single_client_pays_exactly_one_fsync_per_statement() {
          faster number can hide. More means the batch is not collapsing a statement's \
          several store writes into one sync."
     );
+    drop((c, served));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -146,8 +147,8 @@ fn a_single_client_pays_exactly_one_fsync_per_statement() {
 fn without_group_commit_every_statement_still_pays_its_own_fsync() {
     let _serial = serial();
     let dir = scratch("control");
-    let port = serve(&dir, false, 1);
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+    let served = serve(&dir, false, 1);
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{}", served.port())).expect("connect");
     c.run("CREATE (:Person {id: 0})").expect("seed");
     write(&mut c, 0);
 
@@ -167,6 +168,7 @@ fn without_group_commit_every_statement_still_pays_its_own_fsync() {
          one per statement means a statement was acknowledged without its own sync, \
          which is a durability hole no throughput number may buy"
     );
+    drop((c, served));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -181,7 +183,7 @@ fn the_id_reservation_is_what_removed_the_allocator_fsyncs() {
     const N: u64 = 40;
     let measure = |tag: &str, reservation: usize| -> u64 {
         let dir = scratch(tag);
-        let port = serve_with(
+        let served = serve_with(
             &dir,
             ServerConfig {
                 group_commit: false,
@@ -190,7 +192,7 @@ fn the_id_reservation_is_what_removed_the_allocator_fsyncs() {
                 ..ServerConfig::default()
             },
         );
-        let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+        let mut c = engram_test_tls::connect(format!("127.0.0.1:{}", served.port())).expect("connect");
         c.run("CREATE (:Person {id: 0})").expect("seed");
         // Warm past the first reservation refill so the steady state is what
         // gets measured, not the one statement that mints the range.
@@ -205,6 +207,7 @@ fn the_id_reservation_is_what_removed_the_allocator_fsyncs() {
         eprintln!(
             "[group commit OFF, id_reservation {reservation}] {N} statements cost {cost} fsync(s)"
         );
+        drop((c, served));
         let _ = std::fs::remove_dir_all(&dir);
         cost
     };
@@ -235,7 +238,8 @@ fn the_id_reservation_is_what_removed_the_allocator_fsyncs() {
 /// 1`) and a 1 ms tick with the derived refresh on — and the single-client
 /// invariant above still holds EXACTLY (40 statements, 40 fsyncs: an ask
 /// that split a batch or a tick that synced would show as more), and an
-/// idle server, ticking and refreshing for 300 ms, performs zero.
+/// idle server, ticking and refreshing through ten maintenance passes,
+/// performs zero.
 ///
 /// The six-worker count below sat on its bar after the wiring landed
 /// (159-163 fsyncs for 320 statements against a `< 160` bar) and the
@@ -249,7 +253,7 @@ fn the_id_reservation_is_what_removed_the_allocator_fsyncs() {
 fn the_maintenance_tick_and_refresh_ask_cost_no_fsync() {
     let _serial = serial();
     let dir = scratch("maintenance");
-    let port = serve_with(
+    let served = serve_with(
         &dir,
         ServerConfig {
             group_commit: true,
@@ -260,7 +264,7 @@ fn the_maintenance_tick_and_refresh_ask_cost_no_fsync() {
             ..ServerConfig::default()
         },
     );
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{}", served.port())).expect("connect");
     c.run("CREATE (:Person {id: 0})").expect("seed");
     write(&mut c, 0);
     // A table for the refresh to keep current, so the ticks have work.
@@ -282,50 +286,89 @@ fn the_maintenance_tick_and_refresh_ask_cost_no_fsync() {
         "{N} single-client statements cost {cost} fsyncs with a refresh ask on every batch \
          and a 1 ms tick — the maintenance wiring is adding or splitting fsyncs"
     );
-    // Idle: the ticks keep coming (the pass counter proves it) and sync nothing.
-    let runs_before = engram_server::counters::MAINTENANCE_REFRESH_RUNS.load(Ordering::Relaxed);
+    // Idle: the ticks keep coming (this server's own pass count proves it)
+    // and sync nothing. Ten passes, however long a loaded runner takes to
+    // give them: a window of 300 ms saw nine on one (ledger L-1813).
+    let runs_before = served.host.maintenance_passes();
     let before = fsyncs();
-    std::thread::sleep(Duration::from_millis(300));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while served.host.maintenance_passes() - runs_before < 10 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let idle = fsyncs() - before;
-    let runs =
-        engram_server::counters::MAINTENANCE_REFRESH_RUNS.load(Ordering::Relaxed) - runs_before;
+    let runs = served.host.maintenance_passes() - runs_before;
     eprintln!("[idle, 1 ms tick] {runs} maintenance pass(es), {idle} fsync(s)");
-    assert!(runs >= 10, "the maintenance thread barely ticked: {runs}");
+    assert!(runs >= 10, "the maintenance thread barely ticked: {runs} pass(es) in a minute");
     assert_eq!(
         idle, 0,
         "an idle server's maintenance ticks performed {idle} fsync(s)"
     );
+    drop((c, served));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// MANY clients, group commit on: N concurrent statements cost FEWER than N
-/// fsyncs, and more than zero.
-///
-/// This is the mechanism itself. Eight clients each issue 40 statements; with
-/// per-statement fsync that is at least 320 syncs. Batched, the fsync of one
-/// batch is the window in which the other clients' next statements queue, so
-/// the count falls well below 320 — and the crash tests have already shown
-/// that nothing in those batches was acknowledged early.
+/// A test's server stops when its test ends. The counters every test here
+/// reads are the process's, and a server left running counted what it went
+/// on doing into each later test's window: this one ticks every millisecond,
+/// and once its test is done no maintenance pass is counted (ledger L-1730,
+/// the class L-1624 found).
 #[test]
-fn concurrent_clients_share_fsyncs() {
+fn a_tests_server_counts_nothing_once_its_test_has_ended() {
     let _serial = serial();
-    let dir = scratch("shared");
-    let port = serve(&dir, true, 1);
+    let dir = scratch("ended");
     {
-        let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+        let served = serve_with(
+            &dir,
+            ServerConfig {
+                group_commit: true,
+                workers: 1,
+                derived_refresh: true,
+                refresh_after_writes: 1,
+                maintenance_tick: Duration::from_millis(1),
+                ..ServerConfig::default()
+            },
+        );
+        let mut c = engram_test_tls::connect(format!("127.0.0.1:{}", served.port())).expect("connect");
         c.run("CREATE (:Person {id: 0})").expect("seed");
         write(&mut c, 0);
     }
+    let runs = engram_server::counters::MAINTENANCE_REFRESH_RUNS.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(300));
+    let after = engram_server::counters::MAINTENANCE_REFRESH_RUNS.load(Ordering::Relaxed) - runs;
+    assert_eq!(after, 0, "{after} maintenance pass(es) were counted after the test whose server made them had ended");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
+/// How long [`concurrent_clients_share_fsyncs`] and
+/// [`six_workers_share_one_fsync_across_workers`] hold each group-commit
+/// sync back: far longer than the worker takes over a statement, about
+/// 0.6 ms in a debug build on the build machine (ledger L-1771), so the other
+/// clients' statements are served, and their hand-offs queue, while a sync
+/// runs, whatever the host's own fsync costs.
+const SLOWER_THAN_THE_WORKER: Duration = Duration::from_millis(10);
+
+/// Eight clients, forty statements each, on a server of `workers` workers
+/// with group commit on, each of its syncs held back by `delay`: what the
+/// statements cost in fsyncs, and how many statements there were.
+fn eight_clients(tag: &str, workers: usize, delay: Duration, first_id: u64) -> (u64, u64) {
     const CLIENTS: u64 = 8;
     const PER: u64 = 40;
+    let dir = scratch(tag);
+    let served = serve(&dir, true, workers);
+    served.host.control().delay_group_commit_syncs(delay);
+    let port = served.port();
+    {
+        let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.run("CREATE (:Person {id: 0})").expect("seed");
+        write(&mut c, 0);
+    }
     let before = fsyncs();
     let handles: Vec<_> = (0..CLIENTS)
         .map(|cid| {
             std::thread::spawn(move || {
-                let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+                let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
                 for i in 0..PER {
-                    write(&mut c, 1_000 + cid * PER + i);
+                    write(&mut c, first_id + cid * PER + i);
                 }
             })
         })
@@ -334,66 +377,126 @@ fn concurrent_clients_share_fsyncs() {
         h.join().expect("writer");
     }
     let cost = fsyncs() - before;
-    let statements = CLIENTS * PER;
+    drop(served);
+    let _ = std::fs::remove_dir_all(&dir);
+    (cost, CLIENTS * PER)
+}
+
+/// MANY clients, group commit on, the disk slower than the worker: N
+/// concurrent statements cost well under N fsyncs, and more than zero.
+///
+/// This is the mechanism itself. The flusher takes every hand-off that
+/// queued while it synced into its next sync, and that sync covers every
+/// record appended before it. So the clients share a sync where their
+/// statements are served while one runs: where a sync takes longer than the
+/// worker takes over a statement. Eight clients each issue 40 statements on
+/// one worker, and each sync is held back by [`SLOWER_THAN_THE_WORKER`], so
+/// while one runs the worker serves the other clients' statements: at least
+/// two statements a fsync, which no host's own fsync changes. A flusher that
+/// synced each hand-off alone pays about one a statement here (ledger
+/// L-1771's failing first). The crash tests have already shown that nothing
+/// in those batches was acknowledged early.
+///
+/// The disk is made the slower side because a host's own may not be: on
+/// the build machine's ext4 volume a fsync is quicker than a debug build's
+/// statement, nothing queued during one, and one worker's eight clients
+/// cost 305 to 320 fsyncs for 320 statements, 320 on most runs (ledger
+/// L-1771), one a statement as the design gives there. What a host's own disk costs is
+/// [`concurrent_clients_on_the_hosts_own_disk_pay_at_most_one_fsync_a_statement`]'s.
+#[test]
+fn concurrent_clients_share_fsyncs() {
+    let _serial = serial();
+    let (cost, statements) = eight_clients("shared", 1, SLOWER_THAN_THE_WORKER, 1_000);
     eprintln!(
-        "[{CLIENTS} clients, group commit ON] {statements} statements cost {cost} fsync(s) — \
-         {:.1} statements per fsync",
+        "[8 clients, 1 worker, each sync held back {SLOWER_THAN_THE_WORKER:?}] {statements} statements cost \
+         {cost} fsync(s) — {:.1} statements per fsync",
         statements as f64 / cost.max(1) as f64
     );
+    assert!(cost > 0, "{statements} durable statements cost NO fsync at all");
     assert!(
-        cost > 0,
-        "{statements} durable statements cost NO fsync at all"
+        cost * 2 < statements,
+        "{statements} concurrent statements on one worker, each sync held back \
+         {SLOWER_THAN_THE_WORKER:?}, cost {cost} fsyncs — fewer than two statements a fsync. While a \
+         sync runs the worker serves the other clients' statements, so their hand-offs queue for the \
+         next: either the flusher is not taking every hand-off that queued into one sync, or the \
+         clients were never concurrent."
     );
-    assert!(
-        cost < statements,
-        "{statements} concurrent statements cost {cost} fsyncs — nothing was batched. \
-         Either the clients were never concurrent (check they overlap) or the engine \
-         loop is not draining its inbox before syncing."
-    );
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same eight clients on the host's own disk, at one worker and at
+/// forty, the release candidate's setting: never more than one fsync a
+/// statement, and more than zero.
+///
+/// How many statements share a fsync here is the host's, and the host's at
+/// the time: whether its fsync takes longer than a worker's statement. On
+/// the build machine's ext4 volume one worker's eight clients have cost 305 to 320
+/// fsyncs for 320 statements, and forty workers have shared 3.44 to 7.80
+/// statements a fsync (ledger L-1771, and the 0.3.0 close gate's five runs);
+/// on this tree's Windows host one worker's eight to sixteen clients have
+/// shared from 1.04 to 7.9 statements a fsync (L-1020, L-1909), as busy as
+/// its disk was. So this
+/// holds each to what holds on any host, a statement's several writes
+/// collapsed into at most one sync, and prints both figures, which a host's
+/// run records.
+#[test]
+fn concurrent_clients_on_the_hosts_own_disk_pay_at_most_one_fsync_a_statement() {
+    let _serial = serial();
+    for (workers, first_id) in [(1, 20_000), (40, 30_000)] {
+        let (cost, statements) = eight_clients(&format!("own-disk-{workers}"), workers, Duration::ZERO, first_id);
+        eprintln!(
+            "[8 clients, {workers} worker(s), the host's own disk] {statements} statements cost {cost} \
+             fsync(s) — {:.2} statements per fsync",
+            statements as f64 / cost.max(1) as f64
+        );
+        assert!(cost > 0, "{statements} durable statements on {workers} worker(s) cost NO fsync at all");
+        assert!(
+            cost <= statements,
+            "{statements} statements on {workers} worker(s) cost {cost} fsyncs — more than one a \
+             statement, so the batch is not collapsing a statement's several store writes into one sync"
+        );
+    }
 }
 
 /// SIX WORKERS, sixteen clients: the fsyncs are shared ACROSS workers, not
 /// merely within one.
 ///
-/// Each worker runs its own batch loop, so with six of them the question is
-/// whether six batch fsyncs happen in a row (the convoy that measured 326
-/// write ops/s at `--workers 6`) or whether one worker's fsync covers the
-/// others' flushed records. The protocol in `Store::sync_pending` says the
-/// latter; this counts it. Per-batch fsync would cost close to one per
-/// statement; shared, well under.
+/// Every worker hands its batch's replies to the server's one flusher, and
+/// the flusher takes every hand-off that queued while it synced into its
+/// next sync, whose flush covers every record appended before it, whichever
+/// worker appended it (`Store::sync_pending`). So one sync covers what all
+/// six workers served while the one before it ran. With each sync held
+/// back, the sixteen clients fall into two groups synced in turn, about
+/// eight statements a sync. A flusher of each worker's own syncs about what
+/// one worker served, sixteen clients over six workers, and a sync of each
+/// hand-off alone one statement.
 ///
-/// Why sixteen clients and not eight. The protocol pipelines: the syncer's
-/// fsync is the window in which the other workers' statements append, and
-/// the NEXT syncer's flush covers all of them — so each fsync covers what
-/// landed during the previous one, and that is bounded by how many clients
-/// have a statement in flight against how long the disk takes. With eight
-/// clients this host lands almost exactly two per fsync, ON the bar:
-/// 156-166 fsyncs for 320 statements across a dozen runs — the same with the
-/// maintenance wiring config-gated out (158-166), with every client on its
-/// own endpoint so nothing conflicts or escalates (149-159), and with
-/// escalation off (153-164). Not a regression, a coincidence of the bar with
-/// the host's fsync latency. Sixteen clients land 2.7-3.0 per fsync here
-/// (211-235 for 640), which separates "shared" from "each worker pays its
-/// own" (1.0) by a margin the bar can hold; the bar itself is unchanged.
+/// Each sync is held back by [`SLOWER_THAN_THE_WORKER`], as in
+/// [`concurrent_clients_share_fsyncs`], so the other clients' statements are
+/// served, and their hand-offs queue, while a sync runs, whatever the host's
+/// own fsync costs. On the host's own disk how many statements share a sync
+/// is the host's, and on the build machine it sat close to two (ledger L-2505);
+/// what the host's own disk costs is
+/// [`concurrent_clients_on_the_hosts_own_disk_pay_at_most_one_fsync_a_statement`]'s.
 ///
-/// Provenance of the change from eight clients, stated so it is not read as
-/// a regression hidden by a bigger workload: the pre-wiring eight-client
-/// number this test once cleared was NEVER reproduced on this tree — there
-/// is no git history here to recover the binary it was measured against.
-/// What was measured is the A/B on THIS tree: with the maintenance wiring
-/// config-gated off, eight clients cost the same 147-162 fsyncs per 320
-/// statements as with it on. The shape change is therefore about the host's
-/// fsync latency against a client's round trip (how many statements can
-/// land during one fsync), not about the wiring; sixteen clients are the
-/// workload that makes the bar say what it means on this host.
+/// Held back so, 640 statements on the build machine cost 78 to 86 fsyncs over
+/// 20 runs, 7.4 to 8.2 statements a sync, and 81 to 88 over 20 runs beside
+/// seven busy threads that filled its CPU quota; with a flusher of each
+/// worker's own they cost 236 to 280 (2.3 to 2.7 a sync), and with each
+/// hand-off synced alone 627 to 632 (ledger L-2505).
+///
+/// Three bars: more than zero fsyncs, since none would be the durability
+/// hole; more than two statements a fsync; and more statements a fsync than
+/// there are workers, which no sync of one worker's batches reaches.
 #[test]
 fn six_workers_share_one_fsync_across_workers() {
     let _serial = serial();
+    const WORKERS: u64 = 6;
     let dir = scratch("six-workers");
-    let port = serve(&dir, true, 6);
+    let served = serve(&dir, true, WORKERS as usize);
+    served.host.control().delay_group_commit_syncs(SLOWER_THAN_THE_WORKER);
+    let port = served.port();
     {
-        let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+        let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
         c.run("CREATE (:Person {id: 0})").expect("seed");
         write(&mut c, 0);
     }
@@ -404,7 +507,7 @@ fn six_workers_share_one_fsync_across_workers() {
     let handles: Vec<_> = (0..CLIENTS)
         .map(|cid| {
             std::thread::spawn(move || {
-                let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+                let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
                 for i in 0..PER {
                     write(&mut c, 5_000 + cid * PER + i);
                 }
@@ -417,8 +520,8 @@ fn six_workers_share_one_fsync_across_workers() {
     let cost = fsyncs() - before;
     let statements = CLIENTS * PER;
     eprintln!(
-        "[6 workers, {CLIENTS} clients, group commit ON] {statements} statements cost {cost} \
-         fsync(s) — {:.1} statements per fsync",
+        "[{WORKERS} workers, {CLIENTS} clients, group commit ON, each sync held back \
+         {SLOWER_THAN_THE_WORKER:?}] {statements} statements cost {cost} fsync(s) — {:.1} statements per fsync",
         statements as f64 / cost.max(1) as f64
     );
     assert!(
@@ -430,9 +533,20 @@ fn six_workers_share_one_fsync_across_workers() {
     // shares occasionally is one whose convoy has merely moved.
     assert!(
         cost * 2 < statements,
-        "{statements} statements over 6 workers cost {cost} fsyncs — fewer than two \
+        "{statements} statements over {WORKERS} workers cost {cost} fsyncs — fewer than two \
          statements per fsync means workers are NOT sharing fsyncs across the group \
          mutex; each is paying its own, which is the convoy this exists to remove"
     );
+    // Across workers: a sync of one worker's batches covers about CLIENTS /
+    // WORKERS statements, under three, so more than WORKERS a sync is the
+    // others' records covered too.
+    assert!(
+        cost * WORKERS < statements,
+        "{statements} statements over {WORKERS} workers, each sync held back \
+         {SLOWER_THAN_THE_WORKER:?}, cost {cost} fsyncs — no more statements a fsync than there \
+         are workers, so a sync is not covering the other workers' records: a flusher of each \
+         worker's own, or a hand-off synced alone"
+    );
+    drop(served);
     let _ = std::fs::remove_dir_all(&dir);
 }

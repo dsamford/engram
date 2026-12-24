@@ -1,0 +1,125 @@
+# V6, under gate G4: a span read opens only the values it returns (security
+# plan P8, remediation plan V6).
+#
+# A paged segment's blocks hold their values sealed, and a span read merges
+# them as ciphertext: a value is opened when the merge hands its row to the
+# visitor. A read that opened what it materialises would pay an AEAD open for
+# every row of the span however early it stopped, and each row of an older
+# segment that a newer source shadows. Each window's tail rows are copied out,
+# at most 65,536 of them, and the merge holds no latch, so those opens cost
+# the reader's own time; with the copy-out turned off each window holds every
+# shard's read latch for its merge, so each of those opens lengthens the wait
+# of every writer, of every tenant, on the store; and the long spans, of many
+# windows, are where opening every row costs most.
+#
+# The tests, in
+# crates/engram-store/tests/an_early_stopping_span_read_opens_no_value_it_does_not_return.rs,
+# stop a span read after ten rows of three paged segments and a live tail
+# (320 rows), and a walk of one paged segment after ten of its 300, and count
+# the values opened. Unchanged they opened 9 (the tenth row was the tail's,
+# held in the clear) and 10.
+#
+# The first change opens each row of every paged segment's range as the
+# merge materialises it, before any visitor sees it. The second keeps the
+# one-segment walk going after its visitor stops, as it once did, and opens
+# each row it passes.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g4-a-span-merge-opens-what-it-materialises"
+gate = "G4"
+what = "a span read opens every row of each paged segment's range as it materialises it for the merge, so a read that stops after ten rows pays an AEAD open for every row of the span, and for each row of an older segment that a newer source shadows"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                let paged_owned: Vec<Option<segment::OwnedRange>> = segs
+                    .iter()
+                    .map(|s| s.paged_range_owned_at(&window_lo, w_hi, scan, ts))
+                    .collect();
+'''
+new = '''
+                let paged_owned: Vec<Option<segment::OwnedRange>> = segs
+                    .iter()
+                    .map(|s| s.paged_range_owned_at(&window_lo, w_hi, scan, ts))
+                    .collect();
+                for (k, v) in paged_owned.iter().flatten().flatten() {
+                    if let Some(v) = v {
+                        let _ = v.readable_in(&mut opener, k.as_slice());
+                    }
+                }
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "an_early_stopping_span_read_opens_no_value_it_does_not_return"
+fn = "an_early_stopping_span_read_opens_no_value_it_does_not_return"
+expect = "it opened values it never returned"
+
+[[canary]]
+name = "g4-a-stopped-walk-of-one-segment-opens-on"
+gate = "G4"
+what = "a walk of one paged segment goes on after its visitor stops the read, opening every row it passes, so a read that wanted ten rows pays an AEAD open for each row of the span"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                let mut visited = 0u64;
+                // A walk that reads no value asks only whether each row is live,
+                // where the file's keyed check covers its values.
+                let covered = sealed.segments[0].is_keyed();
+                let complete = sealed.segments[0].range_for_each_until(
+                    &lo,
+                    hi.as_deref(),
+                    scan,
+                    |k: &[u8], versions: Chain<'_>| {
+                        if let Some(v) = versions.newest_at(ts) {
+                            if !values {
+                                if v.live_in(&mut opener, k, covered) {
+                                    visited += 1;
+                                    return f(&k[strip..], None);
+                                }
+                                return true;
+                            }
+                            if let Some(bytes) = v.readable_in(&mut opener, k) {
+                                visited += 1;
+                                return f(&k[strip..], Some(&bytes[..]));
+                            }
+                        }
+                        true
+                    },
+                );
+'''
+new = '''
+                let mut visited = 0u64;
+                let mut stopped = false;
+                // A walk that reads no value asks only whether each row is live,
+                // where the file's keyed check covers its values.
+                let covered = sealed.segments[0].is_keyed();
+                let complete = sealed.segments[0].range_for_each_until(
+                    &lo,
+                    hi.as_deref(),
+                    scan,
+                    |k: &[u8], versions: Chain<'_>| {
+                        if let Some(v) = versions.newest_at(ts) {
+                            if !values {
+                                if v.live_in(&mut opener, k, covered) {
+                                    visited += 1;
+                                    return f(&k[strip..], None);
+                                }
+                                return true;
+                            }
+                            if let Some(bytes) = v.readable_in(&mut opener, k) {
+                                if !stopped {
+                                    visited += 1;
+                                    stopped = !f(&k[strip..], Some(&bytes[..]));
+                                }
+                            }
+                        }
+                        true
+                    },
+                );
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "an_early_stopping_span_read_opens_no_value_it_does_not_return"
+fn = "an_early_stopping_walk_of_one_paged_segment_opens_no_value_it_does_not_return"
+expect = "a walk of one segment stopped after 10 rows of 300 opened 300 values"

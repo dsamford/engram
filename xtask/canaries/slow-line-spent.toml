@@ -1,0 +1,76 @@
+# What a slow statement built or waited for is on its line (ledger L-2710),
+# under a gate of ServerSeam's.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2710-a-slow-line-does-not-say-what-was-built"
+gate = "D3"
+what = "a slow statement's line gives its time as execute alone, so an index it built or waited for is found only by reading the code"
+file = "crates/engram-server/src/statement_times.rs"
+old = '''
+        if us >= 1_000 {
+'''
+new = '''
+        if us >= 1_000 && us == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_slow_statement_is_named_by_its_phases_and_never_its_literals"
+fn = "a_slow_statements_line_says_what_it_built_or_waited_for"
+expect = "does not say what it built"
+
+[[canary]]
+name = "d3-l2710-a-wait-for-a-turn-to-gather-is-named-a-gather"
+gate = "D3"
+what = "what a statement waited for its turn to gather is told as time it gathered, and a queue is taken for a slow reading"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        let waited = crate::spent::spending(crate::SpentOn::GatherTurn);
+'''
+new = '''
+        let waited = crate::spent::spending(crate::SpentOn::Columns);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_wait_for_a_turn_to_gather_is_told"
+fn = "what_a_statement_waited_for_its_turn_is_told"
+expect = "the wait for a turn was not told as one"
+
+[[canary]]
+name = "d3-l2710-a-turn-that-never-came-is-told-as-one-that-did"
+gate = "D3"
+what = "a statement stopped as it waited for its turn to gather is told as one that had it"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        if matches!(asked, crate::gather_gate::Asked::Stopped) {
+'''
+new = '''
+        if matches!(asked, crate::gather_gate::Asked::Stopped) && peak == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_wait_for_a_turn_to_gather_is_told"
+fn = "a_turn_that_never_came_is_told_as_that"
+expect = "a turn that never came was not told as that"
+
+[[canary]]
+name = "d3-l2710-nobody-is-told-to-wait-for-a-turn"
+gate = "D3"
+what = "the gauge of the statements that wait for their turn to gather stands at none while they wait"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+        crate::counters::GATHERS_WAITING.fetch_add(1, Ordering::Relaxed);
+'''
+new = '''
+        crate::counters::GATHERS_WAITING.fetch_add(0, Ordering::Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_wait_for_a_turn_to_gather_is_told"
+fn = "what_a_statement_waited_for_its_turn_is_told"
+expect = "the gauge told of nobody that waits"

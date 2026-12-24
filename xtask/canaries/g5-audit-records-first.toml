@@ -1,0 +1,135 @@
+# Gates G5 and G6: the audit trail answers its records before it writes its
+# own files, and never puts a minted name off (ledger L-2552). A record a
+# reply waits on is durable before the reply, and the trail's thread answers
+# each pass's records first. The identities a pass minted are appended to
+# the subject table straight after its answers, whatever waits. Its own
+# files — the export targets and their cursors, the rest of the subject
+# table and its parties files, the rotation — come after, one step at a
+# time: before each step, and between the parties files, a record waiting
+# is served first, for at most five seconds, the parties files' own
+# interval; past it the files go on one step a pass. A rotation waits for
+# no record past one rotation interval late. Written one step after another
+# whatever waited, the files' fsyncs held every record offered meanwhile,
+# and a session that sent its next audited statement as its reply came
+# waited on them each time; a name left to the subject table's step went
+# with a crash before it, its records naming nobody for good; and a
+# rotation put off for good let the chain grow past its retention without
+# bound.
+#
+# The first change turns the bound's comparison around: the files are past
+# their bound from the first record that waits, so the record waits for one
+# more step every time, and the records-first test, holding the files in
+# their export and offering a record, finds the subject table's step begun
+# before the record is answered. The second takes the files' look away: they
+# go on one step after another whatever waits, and a LOGON offered as three
+# slow steps begin waits for all three, past the two-second hold, and is
+# closed. The third puts the files off for five minutes: under a load that
+# never stops no parties file is written within the bound's seconds. The
+# fourth leaves a pass's minted names to the subject table's step: a crash
+# before it, and one straight after a login's answer under load, lose the
+# identity's name. The fifth takes the rotation's ceiling away: under a load
+# that never stops, no rotation is made.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g5-the-trails-files-are-past-their-bound-from-the-first-record-that-waits"
+gate = "G5"
+what = "the audit thread takes every record that waits as one past the files' bound, so it writes one more step of its own files before serving it, every time"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+                    overdue = crate::mono_ms().saturating_sub(since) >= FILES_PUT_OFF_AT_MOST_MS;
+'''
+new = '''
+                    overdue = crate::mono_ms().saturating_sub(since) < FILES_PUT_OFF_AT_MOST_MS;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_record_offered_while_the_trails_files_are_written_waits_for_no_step_after_the_one_in_hand"
+expect = "waited for the files' next step"
+
+[[canary]]
+name = "g5-the-trails-files-never-look-for-a-waiting-record"
+gate = "G5"
+what = "the audit thread writes its export, its subject table and its rotation one step after another whatever waits, so a record offered as slow file steps begin waits for all of them, past the hold"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+            if !stopping && pending.is_none() {
+'''
+new = '''
+            if stopping && pending.is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_record_offered_while_the_trails_files_are_written_waits_for_no_step_after_the_one_in_hand"
+expect = "waited for the files' next step"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_stalled_audit_trail_withholds_each_late_logon_and_names_its_step"
+fn = "slow_file_steps_with_a_logon_waiting_close_no_connection"
+expect = "was not answered in time"
+
+[[canary]]
+name = "g5-the-trails-files-are-put-off-for-minutes"
+gate = "G5"
+what = "the audit thread puts its own files off for five minutes while records wait, so under a load that never stops no parties file is written, and the names of the sources it mints wait on the disk for minutes"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+pub const FILES_PUT_OFF_AT_MOST_MS: u64 = PARTIES_WRITTEN_EVERY_MS;
+'''
+new = '''
+pub const FILES_PUT_OFF_AT_MOST_MS: u64 = 300_000;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::under_a_load_that_never_stops_the_parties_files_are_written_within_their_bound"
+expect = "parties files were written in"
+
+[[canary]]
+name = "g6-a-passs-minted-names-wait-for-the-subject-tables-step"
+gate = "G6"
+what = "a pass's minted identities are left to the subject table's step, which waits behind records, so a crash before it leaves their records verifiable and naming nobody, for good"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+            match table.write_minted(log.subjects_mut(), cipher.as_ref()) {
+'''
+new = '''
+            match Ok::<usize, String>(0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_crash_between_an_answer_and_the_subject_table_keeps_the_names_its_pass_minted"
+expect = "lost the name of the identity its record minted"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::under_load_a_name_its_pass_minted_is_on_the_disk_before_the_next_pass_syncs"
+expect = "lost the name of the identity it minted"
+
+[[canary]]
+name = "g6-a-rotation-is-put-off-for-good-while-records-wait"
+gate = "G6"
+what = "the audit thread puts a rotation off for as long as records wait, so a client that keeps audited records coming holds the chain past its retention, its disk and the next rotation's rewrite growing without bound"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+pub const ROTATION_LATE_AT_MOST_INTERVALS: u64 = 1;
+'''
+new = '''
+pub const ROTATION_LATE_AT_MOST_INTERVALS: u64 = 1_000_000;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::under_a_load_that_never_stops_a_rotation_is_made_at_most_an_interval_late"
+expect = "the rotation was put off for good"

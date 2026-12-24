@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
-//! Fix 73: three levers on the production CommunityPost listing
-//! (`MATCH (p:CommunityPost) OPTIONAL MATCH (p)-[r:RELEVANT_TO]->(:User
+//! Fix 73: three levers on the production Sapling listing
+//! (`MATCH (p:Sapling) OPTIONAL MATCH (p)-[r:HUDDLES_WITH]->(:User
 //! {userId: $u}) WITH p, r IS NOT NULL AS relevant RETURN properties(p) AS
 //! p, relevant ORDER BY relevant DESC, p.createdAt DESC LIMIT 8` — 176 ms
 //! against Neo4j's 55 on the mirror; locally 4,000 posts decoded in FULL,
@@ -122,10 +122,10 @@ fn corpus() -> Graph {
                 (pi * 7) % 60
             )),
         );
-        let p = g.create_node(&["CommunityPost".into()], &pm).expect("post");
+        let p = g.create_node(&["Sapling".into()], &pm).expect("post");
         for k in 0..3 {
             let u = users[((pi * 3 + k) % 50) as usize];
-            g.create_rel(p, "RELEVANT_TO", u, &BTreeMap::new())
+            g.create_rel(p, "HUDDLES_WITH", u, &BTreeMap::new())
                 .expect("rel");
         }
         if pi % 40 == 0 {
@@ -134,14 +134,14 @@ fn corpus() -> Graph {
                 "since".into(),
                 s(&format!("2026-08-{:02}", 1 + (pi / 40) % 28)),
             );
-            g.create_rel(p, "RELEVANT_TO", users[7], &rm).expect("rel");
+            g.create_rel(p, "HUDDLES_WITH", users[7], &rm).expect("rel");
         }
     }
     g
 }
 
-const ORIG: &str = "MATCH (p:CommunityPost) \
-    OPTIONAL MATCH (p)-[r:RELEVANT_TO]->(:User {userId: $userId}) \
+const ORIG: &str = "MATCH (p:Sapling) \
+    OPTIONAL MATCH (p)-[r:HUDDLES_WITH]->(:User {userId: $userId}) \
     WITH p, r IS NOT NULL AS relevant \
     RETURN properties(p) AS p, relevant ORDER BY relevant DESC, p.createdAt DESC LIMIT toInteger($limit)";
 
@@ -206,8 +206,8 @@ fn a_the_listing_resolves_its_end_once_and_binds_lean() {
 #[test]
 fn b_a_read_relationship_or_end_keeps_the_record() {
     let g = corpus();
-    let src = "MATCH (p:CommunityPost) \
-        OPTIONAL MATCH (p)-[r:RELEVANT_TO]->(:User {userId: $userId}) \
+    let src = "MATCH (p:Sapling) \
+        OPTIONAL MATCH (p)-[r:HUDDLES_WITH]->(:User {userId: $userId}) \
         WITH p, r IS NOT NULL AS relevant, r.since AS since \
         RETURN p.id AS id, relevant, since ORDER BY relevant DESC, since ASC, id ASC LIMIT toInteger($limit)";
     let want = controls(&g, src, "u7");
@@ -228,8 +228,8 @@ fn b_a_read_relationship_or_end_keeps_the_record() {
         "the top rows carry `since`: {got:?}"
     );
 
-    let src = "MATCH (p:CommunityPost) \
-        OPTIONAL MATCH (p)-[r:RELEVANT_TO]->(u:User {userId: $userId}) \
+    let src = "MATCH (p:Sapling) \
+        OPTIONAL MATCH (p)-[r:HUDDLES_WITH]->(u:User {userId: $userId}) \
         WITH p, r IS NOT NULL AS relevant, u.name AS who \
         RETURN p.id AS id, relevant, who ORDER BY relevant DESC, id ASC LIMIT toInteger($limit)";
     let want = controls(&g, src, "u7");
@@ -262,25 +262,25 @@ fn c_shapes_outside_the_class_decline_and_agree() {
     for (src, lean_expected) in [
         // An integer value: the index probe and `=` disagree on 7 vs 7.0.
         (
-            "MATCH (p:CommunityPost) OPTIONAL MATCH (p)-[r:RELEVANT_TO]->(:User {rank: $rank}) \
+            "MATCH (p:Sapling) OPTIONAL MATCH (p)-[r:HUDDLES_WITH]->(:User {rank: $rank}) \
           WITH p, r IS NOT NULL AS relevant RETURN p.id AS id, relevant ORDER BY relevant DESC, id ASC LIMIT toInteger($limit)",
             12_100,
         ),
         // A correlated map: the value differs per row.
         (
-            "MATCH (p:CommunityPost) OPTIONAL MATCH (p)-[r:RELEVANT_TO]->(:User {userId: p.author}) \
+            "MATCH (p:Sapling) OPTIONAL MATCH (p)-[r:HUDDLES_WITH]->(:User {userId: p.author}) \
           WITH p, r IS NOT NULL AS relevant RETURN p.id AS id, relevant ORDER BY relevant DESC, id ASC LIMIT toInteger($limit)",
             12_100,
         ),
         // Two keys.
         (
-            "MATCH (p:CommunityPost) OPTIONAL MATCH (p)-[r:RELEVANT_TO]->(:User {userId: $userId, rank: $rank}) \
+            "MATCH (p:Sapling) OPTIONAL MATCH (p)-[r:HUDDLES_WITH]->(:User {userId: $userId, rank: $rank}) \
           WITH p, r IS NOT NULL AS relevant RETURN p.id AS id, relevant ORDER BY relevant DESC, id ASC LIMIT toInteger($limit)",
             12_100,
         ),
         // An undeclared key.
         (
-            "MATCH (p:CommunityPost) OPTIONAL MATCH (p)-[r:RELEVANT_TO]->(:User {name: 'User 7'}) \
+            "MATCH (p:Sapling) OPTIONAL MATCH (p)-[r:HUDDLES_WITH]->(:User {name: 'User 7'}) \
           WITH p, r IS NOT NULL AS relevant RETURN p.id AS id, relevant ORDER BY relevant DESC, id ASC LIMIT toInteger($limit)",
             12_100,
         ),
@@ -303,7 +303,7 @@ fn c_shapes_outside_the_class_decline_and_agree() {
     // delivers them), each entry knows its side, and it binds lean like a
     // directed hop's. The end set (a property of the peer, not of the
     // direction) applies either way.
-    let src = "MATCH (p:CommunityPost) OPTIONAL MATCH (p)-[r:RELEVANT_TO]-(:User {userId: $userId}) \
+    let src = "MATCH (p:Sapling) OPTIONAL MATCH (p)-[r:HUDDLES_WITH]-(:User {userId: $userId}) \
         WITH p, r IS NOT NULL AS relevant RETURN p.id AS id, relevant ORDER BY relevant DESC, id ASC LIMIT toInteger($limit)";
     let want = controls(&g, src, "u7");
     let (got, c) = traced(&g, src, "u7");
@@ -320,8 +320,8 @@ fn c_shapes_outside_the_class_decline_and_agree() {
 #[test]
 fn e_a_relationship_property_read_by_the_top_k_is_not_deferred() {
     let g = corpus();
-    let src = "MATCH (p:CommunityPost) \
-        OPTIONAL MATCH (p)-[r:RELEVANT_TO]->(:User {userId: $userId}) \
+    let src = "MATCH (p:Sapling) \
+        OPTIONAL MATCH (p)-[r:HUDDLES_WITH]->(:User {userId: $userId}) \
         RETURN p.id AS id, r.since AS since ORDER BY since ASC, id ASC LIMIT toInteger($limit)";
     let want = controls(&g, src, "u7");
     let (got, c) = traced(&g, src, "u7");
@@ -346,8 +346,8 @@ fn e_a_relationship_property_read_by_the_top_k_is_not_deferred() {
 #[test]
 fn d_the_exists_and_count_spellings_agree() {
     let g = corpus();
-    let src = "MATCH (p:CommunityPost) \
-        WITH p, EXISTS { (p)-[:RELEVANT_TO]->(:User {userId: $userId}) } AS relevant \
+    let src = "MATCH (p:Sapling) \
+        WITH p, EXISTS { (p)-[:HUDDLES_WITH]->(:User {userId: $userId}) } AS relevant \
         RETURN properties(p) AS p, relevant ORDER BY relevant DESC, p.createdAt DESC LIMIT toInteger($limit)";
     let want = controls(&g, src, "u7");
     let (got, c) = traced(&g, src, "u7");
@@ -359,8 +359,8 @@ fn d_the_exists_and_count_spellings_agree() {
     let (orig, _) = traced(&g, ORIG, "u7");
     assert_eq!(got, orig);
 
-    let src = "MATCH (p:CommunityPost) \
-        OPTIONAL MATCH (p)-[r:RELEVANT_TO]->(:User {userId: $userId}) \
+    let src = "MATCH (p:Sapling) \
+        OPTIONAL MATCH (p)-[r:HUDDLES_WITH]->(:User {userId: $userId}) \
         WITH p, count(r) AS n \
         RETURN p.id AS id, n ORDER BY n DESC, id ASC LIMIT toInteger($limit)";
     let want = controls(&g, src, "u7");

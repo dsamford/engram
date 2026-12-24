@@ -1,150 +1,112 @@
 # Seams not yet on the serving path
 
-Four crates are compiled, tested and simulated, and **nothing on the Bolt
-serving path calls them**:
+Three crates are built, tested and simulated, and **no server or library calls them**. This page says what they are, so
+that nobody takes their presence for a feature.
 
-| crate | what it is |
-|---|---|
-| `engram-crypto` | per-tenant keys, AEAD sealing, a redaction type |
-| `engram-objstore` | the object-storage seam |
-| `engram-blob` | large-media referencing |
-| `engram-exec` | the bitmap operator seam |
+| Crate | What it is | What Engram does not have |
+|---|---|---|
+| `engram-objstore` | An interface to object storage | Storing segments in S3 or a similar service |
+| `engram-blob` | Large media stored by reference | Handling of large files |
+| `engram-exec` | Operators on bitmaps of rows | Bitmap operators in query execution |
 
-Verified rather than assumed: `engram_crypto::`, `engram_objstore::`,
-`engram_blob::` and `engram_exec::` appear **nowhere** in `engram-graph`,
-`engram-server` or `engram-bolt`. What does reference them is `engram-sim`,
-their own tests, and each other: `engram-blob` and `engram-objstore` both seal
-through `engram-crypto`, which is the design described below.
+`engram-graph`, `engram-server`, `engram-bolt` and `engram` contain no use of them. Only the simulation, the fuzz targets
+and their own tests do.
 
-**Do not read their presence as a shipped feature.** This page exists so that
-nobody does.
+```mermaid
+flowchart LR
+    SIM["engram-sim"] --> O["engram-objstore"]
+    SIM --> B["engram-blob"]
+    SIM --> X["engram-exec"]
+    O --> C["engram-crypto"]
+    B --> C
+    B --> S["engram-store"]
+    X --> S
+    SRV["engram-server"] -. "no edge" .-> O
+```
 
-## Why build a seam before the feature
+## Why build them first
 
-Because some decisions cannot be retrofitted, and each of these encodes one.
+Some decisions cannot be added later:
 
-> A hash chain added later cannot attest to any history predating it.
+- An error type at a network boundary must exist before the first adapter, or that adapter's errors become the interface.
+- A list of stored files by content cannot be rebuilt for files that were already referenced some other way.
+- Data that was once readable without a key cannot be made unreadable by destroying a key.
 
-The same shape applies four times:
-
-- A **key derived from the keyspace prefix** cannot be added after data exists
-  under a different derivation.
-- **Crypto-shredding** requires that the bytes were never readable without the
-  key — a property you cannot acquire later.
-- A **content-addressed blob manifest** cannot be reconstructed for blobs
-  already referenced by other means.
-- An **error taxonomy** at a network boundary must exist before the boundary is
-  crossed, or the first adapter's error shapes become the interface.
-
-So the seams ship, and the features that use them do not exist yet.
-
-## `engram-crypto`
-
-Per-tenant data keys, AEAD sealing (AES-256-GCM via `ring`), and a redaction
-type.
-
-**The key is derived from the key prefix.** Because the tenant's realm is the
-first component of every key, `derive_dek(master, realm)` gives one key per
-tenant **with no key table to keep consistent** — the keyspace layout *is* the
-key derivation.
-
-Destroying a realm's key shreds that tenant from every copy of every byte sealed
-under it. That is the shred-latency story the [commit log](./commit-log.md)'s
-header/payload split sets up.
-
-**Nonces are deterministic** — a per-key monotonic counter. GCM requires nonce
-*uniqueness* per key, not unpredictability, so this is safe here and lets the
-simulation reproduce ciphertexts from a seed. Two sealers on one key would
-repeat nonces, so `Sealer` is not `Clone` and owns its key.
-
-**`Secret` is the redaction type**: no `Display`, and a `Debug` that does not
-print the value.
+Encryption at rest was built for the same reasons, and it *is* on the serving path. It has its own page:
+[The key ring and the keystore](./seams-key-ring.md).
 
 ## `engram-objstore`
 
-A trait, an error taxonomy, and fault injection.
+A trait, `ObjectTier`, with an in-memory implementation and one that injects faults. A real adapter for a network service
+would live in a crate of its own, because such clients start their own threads and cannot be simulated. No engine crate
+may depend on `reqwest` or `tonic`, and the `c-deps` gate checks it.
 
-**The boundary exists because real backends live outside the simulation
-envelope.** S3 clients and gRPC stacks construct their own runtimes, so the
-engine's seam is a trait, the simulation runs against an in-memory tier plus a
-fault tier, and network adapters would implement the same trait in adapter
-crates. **No engine crate may depend on `reqwest` or `tonic`** — the `c-deps`
-gate enforces the dependency-graph half of that.
+**The errors are the point.** Common client libraries give one general error for a refused connection, a timeout and a
+server failure. Here a status is classified, and anything unknown becomes `Unavailable`, never `NotFound`. The dangerous
+mistake is to read a network failure as "the object does not exist", because a caller might then delete its reference.
+`Indeterminate` is an answer of its own, for a service that says it does not know.
 
-**The error taxonomy is the seam's real content.** Neither of the obvious
-crates has an `Unavailable` variant; both collapse 500, 503, timeout and DNS
-into a generic error. The wrapper supplies the taxonomy by classifying
-**status**, never by string-matching a `Display` impl, with a fail-closed
-default:
+| Status | Becomes |
+|---|---|
+| 404, 410 | `NotFound` |
+| 429, 503 | `Throttled` |
+| Anything else | `Unavailable` |
 
-> anything unrecognised becomes `Unavailable`, **never** `NotFound`
+**Placement is checked at construction.** `TierPolicy::new` refuses to put vectors on a tier that cannot serve them.
 
-because the fatal direction is a network hiccup reading as "the object does not
-exist". `Indeterminate` is first-class, for a backend that answers UNKNOWN.
-
-`TierPolicy::new` **refuses at construction** to place vectors on a tier that
-cannot serve them — a boot refusal rather than a runtime surprise.
+**An object is named by the hash of its sealed bytes.** The name says which bytes, and not what they are. So each object
+is also sealed together with what it is: a segment with its sequence number, a part of a file with the file's key and
+its position. A reader says what it expects. If the reference names another object, the hash matches and the object still
+refuses to open.
 
 ## `engram-blob`
 
-Large media, referenced rather than embedded. The graph stores a `BlobRef` of a
-few hundred bytes; the bytes live in a content-addressed store; between them
-sits a **manifest entry** — an MVCC row in the engine's own transactional
-domain, owning the refcount, locator and verification state.
+The graph would hold a small `BlobRef`. The bytes would live in a store addressed by content. Between them is a
+*manifest entry*, a row in Engram's own store that counts references and records where the bytes are.
 
-**The split that matters is in the schema, not in a comment:**
+| Relationship | How it is kept |
+|---|---|
+| Node to manifest entry | Enforced, in a transaction, with no call to the object store |
+| Manifest entry to bytes | Checked, never enforced. A failure of the object store must not fail a write to the graph. |
 
-- `node → manifest entry` is **engine-enforced** — transactional, exact, zero
-  object-store I/O.
-- `manifest entry → bytes` is **measured, never enforced** — an object-store
-  outage must not fail a graph write.
+A check that was never made is `NotAttempted`. It never reads as `Intact`.
 
-That second relationship lives in a `VerifyState` where **`NotAttempted` is a
-distinct state that never reads as `Intact`**.
+| Size | Placement |
+|---|---|
+| Up to 4 KiB | In the record |
+| Up to 1 MiB | In Engram's store, under a key of its own |
+| Larger | In the external store |
 
-**Convergent encryption is rejected** — fatal, not a trade-off. A key derived
-from the plaintext is a key nothing can destroy, so crypto-shredding and
-message-locked keys are mutually exclusive. Instead: a per-object random key,
-wrapped under the realm's sealer, with dedup at the manifest.
+**Each file has a random key**, wrapped by the tenant's. A key derived from the content could be derived again by anyone
+who has the content, so destroying it would mean nothing. Files with the same content are found through the manifest.
 
-Placement is by size: inline below 4 KiB, engine-KV below 1 MiB, external above.
+**Files are sealed in parts.** A read of a range opens only the parts it needs. Each part is bound to its file, its position
+and the number of parts, so a part that was moved, or a file that was cut short, does not open.
 
 ## `engram-exec`
 
-The bitmap operator seam. `RowIdSet`, a row directory mapping ids to dense
-offsets, and `semi_mask`.
+`RowIdSet` is a set of rows as a bitmap. `RowDirectory` maps ids to positions in it. `semi_mask` keeps the rows of one set
+that are in another.
 
-The argument for shipping it as an operator rather than an inline `&`:
+`semi_mask` also reports how many rows went in and how many came out. Restricting rows to a tenant, to the candidates of
+a vector search or to a filter are all the same operation, so one operator would measure each one's effect as it runs.
+The restricting side arrives through a trait, `CandidateSource`, that an index or a filter could implement.
 
-> Tenant scoping, vector-candidate scoping and selective-predicate scoping are
-> the same bitmap-AND on dense offsets. Shipping it as an operator makes scope a
-> **measurement**; deferring it makes scope an **estimate** — and every
-> published result says graph cardinality estimators are badly inaccurate.
+## In the source
 
-So `semi_mask` does two things, and the second is why it exists: the bitmap AND,
-**and it returns the measurement** — how many candidates entered, how many
-survived, how many the mask removed. Scope stops being a number the planner
-guessed and becomes one the execution produced, on every query, for free.
-
-The mask side arrives as a `CandidateSource`, the trait a spatial index, an ANN
-index, a tenant filter and a predicate scan would all implement — so a spatial
-predicate composes with everything else for free, with no new execution path.
-
-## How to read this page
-
-These are **not** vapour: they are built, tested, and exercised by the
-deterministic simulation, which is why they carry crash points and `sometimes!`
-events like everything else.
-
-They are also **not features**. Engram today has no encryption at rest in the
-serving path, no object-storage tiering, no blob handling and no bitmap
-operators in query execution.
-
-The honest summary is the one the roadmap uses: **the hard part is built and the
-product around it is not.**
+| What | Where |
+|---|---|
+| The object-storage interface and errors | [`crates/engram-objstore/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-objstore/src/lib.rs): `ObjectTier`, `TierError`, `classify_status` |
+| Sealing and placement | [`crates/engram-objstore/src/seal.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-objstore/src/seal.rs): `TierPolicy`, `store_sealed`, `fetch_sealed` |
+| Finding the newest root after a loss | [`crates/engram-objstore/src/beacon.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-objstore/src/beacon.rs): `RootBeacon` |
+| Injected faults | [`crates/engram-objstore/src/fault.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-objstore/src/fault.rs): `FaultTier` |
+| References and placement by size | [`crates/engram-blob/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-blob/src/lib.rs): `BlobRef`, `place`, `T0_MAX`, `T1_MAX` |
+| The manifest | [`crates/engram-blob/src/manifest.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-blob/src/manifest.rs): `ManifestEntry`, `VerifyState` |
+| Parts of a file | [`crates/engram-blob/src/chunks.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-blob/src/chunks.rs): `seal_chunked`, `open_range` |
+| Removing unused files | [`crates/engram-blob/src/gc.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-blob/src/gc.rs): `plan_sweep`, `Liveness` |
+| Row sets | [`crates/engram-exec/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-exec/src/lib.rs): `RowIdSet`, `semi_mask`, `CandidateSource` |
 
 ## Next
 
-- [Roadmap](../roadmap.md) — what would turn these into features.
-- [Key encoding](./key-encoding.md) — the derivation and the protected KINDs.
-- [The commit log](./commit-log.md) — the header/payload split these depend on.
+- [The key ring and the keystore](./seams-key-ring.md)
+- [Roadmap](../roadmap.md)

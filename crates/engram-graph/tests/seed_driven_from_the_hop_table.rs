@@ -5,10 +5,10 @@
 //! predicates over that population, instead of scanning the label, judging
 //! every member and expanding every one of them to nothing.
 //!
-//! On the mirror `MATCH (n:UserDataNode {userId: $u})-[r:REPLIED_TO]->(t)
+//! On the mirror `MATCH (n:Alder {userId: $u})-[r:SOWS]->(t)
 //! RETURN count(r)`: the `userId` seek named 38,297 of 38,614 emails (over
 //! the cap), so the seed scanned the label and evaluated the predicate 38,337
-//! times for a REPLIED_TO table holding a handful of edges — 9–14 ms against
+//! times for a SOWS table holding a handful of edges — 9–14 ms against
 //! Neo4j's 1.0–1.7, which drives from the relationship type.
 //!
 //! Every answer is checked against the general path (columnar paths off).
@@ -59,7 +59,7 @@ const EXPRS: &str = "cypher.expressions evaluated";
 
 /// 6,000 mails, 5,990 of them `userId: 'me'` (the seek names almost the whole
 /// label, as the mirror's did) with a DECLARED `userId` index; a SPARSE
-/// `REPLIED_TO` (7 edges, 5 from 'me' mails, 2 from the others) and a DENSE
+/// `SOWS` (7 edges, 5 from 'me' mails, 2 from the others) and a DENSE
 /// `HAS_TAG` (one per mail) as the control.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
@@ -83,11 +83,11 @@ fn corpus() -> Graph {
             .expect("tag rel");
         // 5 replies from 'me' mails (i = 100, 1100, …), 2 from 'other' mails.
         if i % 1000 == 100 && i < 5000 {
-            g.create_rel(*m, "REPLIED_TO", mails[i + 1], &BTreeMap::new())
+            g.create_rel(*m, "SOWS", mails[i + 1], &BTreeMap::new())
                 .expect("reply");
         }
         if i == 599 || i == 1199 {
-            g.create_rel(*m, "REPLIED_TO", mails[i - 1], &BTreeMap::new())
+            g.create_rel(*m, "SOWS", mails[i - 1], &BTreeMap::new())
                 .expect("reply");
         }
     }
@@ -99,34 +99,34 @@ fn a_sparse_first_hop_seeds_the_chain_from_its_table() {
     let g = corpus();
     for (src, want) in [
         (
-            "MATCH (n:Mail {userId: $u})-[r:REPLIED_TO]->(t:Mail) RETURN count(r) AS cnt",
+            "MATCH (n:Mail {userId: $u})-[r:SOWS]->(t:Mail) RETURN count(r) AS cnt",
             vec![vec![Value::Int(5)]],
         ),
         (
-            "MATCH (n:Mail {userId: $u})-[r:REPLIED_TO]->(t:Mail) RETURN count(DISTINCT t.nodeId) AS unique",
+            "MATCH (n:Mail {userId: $u})-[r:SOWS]->(t:Mail) RETURN count(DISTINCT t.nodeId) AS unique",
             vec![vec![Value::Int(5)]],
         ),
         (
-            "MATCH (n:Mail {userId: $u})-[r:REPLIED_TO]->(t) RETURN count(r) AS cnt",
+            "MATCH (n:Mail {userId: $u})-[r:SOWS]->(t) RETURN count(r) AS cnt",
             vec![vec![Value::Int(5)]],
         ),
         (
-            "MATCH (n:Mail {userId: $u})-[r:REPLIED_TO]->(t:Mail) RETURN count(r) AS cnt, count(DISTINCT t.nodeId) AS unique",
+            "MATCH (n:Mail {userId: $u})-[r:SOWS]->(t:Mail) RETURN count(r) AS cnt, count(DISTINCT t.nodeId) AS unique",
             vec![vec![Value::Int(5), Value::Int(5)]],
         ),
         // The other direction reads the in-table.
         (
-            "MATCH (t:Mail {userId: $u})<-[r:REPLIED_TO]-(n:Mail) RETURN count(r) AS cnt",
+            "MATCH (t:Mail {userId: $u})<-[r:SOWS]-(n:Mail) RETURN count(r) AS cnt",
             vec![vec![Value::Int(7)]],
         ),
         // A WHERE-form predicate on the seed, and the 'other' user.
         (
-            "MATCH (n:Mail)-[r:REPLIED_TO]->(t:Mail) WHERE n.userId = 'other' RETURN count(r) AS cnt",
+            "MATCH (n:Mail)-[r:SOWS]->(t:Mail) WHERE n.userId = 'other' RETURN count(r) AS cnt",
             vec![vec![Value::Int(2)]],
         ),
         // A grouped aggregate: the seven sources, one row each.
         (
-            "MATCH (n:Mail)-[r:REPLIED_TO]->(t:Mail) RETURN n.nodeId AS id, count(r) AS c ORDER BY id",
+            "MATCH (n:Mail)-[r:SOWS]->(t:Mail) RETURN n.nodeId AS id, count(r) AS c ORDER BY id",
             vec![
                 vec![Value::Str("mail-0100".into()), Value::Int(1)],
                 vec![Value::Str("mail-0599".into()), Value::Int(1)],
@@ -153,7 +153,7 @@ fn a_sparse_first_hop_seeds_the_chain_from_its_table() {
     }
 }
 
-/// A type with NO edge seeds nothing: the mirror's REPLIED_TO holds zero
+/// A type with NO edge seeds nothing: the mirror's SOWS holds zero
 /// edges and the seed still scanned 38k emails for it on v116.
 #[test]
 fn an_edgeless_type_seeds_nothing() {
@@ -198,9 +198,9 @@ fn a_dense_untyped_undirected_or_variable_length_first_hop_keeps_the_label_seed(
     let g = corpus();
     for src in [
         "MATCH (n:Mail {userId: $u})-[r:HAS_TAG]->(t:Tag) RETURN count(r) AS cnt",
-        "MATCH (n:Mail {userId: $u})-[r:REPLIED_TO]-(t:Mail) RETURN count(r) AS cnt",
+        "MATCH (n:Mail {userId: $u})-[r:SOWS]-(t:Mail) RETURN count(r) AS cnt",
         "MATCH (n:Mail {userId: $u})-[r]->(t:Mail) RETURN count(r) AS cnt",
-        "MATCH (n:Mail {userId: $u})-[:REPLIED_TO*1..2]->(t:Mail) RETURN count(t) AS cnt",
+        "MATCH (n:Mail {userId: $u})-[:SOWS*1..2]->(t:Mail) RETURN count(t) AS cnt",
     ] {
         let want = general(&g, src);
         let (got, c) = traced(&g, src);
@@ -216,7 +216,7 @@ fn a_dense_untyped_undirected_or_variable_length_first_hop_keeps_the_label_seed(
 #[test]
 fn a_write_in_flight_keeps_the_label_seed() {
     let g = corpus();
-    let src = "MATCH (n:Mail {userId: $u})-[r:REPLIED_TO]->(t:Mail) RETURN count(r) AS cnt";
+    let src = "MATCH (n:Mail {userId: $u})-[r:SOWS]->(t:Mail) RETURN count(r) AS cnt";
     // Warm the table on a committed graph first.
     let (before, c) = traced(&g, src);
     assert_eq!(before, vec![vec![Value::Int(5)]]);
@@ -224,7 +224,7 @@ fn a_write_in_flight_keeps_the_label_seed() {
     g.begin_txn().expect("begin");
     ddl(
         &g,
-        "MATCH (n:Mail {nodeId: 'mail-0100'})-[r:REPLIED_TO]->() DELETE r",
+        "MATCH (n:Mail {nodeId: 'mail-0100'})-[r:SOWS]->() DELETE r",
     );
     let (during, c) = traced(&g, src);
     assert_eq!(

@@ -1,0 +1,99 @@
+# Gate G9: no text a client controls reaches a log line unless it is reduced
+# to its shape and escaped (remediation plan G9, M27; ledger L-297 and
+# L-1059). Every line that carries a client's text — a statement's shape, a
+# principal's name, a label a statement chose — escapes it through one
+# function, so a control character planted in it cannot forge the log's next
+# line; and a hygiene rule refuses a client's text formatted any other way.
+#
+# The first change breaks the escape, and engram-server's binary test of the
+# log, which plants an ESC sequence in a statement and in a principal's name,
+# must see it reach stderr raw. The second breaks the hygiene rule, whose
+# two-direction fixture must then fail the gate: the executed canary G9's
+# report pointed at (CLIENT_TEXT_FIXTURE in xtask/src/hygiene.rs).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g9-a-control-character-reaches-a-log-line"
+gate = "G9"
+what = "the escape a log line's client text goes through takes only the characters that reorder a line for controls, so an ESC, a carriage return or a line feed a client planted reaches the log raw and forges its next line"
+file = "crates/engram-observe/src/client_text.rs"
+old = '''
+    c.is_control() || reorders_a_line(c)
+'''
+new = '''
+    reorders_a_line(c)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_statement_text_reaches_a_log_line"
+fn = "a_traced_statement_is_logged_as_its_shape_with_control_characters_escaped"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_statement_text_reaches_a_log_line"
+fn = "a_forged_subject_and_user_agent_reach_the_log_only_escaped"
+expect = "a client's text reached the log raw"
+
+[[canary]]
+name = "g9-the-hygiene-rule-misses-a-raw-client-text"
+gate = "G9"
+what = "the hygiene rule no longer takes a client text's raw accessor in a log macro for a raw use, so `ClientText::as_raw` formatted into a line passes the gate"
+file = "xtask/src/hygiene.rs"
+old = '''
+            Ident(n) if n == "as_raw" => return true,
+'''
+new = '''
+            Ident(n) if n == "as_raw" && n.is_empty() => return true,
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = "the client-text rule found"
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "hygiene::tests::a_client_text_formatted_outside_the_escaping_helper_is_refused"
+
+[[canary]]
+name = "g9-an-index-line-names-a-label-raw"
+gate = "G9"
+what = "the name an index's operator line gives a label or a property is the name as it was minted, unescaped, so a label or property carrying a line feed and an ESC sequence forges the log's next line through an index let go of or a build declined"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            .map(|name| engram_observe::escape_for_log(name))
+'''
+new = '''
+            .cloned()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_or_property_name_reaches_an_index_log_line_only_escaped"
+fn = "a_let_go_and_a_decline_name_a_planted_label_and_property_only_escaped"
+expect = "reached the log raw"
+
+# Every line the log writes is one physical line (ledger L-1999): a control
+# character that reached it by a path no site escaped is written as its
+# escape. Take that out and a label's line feed and ESC sequence, formatted
+# raw by a line no rule saw, forge or erase the line after it.
+
+[[canary]]
+name = "g9-a-log-line-carries-its-controls-raw"
+gate = "G9"
+what = "a log line is written as its arguments rendered it, so a control character that reached it by a path no site escaped, a label's line feed and ESC sequence, forges or erases the line after it"
+file = "crates/engram-observe/src/log.rs"
+old = '''
+    let text = one_line(&rendered);
+'''
+new = '''
+    let text = std::borrow::Cow::<str>::Borrowed(&rendered);
+'''
+
+[[canary.must_fail]]
+package = "engram-observe"
+lib = true
+fn = "log::tests::a_line_goes_to_the_sink_installed_and_back_to_stderr_when_it_is_removed"
+expect = "otherwise than as one escaped line"

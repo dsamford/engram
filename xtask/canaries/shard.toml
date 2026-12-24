@@ -1,0 +1,68 @@
+# The gates of engram-runtime's `Shard` subsystem, the simulation's executor:
+# no run ends quietly with work outstanding, and one seed produces one trace.
+# Neither is one of the plan's twelve gates, so each entry names D3.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-pending-task-is-forgotten"
+gate = "D3"
+what = "the executor drops a task that returned Pending instead of keeping it until it is woken, so a task that never completes is forgotten and its run ends as a clean one"
+file = "crates/engram-runtime/src/lib.rs"
+old = '''
+            if poll == Poll::Pending {
+                self.state.borrow_mut().exec.tasks.insert(id, fut);
+'''
+new = '''
+            if poll == Poll::Pending {
+                drop(fut);
+'''
+
+[[canary.must_fail]]
+package = "engram-runtime"
+test = "executor"
+fn = "a_task_that_is_never_woken_is_a_STALL_not_a_clean_run"
+expect = "expected a stall"
+
+[[canary]]
+name = "d3-a-stall-is-swallowed"
+gate = "D3"
+what = "a run with tasks left and nothing ready returns Ok with its steps instead of a stall, so a deadlock reads as a passing run"
+file = "crates/engram-runtime/src/lib.rs"
+old = '''
+                return Err(RunError::Stalled {
+                    blocked_tasks: alive,
+                });
+'''
+new = '''
+                let _ = alive;
+                return Ok(steps);
+'''
+
+[[canary.must_fail]]
+package = "engram-runtime"
+test = "executor"
+fn = "a_stalled_run_records_the_stall_as_an_observation"
+
+[[canary]]
+name = "d3-a-task-draws-from-an-unseeded-generator"
+gate = "D3"
+what = "the seeded stream is mixed with a generator seeded per process, so two runs of one seed interleave their tasks differently and a seed no longer reproduces its run"
+file = "crates/engram-runtime/src/lib.rs"
+old = '''
+    pub fn rand_u64(&self) -> u64 {
+        self.state.borrow_mut().rng.next_u64()
+'''
+new = '''
+    pub fn rand_u64(&self) -> u64 {
+        self.state.borrow_mut().rng.next_u64() ^ {
+            use std::hash::BuildHasher;
+            std::collections::hash_map::RandomState::new().hash_one(0u8)
+        }
+'''
+
+# The gate, not its test alone: the test compares two runs in one process,
+# and whether those two draws move an event out of order is chance, while the
+# gate's two processes always disagree on the digest.
+[[canary.must_fail]]
+xtask = "determinism"

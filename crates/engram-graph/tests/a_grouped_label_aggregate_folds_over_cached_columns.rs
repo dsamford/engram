@@ -4,9 +4,9 @@
 //! bound and no expression walked per member — as the plain count already
 //! did.
 //!
-//! The production NewsArticle classification `MATCH (a:NewsArticle) WHERE
-//! a.classifiedAt IS NOT NULL AND a.pubDate >= $c AND (a.abuseStatus IS NULL
-//! OR a.abuseStatus IN ['clean', 'approved']) AND a.contentType IS NOT NULL
+//! The production Basin classification `MATCH (a:Basin) WHERE
+//! a.chestnutSpan IS NOT NULL AND a.pubDate >= $c AND (a.cedarFrond IS NULL
+//! OR a.cedarFrond IN ['clean', 'approved']) AND a.contentType IS NOT NULL
 //! RETURN a.contentType AS key, count(a)` evaluated 165k expressions over its
 //! 67k survivors: 111 ms on the mirror where the same predicate's count took
 //! 22.
@@ -81,19 +81,19 @@ fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     for i in 0..N {
         let mut m = BTreeMap::new();
-        m.insert("articleId".to_string(), Value::Str(format!("{i:032x}")));
+        m.insert("cedarWhorl".to_string(), Value::Str(format!("{i:032x}")));
         m.insert("pubDate".to_string(), Value::Str(pub_date(i)));
         m.insert("words".to_string(), Value::Int(100 + i % 900));
         if classified(i) {
-            m.insert("classifiedAt".to_string(), Value::Str(pub_date(i + 1)));
+            m.insert("chestnutSpan".to_string(), Value::Str(pub_date(i + 1)));
         }
         if let Some(a) = abuse(i) {
-            m.insert("abuseStatus".to_string(), Value::Str(a.into()));
+            m.insert("cedarFrond".to_string(), Value::Str(a.into()));
         }
         if let Some(t) = content_type(i) {
             m.insert("contentType".to_string(), Value::Str(t.into()));
         }
-        g.create_node(&["NewsArticle".into()], &m).expect("article");
+        g.create_node(&["Basin".into()], &m).expect("article");
     }
     g
 }
@@ -105,7 +105,7 @@ fn survives(i: i64) -> bool {
         && content_type(i).is_some()
 }
 
-const PRED: &str = "a.classifiedAt IS NOT NULL AND a.pubDate >= $pubDateCutoff AND (a.abuseStatus IS NULL OR a.abuseStatus IN ['clean', 'approved']) AND a.contentType IS NOT NULL";
+const PRED: &str = "a.chestnutSpan IS NOT NULL AND a.pubDate >= $pubDateCutoff AND (a.cedarFrond IS NULL OR a.cedarFrond IN ['clean', 'approved']) AND a.contentType IS NOT NULL";
 
 /// Groups keyed by content type in first-seen (member) order.
 fn expected() -> Vec<(String, i64, i64)> {
@@ -137,7 +137,7 @@ fn s(v: &str) -> Value {
 fn a_the_grouped_count_folds_over_the_cached_columns_warm() {
     let g = corpus();
     let stmt =
-        format!("MATCH (a:NewsArticle) WHERE {PRED} RETURN a.contentType AS key, count(a) AS n");
+        format!("MATCH (a:Basin) WHERE {PRED} RETURN a.contentType AS key, count(a) AS n");
     let want: Vec<Vec<Value>> = expected()
         .into_iter()
         .map(|(k, n, _)| vec![s(&k), Value::Int(n)])
@@ -161,7 +161,7 @@ fn a_the_grouped_count_folds_over_the_cached_columns_warm() {
     assert!(count_of(&c, EXPRS) < 20, "warm: {c:?}");
     // The plain count keeps its own shortcut (warm: it reads `contentType`
     // as presence alone, a column the keyed read did not keep).
-    let count = format!("MATCH (a:NewsArticle) WHERE {PRED} RETURN count(a) AS n");
+    let count = format!("MATCH (a:Basin) WHERE {PRED} RETURN count(a) AS n");
     let _ = rows(&g, &count);
     let (got, c) = traced(&g, &count);
     let total: i64 = expected().iter().map(|(_, n, _)| n).sum();
@@ -177,7 +177,7 @@ fn a_the_grouped_count_folds_over_the_cached_columns_warm() {
 fn b_arguments_and_expression_keys_fold_over_the_columns() {
     let g = corpus();
     let stmt = format!(
-        "MATCH (a:NewsArticle) WHERE {PRED} RETURN a.contentType AS key, sum(a.words) AS words, count(DISTINCT a.contentType) AS d"
+        "MATCH (a:Basin) WHERE {PRED} RETURN a.contentType AS key, sum(a.words) AS words, count(DISTINCT a.contentType) AS d"
     );
     let want: Vec<Vec<Value>> = expected()
         .into_iter()
@@ -188,7 +188,7 @@ fn b_arguments_and_expression_keys_fold_over_the_columns() {
     assert_eq!(got, want);
     assert_eq!(count_of(&c, FOLDED), 1, "{c:?}");
     let stmt = format!(
-        "MATCH (a:NewsArticle) WHERE {PRED} RETURN coalesce(a.abuseStatus, 'none') AS key, count(*) AS n"
+        "MATCH (a:Basin) WHERE {PRED} RETURN coalesce(a.cedarFrond, 'none') AS key, count(*) AS n"
     );
     let mut want: Vec<(String, i64)> = Vec::new();
     for i in 0..N {
@@ -217,7 +217,7 @@ fn b_arguments_and_expression_keys_fold_over_the_columns() {
 #[test]
 fn c_no_predicate_and_the_distinct_spelling_answer_the_same_groups() {
     let g = corpus();
-    let stmt = "MATCH (a:NewsArticle) RETURN a.contentType AS key, count(a) AS n";
+    let stmt = "MATCH (a:Basin) RETURN a.contentType AS key, count(a) AS n";
     let mut want: Vec<(Option<String>, i64)> = Vec::new();
     for i in 0..N {
         let k = content_type(i).map(str::to_string);
@@ -235,10 +235,10 @@ fn c_no_predicate_and_the_distinct_spelling_answer_the_same_groups() {
     assert_eq!(got, want);
     assert_eq!(count_of(&c, FOLDED), 1, "{c:?}");
     let distinct = format!(
-        "MATCH (a:NewsArticle) WHERE {PRED} RETURN a.contentType AS key, count(DISTINCT a) AS n"
+        "MATCH (a:Basin) WHERE {PRED} RETURN a.contentType AS key, count(DISTINCT a) AS n"
     );
     let plain =
-        format!("MATCH (a:NewsArticle) WHERE {PRED} RETURN a.contentType AS key, count(a) AS n");
+        format!("MATCH (a:Basin) WHERE {PRED} RETURN a.contentType AS key, count(a) AS n");
     let _ = rows(&g, &distinct);
     assert_eq!(rows(&g, &distinct), rows(&g, &plain));
 }

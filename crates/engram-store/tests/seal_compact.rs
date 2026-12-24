@@ -169,6 +169,7 @@ fn compaction_runs_online_and_keeps_every_key_under_concurrent_seals() {
     let done = std::sync::atomic::AtomicBool::new(false);
     let compactions = std::sync::atomic::AtomicU64::new(0);
     std::thread::scope(|sc| {
+        let _stop = SetOnDrop(&done);
         let s2 = s.clone();
         let done = &done;
         let compactions = &compactions;
@@ -213,4 +214,15 @@ fn compaction_runs_online_and_keeps_every_key_under_concurrent_seals() {
         compactions.load(std::sync::atomic::Ordering::Relaxed) >= 1,
         "the compactor never ran concurrently with the writer — this test proved nothing"
     );
+}
+
+/// Sets its flag when it drops, by a panic too: a scope joins its threads
+/// before it returns, so a failed assertion in its body, with its threads
+/// still waiting on the flag, was a hang with the assertion's message held.
+struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }

@@ -1,0 +1,272 @@
+# The relationship vector index's guards (P-graph-guard-tests, ledger L-956
+# and L-960): the hand canaries K1 to K6 the package's tests were proved by,
+# and the check-order mutant its review fix added.
+#
+# A write the grants refuse must change nothing an index answers from, and an
+# encrypted property must reach no index a session without DECRYPT is
+# answered from — gate G2. A graph's index, and the sidecar it is adopted
+# from, must not move with another tenant's commits — gate G3: the store's
+# clock counts every tenant's commits, so an index stamped by it, or judged
+# current against it, rebuilds when a neighbour writes and tells the tenant
+# so in its latency.
+#
+# Each change builds without a warning, as CI builds.
+
+# ─── K1: a refused write leaves the index as it was (G2) ────────────────────
+
+[[canary]]
+name = "g2-a-refused-relationship-create-moves-its-vector-index"
+gate = "G2"
+what = "a relationship's creation notes its properties' change for the relationship vector index before its write is authorized, so a CREATE the grants refuse still makes the index catch up or rebuild"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        // The write choke point: the type, the properties, and — in a
+        // session that sees only some labels — both ends, as the store
+        // holds them.
+        if access::writes_checked() {
+'''
+new = '''
+        for k in props.keys() {
+            if let Some(pt) = self.token_peek("prop:", &self.props, k) {
+                self.note_rel_prop_change(pt, 0, self.store.now_ts());
+            }
+        }
+        // The write choke point: the type, the properties, and — in a
+        // session that sees only some labels — both ends, as the store
+        // holds them.
+        if access::writes_checked() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationship_vector_index_answers_query_relationships"
+fn = "a_refused_relationship_write_leaves_no_change_for_its_vector_index"
+expect = "a refused write moved the relationship index"
+
+[[canary]]
+name = "g2-a-refused-relationship-set-moves-its-vector-index"
+gate = "G2"
+what = "a relationship property's write notes its change for the relationship vector index before it is authorized, so a SET or REMOVE the grants refuse still makes the index catch up or rebuild"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        // The write choke point, on the entity as the store holds it — a
+        // value a caller built names whatever labels it likes.
+        if access::writes_checked() {
+            let target = self.write_target(is_node, &rec)?;
+'''
+new = '''
+        if !is_node {
+            if let Some(pt) = self.token_peek("prop:", &self.props, key) {
+                self.note_rel_prop_change(pt, id, self.store.now_ts());
+            }
+        }
+        // The write choke point, on the entity as the store holds it — a
+        // value a caller built names whatever labels it likes.
+        if access::writes_checked() {
+            let target = self.write_target(is_node, &rec)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationship_vector_index_answers_query_relationships"
+fn = "a_refused_relationship_write_leaves_no_change_for_its_vector_index"
+expect = "a refused write moved the relationship index"
+
+[[canary]]
+name = "g2-a-refused-relationship-delete-moves-its-vector-index"
+gate = "G2"
+what = "a relationship's deletion notes its properties' change for the relationship vector index before it is authorized, so a DELETE the grants refuse still makes the index catch up or rebuild"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if access::writes_checked() {
+            let target = self.rel_target(&r)?;
+            access::authorize_write(access::WriteOp::Delete { target: &target }, self)?;
+        }
+'''
+new = '''
+        for k in r.props.keys() {
+            if let Some(pt) = self.token_peek("prop:", &self.props, k) {
+                self.note_rel_prop_change(pt, id, self.store.now_ts());
+            }
+        }
+        if access::writes_checked() {
+            let target = self.rel_target(&r)?;
+            access::authorize_write(access::WriteOp::Delete { target: &target }, self)?;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationship_vector_index_answers_query_relationships"
+fn = "a_refused_relationship_write_leaves_no_change_for_its_vector_index"
+expect = "a refused write moved the relationship index"
+
+# ─── K2, K4, K5: another tenant's commits move nothing of this graph's (G3) ─
+
+[[canary]]
+name = "g3-a-relationship-sidecars-vintage-is-the-stores-clock"
+gate = "G3"
+what = "a relationship vector index's sidecar is stamped with the store's clock instead of its graph's commit point, so every other tenant's commit since makes a restart refuse it and rebuild"
+file = "crates/engram-graph/src/vector_index.rs"
+old = '''
+                let mut w = crate::retrieval_sidecar::Writer::create(&self.store, dir, id, self.commit_point())?;
+'''
+new = '''
+                let mut w = crate::retrieval_sidecar::Writer::create(&self.store, dir, id, self.store.now_ts())?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationship_vector_index_answers_query_relationships"
+fn = "a_relationship_index_stays_current_and_keeps_its_vintage_however_busy_its_neighbour"
+expect = "the sidecar's vintage is this graph's commit point, not the store's clock"
+
+[[canary]]
+name = "g3-a-vector-sidecar-is-refused-for-another-realms-commit"
+gate = "G3"
+what = "a vector index's sidecar is refused when the store's clock has moved past its stamp, so another realm's commit before a restart makes this graph rebuild an index none of its own writes changed"
+file = "crates/engram-graph/src/retrieval_sidecar.rs"
+old = '''
+        let (records, vintage) = (u64_at(0), u64_at(8));
+'''
+new = '''
+        let (records, vintage) = (u64_at(0), u64_at(8));
+        if vintage < store.now_ts() {
+            return Err(Unloaded::Refused("older than the store's clock".into()));
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_vector_index_is_adopted_from_its_sealed_sidecar"
+fn = "another_realms_commit_before_a_restart_leaves_this_graphs_vector_sidecar_adopted"
+expect = "the node index's sidecar was refused"
+
+[[canary]]
+name = "g3-another-graphs-commits-move-this-graphs-relationship-index"
+gate = "G3"
+what = "a relationship vector index is judged current against the store's clock instead of its property's last change in this graph, so every other tenant's commit makes it catch up or rebuild"
+file = "crates/engram-graph/src/vector_index.rs"
+old = '''
+        if let Some(snap) = slot.load() {
+            if snap.at >= self.rel_prop_epoch(prop_token) {
+                counted!("graph.relationship vector index still current");
+'''
+new = '''
+        if let Some(snap) = slot.load() {
+            if snap.at >= self.store.now_ts() {
+                counted!("graph.relationship vector index still current");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationship_vector_index_answers_query_relationships"
+fn = "a_relationship_index_stays_current_and_keeps_its_vintage_however_busy_its_neighbour"
+expect = "another graph's commits moved this graph's index"
+
+# ─── K3, K6 and the check-order mutant: no index over an encrypted property (G2)
+
+[[canary]]
+name = "g2-a-relationship-vector-index-over-an-encrypted-property-is-served"
+gate = "G2"
+what = "a relationship vector index left over an encrypted property, which an ENCRYPT racing its CREATE can leave, is built and served, so one snapshot every session shares holds values the column withholds"
+file = "crates/engram-graph/src/vector_index.rs"
+old = '''
+        types: &[String],
+        prop: &str,
+        config: &VectorConfig,
+        dim: usize,
+        exact_max: usize,
+    ) -> Result<VectorView, GraphError> {
+        // An index over an encrypted property (or filter column) is never
+        // declared, but an ENCRYPT racing the CREATE can leave one: it is
+        // neither built nor served, so no snapshot shared by every session
+        // holds values the column withholds (the rev 275 review).
+        if let Some(p) = std::iter::once(prop).chain(config.filter_props.iter().map(String::as_str)).find(|p| self.is_encrypted_property(p)) {
+'''
+new = '''
+        types: &[String],
+        prop: &str,
+        config: &VectorConfig,
+        dim: usize,
+        exact_max: usize,
+    ) -> Result<VectorView, GraphError> {
+        // An index over an encrypted property (or filter column) is never
+        // declared, but an ENCRYPT racing the CREATE can leave one: it is
+        // neither built nor served, so no snapshot shared by every session
+        // holds values the column withholds (the rev 275 review).
+        if let Some(p) = std::iter::once(prop).chain(config.filter_props.iter().map(String::as_str)).find(|p| false && self.is_encrypted_property(p)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_retrieval_structure_holds_no_value_its_column_withholds"
+fn = "a_relationship_vector_index_over_an_encrypted_property_is_neither_declared_nor_served"
+expect = "a relationship index over an encrypted property answered"
+
+[[canary]]
+name = "g2-a-relationship-vector-index-is-declared-over-an-encrypted-property"
+gate = "G2"
+what = "CREATE VECTOR INDEX on relationships skips the check for an encrypted property, so an index is declared over a property whose values only DECRYPT may read"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            SchemaCmd::CreateVectorIndex { prop, with, .. } | SchemaCmd::CreateSparseIndex { prop, with, .. } => {
+'''
+new = '''
+            SchemaCmd::CreateVectorIndex { on_relationships: true, .. } => {}
+            SchemaCmd::CreateVectorIndex { prop, with, .. } | SchemaCmd::CreateSparseIndex { prop, with, .. } => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_retrieval_structure_holds_no_value_its_column_withholds"
+fn = "a_relationship_vector_index_over_an_encrypted_property_is_neither_declared_nor_served"
+expect = "an index declared over an encrypted property"
+
+[[canary]]
+name = "g2-a-vector-index-is-declared-before-its-encrypted-property-is-checked"
+gate = "G2"
+what = "CREATE VECTOR INDEX declares the index before it checks its property for encryption, so the refusal it then returns leaves the index declared over the encrypted property all the same"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            SchemaCmd::CreateVectorIndex { prop, with, .. } | SchemaCmd::CreateSparseIndex { prop, with, .. } => {
+'''
+new = '''
+            SchemaCmd::CreateVectorIndex { .. } => {}
+            SchemaCmd::CreateSparseIndex { prop, with, .. } => {
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+                self.create_index(
+                    name,
+                    *if_not_exists,
+                    IndexDef::Vector {
+                        labels: labels.clone(),
+                        prop: prop.clone(),
+                        config,
+                    },
+                )
+            }
+'''
+new = '''
+                self.create_index(
+                    name,
+                    *if_not_exists,
+                    IndexDef::Vector {
+                        labels: labels.clone(),
+                        prop: prop.clone(),
+                        config,
+                    },
+                )?;
+                crate::columns::check_schema(self, std::slice::from_ref(prop))?;
+                crate::columns::check_schema(self, with)
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_retrieval_structure_holds_no_value_its_column_withholds"
+fn = "a_relationship_vector_index_over_an_encrypted_property_is_neither_declared_nor_served"
+expect = "a refused declaration left its index declared"

@@ -8,9 +8,9 @@
 //! anyway, while the hops between no longer copy the whole node per
 //! emitted row.
 //!
-//! The production KMProject dashboard's base (`MATCH (p:KMProject) WHERE
-//! true OPTIONAL MATCH (:User {userId: $u})-[mm:MEMBER_OF]->(p) OPTIONAL
-//! MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WITH p, mm,
+//! The production Aster dashboard's base (`MATCH (p:Aster) WHERE
+//! true OPTIONAL MATCH (:User {userId: $u})-[mm:FLOWS_INTO]->(p) OPTIONAL
+//! MATCH (w:Anvil)-[:FORAGES_IN]->(p) WITH p, mm,
 //! max(w.updatedAt) AS lastItemAt RETURN properties(p) AS p, coalesce(
 //! mm.role, 'owner') AS myRole, lastItemAt ORDER BY lastItemAt DESC`, no
 //! LIMIT) carried 77 fat projects through 1,338 work-item rows: 14.6 ms
@@ -90,13 +90,13 @@ fn corpus() -> Graph {
         for k in 0..20 {
             m.insert(format!("f{k}"), s(&format!("value {k}")));
         }
-        let p = g.create_node(&["KMProject".into()], &m).expect("project");
+        let p = g.create_node(&["Aster".into()], &m).expect("project");
         let mut rm = BTreeMap::new();
         rm.insert(
             "role".into(),
             s(if pi % 2 == 0 { "owner" } else { "member" }),
         );
-        g.create_rel(users[(pi % 10) as usize], "MEMBER_OF", p, &rm)
+        g.create_rel(users[(pi % 10) as usize], "FLOWS_INTO", p, &rm)
             .expect("membership");
         projects.push(p);
     }
@@ -108,10 +108,10 @@ fn corpus() -> Graph {
             s(&format!("2026-08-{:02}T{:02}:00:00Z", 1 + i % 28, i % 24)),
         );
         m.insert("content".into(), s(&"body ".repeat(200)));
-        let w = g.create_node(&["KMWorkItem".into()], &m).expect("item");
+        let w = g.create_node(&["Anvil".into()], &m).expect("item");
         g.create_rel(
             w,
-            "BELONGS_TO_PROJECT",
+            "FORAGES_IN",
             projects[(i % 77) as usize],
             &BTreeMap::new(),
         )
@@ -120,9 +120,9 @@ fn corpus() -> Graph {
     g
 }
 
-const BASE: &str = "MATCH (p:KMProject) WHERE true \
-    OPTIONAL MATCH (:User {userId: $userId})-[mm:MEMBER_OF]->(p) \
-    OPTIONAL MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) \
+const BASE: &str = "MATCH (p:Aster) WHERE true \
+    OPTIONAL MATCH (:User {userId: $userId})-[mm:FLOWS_INTO]->(p) \
+    OPTIONAL MATCH (w:Anvil)-[:FORAGES_IN]->(p) \
     WITH p, mm, max(w.updatedAt) AS lastItemAt \
     RETURN properties(p) AS p, coalesce(mm.role, 'owner') AS myRole, lastItemAt ORDER BY lastItemAt DESC";
 
@@ -174,7 +174,7 @@ fn a_the_dashboard_base_carries_its_group_key_lean_and_hydrates_per_group() {
 #[test]
 fn b_bare_unordered_and_topk_spellings() {
     let g = corpus();
-    let bare = "MATCH (p:KMProject) OPTIONAL MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) \
+    let bare = "MATCH (p:Aster) OPTIONAL MATCH (w:Anvil)-[:FORAGES_IN]->(p) \
         WITH p, max(w.updatedAt) AS lastItemAt RETURN p, lastItemAt";
     let want = control(&g, bare);
     let (got, c) = traced(&g, bare);
@@ -186,7 +186,7 @@ fn b_bare_unordered_and_topk_spellings() {
             .all(|r| matches!(&r[0], Value::Node { props, .. } if props.len() == 23))
     );
 
-    let topk = "MATCH (p:KMProject) OPTIONAL MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) \
+    let topk = "MATCH (p:Aster) OPTIONAL MATCH (w:Anvil)-[:FORAGES_IN]->(p) \
         WITH p, max(w.updatedAt) AS lastItemAt RETURN properties(p) AS p, lastItemAt \
         ORDER BY lastItemAt DESC LIMIT 5";
     let want = control(&g, topk);
@@ -209,11 +209,11 @@ fn b_bare_unordered_and_topk_spellings() {
 fn c_shapes_outside_the_class_keep_the_full_carry() {
     let g = corpus();
     for src in [
-        "MATCH (p:KMProject) OPTIONAL MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) \
+        "MATCH (p:Aster) OPTIONAL MATCH (w:Anvil)-[:FORAGES_IN]->(p) \
          WITH p, max(w.updatedAt) AS lastItemAt RETURN size(keys(p)) AS n, lastItemAt ORDER BY lastItemAt DESC",
-        "MATCH (p:KMProject) OPTIONAL MATCH (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) \
+        "MATCH (p:Aster) OPTIONAL MATCH (w:Anvil)-[:FORAGES_IN]->(p) \
          WITH p, max(w.updatedAt) AS lastItemAt RETURN DISTINCT p, lastItemAt",
-        "MATCH (p:KMProject) WITH p ORDER BY p.name RETURN properties(p) AS p",
+        "MATCH (p:Aster) WITH p ORDER BY p.name RETURN properties(p) AS p",
     ] {
         let want = control(&g, src);
         let (got, c) = traced(&g, src);

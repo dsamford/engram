@@ -43,7 +43,8 @@ fn is_a_function_predicate_on_a_hop_end_applied_during_the_walk() {
     ddl(
         &g,
         "UNWIND range(0, 11999) AS m MATCH (p:Person {id: m % 300}) \
-         CREATE (p)<-[:HAS_CREATOR]-(:Message {id: m, day: m % 7,            creationDate: datetime('2011-10-0' + toString(1 + m % 7) + 'T12:00:00Z')})",
+         CREATE (p)<-[:HAS_CREATOR]-(:Message {id: m, day: m % 7, \
+         creationDate: datetime('2011-10-0' + toString(1 + m % 7) + 'T12:00:00Z')})",
     );
     ddl(
         &g,

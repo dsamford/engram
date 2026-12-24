@@ -145,7 +145,7 @@ fn race(maintenance: bool, txn_batches: bool, writers_n: usize) -> Outcome {
                 let mut i = 0u64;
                 let quota = WRITES_PER_WRITER * WRITERS as u64 / writers_n as u64;
                 while i < quota {
-                    let batch = if txn_batches && i % 16 == 0 { 8 } else { 1 };
+                    let batch = if txn_batches && i.is_multiple_of(16) { 8 } else { 1 };
                     let targets: Vec<usize> = (0..batch)
                         .map(|k| ((i + k) as usize * 7 + w * 13) % PERSONS)
                         .collect();

@@ -1,0 +1,54 @@
+# A refusal for memory a road wrapped leaves as the share's refusal (ledger
+# L-2650), under a gate of the graph's: a statement's end answers its error
+# lifted, so a refusal past its share that a road handed on as a graph's or
+# an expression's error is told as one to run again, with what it held. The
+# change answers the error as the road handed it on.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-wrapped-refusal-for-memory-leaves-as-an-execution-failure"
+gate = "D3"
+what = "a statement's end answers its error as the road handed it on, so a refusal past its share a road wrapped reaches its client as an execution failure no driver runs again, and its lines as an error of the graph"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+            self.told(e.lifted())
+        })
+'''
+new = '''
+            self.told(e)
+        })
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_statements_error_leaves_as_itself_and_every_refusal_for_memory_is_counted_once"
+expect = "a refusal for memory was not answered as the share's refusal with what it held"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+lib = true
+fn = "server::lift_then_judge_tests::a_wrapped_refusal_for_memory_is_lifted_then_judged_by_what_took_effect"
+expect = "the engine's statement end handed the server"
+
+# The hygiene rule wrappings_do_not_grow holds each engine source to the
+# direct wrappings it held when it was written; this entry adds one to the
+# batch walk's column read, which hands its error on lifted.
+
+[[canary]]
+name = "d3-a-road-wraps-a-graph-error-directly-again"
+gate = "D3"
+what = "the batch walk's column read hands its error on wrapped as the graph's own, so a refusal past the statement's share there is no longer the share's refusal to what matches a kind on its way out"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            .column_entries_bounded_in(family, p, lo, hi, budget)
+            .map_err(RunError::from)?
+'''
+new = '''
+            .column_entries_bounded_in(family, p, lo, hi, budget)
+            .map_err(RunError::Graph)?
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"

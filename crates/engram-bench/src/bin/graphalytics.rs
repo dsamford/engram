@@ -52,6 +52,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use engram_bench::backend::{Backend, BoltBackend, Cell};
+use engram_bench::fairness::{FairnessCheck, FairnessStatus};
+use engram_bench::plan::Fairness;
+use engram_bench::report::{KNOWN_RIGS, Rig, RigCheck, RigStatus};
+use engram_cypher::json::to_json;
 
 /// One repetition's outcome.
 #[derive(Debug, Clone)]
@@ -439,8 +443,14 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "usage: graphalytics <bolt-addr> <graph dir> [--name G] [--scale S|M|L|XL|2XL]
-                    [--reps 3] [--json OUT]
+            "usage: graphalytics <bolt-addr> <graph dir> --rig R --thread-cap N --cache-mb M
+                    [--name G] [--scale S|M|L|XL|2XL] [--reps 3] [--json OUT]
+                    [--allow-rig-mismatch] [--allow-fairness-mismatch]
+
+--rig, --thread-cap and --cache-mb are REQUIRED, as on every harness lane:
+the document carries the same rig, fairness and family-digest stamps as a
+harness document, checked against the machine and the engine before any
+kernel runs.
 
 Measures the six LDBC Graphalytics kernels against a corpus ALREADY LOADED at
 <bolt-addr>, and validates each against the published reference output beside
@@ -525,6 +535,13 @@ are not what this benchmark validates."
     let engine = be.engine().to_string();
     let version = be.version().to_string();
     eprintln!("[graphalytics] {engine} {version} against {addr}, graph {name}, scale {scale}");
+    let stamps = match stamp_run(&args, &name, ceiling, &mut be) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[graphalytics] {e}");
+            std::process::exit(2);
+        }
+    };
     eprintln!(
         "[graphalytics] ceiling {} s per repetition, {reps} repetition(s) per job",
         ceiling.as_secs()
@@ -841,23 +858,20 @@ are not what this benchmark validates."
         ));
     }
 
-    let doc = format!(
-        "{{\n  \"workload\": \"graphalytics\",\n  \"engine\": \"{engine}\",\n  \
-         \"engine_version\": \"{version}\",\n  \"graph\": \"{name}\",\n  \
-         \"scale\": \"ga-{name}\",\n  \"ldbc_scale_letter\": \"{scale}\",\n  \
-         \"vertices\": {v},\n  \"edges\": {e},\n  \"tl_ms\": {tl_ms:.3},\n  \
-         \"tl_note\": \"census of an already-resident corpus, EXCLUDED from every Tp per spec 2.5.3\",\n  \
-         \"ceiling_secs\": {},\n  \"repetitions\": {reps},\n  \
-         \"graphalytics_semantics\": true,\n  \"kernels\": [\n{}\n  ],\n  \
-         \"failures\": [{}]\n}}\n",
-        ceiling.as_secs(),
-        rows.join(",\n"),
-        failures
-            .iter()
-            .map(|f| format!("\"{}\"", f.replace('"', "'")))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let doc = render_document(&DocParts {
+        engine: &engine,
+        version: &version,
+        name: &name,
+        scale: &scale,
+        vertices: v,
+        edges: e,
+        tl_ms,
+        ceiling_secs: ceiling.as_secs(),
+        reps,
+        rows: &rows,
+        failures: &failures,
+        stamps: &stamps,
+    });
 
     match flag(&args, "--json") {
         Some(p) => {
@@ -870,15 +884,166 @@ are not what this benchmark validates."
         None => print!("{doc}"),
     }
 
-    if failures.is_empty() {
+    if failures.is_empty() && stamps.failures.is_empty() {
         eprintln!("\nPASS — {} kernel(s), every one validated", rows.len());
     } else {
         eprintln!("\nFAIL");
-        for f in &failures {
+        for f in failures.iter().chain(stamps.failures.iter()) {
             eprintln!("   - {f}");
         }
         std::process::exit(1);
     }
+}
+
+/// Everything a Graphalytics result document is made of.
+struct DocParts<'a> {
+    engine: &'a str,
+    version: &'a str,
+    name: &'a str,
+    scale: &'a str,
+    vertices: i64,
+    edges: i64,
+    tl_ms: f64,
+    ceiling_secs: u64,
+    reps: usize,
+    /// One rendered JSON object per kernel.
+    rows: &'a [String],
+    failures: &'a [String],
+    stamps: &'a GaStamps,
+}
+
+/// The result document, as text.
+fn render_document(d: &DocParts<'_>) -> String {
+    let DocParts {
+        engine,
+        version,
+        name,
+        scale,
+        vertices,
+        edges,
+        tl_ms,
+        ceiling_secs,
+        reps,
+        rows,
+        failures,
+        stamps,
+    } = d;
+    format!(
+        "{{\n  \"workload\": \"graphalytics\",\n  \"engine\": \"{engine}\",\n  \
+         \"engine_version\": \"{version}\",\n  \"graph\": \"{name}\",\n  \
+         \"scale\": \"ga-{name}\",\n  \"ldbc_scale_letter\": \"{scale}\",\n  \
+         \"vertices\": {vertices},\n  \"edges\": {edges},\n  \"tl_ms\": {tl_ms:.3},\n  \
+         \"tl_note\": \"census of an already-resident corpus, EXCLUDED from every Tp per spec 2.5.3\",\n  \
+         \"ceiling_secs\": {ceiling_secs},\n  \"repetitions\": {reps},\n  \
+         \"graphalytics_semantics\": true,\n  \
+         \"rig\": {},\n  \"rig_check\": {},\n  \
+         \"fairness\": {},\n  \"fairness_check\": {},\n  \
+         \"catalogue_families\": {{\"graphalytics\": \"{}\"}},\n  \
+         \"kernels\": [\n{}\n  ],\n  \
+         \"failures\": [{}]\n}}\n",
+        stamps.rig,
+        stamps.rig_check,
+        stamps.fairness,
+        stamps.fairness_check,
+        stamps.family_digest,
+        rows.join(",\n"),
+        failures
+            .iter()
+            .chain(stamps.failures.iter())
+            .map(|f| format!("\"{}\"", f.replace('"', "'")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// The stamps a Graphalytics document carries, rendered as JSON: the same
+/// rig, fairness and family-digest blocks a harness document carries, so a
+/// Graphalytics result can say which machine and which engine configuration
+/// produced it, and a comparison can refuse one that cannot.
+struct GaStamps {
+    rig: String,
+    rig_check: String,
+    fairness: String,
+    fairness_check: String,
+    family_digest: String,
+    /// A mismatch the operator allowed: recorded, and the run then FAILS, as
+    /// a harness run does, so the reporter refuses the row.
+    failures: Vec<String>,
+}
+
+/// Resolve `--rig`, `--thread-cap` and `--cache-mb`, and check each against
+/// the machine and the engine before any kernel runs.
+///
+/// # Errors
+/// A flag is missing or unusable, or a check disagrees and the matching
+/// `--allow-*-mismatch` was not given.
+fn stamp_run(
+    args: &[String],
+    graph: &str,
+    ceiling: Duration,
+    be: &mut BoltBackend,
+) -> Result<GaStamps, String> {
+    let Some(spec) = flag(args, "--rig") else {
+        let names: Vec<&str> = KNOWN_RIGS.iter().map(|r| r.name).collect();
+        return Err(format!(
+            "--rig is REQUIRED: a Graphalytics number that cannot say which machine \
+             produced it is uninterpretable. Known rigs: {}; a machine outside them is \
+             described inline as name:node_type:cores:quota|none:mem_mb",
+            names.join(", ")
+        ));
+    };
+    let rig = Rig::from_spec(spec, &format!("ga-{graph}")).map_err(|e| format!("--rig: {e}"))?;
+    let num = |k: &str| -> Result<u32, String> {
+        flag(args, k)
+            .ok_or_else(|| format!("{k} is REQUIRED: the document states what the engine was given"))?
+            .parse::<u32>()
+            .map_err(|_| format!("{k} takes a whole number"))
+    };
+    let fairness = Fairness {
+        thread_cap: num("--thread-cap")?,
+        cache_budget_mb: num("--cache-mb")?,
+        clients: 1,
+        seconds: ceiling.as_secs(),
+    };
+    let mut failures = Vec::new();
+
+    let rig_check = RigCheck::observe(&rig);
+    eprintln!("[graphalytics] rig: {}", rig.describe());
+    eprintln!("[graphalytics] {}", rig_check.describe());
+    if rig_check.status == RigStatus::Mismatch {
+        let detail = rig_check.disagreements.join("; ");
+        if !args.iter().any(|a| a == "--allow-rig-mismatch") {
+            return Err(format!(
+                "REFUSING to run: the rig stamp does not describe this machine ({detail}). \
+                 A wrong stamp compares; fix --rig, or pass --allow-rig-mismatch to record \
+                 the disagreement and fail the run"
+            ));
+        }
+        failures.push(format!("rig mismatch, allowed and recorded: {detail}"));
+    }
+
+    let fairness_check = FairnessCheck::of(&fairness, be.engine_fairness());
+    eprintln!("[graphalytics] {}", fairness_check.describe());
+    if fairness_check.status == FairnessStatus::Mismatch {
+        let detail = fairness_check.disagreements.join("; ");
+        if !args.iter().any(|a| a == "--allow-fairness-mismatch") {
+            return Err(format!(
+                "REFUSING to run: the engine is not configured the way this run says it is \
+                 ({detail}). Configure the engine to the stamp, or pass \
+                 --allow-fairness-mismatch to record the disagreement and fail the run"
+            ));
+        }
+        failures.push(format!("fairness mismatch, allowed and recorded: {detail}"));
+    }
+
+    Ok(GaStamps {
+        rig: rig.to_json(),
+        rig_check: to_json(&rig_check.to_value()),
+        fairness: fairness.to_json(),
+        fairness_check: to_json(&fairness_check.to_value()),
+        family_digest: format!("{:016x}", engram_bench::catalogue::GRAPHALYTICS.digest()),
+        failures,
+    })
 }
 
 #[cfg(test)]
@@ -1124,6 +1289,100 @@ mod stats_statement_tests {
             ),
             "CALL engram.algo.labelpropagation.stats({maxIterations: 10}) YIELD nodeCount RETURN nodeCount"
         );
+    }
+}
+
+#[cfg(test)]
+mod document_stamps_tests {
+    use super::{DocParts, GaStamps, render_document};
+    use engram_bench::fairness::{EngineFairness, FairnessCheck};
+    use engram_bench::plan::Fairness;
+    use engram_bench::report::{Rig, RigCheck, observe_machine_at};
+    use engram_cypher::Value;
+    use engram_cypher::json::{from_json, to_json};
+
+    fn stamps(failures: Vec<String>) -> (GaStamps, Rig) {
+        let rig = Rig::from_spec("bench-sf3-40", "ga-wiki-Talk").expect("the comparison lane");
+        // A fixture observation: nothing readable, so the check is honest
+        // about having checked nothing, rather than pretending to.
+        let check = RigCheck::of(
+            &rig,
+            observe_machine_at("/nonexistent/sys", "/nonexistent/proc", false),
+        );
+        let fairness = Fairness {
+            thread_cap: 40,
+            cache_budget_mb: 32_768,
+            clients: 1,
+            seconds: 900,
+        };
+        let fcheck = FairnessCheck::of(&fairness, EngineFairness::declared("fixture: no engine"));
+        let s = GaStamps {
+            rig: rig.to_json(),
+            rig_check: to_json(&check.to_value()),
+            fairness: fairness.to_json(),
+            fairness_check: to_json(&fcheck.to_value()),
+            family_digest: format!("{:016x}", engram_bench::catalogue::GRAPHALYTICS.digest()),
+            failures,
+        };
+        (s, rig)
+    }
+
+    fn render(s: &GaStamps) -> std::collections::BTreeMap<String, Value> {
+        let rows = vec!["    {\"kernel\": \"bfs\"}".to_string()];
+        let doc = render_document(&DocParts {
+            engine: "engram",
+            version: "engram/0.2.1 build lore-267",
+            name: "wiki-Talk",
+            scale: "S",
+            vertices: 2_394_385,
+            edges: 5_021_410,
+            tl_ms: 1.5,
+            ceiling_secs: 900,
+            reps: 3,
+            rows: &rows,
+            failures: &[],
+            stamps: s,
+        });
+        match from_json(&doc).expect("the document is JSON") {
+            Value::Map(m) => m,
+            other => panic!("a document is an object, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_graphalytics_document_carries_the_harness_stamps() {
+        let (s, rig) = stamps(Vec::new());
+        let m = render(&s);
+        for k in ["rig", "rig_check", "fairness", "fairness_check", "catalogue_families"] {
+            assert!(m.contains_key(k), "a Graphalytics document must carry `{k}`");
+        }
+        // The rig block is the harness's block, so two documents compare on it
+        // exactly as harness documents do.
+        assert_eq!(to_json(&m["rig"]), rig.to_json());
+        let Value::Map(fams) = &m["catalogue_families"] else {
+            panic!("catalogue_families is an object");
+        };
+        assert_eq!(
+            fams.get("graphalytics"),
+            Some(&Value::Str(format!(
+                "{:016x}",
+                engram_bench::catalogue::GRAPHALYTICS.digest()
+            )))
+        );
+        let Value::List(f) = &m["failures"] else {
+            panic!("failures is a list");
+        };
+        assert!(f.is_empty(), "a clean run records no failure: {f:?}");
+    }
+
+    #[test]
+    fn an_allowed_mismatch_is_recorded_and_fails_the_document() {
+        let (s, _) = stamps(vec!["rig mismatch, allowed and recorded: quota".to_string()]);
+        let m = render(&s);
+        let Value::List(f) = &m["failures"] else {
+            panic!("failures is a list");
+        };
+        assert_eq!(f.len(), 1, "the allowed mismatch must be in the document: {f:?}");
     }
 }
 

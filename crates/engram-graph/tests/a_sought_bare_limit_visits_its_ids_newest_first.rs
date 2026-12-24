@@ -4,8 +4,8 @@
 //! recency-filtered pick finds its k survivors at the end of id order
 //! instead of reading almost every candidate.
 //!
-//! The production story pick `MATCH (s:NewsStory) WHERE s.primaryTopic =
-//! $t AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff RETURN … LIMIT
+//! The production story pick `MATCH (s:Brook) WHERE s.chestnutLoam =
+//! $t AND s.status <> 'stale' AND s.acornHue > $cutoff RETURN … LIMIT
 //! 5` read 1,324 sought stories ascending — a projected record each — to
 //! answer five recent ones: 9 ms on the mirror against Neo4j's 1.1.
 //!
@@ -60,13 +60,13 @@ fn survives(i: i64) -> bool {
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let ddl =
-        parse_any("CREATE INDEX story_topic FOR (s:Story) ON (s.primaryTopic)").expect("parse ddl");
+        parse_any("CREATE INDEX story_topic FOR (s:Story) ON (s.chestnutLoam)").expect("parse ddl");
     run_stmt(&g, &ddl, BTreeMap::new()).expect("index");
     for i in 0..N {
         let mut m = BTreeMap::new();
-        m.insert("storyId".to_string(), Value::Str(format!("s-{i:04}")));
+        m.insert("chestnutBark".to_string(), Value::Str(format!("s-{i:04}")));
         m.insert(
-            "primaryTopic".to_string(),
+            "chestnutLoam".to_string(),
             Value::Str(if i % 32 == 0 {
                 "crime".into()
             } else {
@@ -81,14 +81,14 @@ fn corpus() -> Graph {
                 "active".into()
             }),
         );
-        m.insert("lastUpdatedAt".to_string(), Value::Str(stamp(i)));
+        m.insert("acornHue".to_string(), Value::Str(stamp(i)));
         m.insert("summary".to_string(), Value::Str("a summary ".repeat(10)));
         g.create_node(&["Story".into()], &m).expect("story");
     }
     g
 }
 
-const PICK: &str = "MATCH (s:Story) WHERE s.primaryTopic = $t AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff RETURN s.storyId AS id LIMIT 5";
+const PICK: &str = "MATCH (s:Story) WHERE s.chestnutLoam = $t AND s.status <> 'stale' AND s.acornHue > $cutoff RETURN s.chestnutBark AS id LIMIT 5";
 
 /// The pick answers the five NEWEST survivors, in id order, reading a
 /// handful of sought records instead of the whole seek.
@@ -121,14 +121,14 @@ fn b_an_ordered_pick_and_a_count_visit_everything() {
         .collect();
     let (got, c) = traced(
         &g,
-        "MATCH (s:Story) WHERE s.primaryTopic = $t AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff RETURN s.storyId AS id ORDER BY id LIMIT 5",
+        "MATCH (s:Story) WHERE s.chestnutLoam = $t AND s.status <> 'stale' AND s.acornHue > $cutoff RETURN s.chestnutBark AS id ORDER BY id LIMIT 5",
     );
     assert_eq!(got, want);
     assert_eq!(count_of(&c, NEWEST), 0, "{c:?}");
     let total = (0..N).filter(|&i| survives(i)).count() as i64;
     let (got, c) = traced(
         &g,
-        "MATCH (s:Story) WHERE s.primaryTopic = $t AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff RETURN count(s) AS n",
+        "MATCH (s:Story) WHERE s.chestnutLoam = $t AND s.status <> 'stale' AND s.acornHue > $cutoff RETURN count(s) AS n",
     );
     assert_eq!(got, vec![vec![Value::Int(total)]]);
     assert_eq!(count_of(&c, NEWEST), 0, "{c:?}");

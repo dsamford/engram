@@ -275,6 +275,36 @@ fn the_histogram_counts_by_the_SAME_tags_the_encoder_writes() {
 }
 
 #[test]
+fn every_assigned_tag_is_named_as_its_constant_and_no_other_byte_is() {
+    // Read the constants from the source, so a tag added without a name (or
+    // named differently from its constant) fails here, not in a dashboard.
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/value.rs"))
+        .expect("value.rs");
+    let mut assigned = std::collections::BTreeMap::new();
+    for line in src.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("pub const ") else { continue };
+        let Some((name, tail)) = rest.split_once(": Tag = Tag(0x") else { continue };
+        let hex = tail.trim_end_matches(");");
+        let b = u8::from_str_radix(hex, 16).expect("a hex tag byte");
+        assigned.insert(b, name.to_string());
+    }
+    assert!(assigned.len() >= 27, "found {} tag constants", assigned.len());
+    for b in 0..=255u8 {
+        let t = Tag::from_byte(b);
+        match assigned.get(&b) {
+            Some(name) => {
+                assert_eq!(t.name(), Some(name.as_str()), "0x{b:02X}");
+                assert_eq!(t.label(), *name);
+            }
+            None => {
+                assert_eq!(t.name(), None, "0x{b:02X} is not assigned");
+                assert_eq!(t.label(), format!("0x{b:02X}"));
+            }
+        }
+    }
+}
+
+#[test]
 fn unknown_tags_are_COUNTED_not_folded_into_other() {
     // An "other" bucket hides growth: a new tag's rollout would read as a
     // static miscellany instead of a curve. Keying by the raw byte keeps every

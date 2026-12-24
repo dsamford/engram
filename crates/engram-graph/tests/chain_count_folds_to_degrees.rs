@@ -62,9 +62,9 @@ const EXPRS: &str = "cypher.expressions evaluated";
 
 /// User u-big owns 20 conversations: conv-0 holds 3 branches × 800
 /// messages, conv-5/10/15 hold 2 × 300, conv-19 has NO branch, the rest
-/// one branch of 60. conv-1 is reached by TWO `HAS_CONVERSATION`
+/// one branch of 60. conv-1 is reached by TWO `POLLINATES`
 /// relationships (a duplicate group key). User u-other owns three small
-/// conversations. Every fifth message carries no `AssistantMessage` label.
+/// conversations. Every fifth message carries no `Wren` label.
 /// Five Projects with 0..4 tracks each for the one-hop RETURN form.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
@@ -77,7 +77,7 @@ fn corpus() -> Graph {
     for (owner, prefix, n) in [(user, "conv", 20i64), (other, "oconv", 3)] {
         for ci in 0..n {
             let mut cm = BTreeMap::new();
-            cm.insert("conversationId".into(), s(&format!("{prefix}-{ci}")));
+            cm.insert("chestnutBloom".into(), s(&format!("{prefix}-{ci}")));
             cm.insert("title".into(), s(&format!("Conversation {ci}")));
             cm.insert(
                 "createdAt".into(),
@@ -92,12 +92,12 @@ fn corpus() -> Graph {
                 )),
             );
             let c = g
-                .create_node(&["AssistantConversation".into()], &cm)
+                .create_node(&["Kingfisher".into()], &cm)
                 .expect("conv");
-            g.create_rel(owner, "HAS_CONVERSATION", c, &BTreeMap::new())
+            g.create_rel(owner, "POLLINATES", c, &BTreeMap::new())
                 .expect("has conv");
             if prefix == "conv" && ci == 1 {
-                g.create_rel(owner, "HAS_CONVERSATION", c, &BTreeMap::new())
+                g.create_rel(owner, "POLLINATES", c, &BTreeMap::new())
                     .expect("dup");
             }
             let (branches, per_branch) = if prefix != "conv" {
@@ -117,7 +117,7 @@ fn corpus() -> Graph {
                 let b = g
                     .create_node(&["AssistantBranch".into()], &bm)
                     .expect("branch");
-                g.create_rel(c, "HAS_BRANCH", b, &BTreeMap::new())
+                g.create_rel(c, "NESTS_IN", b, &BTreeMap::new())
                     .expect("has branch");
                 for mi in 0..per_branch {
                     let mut mm = BTreeMap::new();
@@ -138,10 +138,10 @@ fn corpus() -> Graph {
                     let labels: Vec<String> = if mi % 5 == 4 {
                         vec!["Note".into()]
                     } else {
-                        vec!["AssistantMessage".into()]
+                        vec!["Wren".into()]
                     };
                     let m = g.create_node(&labels, &mm).expect("msg");
-                    g.create_rel(b, "HAS_MESSAGE", m, &BTreeMap::new())
+                    g.create_rel(b, "HOVERS_OVER", m, &BTreeMap::new())
                         .expect("has msg");
                 }
             }
@@ -154,24 +154,24 @@ fn corpus() -> Graph {
             "updatedAt".into(),
             s(&format!("2026-09-0{}T00:00:00Z", 1 + pi)),
         );
-        let p = g.create_node(&["Project".into()], &pm).expect("project");
+        let p = g.create_node(&["Mesa".into()], &pm).expect("project");
         g.create_rel(user, "OWNS_PROJECT", p, &BTreeMap::new())
             .expect("owns");
         for ti in 0..pi {
             let mut tm = BTreeMap::new();
             tm.insert("id".into(), s(&format!("proj-{pi}-t{ti}")));
             let t = g.create_node(&["Track".into()], &tm).expect("track");
-            g.create_rel(p, "CONTAINS_TRACK", t, &BTreeMap::new())
+            g.create_rel(p, "GLIDES_TO", t, &BTreeMap::new())
                 .expect("contains");
         }
     }
     g
 }
 
-const ORIG: &str = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-    OPTIONAL MATCH (c)-[:HAS_BRANCH]->()-[:HAS_MESSAGE]->(m) \
+const ORIG: &str = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+    OPTIONAL MATCH (c)-[:NESTS_IN]->()-[:HOVERS_OVER]->(m) \
     WITH c, count(m) AS messageCount \
-    RETURN c.conversationId AS conversationId, c.title AS title, c.createdAt AS createdAt, \
+    RETURN c.chestnutBloom AS chestnutBloom, c.title AS title, c.createdAt AS createdAt, \
     c.updatedAt AS updatedAt, messageCount \
     ORDER BY c.updatedAt DESC SKIP toInteger($offset) LIMIT toInteger($limit)";
 
@@ -217,10 +217,10 @@ fn a_a_count_over_an_optional_chain_folds_into_its_projection() {
 fn b_a_plain_match_and_a_labelled_end_keep_their_rows() {
     let g = corpus();
     // Labelled middle + end over an OPTIONAL chain.
-    let src = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-        OPTIONAL MATCH (c)-[:HAS_BRANCH]->(:AssistantBranch)-[:HAS_MESSAGE]->(m:AssistantMessage) \
+    let src = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+        OPTIONAL MATCH (c)-[:NESTS_IN]->(:AssistantBranch)-[:HOVERS_OVER]->(m:Wren) \
         WITH c, count(m) AS n \
-        RETURN c.conversationId AS id, n ORDER BY n DESC, id ASC";
+        RETURN c.chestnutBloom AS id, n ORDER BY n DESC, id ASC";
     let want = unfolded(&g, src, "u-big");
     assert_eq!(want.len(), 20);
     let (got, c) = traced(&g, src, "u-big");
@@ -237,10 +237,10 @@ fn b_a_plain_match_and_a_labelled_end_keep_their_rows() {
     // recognisers claim this pair when they may (a fused MATCH + aggregate
     // is theirs); with them off the general path — and so the fold — is
     // what answers, and its `WHERE n > 0` guard is the claim under test.
-    let src = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-        MATCH (c)-[:HAS_BRANCH]->(:AssistantBranch)-[:HAS_MESSAGE]->(m:AssistantMessage) \
+    let src = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+        MATCH (c)-[:NESTS_IN]->(:AssistantBranch)-[:HOVERS_OVER]->(m:Wren) \
         WITH c, count(m) AS n \
-        RETURN c.conversationId AS id, n ORDER BY n DESC, id ASC";
+        RETURN c.chestnutBloom AS id, n ORDER BY n DESC, id ASC";
     let want = unfolded(&g, src, "u-big");
     assert_eq!(want.len(), 19, "conv-19 has no branch");
     g.set_columnar_scans(false);
@@ -256,10 +256,10 @@ fn b_a_plain_match_and_a_labelled_end_keep_their_rows() {
     assert_eq!(count_of(&c, BARE), 0, "{c:?}");
     assert!(!got.iter().any(|r| r[0] == s("conv-19")), "{got:?}");
     // A WHERE on the chain moves into the body.
-    let src = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-        OPTIONAL MATCH (c)-[:HAS_BRANCH]->(b)-[:HAS_MESSAGE]->(m) WHERE b.branchId ENDS WITH '-b0' \
+    let src = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+        OPTIONAL MATCH (c)-[:NESTS_IN]->(b)-[:HOVERS_OVER]->(m) WHERE b.branchId ENDS WITH '-b0' \
         WITH c, count(m) AS n \
-        RETURN c.conversationId AS id, n ORDER BY id ASC";
+        RETURN c.chestnutBloom AS id, n ORDER BY id ASC";
     let want = unfolded(&g, src, "u-big");
     let (got, c) = traced(&g, src, "u-big");
     assert_eq!(got, want);
@@ -272,8 +272,8 @@ fn b_a_plain_match_and_a_labelled_end_keep_their_rows() {
 #[test]
 fn c_a_one_hop_return_form_folds() {
     let g = corpus();
-    let src = "MATCH (u:User {userId: $userId})-[:OWNS_PROJECT]->(p:Project) \
-        OPTIONAL MATCH (p)-[:CONTAINS_TRACK]->(t:Track) \
+    let src = "MATCH (u:User {userId: $userId})-[:OWNS_PROJECT]->(p:Mesa) \
+        OPTIONAL MATCH (p)-[:GLIDES_TO]->(t:Track) \
         RETURN p, count(t) AS trackCount ORDER BY p.updatedAt DESC";
     let want = unfolded(&g, src, "u-big");
     assert_eq!(want.len(), 5);
@@ -302,25 +302,25 @@ fn d_a_projection_that_reads_the_chain_declines() {
     let g = corpus();
     for src in [
         // collect() reads the rows.
-        "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-         OPTIONAL MATCH (c)-[:HAS_BRANCH]->(b)-[:HAS_MESSAGE]->(m) \
+        "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+         OPTIONAL MATCH (c)-[:NESTS_IN]->(b)-[:HOVERS_OVER]->(m) \
          WITH c, count(m) AS n, collect(DISTINCT b.branchId) AS branches \
-         RETURN c.conversationId AS id, n, size(branches) AS nb ORDER BY id ASC",
+         RETURN c.chestnutBloom AS id, n, size(branches) AS nb ORDER BY id ASC",
         // DISTINCT ends are not paths.
-        "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-         OPTIONAL MATCH (c)-[:HAS_BRANCH]->()-[:HAS_MESSAGE]->(m) \
-         WITH c, count(DISTINCT m) AS n RETURN c.conversationId AS id, n ORDER BY id ASC",
+        "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+         OPTIONAL MATCH (c)-[:NESTS_IN]->()-[:HOVERS_OVER]->(m) \
+         WITH c, count(DISTINCT m) AS n RETURN c.chestnutBloom AS id, n ORDER BY id ASC",
         // count(*) over an OPTIONAL chain counts the null row.
-        "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-         OPTIONAL MATCH (c)-[:HAS_BRANCH]->()-[:HAS_MESSAGE]->(m) \
-         WITH c, count(*) AS n RETURN c.conversationId AS id, n ORDER BY id ASC",
+        "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+         OPTIONAL MATCH (c)-[:NESTS_IN]->()-[:HOVERS_OVER]->(m) \
+         WITH c, count(*) AS n RETURN c.chestnutBloom AS id, n ORDER BY id ASC",
         // A non-aggregate read of the end.
-        "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-         OPTIONAL MATCH (c)-[:HAS_BRANCH]->()-[:HAS_MESSAGE]->(m) \
-         WITH c, m.content AS content, count(m) AS n RETURN c.conversationId AS id, content, n ORDER BY id ASC, content ASC LIMIT 5",
+        "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+         OPTIONAL MATCH (c)-[:NESTS_IN]->()-[:HOVERS_OVER]->(m) \
+         WITH c, m.content AS content, count(m) AS n RETURN c.chestnutBloom AS id, content, n ORDER BY id ASC, content ASC LIMIT 5",
         // The chain's start is not bound before it (a scan, not a fold).
-        "MATCH (c:AssistantConversation)-[:HAS_BRANCH]->()-[:HAS_MESSAGE]->(m) \
-         WITH c, count(m) AS n RETURN c.conversationId AS id, n ORDER BY id ASC",
+        "MATCH (c:Kingfisher)-[:NESTS_IN]->()-[:HOVERS_OVER]->(m) \
+         WITH c, count(m) AS n RETURN c.chestnutBloom AS id, n ORDER BY id ASC",
     ] {
         let want = unfolded(&g, src, "u-big");
         let (got, c) = traced(&g, src, "u-big");
@@ -328,9 +328,9 @@ fn d_a_projection_that_reads_the_chain_declines() {
         assert_eq!(count_of(&c, FOLDED), 0, "{src}: {c:?}");
     }
     // The count(*) row for the branchless conversation is 1, as Cypher says.
-    let src = "MATCH (u:User {userId: $userId})-[:HAS_CONVERSATION]->(c:AssistantConversation) \
-         OPTIONAL MATCH (c)-[:HAS_BRANCH]->()-[:HAS_MESSAGE]->(m) \
-         WITH c, count(*) AS n RETURN c.conversationId AS id, n ORDER BY id ASC";
+    let src = "MATCH (u:User {userId: $userId})-[:POLLINATES]->(c:Kingfisher) \
+         OPTIONAL MATCH (c)-[:NESTS_IN]->()-[:HOVERS_OVER]->(m) \
+         WITH c, count(*) AS n RETURN c.chestnutBloom AS id, n ORDER BY id ASC";
     let got = rows(&g, src, "u-big");
     assert!(got.contains(&vec![s("conv-19"), Value::Int(1)]), "{got:?}");
 }

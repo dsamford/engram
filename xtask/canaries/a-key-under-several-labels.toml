@@ -1,0 +1,96 @@
+# A start whose WHERE pins a key under an OR of labels is sought in each, under
+# a gate of GraphLayer's (ledger L-2712).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2712-a-constraints-label-among-several-is-walked"
+gate = "D3"
+what = "a label past the seek's floor whose key a uniqueness constraint covers is taken to have no seek, so its every member is read for the one node of the key"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if recorded && !(small && graph.validates_reads()) {
+'''
+new = '''
+        if recorded && small && !graph.validates_reads() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_key_under_several_labels_is_sought_in_each"
+fn = "a_constraints_label_among_several_is_sought_by_its_markers"
+expect = "the labels' members were read"
+
+[[canary]]
+name = "d3-l2712-one-label-with-no-seek-walks-them-all"
+gate = "D3"
+what = "one label with neither a constraint nor an index on the key has every label's members read, those with a seek too"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            None if recorded => unsought.push(label),
+'''
+new = '''
+            None if recorded && candidates.is_empty() => unsought.push(label),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_key_under_several_labels_is_sought_in_each"
+fn = "a_label_with_no_seek_is_walked_alone"
+expect = "one label with no seek had them all walked"
+
+[[canary]]
+name = "d3-l2712-the-markers-are-sought-where-nothing-is-registered"
+gate = "D3"
+what = "with precision locking off, a transaction that can write seeks labels its walk had recorded every member of, and registers nothing in their place"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let recorded = !graph.validates_reads() || graph.records_hop_reads();
+'''
+new = '''
+    let recorded = true;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_key_under_several_labels_is_sought_in_each"
+fn = "where_nothing_is_registered_the_labels_are_walked"
+expect = "sought in a transaction whose commit has only the walk's reads to go by"
+
+[[canary]]
+name = "d3-l2712-a-label-with-no-seek-is-left-out"
+gate = "D3"
+what = "a label with no seek is passed over beside the others' seeks, so its node is not found"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+beside the others' seeks");
+            ids.extend(graph.members(Some(label))?.iter());
+'''
+new = '''
+beside the others' seeks");
+            ids.extend(graph.members(Some(label))?.iter().take(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_key_under_several_labels_is_sought_in_each"
+fn = "a_label_with_no_seek_is_walked_alone"
+expect = "a label with no seek answers otherwise than its walk"
+
+[[canary]]
+name = "d3-l2712-one-clause-reads-its-labels-whole"
+gate = "D3"
+what = "one clause that returns properties of a node of any of several labels is not sought, so each label's columns are read whole for the one node of the key"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            if any_of.is_empty() || !plan.seeks.is_empty() {
+'''
+new = '''
+            if any_of.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_key_under_several_labels_is_sought_in_each"
+fn = "one_clause_that_returns_properties_is_sought_in_each_label"
+expect = "properties, E-tied, the first run: the labels were read whole and not sought"

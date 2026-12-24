@@ -28,6 +28,7 @@
 // warning is opted out here rather than documenting every field of a private
 // harness. The behavioural contract lives in the module doc above.
 #![allow(missing_docs)]
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -685,7 +686,11 @@ pub enum Outcome {
     Skip(String),
 }
 
-fn fresh_graph() -> Graph {
+/// The graph every scenario runs on: empty, its rows bounded, its wall
+/// clock fixed, and precision locking as `ENGRAM_TCK_PRECISION_LOCKING`
+/// says. Public for the strict error measurement (`tests/strict_errors.rs`),
+/// which runs its scenarios on this graph and no copy of it.
+pub fn fresh_graph() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     // Bound materialisation so a pathological scenario (a Cartesian blow-up, a
     // huge intermediate) fails fast rather than running the baseline out of
@@ -808,7 +813,9 @@ fn result_order(t: &str) -> Option<(bool, bool)> {
     ))
 }
 
-fn is_error_assertion(t: &str) -> bool {
+/// Whether step text `t` asserts an error (`a SyntaxError should be raised
+/// at compile time: …`), as [`run_scenario`] reads one.
+pub fn is_error_assertion(t: &str) -> bool {
     t.contains("should be raised") || t.starts_with("a ") && t.contains("Error")
 }
 

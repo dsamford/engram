@@ -15,7 +15,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 ///
 /// A derivation that did not land near the old constant on the hardware the old
 /// constant was chosen for would be a different guard wearing its name. The
-/// original bench pods carried 8-16 GiB and the constant was 20M, so the
+/// original benchmark machines carried 8-16 GiB and the constant was 20M, so the
 /// derivation there has to be the same SIZE of number — within a factor of two.
 ///
 /// A factor of two rather than a bracket, deliberately. This test first asserted
@@ -91,7 +91,7 @@ fn the_clamps_hold_and_zero_is_never_derived() {
 /// The real machine derives something sane, whatever this machine is.
 #[test]
 fn this_machine_derives_a_usable_budget() {
-    let (budget, why) = engram_server::auto_row_budget();
+    let (budget, why) = engram_server::auto_row_budget(None);
     assert!(budget >= 1_000_000, "derived {budget} on this host: {why}");
     assert!(
         why.contains("per row"),
@@ -116,7 +116,7 @@ fn this_machine_derives_a_usable_budget() {
 
 #[test]
 fn nothing_named_derives_from_the_container() {
-    let (budget, why) = engram_server::resolve_row_budget(None);
+    let (budget, why) = engram_server::resolve_row_budget(None, None);
     let derived = budget.expect("deriving must produce a budget, never unlimited");
     assert!(
         derived >= 1_000_000,
@@ -124,7 +124,7 @@ fn nothing_named_derives_from_the_container() {
     );
     assert_eq!(
         derived,
-        engram_server::auto_row_budget().0,
+        engram_server::auto_row_budget(None).0,
         "the resolved budget must BE the derived one; announcing one number \
          and installing another is the defect this test exists for"
     );
@@ -132,7 +132,7 @@ fn nothing_named_derives_from_the_container() {
 
 #[test]
 fn an_explicit_value_wins_including_a_large_one() {
-    let (budget, why) = engram_server::resolve_row_budget(Some(400_000_000));
+    let (budget, why) = engram_server::resolve_row_budget(Some(400_000_000), None);
     assert_eq!(
         budget,
         Some(400_000_000),
@@ -143,7 +143,7 @@ fn an_explicit_value_wins_including_a_large_one() {
 
 #[test]
 fn explicit_zero_is_unlimited_not_a_budget_of_zero() {
-    let (budget, why) = engram_server::resolve_row_budget(Some(0));
+    let (budget, why) = engram_server::resolve_row_budget(Some(0), None);
     assert_eq!(
         budget, None,
         "0 spells UNLIMITED so the flag stays one type; a literal Some(0) \
@@ -157,7 +157,7 @@ fn the_announced_number_is_the_installed_number() {
     // force. If the string and the value can disagree, a refusal three hours
     // later is untraceable — which is exactly how the SF10 q7 failure read.
     for explicit in [None, Some(7_654_321), Some(0)] {
-        let (budget, why) = engram_server::resolve_row_budget(explicit);
+        let (budget, why) = engram_server::resolve_row_budget(explicit, None);
         match budget {
             None => assert!(
                 why.contains("unlimited"),
@@ -170,4 +170,19 @@ fn the_announced_number_is_the_installed_number() {
             ),
         }
     }
+}
+
+/// An unlimited row budget is a weakened default, said at boot and recorded in
+/// the boot report (the review of #28): with no budget there is no list bound
+/// either, unless `[limits] list_values` sets one, and the report says which.
+#[test]
+fn an_unlimited_row_budget_is_a_weakened_default() {
+    assert_eq!(engram_server::row_budget_weakened(Some(1_000_000), None), None);
+    assert_eq!(engram_server::row_budget_weakened(Some(100), Some(0)), None, "the list key reports itself");
+    let open = engram_server::row_budget_weakened(None, None).expect("no budget is reported");
+    assert!(open.starts_with("row budget: unlimited") && open.contains("a list of any length"), "{open}");
+    let rows_only = engram_server::row_budget_weakened(None, Some(1_000)).expect("no budget is reported");
+    assert!(!rows_only.contains("list"), "a list allowance is set, so lists are bounded: {rows_only}");
+    let (budget, _) = engram_server::resolve_row_budget(Some(0), None);
+    assert!(engram_server::row_budget_weakened(budget, None).is_some(), "--row-budget 0 is the unlimited budget");
 }

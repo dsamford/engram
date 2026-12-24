@@ -134,7 +134,9 @@ fn a_result_that_reads_the_correlated_node_is_not_grouped() {
     // carry different properties. A map that reads it must therefore keep
     // walking per row — and must still be right.
     let g = corpus(12, 2, 3);
-    let q = "MATCH (tag:Tag {k: 0}) MATCH (p:Person)-[:KNOWS]->(f:Person)          WITH tag, p, f          RETURN sum(size([(tag)<-[:HAS_TAG]-(m:Message)-[:HAS_CREATOR]->(f) | f.k])) AS n";
+    let q = "MATCH (tag:Tag {k: 0}) MATCH (p:Person)-[:KNOWS]->(f:Person) \
+             WITH tag, p, f \
+             RETURN sum(size([(tag)<-[:HAS_TAG]-(m:Message)-[:HAS_CREATOR]->(f) | f.k])) AS n";
     let (rows, t) = engram_observe::with_trace(|| run(&g, q));
     // 12 people x 2 hubs x 3 messages, each contributing one element
     assert_eq!(rows, vec![vec![Value::Int(72)]], "{rows:?}");

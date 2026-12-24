@@ -1,0 +1,1273 @@
+# The plants of a road made for one shape of statement (ledger L-2726): with any one of them,
+# a statement near the shape is answered by the road, and apart from the general plan.
+#
+# Every change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2726-a-rollup-takes-a-hop-that-comes-back"
+gate = "D3"
+what = "a count rolled up two hops takes a hop that ends on a node already bound, and counts the walks that don't come back to it"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if h1.tgt.is_some() || h2.tgt.is_some() {
+'''
+new = '''
+    if h1.tgt.is_some() && h2.tgt.is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_count_rolled_up_two_hops"
+expect = "the second hop comes back: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-rollup-walks-a-relationship-twice"
+gate = "D3"
+what = "a count rolled up two hops of one type counts a walk that goes over one relationship twice"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if h1.track || h2.track {
+        return Ok(None);
+    }
+    let (Some(vi_a), Some(vi_mid), Some(vi_far)) = (
+'''
+new = '''
+    let (Some(vi_a), Some(vi_mid), Some(vi_far)) = (
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_count_rolled_up_two_hops"
+expect = "one type twice: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-the-newest-by-an-index-of-any-label"
+gate = "D3"
+what = "the newest by a property's index are given whatever their label, where the pattern asks for one"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        if winner_ids.iter().any(|m| !labelled.contains(*m)) {
+'''
+new = '''
+        if winner_ids.iter().all(|m| !labelled.contains(*m)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_newest_of_what_a_set_points_at"
+expect = "the end has a label: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-the-newest-of-a-node-carried-twice-once"
+gate = "D3"
+what = "a node carried twice into the hop has its rows once"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if !plan.distinct {
+        return None;
+    }
+
+    let MultiStageTail::Core(core) = &plan.tail else {
+'''
+new = '''
+    let MultiStageTail::Core(core) = &plan.tail else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_newest_of_what_a_set_points_at"
+expect = "carried twice: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-the-newest-cut-by-a-nodes-id"
+gate = "D3"
+what = "a tie at the last place of a page is cut by the node's id where the second key is a string"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let Value::Int(i) = v else {
+                counted!("graph.index-ordered topk declined (a tie of no integer)");
+                return Ok(None);
+            };
+'''
+new = '''
+            let Value::Int(i) = v else {
+                counted!("graph.index-ordered topk declined (a tie of no integer)");
+                continue;
+            };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_newest_of_what_a_set_points_at"
+expect = "a tie of strings: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-the-newest-below-a-bound-of-their-own"
+gate = "D3"
+what = "a bound that reads the node itself is evaluated where no node is bound, and the statement refused"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if reads_a_name(rhs) {
+'''
+new = '''
+    if reads_a_name(rhs) && plan.s2_wheres.len() > 1 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_newest_of_what_a_set_points_at"
+expect = "a bound the node has: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-tree-walked-past-its-bound"
+gate = "D3"
+what = "a tree's walk of at most so many steps is walked to its end"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        Some(vl) if vl.min == Some(0) && vl.max.is_none() => {}
+'''
+new = '''
+        Some(vl) if vl.min == Some(0) => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_tree_walked_from_a_name"
+expect = "a walk with an upper bound: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-tree-without-the-node-it-is-named-for"
+gate = "D3"
+what = "a named node that has both labels, a walk of length zero, is missing from the tree found by its name"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if is_a(id) && is_b(id) {
+                counted!("graph.anchored hierarchy collect declined (a named node has both labels)");
+                return Ok(None);
+            }
+'''
+new = '''
+            if is_a(id) && is_b(id) {
+                counted!("graph.anchored hierarchy collect declined (a named node has both labels)");
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_tree_walked_from_a_name"
+expect = "one label at both ends: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-tree-without-a-walk-through-another"
+gate = "D3"
+what = "a named node that reaches the other label through a node of neither is missing"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                    counted!("graph.anchored hierarchy collect declined (a named node's walk goes on)");
+                    return Ok(None);
+'''
+new = '''
+                    counted!("graph.anchored hierarchy collect declined (a named node's walk goes on)");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_tree_walked_from_a_name"
+expect = "a named node whose walk goes on: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-trees-list-counted-as-a-set"
+gate = "D3"
+what = "a tree's list, which holds each node once, is counted where the pattern has a node once for each walk"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+            .is_some_and(|list| only_in_reads(&cl[2..], list));
+'''
+new = '''
+            .is_some_and(|list| only_in_reads(&cl[2..], list) || !list.is_empty());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_tree_walked_from_a_name"
+expect = "a list that is counted: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-friends-newest-past-a-condition"
+gate = "D3"
+what = "friends' newest messages are merged past a condition the merge doesn't read"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if plan.wheres.len() != 2 || !ic2_ties_by_id('''
+new = '''
+    if !ic2_ties_by_id('''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_roads_of_one_schemas_names"
+expect = "a condition on the message: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-friends-newest-cut-by-another-key"
+gate = "D3"
+what = "friends' newest messages are cut by their id whatever the second key"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    !tie.desc && prop_of_var(e) == Some((message_var, "id"))
+'''
+new = '''
+    prop_of_var(e) == Some((message_var, "id"))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_roads_of_one_schemas_names"
+expect = "the tie the other way: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-message-of-one-of-its-creators"
+gate = "D3"
+what = "a message with two creators is listed under one"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+                several |= creator.is_some();
+'''
+new = '''
+                several |= creator == Some(u64::MAX);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_roads_of_one_schemas_names"
+expect = "a message with two creators, its rows alike: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-window-of-its-last-bound"
+gate = "D3"
+what = "a window with two bounds on one side keeps the last one written"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+                if held.is_some() {
+                    return Ok(None);
+                }
+'''
+new = '''
+                if held.is_some() && date_prop.is_none() {
+                    return Ok(None);
+                }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_roads_of_one_schemas_names"
+expect = "two lower bounds: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-company-twice-in-a-country-once"
+gate = "D3"
+what = "a company related to a country twice gives its row once"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if twice {
+'''
+new = '''
+    if twice && company_set.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_roads_of_one_schemas_names"
+expect = "a company twice in the country: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-tree-past-its-limit"
+gate = "D3"
+what = "a tree's list is given though its WITH has a LIMIT that lets no row through"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    let as_a_set = wp0.limit.is_none()
+'''
+new = '''
+    let as_a_set = wp0.limit.as_ref().is_none_or(|_| true)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_tree_walked_from_a_name"
+expect = "a limit on the list's own row: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-friends-of-everybody"
+gate = "D3"
+what = "the friends whose newest messages are merged are not those of the person asked for, where the label is too small for a seek"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    let anchored: Vec<WherePred> = plan.wheres.iter().filter(|w| w.var == plan.a_var).cloned().collect();
+'''
+new = '''
+    let anchored: Vec<WherePred> = plan.wheres.iter().filter(|w| w.var == plan.a_var && w.props.is_empty()).cloned().collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_roads_of_one_schemas_names"
+expect = "the premise: the road takes its own shape"
+
+[[canary]]
+name = "d3-l2726-one-person-for-all-of-an-id"
+gate = "D3"
+what = "every row of friends' newest messages names the first of several people the anchor found"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if persons.len() > 1 {
+'''
+new = '''
+    if persons.len() > usize::MAX - 1 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "the_roads_of_one_schemas_names"
+expect = "two people of one id: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-hop-goes-over-its-walk"
+gate = "D3"
+what = "a walk and a hop of its type are answered apart, and the hop goes over a relationship of the walk"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if rel0.types.is_empty() || path.hops[1..].iter().any(|(r, _)| meets(r)) {
+'''
+new = '''
+    if rel0.types.is_empty() && path.hops[1..].iter().any(|(r, _)| meets(r)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_walk_and_then_a_hop"
+expect = "a hop of the walk's type: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-hop-back-to-its-walk-binds-anew"
+gate = "D3"
+what = "a hop that comes back to the walk's start ends on any node"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if path.hops[1..].iter().any(|(_, n)| n.var.is_some() && walked.contains(&n.var.as_deref())) {
+'''
+new = '''
+    if path.hops[1..].iter().any(|(_, n)| n.var.is_none() && walked.contains(&n.var.as_deref())) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_walk_and_then_a_hop"
+expect = "a hop back to the start: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-shortest-path-by-two-relationships"
+gate = "D3"
+what = "a shortest path of one hop is given once for each relationship between its ends"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+    (path.var.is_none() && path.shortest.is_none() && path.hops.len() == 1).then_some(path)
+'''
+new = '''
+    (path.var.is_none() && path.hops.len() == 1).then_some(path)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_shortest_path_of_one_hop"
+expect = "a page: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-rows-counted-with-the-one-put-in"
+gate = "D3"
+what = "a count of rows over an OPTIONAL MATCH counts the row each group was given for having none"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    let counts_the_post = matches!(tail.site_args.as_slice(), [SiteArgPlan::Node(2)]);
+'''
+new = '''
+    let counts_the_post = matches!(tail.site_args.as_slice(), [_]);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_count_over_a_collected_set"
+expect = "rows counted: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-the-row-put-in-is-a-group"
+gate = "D3"
+what = "a grouping by the optional node has a row for the rows put in for groups without one"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if !matches!(tail.group_keys.as_slice(), [key] if matches!(key.kind, GroupKind::Node(1))) {
+'''
+new = '''
+    if !matches!(tail.group_keys.as_slice(), [key] if matches!(key.kind, GroupKind::Node(_))) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_count_over_a_collected_set"
+expect = "grouped by the last, each found: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-walks-split-lets-go-of-a-bound-node"
+gate = "D3"
+what = "a walk's split takes a hop's end bound by a clause before for a new name, and any node answers to it"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if path.hops.iter().any(|(_, n)| n.var.as_ref().is_some_and(|v| in_scope.contains(v))) {
+'''
+new = '''
+    if path.hops.is_empty() && !in_scope.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pipeline::split_scope_tests::a_walk_is_split_only_where_its_second_half_names_nothing_from_before"
+expect = "a name bound before was let go of"
+
+[[canary]]
+name = "d3-l2726-a-walks-split-lets-go-of-a-maps-name"
+gate = "D3"
+what = "a walk's split leaves a map on a hop's end that reads a name the WITH it puts in doesn't carry"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if path.hops[1..].iter().any(|(_, n)| n.props.as_ref().is_some_and(reads_a_name)) {
+'''
+new = '''
+    if path.hops[1..].is_empty() && path.start.props.as_ref().is_some_and(reads_a_name) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pipeline::split_scope_tests::a_walk_is_split_only_where_its_second_half_names_nothing_from_before"
+expect = "a map lost the name it reads"
+
+[[canary]]
+name = "d3-l2726-a-node-from-before-at-a-hops-end-is-any"
+gate = "D3"
+what = "a node a prelude found, named at a hop's end, is any node of the pattern"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        if writes_the_name(&cl[2..], &col, false) || bound_before_its_start(&cl[2..], &col) {
+'''
+new = '''
+        if writes_the_name(&cl[2..], &col, false) || bound_before_its_start(&cl[..1], &format!(" {col}")) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_name_from_a_clause_before"
+expect = "at a hop's end: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-name-written-again-is-the-old-value"
+gate = "D3"
+what = "a prelude's name written again further on keeps the prelude's value"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        if writes_the_name(&cl[2..], &col, false) || bound_before_its_start(&cl[2..], &col) {
+'''
+new = '''
+        if bound_before_its_start(&cl[2..], &col) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_name_from_a_clause_before"
+expect = "written again by the RETURN: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-start-loses-its-own-label"
+gate = "D3"
+what = "a path's start that has a label beside the prelude's loses it"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+                            if starts_with_another_label(&cl[2 + idx], col, &anchor.labels) {
+'''
+new = '''
+                            if starts_with_another_label(&cl[2 + idx], col, &anchor.labels) && idx > 99 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_name_from_a_clause_before"
+expect = "with a label of its own: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-count-of-nothing-is-a-row-without-its-key"
+gate = "D3"
+what = "a constant grouping key is dropped where it is the only one, and a count over no row is a row of zero"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        if !kept.is_empty() && kept.len() < proj.items.len() && (grouped || !folds || unwound) {
+'''
+new = '''
+        if !kept.is_empty() && kept.len() < proj.items.len() && (grouped || !folds || unwound || i < usize::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_name_from_a_clause_before"
+expect = "a count of nothing: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-renamed-node-takes-a-columns-name"
+gate = "D3"
+what = "an unwound node renamed to the collected one's name gives it to a column, or orders by a column of that name"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        if writes_the_name(tail, x, true) || writes_the_name(tail, f, true) {
+'''
+new = '''
+        if writes_the_name(tail, x, true) && writes_the_name(tail, f, true) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_name_from_a_clause_before"
+expect = "an unwound name, and a column of the collected one's: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-an-order-reads-the-column-that-took-its-name"
+gate = "D3"
+what = "an ORDER BY of a WITH reads the RETURN's column that took its name"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if rp.items.iter().any(taken) {
+'''
+new = '''
+    if rp.items.len() > 99 && rp.items.iter().any(taken) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_name_from_a_clause_before"
+expect = "a RETURN's column for the ORDER BY's: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-walk-of-no-step-asks-for-its-type"
+gate = "D3"
+what = "a walk of `*0..` over a type the graph holds no relationship of reaches nothing, its start neither"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        if matches!(&tokens, Some(v) if v.is_empty()) && !hop.from_zero {
+'''
+new = '''
+        if matches!(&tokens, Some(v) if v.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_walk_of_no_step_over_a_type_nobody_has"
+expect = "a type nobody has: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-page-orders-by-the-node-for-its-column"
+gate = "D3"
+what = "a page ordered by a column that has its node's name is ordered by the node"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if orders_by_a_column_named_as_a_var(proj, false, |v| chain.vars.iter().any(|x| x == v)) {
+'''
+new = '''
+    if orders_by_a_column_named_as_a_var(proj, false, |v| chain.vars.is_empty() && v.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_column_named_as_the_node_it_was_made_from"
+expect = "a page: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-hops-page-orders-by-the-node-for-its-column"
+gate = "D3"
+what = "a hop's page the pipeline left, ordered by a column that has its node's name, is ordered by the node"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+    if crate::pipeline::orders_by_a_column_named_as_a_var(proj, false, |v| v == a_var || v == b_var) {
+'''
+new = '''
+    if crate::pipeline::orders_by_a_column_named_as_a_var(proj, false, |v| v == a_var && v == b_var) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_column_named_as_the_node_it_was_made_from"
+expect = "a page: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-lists-page-orders-by-the-node-for-its-column"
+gate = "D3"
+what = "a page of what an unwound list points at, ordered by a column that has its node's name, is ordered by the node"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+    if crate::pipeline::orders_by_a_column_named_as_a_var(proj, false, |v| v == f_var || v == m_var) {
+'''
+new = '''
+    if crate::pipeline::orders_by_a_column_named_as_a_var(proj, false, |v| v == f_var && v == m_var) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_column_named_as_the_node_it_was_made_from"
+expect = "a page after a list: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-shortest-path-is-one-for-every-start"
+gate = "D3"
+what = "the shortest paths from every start an unnamed end can be are taken for one start's"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let key = (start, p.at);
+'''
+new = '''
+        let key = (start.min(0), p.at);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_shortest_path_is_one_for_each_pair_of_ends"
+expect = "both ends named: not one shortest path for each pair of ends"
+
+[[canary]]
+name = "d3-l2726-a-shortest-path-is-one-for-every-end"
+gate = "D3"
+what = "the shortest paths to every end are taken for one end's"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let key = (start, p.at);
+'''
+new = '''
+        let key = (start, p.at.min(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_shortest_path_is_one_for_each_pair_of_ends"
+expect = "both ends named: not one shortest path for each pair of ends"
+
+[[canary]]
+name = "d3-l2726-a-label-page-orders-by-the-node-for-its-map"
+gate = "D3"
+what = "a page over a label ordered by a key its map doesn't hold is ordered by the node's"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+    if crate::pipeline::orders_by_a_column_named_as_a_var(proj, true, |v| v == var) {
+        return None;
+    }
+    let mut order = Vec::with_capacity(proj.order.len());
+    for o in &proj.order {
+        let e = match &o.expr {
+'''
+new = '''
+    if crate::pipeline::orders_by_a_column_named_as_a_var(proj, true, |v| v.is_empty()) {
+        return None;
+    }
+    let mut order = Vec::with_capacity(proj.order.len());
+    for o in &proj.order {
+        let e = match &o.expr {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_map_named_as_the_node_it_was_made_from"
+expect = "a key not in the map: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-stages-page-orders-by-the-node-for-its-map"
+gate = "D3"
+what = "a stage's page ordered by a key its map doesn't hold is ordered by the node's"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        if crate::pipeline::orders_by_a_column_named_as_a_var(proj, true, |v| v == var) {
+            return None;
+        }
+        let mut order = Vec::with_capacity(proj.order.len());
+'''
+new = '''
+        if crate::pipeline::orders_by_a_column_named_as_a_var(proj, true, |v| v.is_empty()) {
+            return None;
+        }
+        let mut order = Vec::with_capacity(proj.order.len());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_map_named_as_the_node_it_was_made_from"
+expect = "a key not in the map: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-nodes-own-map-loses-its-road"
+gate = "D3"
+what = "a page of a node's own map, ordered by a property of it, is sent to the general plan"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+                || (its_own_map && reads_its_properties_alone(&o.expr, a));
+'''
+new = '''
+                || (its_own_map && !reads_its_properties_alone(&o.expr, a));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_map_named_as_the_node_it_was_made_from"
+expect = "the node's own map lost its road"
+
+[[canary]]
+name = "d3-l2726-any-map-is-taken-for-its-node"
+gate = "D3"
+what = "a map that holds some of its node's properties is taken for all of them, and a page is ordered by one it doesn't hold"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+                is(of) && matches!(items.as_slice(), [MapProjectionItem::AllProperties])
+'''
+new = '''
+                is(of) && !matches!(items.as_slice(), [MapProjectionItem::Variable(_)])
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_map_named_as_the_node_it_was_made_from"
+expect = "a key not picked: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-function-is-asked-of-a-node-by-its-id"
+gate = "D3"
+what = "a function is asked of a node read by its id alone, so its labels are none and its properties too"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+            if args.iter().any(whole) && !matches!(name.to_ascii_lowercase().as_str(), "id" | "elementid") {
+'''
+new = '''
+            if args.is_empty() && args.iter().any(whole) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_node_read_whole_after_a_hop"
+expect = "labels as key: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-case-gives-out-a-node-by-its-id"
+gate = "D3"
+what = "a CASE gives out a node read by its id alone"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+            if arms.iter().any(|(_, then)| whole(then)) || otherwise.as_deref().is_some_and(whole) {
+'''
+new = '''
+            if arms.is_empty() && otherwise.as_deref().is_some_and(whole) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_node_read_whole_after_a_hop"
+expect = "the node by a CASE, collected: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-map-holds-a-node-by-its-id"
+gate = "D3"
+what = "a map holds a node read by its id alone"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+            if entries.iter().any(|(_, v)| whole(v)) {
+'''
+new = '''
+            if entries.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_node_read_whole_after_a_hop"
+expect = "the node in a map, collected: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-list-holds-a-node-by-its-id"
+gate = "D3"
+what = "a list holds a node read by its id alone"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+            if items.iter().any(whole) {
+'''
+new = '''
+            if items.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_node_read_whole_after_a_hop"
+expect = "the node in a list, collected: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-count-of-no-match-is-no-row"
+gate = "D3"
+what = "a count of a MATCH that found nothing, with nothing to group it, is no row where it is one of 0"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                if !optional && grouped {
+'''
+new = '''
+                if !optional && (grouped || counts > 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_count_of_no_match"
+expect = "alone: not the count of what matched"
+
+[[canary]]
+name = "d3-l2726-a-shortest-path-leaves-its-start-unbound"
+gate = "D3"
+what = "a shortest path whose start its own map finds leaves the start's name unknown to what reads it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        for (pat, end) in [(&path.start, &start_node), (node_pat, &end_node)] {
+'''
+new = '''
+        for (pat, end) in [(node_pat, &end_node)] {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_shortest_path_binds_the_ends_its_maps_find"
+expect = "both ends read: not what the path and its ends are"
+
+[[canary]]
+name = "d3-l2726-a-shortest-path-leaves-its-end-unbound"
+gate = "D3"
+what = "a shortest path whose end its own map finds leaves the end's name unknown to what reads it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        for (pat, end) in [(&path.start, &start_node), (node_pat, &end_node)] {
+'''
+new = '''
+        for (pat, end) in [(&path.start, &start_node)] {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_shortest_path_binds_the_ends_its_maps_find"
+expect = "both ends read: not what the path and its ends are"
+
+[[canary]]
+name = "d3-l2726-an-unbounded-shortest-path-leaves-its-relationships-unbound"
+gate = "D3"
+what = "a shortest path without an upper bound leaves its relationship variable unknown to what reads it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    // As the bounded walk above binds it.
+    if let Some(rv) = &rel_pat.var {
+'''
+new = '''
+    // As the bounded walk above binds it.
+    if let Some(rv) = rel_pat.var.as_ref().filter(|v| v.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_shortest_path_binds_the_ends_its_maps_find"
+expect = "the relationships: not what the path and its ends are"
+
+[[canary]]
+name = "d3-l2726-a-node-counted-once-each-is-collected-by-its-id"
+gate = "D3"
+what = "a node collected beside a DISTINCT count of it is taken by its id alone, as the count takes it"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+            SiteArgPlan::Node(vi) if site.name == "count" && count_node_vars.contains(vi) => {
+'''
+new = '''
+            SiteArgPlan::Node(vi) if count_node_vars.contains(vi) => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_node_given_out_beside_a_count_of_it"
+expect = "collected, then counted: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-prelude-hands-on-a-node"
+gate = "D3"
+what = "a first clause that hands on a node is run ahead, and the node put where only some of its readers look"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    let whole = graph.prelude_hands_on_entities();
+'''
+new = '''
+    let whole = graph.prelude_hands_on_entities()
+        || wp0.items.iter().any(|it| matches!(&it.expr, Expr::Var(_)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_clause_that_hands_on_more_than_a_value"
+expect = "a node read by its own map: handed on, and put in the place of its name"
+
+[[canary]]
+name = "d3-l2726-a-prelude-hands-on-a-list"
+gate = "D3"
+what = "a first clause that hands on a list is run ahead, and the list put where only some of its readers look"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    let whole = graph.prelude_hands_on_entities();
+'''
+new = '''
+    let whole = graph.prelude_hands_on_entities()
+        || wp0.items.iter().any(|it| matches!(&it.expr, Expr::Call { name, .. } if name == "collect"));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_clause_that_hands_on_more_than_a_value"
+expect = "a list of nodes: handed on, and put in the place of its name"
+
+[[canary]]
+name = "d3-l2726-one-name-at-both-ends-counts-every-hop"
+gate = "D3"
+what = "a hop whose two ends have one name counts every relationship between their labels"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+    if b.props.is_some() || path.start.var.as_deref() == Some(b_var.as_str()) {
+'''
+new = '''
+    if b.props.is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_count_of_a_hop_to_itself"
+expect = "one name: the roads and the general plan answer apart"
+
+[[canary]]
+name = "d3-l2726-a-listed-end-needs-no-label"
+gate = "D3"
+what = "a hop's end held to a list of nodes is one of them without the pattern's label"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            graph.note_node_reads(&ids);
+            ids.retain(|id| graph.members_contains(&members, *id));
+'''
+new = '''
+            graph.note_node_reads(&ids);
+            ids.retain(|id| graph.members_contains(&members, *id) || !label.is_empty());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_end_is_confined_by_a_where_membership_test"
+fn = "a_listed_node_without_the_ends_label_or_map_is_no_end"
+expect = "a label: the ends found, roads false"
+
+[[canary]]
+name = "d3-l2726-a-listed-end-needs-no-map"
+gate = "D3"
+what = "a hop's end held to a list of nodes is one of them that the pattern's map doesn't hold for"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        ([one], None) if !graph.in_txn_with_writes() => Some(one.as_str()),
+'''
+new = '''
+        ([one], _) if !graph.in_txn_with_writes() => Some(one.as_str()),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_end_is_confined_by_a_where_membership_test"
+fn = "a_listed_node_without_the_ends_label_or_map_is_no_end"
+expect = "a map: the ends found, roads false"
+
+[[canary]]
+name = "d3-l2726-an-imported-node-after-a-hop-has-its-own-id"
+gate = "D3"
+what = "a lane that evaluates without the graph takes a statement asking elementId() of an imported node, and reads the graph's own id for it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if graph.columnar_scans_enabled() && graph.element_id_declines_query(q) {
+'''
+new = '''
+    if graph.columnar_scans_enabled() && graph.element_id_declines_query(q) && q.clauses.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_imported_identity_is_the_nodes_element_id"
+fn = "an_imported_node_has_its_own_id_after_a_hop"
+expect = "the end, equal: not by the ids the nodes were imported with, roads true"
+
+[[canary]]
+name = "d3-l2739-one-name-for-two-ends-is-two-nodes"
+gate = "D3"
+what = "a shortest path with one name for both ends and a map that finds another node at each is given between the two"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if path.start.var.is_some() && path.start.var == node_pat.var {
+        return Ok(Some(Vec::new()));
+'''
+new = '''
+    if path.start.var.is_some() && path.start.var == node_pat.var && start_id == end_id {
+        return Ok(Some(Vec::new()));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_shortest_path_of_one_name_is_of_one_node"
+expect = "one name: one name was two nodes"
+
+[[canary]]
+name = "d3-l2740-a-group-of-none-takes-a-place-on-the-page"
+gate = "D3"
+what = "a count folded into its WITH drops the groups that found nothing after the page is cut"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if guard.is_some() && (proj.skip.is_some() || proj.limit.is_some()) {
+'''
+new = '''
+        if guard.is_some() && proj.star && (proj.skip.is_some() || proj.limit.is_some()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_page_over_a_count_is_of_the_groups_there_are"
+expect = "the first two: a group of none took a place on the page"
+
+[[canary]]
+name = "d3-l2741-a-null-end-is-any-end"
+gate = "D3"
+what = "a materialising hop driven from its relationships takes an end that is null for one not bound"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if hop.at_no_node {
+        counted!("interp.materialising hop to an end that is no node matched nothing");
+'''
+new = '''
+    if hop.at_no_node && path.hops.is_empty() {
+        counted!("interp.materialising hop to an end that is no node matched nothing");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_hop_to_an_end_that_is_null_joins_nothing"
+expect = "DELETE: roads false"
+
+[[canary]]
+name = "d3-l2741-a-null-end-is-any-end-streamed"
+gate = "D3"
+what = "a streamed hop driven from its relationships takes an end that is null for one not bound"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if hop.at_no_node {
+        counted!("interp.streamed hop to an end that is no node matched nothing");
+'''
+new = '''
+    if hop.at_no_node && path.hops.is_empty() {
+        counted!("interp.streamed hop to an end that is no node matched nothing");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_hop_to_an_end_that_is_null_joins_nothing"
+expect = "a MATCH: roads false"
+
+[[canary]]
+name = "d3-l2742-a-null-relationship-list-is-any-list"
+gate = "D3"
+what = "a walk takes a relationship list that is null for one not bound"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            Some(_) => {
+                counted!("interp.walk of a relationship list that is none matched nothing");
+                return Ok(());
+'''
+new = '''
+            Some(_) if min == u64::MAX => {
+                counted!("interp.walk of a relationship list that is none matched nothing");
+                return Ok(());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "what_is_bound_to_a_null_is_not_looked_for"
+expect = "DELETE over a list: roads false"
+
+[[canary]]
+name = "d3-l2742-a-shortest-path-looks-for-its-null-end"
+gate = "D3"
+what = "a shortest path finds an end bound to what is no node by the map of the pattern"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if bound(&rel_pat.var).is_some() || no_node(&path.start.var) || no_node(&node_pat.var) {
+        return Ok(None);
+    }
+'''
+new = '''
+    if bound(&rel_pat.var).is_some() {
+        return Ok(None);
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "what_is_bound_to_a_null_is_not_looked_for"
+expect = "DELETE over a shortest path to a number: roads false"
+
+[[canary]]
+name = "d3-l2742-a-values-name-starts-a-path-at-any-node"
+gate = "D3"
+what = "a prelude puts a plain value in the place of a name a later path starts from"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        if !whole && starts_a_path_from(&cl[2..], &col) {
+'''
+new = '''
+        if whole && starts_a_path_from(&cl[2..], &col) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "what_is_bound_to_a_null_is_not_looked_for"
+expect = "a value's name, a hop: roads true"
+
+[[canary]]
+name = "d3-l2742-a-far-half-forgets-the-rows-relationship"
+gate = "D3"
+what = "a middle join builds its far half with a relationship the row binds left free"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        r.var.as_ref().is_some_and(|v| seed.contains_key(v)) || reads_the_row(&r.props) || reads_the_row(&n.props)
+'''
+new = '''
+        reads_the_row(&r.props) || reads_the_row(&n.props)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_both_bound_path_sizes_its_ends_however_its_types_are_named"
+fn = "a_bound_relationship_past_the_middle_is_that_one"
+expect = "a null: "
+
+[[canary]]
+name = "d3-l2742-a-list-of-none-is-a-walk-of-no-step"
+gate = "D3"
+what = "a walk of a bound relationship list takes the list's length for its bounds, whatever the pattern writes"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if n < min || max.is_some_and(|m| n > m) {
+'''
+new = '''
+        if n < min && max.is_some_and(|m| n > m) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "what_is_bound_to_a_null_is_not_looked_for"
+expect = "DETACH DELETE over a list of none: roads false"
+
+[[canary]]
+name = "d3-l2743-a-node-out-of-a-call-has-no-other-label"
+gate = "D3"
+what = "a node handed on is asked for a label by the ones its binding lists"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                && path.start.labels.iter().all(|l| labels.contains(l)) =>
+        {
+            let node = node.clone();
+'''
+new = '''
+                && path.start.labels.iter().all(|l| labels.contains(l) || labels.len() < 9) =>
+        {
+            let node = node.clone();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_label_asked_of_a_node_handed_on_is_the_nodes_own"
+expect = "a hop: roads false"
+
+[[canary]]
+name = "d3-l2743-a-bound-list-is-walked-from-its-end"
+gate = "D3"
+what = "a path with a relationship list the row binds is turned to its bound end, and the list is not"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if path.hops.iter().any(|(rel, _)| rel.length.is_some() && rel.var.as_ref().is_some_and(|v| row.contains_key(v))) {
+        return false;
+'''
+new = '''
+    if path.hops.iter().any(|(rel, _)| rel.length.is_none() && rel.var.as_ref().is_some_and(|v| row.contains_key(v))) {
+        return false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
+fn = "a_bound_list_is_walked_in_its_order_from_either_end"
+expect = "its order: roads false"

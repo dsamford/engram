@@ -45,7 +45,7 @@ fn remove_label_must_not_evict_from_the_partition_wide_index() {
     for i in 0..2000i64 {
         let mut p = BTreeMap::new();
         p.insert("id".to_string(), engram_cypher::Value::Int(i));
-        g.create_node(&["Person".to_string(), "Employee".to_string()], &p)
+        g.create_node(&["Person".to_string(), "Goldcrest".to_string()], &p)
             .expect("node");
     }
     g.shared_store().seal();
@@ -55,7 +55,7 @@ fn remove_label_must_not_evict_from_the_partition_wide_index() {
         "warm: id=7 seeks"
     );
 
-    run(&g, "MATCH (p:Person {id: 7}) REMOVE p:Employee");
+    run(&g, "MATCH (p:Person {id: 7}) REMOVE p:Goldcrest");
 
     let still_there = run(
         &g,
@@ -67,7 +67,7 @@ fn remove_label_must_not_evict_from_the_partition_wide_index() {
     assert_eq!(control, 1, "control id=8 must still seek");
     assert_eq!(
         by_seek, 1,
-        "REMOVE p:Employee evicted a LIVE :Person from the partition-wide id \
+        "REMOVE p:Goldcrest evicted a LIVE :Person from the partition-wide id \
          index — the range form still finds it ({still_there} rows) but the \
          equality seek does not. Two forms of one predicate disagree."
     );

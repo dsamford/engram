@@ -15,7 +15,7 @@ use engram_store::Store;
 
 /// The `pipeline_optional` fixture, verbatim: Forum f0..f3, Person pe0..pe2,
 /// Post p0..p5 (len 10..60). CONTAINER_OF: f0 {p0,p1}, f1 {p2}, f2 {}, f3
-/// {p3,p4,p5}. HAS_CREATOR: pe0 {p0,p1,p3}, pe1 {p2,p4}, pe2 {p5}. MEMBER_OF:
+/// {p3,p4,p5}. HAS_CREATOR: pe0 {p0,p1,p3}, pe1 {p2,p4}, pe2 {p5}. FLOWS_INTO:
 /// pe0->f0, pe1->f1, pe2->f2.
 fn optg() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
@@ -53,8 +53,8 @@ fn optg() -> Graph {
             .expect("HAS_CREATOR");
     }
     for (person, forum) in [(0, 0), (1, 1), (2, 2)] {
-        g.create_rel(pe[person], "MEMBER_OF", f[forum], &BTreeMap::new())
-            .expect("MEMBER_OF");
+        g.create_rel(pe[person], "FLOWS_INTO", f[forum], &BTreeMap::new())
+            .expect("FLOWS_INTO");
     }
     g
 }
@@ -87,9 +87,9 @@ fn crossg() -> Graph {
     g.create_rel(p[0], "CONTAINER_OF", f[0], &e).unwrap();
     g.create_rel(p[1], "CONTAINER_OF", f[0], &e).unwrap();
     g.create_rel(p[2], "CONTAINER_OF", f[1], &e).unwrap();
-    g.create_rel(m[0], "MEMBER_OF", f[0], &e).unwrap();
-    g.create_rel(m[1], "MEMBER_OF", f[0], &e).unwrap();
-    g.create_rel(m[2], "MEMBER_OF", f[2], &e).unwrap();
+    g.create_rel(m[0], "FLOWS_INTO", f[0], &e).unwrap();
+    g.create_rel(m[1], "FLOWS_INTO", f[0], &e).unwrap();
+    g.create_rel(m[2], "FLOWS_INTO", f[2], &e).unwrap();
     g
 }
 
@@ -181,44 +181,44 @@ fn adv_declines_later_leg_touching_earlier_nullable() {
         // Chained root in the SECOND PATH of a later clause (path 1 outer-rooted).
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(m:Person), (post)-[:HAS_CREATOR]->(pe:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(m:Person), (post)-[:HAS_CREATOR]->(pe:Person) \
          RETURN forum.fid AS fid, count(post) AS cp, count(m) AS cm, count(pe) AS cpe ORDER BY fid",
         // Same var name re-bound by the second leg (a close onto the nullable).
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(post) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(post) \
          RETURN forum.fid AS fid, count(post) AS cp ORDER BY fid",
         // Two-var id predicate in the later WHERE against the earlier nullable.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) WHERE member <> post \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) WHERE member <> post \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm ORDER BY fid",
         // Earlier leg's REL var read by the later WHERE.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[r:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) WHERE r IS NOT NULL \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) WHERE r IS NOT NULL \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm ORDER BY fid",
         // Earlier nullable read inside a scalar fn in the later WHERE.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) WHERE coalesce(post.len, 0) < 100 \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) WHERE coalesce(post.len, 0) < 100 \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm ORDER BY fid",
         // Third leg rooted at the SECOND leg's var.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          OPTIONAL MATCH (member)<-[:HAS_CREATOR]-(mp:Post) \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm, count(mp) AS cmp ORDER BY fid",
         // Third leg closing onto the FIRST leg's var.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(x:Person)<-[:HAS_CREATOR]-(post) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(x:Person)<-[:HAS_CREATOR]-(post) \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm, count(x) AS cx ORDER BY fid",
         // A later leg restating a NEW label on an outer var.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum:Person)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum:Person)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm ORDER BY fid",
     ] {
         declines_but_agrees(&g, src);
@@ -293,23 +293,23 @@ fn adv_cross_product_order_and_collect_multiplicity() {
     for src in [
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, collect(post.len) AS lens, collect(member.pid) AS pids ORDER BY fid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, post.len AS plen, member.pid AS mpid",
         "MATCH (forum:Forum) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
          RETURN forum.fid AS fid, post.len AS plen, member.pid AS mpid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, post.len AS plen, member.pid AS mpid ORDER BY fid DESC LIMIT 3",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN count(*) AS cs, count(post) AS cp, count(member) AS cm",
     ] {
         agrees_and_fires(&g, src);
@@ -318,7 +318,7 @@ fn adv_cross_product_order_and_collect_multiplicity() {
         &g,
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, count(*) AS cs, count(post) AS cp, count(member) AS cm ORDER BY fid",
     );
     assert_eq!(
@@ -342,21 +342,21 @@ fn adv_three_legs_middle_empty() {
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
          OPTIONAL MATCH (forum)<-[:NOPE]-(x) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, count(*) AS cs, count(post) AS cp, count(x) AS cx, count(member) AS cm ORDER BY fid",
         // Unsatisfiable WHERE in the middle.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(x:Person) WHERE x.pid > 100 \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(x:Person) WHERE x.pid > 100 \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, count(*) AS cs, count(post) AS cp, count(x) AS cx, count(member) AS cm ORDER BY fid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
          OPTIONAL MATCH (forum)<-[:NOPE]-(x) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, post.len AS plen, x AS x, member.pid AS mpid",
         // Middle empty, LAST leg a connecting path onto an outer var.
-        "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+        "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
          OPTIONAL MATCH (forum)<-[:NOPE]-(x) \
          OPTIONAL MATCH (person)<-[:HAS_CREATOR]-(ap:Post)-[:CONTAINER_OF]->(forum) \
@@ -374,31 +374,31 @@ fn adv_semijoin_only_leg_rel_vars_anon_nodes() {
     for src in [
         // Later leg binds NOTHING new (both ends outer): 1 row per closing edge,
         // or the row unchanged on a miss.
-        "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+        "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (person)-[:MEMBER_OF]->(forum) \
+         OPTIONAL MATCH (person)-[:FLOWS_INTO]->(forum) \
          RETURN person.pid AS pid, count(*) AS cs, count(post) AS cp ORDER BY pid",
-        "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+        "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
          OPTIONAL MATCH (person)<-[:HAS_CREATOR]-(forum) \
          RETURN person.pid AS pid, count(*) AS cs, count(post) AS cp ORDER BY pid",
         // Rel var introduced by the second leg.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[r:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[r:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, count(r) AS cr, collect(r) AS rs, count(post) AS cp ORDER BY fid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[r:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[r:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, r AS r, post.len AS plen",
         // Rel var on a semijoin-closing later leg.
-        "MATCH (person:Person)-[:MEMBER_OF]->(forum:Forum) \
+        "MATCH (person:Person)-[:FLOWS_INTO]->(forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (person)-[r:MEMBER_OF]->(forum) \
+         OPTIONAL MATCH (person)-[r:FLOWS_INTO]->(forum) \
          RETURN person.pid AS pid, count(r) AS cr, count(post) AS cp ORDER BY pid",
         // Anonymous mid node in the second leg.
         "MATCH (forum:Forum) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-()-[:HAS_CREATOR]->(creator:Person) \
          RETURN forum.fid AS fid, count(*) AS cs, count(member) AS cm, count(creator) AS cc ORDER BY fid",
         // Anonymous mid node in BOTH legs (synthesised names must not collide).
@@ -409,27 +409,27 @@ fn adv_semijoin_only_leg_rel_vars_anon_nodes() {
         // Later clause with TWO paths, path 2 rooted at path 1's OWN var.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(m:Person), (m)<-[:HAS_CREATOR]-(mp:Post) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(m:Person), (m)<-[:HAS_CREATOR]-(mp:Post) \
          RETURN forum.fid AS fid, count(*) AS cs, count(post) AS cp, count(m) AS cm, count(mp) AS cmp ORDER BY fid",
         // Later leg WHERE over an OUTER var only / a two-var id pred vs outer.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) WHERE forum.fid < 2 \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) WHERE forum.fid < 2 \
          RETURN forum.fid AS fid, count(*) AS cs, count(post) AS cp, count(member) AS cm ORDER BY fid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) WHERE member <> forum \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) WHERE member <> forum \
          RETURN forum.fid AS fid, count(*) AS cs, count(post) AS cp, count(member) AS cm ORDER BY fid",
         // Outer WHERE + two legs + Form A HAVING on the second leg's count.
         "MATCH (forum:Forum) WHERE forum.fid <> 1 \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          WITH forum, count(post) AS cp, count(member) AS cm WHERE cm = 0 \
          RETURN forum.fid AS fid, cp, cm ORDER BY fid",
         // count(DISTINCT ...) / collect(DISTINCT ...) over nullable legs.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, count(DISTINCT post) AS dp, count(DISTINCT member.pid) AS dm, collect(DISTINCT post.len) AS dl ORDER BY fid",
     ] {
         agrees_and_fires(&g, src);
@@ -479,11 +479,11 @@ fn adv_null_mapping_aggregate_args() {
         // A later leg's nullable var, and the Form A (WITH→RETURN) tail.
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, count(member.pid IS NULL) AS c, count(post) AS cp ORDER BY fid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          WITH forum, collect(coalesce(member.pid, -1)) AS pids RETURN forum.fid AS fid, pids ORDER BY fid",
         // DISTINCT does not widen the admitted shape; a nested property read is
         // not the direct form either; a null-mapping expr over a nullable REL var.
@@ -521,7 +521,7 @@ fn adv_direct_prop_aggregate_args_still_fire() {
          RETURN forum.fid AS fid, count(r) AS cr, count(r.weight) AS cw ORDER BY fid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          WITH forum, count(post.len) AS cp, collect(member.pid) AS pids \
          RETURN forum.fid AS fid, cp, pids ORDER BY fid",
     ] {
@@ -584,11 +584,11 @@ fn adv_alias_order_over_nullable_declines() {
          RETURN forum.fid AS fid, post.len AS plen ORDER BY fid, plen LIMIT 20",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, member.pid AS mpid ORDER BY mpid LIMIT 5",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, member.pid AS mpid, post.len AS plen ORDER BY mpid DESC, plen ASC LIMIT 5",
         // A nullable REL var's property through an alias.
         "MATCH (forum:Forum) OPTIONAL MATCH (forum)<-[r:CONTAINER_OF]-(post:Post) \
@@ -613,16 +613,16 @@ fn adv_distinct_and_alias_order_over_nullable() {
     for src in [
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN DISTINCT forum.fid AS fid, post.len AS plen, member.pid AS mpid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          WITH DISTINCT forum, member RETURN forum.fid AS fid, member.pid AS mpid",
         // ORDER BY an ALIAS of a nullable column (the raw key is `Var(alias)`).
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, member.pid AS mpid ORDER BY mpid LIMIT 5",
         "MATCH (forum:Forum) OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
          RETURN forum.fid AS fid, post.len AS plen ORDER BY plen DESC LIMIT 20",
@@ -634,11 +634,11 @@ fn adv_distinct_and_alias_order_over_nullable() {
         // SEMIJOIN-closing leg (the rel column is the only nullable one).
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[r:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[r:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, r AS rr ORDER BY rr LIMIT 5",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, member.pid AS mpid, post.len AS plen ORDER BY mpid DESC, plen ASC LIMIT 5",
     ] {
         div.extend(agrees_report(&g, src));
@@ -654,20 +654,20 @@ fn adv_varlen_and_chained_roots_decline() {
     for src in [
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF*1..2]-(post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm ORDER BY fid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF*1..2]-(member) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO*1..2]-(member) \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm ORDER BY fid",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          OPTIONAL MATCH (member)<-[:HAS_CREATOR*1..2]-(x) \
          RETURN forum.fid AS fid, count(post) AS cp, count(member) AS cm, count(x) AS cx ORDER BY fid",
-        "MATCH (forum:Forum)<-[:MEMBER_OF*1..2]-(m) \
+        "MATCH (forum:Forum)<-[:FLOWS_INTO*1..2]-(m) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \
-         OPTIONAL MATCH (forum)<-[:MEMBER_OF]-(member:Person) \
+         OPTIONAL MATCH (forum)<-[:FLOWS_INTO]-(member:Person) \
          RETURN count(post) AS cp, count(member) AS cm",
         "MATCH (forum:Forum) \
          OPTIONAL MATCH (forum)<-[:CONTAINER_OF]-(post:Post) \

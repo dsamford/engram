@@ -1,5 +1,9 @@
 //! `lsqb <bolt-addr> [--json <out>] [--queries q1,q3] [--timeout-secs N]
-//! [--probe-timeout-secs N] [--expect <counts.json>]` — the LSQB cyclic-join lane.
+//! [--probe-timeout-secs N] [--expect <counts.json>]
+//! [--auth basic:<user>:<password-file>] [--tls <ca.pem> [--tls-name <name>]]` —
+//! the LSQB cyclic-join lane. With `--auth` and `--tls` (the Bolt floor's
+//! flags, `engram_bench::floor::TARGET_FLAGS`) it counts on a secured server
+//! over TLS as a tenant's account, over the graph of its realm.
 //!
 //! LSQB (the LDBC Labelled Subgraph Query Benchmark) is nine subgraph-COUNTING
 //! queries over the SNB schema — cyclic joins, triangles, anti-joins — each
@@ -52,12 +56,24 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+// THE ALLOCATOR THE SERVER RUNS ON (ledger L-1637). The benchmark machine runs this
+// binary built for musl, whose system allocator is a single arena: every
+// allocating thread queues on its one lock, and multi-GB churn collapses it
+// (engram-server's Cargo.toml). Here a client timing each count on it times
+// that lock too, into every latency it records. engram-server installs
+// mimalloc there, and so does every binary the pod's build makes
+// (`measurements/pod/build-v12-pod.sh` refuses one that does not). musl-only;
+// on every other target this compiles away.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use engram_bench::catalogue::{Catalogue, Dialect, Status as CatalogueStatus};
-use engram_bolt::client::Client;
+use engram_bench::floor::Target;
 use engram_cypher::Value;
 use engram_cypher::json::{from_json, to_json};
 
@@ -214,13 +230,13 @@ enum Wire {
 /// Run one statement on a FRESH connection in its own thread, with a deadline.
 /// A fresh connection per statement means an abandoned (timed-out) worker can
 /// never poison a later statement's session.
-fn run_wire(addr: &str, cypher: &str, timeout: Duration) -> Wire {
+fn run_wire(target: &Target, cypher: &str, timeout: Duration) -> Wire {
     let (tx, rx) = mpsc::channel();
-    let addr = addr.to_string();
+    let target = target.clone();
     let cypher = cypher.to_string();
     std::thread::spawn(move || {
         let outcome = (|| -> Result<(Vec<Value>, f64), String> {
-            let mut c = Client::connect(&addr).map_err(|e| format!("connect: {e}"))?;
+            let mut c = target.connect(0).map_err(|e| format!("connect: {e}"))?;
             let t0 = Instant::now();
             let rows = c.query(&cypher).map_err(|e| format!("query: {e}"))?;
             Ok((rows, t0.elapsed().as_secs_f64() * 1000.0))
@@ -564,7 +580,7 @@ fn parse_expect(src: &str) -> Result<BTreeMap<String, i64>, String> {
 
 /// Probe, then measure, then judge one query.
 fn run_one(
-    addr: &str,
+    target: &Target,
     spec: &QuerySpec,
     timeout: Duration,
     probe_timeout: Duration,
@@ -627,7 +643,7 @@ fn run_one(
     // EXACTLY as it did before this existed. A shrinking default would turn a
     // slow-but-conclusive zero-probe into a failing run somewhere nobody was
     // looking; a lane that wants the cap asks for it.
-    let (probe, probe_label) = match run_wire(addr, &probe_stmt, probe_timeout) {
+    let (probe, probe_label) = match run_wire(target, &probe_stmt, probe_timeout) {
         Wire::Rows(rows, ms) if rows.is_empty() => (Probe::Absent, format!("absent {ms:.0}ms")),
         Wire::Rows(_, ms) => (Probe::Exists, format!("exists {ms:.0}ms")),
         Wire::Failed(e) => {
@@ -643,7 +659,7 @@ fn run_one(
         }
     };
 
-    match run_wire(addr, adapted, timeout) {
+    match run_wire(target, adapted, timeout) {
         Wire::TimedOut => QueryOutcome {
             name: spec.name,
             adapted: Some(adapted),
@@ -699,8 +715,8 @@ fn run_one(
     }
 }
 
-fn census(addr: &str, stmt: &str, timeout: Duration) -> Result<i64, String> {
-    match run_wire(addr, stmt, timeout) {
+fn census(target: &Target, stmt: &str, timeout: Duration) -> Result<i64, String> {
+    match run_wire(target, stmt, timeout) {
         Wire::Rows(rows, _) => extract_count(&rows),
         Wire::Failed(e) => Err(e),
         Wire::TimedOut => Err(format!("census timed out after {}s", timeout.as_secs())),
@@ -710,9 +726,11 @@ fn census(addr: &str, stmt: &str, timeout: Duration) -> Result<i64, String> {
 fn usage() -> ! {
     eprintln!(
         "usage: lsqb <bolt-addr> [--json <out>] [--queries q1,q3] [--timeout-secs N]
-       [--probe-timeout-secs N] [--expect <counts.json>]"
+       [--probe-timeout-secs N] [--expect <counts.json>]
+       [--auth basic:<user>:<password-file>] [--tls <ca.pem> [--tls-name <name>]]"
     );
     eprintln!("  runs the nine LSQB cyclic-join queries against a loaded SNB-schema corpus.");
+    eprintln!("  --auth, --tls: log on as that account, over TLS trusting that authority.");
     eprintln!("  --expect: a flat {{\"q1\": 123, ...}} map, or this tool's own --json report.");
     std::process::exit(2);
 }
@@ -789,6 +807,11 @@ fn main() {
                 }
                 i += 2;
             }
+            // How the lane reaches the server and logs on: read whole below.
+            flag if engram_bench::floor::TARGET_FLAGS.contains(&flag) => {
+                take(i);
+                i += 2;
+            }
             flag if flag.starts_with("--") => {
                 eprintln!("[lsqb] unknown flag {flag}");
                 usage();
@@ -804,6 +827,10 @@ fn main() {
         }
     }
     let Some(addr) = addr else { usage() };
+    let target = engram_bench::floor::target_from_args(&addr, &args).unwrap_or_else(|e| {
+        eprintln!("[lsqb] {e}");
+        std::process::exit(2);
+    });
     let timeout = Duration::from_secs(timeout_secs);
     // Never longer than the statement's own budget: a probe outliving the
     // query it guards is the shape this flag exists to stop.
@@ -827,9 +854,9 @@ fn main() {
         census_error: None,
         expect_used: expect.is_some(),
     };
-    let census_verdict = census(&addr, census_nodes(), timeout).and_then(|n| {
+    let census_verdict = census(&target, census_nodes(), timeout).and_then(|n| {
         meta.census_nodes = Some(n);
-        census(&addr, census_persons(), timeout).map(|p| {
+        census(&target, census_persons(), timeout).map(|p| {
             meta.census_persons = Some(p);
             (n, p)
         })
@@ -873,7 +900,7 @@ fn main() {
     let mut outcomes: Vec<QueryOutcome> = Vec::with_capacity(specs.len());
     for spec in &specs {
         let expected = expect.as_ref().and_then(|m| m.get(spec.name)).copied();
-        let o = run_one(&addr, spec, timeout, probe_timeout, expected);
+        let o = run_one(&target, spec, timeout, probe_timeout, expected);
         eprintln!(
             "[lsqb] {:<3} {:<18} count={:<12} {:>10} ms  probe={}{}",
             o.name,

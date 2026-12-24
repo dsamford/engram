@@ -1,185 +1,146 @@
 # Building from source
 
+This page takes a fresh checkout to a running server, a passing test run and a
+built copy of this book. You need it the first time you work on Engram, and
+again when a toolchain or a workflow tool changes.
+
+| for | read |
+|---|---|
+| the crates in the workspace, every dependency and why it is there | [Workspace and dependencies](./building-dependencies.md) |
+| musl, Windows and macOS builds, and the cargo features | [Platforms and features](./building-platforms.md) |
+
 ## Prerequisites
 
-- **Rust 1.95.0.** Pinned in `rust-toolchain.toml`, so `rustup` selects it
-  automatically on the first build.
-- **A C compiler.** Two dependencies need exactly one `cc` invocation each —
-  `ring` and `blake3`. No cmake, no bindgen, no system libraries.
-- About **2 GB** of disk for the build.
+- **Rust 1.95.0**, through `rustup`. `rust-toolchain.toml` pins it, so the
+  first `cargo` command installs it, with `rustfmt` and `clippy`.
+- **A C compiler.** `ring` and `blake3` each compile a little C. Nothing needs
+  cmake, bindgen or a system library.
+- **Python 3**, for the whole test suite only. The C ABI's tests drive the
+  built library from Python, and compile C programs with the same C compiler.
+- About **2 GB** of disk for the server's release build. A build of the whole
+  test suite needs many times that.
 
-## Build and run
+## Build and run the server
 
 ```sh
 cargo build --release -p engram-server
-./target/release/engram-server 127.0.0.1:7687 --data-dir ./data
+./target/release/engram-server 127.0.0.1:7687 --data-dir ./data --config engram.toml
 ```
 
-The whole workspace:
+Clients authenticate by default. A server started without a configuration file
+refuses every login and says so at boot, so write one first: see
+[The configuration file](../reference/configuration.md). `--help` lists the
+flags, and [Server CLI](../reference/cli.md) explains them.
+
+## Build and test the workspace
 
 ```sh
-cargo build --workspace
-cargo test --workspace
+cargo build --workspace --all-targets
+cargo test -p engram-graph --test adjacency_cost_repair   # one test file
+cargo test -p engram-graph                                # one crate
+cargo test --workspace                                    # everything
 ```
 
-Be aware that `cargo test --workspace` links roughly **500 integration test
-binaries** and runs about 3,100 tests. At the dev profile's default
-optimisation level that is slow, because this engine's tests move real data —
-one repairs a table of a fifth of a million entries. CI raises the optimisation
-level while keeping debug assertions on:
+Start with one crate. `cargo test --workspace` links about 1,400 integration
+test binaries, and many of them move real data, so it is slow at the default
+optimisation level. Raise the level and keep the assertions, as CI does:
 
 ```sh
 CARGO_PROFILE_TEST_OPT_LEVEL=2 CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true \
+CARGO_PROFILE_TEST_DEBUG=line-tables-only \
   cargo test --workspace
 ```
 
-That is not a correctness compromise: `debug-assertions` stays on, so every
-`always!`, `debug_assert!` and overflow check still fires.
+Every `always!`, `debug_assert!` and overflow check still runs, because debug
+assertions stay on. `line-tables-only` keeps the linker's memory use down.
 
-## The toolchain pin is not the MSRV
+Before you propose a change, run the [gates](./gates.md) too:
 
-Two different numbers, deliberately:
+```sh
+cargo xtask all
+```
+
+## The pinned toolchain and the minimum version
+
+Two numbers name a Rust version, and they mean different things:
 
 | | value | meaning |
 |---|---|---|
-| `rust-toolchain.toml` `channel` | **1.95.0** | what the code is developed and tested against |
-| `Cargo.toml` `rust-version` | **1.85** | the oldest toolchain it must build on |
+| `channel` in `rust-toolchain.toml` | **1.95.0** | the toolchain the code is developed and tested with |
+| `rust-version` in `Cargo.toml` | **1.89** | the oldest toolchain the workspace must build on (the MSRV) |
 
-Conflating them is how a declared minimum stops being true: everyone builds on
-something newer, a newer language feature slips in, and the break surfaces only
-for whoever actually pinned the minimum.
+Cargo does not stop a workspace crate from using a feature newer than its own
+`rust-version`. Two checks do:
 
-`rust-version` is also **advisory in most build paths** — cargo only errors on
-it when resolving a dependency that declares a higher one, so a crate in this
-workspace using a newer feature compiles happily on a newer toolchain.
+- [`cargo xtask msrv`](./gates-build.md#msrv) requires every member to inherit
+  the one declared value.
+- CI builds the workspace on exactly that toolchain, with warnings denied. A
+  warning only the older compiler gives fails the job.
 
-So the number is enforced twice:
+## Build the documentation
 
-- **`cargo xtask msrv`** checks every member *declares* the same value;
-- **CI builds on a toolchain pinned to it**, which is the only thing that makes
-  the declaration true.
+```sh
+cargo install mdbook --version 0.5.4 --locked
+cargo install mdbook-mermaid --version 0.17.1 --locked
+mdbook build docs/book                                      # the book, in docs/book/book
+cargo xtask docs                                            # the book's own gate
 
-That second half found a real defect on its first run: a dead binding that 1.85
-warns about and 1.95 does not, which meant the declared minimum did not
-actually build.
-
-## The workspace
-
-Eighteen members sharing **one version** (`version.workspace = true`). It was a
-literal in every manifest, which makes a release bump one edit per crate and a
-missed one a crate published at the wrong version — permanent on crates.io.
-
-The eighteenth is `engram-proc`, the procedure catalogue: every `CALL`
-surface's name, arity, default output columns and mutation class, declared as
-data with **no dependencies at all**. It is a member rather than a module
-because `engram-cypher` has to classify a procedure and check its arity while
-knowing nothing of a graph, and `engram-graph` has to bind `YIELD` fields and
-shape the result — so the signatures live where both can read them and neither
-owns them.
-
-Every internal dependency carries **both a path and a version**, because
-`cargo publish` refuses a dependency with no version requirement — and it does
-so at publish time, so a tree that builds, tests and gates perfectly is
-nonetheless unpublishable, with nothing saying so until the first release
-attempt.
-
-## Lints
-
-```toml
-[workspace.lints.rust]
-unsafe_code = "deny"
-missing_docs = "deny"
-
-[workspace.lints.rustdoc]
-broken_intra_doc_links = "deny"
-private_intra_doc_links = "deny"
-
-[workspace.lints.clippy]
-disallowed_methods = "deny"
-disallowed_types = "deny"
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps  # the API reference
 ```
 
-`missing_docs` is `deny` at zero cost — public-item coverage was already
-complete when it was raised, so it only keeps it that way.
+These are the versions and flags the `docs` workflow uses. What
+`cargo xtask docs` checks is on [The docs gate](./gates-docs.md).
 
-The clippy denials are the determinism first line; see
-[The gates](./gates.md).
+## Tools the workflows install with `cargo install`
 
-## Dependencies
+The workflows install four tools from crates.io. Each is pinned to one version
+and built from its own lock file (`--locked`), so every run uses the same
+program:
 
-**44 third-party crates** resolve in `Cargo.lock`, all permissively licensed, no
-copyleft. Direct dependencies are only:
-
-| crate | used by | for |
+| tool | version | installed by |
 |---|---|---|
-| `blake3` | store, log, graph, blob, objstore | hash chain, block integrity, content keys |
-| `arc-swap` | store, graph | lock-free publish of sealed sets and derived slots |
-| `ring` | crypto | AES-256-GCM and HKDF |
-| `tz-rs`, `tzdb` | cypher | IANA zone resolution for temporal values |
-| `regex`, `regex-syntax` | cypher | the `=~` engine, and the trigram index's pattern analysis |
-| `tokio` | runtime (optional feature) | the non-simulated `Runtime` |
-| `mimalloc` | server, bench, **musl only** | musl's single-arena allocator serialises concurrent allocation |
+| `cargo-cyclonedx` | `0.5.9` | the release job, for the SBOM |
+| `cargo-fuzz` | `0.13.2` | the fuzz build on every push, and the scheduled fuzz search |
+| `mdbook` | `0.5.4` | the docs workflow, to build this book |
+| `mdbook-mermaid` | `0.17.1` | the docs workflow, for the book's diagrams |
 
-`regex` is the newest of them and the manifest records why it is not a
-departure: it is a finite automaton, so it cannot backtrack and its cost is
-linear in the input, and it is pure Rust with no build script, no thread and no
-clock — which leaves the one-`cc`-invocation rule and the determinism gate
-untouched. `regex-syntax` is taken **separately** because the trigram index
-derives which trigrams a matching value must contain by analysing the parsed
-pattern, and building that on the same HIR the matcher uses removes a class of
-disagreement between what the index believes a pattern means and what the
-matcher does. See [Regular expressions](../reference/regex.md).
+Dependabot moves the pinned hashes of the GitHub actions. It does not see a
+`cargo install`, so move these versions by hand, in the workflow and in this
+table together. `cargo xtask pinned-actions` fails when the two disagree.
 
-### The one-`cc`-invocation rule
+The workflows fetch two more programs, also moved by hand:
 
-> A native dependency may need **one** `cc` invocation. It may not need cmake,
-> bindgen, an external shared library, or a process at build time.
+| program | version | how it is pinned |
+|---|---|---|
+| OpenBao, for the live key-manager tests | `2.7.1` | downloaded from its release and checked against the SHA-256 digest written in the job |
+| `neo4j-driver`, the official JavaScript driver, for the live-driver test | `6.2.0` | `npm ci --ignore-scripts` from `crates/engram-server/tests/live/package-lock.json`, which names every package and its digest |
 
-`ring` and `blake3` satisfy it; `aws-lc-rs` (cmake plus AWS-LC) does not, and is
-banned by name in `deny.toml` — which records what that costs, since AWS-LC is
-FIPS-validated and `ring` is not.
-
-The rule lives in the workspace manifest because it is a property of the whole
-build: cargo unifies features per crate-version across the entire graph, so one
-member enabling a cmake-driven backend changes what every other member links.
-
-```sh
-cargo xtask c-deps
-cargo deny check
-```
-
-## Platform notes
-
-**musl** builds link `mimalloc`. The multi-worker server would otherwise
-serialise concurrent allocation-heavy queries on the single-arena system
-allocator's lock. Native builds keep the system allocator the determinism
-baselines run on.
-
-**Linux** is the only platform where RSS reporting and stale-lock takeover work:
-RSS comes from `/proc/self/statm`, and liveness from `/proc/<pid>`. Elsewhere a
-stale lock is refused with instructions — the conservative direction.
-
-## Building the documentation
-
-```sh
-cargo install mdbook mdbook-mermaid --locked
-mdbook build docs/book
-cargo xtask docs        # orphans, dead links, CLI-reference parity
-
-cargo doc --workspace --no-deps
-```
+Move the driver's version in `package.json` and the lock file together.
 
 ## Common problems
 
-| symptom | cause |
+| symptom | cause and remedy |
 |---|---|
-| a `cc` not found error | no C compiler for `ring`/`blake3` |
-| the MSRV job fails, local builds pass | 1.85 warns where 1.95 does not; `-D warnings` turns that into an error |
-| the linker dies with a bus error | linking roughly 500 test binaries with full debug info; use `CARGO_PROFILE_TEST_DEBUG=line-tables-only` |
-| a golden byte test fails on a fresh clone | CRLF checkout — `.gitattributes` normalises, so check your git config |
+| a `cc` not found error | there is no C compiler for `ring` and `blake3`; install one |
+| a C ABI test fails with "no C compiler was found" or "no Python 3 was found" | install it, or say the machine has none with `ENGRAM_CAPI_SKIP_C=1` or `ENGRAM_CAPI_SKIP_PYTHON=1`; the skip is printed |
+| a test fails or is skipped asking for `ENGRAM_TEST_OTHER_FILESYSTEM` | it needs a directory on another filesystem than the temporary directory, such as another drive; set the variable to one. With `CI` set, some of these tests fail where they would otherwise skip |
+| the linker dies with a bus error | it ran out of memory linking with full debug info; set `CARGO_PROFILE_TEST_DEBUG=line-tables-only` |
+| the MSRV job fails and local builds pass | 1.89 rejects something or warns where 1.95 does not; run `rustup toolchain install 1.89`, then `cargo +1.89 build --workspace` |
+| a golden byte test fails on a fresh clone | the checkout has CRLF line ends; `.gitattributes` asks for LF, so check your git configuration |
+| `cargo xtask c-deps` reports packages `UNRESOLVED` | their sources are not extracted on this machine; see [`c-deps`](./gates-build.md#c-deps) |
+| `cargo fmt --all` fails on Windows with "The filename or extension is too long" | the workspace has too many targets for one command line; format one crate with `cargo fmt -p <crate>` |
+
+## In the source
+
+| What | Where |
+|---|---|
+| the members, versions, dependencies and lints | [`Cargo.toml`](https://github.com/dsamford/engram/blob/main/Cargo.toml) |
+| the pinned toolchain | [`rust-toolchain.toml`](https://github.com/dsamford/engram/blob/main/rust-toolchain.toml) |
+| the `cargo xtask` alias | [`.cargo/config.toml`](https://github.com/dsamford/engram/blob/main/.cargo/config.toml) |
+| the workflows that build, test and publish | [`.github/workflows/ci.yml`](https://github.com/dsamford/engram/blob/main/.github/workflows/ci.yml), [`.github/workflows/docs.yml`](https://github.com/dsamford/engram/blob/main/.github/workflows/docs.yml), [`.github/workflows/release.yml`](https://github.com/dsamford/engram/blob/main/.github/workflows/release.yml) |
+| the check that holds the tools table to the workflows, `TOOLS_PAGE` | [`xtask/src/pinned_actions.rs`](https://github.com/dsamford/engram/blob/main/xtask/src/pinned_actions.rs) |
 
 ## Next
 
-- [The gates](./gates.md) — what must pass.
-- [Testing](./testing.md) — how the suite is organised.
-- [Contributing](./contributing.md) — the conventions.
+- [Contributing](./contributing.md): the path of a change.
+- [Testing](./testing.md): which tests to run and write.

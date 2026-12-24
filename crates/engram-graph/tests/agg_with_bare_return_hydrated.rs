@@ -53,7 +53,7 @@ const OPTIONAL_RUNS: &str = "interp.pipeline optional runs";
 const AGG_RUNS: &str = "interp.pipeline aggregate runs";
 const HOP_RUNS: &str = "interp.pipeline hop runs";
 
-/// 600 `:Proposal {status, priority, proposedAt, title, body}` (every third
+/// 600 `:Daisy {status, priority, proposedAt, title, body}` (every third
 /// pending, `body` 1 KB so a full decode is visible), 0–2 artifacts each
 /// (cycling over the pending ones too), a repo on even ids.
 fn corpus() -> Graph {
@@ -73,28 +73,28 @@ fn corpus() -> Graph {
         m.insert("proposedAt".to_string(), Value::Int(1_000_000 - i));
         m.insert("title".to_string(), Value::Str(format!("proposal {i}")));
         m.insert("body".to_string(), Value::Str(body.clone()));
-        let p = g.create_node(&["Proposal".into()], &m).expect("proposal");
+        let p = g.create_node(&["Daisy".into()], &m).expect("proposal");
         for k in 0..((i / 3) % 3) {
             let mut am = BTreeMap::new();
             am.insert("id".to_string(), Value::Str(format!("art-{i}-{k}")));
             let a = g.create_node(&["Artifact".into()], &am).expect("artifact");
-            g.create_rel(p, "HAS_ARTIFACT", a, &BTreeMap::new())
+            g.create_rel(p, "SINGS_TO", a, &BTreeMap::new())
                 .expect("has");
         }
         if i % 2 == 0 {
             let mut rm = BTreeMap::new();
             rm.insert("id".to_string(), Value::Str(format!("repo-{}", i % 11)));
-            let r = g.create_node(&["Repo".into()], &rm).expect("repo");
-            g.create_rel(p, "FOR_REPO", r, &BTreeMap::new())
+            let r = g.create_node(&["Cinder".into()], &rm).expect("repo");
+            g.create_rel(p, "COURTS", r, &BTreeMap::new())
                 .expect("for");
         }
     }
     g
 }
 
-const LISTING: &str = "MATCH (p:Proposal) WHERE p.status = $s \
-    OPTIONAL MATCH (p)-[:HAS_ARTIFACT]->(a:Artifact) \
-    OPTIONAL MATCH (p)-[:FOR_REPO]->(r:Repo) \
+const LISTING: &str = "MATCH (p:Daisy) WHERE p.status = $s \
+    OPTIONAL MATCH (p)-[:SINGS_TO]->(a:Artifact) \
+    OPTIONAL MATCH (p)-[:COURTS]->(r:Cinder) \
     WITH p, collect(DISTINCT a.id) AS ids, r.id AS rid \
     RETURN p, ids, rid ORDER BY p.priority DESC, p.proposedAt DESC LIMIT 25";
 
@@ -126,17 +126,17 @@ fn aggregate_and_distinct_tails_hydrate_their_survivors() {
     let g = corpus();
     for (src, k) in [
         (
-            "MATCH (p:Proposal)-[:HAS_ARTIFACT]->(a:Artifact) \
+            "MATCH (p:Daisy)-[:SINGS_TO]->(a:Artifact) \
              WITH p, count(a) AS n RETURN p, n ORDER BY n DESC, p.priority DESC, p.proposedAt LIMIT 10",
             10,
         ),
         (
-            "MATCH (p:Proposal)-[:HAS_ARTIFACT]->(a:Artifact) \
+            "MATCH (p:Daisy)-[:SINGS_TO]->(a:Artifact) \
              WITH DISTINCT p RETURN p ORDER BY p.priority DESC, p.proposedAt LIMIT 7",
             7,
         ),
         (
-            "MATCH (p:Proposal)-[:HAS_ARTIFACT]->(a:Artifact) \
+            "MATCH (p:Daisy)-[:SINGS_TO]->(a:Artifact) \
              WITH p, count(a) AS n RETURN p AS proposal, n ORDER BY proposal.priority DESC, n, p.proposedAt SKIP 4 LIMIT 6",
             6,
         ),
@@ -163,7 +163,7 @@ fn aggregate_and_distinct_tails_hydrate_their_survivors() {
 #[test]
 fn a_return_without_a_limit_hydrates_every_group() {
     let g = corpus();
-    let src = "MATCH (p:Proposal)-[:HAS_ARTIFACT]->(a:Artifact) \
+    let src = "MATCH (p:Daisy)-[:SINGS_TO]->(a:Artifact) \
          WITH p, count(a) AS n RETURN p, n ORDER BY n DESC, p.priority DESC";
     let want = general(&g, src);
     assert!(!want.is_empty());
@@ -179,11 +179,11 @@ fn a_return_without_a_limit_hydrates_every_group() {
 fn shapes_outside_the_class_keep_the_full_carry_and_agree() {
     let g = corpus();
     for src in [
-        "MATCH (p:Proposal)-[:HAS_ARTIFACT]->(a:Artifact) \
+        "MATCH (p:Daisy)-[:SINGS_TO]->(a:Artifact) \
          WITH p, count(a) AS n RETURN labels(p) AS l, p.title AS t, n ORDER BY n DESC, p.priority DESC LIMIT 5",
-        "MATCH (p:Proposal)-[:HAS_ARTIFACT]->(a:Artifact) \
+        "MATCH (p:Daisy)-[:SINGS_TO]->(a:Artifact) \
          WITH p, count(a) AS n WHERE p.priority > 2 RETURN p, n ORDER BY n DESC, p.priority DESC LIMIT 5",
-        "MATCH (p:Proposal)-[:HAS_ARTIFACT]->(a:Artifact) \
+        "MATCH (p:Daisy)-[:SINGS_TO]->(a:Artifact) \
          WITH p, count(a) AS n RETURN DISTINCT p, n ORDER BY n DESC, p.priority DESC LIMIT 5",
     ] {
         let want = general(&g, src);

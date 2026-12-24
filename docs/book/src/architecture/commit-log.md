@@ -1,261 +1,98 @@
 # The commit log
 
-One artifact, four requirements: **replication** ships it, **tamper-evidence**
-hashes it, **change data capture** tails it, and **point-in-time restore**
-replays it.
+The commit log is the ordered record of every committed write. It is what makes a write survive a crash. It
+also feeds [change feeds](../reference/procedures-change-feed.md), backups and the replication primitives.
+This page gives the short version and points to the details. [Durability and recovery](../using/durability.md)
+is the operator's view.
 
-It must precede all four, because **a hash chain added later cannot attest to
-any history predating it.** There is no retrofit for provenance — which is why
-this exists in full while the features that would use it do not.
+## The short version
 
-## The entry
+- Each committed row is one **record**: a small plaintext header, then a payload the log never interprets.
+- Each record holds a hash of the record before it. A changed, missing or reordered record is found by
+  checking the chain.
+- With `--data-dir`, the file `engram.wal` holds the whole history. With `--paged-dir`, it holds what is not
+  yet in a segment file.
+- At a start, the store checks the log and replays it into memory. It stops at the first record that fails its
+  check and removes the rest. That is right for an unfinished last write, and **loses acknowledged writes when
+  the damage is in the middle**: see [Recovery](./commit-log-recovery.md).
 
-Every entry is a **plaintext routing header** plus an **opaque payload**.
-
-```text
-RoutingHeader (22 bytes)          payload
-realm │ namespace │ kind │        bytes the log never interprets
-partition │ op │ commit_ts
-```
-
-The header carries only structural, typed fields — the same closed set the key
-encoding's sealed trait allows — so **user data cannot ride in it by
-construction**.
-
-### Why the split is the design
-
-> Ciphertext payloads with plaintext routing headers only.
-
-Otherwise destroying a tenant's key does not shred that tenant's data from the
-log at any replication site, and **log retention becomes the binding constraint
-on shred latency**.
-
-When encryption lands, "payload" means "ciphertext under the tenant key" and
-**nothing about this format changes**. The flip from plaintext to ciphertext is
-policy, not migration.
-
-The consequence worth spelling out: destroying a key shreds that tenant from
-*every copy of the log at once* — local, replicas, archives — because what those
-copies hold was never readable without it.
-
-## The hash chain
-
-```text
-hash = BLAKE3(prev_hash ‖ seq ‖ header ‖ payload_digest)
-payload_digest = BLAKE3(payload_len ‖ payload)
-genesis = BLAKE3("engram-log-v1-genesis")
-```
+The diagram shows where the log's records go.
 
 ```mermaid
 flowchart LR
-    G["genesis"] --> E0["seq 0<br/>hash₀"]
-    E0 --> E1["seq 1<br/>hash₁"]
-    E1 --> E2["seq 2<br/>hash₂"]
-    E2 --> H["head<br/>publish this"]
+    W["commit"] -->|append| B["log in memory"]
+    W -->|append, sync| F["engram.wal"]
+    F -->|replay at start| T["tail"]
+    F -->|checkpoint after a spill| R["shorter engram.wal"]
+    B --> C["change feed"]
+    F --> K["backup"]
 ```
 
-### Why two hashes and not one
+The log is kept twice: in the file, and in memory. The copy in memory serves the change feed, and is released
+as maintenance runs.
 
-The rule was originally one hash over the whole entry. It was changed **before
-any released format existed**, for a specific reason:
-
-The chain makes the log latch the **serialisation point of every write**, and
-hashing the payload — the bulk of an entry — *inside* that latch was the largest
-serialised cost left after the tail was sharded.
-
-With the digest computed by the writer **outside** the latch, the serialised
-section is a 40-byte hash.
-
-The change is pinned by a golden test whose literal was updated exactly once and
-which carries the previous value. Logs written under the old rule do not verify
-under the new one and were regenerated. After 0.1 the rule is frozen.
-
-## What a chain can and cannot attest
-
-**Can:** any in-place mutation or reorder breaks every subsequent hash.
-
-**Cannot:** **truncation.** A prefix of a valid chain is itself a valid chain.
-
-Detecting truncation requires comparing against an **externally attested head**
-— which is why `ChainVerify::Intact`'s `head` is a *value to publish*, not an
-internal. Publishing it somewhere the database cannot reach is the whole
-mechanism.
-
-## Verification never needs a key
-
-The chain hashes payloads as they stand. A replication site can therefore verify
-integrity — every entry, the whole chain — while being **structurally unable to
-read a byte of tenant data**.
-
-Integrity and confidentiality do not trade against each other here, and there is
-a test pinning exactly that: `verification_requires_no_key`.
-
-## The WAL
-
-The durable sink, in both on-disk layouts: `--data-dir` puts it at the root, and
-`--paged-dir DIR` carries `DIR/engram.wal` in front of the paged tail.
-
-`engram.wal` opens with a 64-byte header — this one is a **genesis** file:
+## Why each record is split
 
 ```text
-00000000: 454e 4752 5741 4c31 0000 0001 0000 0000  ENGRWAL1........
-00000010: 0000 0000 114b bb63 f1fd 971c 8735 92bd  .....K.c.....5..
-00000020: 6483 b998 fea7 d0db 04e8 5770 29c5 c80b  d.........Wp)...
-00000030: 844c 1b8e 0000 0000 0000 0000 0000 0000  .L..............
+seq:8 │ header:22 (plaintext) │ payload_len:4 │ payload (opaque) │ hash:32
 ```
 
-Magic `ENGRWAL1`, format version, then the anchor, then 12 reserved bytes.
+The header holds only identifiers: realm, namespace, KIND, partition, operation, timestamp. The types that can
+go in it are the same closed set that can go in a [key](./key-encoding.md#no-property-value-in-a-key), so user
+data cannot reach it.
 
-### Zero-filled ahead, synced with `fdatasync`
+With encryption at rest on, the payload is encrypted before the append and the format stays the same. Two
+things follow:
 
-The file runs on past its last record. The WAL writes **zero-filled space ahead
-of its end** — 256 KiB when it is opened or rotated, then extensions that double
-up to 8 MiB each, written whenever less than a quarter of the last step is left
-— and a commit syncs with `fdatasync` rather than a full `fsync`.
+- **Destroying a tenant's key makes its records unreadable in every copy of the log at once**: the local file,
+  a replica and a backup. None of them ever held readable values.
+- **Checking the chain needs no key.** The hashes cover the payload as it is stored. A site that holds a copy
+  can check every record without being able to read any tenant's data.
 
-The two go together. A sync after an append that grows the file must also
-journal the new file size; an append into blocks that were already written and
-synced is a data-only sync. The space is **written** with zeros rather than
-extended with `set_len` or `fallocate`, because on XFS and ext4 only written
-blocks give that. Should an append outrun the space, Linux's `fdatasync` still
-flushes the size change, so the durability promise holds either way. The
-creation, rotation and open paths keep the full `fsync`.
+## What the chain proves, and what it does not
 
-So the file's size says nothing about how much log it holds. Recovery reads the
-zeroed space as the end of the log and **truncates** it, exactly as it
-truncates a torn tail — it must, since bytes past the last valid record could
-hold a complete, chain-valid record that was never acknowledged — then writes
-the space afresh and syncs it before the first append lands. `Wal::logical_len`
-answers where the log ends, for tools that used to read the file size.
-
-### The anchor, and the two forms of the file
-
-The two fields between the version and the reserved tail are an **anchor**:
-`first_seq`, the sequence of the first record in this file, and `prev_hash`, the
-chain hash immediately before it.
-
-A file that has never been checkpointed anchors at genesis — `first_seq` 0 and
-the genesis hash, as above — and its chain is verified from there.
-
-A **checkpoint** rotates the file below a sequence and writes the anchor of what
-it now starts at, so its records verify against that anchor rather than against
-genesis. That is what lets a durable prefix be dropped without breaking chain
-verification: the records below the anchor are in sealed segments on disk. The
-rotation also swaps the shared group-commit fsync handle to the new file, in the
-same critical section as the sink, so a write acknowledged after a rotation
-lands in the new file rather than being fsync'd on the old handle.
-
-A rotated file is **refused** by the whole-history open, naming the sequence it
-starts at, because replaying a suffix as the database would silently drop
-everything before the anchor.
-
-A foreign file is refused rather than touched:
-
-```text
-not an engram WAL (expected magic …, found …) — refusing to touch it
-```
-
-### Log, then publish
-
-A write appends to the log and **only then** becomes visible in the tail. The
-reverse order would let a crash between the two leave a version readable that no
-log entry accounts for — divergence rather than data loss, and worse.
-
-A named crash point sits between them, so the simulation can kill the process
-exactly there and assert what recovery does.
-
-### Group commit
-
-A worker drains its inbox as a batch, appends every write and **holds every
-reply**. No reply leaves before every record appended up to the end of the batch
-is on disk — other workers' records included, because a write is visible on
-append, before its sync, and a read in the batch may have observed one.
-
-The sync itself belongs to one **flusher thread**, so no worker waits on the
-disk:
-
-- If the records the batch needs are already durable, and none of the worker's
-  earlier hand-offs is still queued, the replies go at once. That test reads a
-  lock-free **durable sequence number** — the log sequence up to which records
-  are known to be on stable storage — rather than the mutex a running sync
-  holds.
-- Otherwise the worker hands the held replies to the flusher and takes its next
-  batch. While a hand-off of its is queued, its later replies go through the
-  flusher as well, so none overtakes an earlier one on its connection.
-- The flusher drains every queued hand-off, pays **one** sync — which flushes
-  and syncs everything appended before it runs, from every worker — releases
-  the replies in order, and then runs the seal check.
-
-With one client nothing queues during the sync, so it degrades to one sync per
-write. With more, the requests that arrive while a sync runs share the next one.
-`--no-group-commit` restores a sync inside every write as the A/B arm.
-
-What group commit does **not** do is publish a write to readers only once it is
-durable. A write is still visible on append, which is why a read's reply can
-wait for a sync it did not ask for.
-
-**A sync failure aborts the process.** The replies for that batch are unsent
-and unacknowledged, the writes are already visible to readers on every worker,
-and continuing would acknowledge writes that are not durable.
-
-## Recovery
-
-Replay verifies as it goes and **refuses** rather than continuing past damage:
-
-| condition | outcome |
+| Question | Answer |
 |---|---|
-| a hash does not follow from its predecessor | refuses at that sequence, naming it |
-| a sequence gap | refuses — an entry was removed or reordered |
-| a malformed payload | refuses at that sequence |
-| a rotated file opened as the whole history | refuses, naming the sequence it starts at |
+| Was a record changed in place, or moved? | Yes, the chain shows it to a reader that checks strictly, such as `engram-server backup`. A start [does not report it](./commit-log-recovery.md) |
+| Was the end of the log cut off? | **The chain cannot show it.** The start of a valid chain is itself a valid chain |
+| Who wrote the records? | **The chain cannot show it.** Its hashes use no key, so anyone who can write the file can recompute them |
 
-The first three are distinct facts with distinct error variants, because "the
-chain is broken" and "an entry is missing" call for different responses. The
-fourth is not damage at all — the file is intact, and it is refused because it
-is only part of the history.
+Two mechanisms cover those gaps:
 
-## Truncation: two different things
+- **A published head.** Checking the chain returns its last hash. Compare it with a copy kept where the
+  database cannot write, and a cut-off end shows.
+- **Keyed beacons.** A store encrypted at rest writes a keyed signature of the chain into the log with every
+  sync. Records that were written without the key do not verify. See
+  [Beacons](./commit-log-format.md#beacons).
 
-The section title used to name one mechanism and now names two. Neither loses a
-durable byte; both are about how much is kept in front of the segments.
+## The detail pages
 
-**The in-memory log, released at a seal** — about **150 bytes per version**,
-which would otherwise grow with every write for the life of the process.
-`--keep-full-log` retains it, and is needed **only** by a change-data-capture
-consumer tailing `log_tail`.
+| Page | Answers |
+|---|---|
+| [The log's format](./commit-log-format.md) | What are the bytes of the header, a record and a beacon? How is the hash computed? Why does the file run past its last record? |
+| [Recovery](./commit-log-recovery.md) | What happens at a start, in what order? What is dropped, and what is refused? |
+| [Checkpoints, retention and purges](./commit-log-retention.md) | What shortens the file? What is released from memory? How is purged data removed from the log? |
+| [Group commit](./write-path-commit.md#group-commit) | When is the log synced? |
+| [The log's place in paged mode](./paged-mode-files.md) | Where does the file live, and how is it matched to its segments? |
 
-**The on-disk WAL, rotated behind a spill.** `Store::checkpoint_wal(seq)` drops
-the records below `seq` from the file, because the segments the spill has just
-written hold them, fsync'd. This is what bounds `engram.wal` in paged mode. Every
-spill the server runs reports that boundary and rotates the file behind it —
-the boot spill, the maintenance thread's storage pass, and `CALL
-engram.checkpoint()`, which spills every resident segment and checkpoints the WAL
-behind them so the next boot replays nothing into a fresh segment. A failed
-checkpoint is reported and is not a durability event: the file keeps its prefix
-and grows until a later checkpoint succeeds.
+## Replication primitives
 
-## The replica
+`engram-store` has a replica that applies a stream of log records, and functions that restore to a point in
+time and check a restore. No server feature ships a log to a second node: see [Roadmap](../roadmap.md).
 
-Not on the serving path, but built, and it sets the standard the rest has to
-meet.
+- `Replica::apply` recomputes the chain from its own last record. A changed record, a fork or a gap is refused
+  at the record that broke, by sequence. A record it already applied is skipped. A record from too far ahead
+  is a gap and is never skipped.
+- A replica that holds the keys applies only records that a genuine beacon covers, and holds the rest until
+  the beacon arrives.
+- `verify_restore` checks a restored store against the source records themselves: the chain, the count, and
+  the last hash. It does not rely on what the restore reported.
 
-`Replica::apply` recomputes the chain **entry by entry against its own head**, so
-a tampered entry, a fork or a gap refuses at the entry that broke, with its
-sequence named. Retransmitted already-applied entries are skipped idempotently —
-catch-up overlaps are normal — but a **future** sequence is a gap and is never
-skipped, because *"skip the hole and keep going" is how a replica silently
-diverges while reporting healthy.*
+## In the source
 
-`verify_restore` takes the entries and the restored store and checks the chain,
-the counts, and — decisively — that the restored log's head equals the head
-recomputed from the source entries. **The push's own account of itself is never
-the evidence.**
-
-These are primitives. There is no second node, no log shipping exercised end to
-end, and no tooling. See [Roadmap](../roadmap.md).
-
-## Next
-
-- [Durability and recovery](../using/durability.md) — what this buys you.
-- [The storage engine](./storage-engine.md) — what publishes after the log.
-- [Key encoding](./key-encoding.md) — the chain rule as a frozen format.
+| What | Where |
+|---|---|
+| The log and its file | [`crates/engram-log/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-log/src/lib.rs) (`CommitLog`, `Wal`, `RoutingHeader`, `Entry`) |
+| Opening a store over a log | [`crates/engram-store/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/src/lib.rs) (`Store::open_wal_with`, `Store::open_paged_dir_with_wal_opts`) |
+| Replica and restore checks | [`crates/engram-store/src/replica.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/src/replica.rs) (`Replica`, `recover_to`, `verify_restore`) |
+| Tests | [`crates/engram-log/tests/chain.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-log/tests/chain.rs), [`crates/engram-store/tests/replica.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/tests/replica.rs), [`crates/engram-store/tests/recovery.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/tests/recovery.rs) |

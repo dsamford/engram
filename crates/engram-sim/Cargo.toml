@@ -11,14 +11,30 @@ engram-key.workspace = true
 engram-log.workspace = true
 engram-observe.workspace = true
 engram-runtime.workspace = true
-engram-store.workspace = true
+# With the fault hook that presents a sealed value at a key too short to name
+# a realm: the at-rest sweep holds the refusal no path reaches. A harness,
+# never a serving build — the hygiene gate holds this to engram-sim alone.
+engram-store = { workspace = true, features = ["fault-hooks-for-test"] }
 engram-exec.workspace = true
-engram-crypto.workspace = true
+# The seeded key generator: the sweep's keys must be reproducible from its
+# seed, and this is the ONE crate allowed to build with it. And the sealers a
+# scenario makes outside the key ring, under keys derived from its constants
+# (remediation plan L6), held to this crate by the same hygiene fence.
+engram-crypto = { workspace = true, features = ["deterministic-keys", "sealers-for-test"] }
+engram-keystore.workspace = true
+engram-authz.workspace = true
+engram-audit.workspace = true
 engram-objstore.workspace = true
 engram-blob.workspace = true
 engram-cypher.workspace = true
-engram-graph.workspace = true
-engram-bolt.workspace = true
+# With the misroute hook: the federation sweep points a tenant's graph at the
+# shared corpus's rows and asserts the key view refuses every read. A harness,
+# never a serving build — the hygiene gate holds this to engram-sim alone.
+engram-graph = { workspace = true, features = ["misroute-for-test", "race-hooks-for-test"] }
+# With the availability gate's stall seam, which does nothing unless a canary
+# edits it in: a harness enables every test fence's feature, so the fence's
+# scan finds the one legitimate use (ledger L-1731).
+engram-bolt = { workspace = true, features = ["stall-seam-for-test"] }
 
 [lints]
 workspace = true

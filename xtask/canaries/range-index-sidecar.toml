@@ -1,0 +1,127 @@
+# The range index's sidecar (NEW-5+L16+L7's lane fix, ledger L-743), under a
+# gate of GraphLayer's: a range index is persisted, and adopted at a restart,
+# only over a sealed set its graph's tail is clear of, read after the tail is
+# found clear, and its sidecar goes with the last declaration over its
+# property.
+#
+# A sidecar stamped with a sealed set read before the tail check misses the
+# rows a seal moved between the two, and a restart serves an index short of
+# them. A sidecar left after DROP INDEX is adopted by the next CREATE over the
+# property, whatever was written meanwhile.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-range-sidecars-set-is-read-before-its-tail"
+gate = "D3"
+what = "the sealed set a range index's sidecar is persisted or adopted against is read before its graph's tail is found clear, so a seal between the two checks stamps it, or adopts it, short of the rows the seal moved"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let (lo, hi) = self.key_span();
+        if self.store.tail_holds_within(&lo, hi.as_deref()) {
+            return None;
+        }
+        if let Some(hook) = crate::vector_index::take_range_sidecar_check_hook() {
+            hook(self);
+        }
+        Some(self.derived_set_id())
+'''
+new = '''
+        let (lo, hi) = self.key_span();
+        let set = self.derived_set_id();
+        if let Some(hook) = crate::vector_index::take_range_sidecar_check_hook() {
+            hook(self);
+        }
+        if self.store.tail_holds_within(&lo, hi.as_deref()) {
+            return None;
+        }
+        Some(set)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "another_tenants_write_before_a_restart_leaves_this_graphs_range_index_sidecar_served"
+fn = "a_seal_between_a_range_index_sidecars_two_checks_does_not_adopt_it_short_of_the_sealed_rows"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "another_tenants_write_before_a_restart_leaves_this_graphs_range_index_sidecar_served"
+fn = "a_seal_between_a_range_index_persists_two_checks_records_no_set_short_of_the_rows_it_moved"
+
+[[canary]]
+name = "d3-a-dropped-range-index-keeps-its-sidecar"
+gate = "D3"
+what = "a range index's sidecar written while a DROP INDEX of it lands is kept, so the next CREATE over the property adopts a file no declaration wrote for it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                || (declared && !self.range_index_declared(prop))
+'''
+new = '''
+                || (declared && !self.range_index_declared(prop) && false)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_sidecar_goes_with_its_index_its_encryption_and_its_realm"
+fn = "a_range_sidecar_written_across_a_drop_index_is_removed"
+
+[[canary]]
+name = "d3-the-tail-never-holds-a-graphs-rows"
+gate = "D3"
+what = "the store answers that no row of a graph is in its tail whatever the tail holds, so a range index is persisted, and its sidecar adopted at a restart, while rows of its graph the sidecar does not hold are in the tail"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        !self.inner.tail.for_each_in_range_until(lo, hi, |_, chain| chain.is_empty())
+'''
+new = '''
+        false && !self.inner.tail.for_each_in_range_until(lo, hi, |_, chain| chain.is_empty())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "another_tenants_write_before_a_restart_leaves_this_graphs_range_index_sidecar_served"
+fn = "a_range_index_is_not_persisted_while_rows_of_its_graph_are_in_the_tail"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "another_tenants_write_before_a_restart_leaves_this_graphs_range_index_sidecar_served"
+fn = "this_graphs_own_write_before_a_restart_still_refuses_its_range_index_sidecar"
+
+[[canary]]
+name = "d3-a-dropped-declared-index-keeps-its-scoped-sidecar"
+gate = "D3"
+what = "a declared index's label-scoped sidecar written on a settled or quiescent tick while a DROP INDEX of it lands is kept, so the next CREATE over the label and property adopts a file no declaration wrote for it: the path a server persists by, where the partition-wide writer the canary above breaks is one it no longer calls"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if self.is_encrypted_token(token) || !self.scoped_index_declared(label, token) || self.coordinate_retired() {
+'''
+new = '''
+            if self.is_encrypted_token(token) || (!self.scoped_index_declared(label, token) && false) || self.coordinate_retired() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_sidecar_goes_with_its_index_its_encryption_and_its_realm"
+fn = "a_scoped_range_sidecar_written_across_a_drop_index_is_removed"
+
+[[canary]]
+name = "d3-a-retired-coordinates-scoped-sidecar-is-kept-once-in-place"
+gate = "D3"
+what = "a declared index's label-scoped sidecar is not checked against its declaration or its coordinate once it is in place, so a file written across a shred of its realm or a drop of its namespace stays on disk, a column's values in sorted order: the check sees a retired coordinate by its catalogue's refused read first and by the key table behind it, and this takes both"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if self.is_encrypted_token(token) || !self.scoped_index_declared(label, token) || self.coordinate_retired() {
+'''
+new = '''
+            if self.is_encrypted_token(token) || ((!self.scoped_index_declared(label, token) || self.coordinate_retired()) && false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_sidecar_goes_with_its_index_its_encryption_and_its_realm"
+fn = "a_scoped_range_sidecar_whose_namespace_is_dropped_once_it_is_in_place_is_removed"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_sidecar_goes_with_its_index_its_encryption_and_its_realm"
+fn = "a_scoped_range_sidecar_whose_realm_is_shredded_once_it_is_in_place_is_removed"

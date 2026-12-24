@@ -218,7 +218,8 @@ fn the_join_order_is_decided_once_and_then_reused() {
     // comprehension once per person and once per friend — and pricing it at
     // every one of those cost bi8 53 s to reach the end it had already chosen.
     let g = fixture(5, 400, 50);
-    let per_row = "MATCH (tag:Tag {k: 0}) MATCH (p1:Person) WITH p1, tag          RETURN sum(size([(p1)-[:KNOWS]-(p2:Person)<-[:HAS_CREATOR]-(m2:Message)-[:HAS_TAG]->(tag) | m2])) AS n";
+    let per_row = "MATCH (tag:Tag {k: 0}) MATCH (p1:Person) WITH p1, tag \
+                   RETURN sum(size([(p1)-[:KNOWS]-(p2:Person)<-[:HAS_CREATOR]-(m2:Message)-[:HAS_TAG]->(tag) | m2])) AS n";
     let (rows, t) = engram_observe::with_trace(|| run(&g, per_row));
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(

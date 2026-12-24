@@ -1,0 +1,1 @@
+{"aud":"312345678901234567","exp":1760000300,"iat":1760000000,"iss":"https://auth.example.com","sub":"ingest-bot","urn:zitadel:iam:org:project:312345678901234567:roles":{"admin":{"222222222222222222":"org-two.example"}},"urn:zitadel:iam:user:resourceowner:id":"111111111111111111"}

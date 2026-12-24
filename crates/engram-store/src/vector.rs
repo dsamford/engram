@@ -31,7 +31,7 @@ use engram_key::value::Tag;
 use engram_observe::{counted, sometimes};
 
 use crate::Store;
-use crate::record::{PropertyId, get_property};
+use crate::record::PropertyId;
 
 /// X2's oversample: the int8 scan keeps `k × OVERSAMPLE` candidates for the
 /// f32 rescore. 2 was measured sufficient for recall 1.0 at k=10.
@@ -127,7 +127,7 @@ fn decode_f32_vector(tagged: &[u8]) -> Option<Vec<f32>> {
     // vector: `get_property` then reported the property ABSENT and the index
     // built empty. The vector tests caught it; the dimension is derived.
     let byte_len = u32::from_le_bytes(tagged.get(1..5)?.try_into().ok()?) as usize;
-    if byte_len % 4 != 0 {
+    if !byte_len.is_multiple_of(4) {
         return None;
     }
     let payload = tagged.get(5..5 + byte_len)?;
@@ -161,7 +161,12 @@ fn normalize(v: &[f32]) -> Option<Vec<f32>> {
     Some(v.iter().map(|x| x / norm).collect())
 }
 
-fn quantize(v: &[f32]) -> (Vec<i8>, f32) {
+/// Per-vector max-abs `int8` quantization: `(codes, scale)`, with
+/// `codes[i] * scale ≈ v[i]` and the component of largest magnitude at ±127.
+/// The graph's vector indexes use this same scheme when
+/// `vector.quantization.enabled` is declared.
+#[must_use]
+pub fn quantize(v: &[f32]) -> (Vec<i8>, f32) {
     // Per-vector max-abs scale. X2 measured Voyage vectors well-conditioned
     // under exactly this (crest factor 3.33, ~38 of 127 levels used). The
     // scale is RETURNED because the scan needs it: i8 dots are only
@@ -178,15 +183,132 @@ fn quantize(v: &[f32]) -> (Vec<i8>, f32) {
     )
 }
 
-fn dot_i8(a: &[i8], b: &[i8]) -> i64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| i64::from(*x) * i64::from(*y))
-        .sum()
+/// Independent partial sums a kernel keeps. One running sum is a chain of
+/// dependent adds the compiler may not reorder (floating-point addition is
+/// not associative), so it runs at one add per add-latency and no SIMD at
+/// all; sixteen lanes are sixteen chains it can hold in vector registers.
+/// Measured on the bench (2026-09-29, 1024-d): the serial sum was ~1.4 µs a
+/// distance, which was the whole of an HNSW build's and a search's cost.
+///
+/// The lanes change the summation ORDER, so a result can differ from a
+/// serial sum in its last bits. Every caller is one of these kernels, so two
+/// builds, or a build and a search, still compare like with like.
+const LANES: usize = 16;
+
+/// The lanes folded pairwise.
+fn fold(acc: [f32; LANES]) -> f32 {
+    let mut w = acc;
+    let mut n = LANES / 2;
+    while n > 0 {
+        let (lo, hi) = w.split_at_mut(n);
+        for (a, b) in lo.iter_mut().zip(hi.iter()) {
+            *a += *b;
+        }
+        n /= 2;
+    }
+    w[0]
 }
 
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+/// `a · b` over `min(a.len(), b.len())` components.
+#[must_use]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut acc = [0.0f32; LANES];
+    let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for ((a, x), y) in acc.iter_mut().zip(x).zip(y) {
+            *a += x * y;
+        }
+    }
+    let mut tail = 0.0f32;
+    for (x, y) in ra.iter().zip(rb) {
+        tail += x * y;
+    }
+    fold(acc) + tail
+}
+
+/// `|a - b|²` over `min(a.len(), b.len())` components.
+#[must_use]
+pub fn sq_dist_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut acc = [0.0f32; LANES];
+    let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for ((a, x), y) in acc.iter_mut().zip(x).zip(y) {
+            let d = x - y;
+            *a += d * d;
+        }
+    }
+    let mut tail = 0.0f32;
+    for (x, y) in ra.iter().zip(rb) {
+        tail += (x - y) * (x - y);
+    }
+    fold(acc) + tail
+}
+
+/// `codes · q`, the codes read as integers (the caller applies the scale).
+#[must_use]
+pub fn dot_i8_f32(codes: &[i8], q: &[f32]) -> f32 {
+    let n = codes.len().min(q.len());
+    let (a, b) = (&codes[..n], &q[..n]);
+    let mut acc = [0.0f32; LANES];
+    let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for ((a, x), y) in acc.iter_mut().zip(x).zip(y) {
+            *a += f32::from(*x) * y;
+        }
+    }
+    let mut tail = 0.0f32;
+    for (x, y) in ra.iter().zip(rb) {
+        tail += f32::from(*x) * y;
+    }
+    fold(acc) + tail
+}
+
+/// `|scale·codes - q|²`.
+#[must_use]
+pub fn sq_dist_i8_f32(codes: &[i8], scale: f32, q: &[f32]) -> f32 {
+    let n = codes.len().min(q.len());
+    let (a, b) = (&codes[..n], &q[..n]);
+    let mut acc = [0.0f32; LANES];
+    let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for ((a, x), y) in acc.iter_mut().zip(x).zip(y) {
+            let d = scale * f32::from(*x) - y;
+            *a += d * d;
+        }
+    }
+    let mut tail = 0.0f32;
+    for (x, y) in ra.iter().zip(rb) {
+        let d = scale * f32::from(*x) - y;
+        tail += d * d;
+    }
+    fold(acc) + tail
+}
+
+/// `a · b` of two code vectors, exactly: integer lanes, so the order does
+/// not matter. An `i32` lane holds 127² × 2^17 components' products before
+/// it could overflow, far past any dimension an index accepts.
+#[must_use]
+pub fn dot_i8(a: &[i8], b: &[i8]) -> i64 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut acc = [0i32; LANES];
+    let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for ((a, x), y) in acc.iter_mut().zip(x).zip(y) {
+            *a += i32::from(*x) * i32::from(*y);
+        }
+    }
+    let tail: i64 = ra.iter().zip(rb).map(|(x, y)| i64::from(*x) * i64::from(*y)).sum();
+    acc.iter().map(|x| i64::from(*x)).sum::<i64>() + tail
 }
 
 impl VectorIndex {
@@ -194,41 +316,44 @@ impl VectorIndex {
     ///
     /// The dimension is fixed by the FIRST valid vector; later rows with a
     /// different dimension are counted unindexable — one index, one space.
+    ///
+    /// The property is read as a column as it streams ([`Store::scan_column_each`]),
+    /// each row's one value decoded as it passes (ledger L-2099): it read
+    /// every record of the group into memory first, the records of every row
+    /// whether it carried the property or not, and held them all while it
+    /// built.
     pub fn build(store: &Store, group: &KeyPrefix, property: PropertyId, ts: u64) -> VectorIndex {
         let mut entries: Vec<Entry> = Vec::new();
         let mut unindexable = 0u64;
         let mut dim: Option<usize> = None;
 
-        for (body, record_bytes) in store.scan_at(group, ts) {
-            let Some(tagged) = get_property(&record_bytes, property) else {
-                continue;
-            };
-            let Some(raw) = decode_f32_vector(&tagged) else {
+        store.scan_column_each(group, &[], property.0, ts, &mut |_| true, &mut |body, tagged| {
+            let Some(raw) = decode_f32_vector(tagged) else {
                 unindexable += 1;
                 sometimes!("vector.row not indexable", true);
-                continue;
+                return;
             };
             if let Some(d) = dim {
                 if raw.len() != d {
                     unindexable += 1;
                     sometimes!("vector.row not indexable", true);
-                    continue;
+                    return;
                 }
             }
             let Some(unit) = normalize(&raw) else {
                 unindexable += 1;
                 sometimes!("vector.row not indexable", true);
-                continue;
+                return;
             };
             dim.get_or_insert(raw.len());
             let (i8s, scale) = quantize(&unit);
             entries.push(Entry {
-                body,
+                body: body.to_vec(),
                 f32s: unit,
                 i8s,
                 scale,
             });
-        }
+        });
         counted!("vector.builds");
         VectorIndex {
             property,

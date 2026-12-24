@@ -9,6 +9,16 @@
 //! with the mandatory violating control, because a scanner that cannot find a
 //! plain marker proves nothing by finding no sealed one.
 //!
+//! # What an object is, bound into it
+//!
+//! A content name says which bytes, not what they are. So each envelope's
+//! associated data also binds the object it is — a store segment by its seal
+//! sequence, a blob's chunk by the blob's content key and the chunk's index
+//! ([`SealedObject`], remediation plan L7) — and a fetch names the object its
+//! reference says it is following. Another object's name in that reference,
+//! of the same realm and the same length, verifies its content name and then
+//! refuses to open.
+//!
 //! # The placement rule (R11), from a real object-store's published limits
 //!
 //! ~750 requests/sec per bucket-or-IP and 256 concurrent sessions per source
@@ -90,6 +100,53 @@ impl TierPolicy {
     }
 }
 
+/// What a sealed object IS, as its envelope's associated data binds it
+/// (remediation plan L7): fetched as anything else, it refuses. The name
+/// commits to the bytes and says nothing of what they are, so a reference
+/// pointed at another object's name — another blob's chunk of the same
+/// length, the next chunk of the same blob, another segment of the same
+/// realm — fetched clean and opened under the realm's key. Not stored: the
+/// fetcher names what the reference it follows says, as the storer did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealedObject {
+    /// A store segment, by its seal sequence.
+    Segment {
+        /// The segment's seal sequence.
+        seq: u64,
+    },
+    /// Chunk `index` of a blob.
+    Chunk {
+        /// The blob's content key.
+        blob: [u8; 32],
+        /// The chunk's index in the blob.
+        index: u32,
+    },
+}
+
+/// The domain an object's binding starts with.
+const OBJECT_DOMAIN: &[u8] = b"engram-objstore-object-v1\0";
+
+impl SealedObject {
+    /// The associated data: the domain, a tag byte, then the fields at fixed
+    /// widths, big-endian — so no two objects encode alike.
+    fn binding(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(OBJECT_DOMAIN.len() + 1 + 32 + 4);
+        b.extend_from_slice(OBJECT_DOMAIN);
+        match self {
+            SealedObject::Segment { seq } => {
+                b.push(1);
+                b.extend_from_slice(&seq.to_be_bytes());
+            }
+            SealedObject::Chunk { blob, index } => {
+                b.push(2);
+                b.extend_from_slice(blob);
+                b.extend_from_slice(&index.to_be_bytes());
+            }
+        }
+        b
+    }
+}
+
 /// Why a store was refused before any byte moved.
 #[derive(Debug)]
 pub enum StoreRefused {
@@ -116,7 +173,8 @@ impl std::fmt::Display for StoreRefused {
 
 impl std::error::Error for StoreRefused {}
 
-/// Seal a segment's bytes and store them content-named on the tier.
+/// Seal a segment's bytes, bound to `what` they are, and store them
+/// content-named on the tier.
 ///
 /// The name is the BLAKE3 of the SEALED bytes — computed after sealing, so the
 /// name commits to what the bucket actually holds and any fetcher can verify
@@ -126,6 +184,7 @@ pub async fn store_sealed<T: ObjectTier>(
     tier: &T,
     policy: &TierPolicy,
     kind: SegmentKind,
+    what: SealedObject,
     sealer: &mut Sealer,
     plain: &Secret,
 ) -> Result<ObjectName, StoreRefused> {
@@ -133,7 +192,7 @@ pub async fn store_sealed<T: ObjectTier>(
         sometimes!("objstore.store refused a mis-tiered segment", true);
         return Err(StoreRefused::PinnedToTier0);
     }
-    let envelope = sealer.seal(plain);
+    let envelope = sealer.seal_bound(plain, &what.binding());
     let hash = *blake3::hash(&envelope).as_bytes();
     let name = ObjectName::Segment { hash };
     // A crash HERE loses an upload the manifest never referenced — recovery
@@ -141,7 +200,7 @@ pub async fn store_sealed<T: ObjectTier>(
     // name, then upload) turns a crash into a dangling manifest reference,
     // which is why the crash point sits on this side.
     crash_point("objstore.between_seal_and_put");
-    tier.put(&name, envelope)
+    tier.put(&name, envelope.into_vec())
         .await
         .map_err(StoreRefused::Tier)?;
     counted!("objstore.segments stored");
@@ -154,8 +213,9 @@ pub enum FetchError {
     /// The tier refused (including `Corrupt` for a hash mismatch — the bytes
     /// were NOT returned).
     Tier(TierError),
-    /// The envelope did not authenticate under this key — wrong realm,
-    /// tampered, or truncated; ONE refusal on purpose, exactly as
+    /// The envelope did not authenticate under this key as the object asked
+    /// for — wrong realm, another object, tampered, or truncated; ONE refusal
+    /// on purpose, exactly as
     /// [`engram_crypto::open`] states it.
     Sealed(OpenError),
     /// The name is not a segment name.
@@ -174,7 +234,9 @@ impl std::fmt::Display for FetchError {
 
 impl std::error::Error for FetchError {}
 
-/// Fetch a sealed segment: get, VERIFY THE CONTENT NAME, then open.
+/// Fetch a sealed segment: get, VERIFY THE CONTENT NAME, then open as `what`
+/// the caller's reference says it is — an object stored as anything else
+/// refuses as [`FetchError::Sealed`].
 ///
 /// The hash check runs before the key is even consulted — corrupt bytes never
 /// reach the AEAD, and a caller never receives bytes that fail either check.
@@ -182,6 +244,7 @@ pub async fn fetch_sealed<T: ObjectTier>(
     tier: &T,
     dek: &Dek,
     name: &ObjectName,
+    what: SealedObject,
 ) -> Result<Secret, FetchError> {
     let ObjectName::Segment { hash } = name else {
         return Err(FetchError::NotASegment);
@@ -193,7 +256,7 @@ pub async fn fetch_sealed<T: ObjectTier>(
             detail: "fetched bytes do not match their content name".into(),
         }));
     }
-    let plain = engram_crypto::open(dek, &bytes).map_err(FetchError::Sealed)?;
+    let plain = engram_crypto::open_bound(dek, &bytes, &what.binding()).map_err(FetchError::Sealed)?;
     counted!("objstore.segments fetched");
     Ok(plain)
 }

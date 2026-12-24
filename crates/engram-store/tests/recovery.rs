@@ -12,6 +12,14 @@ use engram_key::{KeyPrefix, Kind, Namespace, Partition, Realm};
 use engram_observe::with_crash_at;
 use engram_store::{RecoverError, Store, StoredValue};
 
+/// Real ciphertext — the only thing `StoredValue::Sealed` accepts.
+fn sealer() -> engram_crypto::Sealer {
+    engram_crypto::Sealer::new(
+        engram_crypto::derive_dek(&[7; 32], Realm(1)),
+        engram_crypto::StreamId(0),
+    )
+}
+
 fn prefix() -> KeyPrefix {
     KeyPrefix {
         realm: Realm(1),
@@ -108,7 +116,11 @@ fn a_protected_value_recovers_still_sealed() {
         kind: Kind::PROTECTED_PROPERTY,
         partition: Partition(1),
     };
-    s.put(&pp, b"k", StoredValue::Sealed(vec![9]))
+    s.put(
+        &pp,
+        b"k",
+        StoredValue::Sealed(sealer().seal(&engram_crypto::Secret::new(vec![9]))),
+    )
         .expect("sealed put");
 
     let r = Store::recover(&s.log_tail(0)).expect("recovers");
@@ -278,6 +290,7 @@ fn recovery_takes_timestamps_FROM_THE_HEADER_not_from_a_counter() {
     use engram_log::{CommitLog, Op, RoutingHeader};
     let mut log = CommitLog::new();
     let hdr = |ts: u64| RoutingHeader {
+        continues: false,
         realm: Realm(1),
         namespace: Namespace(1),
         kind: Kind::NODE,

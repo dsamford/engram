@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
 //! Fix 44: a label test on a walked population that is NOT one of the
-//! population's own labels — `(a:WebSource OR a:EmailSource)` over the
+//! population's own labels — `(a:Damson OR a:EmailSource)` over the
 //! KnowledgeArticles — is answered from the label's membership snapshot,
 //! like the population's own labels always were, instead of a walk of the
 //! LABEL-SET column over the population's id span. The mirror's ids
@@ -42,26 +42,26 @@ fn count_of(c: &BTreeMap<String, u64>, key: &str) -> u64 {
 }
 
 /// 60 knowledge articles, each followed by 40 filler nodes so the label's
-/// id span is 40× its size; half are also :WebSource, a quarter
+/// id span is 40× its size; half are also :Damson, a quarter
 /// :EmailSource, the rest neither; abuse statuses cycle.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let statuses = ["quarantined", "approved", "rejected", "clean"];
     for i in 0..60i64 {
-        let mut labels = vec!["KnowledgeArticle".to_string()];
+        let mut labels = vec!["Fennel".to_string()];
         if i % 2 == 0 {
-            labels.push("WebSource".into());
+            labels.push("Damson".into());
         } else if i % 4 == 1 {
             labels.push("EmailSource".into());
         }
         let mut m = BTreeMap::new();
-        m.insert("articleId".to_string(), Value::Str(format!("ka-{i:03}")));
+        m.insert("cedarWhorl".to_string(), Value::Str(format!("ka-{i:03}")));
         m.insert(
-            "abuseStatus".to_string(),
+            "cedarFrond".to_string(),
             Value::Str(statuses[(i % 4) as usize].into()),
         );
         m.insert(
-            "abuseStatusUpdatedAt".to_string(),
+            "acornThaw".to_string(),
             Value::Str(format!("2026-08-{:02}T00:00:00Z", 1 + (i % 28))),
         );
         m.insert(
@@ -94,7 +94,7 @@ fn check(g: &Graph, src: &str) -> BTreeMap<String, u64> {
 #[test]
 fn the_label_disjunction_count_reads_memberships() {
     let g = corpus();
-    let src = "MATCH (a:KnowledgeArticle) WHERE a.abuseStatus IN ['quarantined','approved','rejected'] AND (a:WebSource OR a:EmailSource) RETURN count(a) AS n";
+    let src = "MATCH (a:Fennel) WHERE a.cedarFrond IN ['quarantined','approved','rejected'] AND (a:Damson OR a:EmailSource) RETURN count(a) AS n";
     let c = check(&g, src);
     assert!(count_of(&c, MEMBERSHIP) > 0, "{c:?}");
 }
@@ -103,11 +103,11 @@ fn the_label_disjunction_count_reads_memberships() {
 fn the_quarantined_min_the_grouped_kind_and_a_projection_read_memberships() {
     let g = corpus();
     for src in [
-        "MATCH (a:KnowledgeArticle) WHERE a.abuseStatus = 'quarantined' AND (a:WebSource OR a:EmailSource) RETURN min(a.abuseStatusUpdatedAt) AS oldest",
-        "MATCH (a:KnowledgeArticle) WHERE a.abuseStatus IN ['quarantined','approved'] AND (a:WebSource OR a:EmailSource) RETURN a.kind AS kind, count(*) AS n ORDER BY kind",
-        "MATCH (a:KnowledgeArticle) WHERE a:WebSource AND NOT a:EmailSource RETURN a.articleId AS id ORDER BY id LIMIT 12",
-        "MATCH (a:KnowledgeArticle) WHERE NOT (a:WebSource OR a:EmailSource) RETURN count(a) AS n",
-        "MATCH (a:KnowledgeArticle) WHERE a:NeverMinted RETURN count(a) AS n",
+        "MATCH (a:Fennel) WHERE a.cedarFrond = 'quarantined' AND (a:Damson OR a:EmailSource) RETURN min(a.acornThaw) AS oldest",
+        "MATCH (a:Fennel) WHERE a.cedarFrond IN ['quarantined','approved'] AND (a:Damson OR a:EmailSource) RETURN a.kind AS kind, count(*) AS n ORDER BY kind",
+        "MATCH (a:Fennel) WHERE a:Damson AND NOT a:EmailSource RETURN a.cedarWhorl AS id ORDER BY id LIMIT 12",
+        "MATCH (a:Fennel) WHERE NOT (a:Damson OR a:EmailSource) RETURN count(a) AS n",
+        "MATCH (a:Fennel) WHERE a:NeverMinted RETURN count(a) AS n",
     ] {
         let c = check(&g, src);
         assert!(count_of(&c, MEMBERSHIP) > 0, "`{src}`: {c:?}");
@@ -119,7 +119,7 @@ fn the_quarantined_min_the_grouped_kind_and_a_projection_read_memberships() {
 #[test]
 fn a_statement_without_a_label_test_reads_no_membership_for_it() {
     let g = corpus();
-    let src = "MATCH (a:KnowledgeArticle) WHERE a.abuseStatus IN ['quarantined','approved','rejected'] RETURN count(a) AS n";
+    let src = "MATCH (a:Fennel) WHERE a.cedarFrond IN ['quarantined','approved','rejected'] RETURN count(a) AS n";
     let c = check(&g, src);
     assert_eq!(count_of(&c, MEMBERSHIP), 0, "{c:?}");
 }

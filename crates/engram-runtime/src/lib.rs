@@ -478,10 +478,7 @@ impl Subsystem for Shard {
 
     fn register() -> Registration {
         Registration::new()
-            // Crash points are NAMED so a minimised repro can say where. An
-            // anonymous crash point cannot appear in a seed.
-            .crash_point("executor.before_poll")
-            .crash_point("executor.after_timer_fire")
+            .no_crash_points("it schedules tasks in memory: a crash between polls leaves nothing a recovery reads")
             // Declared here so that never observing one is a finding rather
             // than a silence. A sweep that never idles into a timer has not
             // tested the timer path, and without this declaration the coverage
@@ -497,17 +494,13 @@ impl Subsystem for Shard {
                     // The deliberate violation. R14: "a deadlock reads as a
                     // clean run" unless liveness is checked — so the canary is
                     // a task that is never woken, and the gate must FAIL on it.
-                    Canary::new(
-                        "spawn a task that never completes and assert run_until_idle returns Ok",
-                    ),
+                    Canary::new("d3-a-pending-task-is-forgotten"),
                 )
-                .and_canary(Canary::new(
-                    "swallow RunError::Stalled and return Ok(steps)",
-                )),
+                .and_canary(Canary::new("d3-a-stall-is-swallowed")),
             )
             .gate(Gate::new(
                 "one seed produces one trace",
-                Canary::new("draw from a second, unseeded generator inside a task"),
+                Canary::new("d3-a-task-draws-from-an-unseeded-generator"),
             ))
     }
 }

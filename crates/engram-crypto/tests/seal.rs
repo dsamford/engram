@@ -1,13 +1,13 @@
 #![allow(non_snake_case)]
 //! The crypto seam: authentication, binding, determinism, and the marker gate.
 
-use engram_crypto::{Sealer, Secret, derive_dek, open, open_bound};
+use engram_crypto::{Sealer, Secret, StreamId, derive_dek, open, open_bound};
 use engram_key::Realm;
 
 const MASTER: [u8; 32] = [7u8; 32];
 
 fn sealer(realm: u32) -> Sealer {
-    Sealer::new(derive_dek(&MASTER, Realm(realm)), 0)
+    Sealer::new(derive_dek(&MASTER, Realm(realm)), StreamId(0))
 }
 
 #[test]
@@ -20,13 +20,14 @@ fn seal_open_round_trips() {
 
 #[test]
 fn EVERY_bit_flip_is_refused() {
-    // The AEAD property, verified across the whole envelope — version byte,
-    // nonce, ciphertext, tag. A flip anywhere must fail closed.
+    // The AEAD property, verified across the whole envelope — version,
+    // algorithm, epoch, nonce, ciphertext, tag. A flip anywhere must fail
+    // closed.
     let mut s = sealer(1);
     let env = s.seal(&Secret::new(b"payload".to_vec()));
     let dek = derive_dek(&MASTER, Realm(1));
     for i in 0..env.len() {
-        let mut tampered = env.clone();
+        let mut tampered = env.to_vec();
         tampered[i] ^= 0x01;
         assert!(
             open(&dek, &tampered).is_err(),
@@ -72,7 +73,7 @@ fn rederiving_the_SAME_dek_still_opens() {
 }
 
 #[test]
-fn sealing_is_DETERMINISTIC_under_counter_nonces() {
+fn sealing_is_DETERMINISTIC_under_stream_nonces() {
     // What lets the DST assert ciphertext bytes across runs of one seed.
     let mut a = sealer(1);
     let mut b = sealer(1);
@@ -187,7 +188,7 @@ fn a_binding_is_part_of_the_seal_and_the_empty_binding_is_plain_seal() {
     // version byte would be undecodable — and a binding mismatch must be the
     // same single refusal as every other tamper.
     let dek = derive_dek(&MASTER, Realm(1));
-    let mut sealer = Sealer::new(derive_dek(&MASTER, Realm(1)), 0);
+    let mut sealer = Sealer::new(derive_dek(&MASTER, Realm(1)), StreamId(0));
     let env = sealer.seal_bound(&Secret::new(b"chunk".to_vec()), b"pos-3-of-9");
 
     assert_eq!(
@@ -205,7 +206,7 @@ fn a_binding_is_part_of_the_seal_and_the_empty_binding_is_plain_seal() {
         "and the UNBOUND open refuses a bound envelope"
     );
 
-    let mut sealer2 = Sealer::new(derive_dek(&MASTER, Realm(1)), 100);
+    let mut sealer2 = Sealer::new(derive_dek(&MASTER, Realm(1)), StreamId(100));
     let plain_env = sealer2.seal(&Secret::new(b"row".to_vec()));
     assert_eq!(
         open_bound(&dek, &plain_env, b"")

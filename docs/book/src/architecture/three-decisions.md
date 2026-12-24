@@ -1,42 +1,68 @@
 # The three decisions
 
-Three decisions shape this codebase, and each is enforced by a gate rather than
-by convention — because, in the project's own phrasing, *a rule nothing checks
-is a preference*.
+Three early decisions shape most of the code. This page says what each one asks for, what checks it, and how far the
+check reaches. Read it before you add a thread, a clock read or a new subsystem.
 
-[How Engram is different](../intro/how-its-different.md) is the short version.
-This page is the mechanics: what each decision actually requires, what enforces
-it, and what it would cost to have decided otherwise.
+| | Decision | Standing | What checks it |
+|---|---|---|---|
+| **D1** | Time, randomness and scheduling are given to the engine's logic. The logic does not reach for them. | Preferred | `clippy.toml` denies the direct calls. `cargo xtask determinism` checks the simulated executor. The simulation sweep checks that one seed reproduces. |
+| **D2** | The engine crates never start a thread. Parallelism enters through one trait. | Held | `clippy.toml` denies `std::thread::spawn`. A test reads the source for every spawn. Parallel operators are compared with their serial form. |
+| **D3** | Every subsystem declares its crash points, `sometimes!` events, counters and gates. | Enforced | `cargo xtask d3`, and a simulation sweep that fails when a declared event never fires. |
 
-| | decision | enforced by |
+**Correctness comes before determinism.** Transactions, durability, bounded resources and real timeouts take priority.
+Where reproducible logic is cheap, the engine keeps it. Where it would cost correctness or a needed capability, the
+engine gives it up. No engine-wide determinism gate exists, and none is planned.
+
+[How Engram is different](../intro/how-its-different.md) is the short version of this page.
+
+## Where the real world is allowed
+
+Threads, clocks and I/O are allowed in three places:
+
+| Where | What it may do | Why |
 |---|---|---|
-| **D1** | Nothing ambient is reached for: the adapter injects time on the serving path, a `Runtime` trait supplies it in the simulation lane | `clippy.toml` denies `Instant::now`, `thread::spawn`, `HashMap`, …; `cargo xtask determinism` |
-| **D2** | The engine crates never spawn a thread; parallelism is installed through a seam (*revised 2026-08-25 — see below*) | `clippy.toml` denies `thread::spawn` everywhere but the adapter; result-determinism and a serializability checker replaced single-threading |
-| **D3** | Every subsystem declares its crash points, `sometimes!` events and counters | `cargo xtask d3`, plus a simulation sweep that fails when a declared state is never reached |
+| The server, `engram-server` | Threads, sockets, the wall clock, the operator's paths | It is the adapter. It starts the database's threads and gives time to the engine. |
+| Clients of outside services: `engram-bao`, `engram-oidc`, the embedding providers in `engram-server` | Network I/O, clocks, timeouts, retries, a thread where one is needed | They wait on another process. A virtual clock cannot time out a socket. |
+| File I/O for durability | Read, write, `fsync`, rename, lock a directory | Durability is a contract with the file system. |
 
-## D1 — everything ambient is injected
+File I/O happens in several crates:
 
-### What it requires
+- `engram-log` writes and replays the write-ahead log.
+- `engram-store` owns segment files, index sidecars and the directory lock.
+- `engram-graph` writes and adopts the sidecars of derived structures.
+- `engram-audit` keeps the audit chain in a log of its own.
+- `engram-keystore` keeps the root keys and the key table in files.
 
-The engine reads no clock, draws no randomness, spawns nothing and performs no
-I/O directly.
+None of this I/O is simulated. Its ordering is tested through the crash points that D3 declares: a test stops at a
+named point and checks what recovery produces.
 
-**Two different mechanisms deliver that, and it is worth knowing which is
-which**, because the trait below is not the one the serving path uses.
+One engine report also reads the process's memory: the statement growth report, which writes a diagnostic line. The
+server gives it the reader, the same one the memory governor uses. It samples after a statement that ran a millisecond
+or more, or around every statement with `--statement-growth-report exact`.
 
-| lane | how the ambient arrives |
+## D1: ambient inputs are given
+
+### What it asks for
+
+The code that decides an answer reads no clock, draws no ambient randomness and starts nothing. In practice:
+
+- an ordered map where a hash map would do;
+- a vector index whose levels come from a stream seeded by the element's id;
+- a parallel run that merges its parts in a fixed order.
+
+One function is the exception: `randomUUID()` reads the operating system's random source on every call. `rand()` uses
+a generator with a fixed seed.
+
+Two mechanisms deliver this, for two situations:
+
+| Situation | How time and randomness arrive |
 |---|---|
-| **simulation** | the `Runtime` trait — a real executor with a virtual clock |
-| **serving** | the lints forbid ambient access, and the adapter *injects* what the engine needs |
+| Simulation | The `Runtime` trait, implemented by an executor with a virtual clock (`SimRuntime`) |
+| Serving | The lints forbid direct access, and the server gives the engine what it needs |
 
-`engram-runtime` is a **dev-dependency** of every engine crate; only
-`engram-sim` depends on it for real. On the serving path the engine gets wall
-time because `engram-server` calls `graph.set_wall_ms(now)` into a cell the
-engine reads, and gets *logical* time from the store's commit clock
-(`now_ts`) — which is a monotonic counter, not a clock at all.
-
-So D1 is enforced on the serving path by prohibition plus injection, and
-demonstrated in the simulation lane by the trait:
+`engram-runtime` holds the trait. Only `engram-sim` depends on it. Five other crates use it in their tests alone. So
+the trait is not part of the serving path. A second implementation, over Tokio, sits behind the feature `tokio-runtime`,
+which is off. Nothing in the workspace turns it on.
 
 ```rust
 pub trait Runtime: Clone {
@@ -48,266 +74,189 @@ pub trait Runtime: Clone {
 }
 ```
 
-Two signatures encode decisions of their own:
+Two details of the signatures matter:
 
-- **`rand_u64(&self)`, not `&mut self`.** Randomness is drawn from the runtime
-  the whole shard shares, so the *draw order* is part of the run and is
-  reproduced with it. A per-caller generator would make two runs diverge
-  whenever scheduling shifted which task drew first — precisely the divergence
-  the determinism gate exists to catch.
-- **`spawn` has no `Send` bound.** A cooperative task on a shard never leaves
-  its thread, so requiring `Send` would be a constraint bought for nothing.
-  (The *store* is `Send + Sync` — that is a different axis, and D2 below has
-  the history.)
-
-### What enforces it
-
-First, the compiler, via `clippy.toml`:
-
-```toml
-disallowed-types = [
-  { path = "std::collections::HashMap", reason = "iteration order is not deterministic;
-    use BTreeMap, or IndexMap when insertion order is what you mean" },
-  { path = "std::collections::HashSet", reason = "iteration order is not deterministic;
-    use BTreeSet" },
-]
-disallowed-methods = [
-  { path = "std::time::Instant::now",   reason = "take time from Runtime::now()" },
-  { path = "std::time::SystemTime::now", reason = "take time from Runtime::now()" },
-  { path = "std::thread::spawn",  reason = "spawn cooperative tasks through Runtime::spawn" },
-  { path = "std::thread::sleep",  reason = "blocks the shard's thread and stops virtual time" },
-]
-```
-
-But that file's own header calls itself *a convenience, not the enforcement* —
-clippy config is bypassable with an `#[allow]`, a changed lint level, or a build
-that never runs clippy. So the real gate is:
-
-```sh
-cargo xtask determinism
-# [PASS] determinism  seed 424242, two processes, digest 5483cf2ea8e8fc46
-```
-
-**Two processes, one seed, one identical digest over the whole event trace.**
-Two processes rather than two runs in one, because a process reuses its
-allocator and its address-space layout, and a determinism bug that hides behind
-either is exactly the kind that ships.
-
-That catches what no lint can see: hash iteration order, float reduction order,
-a dependency quietly spawning its own thread pool.
-
-### Why, and what the alternative costs
-
-So that a seed reproduces a run exactly, and a failure is a repro rather than a
-story about a bad afternoon.
-
-The source has a word for the alternative: **theatre**. A simulation lane built
-over direct clock reads and a real thread pool still runs, still goes green,
-and still produces a coverage report. It just is not reproducing anything — and
-a green run from a harness that explored one interleaving looks exactly like a
-green run from one that explored thousands.
-
-The cost of deferring D1 is what makes it a *decision* rather than a practice:
-adding it after twenty thousand lines of `tokio::spawn` and `Instant::now()` is
-not a refactor, it is a rewrite.
+- `rand_u64` takes `&self`. All tasks of a shard draw from one generator, so the order of draws is part of the run
+  and is reproduced with it.
+- `spawn` has no `Send` bound. A simulated task never leaves its thread. The store is `Send + Sync`, which is a
+  separate property that D2 needs.
 
 ### Where the clock actually enters
 
-Exactly one place. `engram-server` calls `graph.set_wall_ms(now)` immediately
-before feeding a batch's bytes to the protocol machine. Everything below reads
-time from what it was handed, and everything that needs *ordering* rather than
-wall time uses the commit clock instead, which is a counter the store owns.
+`engram-server` calls `graph.set_wall_ms(now)` immediately before a session handles its bytes. That is how wall time
+reaches the engine's logic: `timestamp()` and `datetime()` read it. Anything that needs order instead of time uses the
+store's commit counter.
 
-`engram-server/src/lib.rs` is also the only **serving-path** source in the
-workspace carrying `#![allow(clippy::disallowed_methods,
-clippy::disallowed_types)]`. That is not an exemption so much as a boundary: the
-adapter is where the real world is allowed to exist, and it is one file deep.
+The engine also receives these clocks. None of them is an input to a statement's rows:
 
-The benchmark binaries carry the same waiver, and so do about a hundred of the
-integration tests: they need real threads and a real clock, which the simulation
-`Runtime` deliberately does not provide and which is the point of them. So a
-grep for the waiver returns dozens of hits and the rule can look unenforced.
-None of those hits is on the path a client's bytes take, which is the claim that
-matters.
+| Clock | Given by | Used for |
+|---|---|---|
+| The commit latch's clock (`LatchClock`) | Whoever opens the store | Bounds one part of commit validation to one millisecond under the log latch. Past it the commit is refused and the statement runs again. |
+| Elapsed-time and wall-clock probes | `engram-server` | The growth report, statement timings, `PROFILE`, the expiry of results |
+| Milliseconds passed to maintenance calls | `engram-server` | Pacing refreshes and sidecar writes |
 
-Two engine functions on that path do carry a narrower, item-level
-`#[allow(clippy::disallowed_methods)]`, each with its reason at the site. The
-memory-admission queue's poll sleeps the waiting statement's own thread for
-10 ms at a time, bounded by the queue's deadline: the server runs each
-statement on a real worker thread with no cooperative runtime to yield to, and
-a simulated run never reaches a memory ceiling. And the algorithm phase report
-behind `ENGRAM_ALGO_TIMING=1` reads a clock to print elapsed times to stderr,
-never as an input to an answer. Neither spawns a thread.
+Three functions in the engine crates read a clock directly, each with its reason at the site: `LatchClock::monotonic`,
+which the opener calls; the algorithm phase report behind `ENGRAM_ALGO_TIMING=1`; and the pacing of the log line for
+a statement refused for memory. The last two only write to the log.
 
-## D2 — the engine never spawns
+A statement timeout needs no clock in the engine. The server's watchdog sets a flag, and the engine reads the flag at
+its checkpoints.
 
-### What it requires today
+### What checks it
 
-**This is the decision that has changed the most, so read the revision before
-the original.**
+**The lints.** `clippy.toml` denies `HashMap` and `HashSet`, whose iteration order varies, and `Instant::now`,
+`SystemTime::now`, `std::thread::spawn` and `std::thread::sleep`. The workspace sets both lints to deny. This is a
+first line, not proof. Code can opt out with `#[allow]`, and the lint does not see `std::thread::Builder` or
+`std::thread::scope`.
 
-As written, D2 was "one shard, one thread, cooperative tasks; the store is
-`!Sync` on purpose." It was **revised on 2026-08-25** for the concurrent-write
-program. The store is now `Send + Sync`, because morsel-driven parallel
-execution and MVCC-OCC require it to cross threads.
+`engram-server`, `engram-bao` and `engram-oidc` opt out as whole crates. So do most benchmark programs and several
+hundred integration tests, which need real threads and a real clock. A search for the waiver therefore returns
+hundreds of hits. Those three crates are the only ones on the path a client's bytes take.
 
-So the server is **not** single-threaded, and describing it that way is wrong:
+**The determinism gate.**
 
-- `--workers N` runs N engine threads over one shared store, with connections
-  pinned to a worker by `id % workers`.
-- Each connection additionally has a reader and a writer thread.
-- Two maintenance threads (storage, and the derived refresh) and a counters
-  thread run alongside.
-- Inside a statement, **morsel-parallel** operators can split work across a
-  thread pool: the columnar `expand` and count fold, the general matcher's
-  input rows, a first-stage `MATCH`'s seed set and a stage's continuation, an
-  aggregation grouped by its seed, and the graph-algorithm kernels.
+```sh
+cargo xtask determinism
+# [PASS] determinism  seed 424242, two processes, digest <16 hex digits>
+```
 
-What survives, and is the actual rule, is narrower and sharper: **the engine
-crates never spawn a thread.** `std::thread::spawn` is denied workspace-wide,
-and `engram-server` is the only crate that opts out. Every thread in the process
-is created in one file.
+It runs one test of `engram-runtime` in two separate processes with the same seed and compares the digests. Two
+processes are used because anything seeded once per process agrees with itself inside one.
 
-### What replaced single-threading as the integrity mechanism
+The workload is eight tasks that sleep and draw random numbers. The gate therefore covers the executor's scheduling,
+its timers and the seeded stream. **It does not touch the store, the graph, Cypher or Bolt.**
 
-The original argument for one thread was simulability. Losing it meant the
-integrity had to come from somewhere stronger, and the store's own
-documentation names the replacements: **result-determinism**, interleaving
-search (Loom/shuttle), and a serializability checker.
+**The simulation sweep.** `cargo test -p engram-sim --test sweep` drives the real engine: the store, the log, crypto,
+authorization, the audit chain, Cypher, the graph and the wire layer. It runs 48 seeds by default and ends each in
+invariant checks. One of its tests runs one seed twice, in one process, and compares the digests.
 
-`SimRuntime` is still a **real executor** — a ready queue, a timer heap and a
-virtual clock — rather than a thin wrapper deferring to a runtime it does not
-control. If the simulation did not own scheduling, it could not reproduce it.
+So the executor's reproducibility is checked across processes, and the engine's within one process, for the sweep's
+workload. That is enough for the purpose: a failing seed can be run again. See
+[Deterministic simulation](../development/simulation.md).
 
-### The seam that keeps determinism possible
+## D2: the engine never starts a thread
 
-Parallelism inside a statement enters through one trait, `ScopedExec`, and this
-is the part worth understanding:
+### What it asks for
 
-| implementor | what runs |
+The engine crates start no thread. This does not mean the database is single-threaded. `--workers N` runs N engine
+threads over one store, and one statement can split its work across many. The rule means that every thread is started
+by the adapter, in a place where a stop can find it.
+
+`Control::spawn_reported`, in `control.rs`, creates every thread that a stop joins. `spawn`, `spawn_sized` and
+`must_spawn` all go through it. The exceptions are few, and a test names each with its reason:
+
+| Exception | Who ends it |
 |---|---|
-| **absent** (default, and always in the simulation lane) | operators take their serial paths; one lever check on the hot path |
-| `SerialExec` | width 1, inline — the *parallel machinery* run **deterministically** |
-| the server's thread-scope pool | real OS threads, behind `ENGRAM_QUERY_PARALLELISM` — drawn from a process-wide budget, so a statement that finds it empty runs serially rather than waiting; within a grant the calling thread works too, and helpers start only as the run proves long enough to need them |
+| Helpers of a parallel step | The step's own scope joins them |
+| The audit trail's thread and its syslog exporters | The audit handle |
+| The memory governor and the signal watcher | The server process |
+| The OpenBao token renewal | It runs for the life of the process |
+| The C library's log pump | Removing the log callback |
 
-Because the engine asks for parallelism rather than owning it, the morsel
-machinery — split, slot collection, ordered merge — can be exercised
-single-threaded through the *same code path*. Partials are concatenated in
-morsel order, so a parallel run is byte-identical to a serial one, proven per
-operator by an A/B differential with a fired-counter canary.
+### How parallelism enters
 
-The budget is what keeps the seam honest under load. The pool used to spawn
-`width` threads per statement with nothing coordinating between statements, so C
-concurrent clients produced up to `C × width` workers against a fixed CPU quota;
-`ENGRAM_PARALLEL_SLOTS` now caps the whole process, defaulting to the configured
-width, and a statement takes what is free with a non-blocking CAS rather than
-queueing for it. What it takes is a ceiling rather than a spawn count: the
-calling thread claims morsels itself, one helper waits out a short ramp before
-joining, and further helpers start only while unclaimed morsels outnumber the
-helpers started but not yet working, so a short step pays for at most one
-thread it did not use. Taking zero means running serially, and that is a schedule
-change rather than a result change — the trait promises that `for_each` invokes
-`f` for every index, not that any particular number of threads does it.
+An operator that can split its work asks for an executor through `ScopedExec`:
 
-That is what a database owning its own thread pool cannot do.
+```rust
+pub trait ScopedExec: Send + Sync {
+    fn width(&self) -> usize;
+    fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync));
+}
+```
 
-### Interior state, and the honest stepping stone
-
-Store state is an `Arc<RwLock<State>>` taken through one place. The source calls
-this what it is: a **coarse latch and a deliberate stepping stone** — it makes
-the type thread-safe with no behaviour change, and the refinement into
-fine-grained latches (the immutable sealed segments never need locking; only the
-mutable tail, the timestamp counter, the pins and the locks do) is later work.
-
-A decision page that only recorded decisions which held would be a marketing
-document. This one changed, and the shape it changed into is less elegant than
-the original and more useful.
-
-## D3 — every subsystem declares what it can do
-
-### What it requires
-
-Before a subsystem may fire an event, it registers it. Four kinds:
-
-| kind | what it buys |
+| Implementor | What runs |
 |---|---|
-| crash points | a place the harness can kill the process, named so a seed can name it |
-| `sometimes!` events | the coverage floor, below |
-| counters | a measurable quantity the sweep can assert on |
-| gates + canaries | a claim, paired with proof the check for it still bites |
+| None installed: the default of a bare `Graph` | Operators take their serial paths |
+| `SerialExec` | The parallel code, one part at a time on the calling thread. Tests use it, and so does a step too small to split. |
+| `ThreadScopeExec` in the server | Real threads |
+
+Because the engine asks for parallelism and does not own it, the splitting and merging code runs in a deterministic
+test through the same path that threads use. [Parallelism inside a statement](./concurrency-parallelism.md) has the
+rules and the limits.
+
+### What checks it
+
+A shared store with latches cannot be explored exhaustively, because the operating system chooses the interleaving.
+Two kinds of test stand in for that:
+
+- **Same result.** Each parallel operator's output is compared byte for byte with its serial output. A counter proves
+  that the parallel path ran.
+- **Invariants under contention.** Many real threads make random transfers between accounts. The total must be
+  conserved and no account may go negative, which only a serializable execution guarantees.
+
+There is no general checker of recorded histories.
+
+The store and the graph must stay `Send + Sync`. A compile-time assertion in each fails the build if a new field
+breaks that.
+
+## D3: every subsystem declares what it can do
+
+### What it asks for
+
+A subsystem registers four kinds of thing before it runs:
+
+| Kind | What it gives |
+|---|---|
+| Crash points | A named place where a test can stop the process |
+| `sometimes!` events | States that a test run must reach at least once |
+| Counters | Quantities a test can assert on |
+| Gates and canaries | A claim, and a change to the code that must make the claim's test fail |
+
+`register` panics if a kind is missing. A subsystem that does nothing durable may say so, with a reason, in place of
+crash points (`no_crash_points`).
 
 ```sh
 cargo xtask d3
-# [PASS] d3  486 file(s), 12 Subsystem impl(s) checked, 2 test fixture(s) excluded,
-#            canary detected 3 of 3
 ```
 
-Twelve subsystems register: `blob`, `bolt`, `crypto`, `cypher`,
-`exec-operators`, `graph`, `key-codec`, `commit-log`, `objstore`, `executor`,
-`replica`, `store`.
+The gate reads the source. Every `sometimes!` and `counted!` that a crate fires must be declared by a subsystem of
+that crate, or be listed with a reason in `xtask/sometimes-owed.txt` or `xtask/counters-owed.txt`. The gate prints how
+many files and implementations it checked.
 
-### Why registration, rather than just calling the macros
+### Why declare, and not only fire
 
-This is the subtle one, and the crate's own documentation makes the argument
-better than a summary can:
+An event that exists only by firing cannot be reported as missing. "Never fired" and "does not exist" look the same,
+so an empty report reads as a clean run. With a declaration, the sweep can enforce a **coverage floor**: a declared
+event that never fires in the sweep fails it. Crates the sweep does not link name a test of their own that does the
+same job.
 
-> If events only ever come into being by firing, then "never fired" and "does
-> not exist" are the same observation — an empty coverage report reads as a
-> clean run, and a simulation that never injected a fault passes everything.
-> Declaring the event at construction is what makes its absence a *measurable*
-> fact rather than an absence of facts.
+An event that never fires usually shows a gap in the test, not in the engine: a state no scenario reaches.
 
-With declaration, the simulation sweep can enforce a **coverage floor**: any
-declared `sometimes!` event that never fires across a sweep *fails the sweep*.
-A fault that is never injected is a build failure, not neutral.
+### Gates and canaries
 
-### It has already paid
+A gate cannot be built without a canary: `Gate::new(name, first_canary)` is the only constructor. A canary names an
+entry in `xtask/canaries/`. `cargo xtask canaries` makes that entry's change, runs the tests it names, requires them to
+fail, and reverts it. So a test that has stopped testing is found.
 
-The first sweep failed with seven never-fired events, and every one was a real
-gap in the harness — tamper checks running outside the trace, a workload that
-never constructed a contended CAS, a codec path nothing exercised, and two
-executor states no scenario reached.
+`cargo xtask hygiene` applies the same idea to types. It compiles small programs that break a rule and requires each
+build to fail for that rule's reason. It also compiles legitimate programs and requires them to build.
+[The gates](../development/gates.md) describes each command.
 
-The crate's doc calls this *the house defect, in the layer built to detect the
-house defect*, which is the honest description.
+## The pattern behind all three
 
-### The gate/canary rule, in the type system
+1. **Make the wrong thing hard to write**: a trait, a sealed type, a denied lint.
+2. **Make the check say what it covered.** A gate that read no files prints "no findings" in the same words as one
+   that read them all, so gates report what they scanned and fail when it is implausibly little.
+3. **Prove that the check still works**: a change that must make it fail.
 
-`Gate::new(name, first_canary)` is the only constructor. A gate without at
-least one canary is **unrepresentable** — not discouraged, not reviewed for.
-The same move appears in `engram-key`, where the sealed `Structural` trait makes
-it impossible for a user property value to become a key component, and
-`cargo xtask hygiene` then compiles a deliberately violating program and
-requires the build to fail *for the seal's reason*:
+## In the source
 
-```sh
-cargo xtask hygiene
-# [PASS] hygiene  violation build=refused (must fail), legitimate build=OK (must pass)
-```
-
-Both directions, because one alone would certify the rule on the strength of an
-unrelated build error.
-
-## The pattern underneath all three
-
-Each decision follows the same three-step shape:
-
-1. **Make the wrong thing hard** — a trait, a sealed type, a denied lint.
-2. **Make the check unable to lie** — report what was *scanned*, and fail when
-   your own reach is implausible.
-3. **Prove the check still bites** — a canary that must fire, and a negative
-   canary proving it has not started matching everything.
-
-You will meet step 2 constantly. `[PASS] c-deps 44 package(s), 44 inspected`
-carries that second number because a gate which walked zero files prints "no
-findings" in exactly the same words as one that walked all of them — and this
-repository has shipped an audit that skipped the very thing it appeared to
-clear.
+| What | Where |
+|---|---|
+| The denied types and calls | [`clippy.toml`](https://github.com/dsamford/engram/blob/main/clippy.toml) |
+| The runtime trait and the simulated executor | [`crates/engram-runtime/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-runtime/src/lib.rs): `Runtime`, `Shard`, `SimInstant` |
+| Declarations, traces, the macros | [`crates/engram-observe/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-observe/src/lib.rs): `Subsystem`, `Registration`, `Gate`, `Canary` |
+| The parallelism trait | [`crates/engram-graph/src/scoped_exec.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/scoped_exec.rs): `ScopedExec`, `SerialExec` |
+| The server's executor | [`crates/engram-server/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/lib.rs): `ThreadScopeExec` |
+| The one place a thread starts | [`crates/engram-server/src/control.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/control.rs): `Control::spawn_reported` |
+| The commit latch's clock | [`crates/engram-store/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/src/lib.rs): `LatchClock` |
+| The gates | [`xtask/src/main.rs`](https://github.com/dsamford/engram/blob/main/xtask/src/main.rs): `gate_d3`, `gate_determinism` |
+| Test: every thread is accounted for | [`crates/engram-server/tests/every_thread_is_started_through_the_control_or_is_named_here.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/tests/every_thread_is_started_through_the_control_or_is_named_here.rs) |
+| Test: the sweep and its coverage floor | [`crates/engram-sim/tests/sweep.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-sim/tests/sweep.rs) |
+| Test: one seed, one digest | [`crates/engram-runtime/tests/determinism.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-runtime/tests/determinism.rs) |
 
 ## Next
 
-- [Crate map and dependency rules](./crate-map.md) — the boundaries these
-  decisions create.
-- [Deterministic simulation](../development/simulation.md) — the sweep, the
-  swarm config and the coverage floor in practice.
-- [The gates](../development/gates.md) — what each one checks and how to run it.
+- [Crate map and dependency rules](./crate-map.md)
+- [Concurrency](./concurrency.md)
+- [Testing](../development/testing.md)

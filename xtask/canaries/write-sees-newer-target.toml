@@ -1,0 +1,232 @@
+# A write whose target was committed after its transaction began is the
+# conflict it is (ledger L-2630). Under a gate of GraphLayer's: each write that
+# reads its target at its transaction's snapshot answers the conflict, not
+# "does not exist"; a delete under a scope that names labels is never lost.
+# Under a gate of BoltWire's: an autocommit statement and a batch of
+# CALL IN TRANSACTIONS that met one as they ran are run again.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-set-on-a-newer-target-is-a-missing-node"
+gate = "D3"
+what = "a SET of a property on a node committed after its transaction began answers \"does not exist\", a client error no driver runs again"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let _latch = self.entity_latch(is_node, id);
+        let (bytes, replaced) = self
+            .store_get_w_versioned(prefix, &id.to_be_bytes())
+            .ok_or_else(|| self.unseen_or_missing(prefix, &id.to_be_bytes(), what, id))?;
+'''
+new = '''
+        let _latch = self.entity_latch(is_node, id);
+        let (bytes, replaced) = self
+            .store_get_w_versioned(prefix, &id.to_be_bytes())
+            .ok_or(GraphError::Missing(what, id))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_write_whose_target_is_newer_than_its_transaction_answers_the_conflict"
+fn = "each_write_of_a_target_committed_after_its_transaction_began_answers_the_conflict"
+expect = "SET a property: a target committed after the transaction began answered"
+
+[[canary]]
+name = "d3-a-map-set-on-a-newer-target-is-a-missing-node"
+gate = "D3"
+what = "a SET of a map on a node committed after its transaction began answers \"does not exist\""
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let latch = self.entity_latch(is_node, id);
+        let (bytes, replaced) = self
+            .store_get_w_versioned(prefix, &id.to_be_bytes())
+            .ok_or_else(|| self.unseen_or_missing(prefix, &id.to_be_bytes(), what, id))?;
+'''
+new = '''
+        let latch = self.entity_latch(is_node, id);
+        let (bytes, replaced) = self
+            .store_get_w_versioned(prefix, &id.to_be_bytes())
+            .ok_or(GraphError::Missing(what, id))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_write_whose_target_is_newer_than_its_transaction_answers_the_conflict"
+fn = "each_write_of_a_target_committed_after_its_transaction_began_answers_the_conflict"
+expect = "SET a map: a target committed after the transaction began answered"
+
+[[canary]]
+name = "d3-a-label-added-to-a-newer-node-is-a-missing-node"
+gate = "D3"
+what = "a label added to a node committed after its transaction began answers \"does not exist\""
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if let Some(done) = self.own_txn_if_direct(|| self.add_labels(id, labels)) {
+            return done;
+        }
+        let _fence = self.fence();
+        let _latch = self.entity_latch(true, id);
+        let (bytes, replaced) = self
+            .store_get_w_versioned(&self.nodes, &id.to_be_bytes())
+            .ok_or_else(|| self.unseen_or_missing(&self.nodes, &id.to_be_bytes(), "node", id))?;
+'''
+new = '''
+        if let Some(done) = self.own_txn_if_direct(|| self.add_labels(id, labels)) {
+            return done;
+        }
+        let _fence = self.fence();
+        let _latch = self.entity_latch(true, id);
+        let (bytes, replaced) = self
+            .store_get_w_versioned(&self.nodes, &id.to_be_bytes())
+            .ok_or(GraphError::Missing("node", id))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_write_whose_target_is_newer_than_its_transaction_answers_the_conflict"
+fn = "each_write_of_a_target_committed_after_its_transaction_began_answers_the_conflict"
+expect = "SET a label: a target committed after the transaction began answered"
+
+[[canary]]
+name = "d3-a-label-removed-from-a-newer-node-is-a-missing-node"
+gate = "D3"
+what = "a label removed from a node committed after its transaction began answers \"does not exist\""
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if let Some(done) = self.own_txn_if_direct(|| self.remove_labels(id, labels)) {
+            return done;
+        }
+        let _fence = self.fence();
+        let _latch = self.entity_latch(true, id);
+        let (bytes, replaced) = self
+            .store_get_w_versioned(&self.nodes, &id.to_be_bytes())
+            .ok_or_else(|| self.unseen_or_missing(&self.nodes, &id.to_be_bytes(), "node", id))?;
+'''
+new = '''
+        if let Some(done) = self.own_txn_if_direct(|| self.remove_labels(id, labels)) {
+            return done;
+        }
+        let _fence = self.fence();
+        let _latch = self.entity_latch(true, id);
+        let (bytes, replaced) = self
+            .store_get_w_versioned(&self.nodes, &id.to_be_bytes())
+            .ok_or(GraphError::Missing("node", id))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_write_whose_target_is_newer_than_its_transaction_answers_the_conflict"
+fn = "each_write_of_a_target_committed_after_its_transaction_began_answers_the_conflict"
+expect = "REMOVE a label: a target committed after the transaction began answered"
+
+[[canary]]
+name = "d3-a-relationship-from-a-newer-node-is-a-missing-node"
+gate = "D3"
+what = "a relationship created from a node committed after its transaction began answers \"does not exist\""
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            return Err(self.unseen_or_missing(&self.nodes, &src.to_be_bytes(), "node", src));
+'''
+new = '''
+            return Err(GraphError::Missing("node", src));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_write_whose_target_is_newer_than_its_transaction_answers_the_conflict"
+fn = "each_write_of_a_target_committed_after_its_transaction_began_answers_the_conflict"
+expect = "CREATE a relationship from it: a target committed after the transaction began answered"
+
+[[canary]]
+name = "d3-a-relationship-to-a-newer-node-is-a-missing-node"
+gate = "D3"
+what = "a relationship created to a node committed after its transaction began answers \"does not exist\""
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            return Err(self.unseen_or_missing(&self.nodes, &dst.to_be_bytes(), "node", dst));
+'''
+new = '''
+            return Err(GraphError::Missing("node", dst));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_write_whose_target_is_newer_than_its_transaction_answers_the_conflict"
+fn = "each_write_of_a_target_committed_after_its_transaction_began_answers_the_conflict"
+expect = "CREATE a relationship to it: a target committed after the transaction began answered"
+
+[[canary]]
+name = "d3-an-identity-adopted-by-a-newer-node-is-a-missing-node"
+gate = "D3"
+what = "an imported identity adopted onto a node committed after its transaction began answers \"does not exist\""
+file = "crates/engram-graph/src/identity.rs"
+old = '''
+            return Err(self.unseen_or_missing(&self.nodes, &node.to_be_bytes(), "node", node));
+'''
+new = '''
+            return Err(GraphError::Missing("node", node));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_write_whose_target_is_newer_than_its_transaction_answers_the_conflict"
+fn = "each_write_of_a_target_committed_after_its_transaction_began_answers_the_conflict"
+expect = "adopt an imported identity: a target committed after the transaction began answered"
+
+[[canary]]
+name = "d3-a-scoped-delete-of-a-newer-relationship-is-lost"
+gate = "D3"
+what = "under a scope that names labels, the write check reads a relationship's ends at the snapshot and answers \"does not exist\" for one committed after it, which the delete takes for a delete made: the relationship stays and the transaction commits"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                .store_get_w(&self.nodes, &id.to_be_bytes())
+                .ok_or_else(|| self.unseen_or_missing(&self.nodes, &id.to_be_bytes(), "node", id))?;
+'''
+new = '''
+                .store_get_w(&self.nodes, &id.to_be_bytes())
+                .ok_or(GraphError::Missing("node", id))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_write_whose_target_is_newer_than_its_transaction_answers_the_conflict"
+fn = "under_a_label_scope_a_delete_of_a_relationship_newer_than_its_transaction_is_never_lost"
+expect = "the delete under a label scope ended"
+
+[[canary]]
+name = "d3-an-autocommit-conflict-met-as-it-ran-is-not-run-again"
+gate = "D3"
+what = "an autocommit statement whose write met a node committed after its attempt began is answered the conflict at once, though nothing of it went out, instead of being run again"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                    Err(engram_graph::RunError::Graph(engram_graph::GraphError::TxnConflict))
+                        if attempt < retries && !published =>
+'''
+new = '''
+                    Err(engram_graph::RunError::Graph(engram_graph::GraphError::TxnConflict))
+                        if attempt < retries && published =>
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_write_that_cannot_see_its_node_is_run_again_or_answered_as_a_retryable_conflict"
+fn = "a_write_meeting_a_node_newer_than_its_attempt_is_run_again_as_a_conflict_met_as_it_ran"
+expect = "the statement whose write met a newer node was not run again and answered"
+
+[[canary]]
+name = "d3-a-batch-meeting-a-conflict-as-it-ran-is-not-run-again"
+gate = "D3"
+what = "a batch of CALL IN TRANSACTIONS whose write met a node committed after the batch began ends the statement instead of running again"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                            if matches!(e, RunError::Graph(GraphError::TxnConflict)) && tries + 1 < limit {
+'''
+new = '''
+                            if matches!(e, RunError::Graph(GraphError::LogRewritten)) && tries + 1 < limit {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_write_that_cannot_see_its_node_is_run_again_or_answered_as_a_retryable_conflict"
+fn = "a_batch_of_call_in_transactions_run_again_after_a_conflict_is_counted_once"
+expect = "the statement was not answered"

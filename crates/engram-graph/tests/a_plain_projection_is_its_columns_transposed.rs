@@ -9,7 +9,7 @@
 //! platform benchmark's `plat-limit-listing`, one of only two shapes where
 //! engram trails Neo4j.
 //!
-//! The emit TAKES each value out of its column, exactly as `Walk::bind` does,
+//! The emit TAKES each value out of its column, exactly as `Walk::bind_named` does,
 //! which is why the recogniser refuses a projection naming the same column
 //! twice: the second reader would see the `Null` left behind. Test `d` is
 //! that case, and it is the one that would otherwise return a silent `null`.

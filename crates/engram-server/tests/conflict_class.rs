@@ -14,12 +14,14 @@
 //! the hub test alone.
 
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use engram_bolt::client::Client;
 use engram_bolt::counters::{CONFLICT_CLASS, conflict_classes};
 use engram_key::{Namespace, Realm};
+use engram_server::config::SecurityConfig;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
 
 /// The counters are process-global statics and cargo runs these two tests in
 /// the same binary, in parallel — each `reset()` would wipe the other's counts
@@ -37,12 +39,15 @@ fn start(workers: usize) -> String {
 }
 
 /// `exempt` is the guard put-vs-put lever (RC1 / O3). The OFF arm is the world
-/// O0 diagnosed; the ON arm is the world after the fix.
+/// O0 diagnosed; the ON arm is the world after the fix. Authentication is
+/// off, and the server has the harness's TLS.
 fn start_with(workers: usize, exempt: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
     std::thread::spawn(move || {
         let cfg = engram_server::ServerConfig {
+            security: Some(Arc::new(sec)),
             workers,
             configure_graph: Some(std::sync::Arc::new(move |g: &engram_graph::Graph| {
                 g.set_guard_put_put_exempt(exempt);
@@ -60,7 +65,7 @@ fn start_with(workers: usize, exempt: bool) -> String {
 
 fn connect(addr: &str) -> Client {
     for _ in 0..50 {
-        if let Ok(c) = Client::connect(addr) {
+        if let Ok(c) = engram_test_tls::connect(addr) {
             return c;
         }
     }

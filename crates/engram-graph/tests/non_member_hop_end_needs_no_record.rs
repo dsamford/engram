@@ -3,8 +3,8 @@
 //! rejected from the membership snapshot — a label-less sentinel the
 //! matcher's `node_satisfies` drops — instead of a projected (or full)
 //! record read that was decoded only to be dropped. The production
-//! `UNWIND $entities AS name MATCH (e:Entity {name: name})<-[:MENTIONS]-
-//! (a:NewsArticle) RETURN count(a)` paid 902 projected gets for 183
+//! `UNWIND $entities AS name MATCH (e:Entity {name: name})<-[:DRIFTS_TO]-
+//! (a:Basin) RETURN count(a)` paid 902 projected gets for 183
 //! articles on the mirror: 719 of the entities' MENTIONS edges come from
 //! emails, and every email was read to learn it is not an article.
 //!
@@ -92,13 +92,13 @@ fn corpus() -> Graph {
     }
     for i in 0..600i64 {
         let mut m = BTreeMap::new();
-        m.insert("articleId".into(), s(&format!("article-{i}")));
+        m.insert("cedarWhorl".into(), s(&format!("article-{i}")));
         m.insert("title".into(), s(&format!("Article {i}")));
         m.insert("body".into(), s(&"news text ".repeat(30)));
-        let a = g.create_node(&["NewsArticle".into()], &m).expect("article");
+        let a = g.create_node(&["Basin".into()], &m).expect("article");
         for k in 0..3 {
             let e = entities[((i * 3 + k) % 200) as usize];
-            g.create_rel(a, "MENTIONS", e, &BTreeMap::new())
+            g.create_rel(a, "DRIFTS_TO", e, &BTreeMap::new())
                 .expect("rel");
         }
     }
@@ -108,10 +108,10 @@ fn corpus() -> Graph {
         m.insert("nodeType".into(), s("email"));
         m.insert("subject".into(), s(&format!("Subject {i}")));
         m.insert("content".into(), s(&"mail text ".repeat(60)));
-        let n = g.create_node(&["UserDataNode".into()], &m).expect("email");
+        let n = g.create_node(&["Alder".into()], &m).expect("email");
         for k in 0..3 {
             let e = entities[((i * 3 + k) % 200) as usize];
-            g.create_rel(n, "MENTIONS", e, &BTreeMap::new())
+            g.create_rel(n, "DRIFTS_TO", e, &BTreeMap::new())
                 .expect("rel");
         }
     }
@@ -119,7 +119,7 @@ fn corpus() -> Graph {
 }
 
 const ORIG: &str = "UNWIND $names AS name \
-    MATCH (e:Entity {name: name})<-[:MENTIONS]-(a:NewsArticle) \
+    MATCH (e:Entity {name: name})<-[:DRIFTS_TO]-(a:Basin) \
     RETURN count(a) AS n";
 
 /// The production shape: five entities, 45 article edges among 225 MENTIONS
@@ -158,7 +158,7 @@ fn a_the_non_member_ends_are_rejected_without_a_record() {
 fn b_a_demanded_end_still_rejects_non_members_first() {
     let g = corpus();
     let src = "UNWIND $names AS name \
-        MATCH (e:Entity {name: name})<-[:MENTIONS]-(a:NewsArticle) \
+        MATCH (e:Entity {name: name})<-[:DRIFTS_TO]-(a:Basin) \
         RETURN a.title AS title ORDER BY title LIMIT 5";
     let want = control(&g, src);
     assert_eq!(want.len(), 5);
@@ -181,7 +181,7 @@ fn b_a_demanded_end_still_rejects_non_members_first() {
 fn c_shapes_outside_the_class_decline_and_agree() {
     let g = corpus();
     let unlabelled = "UNWIND $names AS name \
-        MATCH (e:Entity {name: name})<-[:MENTIONS]-(a) RETURN count(a) AS n";
+        MATCH (e:Entity {name: name})<-[:DRIFTS_TO]-(a) RETURN count(a) AS n";
     let want = control(&g, unlabelled);
     assert_eq!(want, vec![vec![Value::Int(225)]]);
     let (got, c) = traced(&g, unlabelled);
@@ -189,7 +189,7 @@ fn c_shapes_outside_the_class_decline_and_agree() {
     assert_eq!(count_of(&c, REJECTED), 0, "{c:?}");
 
     let two_labels = "UNWIND $names AS name \
-        MATCH (e:Entity {name: name})<-[:MENTIONS]-(a:NewsArticle:UserDataNode) RETURN count(a) AS n";
+        MATCH (e:Entity {name: name})<-[:DRIFTS_TO]-(a:Basin:Alder) RETURN count(a) AS n";
     let want = control(&g, two_labels);
     assert_eq!(want, vec![vec![Value::Int(0)]]);
     let (got, c) = traced(&g, two_labels);
@@ -217,12 +217,12 @@ fn c_shapes_outside_the_class_decline_and_agree() {
 fn d_a_statements_own_created_member_is_seen_by_the_sentinel() {
     let g = corpus();
     let src =
-        "MATCH (e:Entity {name: 'entity-0'})<-[:MENTIONS]-(a:NewsArticle) RETURN count(a) AS n";
+        "MATCH (e:Entity {name: 'entity-0'})<-[:DRIFTS_TO]-(a:Basin) RETURN count(a) AS n";
     let before = rows(&g, src);
     assert_eq!(before, vec![vec![Value::Int(9)]]);
     let txn = "MATCH (e:Entity {name: 'entity-0'}) \
-        CREATE (fresh:NewsArticle {articleId: 'article-fresh'})-[:MENTIONS]->(e) \
-        WITH e MATCH (e)<-[:MENTIONS]-(a:NewsArticle) RETURN count(a) AS n";
+        CREATE (fresh:Basin {cedarWhorl: 'article-fresh'})-[:DRIFTS_TO]->(e) \
+        WITH e MATCH (e)<-[:DRIFTS_TO]-(a:Basin) RETURN count(a) AS n";
     let q = parse_statement(txn).expect("parse");
     let (got, trace) =
         engram_observe::with_trace(|| run_query(&g, &q, params()).expect("run").rows);

@@ -20,7 +20,7 @@
 //! # Why it lives here rather than in a test
 //!
 //! It measures wall time, so it needs release codegen. And it is an
-//! ATTRIBUTION instrument: perf is quotable only from the bench pod, but
+//! ATTRIBUTION instrument: perf is quotable only from the benchmark machine, but
 //! *which mechanism owns a ratio* is a question a local machine answers
 //! honestly, because the answer is a difference between two arms measured back
 //! to back on one host.
@@ -387,7 +387,7 @@ fn main() {
          \"mix_read_rate\":{mix_r:.0},\"mix_write_rate\":{mix_w:.0},\
          \"read_kept_pct\":{read_kept:.1},\"write_kept_pct\":{write_kept:.1},\
          \"mix_repaired\":{},\"mix_built\":{},\"mix_publish_lost\":{},\
-         \"mix_redundancy_pct\":{redundancy:.1},\"mix_overlay_rows\":{},         \"mix_stale_served\":{},\"mix_stale_declined\":{}}}",
+         \"mix_redundancy_pct\":{redundancy:.1},\"mix_overlay_rows\":{}, \"mix_stale_served\":{},\"mix_stale_declined\":{}}}",
         a.clients, c.repaired, c.built, c.lost, c.rows, c.served, c.declined
     );
 }

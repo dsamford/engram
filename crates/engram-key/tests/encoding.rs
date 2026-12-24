@@ -166,7 +166,7 @@ fn a_partition_is_a_contiguous_range() {
 
 #[test]
 fn every_realm_is_a_contiguous_prefix() {
-    // The isolation boundary, and the DEK derivation, are both this property.
+    // The isolation boundary is this property.
     let mut keys = Vec::new();
     for realm in [7u32, 9] {
         for ns in [1u32, 2] {

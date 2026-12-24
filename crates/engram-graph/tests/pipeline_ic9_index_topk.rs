@@ -227,3 +227,48 @@ fn ic9_index_ordered_topk_is_byte_identical_to_interp() {
         "the index-ordered operator did not fire — the differential proves nothing"
     );
 }
+
+/// AN INTEGER BOUND OVER A FLOAT DATE (ledger L-2265). `<` compares an
+/// integer with a float as numbers, but the index keeps the two in separate
+/// classes and the operator walks one: with the bound `5000` it visited
+/// integers alone, and a message dated `4999.5` was missing from its answer.
+/// It declines when the index holds any float, and answers as the
+/// interpreter does. Without the floats it serves again.
+#[test]
+fn an_integer_bound_over_a_float_date_is_left_to_the_general_path() {
+    const SERVED: &str = "interp.pipeline index-ordered topk served stage 2";
+    const DECLINED: &str = "graph.index-ordered topk declined (floats under an integer bound)";
+    // (message id, its author's id, its date): authors within two hops of
+    // the root, person 10.
+    // A case: its name, three messages, and the newest date under the bound.
+    type Case = (&'static str, [(i64, i64, f64); 3], f64);
+    let cases: [Case; 3] = [
+        ("three floats under the bound", [(100, 11, 4999.5), (101, 14, 4998.25), (102, 9, 4990.0)], 4999.5),
+        ("one at the bound, one above it, one under", [(100, 11, 5000.0), (101, 14, 5000.5), (102, 9, 4999.75)], 4999.75),
+        ("a float below every integer date", [(100, 11, 4999.5), (101, 14, 0.5), (102, 9, -3.5)], 4999.5),
+    ];
+    for (name, floats, newest) in cases {
+        let g = g();
+        for (id, author, date) in floats {
+            rows(&g, &format!("MATCH (p:Person {{id: {author}}}) CREATE (:Message {{id: {id}, creationDate: {date:?}}})-[:HAS_CREATOR]->(p)"));
+        }
+        g.set_columnar_scans(false);
+        let off = rows(&g, IC9);
+        g.set_columnar_scans(true);
+        let (on, trace) = engram_observe::with_trace(|| rows(&g, IC9));
+        let counted = |name: &str| trace.counters().get(name).copied().unwrap_or(0);
+        assert_eq!(on, off, "{name}: the pipeline diverged from the interpreter");
+        assert_eq!(off.len(), 20, "{name}: the fixture fills the top-k");
+        assert_eq!(off[0][2], Value::Float(newest), "{name}: the premise: a float-dated message is the newest under the bound");
+        assert!(counted(DECLINED) >= 1, "{name}: the operator declined: {:?}", trace.counters());
+        assert_eq!(counted(SERVED), 0, "{name}: the operator did not serve it");
+        // The floats gone, the index holds integers alone, and it serves.
+        rows(&g, "MATCH (m:Message) WHERE m.id < 200 DETACH DELETE m");
+        g.set_columnar_scans(false);
+        let off = rows(&g, IC9);
+        g.set_columnar_scans(true);
+        let (on, trace) = engram_observe::with_trace(|| rows(&g, IC9));
+        assert_eq!(on, off, "{name}, the floats deleted");
+        assert!(trace.counters().get(SERVED).copied().unwrap_or(0) >= 1, "{name}: with integers alone the operator serves: {:?}", trace.counters());
+    }
+}

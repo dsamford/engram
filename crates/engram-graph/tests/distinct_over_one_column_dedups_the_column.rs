@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
 //! Fix 94: `RETURN DISTINCT n.p` over a columnar projection's survivors
-//! deduplicates the column itself — the production `MATCH (n:UserDataNode
+//! deduplicates the column itself — the production `MATCH (n:Alder
 //! {nodeType: 'email'}) WHERE n.userId IS NOT NULL RETURN DISTINCT
 //! n.userId AS userId` bound, evaluated, boxed and canonically re-keyed
 //! every one of 18,373 survivors to keep two values (12.4 ms against
@@ -49,18 +49,18 @@ fn corpus() -> Graph {
         if i % 3 == 0 {
             m.insert("score".to_string(), Value::Int((i / 3) % 3));
         }
-        g.create_node(&["UserDataNode".into()], &m).expect("email");
+        g.create_node(&["Alder".into()], &m).expect("email");
     }
     for _ in 0..500 {
         let mut m = BTreeMap::new();
         m.insert("nodeType".to_string(), Value::Str("email".into()));
-        g.create_node(&["UserDataNode".into()], &m).expect("orphan");
+        g.create_node(&["Alder".into()], &m).expect("orphan");
     }
     for i in 0..200i64 {
         let mut m = BTreeMap::new();
         m.insert("nodeType".to_string(), Value::Str("post".into()));
         m.insert("userId".to_string(), Value::Str(format!("poster-{i}")));
-        g.create_node(&["UserDataNode".into()], &m).expect("post");
+        g.create_node(&["Alder".into()], &m).expect("post");
     }
     g
 }
@@ -76,13 +76,13 @@ fn a_the_distinct_values_come_from_the_column_in_first_appearance_order() {
     let g = corpus();
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {nodeType: 'email'}) WHERE n.userId IS NOT NULL RETURN DISTINCT n.userId AS userId",
+        "MATCH (n:Alder {nodeType: 'email'}) WHERE n.userId IS NOT NULL RETURN DISTINCT n.userId AS userId",
     );
     assert_eq!(got, strs(&["user-0", "user-1", "user-2"]));
     assert_eq!(count_of(&c, ONE_COLUMN), 1, "{c:?}");
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {nodeType: 'email'}) WHERE n.nodeType = 'email' RETURN DISTINCT n.score AS s",
+        "MATCH (n:Alder {nodeType: 'email'}) WHERE n.nodeType = 'email' RETURN DISTINCT n.score AS s",
     );
     assert_eq!(
         got,
@@ -103,7 +103,7 @@ fn b_two_items_an_order_by_and_no_distinct_keep_the_rows() {
     let g = corpus();
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {nodeType: 'email'}) WHERE n.userId IS NOT NULL RETURN DISTINCT n.userId AS userId, n.nodeType AS t",
+        "MATCH (n:Alder {nodeType: 'email'}) WHERE n.userId IS NOT NULL RETURN DISTINCT n.userId AS userId, n.nodeType AS t",
     );
     assert_eq!(got.len(), 3);
     assert_eq!(
@@ -113,13 +113,13 @@ fn b_two_items_an_order_by_and_no_distinct_keep_the_rows() {
     assert_eq!(count_of(&c, ONE_COLUMN), 0, "{c:?}");
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {nodeType: 'email'}) WHERE n.userId IS NOT NULL RETURN DISTINCT n.userId AS userId ORDER BY userId DESC",
+        "MATCH (n:Alder {nodeType: 'email'}) WHERE n.userId IS NOT NULL RETURN DISTINCT n.userId AS userId ORDER BY userId DESC",
     );
     assert_eq!(got, strs(&["user-2", "user-1", "user-0"]));
     assert_eq!(count_of(&c, ONE_COLUMN), 0, "{c:?}");
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {nodeType: 'email'}) WHERE n.userId IS NOT NULL RETURN n.userId AS userId",
+        "MATCH (n:Alder {nodeType: 'email'}) WHERE n.userId IS NOT NULL RETURN n.userId AS userId",
     );
     assert_eq!(got.len(), 6000);
     assert_eq!(count_of(&c, ONE_COLUMN), 0, "{c:?}");

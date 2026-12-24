@@ -50,9 +50,10 @@ fn vector_query_ranks_by_cosine_and_caps_at_k() {
         panic!()
     };
     assert!(s0 > s1, "scores descend");
+    // Neo4j's scale, (1 + cos) / 2: the cosine here is 0.995037.
     assert!(
-        (*s0 - 0.995_037).abs() < 1e-5,
-        "the score IS the cosine: {s0}"
+        (*s0 - (1.0 + 0.995_037) / 2.0).abs() < 1e-5,
+        "the score is (1 + cosine) / 2: {s0}"
     );
 }
 
@@ -224,9 +225,12 @@ fn if_not_exists_and_drop() {
         &g,
         "CREATE CONSTRAINT c1 IF NOT EXISTS FOR (a:A) REQUIRE a.k IS UNIQUE",
     );
+    // Refused with Neo4j's code (ledger L-2376).
     match try_run(&g, "CREATE CONSTRAINT c1 FOR (a:A) REQUIRE a.k IS UNIQUE") {
-        Err(RunError::Graph(GraphError::SchemaConflict(_))) => {}
-        other => panic!("expected the conflict, got {other:?}"),
+        Err(RunError::Graph(GraphError::SchemaRefused(r))) => {
+            assert_eq!(r.code, engram_graph::SchemaRefusalCode::EquivalentSchemaRuleAlreadyExists, "{r:?}")
+        }
+        other => panic!("expected the refusal, got {other:?}"),
     }
     run(&g, "DROP CONSTRAINT c1");
     run(&g, "DROP CONSTRAINT c1 IF EXISTS");
@@ -240,10 +244,10 @@ fn if_not_exists_and_drop() {
 
 #[test]
 fn the_two_label_FOR_defect_refuses_at_parse() {
-    // A real deployment's vector indexes were declared FOR (m:Bio:Protein) —
+    // A real deployment's vector indexes were declared FOR (m:Chestnut:Peony) —
     // a Cypher syntax error swallowed by a debug-logged catch, so ~44
     // "created" indexes never existed. The refusal must NAME the shape.
-    let e = parse_any("CREATE VECTOR INDEX v FOR (m:Bio:Protein) ON (m.embedding)").unwrap_err();
+    let e = parse_any("CREATE VECTOR INDEX v FOR (m:Chestnut:Peony) ON (m.embedding)").unwrap_err();
     assert!(format!("{e}").contains("two-label"), "{e}");
 }
 
@@ -437,33 +441,33 @@ fn a_rel_constraint_does_not_fire_on_a_node_of_the_same_name() {
 #[test]
 fn pattern_predicates_and_label_predicates_run_against_the_graph() {
     let g = graph();
-    run(&g, "CREATE (a:Auth {n: 'linked'})-[:AUTHORED_BY]->(:Doc)");
+    run(&g, "CREATE (a:Auth {n: 'linked'})-[:SOARS_OVER]->(:Doc)");
     run(&g, "CREATE (:Auth {n: 'orphan'})");
     // The corpus shape: WHERE NOT (a)-[:X]->() — prune the unlinked.
     let r = run(
         &g,
-        "MATCH (a:Auth) WHERE NOT (a)-[:AUTHORED_BY]->() RETURN a.n",
+        "MATCH (a:Auth) WHERE NOT (a)-[:SOARS_OVER]->() RETURN a.n",
     );
     assert_eq!(r.rows, vec![vec![Value::Str("orphan".into())]]);
     // And the label predicate: WHERE n:Label OR n:Other.
-    run(&g, "CREATE (:Mixed:Position {v: 1}), (:Mixed {v: 2})");
-    let r = run(&g, "MATCH (n:Mixed) WHERE n:Position RETURN n.v");
+    run(&g, "CREATE (:Mixed:Larch {v: 1}), (:Mixed {v: 2})");
+    let r = run(&g, "MATCH (n:Mixed) WHERE n:Larch RETURN n.v");
     assert_eq!(r.rows, vec![vec![Value::Int(1)]]);
 }
 
 #[test]
-fn show_with_a_tail_refuses_and_rel_index_ddl_is_accepted() {
+fn show_with_an_unparsed_tail_refuses_and_rel_index_ddl_is_accepted() {
     let g = graph();
-    // Bare SHOW CONSTRAINTS answers now (see show_schema.rs) — but a
-    // YIELD/WHERE tail is swallowed unvalidated by the parser, so answering
-    // would silently ignore the projection. It must refuse, naming the
-    // subject.
-    match try_run(&g, "SHOW CONSTRAINTS YIELD name RETURN name") {
+    // A YIELD/WHERE/RETURN tail now runs (see show_schema.rs); one that does
+    // not parse as a tail is swallowed, and answering would silently ignore
+    // the projection. It must refuse, naming the subject.
+    match try_run(&g, "SHOW CONSTRAINTS YIELD name RETURN") {
         Err(RunError::Graph(GraphError::SchemaConflict(d))) => {
             assert!(d.contains("SHOW CONSTRAINTS"), "{d}")
         }
         other => panic!("expected the named refusal, got {other:?}"),
     }
+    assert!(try_run(&g, "SHOW CONSTRAINTS YIELD name RETURN name").is_ok());
     run(
         &g,
         "CREATE INDEX rel_idx FOR ()-[r:VIA]-() ON (r.relationId)",

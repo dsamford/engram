@@ -21,9 +21,10 @@
   "status_values": {
     "verified": "this text has been executed against the engine it names and its answer checked against another engine's",
     "unverified": "transcribed, never executed. A run that uses it is a first run, not a comparison.",
-    "unsupported": "this dialect cannot express the shape; `reason` says why. Declared, never dropped."
+    "unsupported": "this dialect cannot express the shape; `reason` says why. Declared, never dropped.",
+    "rewrite": "NOT a dialect status, and never run by the harness: it marks an alternative text kept beside a published one, under a key no reader parses (`cypher_portable` on bi10). `rewrite_of` names the entry it restates, `equivalence` argues that both ask the same question, and a measurement taken with it must say it used the rewrite. The reader refuses this status on a dialect key, so it cannot be run by accident (catalogue::tests::a_rewrite_on_a_dialect_key_is_refused)."
   },
-  "every_entry_here_is_unverified": "SUPERSEDED IN PART, 2026-09-23: every entry is unverified EXCEPT a dialect whose `status` says `verified` -- bi15, bi19 and bi20, `cypher_engram` and `sql` -- and each of those carries a `verification` saying what ran, on which parameters, and what both engines answered. The rest stands as written: Nothing in this file has been run. It is a transcription of LDBC's text and of the contract around it. The one thing it is NOT is evidence about engram.",
+  "every_entry_here_is_unverified": "SUPERSEDED (noted 2026-09-28): this file has been executed. In the SF3 and SF10 three-engine comparison Engram and PostgreSQL answered all 28 variants at both sizes and Neo4j 20 at SF3 and 17 at SF10, with row counts compared before any time; bi17's complete answer was also checked value by value against PostgreSQL's. No status was promoted by that run: `verified` still means a `verification` record on the entry. Was: SUPERSEDED IN PART, 2026-09-23: every entry is unverified EXCEPT a dialect whose `status` says `verified` -- bi15, bi19 and bi20, `cypher_engram` and `sql` -- and each of those carries a `verification` saying what ran, on which parameters, and what both engines answered. The rest stands as written: Nothing in this file has been run. It is a transcription of LDBC's text and of the contract around it. The one thing it is NOT is evidence about engram.",
   "dialects": {
     "cypher": {
       "engines": [

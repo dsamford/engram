@@ -12,6 +12,7 @@
 //! plan cites by number. Run with `--release`; a debug build prints a loud
 //! warning into both.
 
+#![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::collections::BTreeMap;
@@ -516,7 +517,7 @@ fn bench_graph(b: &mut Bench) {
 fn bench_cypher(b: &mut Bench) {
     // Parse throughput over a corpus-shaped mix.
     let statements = [
-        "MATCH (n:User {id: $id})-[:OWNS]->(m:Doc) WHERE m.title CONTAINS 'x' RETURN n, m ORDER BY m.title DESC LIMIT 10",
+        "MATCH (n:User {id: $id})-[:WADES_IN]->(m:Doc) WHERE m.title CONTAINS 'x' RETURN n, m ORDER BY m.title DESC LIMIT 10",
         "MERGE (n:User {id: $id}) ON CREATE SET n.created = timestamp() ON MATCH SET n.seen = timestamp()",
         "MATCH (a)-[:R*1..3]->(b) WHERE b.v > 10 RETURN count(*) AS c",
         "UNWIND $items AS item CREATE (:Row {v: item})",

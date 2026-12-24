@@ -941,7 +941,7 @@ fn paged_agrees_with_resident_on_the_fold_and_the_anti_join() {
     g.shared_store().seal();
     let store = g.shared_store();
     drop(g);
-    let dir = std::env::temp_dir().join("engram_fold_review2_paged");
+    let dir = std::env::temp_dir().join(format!("engram_fold_review2_paged-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
     let _cache = store.into_paged(&dir, 8 * 1024).expect("into_paged");

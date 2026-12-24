@@ -1,8 +1,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::disallowed_methods)]
 //! A statement sees its own earlier clauses' writes — through every derived
-//! structure, over Bolt, where every autocommit statement now runs as a
-//! transaction whose writes are BUFFERED until it commits. The label
+//! structure, over Bolt, where every autocommit statement that can write
+//! runs as a transaction whose writes are BUFFERED until it commits. The label
 //! memberships, the adjacency tables, the property indexes and the counts
 //! are all committed state; each overlays the transaction's buffered rows so
 //! `MERGE` finds the node the previous `UNWIND` iteration created and a
@@ -10,27 +10,34 @@
 //! ATOMIC: one that fails half-way leaves nothing behind.
 
 use std::net::TcpListener;
+use std::sync::Arc;
 
-use engram_bolt::client::Client;
 use engram_key::{Namespace, Realm};
+use engram_server::ServerConfig;
+use engram_server::config::SecurityConfig;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
 
+/// A server on two engine workers, with authentication off and the harness's
+/// TLS.
 fn start() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
+    let cfg = ServerConfig {
+        security: Some(Arc::new(sec)),
+        workers: 2,
+        ..ServerConfig::default()
+    };
     std::thread::spawn(move || {
-        let _ = engram_server::run_server_with_workers(
-            listener,
-            || (Store::new(), Realm(1), Namespace(1)),
-            2,
-        );
+        let _ = engram_server::run_server_with_config(listener, || (Store::new(), Realm(1), Namespace(1)), cfg);
     });
     addr
 }
 
 fn connect(addr: &str) -> Client {
     for _ in 0..50 {
-        if let Ok(c) = Client::connect(addr) {
+        if let Ok(c) = engram_test_tls::connect(addr) {
             return c;
         }
     }

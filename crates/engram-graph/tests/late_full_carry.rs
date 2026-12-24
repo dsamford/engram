@@ -57,10 +57,10 @@ const LEAN: &str = "interp.breaker bound a bare carry lean for the RETURN's top-
 const HYDRATED: &str = "interp.late projection re-materialised a carried node for a survivor";
 const EAGER: &str = "interp.late full carry hydrated eagerly";
 
-/// 1,500 `:Proposal {status, priority, proposedAt, title, body}` (every
+/// 1,500 `:Daisy {status, priority, proposedAt, title, body}` (every
 /// third pending; `body` is 2 KB so a full decode is visible), each with
-/// 0–2 `-[:HAS_ARTIFACT]->(:Artifact {id})` and, for even ids, one
-/// `-[:FOR_REPO]->(:Repo {id})`.
+/// 0–2 `-[:SINGS_TO]->(:Artifact {id})` and, for even ids, one
+/// `-[:COURTS]->(:Cinder {id})`.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let body: String = "x".repeat(2048);
@@ -78,28 +78,28 @@ fn corpus() -> Graph {
         m.insert("proposedAt".to_string(), Value::Int(1_000_000 - i));
         m.insert("title".to_string(), Value::Str(format!("proposal {i}")));
         m.insert("body".to_string(), Value::Str(body.clone()));
-        let p = g.create_node(&["Proposal".into()], &m).expect("proposal");
+        let p = g.create_node(&["Daisy".into()], &m).expect("proposal");
         for k in 0..(i % 3) {
             let mut am = BTreeMap::new();
             am.insert("id".to_string(), Value::Str(format!("art-{i}-{k}")));
             let a = g.create_node(&["Artifact".into()], &am).expect("artifact");
-            g.create_rel(p, "HAS_ARTIFACT", a, &BTreeMap::new())
+            g.create_rel(p, "SINGS_TO", a, &BTreeMap::new())
                 .expect("has");
         }
         if i % 2 == 0 {
             let mut rm = BTreeMap::new();
             rm.insert("id".to_string(), Value::Str(format!("repo-{}", i % 11)));
-            let r = g.create_node(&["Repo".into()], &rm).expect("repo");
-            g.create_rel(p, "FOR_REPO", r, &BTreeMap::new())
+            let r = g.create_node(&["Cinder".into()], &rm).expect("repo");
+            g.create_rel(p, "COURTS", r, &BTreeMap::new())
                 .expect("for");
         }
     }
     g
 }
 
-const LISTING: &str = "MATCH (p:Proposal) WHERE p.status = $s \
-    OPTIONAL MATCH (p)-[:HAS_ARTIFACT]->(a:Artifact) \
-    OPTIONAL MATCH (p)-[:FOR_REPO]->(r:Repo) \
+const LISTING: &str = "MATCH (p:Daisy) WHERE p.status = $s \
+    OPTIONAL MATCH (p)-[:SINGS_TO]->(a:Artifact) \
+    OPTIONAL MATCH (p)-[:COURTS]->(r:Cinder) \
     WITH p, collect(DISTINCT a.id) AS ids, r.id AS rid \
     RETURN p, ids, rid ORDER BY p.priority DESC, p.proposedAt DESC LIMIT 25";
 
@@ -138,24 +138,24 @@ fn skip_alias_and_foreign_order_keys_keep_the_shape() {
     // (statement, rows returned, survivors hydrated = skip + limit)
     for (src, n, k) in [
         (
-            "MATCH (p:Proposal) WHERE p.status = $s \
-             OPTIONAL MATCH (p)-[:HAS_ARTIFACT]->(a:Artifact) \
+            "MATCH (p:Daisy) WHERE p.status = $s \
+             OPTIONAL MATCH (p)-[:SINGS_TO]->(a:Artifact) \
              WITH p, collect(DISTINCT a.id) AS ids \
              RETURN p, ids ORDER BY p.priority DESC, p.proposedAt DESC SKIP 5 LIMIT 10",
             10,
             15,
         ),
         (
-            "MATCH (p:Proposal) WHERE p.status = $s \
-             OPTIONAL MATCH (p)-[:HAS_ARTIFACT]->(a:Artifact) \
+            "MATCH (p:Daisy) WHERE p.status = $s \
+             OPTIONAL MATCH (p)-[:SINGS_TO]->(a:Artifact) \
              WITH p, collect(DISTINCT a.id) AS ids \
              RETURN p AS proposal, ids ORDER BY proposal.priority DESC, p.proposedAt ASC LIMIT 7",
             7,
             7,
         ),
         (
-            "MATCH (p:Proposal) WHERE p.status = $s \
-             OPTIONAL MATCH (p)-[:HAS_ARTIFACT]->(a:Artifact) \
+            "MATCH (p:Daisy) WHERE p.status = $s \
+             OPTIONAL MATCH (p)-[:SINGS_TO]->(a:Artifact) \
              WITH p, collect(DISTINCT a.id) AS ids \
              RETURN p, size(ids) AS n, p.title AS t ORDER BY n DESC, p.proposedAt DESC LIMIT 5",
             5,
@@ -177,7 +177,7 @@ fn skip_alias_and_foreign_order_keys_keep_the_shape() {
 #[test]
 fn a_lean_carry_across_two_topks_is_hydrated_once_at_the_end() {
     let g = corpus();
-    let src = "MATCH (p:Proposal) WHERE p.status = $s \
+    let src = "MATCH (p:Daisy) WHERE p.status = $s \
                WITH p ORDER BY p.priority DESC LIMIT 100 \
                RETURN p ORDER BY p.proposedAt ASC LIMIT 10";
     let want = eager(&g, src);
@@ -193,8 +193,8 @@ fn a_lean_carry_across_two_topks_is_hydrated_once_at_the_end() {
 #[test]
 fn a_return_without_a_limit_hydrates_every_group() {
     let g = corpus();
-    let src = "MATCH (p:Proposal) WHERE p.status = $s \
-         OPTIONAL MATCH (p)-[:HAS_ARTIFACT]->(a:Artifact) \
+    let src = "MATCH (p:Daisy) WHERE p.status = $s \
+         OPTIONAL MATCH (p)-[:SINGS_TO]->(a:Artifact) \
          WITH p, collect(DISTINCT a.id) AS ids \
          RETURN p, ids ORDER BY p.priority DESC, p.proposedAt DESC";
     let want = eager(&g, src);
@@ -212,12 +212,12 @@ fn a_return_without_a_limit_hydrates_every_group() {
 fn shapes_outside_the_late_full_class_keep_the_full_carry() {
     let g = corpus();
     for src in [
-        "MATCH (p:Proposal) WHERE p.status = $s \
-         OPTIONAL MATCH (p)-[:HAS_ARTIFACT]->(a:Artifact) \
+        "MATCH (p:Daisy) WHERE p.status = $s \
+         OPTIONAL MATCH (p)-[:SINGS_TO]->(a:Artifact) \
          WITH p, collect(DISTINCT a.id) AS ids \
          RETURN labels(p) AS l, p.title AS t, ids ORDER BY p.priority DESC, p.proposedAt DESC LIMIT 5",
-        "MATCH (p:Proposal) WHERE p.status = $s \
-         OPTIONAL MATCH (p)-[:HAS_ARTIFACT]->(a:Artifact) \
+        "MATCH (p:Daisy) WHERE p.status = $s \
+         OPTIONAL MATCH (p)-[:SINGS_TO]->(a:Artifact) \
          WITH p, collect(DISTINCT a.id) AS ids \
          RETURN DISTINCT p, ids ORDER BY p.priority DESC, p.proposedAt DESC LIMIT 5",
     ] {
@@ -232,10 +232,10 @@ fn shapes_outside_the_late_full_class_keep_the_full_carry() {
     // — an identity use, the expansion starts from its id — so the shape
     // is INSIDE the class: the carry binds lean and the five survivors
     // hydrate, and the rows agree with the eager form.
-    let src = "MATCH (p:Proposal) WHERE p.status = $s \
-         OPTIONAL MATCH (p)-[:HAS_ARTIFACT]->(a:Artifact) \
+    let src = "MATCH (p:Daisy) WHERE p.status = $s \
+         OPTIONAL MATCH (p)-[:SINGS_TO]->(a:Artifact) \
          WITH p, collect(DISTINCT a.id) AS ids \
-         RETURN p, ids, count { (p)-[:FOR_REPO]->() } AS repos ORDER BY p.priority DESC LIMIT 5";
+         RETURN p, ids, count { (p)-[:COURTS]->() } AS repos ORDER BY p.priority DESC LIMIT 5";
     let want = eager(&g, src);
     assert_eq!(want.len(), 5, "fixture: `{src}`");
     let (got, c) = traced(&g, src);

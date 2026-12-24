@@ -298,3 +298,90 @@ fn a_compaction_unlinks_the_segments_it_merged() {
         "and the store still answers from the merged file"
     );
 }
+
+/// A seal never waits on a compaction's phase hook (the rev 275 review's
+/// minor 20). The compactor held its swap latch through the hook, the
+/// observer and the input unlinks; a seal waits for that latch while it holds
+/// the log latch every commit takes, and the server's hook writes to stderr —
+/// so a blocked stderr stalled every commit. Here the hook, told the swap,
+/// seals from another thread and waits for it.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_seal_is_never_held_behind_a_compactions_phase_hook() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = TmpDir::new("hook");
+    let s = Store::new();
+    build(&s);
+    let cache = s.into_paged(dir.path(), 8 << 20).expect("into_paged");
+    let (told, stalled) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (probe, t, st) = (s.clone(), Arc::clone(&told), Arc::clone(&stalled));
+    s.set_phase_hook(Some(Arc::new(move |phase: &'static str| {
+        if phase != "compaction swapped" {
+            return;
+        }
+        t.store(true, Ordering::SeqCst);
+        let p = probe.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            p.put(&pfx(), &9_999u32.to_be_bytes(), StoredValue::Plain(vec![9])).expect("put");
+            p.seal();
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(std::time::Duration::from_secs(20)).is_err() {
+            st.store(true, Ordering::SeqCst);
+        }
+    })));
+    s.compact_paged_to_dir(dir.path(), &cache).expect("compaction");
+    s.set_phase_hook(None);
+    assert!(told.load(Ordering::SeqCst), "the hook was told the swap");
+    assert!(!stalled.load(Ordering::SeqCst), "a seal waited on the compaction's phase hook");
+    assert_eq!(s.get(&pfx(), &9_999u32.to_be_bytes()), Some(vec![9]), "and the write it sealed is read");
+}
+
+/// A full compaction's inputs are superseded durably, not by their unlinks
+/// alone (the rev 275 review's major 18). A file the merge absorbed — one a
+/// crash left between the merged file's rename and the unlinks, one a spill
+/// wrote after the merge took its segment — used to be adopted at the next
+/// open, beside the merged output, and to bring back the deletes the merge
+/// purged. Here the inputs are put back after the compaction, as such a crash
+/// leaves them: the open removes them unread, and the delete stays a delete.
+#[test]
+fn a_file_a_full_compaction_merged_is_never_adopted_again() {
+    let dir = TmpDir::new("superseded");
+    let s = Store::new();
+    s.put(&pfx(), b"revoked", StoredValue::Plain(vec![1])).expect("put");
+    s.seal();
+    s.put(&pfx(), b"kept", StoredValue::Plain(vec![2])).expect("put");
+    s.seal();
+    let cache = s.into_paged(dir.path(), 8 << 20).expect("into_paged");
+    let inputs: Vec<(std::path::PathBuf, Vec<u8>)> = std::fs::read_dir(dir.path())
+        .expect("read_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "seg"))
+        .map(|p| {
+            let b = std::fs::read(&p).expect("read");
+            (p, b)
+        })
+        .collect();
+    assert!(inputs.len() >= 2, "the fixture spills its segments: {inputs:?}");
+    s.delete(&pfx(), b"revoked");
+    s.seal();
+    s.compact_paged_to_dir(dir.path(), &cache).expect("compaction");
+    assert_eq!(s.get(&pfx(), b"revoked"), None, "the delete holds after the merge");
+    assert_eq!(s.get(&pfx(), b"kept"), Some(vec![2]));
+    drop(cache);
+    drop(s);
+
+    // A crash before the unlinks: the inputs are back beside the output.
+    for (p, b) in &inputs {
+        std::fs::write(p, b).expect("restore an input");
+    }
+    let (reopened, _cache) = Store::open_paged_dir(dir.path(), 8 << 20).expect("reopen");
+    assert_eq!(reopened.get(&pfx(), b"revoked"), None, "a merged input was adopted, and the delete undone");
+    assert_eq!(reopened.get(&pfx(), b"kept"), Some(vec![2]), "the merged output is read");
+    for (p, _) in &inputs {
+        assert!(!p.exists(), "{} is still in the directory", p.display());
+    }
+}

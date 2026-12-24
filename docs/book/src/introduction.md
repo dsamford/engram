@@ -1,72 +1,88 @@
 # Engram
 
-A property-graph database in Rust, speaking openCypher over the Bolt protocol.
+Engram is a property-graph database written in Rust. You query it in openCypher, over the Bolt protocol with standard
+Neo4j drivers, or from inside your own program through a Rust crate or a C ABI.
 
-> **Pre-release.** There is no authentication and no TLS. Do not expose an
-> Engram server to a network you do not control. [Known limits](./known-limits.md)
-> is a list of *absences*, written to be read before you rely on anything.
+It runs as one process that owns one data directory. A graph can be larger than memory. Clients authenticate, and data
+files are encrypted, by default.
 
-Engram is a single-process graph engine with its own Cypher parser and planner,
-MVCC storage over a write-ahead log, paged segments that read block-by-block so
-a graph can exceed RAM, vector indexes, graph algorithms as `engram.algo.*`
-procedures, and a Bolt listener (protocol 5.0–5.8 and 6.0) that stock Neo4j
-drivers connect to.
+> **Pre-release.** No outside security test has been run, no release is signed yet, there is no replication or failover,
+> and one tenant's memory is only partly kept apart from another's. Do not expose a server to a network you do not control. Read [Known limits](./known-limits.md) before you
+> rely on it.
+
+## Five minutes to a first result
+
+1. [What Engram is](./intro/what-engram-is.md): whether it suits you.
+2. [Getting started](./intro/getting-started.md): build it, run it, log in, and write something that survives a restart.
+3. [Your first graph](./intro/first-graph.md): a small graph and the questions a graph database is for.
+
+## What it does
+
+| area | what you get | start at |
+|---|---|---|
+| Query language | openCypher, with 3,769 of 3,773 evaluated TCK scenarios passing | [Cypher support](./using/cypher-support.md) |
+| Protocol | Bolt 5.0 to 5.8 and 6.0 | [Connecting](./using/connecting.md) |
+| Transactions | explicit and autocommit, multi-writer, validated at commit | [Transactions and isolation](./using/transactions.md) |
+| Durability | with a data directory, every acknowledged write is synced to disk first. Without one, everything is in memory | [Durability and recovery](./using/durability.md) |
+| Graphs larger than memory | sealed segments read block by block through a bounded cache | [Paged mode](./architecture/paged-mode.md) |
+| Backup | online backups of a paged store, and point-in-time restore of a log | [Backup and restore](using/backup-restore.md#backup-and-restore) |
+| Indexes and constraints | range, full-text, trigram, vector and sparse indexes; uniqueness, existence and key constraints | [Schema](./using/schema.md) |
+| Search | vector, full-text, sparse, filtered and hybrid search in the engine | [Procedures](./reference/procedures.md) |
+| Graph algorithms | PageRank, components, shortest paths, communities, centrality | [Graph algorithms](./architecture/graph-algorithms.md) |
+| Change feed and past reads | query what changed, or read the graph as it was | [Procedures](reference/procedures-change-feed.md) |
+| Security | accounts, certificates, single sign-on, roles, TLS, rate limits, an audit trail | [Security posture](./using/security.md) |
+| Encryption | at rest by default, and by column under separate keys | [Encryption](./using/encryption.md) |
+| Several tenants | separate realms and namespaces, with separate keys | [Administration](./using/administration.md) |
+| Bulk data | Parquet and Arrow import and export, and a bulk-load mode | [Datasets](./using/datasets.md), [Loading data](./using/bulk-loading.md) |
+| Embedding | the same engine in your process, from Rust or C | [Embedding Engram](./embedding/overview.md) |
+
+## How it fits together
+
+The diagram shows a statement's path from a client to disk. An embedded program enters at the session, and everything
+after that is the same code.
+
+```mermaid
+flowchart TD
+    D["Bolt driver"] --> L["Bolt listener"]
+    P["Your Rust or C program"] --> S
+    L --> S["Session: login, grants, limits"]
+    S --> C["Cypher parser and planner"]
+    C --> G["Graph engine"]
+    G --> X["Derived structures: indexes, adjacency"]
+    G --> M["Versioned store"]
+    X -. "built from" .-> M
+    M --> W["Write-ahead log"]
+    M --> F["Sealed segments"]
+    S --> A["Audit trail"]
+```
+
+[Architecture overview](./architecture/overview.md) takes this further.
+
+## Where to read next
+
+| you are | read, in order |
+|---|---|
+| **An application developer** | [Getting started](./intro/getting-started.md), [Connecting](./using/connecting.md), [Cypher support](./using/cypher-support.md), [Schema](./using/schema.md), [Transactions](./using/transactions.md) |
+| **An operator** | [Durability](./using/durability.md), [Operations](./using/operations.md), [the configuration file](./reference/configuration.md), [Observability](./reference/observability.md), [Tuning](./reference/tuning.md) |
+| **A security reviewer** | [Security posture](./using/security.md), [Encryption](./using/encryption.md), [Administration](./using/administration.md), [Limits: access, tenancy and audit](./known-limits-access.md) |
+| **An embedder** | [Embedding Engram](./embedding/overview.md), then [the Rust library](./embedding/rust.md) or [the C API](./embedding/c-api.md) |
+| **A contributor** | [Architecture overview](./architecture/overview.md), [The three decisions](./architecture/three-decisions.md), [Building](./development/building.md), [Contributing](./development/contributing.md) |
+| **An AI agent** | [Using this book as an agent](./intro/for-agents.md), then [the source map](./architecture/source-map.md) |
+
+The [Glossary](./reference/glossary.md) defines the terms this book uses. The generated Rust API documentation is at
+[`/api`](../api/engram_graph/index.html).
+
+## The project in numbers
 
 |  |  |
 |---|---|
-| **Measured standing** | against Neo4j 5.26 Community and PostgreSQL 17 on LSQB, SNB BI and SNB Interactive at SF3 and SF10 and FinBench at SF1 and SF10: the only one of the three to answer every query, faster than Neo4j on **103 of the 119** queries both answered and faster than PostgreSQL on **90 of 126**. PostgreSQL stays ahead on a set of heavy analytical joins and on FinBench's transfer-path queries |
-| **openCypher conformance** | 3,769 of 3,773 evaluated TCK scenarios (99.9%), CI-ratcheted |
-| **`unsafe` code** | none — the workspace denies it outright |
-| **Third-party crates** | 44, every one permissively licensed, no copyleft |
-| **Reproducibility** | two processes, one seed, one identical trace digest — enforced as a gate |
+| **Measured standing** | <!-- publish:headline:BEGIN -->every query it was given was answered<!-- publish:headline:END -->: fastest of the three engines on all nine pattern-counting queries at SF3. PostgreSQL stays ahead on a set of heavy analytical joins, and both others on FinBench's transfer-path queries. See [Three engines](./measurements/three-engines-sf3-sf10.md) |
+| **openCypher conformance** | 3,769 of 3,773 evaluated TCK scenarios (99.9%). CI fails if the number drops |
+| **`unsafe` code** | only in the C ABI crate and in six platform files, checked by `cargo xtask unsafe-fence`. See [Memory safety](using/security-hardening.md#memory-safety) |
+| **Third-party crates** | 229 in `Cargo.lock`, development dependencies included, all permissively licensed |
+| **Reproducibility** | one seed gives one identical trace in two processes, checked by a gate |
 
-The performance line is the one most worth checking rather than believing:
-[Three engines at SF3 and SF10](./measurements/three-engines-sf3-sf10.md)
-carries the per-query tables, the rig and the protocol, and — at equal
-prominence — what they do not say. These are not official LDBC results; that
-page says what that means.
+[Three engines at SF3 and SF10](./measurements/three-engines-sf3-sf10.md) has the tables, the machine, the method and
+what the figures do not cover. These are not official LDBC results.
 
-## Where to start
-
-**New here?** [What Engram is](./intro/what-engram-is.md) sets expectations in
-about five minutes, then [Getting started](./intro/getting-started.md) has a
-server running and a driver connected.
-
-**Evaluating it?** Read [Known limits](./known-limits.md) first — it is the
-honest list — then [Cypher support](./using/cypher-support.md) and
-[Durability and recovery](./using/durability.md).
-
-**Running it?** [Operations](./using/operations.md), the
-[Server CLI reference](./reference/cli.md), and the
-[Tuning guide](./reference/tuning.md), which is organised by the symptom you
-have rather than by the flag you might want.
-
-**Reading the source?** [Architecture overview](./architecture/overview.md)
-is the map, and [The three decisions](./architecture/three-decisions.md)
-explains why the code looks the way it does. The generated API documentation
-lives at [`/api`](../api/engram_graph/index.html).
-
-## The shape of this book
-
-The book runs from newcomer to expert in order, and each part stands alone:
-
-| part | for |
-|---|---|
-| [Introduction](./intro/what-engram-is.md) | first contact — concepts, a running server, a first query |
-| [Using Engram](./using/connecting.md) | connecting, Cypher, schema, transactions, durability, loading, operating |
-| [Architecture](./architecture/overview.md) | how it works inside, with diagrams |
-| [Reference](./reference/cli.md) | every flag, field, constant, variable, procedure and error |
-| [Development](./development/building.md) | building, the gates, testing, simulation, benchmarking |
-| [Measurements](./measurements/index.md) | how performance is measured, and the current comparison with its rig, data sizes and protocol |
-
-## A note on how this project states things
-
-Engram's documentation tries to state absences as loudly as features, because a
-list of features implies the rest exist. Where a performance number appears, it
-comes from the current comparison under [Measurements](./measurements/index.md),
-which names the rig, the data size and the protocol it was taken under. Where a
-rule is described, it is usually enforced by a gate rather than by convention —
-the project's own phrasing is that *a rule nothing checks is a preference*.
-
-If you find a page that promises something the code does not do, that is a bug
-in the page, and it is worth reporting as one.
+If a page here promises something the code does not do, the page is wrong. Please report it.

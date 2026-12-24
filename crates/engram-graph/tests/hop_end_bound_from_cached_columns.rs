@@ -3,8 +3,8 @@
 //! (fix 51) with a PROJECTED store get per row. When every demanded
 //! property is a cached column of the end's one pattern label, the end is
 //! built from the columns instead — a membership test and a binary search
-//! per property. The KMProject dashboard's eight `COUNT { (w:KMWorkItem)-
-//! [:BELONGS_TO_PROJECT]->(p) WHERE w.status = … }` per project read
+//! per property. The Aster dashboard's eight `COUNT { (w:Anvil)-
+//! [:FORAGES_IN]->(p) WHERE w.status = … }` per project read
 //! 18,053 work items projected from the store for a `status` the label's
 //! column already held (208 ms on the mirror against Neo4j's 22).
 //!
@@ -49,7 +49,7 @@ const LOADED: &str = "interp.subquery hop loaded its far end's column whole";
 
 /// 60 projects, 6,000 work items (100 per project) with a 2 KB body and a
 /// status in {open, done, blocked}; one stray `Note` per project hangs off
-/// the same edge type without the KMWorkItem label.
+/// the same edge type without the Anvil label.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let body: String = "b".repeat(2048);
@@ -57,7 +57,7 @@ fn corpus() -> Graph {
     for k in 0..60i64 {
         let mut m = BTreeMap::new();
         m.insert("id".to_string(), Value::Str(format!("proj-{k:03}")));
-        projects.push(g.create_node(&["KMProject".into()], &m).expect("project"));
+        projects.push(g.create_node(&["Aster".into()], &m).expect("project"));
     }
     for i in 0..6000i64 {
         let mut m = BTreeMap::new();
@@ -74,10 +74,10 @@ fn corpus() -> Graph {
             }),
         );
         m.insert("content".to_string(), Value::Str(body.clone()));
-        let w = g.create_node(&["KMWorkItem".into()], &m).expect("item");
+        let w = g.create_node(&["Anvil".into()], &m).expect("item");
         g.create_rel(
             w,
-            "BELONGS_TO_PROJECT",
+            "FORAGES_IN",
             projects[(i % 60) as usize],
             &BTreeMap::new(),
         )
@@ -88,7 +88,7 @@ fn corpus() -> Graph {
         m.insert("status".to_string(), Value::Str("open".into()));
         m.insert("title".to_string(), Value::Str(format!("note {k}")));
         let n = g.create_node(&["Note".into()], &m).expect("note");
-        g.create_rel(n, "BELONGS_TO_PROJECT", *p, &BTreeMap::new())
+        g.create_rel(n, "FORAGES_IN", *p, &BTreeMap::new())
             .expect("note edge");
     }
     g
@@ -100,7 +100,7 @@ fn corpus() -> Graph {
 fn warm_status(g: &Graph) {
     let (_, c) = traced(
         g,
-        "MATCH (w:KMWorkItem) RETURN w.status AS s, count(*) AS n ORDER BY s",
+        "MATCH (w:Anvil) RETURN w.status AS s, count(*) AS n ORDER BY s",
     );
     // Kept by this walk — or already kept (fix 79 loads a subquery's far-end
     // column whole on first use, so a dashboard run before this warm-up has
@@ -114,10 +114,10 @@ fn warm_status(g: &Graph) {
     );
 }
 
-const DASHBOARD: &str = "MATCH (p:KMProject) \
+const DASHBOARD: &str = "MATCH (p:Aster) \
     RETURN p.id AS id, \
-      COUNT { (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE w.status = 'open' } AS open, \
-      COUNT { (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE w.status = 'blocked' } AS blocked \
+      COUNT { (w:Anvil)-[:FORAGES_IN]->(p) WHERE w.status = 'open' } AS open, \
+      COUNT { (w:Anvil)-[:FORAGES_IN]->(p) WHERE w.status = 'blocked' } AS blocked \
     ORDER BY id";
 
 #[test]
@@ -170,8 +170,8 @@ fn a_count_subquery_binds_its_hop_end_from_the_cached_status_column() {
 fn a_comprehension_needs_every_demanded_column_cached() {
     let g = corpus();
     warm_status(&g);
-    let two = "MATCH (p:KMProject) \
-        RETURN p.id AS id, size([(w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE w.status = 'open' | w.title]) AS n \
+    let two = "MATCH (p:Aster) \
+        RETURN p.id AS id, size([(w:Anvil)-[:FORAGES_IN]->(p) WHERE w.status = 'open' | w.title]) AS n \
         ORDER BY id";
     let want = general(&g, two);
     let (got, c) = traced(&g, two);
@@ -191,7 +191,7 @@ fn a_comprehension_needs_every_demanded_column_cached() {
     );
     // `title` is cached now — the miss-warm kept it — so a whole-label
     // aggregate over it is served from the cache, not walked and kept.
-    let (_, c) = traced(&g, "MATCH (w:KMWorkItem) RETURN min(w.title) AS t");
+    let (_, c) = traced(&g, "MATCH (w:Anvil) RETURN min(w.title) AS t");
     assert!(
         count_of(
             &c,
@@ -215,8 +215,8 @@ fn a_comprehension_needs_every_demanded_column_cached() {
 fn a_walk_fetches_its_ends_columns_once() {
     let g = corpus();
     warm_status(&g);
-    let two = "MATCH (p:KMProject) \
-        RETURN p.id AS id, size([(w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE w.status = 'open' | w.title]) AS n \
+    let two = "MATCH (p:Aster) \
+        RETURN p.id AS id, size([(w:Anvil)-[:FORAGES_IN]->(p) WHERE w.status = 'open' | w.title]) AS n \
         ORDER BY id";
     let want = general(&g, two);
     // the first run's misses keep `title` (fix 87)
@@ -246,9 +246,9 @@ fn an_unlabelled_end_binds_from_a_labels_columns() {
     let g = corpus();
     warm_status(&g);
     // a whole-label walk keeps `title` too
-    let _ = traced(&g, "MATCH (w:KMWorkItem) RETURN min(w.title) AS t");
-    let q = "MATCH (p:KMProject) \
-        RETURN p.id AS id, size([(w)-[:BELONGS_TO_PROJECT]->(p) WHERE w.status = 'open' | w.title]) AS n \
+    let _ = traced(&g, "MATCH (w:Anvil) RETURN min(w.title) AS t");
+    let q = "MATCH (p:Aster) \
+        RETURN p.id AS id, size([(w)-[:FORAGES_IN]->(p) WHERE w.status = 'open' | w.title]) AS n \
         ORDER BY id";
     let want = general(&g, q);
     let (got, c) = traced(&g, q);
@@ -268,8 +268,8 @@ fn an_uncacheable_column_ends_the_asking_at_each_end() {
     let g = corpus();
     g.set_prop_column_budget(2 * 1024 * 1024);
     warm_status(&g);
-    let q = "MATCH (p:KMProject) \
-        RETURN p.id AS id, size([(w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) \
+    let q = "MATCH (p:Aster) \
+        RETURN p.id AS id, size([(w:Anvil)-[:FORAGES_IN]->(p) \
             WHERE w.status = 'open' AND w.content STARTS WITH 'b' | w.id]) AS n \
         ORDER BY id";
     let want = general(&g, q);
@@ -287,15 +287,15 @@ fn an_uncacheable_column_ends_the_asking_at_each_end() {
 }
 
 /// The stray Notes reach the projects over the same edge type but carry no
-/// KMWorkItem label: the membership test refuses them to the store read,
+/// Anvil label: the membership test refuses them to the store read,
 /// which the pattern then rejects — never counted, never fabricated.
 #[test]
 fn a_non_member_end_is_not_built_from_the_label_column() {
     let g = corpus();
     warm_status(&g);
-    let src = "MATCH (p:KMProject) \
-        RETURN p.id AS id, COUNT { (w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE w.status = 'open' } AS open, \
-        COUNT { (x)-[:BELONGS_TO_PROJECT]->(p) WHERE x.status = 'open' } AS any \
+    let src = "MATCH (p:Aster) \
+        RETURN p.id AS id, COUNT { (w:Anvil)-[:FORAGES_IN]->(p) WHERE w.status = 'open' } AS open, \
+        COUNT { (x)-[:FORAGES_IN]->(p) WHERE x.status = 'open' } AS any \
         ORDER BY id";
     let want = general(&g, src);
     assert_eq!(want[0][1], Value::Int(40));
@@ -319,8 +319,8 @@ fn a_non_member_end_is_not_built_from_the_label_column() {
 fn a_full_demand_never_takes_the_columns() {
     let g = corpus();
     warm_status(&g);
-    let src = "MATCH (p:KMProject) \
-        RETURN p.id AS id, size([(w:KMWorkItem)-[:BELONGS_TO_PROJECT]->(p) WHERE w.status = 'open' | labels(w)]) AS n \
+    let src = "MATCH (p:Aster) \
+        RETURN p.id AS id, size([(w:Anvil)-[:FORAGES_IN]->(p) WHERE w.status = 'open' | labels(w)]) AS n \
         ORDER BY id";
     let want = general(&g, src);
     let (got, c) = traced(&g, src);

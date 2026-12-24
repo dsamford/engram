@@ -8,13 +8,22 @@
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engram_bolt::client::Client;
 use engram_graph::Graph;
 use engram_key::{Namespace, Realm};
 use engram_server::ServerConfig;
+use engram_server::config::SecurityConfig;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
+
+/// Authentication off and the harness's TLS: every server here is configured
+/// as a deployment's is.
+fn security() -> Option<Arc<SecurityConfig>> {
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
+    Some(Arc::new(sec))
+}
 
 fn tmp(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
@@ -79,18 +88,17 @@ fn nodes_in_copy(dir: &Path, copy: &Path) -> usize {
 /// The highest segment seq on disk. Unlike the file COUNT this is monotone:
 /// a spill always names a seq above every existing one, while compaction
 /// merges files away (and unlinks what it merged), so "more files than
-/// before" stopped being evidence that anything was spilled.
+/// before" stopped being evidence that anything was spilled. A compaction's
+/// output, `seg-<seq>-full.seg`, is counted too: its seq is above every
+/// segment it merged, and it may have merged every plain file there was.
 fn max_seq(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
                 .filter_map(|e| {
                     let name = e.file_name();
-                    let n = name.to_str()?;
-                    n.strip_prefix("seg-")?
-                        .strip_suffix(".seg")?
-                        .parse::<u64>()
-                        .ok()
+                    let n = name.to_str()?.strip_prefix("seg-")?.strip_suffix(".seg")?;
+                    n.strip_suffix("-full").unwrap_or(n).parse::<u64>().ok()
                 })
                 .max()
                 .unwrap_or(0)
@@ -98,9 +106,47 @@ fn max_seq(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// [`max_seq`] counts a compaction's output. The compactor names the segment
+/// it writes `seg-<seq>-full.seg`, its seq above every segment it merged,
+/// and unlinks what it merged, so a directory compacted after a spill can
+/// hold no plain name above the spill at all. Read as plain names only, the
+/// highest seq on disk fell at the compaction, and the drain test's "no
+/// segment was spilled after the load phase" failed under load whenever a
+/// compaction took the drained tail with the rest (ledger L-1019).
+#[test]
+fn the_highest_seq_on_disk_counts_a_compactions_output() {
+    let dir = tmp("max-seq");
+    let (store, cache) = Store::open_paged_dir(&dir, 4 << 20).expect("open empty paged dir");
+    let g = Graph::new(store.clone(), Realm(1), Namespace(1));
+    for round in 0..3 {
+        let q = engram_cypher::parse_statement(&format!("UNWIND range(1, 20) AS i CREATE (:P {{k: i, round: {round}}})"))
+            .expect("parse");
+        engram_graph::run_query(&g, &q, std::collections::BTreeMap::new()).expect("a write");
+        store.seal();
+        store.spill_sealed_into(&dir, &cache).expect("spill");
+    }
+    let spilled = max_seq(&dir);
+    assert!(spilled > 0, "the premise: the spills wrote segment files");
+    store.compact_paged_to_dir(&dir, &cache).expect("compaction");
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read the directory")
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| n.starts_with("seg-"))
+        .collect();
+    assert!(
+        !names.is_empty() && names.iter().all(|n| n.ends_with("-full.seg")),
+        "the premise: the compaction's output is all that is left: {names:?}"
+    );
+    let after = max_seq(&dir);
+    drop((g, store));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(after > spilled, "the highest seq on disk fell from {spilled} to {after} at a compaction: {names:?}");
+}
+
 fn connect(addr: &str) -> Client {
     for _ in 0..100 {
-        if let Ok(c) = Client::connect(addr) {
+        if let Ok(c) = engram_test_tls::connect(addr) {
             return c;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -118,6 +164,7 @@ fn paged_mode_spills_while_serving_drains_the_quiet_tail_and_reopens_in_full() {
     // documents. Small, so paged reads genuinely fault in.
     let (store, cache) = Store::open_paged_dir(&dir, 4 << 20).expect("open empty paged dir");
     let cfg = ServerConfig {
+        security: security(),
         workers: 1,
         seal_after_versions: 64,
         paged_dir: Some(dir.clone()),
@@ -191,13 +238,14 @@ fn paged_mode_spills_while_serving_drains_the_quiet_tail_and_reopens_in_full() {
     }
     // The quiet period itself must have spilled: either the tick sealed the
     // partial tail, or a phase-2 seal spilled — both name a seq above every
-    // segment the load phase had. (Not the file count: compaction may have
+    // segment the load phase had, and a compaction that has merged it since
+    // names its output above it. (Not the file count: compaction may have
     // merged the load's files into fewer by now.)
+    let max_seq_now = max_seq(&dir);
     assert!(
-        max_seq(&dir) > max_seq_at_load,
-        "no segment was spilled after the load phase (max seq {} then and now) — \
-         the drain path never ran",
-        max_seq_at_load
+        max_seq_now > max_seq_at_load,
+        "no segment was spilled after the load phase (max seq {max_seq_at_load} then, {max_seq_now} now) — \
+         the drain path never ran"
     );
 
     // Reopen: a copy taken AFTER the drain holds everything, byte-complete.
@@ -225,6 +273,7 @@ fn a_checkpoint_puts_the_tail_on_disk_and_says_so() {
     let addr = listener.local_addr().expect("addr").to_string();
     let (store, cache) = Store::open_paged_dir(&dir, 4 << 20).expect("open empty paged dir");
     let cfg = ServerConfig {
+        security: security(),
         workers: 1,
         seal_after_versions: 1_000_000,
         maintenance_tick: Duration::from_secs(3600),
@@ -323,6 +372,7 @@ fn a_resident_server_refuses_the_checkpoint() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
     let cfg = ServerConfig {
+        security: security(),
         workers: 1,
         ..ServerConfig::default()
     };

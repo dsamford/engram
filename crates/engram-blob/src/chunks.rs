@@ -1,26 +1,46 @@
-//! SSC1 v2 — chunked sealing with seek, and the AAD that makes truncation loud.
+//! SSC1 v3 — chunked sealing with seek, and the AAD that makes truncation loud.
 //!
 //! No content-defined chunking (CDC yields ~1.0× on compressed media and would
 //! destroy the O(1) arithmetic): chunk `k` of a `total_len` blob at chunk size
 //! `C` is exactly `plain[k*C .. min((k+1)*C, total_len)]`, so
 //! `chunk = floor(offset / C)` is the whole seek computation.
 //!
-//! **The v2 property:** every chunk's ASSOCIATED DATA binds
-//! `header ‖ k ‖ n` — the blob's parameters, the chunk's position, and the
-//! TOTAL COUNT — at zero ciphertext expansion. So a chunk spliced into another
-//! blob fails (header differs), a chunk moved within a blob fails (k differs),
-//! and a truncated object fails on ANY chunk rather than only the last
-//! (n differs). The realm is already in the AAD underneath, via the sealer.
+//! **The binding:** every chunk's ASSOCIATED DATA binds
+//! `header ‖ blob id ‖ k ‖ n` — the blob's parameters, WHICH blob, the
+//! chunk's position, and the TOTAL COUNT — at zero ciphertext expansion. So a
+//! chunk spliced into another blob fails (blob id differs, and the header
+//! too unless the two are the same length), a chunk moved within a blob
+//! fails (k differs), a blob opened as another blob fails on its first
+//! chunk, and a truncated object fails on ANY chunk rather than only the
+//! last (n differs). The realm is already in the AAD underneath, via the
+//! sealer.
+//!
+//! The blob id is the blob's content key ([`crate::content_key`]), the
+//! identity its manifest entry and every reference to it carry. It is not
+//! stored with the chunks: both sides know it, the opener from the reference
+//! it is following.
+//!
+//! **v3 (remediation plan L7).** v2 bound `header ‖ k ‖ n`. Two blobs of one
+//! length and chunk size under one key have the same header, so a chunk of
+//! one, put at the same index of the other, opened there — and answered with
+//! the first blob's bytes. v3 adds the blob id. A v2 blob does not open under
+//! v3's binding, and is refused by its version before any key is consulted.
 
 use engram_crypto::{Dek, Sealer, Secret};
 use engram_observe::{counted, sometimes};
 
-/// Envelope overhead per chunk: version + nonce + GCM tag.
-const CHUNK_OVERHEAD: usize = 1 + 12 + 16;
+use crate::ContentKey;
 
-/// Header format v2: `version:u8 | chunk_size:u32 | total_len:u64 | n:u32`.
+/// Envelope overhead per chunk — taken from the crypto crate rather than
+/// restated. It was `1 + 12 + 16` here, a private copy of the v1 layout, and
+/// envelope v2 (which adds the algorithm and the key epoch) silently made every
+/// chunk-length computation wrong.
+const CHUNK_OVERHEAD: usize = engram_crypto::ENVELOPE_OVERHEAD;
+
+/// Header format v3: `version:u8 | chunk_size:u32 | total_len:u64 | n:u32`
+/// (v2's layout; the version says the binding carries the blob id).
 const HEADER_LEN: usize = 1 + 4 + 8 + 4;
-const VERSION_V2: u8 = 2;
+const VERSION_V3: u8 = 3;
 
 /// A sealed, chunked blob — header plus per-chunk envelopes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,16 +79,19 @@ impl std::error::Error for ChunkError {}
 
 fn header_bytes(chunk_size: u32, total_len: u64, n: u32) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
-    h[0] = VERSION_V2;
+    h[0] = VERSION_V3;
     h[1..5].copy_from_slice(&chunk_size.to_be_bytes());
     h[5..13].copy_from_slice(&total_len.to_be_bytes());
     h[13..17].copy_from_slice(&n.to_be_bytes());
     h
 }
 
-fn binding(header: &[u8; HEADER_LEN], k: u32, n: u32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(HEADER_LEN + 8);
+/// Chunk `k`'s binding: `header ‖ blob id ‖ k ‖ n`. Fixed widths, so no two
+/// distinct tuples encode alike.
+fn binding(header: &[u8; HEADER_LEN], blob: &ContentKey, k: u32, n: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(HEADER_LEN + 32 + 8);
     b.extend_from_slice(header);
+    b.extend_from_slice(blob);
     b.extend_from_slice(&k.to_be_bytes());
     b.extend_from_slice(&n.to_be_bytes());
     b
@@ -107,7 +130,7 @@ impl SealedBlob {
     /// STRUCTURE check, not an integrity check — a well-shaped tampered blob
     /// passes here and refuses at [`open_range`].
     pub fn decode(bytes: &[u8]) -> Result<SealedBlob, ChunkError> {
-        if bytes.len() < HEADER_LEN || bytes[0] != VERSION_V2 {
+        if bytes.len() < HEADER_LEN || bytes[0] != VERSION_V3 {
             return Err(ChunkError::Malformed(
                 "short or wrong-version header".into(),
             ));
@@ -125,13 +148,19 @@ impl SealedBlob {
                 "header says {n} chunks; {total_len} bytes at {chunk_size} needs {expect_n}"
             )));
         }
-        let mut chunks = Vec::with_capacity(n as usize);
+        // `n` is the header's claim. Every chunk is at least an envelope's
+        // overhead long, so the bytes behind the header bound how many
+        // there can be: a capacity taken from the claim alone was an
+        // allocation a 17-byte header chose (2^32 - 1 chunks, 100 GB),
+        // which aborted the process before the truncation below was found.
+        let room = (bytes.len() - HEADER_LEN) / CHUNK_OVERHEAD;
+        let mut chunks = Vec::with_capacity((n as usize).min(room));
         let mut at = HEADER_LEN;
         for k in 0..u64::from(n) {
             let plain_len = plain_chunk_len(total_len, chunk_size, k);
             let ct_len = plain_len as usize + CHUNK_OVERHEAD;
             let Some(chunk) = bytes.get(at..at + ct_len) else {
-                // The shape the v2 AAD also catches — but catching it here,
+                // The shape the AAD also catches — but catching it here,
                 // before any key, is what lets an UNKEYED scrubber count
                 // truncations.
                 return Err(ChunkError::Malformed(format!("truncated at chunk {k}")));
@@ -161,9 +190,11 @@ fn plain_chunk_len(total_len: u64, chunk_size: u64, k: u64) -> u64 {
     total_len.saturating_sub(start).min(chunk_size)
 }
 
-/// Seal `plain` into chunks of `chunk_size` under `sealer`.
+/// Seal `plain` into chunks of `chunk_size` under `sealer`, each bound to
+/// `blob` — the blob's content key — and to its place in it.
 pub fn seal_chunked(
     sealer: &mut Sealer,
+    blob: &ContentKey,
     plain: &Secret,
     chunk_size: u32,
 ) -> Result<SealedBlob, ChunkError> {
@@ -181,7 +212,7 @@ pub fn seal_chunked(
         let start = k as u64 * u64::from(chunk_size);
         let len = plain_chunk_len(total_len, u64::from(chunk_size), u64::from(k));
         let piece = Secret::new(bytes[start as usize..(start + len) as usize].to_vec());
-        chunks.push(sealer.seal_bound(&piece, &binding(&header, k, n)));
+        chunks.push(sealer.seal_bound(&piece, &binding(&header, blob, k, n)).into_vec());
         counted!("blob.chunks sealed");
     }
     Ok(SealedBlob { header, chunks })
@@ -196,13 +227,16 @@ pub struct OpenReport {
     pub chunks_total: u32,
 }
 
-/// Open `[start, end)` of the plaintext, decrypting ONLY the covering chunks.
+/// Open `[start, end)` of the plaintext of the blob `id` names, decrypting
+/// ONLY the covering chunks. `id` is the content key the caller's reference
+/// carries: a sealed blob that is not that blob refuses at its first chunk.
 ///
 /// Seeking to minute 40 of 90 decrypts the chunks under the range — the
 /// report carries the count so "at most ⌈range/C⌉ + 1" is asserted by tests
 /// rather than believed.
 pub fn open_range(
     dek: &Dek,
+    id: &ContentKey,
     blob: &SealedBlob,
     start: u64,
     end: u64,
@@ -220,7 +254,11 @@ pub fn open_range(
             "chunk count disagrees with header".into(),
         ));
     }
-    if start == end {
+    // An empty range of a blob with content asks for nothing, and opens
+    // nothing. The range from zero to zero of an EMPTY blob is all of it:
+    // its one chunk is opened like any other, or an empty blob would open
+    // under every reference, whatever its chunk held.
+    if start == end && total > 0 {
         return Ok((
             Vec::new(),
             OpenReport {
@@ -230,10 +268,10 @@ pub fn open_range(
         ));
     }
     let first = start / c;
-    let last = (end - 1) / c;
+    let last = end.saturating_sub(1) / c;
     let mut out = Vec::with_capacity((end - start) as usize);
     for k in first..=last {
-        let bind = binding(&blob.header, k as u32, n);
+        let bind = binding(&blob.header, id, k as u32, n);
         let piece =
             engram_crypto::open_bound(dek, &blob.chunks[k as usize], &bind).map_err(|_| {
                 sometimes!("blob.chunk refused", true);

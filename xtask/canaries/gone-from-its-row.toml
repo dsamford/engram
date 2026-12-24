@@ -1,0 +1,83 @@
+# A row whose node another's commit took keeps no gap for what is read late of
+# it, under a gate of GraphLayer's (ledger L-2705).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2705-a-pages-row-keeps-a-gap-for-a-node-gone"
+gate = "D3"
+what = "a node deleted after its row was ordered and paged leaves a null, or a node without its late properties, in a row that is still answered"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let by_another = if graph.validates_reads() { graph.not_its_own("node", id) } else { statement_reads_only() };
+    if !by_another {
+'''
+new = '''
+    let by_another = if graph.validates_reads() { graph.not_its_own("node", id) } else { statement_reads_only() };
+    if !by_another || id < u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_never_answers_a_gap_for_a_node_deleted_beside_it"
+fn = "a_page_beside_a_delete_answers_rows_a_graph_had"
+expect = "a row no graph had"
+
+[[canary]]
+name = "d3-l2705-a-row-reaches-its-breaker-without-its-node"
+gate = "D3"
+what = "a row whose node was deleted before its breaker goes on with the node as its seed bound it, and what the breaker reads of it null"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    counted!("interp.a row whose node went before its breaker was left out");
+                    stands = false;
+'''
+new = '''
+                    counted!("interp.a row whose node went before its breaker was left out");
+                    stands &= true;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stand_in_tests::a_breaker_that_carries_the_node_on_gives_the_absence_never_the_stand_in"
+expect = "a row reached the RETURN without its node"
+
+[[canary]]
+name = "d3-l2705-an-optional-matchs-node-is-left-to-the-breaker"
+gate = "D3"
+what = "a node an OPTIONAL MATCH bound is read as its row reaches the breaker, which leaves the row out where the node is gone, though such a row stays with null"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let Clause::Match { pattern, optional: false, .. } = first else {
+'''
+new = '''
+    let Clause::Match { pattern, .. } = first else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stand_in_tests::a_row_that_stands_without_the_node_stays_at_the_breaker"
+expect = "a row that stands without the node was left out"
+
+[[canary]]
+name = "d3-l2705-a-row-goes-with-the-node-its-statement-deleted"
+gate = "D3"
+what = "a statement that deletes its nodes and returns them answers no row for them"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    swallow_missing(graph.delete_node(id, *detach))?;
+                }
+'''
+new = '''
+                    swallow_missing(graph.delete_node(id, *detach))?;
+                }
+                rows.clear();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_never_answers_a_gap_for_a_node_deleted_beside_it"
+fn = "a_statement_may_return_a_node_it_deleted_itself"
+expect = "a row went with the node the statement deleted"

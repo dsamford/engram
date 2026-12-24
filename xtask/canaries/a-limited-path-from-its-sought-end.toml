@@ -1,0 +1,123 @@
+# The plants of a path under a LIMIT walked from the end its key names (ledger L-2729):
+# with any one of them the turned walk answers what the written one doesn't, or is taken
+# where it may not be.
+#
+# Every change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2729-a-turned-path-gives-its-rows-as-walked"
+gate = "D3"
+what = "a path walked from its other end is given out as it was walked"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            let mut as_written = |mut r: Row| {
+                restore_reversed_bindings(&mut r, path);
+                sink(r)
+            };
+'''
+new = '''
+            let mut as_written = |r: Row| sink(r);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_limited_path_is_walked_from_its_sought_end"
+fn = "every_path_into_a_node_is_given_in_the_written_order"
+expect = "the paths worked out by hand"
+
+[[canary]]
+name = "d3-l2729-a-turned-path-ends-on-any-label"
+gate = "D3"
+what = "the written start, where the turned walk arrives, is a node of any label"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    turned.var = path.var.clone();
+'''
+new = '''
+    turned.var = path.var.clone();
+    if let Some((_, start)) = turned.hops.last_mut() {
+        start.labels.clear();
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_limited_path_is_walked_from_its_sought_end"
+fn = "each_direction_and_length_gives_the_same_paths_turned"
+expect = "the start's label M"
+
+[[canary]]
+name = "d3-l2729-a-turned-path-under-an-order"
+gate = "D3"
+what = "a path under an ORDER BY is walked from its other end as one under a plain LIMIT"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if !plan.limit_bounded
+        || !graph.property_seek_enabled()
+'''
+new = '''
+    if !(plan.limit_bounded || plan.top_k_bounded)
+        || !graph.property_seek_enabled()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_limited_path_is_walked_from_its_sought_end"
+fn = "what_the_turn_is_not_for_is_walked_as_written"
+expect = "an order was turned"
+
+[[canary]]
+name = "d3-l2729-a-turned-path-forgets-an-existence-test"
+gate = "D3"
+what = "a path whose start an existence test finds is walked from its other end, and loses the few starts the test names"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        || !matches!(seed_plan, Seed::Label(_) | Seed::AllNodes)
+        || (path.var.is_none()'''
+new = '''
+        || matches!(seed_plan, Seed::Bound)
+        || (path.var.is_none()'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_limited_path_is_walked_from_its_sought_end"
+fn = "what_the_turn_is_not_for_is_walked_as_written"
+expect = "an existence test was turned"
+
+[[canary]]
+name = "d3-l2729-a-turned-path-reads-a-map-too-early"
+gate = "D3"
+what = "a relationship's map that reads the written start is asked before the start is known"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    read.iter().all(|v| row.contains_key(v))
+}
+
+/// A path under a plain LIMIT'''
+new = '''
+    read.iter().all(|v| row.contains_key(v) || !v.is_empty())
+}
+
+/// A path under a plain LIMIT'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_limited_path_is_walked_from_its_sought_end"
+fn = "what_the_turn_is_not_for_is_walked_as_written"
+expect = "a map that reads the start was turned"
+
+[[canary]]
+name = "d3-l2729-a-turned-path-under-truncation"
+gate = "D3"
+what = "a walk that keeps only a node's last relationships at each step is walked from its other end"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if graph.expand_truncation_enabled() || path_vars(path)'''
+new = '''
+    if path_vars(path)'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_limited_path_is_walked_from_its_sought_end"
+fn = "what_the_turn_is_not_for_is_walked_as_written"
+expect = "a truncated step: turned and as written answer apart"

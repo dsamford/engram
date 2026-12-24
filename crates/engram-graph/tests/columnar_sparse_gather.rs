@@ -172,7 +172,7 @@ fn gpop_interleaved_bare() -> (Graph, engram_store::Store) {
 /// started — the span is known from the member ids — and the gather answers
 /// directly; rows are byte-identical to the general path. Before the
 /// pre-check the walk visited `factor × |members|` rows per column on every
-/// call and THEN declined: the production ManagedRepo list walked ~2.3k rows
+/// call and THEN declined: the production Elm list walked ~2.3k rows
 /// of a 5M-id span per query to gather 143 records.
 #[test]
 fn population_scan_interleaved_bare_skips_the_walk_and_gathers() {
@@ -209,7 +209,7 @@ fn population_scan_interleaved_bare_skips_the_walk_and_gathers() {
 /// A PRESENCE read (`IS NOT NULL`) over the sparse population gathers too —
 /// it used to take the whole columnar stage to the general path, which
 /// materialised every member in full (6.75 GB per execution of the
-/// production NewsArticle enrichment count). Rows byte-identical to the
+/// production Basin enrichment count). Rows byte-identical to the
 /// general path, the presence gather fires, and no node is decoded in full.
 #[test]
 fn population_presence_read_over_a_sparse_label_gathers() {

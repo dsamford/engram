@@ -9,7 +9,7 @@
 //!    the count materialised 38k email records. `pattern_body` now reads both
 //!    spellings as one pattern.
 //! 2. `exists((g)-[:T…]->(:Country {iso3: $a}))` — a far end carrying an inline
-//!    property map — took 20.3 s over 44k GeopoliticalEvent (Neo4j 40 ms): the
+//!    property map — took 20.3 s over 44k Crag (Neo4j 40 ms): the
 //!    probe refused the map, the stage declined, and the general path ran the
 //!    pattern matcher per row. The map now resolves ONCE into the far-end ids
 //!    and each member probes its adjacency against that set.
@@ -63,7 +63,7 @@ const END_MAP: &str = "interp.columnar probe resolved its far-end map once";
 const COUNTRIES: [&str; 5] = ["USA", "ISR", "SRB", "HRV", "DEU"];
 
 /// 700 `:Doc` events (dense in id space, above the seek floor), 5
-/// `:Country` nodes, `OCCURS_IN` / `MENTIONS_COUNTRY` edges by residue, and
+/// `:Country` nodes, `PERCHES_ON` / `BLOOMS_IN_HATCHES_IN` edges by residue, and
 /// an `:Ask` child under every fourth even doc — the shapes of the two
 /// production statements in miniature.
 fn corpus() -> Graph {
@@ -100,10 +100,10 @@ fn corpus() -> Graph {
         // Country edges: every doc with i % 5 == k occurs in country k; every
         // doc with i % 9 == 0 also mentions USA (a second type into the set).
         let c = countries[(i % 5) as usize];
-        g.create_rel(d, "OCCURS_IN", c, &BTreeMap::new())
+        g.create_rel(d, "PERCHES_ON", c, &BTreeMap::new())
             .expect("rel");
         if i % 9 == 0 {
-            g.create_rel(d, "MENTIONS_COUNTRY", countries[0], &BTreeMap::new())
+            g.create_rel(d, "BLOOMS_IN_HATCHES_IN", countries[0], &BTreeMap::new())
                 .expect("rel");
         }
         if i % 8 == 0 {
@@ -188,12 +188,12 @@ fn bodies_that_are_not_one_plain_match_still_agree() {
 
 // ─── 2. a far end with an inline property map ────────────────────────────────
 
-const GEO_COUNT: &str = "MATCH (g:Doc) WHERE exists((g)-[:OCCURS_IN|MENTIONS_COUNTRY]->(:Country {iso3: $a})) RETURN count(g) AS n";
-const GEO_OR: &str = "MATCH (g:Doc) WHERE g.startAt IS NOT NULL AND ($a IN coalesce(g.affected, []) OR g.region = $a OR exists((g)-[:OCCURS_IN|MENTIONS_COUNTRY]->(:Country {iso3: $a}))) AND ($b IN coalesce(g.affected, []) OR g.region = $b OR exists((g)-[:OCCURS_IN|MENTIONS_COUNTRY]->(:Country {iso3: $b}))) RETURN count(g) AS n";
-const GEO_STAGE: &str = "MATCH (g:Doc) WHERE g.startAt IS NOT NULL AND exists((g)-[:OCCURS_IN]->(:Country {iso3: $a})) WITH g, g.n AS n WHERE n >= 10 WITH collect({n: n, s: g.startAt}) AS events WITH [e IN events WHERE e.n < 400 | e.n] AS small, [e IN events | e.n] AS all RETURN size(small) AS a, size(all) AS b";
+const GEO_COUNT: &str = "MATCH (g:Doc) WHERE exists((g)-[:PERCHES_ON|BLOOMS_IN_HATCHES_IN]->(:Country {iso3: $a})) RETURN count(g) AS n";
+const GEO_OR: &str = "MATCH (g:Doc) WHERE g.startAt IS NOT NULL AND ($a IN coalesce(g.affected, []) OR g.region = $a OR exists((g)-[:PERCHES_ON|BLOOMS_IN_HATCHES_IN]->(:Country {iso3: $a}))) AND ($b IN coalesce(g.affected, []) OR g.region = $b OR exists((g)-[:PERCHES_ON|BLOOMS_IN_HATCHES_IN]->(:Country {iso3: $b}))) RETURN count(g) AS n";
+const GEO_STAGE: &str = "MATCH (g:Doc) WHERE g.startAt IS NOT NULL AND exists((g)-[:PERCHES_ON]->(:Country {iso3: $a})) WITH g, g.n AS n WHERE n >= 10 WITH collect({n: n, s: g.startAt}) AS events WITH [e IN events WHERE e.n < 400 | e.n] AS small, [e IN events | e.n] AS all RETURN size(small) AS a, size(all) AS b";
 const GEO_LITERAL: &str =
-    "MATCH (g:Doc) WHERE exists((g)-[:OCCURS_IN]->(:Country {iso3: 'SRB'})) RETURN count(g) AS n";
-const GEO_TWO_KEYS: &str = "MATCH (g:Doc) WHERE exists((g)-[:OCCURS_IN]->(:Country {iso3: $a, missing: 1})) RETURN count(g) AS n";
+    "MATCH (g:Doc) WHERE exists((g)-[:PERCHES_ON]->(:Country {iso3: 'SRB'})) RETURN count(g) AS n";
+const GEO_TWO_KEYS: &str = "MATCH (g:Doc) WHERE exists((g)-[:PERCHES_ON]->(:Country {iso3: $a, missing: 1})) RETURN count(g) AS n";
 
 #[test]
 fn a_far_end_map_resolves_once_and_the_probe_answers_from_adjacency() {
@@ -220,9 +220,9 @@ fn a_far_end_map_resolves_once_and_the_probe_answers_from_adjacency() {
 fn maps_the_probe_cannot_resolve_once_decline_and_agree() {
     let g = corpus();
     for src in [
-        "MATCH (g:Doc) WHERE exists((g)-[:OCCURS_IN]->(:Country {iso3: g.region})) RETURN count(g) AS n",
-        "MATCH (g:Doc) WHERE exists((g)-[:OCCURS_IN]->({iso3: $a})) RETURN count(g) AS n",
-        "MATCH (g:Doc) WHERE exists((g)-[:OCCURS_IN]->(:Country {iso3: $a, name: g.kind})) RETURN count(g) AS n",
+        "MATCH (g:Doc) WHERE exists((g)-[:PERCHES_ON]->(:Country {iso3: g.region})) RETURN count(g) AS n",
+        "MATCH (g:Doc) WHERE exists((g)-[:PERCHES_ON]->({iso3: $a})) RETURN count(g) AS n",
+        "MATCH (g:Doc) WHERE exists((g)-[:PERCHES_ON]->(:Country {iso3: $a, name: g.kind})) RETURN count(g) AS n",
     ] {
         let (on, off) = both(&g, src);
         assert_eq!(on, off, "columnar vs general disagree on `{src}`");
@@ -281,8 +281,8 @@ fn a_declared_key_on_a_wide_far_end_seeks_its_candidates() {
 #[test]
 fn the_probe_tests_membership_of_the_neighbour_in_the_resolved_set() {
     let g = corpus();
-    let none = "MATCH (g:Doc) WHERE exists((g)-[:OCCURS_IN]->(:Country {iso3: 'XXX'})) RETURN count(g) AS n";
-    let mentions = "MATCH (g:Doc) WHERE exists((g)-[:MENTIONS_COUNTRY]->(:Country {iso3: $a})) RETURN count(g) AS n";
+    let none = "MATCH (g:Doc) WHERE exists((g)-[:PERCHES_ON]->(:Country {iso3: 'XXX'})) RETURN count(g) AS n";
+    let mentions = "MATCH (g:Doc) WHERE exists((g)-[:BLOOMS_IN_HATCHES_IN]->(:Country {iso3: $a})) RETURN count(g) AS n";
     let (on, off) = both(&g, none);
     assert_eq!(on, off);
     assert_eq!(on, vec![vec![Value::Int(0)]]);

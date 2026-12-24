@@ -1,0 +1,55 @@
+# A statement's kept values handed over at a merge move their charge, not
+# the statement's sum, under a gate of GraphLayer's (ledger L-2622).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-handover-counts-twice"
+gate = "D3"
+what = "a merge charges the later part's values anew and lets its charge go after, so for that moment they count twice and a statement that fits is refused at its merge"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        if same {
+            self.charge.bytes = self.charge.bytes.saturating_add(std::mem::take(&mut other.charge.bytes));
+            self.bytes = self.bytes.saturating_add(other.bytes);
+            self.since = self.since.saturating_add(untold);
+        } else if self.charge.meter.is_none() && other.charge.meter.is_some() {
+'''
+new = '''
+        if same {
+            let _ = untold;
+            return self.add_now(other.bytes);
+        } else if self.charge.meter.is_none() && other.charge.meter.is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_handover_moves_a_charge_and_not_the_sum"
+expect = "raised the sum on its way"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::two_partials_of_four_tenths_of_a_share_are_answered"
+expect = "were refused at their merge"
+
+[[canary]]
+name = "d3-a-handover-leaves-a-step-untold"
+gate = "D3"
+what = "a handover adds what the other part had not told to what this one has not, and tells nothing, so at a last merge more than a step of kept values stays untold for good"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        // What is untold since past a step is told now.
+        if self.since >= CHARGE_STEP_BYTES { self.tell() } else { Ok(()) }
+'''
+new = '''
+        // What is untold since past a step is told now.
+        Ok(())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stmt_memory::tests::a_handover_tells_what_is_untold_past_a_step"
+expect = "past a step untold"

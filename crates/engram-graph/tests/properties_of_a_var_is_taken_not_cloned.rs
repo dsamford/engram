@@ -58,12 +58,12 @@ fn repo(i: i64) -> BTreeMap<String, Value> {
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     for i in 0..60i64 {
-        g.create_node(&["UserDataNode".into()], &repo(i))
+        g.create_node(&["Alder".into()], &repo(i))
             .expect("repo");
     }
     let mut other = repo(999);
     other.insert("userId".to_string(), Value::Str("user-2".into()));
-    g.create_node(&["UserDataNode".into()], &other)
+    g.create_node(&["Alder".into()], &other)
         .expect("other");
     g
 }
@@ -93,13 +93,13 @@ fn a_the_listing_takes_each_records_map_out_of_its_row() {
     let g = corpus();
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'repository'}) RETURN properties(n) AS n ORDER BY n.createdAt DESC, n.nodeId",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'repository'}) RETURN properties(n) AS n ORDER BY n.createdAt DESC, n.nodeId",
     );
     assert_eq!(got, expected());
     assert_eq!(count_of(&c, TAKEN), 60, "{c:?}");
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'repository'}) WITH n ORDER BY n.createdAt DESC, n.nodeId RETURN properties(n) AS props",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'repository'}) WITH n ORDER BY n.createdAt DESC, n.nodeId RETURN properties(n) AS props",
     );
     assert_eq!(got, expected());
     assert_eq!(count_of(&c, TAKEN), 60, "{c:?}");
@@ -123,7 +123,7 @@ fn b_another_read_of_the_variable_keeps_the_clone_and_the_rows() {
         .collect();
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'repository'}) RETURN properties(n) AS props, n.nodeId AS id ORDER BY n.createdAt DESC, n.nodeId",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'repository'}) RETURN properties(n) AS props, n.nodeId AS id ORDER BY n.createdAt DESC, n.nodeId",
     );
     assert_eq!(got, want);
     assert_eq!(count_of(&c, TAKEN), 0, "{c:?}");
@@ -132,13 +132,13 @@ fn b_another_read_of_the_variable_keeps_the_clone_and_the_rows() {
     // item's alias (`props`) does not shadow the variable.
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'repository'}) RETURN properties(n) AS props ORDER BY n.createdAt DESC, n.nodeId",
+        "MATCH (n:Alder {userId: $userId, nodeType: 'repository'}) RETURN properties(n) AS props ORDER BY n.createdAt DESC, n.nodeId",
     );
     assert_eq!(got, expected());
     assert_eq!(count_of(&c, TAKEN), 60, "{c:?}");
     let (got, c) = traced(
         &g,
-        "OPTIONAL MATCH (n:UserDataNode {userId: 'nobody', nodeType: 'repository'}) RETURN properties(n) AS n",
+        "OPTIONAL MATCH (n:Alder {userId: 'nobody', nodeType: 'repository'}) RETURN properties(n) AS n",
     );
     assert_eq!(got, vec![vec![Value::Null]]);
     assert_eq!(count_of(&c, TAKEN), 0, "{c:?}");
@@ -146,8 +146,8 @@ fn b_another_read_of_the_variable_keeps_the_clone_and_the_rows() {
     // walk reports: the comprehension must still see the node.
     let (got, c) = traced(
         &g,
-        "MATCH (n:UserDataNode {userId: $userId, nodeType: 'repository'}) \
-         RETURN properties(n) AS n, [(n)-[:OWNED_BY]->(o) | o.userId] AS owners, COUNT { (n)-[:OWNED_BY]->() } AS k \
+        "MATCH (n:Alder {userId: $userId, nodeType: 'repository'}) \
+         RETURN properties(n) AS n, [(n)-[:BLOOMS_IN_FLOWS_INTO]->(o) | o.userId] AS owners, COUNT { (n)-[:BLOOMS_IN_FLOWS_INTO]->() } AS k \
          ORDER BY n.createdAt DESC, n.nodeId",
     );
     assert_eq!(got.len(), 60);

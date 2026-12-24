@@ -1,0 +1,169 @@
+# Gate G11, platform parity: every check the documentation claims holds on
+# every supported platform, or that platform refuses the configuration by
+# name. Here, the CPUs the server sizes itself to (ledger L-1725): the
+# documentation says the count is the CPUs the process may use, its
+# affinity mask and its container's CPU quota. The standard library's count
+# reads both on Linux and neither on Windows, so the server reads them on
+# Windows itself (crates/engram-server/src/process_cpus_windows.rs): its
+# affinity mask, and its job object's CPU rate cap, the cgroup quota's
+# counterpart.
+#
+# The first five entries have Windows count what the standard library
+# counts, read no job's cap, size the hand-off spin's limit by the machine
+# again, size the maintenance pool by it, and keep the hand-off spin on a
+# process confined to one CPU: a child started under `start /affinity 3` or
+# `start /affinity 1`, and children in job objects that cap their CPUs, must
+# then each be seen sized to the machine. They are bound to Windows, where
+# the standard library's count ignores the mask, so a revert to it changes
+# nothing a test can see on Linux.
+#
+# The last two hold the CPU reader to the unsafe fence: `cargo xtask
+# unsafe-fence` must refuse a foreign block of its own in it, and its waiver
+# in the crate root under another platform's `cfg`. Those are read as text,
+# so they are killed on any host.
+
+[[canary]]
+name = "g11-windows-counts-the-machines-cpus"
+gate = "G11"
+platform = "windows"
+what = "the server counts the CPUs the standard library counts on Windows, the processors of its group whatever confines it, so a server under an affinity mask or a job's CPU cap runs an engine worker and a query thread for every CPU on the machine"
+file = "crates/engram-server/src/process_cpus.rs"
+old = '''
+    confined(counted(), affinity_cpus(), job_cpu_rate().zip(processors()))
+'''
+new = '''
+    let _ = confined(counted(), affinity_cpus(), job_cpu_rate().zip(processors()));
+    counted()
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_process_confined_to_fewer_cpus_sizes_itself_to_them"
+fn = "under_an_affinity_mask_the_workers_and_the_query_width_are_the_masks_cpus"
+expect = "sizes its cpus by those two"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "process_cpus_windows::tests::a_job_objects_cpu_limits_confine_the_process_in_it"
+expect = "should have counted"
+
+[[canary]]
+name = "g11-a-jobs-cpu-cap-is-not-read"
+gate = "G11"
+platform = "windows"
+what = "the server reads its affinity mask on Windows but not its job object's CPU rate cap, so a server a container runtime caps at two CPUs runs an engine worker and a query thread for every CPU on the machine"
+file = "crates/engram-server/src/process_cpus.rs"
+old = '''
+    confined(counted(), affinity_cpus(), job_cpu_rate().zip(processors()))
+'''
+new = '''
+    confined(counted(), affinity_cpus(), job_cpu_rate().zip(processors()).filter(|_| false))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "process_cpus_windows::tests::a_job_objects_cpu_limits_confine_the_process_in_it"
+expect = "HardCap"
+
+[[canary]]
+name = "g11-the-hand-off-spin-is-sized-by-the-machine"
+gate = "G11"
+platform = "windows"
+what = "the limit on threads spinning for a hand-off is half the machine's CPUs again, not half the process's, so a server confined to two CPUs lets sixteen threads of a 32-CPU machine spin at once"
+file = "crates/engram-server/src/control.rs"
+old = '''
+            spin_limit: (crate::available_cpus() / 2).max(1),
+'''
+new = '''
+            spin_limit: (std::thread::available_parallelism().map_or(1, usize::from) / 2).max(1),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_process_confined_to_fewer_cpus_sizes_itself_to_them"
+fn = "under_an_affinity_mask_the_workers_and_the_query_width_are_the_masks_cpus"
+expect = "sizes its spin limit by those two"
+
+[[canary]]
+name = "g11-the-maintenance-pool-is-sized-by-the-machine"
+gate = "G11"
+platform = "windows"
+what = "the maintenance pool is a quarter of the machine's CPUs again, not of the process's, so a server confined to two CPUs of a 32-CPU machine starts four maintenance threads beside its two engine workers"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    (available_cpus() / 4).clamp(2, 4)
+'''
+new = '''
+    (std::thread::available_parallelism().map_or(1, usize::from) / 4).clamp(2, 4)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_process_confined_to_fewer_cpus_sizes_itself_to_them"
+fn = "under_an_affinity_mask_the_workers_and_the_query_width_are_the_masks_cpus"
+expect = "sizes its maintenance pool threads by those two"
+
+[[canary]]
+name = "g11-the-hand-off-spin-stays-on-on-one-cpu"
+gate = "G11"
+platform = "windows"
+what = "the hand-off spin's one-core rule counts the machine's CPUs, not the process's, so a server confined to one CPU spins for a reply the thread it waits for cannot run to give"
+file = "crates/engram-server/src/control.rs"
+old = '''
+        let cores = crate::available_cpus();
+'''
+new = '''
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_process_confined_to_fewer_cpus_sizes_itself_to_them"
+fn = "on_one_cpu_the_hand_off_spin_is_off_whatever_was_asked"
+expect = "sizes its hand-off spin by that one"
+
+[[canary]]
+name = "g11-a-foreign-block-in-the-windows-cpu-reader"
+gate = "G11"
+what = "the Windows CPU reader declares a foreign function of its own instead of calling windows-sys's"
+file = "crates/engram-server/src/process_cpus_windows.rs"
+old = '''
+use windows_sys::Win32::System::Threading::{
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessAffinityMask,
+};
+'''
+new = '''
+use windows_sys::Win32::System::Threading::{
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessAffinityMask,
+};
+
+unsafe extern "system" {
+    fn GetCurrentProcessorNumber() -> u32;
+}
+'''
+
+[[canary.must_fail]]
+xtask = "unsafe-fence"
+expect = "a foreign interface is declared only under"
+
+[[canary]]
+name = "g11-the-windows-cpu-reader-waived-on-macos"
+gate = "G11"
+what = "the server's root waives the lint for the Windows CPU reader under `cfg(target_os = \"macos\")`, where it is not compiled, so the waiver is not the one the fence expects"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod process_cpus_windows;
+'''
+new = '''
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod process_cpus_windows;
+'''
+
+[[canary.must_fail]]
+xtask = "unsafe-fence"
+expect = "the `unsafe_code` lint is waived other than by the server's waivers"

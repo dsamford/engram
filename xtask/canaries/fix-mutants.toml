@@ -1,0 +1,688 @@
+# Fixes of the engine, each undone by the change its unit saw its test fail
+# under, so a later edit that loses the fix, or moves the code it guards out
+# from under its test, fails here. The ledger row each entry names holds the
+# defect and the fix.
+#
+# A fix of a wrong answer is the graph layer's own gate, D3: those entries
+# are named by `GraphLayer`'s gate that a lane, a rewrite, a kept set or a
+# cached column answers as the statement's own clauses do
+# (crates/engram-graph/src/lib.rs). A fix of what a statement or the block
+# cache costs, or of a statement refused where it would answer, is G4's.
+#
+# Each change builds without a warning, as the runner builds: where undoing
+# a fix as plainly as possible would leave a binding unused, the change
+# keeps it read.
+
+[[canary]]
+name = "d3-a-pruned-keys-log-leaves-the-end-set-kept"
+gate = "D3"
+what = "an EXISTS end set whose key's change log no longer reaches its mark is kept, judged by what the log still holds, so a change the pruning took with it is never seen and the set answers rows it no longer reaches (ledger L-2418)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if !log.covers(mark) {
+            return KeySince::Lapsed(born);
+        }
+'''
+new = '''
+        if false && !log.covers(mark) {
+            return KeySince::Lapsed(born);
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_exists_end_set_is_kept_past_commits_that_touch_none_of_what_it_reads"
+fn = "an_end_set_whose_keys_log_was_pruned_past_its_mark_is_walked_again"
+
+[[canary]]
+name = "d3-a-start-map-is-judged-by-the-names-it-reads-outside-subqueries"
+gate = "D3"
+what = "whether a start map's conjunct reads only the scan variable is judged by the walker that misses a name read only inside a subquery, so a COUNT over the earlier row is cached once and replayed for every row (ledger L-2433, U13)"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    expr_mentions(c, &mut out).is_some() && out.iter().all(|v| v == var)
+'''
+new = '''
+    free_vars(c, &mut Vec::new(), &mut out);
+    out.iter().all(|v| v == var)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_name_read_only_inside_a_subquery_survives_every_rewrite"
+fn = "a_start_map_counting_over_the_earlier_row_is_judged_for_each_row"
+
+[[canary]]
+name = "d3-a-fold-lands-past-a-fold-that-overtook-it"
+gate = "D3"
+what = "a fold of a cached property column merges its read wherever its notes are still pending, whatever fold landed since its take, so a read older than a commit is merged into the column the other fold brought up to date (ledger L-2409)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    if e.kept == kept && e.folds == folds && e.pending.starts_with(taken) {
+'''
+new = '''
+    if e.kept == kept && e.pending.starts_with(taken) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "fold_race_tests::a_fold_another_fold_overtook_drops_what_it_read"
+
+[[canary]]
+name = "d3-a-member-after-an-unwind-is-counted-as-rows"
+gate = "D3"
+what = "the columnar stage takes a scanned node for one row after an UNWIND too, so count(DISTINCT n) counts a member once for each element of its list (ledger L-2412)"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        let one_row_a_member = !chain.iter().any(|s| matches!(s, ChainStep::Unwind { .. }));
+'''
+new = '''
+        let one_row_a_member = true;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_count_of_distinct_members_after_an_unwind_counts_each_once"
+fn = "a_count_of_distinct_members_after_an_unwind_counts_each_once"
+
+[[canary]]
+name = "d3-a-nested-member-count-after-an-unwind-is-counted-as-rows"
+gate = "D3"
+what = "an aggregate nested in a breaker item takes a scanned node for one row after an UNWIND, so a nested count(DISTINCT n) counts a member once for each element of its list (ledger L-2412)"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                let inner = members_counted(&inner);
+'''
+new = '''
+                let inner = star_distinct_counts(&inner, &var, true);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_count_of_distinct_members_after_an_unwind_counts_each_once"
+fn = "a_count_of_distinct_members_after_an_unwind_counts_each_once"
+
+[[canary]]
+name = "d3-a-member-count-advances-on-every-row"
+gate = "D3"
+what = "the stage's member count advances on every row, not on each new member, so count(DISTINCT n) after an UNWIND counts rows (ledger L-2414)"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if *last != Some(member) {
+            *last = Some(member);
+            *n += 1;
+        }
+'''
+new = '''
+        *last = Some(member);
+        *n += 1;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_count_of_distinct_members_after_an_unwind_stays_in_the_stage"
+fn = "a_member_count_after_an_unwind_counts_each_member_once_on_one_thread"
+
+[[canary]]
+name = "d3-a-merge-of-member-counts-drops-the-later-share"
+gate = "D3"
+what = "merging two workers' member counts keeps the earlier share's count and drops the later's, so a member count split across the executor's workers answers short (ledger L-2414)"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                *n = sum;
+                *last = later_last.or(*last);
+'''
+new = '''
+                let _ = sum;
+                *last = later_last.or(*last);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_count_of_distinct_members_after_an_unwind_stays_in_the_stage"
+fn = "b_a_member_count_after_an_unwind_counts_each_member_once_on_the_workers"
+
+[[canary]]
+name = "d3-a-share-of-the-population-starts-one-member-early"
+gate = "D3"
+what = "each worker's share of the stage's population after the first starts one member early, cutting a member's rows across two shares, so the member is counted twice (ledger L-2414)"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+    let shares: Vec<&[u64]> = population.chunks(per).collect();
+'''
+new = '''
+    let shares: Vec<&[u64]> = (0..population.len().div_ceil(per))
+        .map(|k| &population[(k * per).saturating_sub(usize::from(k > 0))..population.len().min((k + 1) * per)])
+        .collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_count_of_distinct_members_after_an_unwind_stays_in_the_stage"
+fn = "b_a_member_count_after_an_unwind_counts_each_member_once_on_the_workers"
+
+[[canary]]
+name = "g4-a-touched-end-set-is-walked-again-before-the-rows-pay-for-it"
+gate = "G4"
+what = "an EXISTS end set a commit touched is walked again at every ask, not once the rows asked have paid for a walk, so a writer touching its body every few rows has the statement walk it for each (ledger L-2418)"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                        paid: *credit >= *cost,
+'''
+new = '''
+                        paid: *credit >= *cost || true,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_exists_end_set_is_kept_past_commits_that_touch_none_of_what_it_reads"
+fn = "a_writer_touching_the_body_every_few_rows_never_stops_it_answering_from_its_set"
+expect = "walks of at least"
+
+[[canary]]
+name = "g4-a-restart-reads-the-cadence-from-a-folds-output-alone"
+gate = "G4"
+what = "a restart counts the compaction cadence floor from a fold's output alone, so one more than the interval after the last fold compacts at its first tick though a young merge has just run (ledger L-2420)"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        .filter(|e| e.file_name().to_str().is_some_and(engram_store::is_compaction_output_name))
+'''
+new = '''
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("seg-") && n.ends_with("-full.seg")))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "compaction_cadence"
+fn = "a_restart_counts_the_cadence_from_a_young_merge_as_from_a_fold"
+
+[[canary]]
+name = "g4-a-spills-segment-is-taken-for-a-compactions-output"
+gate = "G4"
+what = "every segment counts as a compaction's output, a spill's too, so a fresh spill holds the cadence floor off at a restart and a store due a compaction is not compacted (ledger L-2420)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        && (name.ends_with("-full.seg") || name.contains(YOUNG_SEGMENT_INFIX))
+'''
+new = '''
+        && (true || name.contains(YOUNG_SEGMENT_INFIX))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "compaction_cadence"
+fn = "a_restart_counts_the_cadence_from_a_young_merge_as_from_a_fold"
+
+[[canary]]
+name = "g4-a-bind-takes-the-cached-column-for-its-own"
+gate = "G4"
+what = "a bind from a view of a cached column moves its value out, which takes a whole, uncharged copy of the column for the walk, so the walk no longer holds the cache's column (ledger L-2407, unit A)"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                let v = col[*lo + at].1.clone();
+'''
+new = '''
+                let v = std::mem::replace(&mut std::sync::Arc::make_mut(col)[*lo + at].1, Value::Null);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "walk_view_tests::a_fold_while_a_statement_holds_its_view_copies_with_the_lock_let_go"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "walk_view_tests::a_gathered_column_is_kept_as_the_walks_own_arc"
+
+[[canary]]
+name = "g4-a-view-of-a-cached-column-is-charged-its-entries"
+gate = "G4"
+what = "a walk's view of a cached column is charged its entries, as a copy was, so a statement whose share is narrower than the cached column is refused where it would answer (ledger L-2407, unit A)"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            WalkColumn::Owned(v) => column_bytes(v),
+            WalkColumn::Shared { .. } => 0,
+'''
+new = '''
+            WalkColumn::Owned(v) => column_bytes(v),
+            WalkColumn::Shared { col, lo, hi } => column_bytes(&col[*lo..*hi]),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walk_binds_a_view_of_a_cached_column_and_is_not_charged_for_it"
+fn = "one_label_read_whole_through_the_cache_binds_views_and_holds_none_of_the_column"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walk_binds_a_view_of_a_cached_column_and_is_not_charged_for_it"
+fn = "a_share_narrower_than_the_cached_texts_answers"
+
+[[canary]]
+name = "g4-a-held-columns-fold-copies-under-the-caches-lock"
+gate = "G4"
+what = "a fold of a column a statement holds copies it under the cache's lock, letting the lock go only after, so every read of the cache waits for the copy (ledger L-2407, unit A)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                drop(guard);
+                let (folded, heap) = self.fold_a_held_column(&col, got, aligned, &known, why == CopyWhy::Held);
+'''
+new = '''
+                let (folded, heap) = self.fold_a_held_column(&col, got, aligned, &known, why == CopyWhy::Held);
+                drop(guard);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "walk_view_tests::a_fold_while_a_statement_holds_its_view_copies_with_the_lock_let_go"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "walk_view_tests::two_reads_folding_one_held_column_at_once_copy_it_twice_and_one_lands"
+
+[[canary]]
+name = "g4-every-fold-copies-its-column"
+gate = "G4"
+what = "every fold copies its column with the cache's lock let go, a column nothing else holds too, where it would write it where it lies (ledger L-2407, unit A; ledger L-2626)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    if column_held(col) {
+        return Err(CopyWhy::Held);
+'''
+new = '''
+    if true || column_held(col) {
+        return Err(CopyWhy::Held);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "walk_view_tests::a_fold_of_a_column_nothing_holds_is_written_where_it_lies"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "road_tests::a_fold_of_nodes_the_column_holds_is_written_where_it_lies"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "a_fold_keeps_the_aligned_copy_in_step::a_held_copy_stays_whole_and_the_next_read_is_served_it_patched"
+
+[[canary]]
+name = "g4-a-held-fold-copies-an-aligned-copy-only-the-cache-holds"
+gate = "G4"
+what = "a fold of a held column copies its aligned copy whole even where only the cache holds that copy, where it would patch it in place (ledger L-2407, unit A)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let aligned_held = e.aligned.as_ref().is_some_and(|(_, a)| std::sync::Arc::strong_count(a) > 1);
+'''
+new = '''
+            let aligned_held = e.aligned.as_ref().is_some_and(|(_, a)| std::sync::Arc::strong_count(a) > 0);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "walk_view_tests::an_aligned_copy_only_the_cache_holds_is_patched_where_it_lies"
+
+[[canary]]
+name = "g4-a-cut-counts-its-fall-shard-by-shard"
+gate = "G4"
+what = "a cut of the block cache counts what it evicted shard by shard as it reaches each, so what a read evicted in a shard not yet reached is counted by no one and the reclaim step takes it again from the structures it lets go of (ledger L-2423)"
+file = "crates/engram-store/src/paged.rs"
+old = '''
+        let before = self.resident_bytes();
+        let was = self.target.swap(target, Ordering::AcqRel);
+'''
+new = '''
+        let was = self.target.swap(target, Ordering::AcqRel);
+'''
+
+[[canary.edit]]
+file = "crates/engram-store/src/paged.rs"
+old = '''
+        let (mut held, mut after) = (0usize, 0usize);
+        let mut own = OwnEvictions::default();
+        for shard in &self.shards {
+            let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let had = shard.small_bytes + shard.main_bytes;
+'''
+new = '''
+        let (mut held, mut after, mut before) = (0usize, 0usize, 0usize);
+        let mut own = OwnEvictions::default();
+        for shard in &self.shards {
+            let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let had = shard.small_bytes + shard.main_bytes;
+            before += had;
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "paged::cache_tests::a_cut_counts_what_a_read_in_a_shard_not_yet_reached_evicted"
+expect = "the cut counted a part of the cache's fall"
+
+[[canary]]
+name = "g4-a-cut-holds-no-cut-lock"
+gate = "G4"
+what = "a cut of the block cache holds no cut lock across its window, so a reclaim step's cut and a build's overlap and each counts the other's evictions as its own (ledger L-2423)"
+file = "crates/engram-store/src/paged.rs"
+old = '''
+        let _cut = self.cut.lock().unwrap_or_else(|e| e.into_inner());
+        self.store_target_cut_held(bytes.clamp(self.floor_bytes(), self.budget_bytes()))
+'''
+new = '''
+        drop(self.cut.lock().unwrap_or_else(|e| e.into_inner()));
+        self.store_target_cut_held(bytes.clamp(self.floor_bytes(), self.budget_bytes()))
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "paged::cache_tests::a_cut_asked_inside_another_waits_for_it_and_the_two_sum_to_the_fall"
+
+[[canary]]
+name = "g4-a-target-left-where-it-was-says-it-evicted"
+gate = "G4"
+what = "a call that leaves the block cache's target where it was says it evicted what a read's churn evicted meanwhile, so a step asking a cache already at its floor counts the churn as a cut's (ledger L-2423)"
+file = "crates/engram-store/src/paged.rs"
+old = '''
+        if target >= was {
+'''
+new = '''
+        if target > was {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "paged::cache_tests::a_target_left_where_it_was_says_nothing_evicted"
+expect = "lowered nothing said it evicted"
+
+[[canary]]
+name = "g4-what-a-cut-says-held-is-not-bounded-by-its-fall"
+gate = "G4"
+what = "a cut says held what its own evictions held, not bounded by the cache's fall, so its line says more held than fell (ledger L-2423)"
+file = "crates/engram-store/src/paged.rs"
+old = '''
+        let evicted = Evicted { bytes: fell, held: held.min(fell) };
+'''
+new = '''
+        let evicted = Evicted { bytes: fell, held };
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "paged::cache_tests::what_a_cut_says_held_is_never_more_than_its_fall"
+expect = "the cut said more held than fell"
+
+[[canary]]
+name = "g4-a-let-gos-sums-are-added-after-its-lists-guard"
+gate = "G4"
+what = "a declared index's let-go adds its pending bytes and count once the list's guard is let go, so an index built again in that instant stays counted as pending until a restart (ledger L-2436)"
+file = "crates/engram-graph/src/reclaim.rs"
+old = '''
+        let mut slots = self.lock();
+        let was = slots.insert(slot, LetGo { seeks: 0, bytes });
+'''
+new = '''
+        let was = self.lock().insert(slot, LetGo { seeks: 0, bytes });
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "reclaim::let_go_list_tests::a_rebuild_between_a_let_gos_entry_and_its_sums_waits_for_the_sums"
+expect = "is still counted as pending"
+
+[[canary]]
+name = "g4-the-stage-never-counts-a-scanned-node-as-one-row"
+gate = "G4"
+what = "the columnar stage never takes a scanned node for one row, so count(DISTINCT n) with no UNWIND is counted member by member where it is a count of rows (fix 86; ledger L-2412)"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        let one_row_a_member = !chain.iter().any(|s| matches!(s, ChainStep::Unwind { .. }));
+'''
+new = '''
+        let one_row_a_member = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_count_of_distinct_members_after_an_unwind_counts_each_once"
+fn = "b_with_no_unwind_the_members_are_still_counted_as_rows"
+
+[[canary]]
+name = "g4-a-split-seed-scans-full-sink-is-drained-as-success"
+gate = "G4"
+what = "the drain of a split seed scan turns a full sink into success, so every window past the one that filled a LIMIT past a WHERE is read, tested and dropped, to the last seed (ledger L-2400)"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                Err(RunError::Saturated) => return Ok(None),
+'''
+new = '''
+                Err(RunError::Saturated) => return Ok(Some((produced, buffered))),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_seed_scan_splits_across_morsels"
+fn = "a_limit_past_a_filter_stops_the_split_scan_at_its_window"
+
+[[canary]]
+name = "g4-a-set-of-the-value-held-is-written"
+gate = "G4"
+what = "a SET of the value a property already holds re-encodes and puts its entity's whole record, its index rows and its change, so a statement that sets the values its entities hold already rewrites every record it names (ledger L-2397)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if enc == old && !self.constraint_of_names(is_node, id, &rec, &[key])? {
+'''
+new = '''
+        if false && enc == old && !self.constraint_of_names(is_node, id, &rec, &[key])? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_set_that_leaves_its_entity_as_it_was_writes_nothing"
+fn = "a_value_already_held_is_counted_and_not_written"
+
+[[canary]]
+name = "g4-a-merge-between-bound-nodes-probes-from-its-start"
+gate = "G4"
+what = "a MERGE between two bound nodes always probes the relationship from its start, so a new node's MERGE into a hub reads the hub's whole row and repairs its stale table on the statement's thread (ledger L-2385)"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            (Some(near), Some(far), _) if far < near => {
+'''
+new = '''
+            (Some(near), Some(far), _) if false && far < near => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_merge_between_bound_nodes_probes_the_smaller_end"
+fn = "the_production_shape_is_probed_from_the_new_node_and_answers_as_from_the_hub"
+
+[[canary]]
+name = "d3-a-fold-keeps-the-earlier-of-two-notes-of-one-stamp"
+gate = "D3"
+what = "a fold of a cached column keeps, of two notes of one node at one stamp, the earlier in its list, not the later its list kept before notes carried their stamps (ledger L-2545)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                if n.ts >= held.get().ts {
+'''
+new = '''
+                if n.ts > held.get().ts {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "newest_note_tests::of_two_notes_of_one_stamp_the_later_in_the_list_is_kept"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_answers_a_commits_last_write_to_a_member_it_also_relabels"
+fn = "a_column_takes_a_joining_members_value_from_its_commit_not_from_its_record"
+
+[[canary]]
+name = "d3-a-fold-keeps-the-lowest-stamped-note-of-a-node"
+gate = "D3"
+what = "a fold of a cached column keeps each node's lowest-stamped note, so the column holds the value of the earliest of the commits that wrote it while its record holds the latest's (ledger L-2545)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                if n.ts >= held.get().ts {
+'''
+new = '''
+                if n.ts <= held.get().ts {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_holds_the_later_commits_value_when_the_earlier_commit_steps_last"
+fn = "a_column_holds_the_later_commits_value_with_the_restamp_and_the_fold_on"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_answers_as_the_records_do_whatever_order_three_commits_step_in"
+fn = "a_b_c"
+
+[[canary]]
+name = "d3-a-note-older-than-its-columns-folded-stamp-is-decoded"
+gate = "D3"
+what = "a fold of a cached column decodes what a note carried though the note is stamped before a note the column has folded, so the value a later commit replaced goes back into the column (ledger L-2545)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                let past = n.ts < folded_ts;
+'''
+new = '''
+                let past = n.ts < folded_ts && false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_note_older_than_what_its_column_folded_is_read_again"
+fn = "a_note_older_than_a_folded_note_is_read_from_its_record"
+
+[[canary]]
+name = "d3-a-composite-carry-reads-its-nodes-at-the-held-stamp"
+gate = "D3"
+what = "a composite index's catch-up reads the nodes it carries at its stamp held below every writer in flight, so a commit that finished while a writer registered before it was in flight is missing from the composite it serves, and a seek, a MERGE or a read that creates on a miss acts as if it were not there (ledger L-2554)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let read_at = self.store.now_ts();
+'''
+new = '''
+            let read_at = at;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_session_reads_its_own_commit_in_every_cached_structure"
+fn = "a_composite_seek_holds_its_own_commit_beside_a_held_writer"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_merge_on_a_composites_keys_beside_a_held_writer_makes_no_second_node"
+fn = "a_merge_by_the_session_that_created_the_node_makes_no_second_node"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_merge_on_a_composites_keys_beside_a_held_writer_makes_no_second_node"
+fn = "a_merge_by_another_session_makes_no_second_node"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_merge_on_a_composites_keys_beside_a_held_writer_makes_no_second_node"
+fn = "a_read_that_finds_nothing_and_creates_makes_no_second_node"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "composite_carry_tests::a_carry_beside_a_writer_in_flight_serves_a_finished_commit_and_publishes_below_it"
+
+[[canary]]
+name = "d3-a-composites-derivation-is-clamped-only-as-it-is-published"
+gate = "D3"
+what = "a composite index is derived at a clock that covers a commit visible and not recorded, which its keys' indexes answer without; the commit records before the publish asks who is in flight, and the composite is judged current without the commit's tuple, so a seek misses the node and a MERGE makes a second one (ledger L-2565)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let at = self.fenced(self.store.now_ts());
+        pin.at(at);
+        let mut components = Vec::with_capacity(props.len());
+'''
+new = '''
+        let at = self.store.now_ts();
+        pin.at(at);
+        let mut components = Vec::with_capacity(props.len());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composite_derived_beside_an_unrecorded_commit_keeps_its_tuple"
+fn = "a_seek_of_two_keys_finds_what_a_commit_gave_a_node_while_the_composite_was_derived"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composite_derived_beside_an_unrecorded_commit_keeps_its_tuple"
+fn = "a_merge_of_two_keys_makes_no_second_node_after_the_composite_was_derived_beside_the_first"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composite_derived_beside_an_unrecorded_commit_keeps_its_tuple"
+fn = "a_seek_of_two_keys_drops_what_a_commit_took_from_a_node_while_the_composite_was_derived"
+
+[[canary]]
+name = "d3-a-labels-index-is-stamped-over-a-commit-its-members-lack"
+gate = "D3"
+what = "an index of a label is published at a clock that covers a commit visible and not recorded as the build began, which the label's membership does not hold; the commit records during the build, and the index is judged current without the node it made, so a seek or a search misses it and a MERGE makes a second one (ledger L-2565)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    fn held_before_the_members(&self, at: u64) -> u64 {
+        self.fenced(at)
+'''
+new = '''
+    fn held_before_the_members(&self, at: u64) -> u64 {
+        at
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_beside_an_unrecorded_create_holds_the_node"
+fn = "a_range_index_finds_the_node_made_while_it_was_built"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_beside_an_unrecorded_create_holds_the_node"
+fn = "a_merge_of_one_key_makes_no_second_node_after_its_index_was_built"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_beside_an_unrecorded_create_holds_the_node"
+fn = "a_text_index_finds_the_node_made_while_it_was_built"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_beside_an_unrecorded_create_holds_the_node"
+fn = "a_fulltext_index_finds_the_node_made_while_it_was_built"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_beside_an_unrecorded_create_holds_the_node"
+fn = "a_vector_index_finds_the_node_made_while_it_was_built"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_beside_an_unrecorded_create_holds_the_node"
+fn = "a_sparse_index_finds_the_node_made_while_it_was_built"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_beside_an_unrecorded_create_holds_the_node"
+fn = "a_range_index_taken_from_its_file_finds_the_node_made_while_it_was_caught_up"

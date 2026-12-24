@@ -11,8 +11,11 @@
 //! data exists."* Five separate requirements are consequences of this tuple
 //! rather than features built on top of it — the namespace component IS the
 //! overlay model, partition-before-id IS the contiguous range scan, the tenant
-//! prefix IS the isolation boundary and the DEK derivation, and a `KIND` IS how
-//! protected properties become physically unstorable in plaintext.
+//! prefix IS the isolation boundary and the realm every sealed value is bound
+//! to, and a `KIND` IS how protected properties become physically unstorable
+//! in plaintext. No key is derived from the prefix: each tenant's keys are
+//! random and kept wrapped in a key table, because a key that can be derived
+//! again cannot be destroyed.
 //!
 //! Get it wrong and none of them are recoverable without rewriting every byte.
 //!
@@ -52,7 +55,7 @@ use engram_observe::{Canary, Gate, Registration, Subsystem, counted, sometimes};
 pub mod kind;
 pub mod value;
 
-pub use kind::{ESCAPE_KIND, Kind, KindBlock};
+pub use kind::{AtRestClass, ESCAPE_KIND, Kind, KindBlock};
 
 // ─── The hygiene rule, as a type ────────────────────────────────────────────
 
@@ -74,8 +77,9 @@ pub trait Structural: sealed::Sealed {
     fn encode_into(&self, out: &mut Vec<u8>);
 }
 
-/// A tenant. First in the key, so every scan is tenant-local by construction
-/// and a DEK can be derived from the prefix.
+/// A tenant. First in the key, so every scan is tenant-local by construction,
+/// and the realm a row is filed under is the realm its sealed value's envelope
+/// authenticates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Realm(pub u32);
 
@@ -100,6 +104,30 @@ pub struct EntityId(pub u64);
 /// reservation exists for would not survive into the key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CellId<const N: usize>(pub [u8; N]);
+
+/// A blind index tag: the 16-byte keyed hash a `SEARCHABLE` encrypted column
+/// is looked up by (security plan §6.5). `engram-crypto` computes it; this is
+/// only its shape.
+///
+/// **Why a tag may be a key component when a property value may not.** A
+/// `BlindTag` is a fixed-width PRF output under a key the disk-holder does not
+/// have. Its sort order carries no information about the plaintext's order —
+/// HMAC output is uniformly distributed with respect to its input — so an LSM
+/// sorting on tags is not order-preserving encryption: the sorting attack has
+/// nothing to sort. What a tag leaks is equality, which is declared in the
+/// column's mode and visible in `SHOW ENCRYPTED PROPERTIES`, and is not what
+/// the seal exists to prevent. `BlindTag` is the only such type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlindTag(pub [u8; 16]);
+
+impl sealed::Sealed for BlindTag {}
+
+impl Structural for BlindTag {
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        // Fixed width, so it needs no escaping to keep what follows it in order.
+        out.extend_from_slice(&self.0);
+    }
+}
 
 impl sealed::Sealed for Realm {}
 impl sealed::Sealed for Namespace {}
@@ -299,7 +327,7 @@ impl Subsystem for KeyCodec {
 
     fn register() -> Registration {
         Registration::new()
-            .crash_point("key.before_prefix_write")
+            .no_crash_points("it encodes and decodes keys: it writes nothing")
             // The declared set matches what the code can actually fire. A
             // previous revision also declared "decoded an unknown KIND through
             // the escape value" — the escape path is a RESERVATION with no
@@ -313,24 +341,18 @@ impl Subsystem for KeyCodec {
             .gate(
                 Gate::new(
                     "byte order equals logical order",
-                    Canary::new(
-                        "encode commit_ts without inverting it and assert newest still sorts first",
-                    ),
+                    Canary::new("d3-a-commit-ts-is-written-uninverted"),
                 )
-                .and_canary(Canary::new("write a u32 component little-endian"))
-                .and_canary(Canary::new(
-                    "drop the escaping from a variable-length component",
-                )),
+                .and_canary(Canary::new("d3-a-u32-component-is-written-little-endian"))
+                .and_canary(Canary::new("d3-a-variable-component-is-written-unescaped")),
             )
             .gate(Gate::new(
                 "no user property value reaches a key position",
-                Canary::new("implement Structural for a property-value type outside this crate"),
+                Canary::new("d3-a-property-value-can-be-a-key-component"),
             ))
             .gate(Gate::new(
                 "the frozen layout does not move",
-                Canary::new(
-                    "reorder namespace and realm and assert the golden vectors still match",
-                ),
+                Canary::new("d3-the-prefix-puts-the-namespace-before-the-realm"),
             ))
     }
 }

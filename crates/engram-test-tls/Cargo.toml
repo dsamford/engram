@@ -1,0 +1,35 @@
+[package]
+name = "engram-test-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+# NOT published. The tests' TLS: an authority minted per test binary, the
+# server certificate a test's server is configured with, and clients that
+# verify it. Every member takes it as a path-only dev-dependency, with no
+# version, which `cargo publish` strips from a published crate: nothing
+# outside this repository ever needs it on crates.io.
+publish = false
+description = "The test suite's TLS: one authority per test binary, its server certificate, and Bolt clients that verify it."
+
+[lib]
+name = "engram_test_tls"
+
+[dependencies]
+# The client and server sessions the tests run, over `ring`, the provider
+# everything else uses. Trusted with every handshake a test makes, and so
+# with the verification of the server's certificate chain and name.
+rustls.workspace = true
+# The authority, its server certificate and the client identities, minted
+# per test binary so no private key is ever checked in. `ring` for the keys.
+rcgen.workspace = true
+# The Bolt client every connection helper hands back, over the TLS stream.
+engram-bolt.workspace = true
+# A client socket bound to a SOURCE address before it connects (127.0.0.2
+# and up), which the standard library cannot make: gate G4 throttles by
+# source. Pure Rust over winsock and `libc`; the version engram-server's
+# tests already take, so the lock file gains no crate.
+socket2 = "0.6"
+
+[lints]
+workspace = true

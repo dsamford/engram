@@ -57,16 +57,21 @@ fn graph(n: usize) -> Graph {
 /// by choice and says MERGE must keep full recording regardless.
 #[test]
 fn a_writing_statements_read_set_is_recorded_so_a_narrowing_is_visible() {
-    let g = graph(200);
-    g.begin_txn().expect("begin");
-    run(
-        &g,
-        "MATCH (a:P)-[r:T]->(b:P) WHERE a.id < 50 SET r.w = 39.0 RETURN count(*) AS n",
-    );
-    let len = g.read_set_len_for_test();
-    g.commit_txn().expect("uncontended commit");
+    let read_set = |filter: bool| {
+        let g = graph(200);
+        g.set_writer_column_filter(filter);
+        g.begin_txn().expect("begin");
+        run(
+            &g,
+            "MATCH (a:P)-[r:T]->(b:P) WHERE a.id < 50 SET r.w = 39.0 RETURN count(*) AS n",
+        );
+        let len = g.read_set_len_for_test();
+        g.commit_txn().expect("uncontended commit");
+        len
+    };
+    let (len, filtered) = (read_set(false), read_set(true));
 
-    eprintln!("[read set] writing statement over 50 edges of 200 nodes: {len} entries");
+    eprintln!("[read set] writing statement over 50 edges of 200 nodes: {len} entries; with the writer's column filter {filtered}");
     // 400 is the size this statement's read set had BEFORE writes could bind
     // leanly, and it is the number that made the difference measurable:
     //
@@ -87,6 +92,20 @@ fn a_writing_statements_read_set_is_recorded_so_a_narrowing_is_visible() {
         len, 400,
         "the writing statement's read set changed size; a DROP means a lean \
          bind stopped recording a binding and conflict detection narrowed"
+    );
+    // WITH THE WRITER'S COLUMN FILTER (ledger L-2232, step 2), the default,
+    // the number is 251, a drop taken deliberately and for another reason
+    // than the one above: every one of the 200 starts is still recorded (the
+    // filter notes each by key, kept or dropped), and the 149 keys that went
+    // are the relationships of the 150 starts `a.id < 50` rejects, which the
+    // walk read only because it carried every start through the hop before
+    // the WHERE ran. A rejected start's relationship cannot make it match;
+    // a write to the start can, and the start is in the set. The arm above,
+    // the lever off, is the walk and holds 400.
+    assert_eq!(
+        filtered, 251,
+        "the writer's column filter recorded {filtered} keys: fewer than 251 means a start candidate or a kept \
+         start's hop went unrecorded; more means a rejected start's hops are read again"
     );
 }
 

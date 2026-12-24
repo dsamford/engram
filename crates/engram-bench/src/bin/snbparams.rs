@@ -45,6 +45,18 @@
 //! alternative — inventing a plausible value — is precisely how a parameter
 //! that matches nothing gets into a results table.
 
+// THE ALLOCATOR THE SERVER RUNS ON (ledger L-1637). The benchmark machine runs this
+// binary built for musl, whose system allocator is a single arena: every
+// allocating thread queues on its one lock, and multi-GB churn collapses it
+// (engram-server's Cargo.toml). Here it derives parameters from a loaded
+// server, and runs where the timed clients run. engram-server installs
+// mimalloc there, and so does every binary the pod's build makes
+// (`measurements/pod/build-v12-pod.sh` refuses one that does not). musl-only;
+// on every other target this compiles away.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::collections::BTreeMap;
 
 use engram_bench::backend::{Backend, BoltBackend, Cell};
@@ -348,7 +360,7 @@ fn discovery(name: &str) -> Option<Discovery> {
                    RETURN toString(datetime({epochMillis: \
                    (lo.epochMillis + hi.epochMillis) / 2})) AS v",
             count: "MATCH (m:Message) \
-                    WITH sum(CASE WHEN m.creationDate < $v THEN 1 ELSE 0 END) AS below,                          sum(CASE WHEN m.creationDate >= $v THEN 1 ELSE 0 END) AS above \
+                    WITH sum(CASE WHEN m.creationDate < $v THEN 1 ELSE 0 END) AS below, sum(CASE WHEN m.creationDate >= $v THEN 1 ELSE 0 END) AS above \
                     RETURN CASE WHEN below < above THEN below ELSE above END AS n",
             unit: "message(s) on the thinner side of the cutoff",
             ldbc: "",
@@ -359,7 +371,7 @@ fn discovery(name: &str) -> Option<Discovery> {
                    RETURN toString(datetime({epochMillis: \
                    (3 * lo.epochMillis + hi.epochMillis) / 4})) AS v",
             count: "MATCH (m:Message) \
-                    WITH sum(CASE WHEN m.creationDate < $v THEN 1 ELSE 0 END) AS below,                          sum(CASE WHEN m.creationDate >= $v THEN 1 ELSE 0 END) AS above \
+                    WITH sum(CASE WHEN m.creationDate < $v THEN 1 ELSE 0 END) AS below, sum(CASE WHEN m.creationDate >= $v THEN 1 ELSE 0 END) AS above \
                     RETURN CASE WHEN below < above THEN below ELSE above END AS n",
             unit: "message(s) on the thinner side of it",
             ldbc: "",
@@ -370,7 +382,7 @@ fn discovery(name: &str) -> Option<Discovery> {
                    RETURN toString(datetime({epochMillis: \
                    (lo.epochMillis + 3 * hi.epochMillis) / 4})) AS v",
             count: "MATCH (m:Message) \
-                    WITH sum(CASE WHEN m.creationDate <= $v THEN 1 ELSE 0 END) AS below,                          sum(CASE WHEN m.creationDate > $v THEN 1 ELSE 0 END) AS above \
+                    WITH sum(CASE WHEN m.creationDate <= $v THEN 1 ELSE 0 END) AS below, sum(CASE WHEN m.creationDate > $v THEN 1 ELSE 0 END) AS above \
                     RETURN CASE WHEN below < above THEN below ELSE above END AS n",
             unit: "message(s) on the thinner side of it",
             ldbc: "",
@@ -628,11 +640,11 @@ fn adapt(d: Discovery, epoch_ms: bool) -> Discovery {
         // The same two-sided count, so a degenerate cutoff is still refused.
         let count = if d.count.contains("m.creationDate <= $v") {
             "MATCH (m:Message) \
-             WITH sum(CASE WHEN m.creationDate <= $v THEN 1 ELSE 0 END) AS below,                   sum(CASE WHEN m.creationDate > $v THEN 1 ELSE 0 END) AS above \
+             WITH sum(CASE WHEN m.creationDate <= $v THEN 1 ELSE 0 END) AS below, sum(CASE WHEN m.creationDate > $v THEN 1 ELSE 0 END) AS above \
              RETURN CASE WHEN below < above THEN below ELSE above END AS n"
         } else {
             "MATCH (m:Message) \
-             WITH sum(CASE WHEN m.creationDate < $v THEN 1 ELSE 0 END) AS below,                   sum(CASE WHEN m.creationDate >= $v THEN 1 ELSE 0 END) AS above \
+             WITH sum(CASE WHEN m.creationDate < $v THEN 1 ELSE 0 END) AS below, sum(CASE WHEN m.creationDate >= $v THEN 1 ELSE 0 END) AS above \
              RETURN CASE WHEN below < above THEN below ELSE above END AS n"
         };
         return Discovery {
@@ -652,6 +664,7 @@ fn main() {
         eprintln!(
             "usage: snbparams <bolt-addr> [--family snb-bi|snb-interactive|finbench]
                  [--out params.json] [--pick p95|max]
+                 [--auth basic:<user>:<password-file>] [--tls <ca.pem> [--tls-name <name>]]
 
 Derives substitution parameters from the CORPUS the address serves, prints what
 each one matches, and refuses any that matches nothing.
@@ -692,7 +705,14 @@ compared with a published LDBC figure."
             std::process::exit(1);
         }
     };
-    let mut be = match BoltBackend::connect(&addr) {
+    // A secured server is reached as `lsqb` and `snbload` reach it
+    // (`engram_bench::floor::TARGET_FLAGS`): over TLS, as a tenant's
+    // account, whose graph the parameters are derived from.
+    let target = engram_bench::floor::target_from_args(&addr, &args).unwrap_or_else(|e| {
+        eprintln!("[snbparams] {e}");
+        std::process::exit(2);
+    });
+    let mut be = match BoltBackend::connect_to(target) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("[snbparams] cannot reach {addr}: {e}");

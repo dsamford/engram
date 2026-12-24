@@ -1,205 +1,243 @@
 # Key encoding and on-disk formats
 
-The key encoding **is** the on-disk format, and it is frozen. This project ranks
-it first by cost of being wrong — *"unfixable once data exists"* — and five
-separate requirements are consequences of its shape rather than features built
-on top of it.
+Every row in Engram has a key that sorts, byte by byte, in the order the engine wants to read rows. This page
+gives the byte layout of keys and property values, with a key decoded by hand. Read it if you work on the
+storage layer, inspect files, or want to know why a traversal is a range scan.
 
-The decision record is [ADR-001](../development/adr-001-on-disk-formats.md);
-this page is the working explanation.
+The layouts are frozen: changing one would make existing data unreadable. The decision record is
+[ADR-001](../development/adr-001-on-disk-formats.md).
 
-## The key tuple
+## The key
 
 ```text
-realm:u32 │ namespace:u32 │ KIND:u8 │ partition:u32 │ <body> │ !commit_ts:u64
+realm:u32 │ namespace:u32 │ KIND:u8 │ partition:u32 │ body │ !commit_ts:u64
+└──────────────── 13-byte prefix ────────────────┘   varies  └─ 8 bytes ─┘
 ```
 
-Thirteen bytes of prefix, a variable body, and eight bytes of inverted
-timestamp.
+| Part | Meaning |
+|---|---|
+| `realm` | the tenant |
+| `namespace` | a graph within the tenant |
+| `KIND` | what sort of row this is |
+| `partition` | a shard of the graph. A graph today uses partition 0 |
+| `body` | depends on the KIND: a node id, an adjacency entry, a dictionary name |
+| `!commit_ts` | the commit timestamp with every bit flipped |
 
-### Memcomparable
+All integers in a key are big-endian, so comparing bytes compares numbers.
 
-**Byte order equals logical order for every pair.** All fixed-width integers
-are big-endian.
+### Where the timestamp is kept
 
-This is asserted by **ordering** tests, not round-trip tests — round-tripping is
-satisfied by an encoding with no ordering property at all, so a round-trip test
-would pass a design that fails at the only thing this encoding is for.
+The timestamp part belongs to the encoding, and `encode_key` and `split_key` write and read it. The store
+itself does not repeat a key once per version. It keeps the **logical key**, which is everything before the
+timestamp, once, with a chain of versions beside it, oldest first. Segment files are laid out the same way
+([Segment files](./paged-mode-reads.md#the-segment-file)), and the commit log carries the timestamp in its
+record header.
 
-The consequence you feel: "every out-edge of node *n* of type *t*" is a
-**contiguous range scan**. The sort order *is* the index, which is why Engram
-needs no separate adjacency structure on disk.
+In the encoded form, the flipped timestamp puts the newest version of a key first. The store reads its chain
+from the newest end, which gives the same order: the first version at or below a read's timestamp is the
+answer.
 
-### `commit_ts` is inverted
+### A key decoded by hand
 
-So a newer version sorts **first**, and a point read is the head of a prefix
-scan rather than a search.
+This is the full tuple, timestamp included, for the current version of node 42's record, in realm 1, namespace
+1, committed at timestamp 1000:
 
-There is a test in `engram-runtime` for a clock that moves backwards, and it
-exists to prove this survives one.
+```text
+00 00 00 01   00 00 00 01   01   00 00 00 00   00 00 00 00 00 00 00 2A   FF FF FF FF FF FF FC 17
+```
+
+| Bytes | Field | Decoding |
+|---|---|---|
+| `00 00 00 01` | realm | 1 |
+| `00 00 00 01` | namespace | 1 |
+| `01` | KIND | `NODE` |
+| `00 00 00 00` | partition | 0 |
+| `00 00 00 00 00 00 00 2A` | body | node id 0x2A = 42 |
+| `FF FF FF FF FF FF FC 17` | `!commit_ts` | flip every bit: `00 00 00 00 00 00 03 E8` = 1000 |
+
+A later commit at 1001 ends in `... FC 16`, which sorts before `... FC 17`. The newer version comes first.
+
+And this is the outgoing half of relationship 5, of type 9, from node 42 to node 99 (logical key only):
+
+```text
+00 00 00 01   00 00 00 01   05   00 00 00 00   4F   00 00 00 00 00 00 00 2A   00 00 00 09   00 00 00 00 00 00 00 63   00 00 00 00 00 00 00 05
+realm 1       namespace 1   INDEX_ENTRY        'O'  source 42                 type 9        target 99                 relationship 5
+```
+
+To list every type-9 relationship out of node 42, scan the keys that start with everything up to and including
+the type. They are next to each other, sorted by target. That is why Engram needs no separate adjacency
+structure on disk.
+
+## The rows of a graph
+
+A graph writes four main kinds of row. In the index kind, the first byte of the body names a family.
+
+| KIND | Body | Row |
+|---|---|---|
+| `NODE` 0x01 | `node:u64` | a node's record |
+| `EDGE` 0x02 | `rel:u64` | a relationship's record |
+| `INDEX_ENTRY` 0x05 | `'L' │ label:u32 │ node:u64` | the node carries the label |
+| | `'O' │ source:u64 │ type:u32 │ target:u64 │ rel:u64` | outgoing half of a relationship |
+| | `'I' │ target:u64 │ type:u32 │ source:u64 │ rel:u64` | incoming half |
+| | `'G' │ node:u64` | [guard row](./write-path-commit.md#guard-rows) |
+| | `'U' │ constraint digest:8 │ value digest:16` | [uniqueness marker](./indexes.md#constraint-markers) |
+| | `'X' │ identity digest:16` | an imported element id, pointing to its node |
+| | `'Y' │ node:u64` | a node's imported element id |
+| `KV` 0x07 | text | the dictionary of names, id counters, and index and constraint definitions |
+
+Adjacency, label and guard rows have empty values. Everything they say is in the key.
+
+`INDEX_ENTRY` holds adjacency because the graph's rows share one partition of index rows. The KIND `ADJACENCY`
+(0x04) is used only by lower-level primitives of `engram-store` that no server path calls.
+
+The diagram shows how the start of a key narrows a scan. Each step down is a longer prefix, and a smaller
+range of rows.
+
+```mermaid
+flowchart TD
+    R["realm: one tenant"] --> N["+ namespace: one graph"]
+    N --> K["+ KIND: one sort of row"]
+    K --> F["+ 'O': outgoing relationships"]
+    F --> S["+ node: of one node"]
+    S --> T["+ type: of one type"]
+    T --> D["+ target: to one node"]
+```
+
+## What the order gives
+
+| Property | Because |
+|---|---|
+| A tenant's data is one contiguous range | `realm` comes first |
+| A tenant can be dropped by range | the same |
+| Every relationship of one type from one node is one range | the adjacency body starts with node, then type |
+| Newer versions come before older ones | the timestamp is flipped in the encoded form, and the store reads a chain from its newest end |
+| Encryption needs no record of which key sealed a row | the realm and namespace in the key name it |
+| A sealed value cannot be moved to another row | the logical key is part of what its encryption authenticates |
 
 ### Realm first
 
-The tenant prefix is the isolation boundary, so every scan is tenant-local by
-construction — and a per-tenant encryption key can be derived from the prefix
-with **no key table to keep consistent**. The keyspace layout *is* the key
-derivation.
+The tenant prefix is the isolation boundary, so a scan stays inside one tenant by construction. The realm a
+row is filed under is also the realm its sealed value authenticates. A value moved under another tenant's rows
+opens under no key.
 
-This settles a real conflict: tenant locality versus spatial locality. **Tenant
-wins.** A space-filling curve gets locality *within* a tenant's partition, never
-across tenants. Cross-tenant spatial locality was never acceptable, and the cost
-is accepted deliberately rather than discovered later.
+**No encryption key is derived from the prefix.** Each tenant's keys are random and kept wrapped in a key
+table. A key that could be computed again could never be destroyed, and destroying a tenant's keys is how its
+data is [shredded](../using/encryption-deletion.md#deleting-a-tenant).
+
+Putting the tenant first also decides a conflict with spatial data. A space-filling curve can keep nearby
+places together within one tenant's partition, and never across tenants.
 
 ## The KIND registry
 
-One byte, in frozen blocks:
+The KIND is one byte. Its values are divided into blocks whose limits are frozen.
 
-| range | block |
+| Range | Block |
 |---|---|
-| `0x00` | invalid |
-| `0x01–0x3F` | core |
-| `0x40–0x7F` | reserved |
-| **`0x80–0xBF`** | **protected** |
-| `0xC0–0xFE` | extension |
-| `0xFF` | escape — the real kind is a `u16` at the head of the body |
+| `0x00` | invalid. A zeroed byte is the likeliest corruption |
+| `0x01` to `0x3F` | core |
+| `0x40` to `0x7F` | reserved |
+| `0x80` to `0xBF` | protected: only sealed values are accepted |
+| `0xC0` to `0xFE` | extension |
+| `0xFF` | escape: the real kind is a `u16` at the start of the body. Nothing uses it yet |
 
-Two decisions live here.
+**Protection is a range check.** `Kind::is_protected` tests the block and not a list of names. A build that
+meets an unknown kind in the protected block still refuses to store plaintext there.
 
-**`is_protected` is a range check, never a list.** A list can fall behind the
-registry; a range cannot. It answers for KINDs this build has never seen: an
-unknown byte in the protected block **is protected**, because the other default
-makes forward compatibility and a plaintext leak the same event.
+**Bodies are decoded by registration.** `split_key` returns the body as bytes, and a `KindRegistry` maps a
+KIND to its decoder. A new KIND therefore needs no change to the key codec. The registry keeps three failures
+apart, because each needs a different response:
 
-**Body decoding is dispatched, never matched inside the codec.** `split_key`
-returns the body as bytes and a `KindRegistry` dispatches it, so a new KIND
-ships without touching the frozen artifact.
+| Outcome | Means |
+|---|---|
+| `Unregistered` | this build does not know the kind. Newer data |
+| `Corrupt` | the decoder rejected the bytes |
+| `Trailing` | the decoder used fewer bytes than the body has. The decoder is wrong |
 
-Three distinct outcomes are kept distinct — `Unregistered`, `Corrupt` and
-`Trailing` — because version skew, damage, and a decoder that is wrong about its
-own format are different facts with different responses.
+`INDEX_DEF` (0x06) is reserved and unused. Index definitions are `KV` rows whose body starts with `idx:`.
 
-## The keyspace hygiene rule
+## No property value in a key
 
-> **A user property value must never appear in a sort-ordered key position.**
+> A user's property value never appears in a sorted key position.
 
-An LSM sorts by key, so a plaintext value in a key **is order-preserving
-encryption**, sorting attack included — whether or not anyone calls it that.
+A sorted plaintext value gives away its order to anyone who holds the disk, whatever encrypts the rest. So a
+property value cannot become a key component. Only types that implement the `Structural` trait can, and that
+trait is sealed inside `engram-key`: realm, namespace, partition, entity id, cell id and blind index tag.
 
-Enforcement is a **sealed trait** (`Structural`): the mistake is
-*unrepresentable*, not reviewed for. A property value cannot implement a sealed
-trait from outside the crate.
+Two cases need a value's equality in a key, and use a digest:
 
-And because a compile-time guarantee is still a guard nobody has watched fire,
-`cargo xtask hygiene` compiles a **violating** program and requires the build to
-fail *for the seal's reason*, then compiles a **legitimate** one and requires it
-to pass:
+- a uniqueness marker holds a digest of the value, keyed by the graph's key when the store is encrypted;
+- a searchable encrypted property is found by a **blind tag**, a 16-byte keyed hash. It reveals which rows
+  hold equal values, and nothing about their order.
 
-```text
-[PASS] hygiene  violation build=refused (must fail), legitimate build=OK (must pass)
-```
+`cargo xtask hygiene` checks the rule in both directions. It compiles programs that break it and requires each
+to fail for the right reason, and compiles correct programs and requires them to build.
 
-One direction alone would certify the rule on the strength of an unrelated build
-error.
+### Variable-length and fixed-width components
 
-### Escaping
-
-Variable-length components escape `0x00 → 0x00 0xFF` with terminator
-`0x00 0x01`. It is shipped and tested although nothing in v1 uses it, because
-**inventing escaping after data exists is the unfixable class.**
-
-Fixed-width cell ids are written **unescaped** — a Z-order or Hilbert id carries
-its locality in its exact bit layout, and escaping would destroy it.
+- A variable-length component is escaped: `0x00` becomes `0x00 0xFF`, and the component ends with `0x00 0x01`.
+  A shorter value then always sorts before a longer one that extends it. No key uses this today. It exists
+  because an escape cannot be added once data exists.
+- A cell id of a space-filling curve is written as it is. Escaping would destroy the ordering that makes it
+  useful.
 
 ## Value tags
 
-A parallel one-byte registry for property values, also in frozen blocks: core
-scalars, reserved, **spatial (`0x70–0x9F`)**, **vector (`0xA0–0xCF`)**,
-extension, escape.
+A property value starts with a one-byte tag. All integers in values are **little-endian**, unlike keys. Values
+are never sorted, and the difference makes an encoder that mixes the two fail its tests at once.
 
-### The skip rule is the feature
+| Range | Block | Assigned |
+|---|---|---|
+| `0x00` | invalid | |
+| `0x01` to `0x3F` | core | `NULL` 01, `BOOL` 02, `INT64` 03, `FLOAT64` 04, `STRING` 05, `BYTES` 06, `LIST` 07, `LIST_TEMPORAL` 08, `DATE` 10, `TIME` 11, `LOCAL_TIME` 12, `DATETIME_OFFSET` 13, `DATETIME_ZONE_ID` 14, `LOCAL_DATETIME` 15, `DURATION` 16 |
+| `0x40` to `0x6F` | reserved | |
+| `0x70` to `0x9F` | spatial | `POINT_2D` 70, `POINT_3D` 71 |
+| `0xA0` to `0xCF` | vector | `VECTOR_F32` A0, `VECTOR_F64` A1, `VECTOR_I8` A2, `VECTOR_I16` A3, `VECTOR_I32` A4, `VECTOR_I64` A5, `MATRIX_F16` A6, `MATRIX_I8` A7, `MATRIX_BIN` A8, `SPARSE_F32` A9 |
+| `0xD0` to `0xFE` | extension | an encrypted property, D0 |
+| `0xFF` | escape | the real tag is a `u16` after it. Nothing uses it yet |
 
-Every tag's payload length is computable from the tag byte alone, or from a
-`u32` length prefix always in the same position. An unknown tag in any valid
-block is length-prefixed *by block rule*, so a reader can **step over a value
-whose tag was assigned years after it shipped**.
+### Skipping a value
 
-The price is written down: **new fixed-width tags are only assignable before any
-reader ships.** After that, every new type is length-prefixed.
+A reader can step over any value, known or not, from its first few bytes:
 
-### POINT is not VECTOR, permanently
+| Shape | Length after the tag | Tags |
+|---|---|---|
+| Fixed | `NULL` 0, `BOOL` 1, `INT64`, `FLOAT64`, `DATE` and `LOCAL_TIME` 8, `TIME` and `LOCAL_DATETIME` 12, `DATETIME_OFFSET` 16, `POINT_2D` 20, `DURATION` and `POINT_3D` 28 | those named |
+| List | `count:u32`, one element tag, then the packed fixed-width elements | `LIST` |
+| Escaped | `real tag:u16`, `length:u32`, then that many bytes | `0xFF` |
+| Length-prefixed | `length:u32`, then that many bytes | every other valid tag, **including ones not yet assigned** |
 
-A `Point2D` and a 2-dimensional vector have **identical bytes**. Only the tag
-separates a coordinate that feeds a space-filling curve from an embedding that
-feeds a similarity index.
+The last row is what lets an old build read a new build's records. It has a price: a new fixed-width tag can
+no longer be added, because existing readers would look for a length. Every new type is length-prefixed.
 
-They live in different blocks so that even an *unassigned* spatial tag can never
-collide with an unassigned vector tag.
+### Points and vectors
 
-POINT payloads are frozen: 2D is `srid:u32 │ x:f64 │ y:f64` (20 bytes), 3D adds
-`z:f64` (28 bytes). The SRID is part of the value — 4326 and 7203 make the same
-`(x, y)` mean different places.
+A 2D point and a two-dimensional vector can have the same bytes, and only the tag tells them apart. They sit
+in different blocks so that an unassigned tag of one can never be taken for the other.
 
-### Values are little-endian, deliberately
+A 2D point is `srid:u32 │ x:f64 │ y:f64`, 20 bytes. A 3D point adds `z:f64`, 28 bytes. The coordinate system
+id is part of the value, because the same `(x, y)` means different places in different systems.
 
-Breaking symmetry with keys on purpose. Values live in record payloads and are
-**never sorted**, so an encoder that "helpfully" reuses key components for values
-fails golden tests immediately instead of working by accident.
+### Null is a tag
 
-### Explicit NULL is a tag
+The format can tell a stored null from an absent property. Cypher does not use the difference: setting a
+property to null removes it. The format keeps it because the information could not be recovered later.
 
-Distinct from an absent property, at the format level. Nothing in Cypher
-surfaces the distinction today — setting a property to null removes it, per the
-standard — but the format keeps it, because collapsing the two loses information
-that cannot be recovered.
+## How the layouts stay frozen
 
-## The commit-log chain rule
+- Golden tests compare encoded keys, both registries, point payloads and the commit log's hash rule against
+  bytes written out in the test.
+- Order is tested as order. A round-trip test would pass an encoding that sorts wrongly.
+- Fuzz targets decode crafted keys and values, starting from seeds made from real encodings.
 
-Every entry carries:
+The commit log and segment files have their own formats: see [The log's format](./commit-log-format.md) and
+[The segment file](./paged-mode-reads.md#the-segment-file).
 
-```text
-hash = BLAKE3(prev_hash ‖ seq ‖ header ‖ payload_digest)
-payload_digest = BLAKE3(payload_len ‖ payload)
-```
+## In the source
 
-with genesis `BLAKE3("engram-log-v1-genesis")`.
-
-It was originally one hash over the whole entry, and was changed to this
-two-hash form **before any released format existed**, for one reason: the chain
-makes the log latch the serialisation point of every write, and hashing the
-payload — the bulk of an entry — inside that latch was the largest serialised
-cost left. With the digest computed by the writer *outside* the latch, the
-serialised section is a 40-byte hash.
-
-See [The commit log](./commit-log.md).
-
-## How it is kept frozen
-
-- **Golden byte-level tests** pin both registries. A layout change is a visible
-  diff plus a failing test, never an accident.
-- The commit-log hash rule is pinned by a golden test whose literal was updated
-  exactly once and which carries the previous value.
-- Three test files across `engram-key` — dispatch, encoding and value — with
-  every non-structural property canaried. None of them lives in `src`, so the
-  suite reaches the crate only through its public surface.
-
-One canary was **retired by making its property structural**: the list-skip
-arithmetic moved to `u64`, where a `u32` count cannot wrap on any target.
-Checked arithmetic there was untestable on a 64-bit host — and an untestable
-guard is not a guard.
-
-## What this buys, in one list
-
-| property | because |
+| What | Where |
 |---|---|
-| tenant-local scans, no filter | realm is the first component |
-| per-tenant key derivation, no key table | the prefix *is* the derivation |
-| adjacency without a separate structure | memcomparable order is the index |
-| point reads as prefix-scan heads | inverted `commit_ts` |
-| forward compatibility | the skip rule |
-| plaintext leaks unrepresentable | protected KINDs as a range, plus a sealed trait |
-
-## Next
-
-- [ADR-001](../development/adr-001-on-disk-formats.md) — the decision record.
-- [The storage engine](./storage-engine.md) — what reads these keys.
-- [The commit log](./commit-log.md) — the chain rule in use.
+| The key tuple, escaping, `Structural` | [`crates/engram-key/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-key/src/lib.rs) (`KeyPrefix`, `encode_key`, `split_key`, `encode_var_bytes`) |
+| KINDs and the registry | [`crates/engram-key/src/kind.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-key/src/kind.rs) (`Kind`, `KindBlock`, `KindRegistry`) |
+| Value tags and the skip rule | [`crates/engram-key/src/value.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-key/src/value.rs) (`Tag`, `payload_shape`, `skip_value`) |
+| Row families | [`crates/engram-graph/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/lib.rs) (`membership_row`, `adjacency_row`, `guard_row`), [`crates/engram-graph/src/constraint_key.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/constraint_key.rs) (`marker_body`), [`crates/engram-graph/src/identity.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/identity.rs) |
+| Golden and order tests | [`crates/engram-key/tests/encoding.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-key/tests/encoding.rs), [`crates/engram-key/tests/value.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-key/tests/value.rs), [`crates/engram-key/tests/dispatch.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-key/tests/dispatch.rs) |

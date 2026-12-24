@@ -1,0 +1,266 @@
+# A start after a kill adopts its range indexes (ledger L-2707), under a gate
+# of GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2707-every-node-written-counts-against-each-label"
+gate = "D3"
+what = "every node written in the graph since a file counts against its label, so a start builds the index of each label that is small beside the writes"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if read > most {
+'''
+new = '''
+        if read.max(written.len()) > most {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_file_of_an_older_set_is_adopted_over_what_followed_it"
+fn = "a_small_labels_files_are_adopted_beside_many_writes_of_another_and_share_one_walk"
+expect = "a small label's files were refused for the writes of another"
+
+[[canary]]
+name = "d3-l2707-each-file-of-a-set-walks-for-itself"
+gate = "D3"
+what = "a start walks every segment sealed since its files once for each of them"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            .and_then(|kept| kept.iter().find(|k| k.parts == parts && k.above <= stamp))
+'''
+new = '''
+            .and_then(|kept| kept.iter().find(|k| k.parts == parts && k.above > stamp && k.above <= stamp))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_file_of_an_older_set_is_adopted_over_what_followed_it"
+fn = "a_small_labels_files_are_adopted_beside_many_writes_of_another_and_share_one_walk"
+expect = "did not share one walk"
+
+[[canary]]
+name = "d3-l2707-a-kept-walk-misses-what-was-committed-after-it"
+gate = "D3"
+what = "an adoption that shares a walk made before it reads nothing committed since, so its index answers a node as it was"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            _ if !whole => None,
+            Some(held) if fresh.is_empty() => Some(held),
+'''
+new = '''
+            _ if !whole => None,
+            Some(held) if fresh.is_empty() || !held.is_empty() => Some(held),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_file_of_an_older_set_is_adopted_over_what_followed_it"
+fn = "a_commit_after_a_shared_walk_reaches_the_adoptions_after_it"
+expect = "answers otherwise than a fresh build"
+
+[[canary]]
+name = "d3-l2707-a-file-beside-writes-is-kept-past-the-compaction-that-merged-its-set"
+gate = "D3"
+what = "a file written beside writes whose segments a compaction merged waits for its hour, and a kill until then finds no file to adopt"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                    || !merge_derived::older_set_stands(&w.parts, &standing, w.stamp)
+'''
+new = '''
+                    || (w.parts.is_empty() && !merge_derived::older_set_stands(&w.parts, &standing, w.stamp))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_file_of_an_older_set_is_adopted_over_what_followed_it"
+fn = "a_file_written_beside_writes_is_adopted_by_the_start_after_a_kill"
+expect = "were left for their hour to pass"
+
+[[canary]]
+name = "d3-l2707-a-store-that-lost-its-log-adopts-a-file-beside-writes"
+gate = "D3"
+what = "a store opened without the log a file's commits were in adopts the file over the set it names, and answers rows the store does not hold"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if self.view_ts().is_none() && clock < idx.as_of() {
+'''
+new = '''
+        if self.view_ts().is_none() && clock < idx.as_of() && clock == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_file_of_an_older_set_is_adopted_over_what_followed_it"
+fn = "a_store_that_lost_its_log_refuses_a_file_written_beside_writes"
+expect = "without the commits a file holds adopted it"
+
+[[canary]]
+name = "d3-l2707-a-file-let-go-of-before-its-look-is-told-by-nothing"
+gate = "D3"
+what = "a start builds the indexes of the files its maintenance let go of before the warm asked for them, and no figure says so"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            self.note_persisted_let_go(&removed);
+'''
+new = '''
+            self.note_persisted_let_go(&removed[..0]);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_file_of_an_older_set_is_adopted_over_what_followed_it"
+fn = "every_file_an_open_loaded_is_adopted_refused_or_told_as_let_go"
+expect = "went unaccounted for"
+
+[[canary]]
+name = "d3-l2707-a-file-beside-writes-is-stamped-over-an-unrecorded-commit"
+gate = "D3"
+what = "a file is stamped at a commit visible and not recorded, which its index does not hold, and a start after a kill answers without it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let c = self.store.now_ts();
+            if !self.settle_writers_visible_now() {
+'''
+new = '''
+            let c = self.store.now_ts();
+            if !self.settle_writers_visible_now() && c == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_file_of_an_older_set_is_adopted_over_what_followed_it"
+fn = "no_file_is_stamped_over_a_commit_that_has_not_recorded_what_it_changed"
+expect = "over a commit whose changes no index holds yet"
+
+[[canary]]
+name = "d3-l2707-a-failed-sync-is-tried-again"
+gate = "D3"
+what = "a sync that failed is followed by one that succeeds, and commits are acknowledged that the disk dropped"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            self.log_mut().log.fail_sink(&format!("a sync failed: {e}"));
+'''
+new = '''
+            let _ = format!("a sync failed: {e}");
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "a_failed_sync_tests::a_sync_after_one_that_failed_is_refused"
+expect = "succeeded after one that failed"
+
+[[canary]]
+name = "d3-l2707-a-stop-leaves-the-files-a-compaction-merged"
+gate = "D3"
+what = "a clean stop writes no range-index file, and the start after it builds each index whose file names segments a compaction merged"
+file = "crates/engram-server/src/process.rs"
+old = '''
+        let _ = host.write_index_files();
+'''
+new = '''
+        let _ = host.graphs();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_clean_stop_leaves_every_range_index_file_the_next_start_adopts"
+fn = "a_clean_stop_leaves_every_range_index_file_the_next_start_adopts"
+expect = "a start after a clean stop did not adopt every declared range index"
+
+[[canary]]
+name = "d3-l2707-a-stop-is-cut-off-as-it-writes-its-files"
+gate = "D3"
+what = "a stop that writes the next start's files past the bound of an orderly stop is ended there, says it did not finish, and keeps its lock"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    if files_begun {
+'''
+new = '''
+    if files_begun && FILES_AT_STOP_MARGIN.is_zero() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_clean_stop_leaves_every_range_index_file_the_next_start_adopts"
+fn = "a_stop_that_writes_its_files_past_the_orderly_bound_ends_with_all_of_them"
+expect = "a stop still writing its files was ended as one that hangs"
+
+[[canary]]
+name = "d3-l2707-an-audit-trail-waits-for-a-stops-files"
+gate = "D3"
+what = "a stop writes the next start's files before the audit trails are closed, and a kill meanwhile leaves their last records unattested"
+file = "crates/engram-server/src/process.rs"
+old = '''
+        host.shutdown_for_index_files(STOP_GRACE)
+    };
+    let trails = audit::close_every_trail(crate::STOP_WITHIN);
+'''
+new = '''
+        host.shutdown_for_index_files(STOP_GRACE)
+    };
+    WRITING_FILES.store(true, Ordering::Release);
+    let _ = host.write_index_files();
+    let trails = audit::close_every_trail(crate::STOP_WITHIN);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_clean_stop_leaves_every_range_index_file_the_next_start_adopts"
+fn = "a_stop_that_writes_its_files_past_the_orderly_bound_ends_with_all_of_them"
+expect = "an audit trail was open as the files were written"
+
+[[canary]]
+name = "d3-l2707-a-file-is-stamped-at-a-clock-no-log-records"
+gate = "D3"
+what = "a file is stamped at a clock that passed commits no log records, and the start after a stop refuses every file as ahead of its store"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let stamp = newest.min(c);
+'''
+new = '''
+            let stamp = newest.max(c);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_file_of_an_older_set_is_adopted_over_what_followed_it"
+fn = "a_stop_whose_clock_passed_what_the_log_records_leaves_its_files_adopted"
+expect = "refused the files of a clean stop"
+
+[[canary]]
+name = "d3-l2707-a-stop-leaves-its-files-for-statements-room"
+gate = "D3"
+what = "a stop is held under the line that keeps room for statements, and a server that stands near it leaves the next start its files to build"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+const FILES_AT_STOP_CEILING_PCT: u64 = 95;
+'''
+new = '''
+const FILES_AT_STOP_CEILING_PCT: u64 = 80;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "files_at_stop_tests::a_stop_writes_its_files_up_to_the_ceilings_margin"
+expect = "a stop at 85% of its ceiling left its files"
+
+[[canary]]
+name = "d3-l2707-a-stop-lets-go-of-its-graphs-before-their-files"
+gate = "D3"
+what = "a stop lets go of its graphs and gives its log up before it writes the next start's files, and writes none"
+file = "crates/engram-server/src/process.rs"
+old = '''
+    let report = if running_as_service() {
+'''
+new = '''
+    let report = if running_as_service() || !STOP_GRACE.is_zero() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_clean_stop_leaves_every_range_index_file_the_next_start_adopts"
+fn = "a_clean_stop_leaves_every_range_index_file_the_next_start_adopts"
+expect = "did not adopt every declared range index"

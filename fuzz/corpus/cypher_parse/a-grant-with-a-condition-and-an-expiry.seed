@@ -1,0 +1,1 @@
+GRANT READ ON GRAPH 1/1 TO analyst WHERE attr.region IN ['eu', 'uk'] AND attr.dept = 'risk' VALID UNTIL '2027-01-01T00:00:00Z'

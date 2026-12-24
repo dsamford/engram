@@ -284,8 +284,17 @@ fn f_group_commit_fsyncs_the_rotated_file() {
         let (_, below) = s
             .spill_sealed_into_reporting(dir.path(), &cache)
             .expect("spill");
-        s.checkpoint_wal(below.expect("boundary"))
-            .expect("checkpoint");
+        // The rotation's own sync handle, taken before its rename, is the
+        // one installed (the review of #28): one cloned after it could fail
+        // and leave the fsync on the replaced file.
+        let ((), t) = engram_observe::with_trace(|| {
+            s.checkpoint_wal(below.expect("boundary")).expect("checkpoint");
+        });
+        assert_eq!(
+            t.counters().get("store.wal checkpoint installed the rotation's own sync handle").copied(),
+            Some(1),
+            "the checkpoint did not install the rotation's handle"
+        );
         for i in 601..604u32 {
             put(&s, i);
         }

@@ -1,92 +1,128 @@
 # Connecting
 
-Engram speaks **Bolt**, the same wire protocol Neo4j uses, so stock Neo4j
-drivers connect without modification.
+Engram speaks **Bolt**, the wire protocol Neo4j uses, so a program reaches it
+through a Neo4j driver. This page gets you connected and says which options to
+set. The detail pages cover each driver, and what to do when a connection fails.
 
-```text
-bolt://host:7687
-```
+| page | what it answers |
+|---|---|
+| [Driver examples](./connecting-drivers.md) | complete programs for JavaScript, Python, Java, Go and Rust, with TLS, each way to log on, and retries. What a driver sends and receives. What has been tested. |
+| [Connection problems and limits](./connecting-problems.md) | what an error means, the handshake, connection limits, timeouts, backpressure |
 
-Use the `bolt://` scheme, not `neo4j://`. The latter asks for routing, which a
-single-process server does not provide.
+A program that embeds the engine needs no driver and no socket. See
+[Embedding Engram](../embedding/overview.md).
 
-## Drivers
+## The shortest working program
 
-Any Bolt 5.x driver should work. These are the ones the project has exercised:
-
-| language | package | notes |
-|---|---|---|
-| Python | `neo4j` | |
-| JavaScript / TypeScript | `neo4j-driver` | |
-| Rust | `engram-bolt::client` | a minimal synchronous client, in-tree, used by the benchmarks |
-
-> **The compatibility matrix is open, not closed.** Engram is deliberately not
-> claimed to be a Neo4j drop-in. Wire compatibility is demonstrated; full
-> driver-feature compatibility is not, and a driver that reaches for something
-> unimplemented will find out at runtime. If you exercise a driver Engram has
-> not, that is a useful thing to report.
-
-### Python
-
-```python
-from neo4j import GraphDatabase
-
-driver = GraphDatabase.driver("bolt://127.0.0.1:7687", auth=("", ""))
-with driver.session() as session:
-    for record in session.run("MATCH (p:Person) RETURN p.name AS name LIMIT 10"):
-        print(record["name"])
-driver.close()
-```
-
-### JavaScript
+This connects to a server on the same machine that has authentication turned
+off, as in [Getting started](../intro/getting-started.md). The empty name and
+password are ignored.
 
 ```js
 import neo4j from 'neo4j-driver'
 
 const driver = neo4j.driver('bolt://127.0.0.1:7687', neo4j.auth.basic('', ''))
-const session = driver.session()
-const result = await session.run('MATCH (p:Person) RETURN p.name AS name LIMIT 10')
-result.records.forEach(r => console.log(r.get('name')))
-await session.close()
+const { records } = await driver.executeQuery('RETURN 1 AS n')
+console.log(records[0].get('n').toNumber()) // 1
 await driver.close()
 ```
 
-## Authentication — read this
+```python
+from neo4j import GraphDatabase
 
-**Credentials are accepted and not verified.** Any username and password opens
-a session with full access, including empty ones.
-
-What *is* enforced is the protocol ordering: a `RUN` before `LOGON` is refused.
-That is the part a driver depends on, so drivers behave normally — but it is
-sequencing, not authentication.
-
-Do not treat the credentials your driver sends as a control. See
-[Security posture](./security.md).
-
-## What the handshake does
-
-Worth knowing if you are debugging a connection rather than using one.
-
-A Bolt connection opens with a four-byte magic preamble followed by sixteen
-bytes of version proposals. Engram offers two entries, written
-major.minor.range — Bolt 6.0, then 5.8 with a range of eight minors below it,
-which covers 5.0 through 5.8:
-
-```text
-6.0.0    and    5.8.8
+with GraphDatabase.driver("bolt://127.0.0.1:7687", auth=("", "")) as driver:
+    records, summary, keys = driver.execute_query("RETURN 1 AS n")
+    print(records[0]["n"])  # 1
 ```
 
-Two details are deliberate:
+Use the Python driver's 6.x releases. Older ones cannot connect
+([why](./connecting-drivers.md#python)).
 
-- **A wrong magic is refused at four bytes**, not after all twenty. Waiting for
-  the full preamble would leave a misdirected HTTP client hanging instead of
-  failing legibly.
-- **Manifest-style negotiation is supported**, so a driver that proposes the
-  manifest handshake gets a manifest reply rather than a fallback.
+## Choose the address
 
-After the handshake, `HELLO` then `LOGON`, and then statements.
+| the server | address |
+|---|---|
+| has a TLS certificate from an authority your system trusts | `bolt+s://db.example.com:7687` |
+| has a TLS certificate from your own authority | `bolt://…` with the driver's custom-authority setting ([example](./connecting-drivers.md#javascript)) |
+| has no TLS, and is on this machine | `bolt://127.0.0.1:7687` |
 
-## Checking what you connected to
+**Use a `bolt` scheme, never `neo4j://`.** A `neo4j://` driver asks the server
+for a routing table. Engram's answer always names `localhost:7687` as router,
+reader and writer, so such a driver works only on the server's own machine at
+the default port.
+
+`bolt+ssc://` encrypts and accepts any certificate, so it does not protect you
+from an impostor. Keep it for experiments.
+
+By default the server refuses to serve without TLS on an address that is not
+loopback. See [Security posture](./security.md).
+
+## Log on
+
+Authentication is on by default. With nothing configured, the server refuses
+every logon. The [configuration file](../reference/configuration.md) decides
+which of these it accepts:
+
+| what the driver sends | what the server checks it against |
+|---|---|
+| `basic`: a name and a password | a local account, `[[auth.local]]` |
+| `bearer`: a token | a single sign-on issuer, `[[oidc.issuer]]` |
+| no credentials, and a client certificate in the TLS handshake | a certificate identity, `[[auth.certificate]]` |
+| anything | nothing, when `[auth]` sets `mode = "off"`. The server accepts that only on loopback, unless the file also sets `allow_off_loopback = true` |
+
+A wrong password, an unknown account and a locked account all get the same
+answer: `Neo.ClientError.Security.Unauthorized`, `authentication failed`.
+
+```mermaid
+sequenceDiagram
+    participant D as Driver
+    participant S as Server
+    D->>S: TLS handshake (bolt+s)
+    D->>S: Bolt magic and version proposals
+    S->>D: chosen version
+    D->>S: HELLO
+    S->>D: server name, connection id
+    D->>S: LOGON (credentials)
+    S->>D: session bound to one graph
+    D->>S: RUN and PULL, or BEGIN
+```
+
+The diagram shows a connection opening. The session is bound to a graph at
+`LOGON`, and every statement before that is refused.
+
+## Databases and namespaces
+
+**A session serves one graph, and the driver knows it as the database
+`neo4j`.** Leave the driver's `database` setting out, or set it to `neo4j`. Any
+other name is refused with `Neo.ClientError.Database.DatabaseNotFound`.
+
+Engram divides data by **realm** (a tenant) and **namespace** (one graph of that
+tenant). A session's graph is chosen like this:
+
+1. The client may name integers `realm` and `namespace` in the Bolt `HELLO`
+   message.
+2. With authentication on, they are only a claim. `LOGON` binds them if the
+   identity belongs to that realm and may use that graph, and refuses the logon
+   otherwise.
+3. If the client names no realm, the session gets the identity's realm, when it
+   has exactly one. If it names no namespace, the session gets the server's
+   default namespace, 1.
+4. With authentication off, the default is realm 1, namespace 1.
+
+The JavaScript driver 6.2.0 has no setting for these two fields, and no test in
+the repository shows another official driver sending them. So with an official
+driver, plan for each account to use the default namespace of its one realm. The
+in-tree Rust client can name a namespace (`Client::over_in`).
+
+The server serves only the coordinates its configuration declares
+([`[[namespace]]`](../reference/configuration-auth.md#namespace)). To read another
+graph from a statement, use `USE NAMESPACE`. See
+[Shared namespaces](./shared-namespaces.md).
+
+A session bound to no graph can run administrative statements only. That is
+what an account whose roles only administer gets.
+
+## Check what you connected to
 
 ```cypher
 CALL dbms.components() YIELD name, versions, edition
@@ -95,65 +131,34 @@ RETURN name, versions, edition
 
 ```text
 name     versions     edition
-Engram   ["0.2.1"]    engram
+Engram   ["0.3.0"]    engram
 ```
 
-The server also announces itself in `HELLO`'s response as
-`engram/<version>` — deliberately honest rather than impersonating Neo4j.
-Drivers negotiate on the protocol version from the handshake, not on this
-string, so answering truthfully costs nothing a driver depends on. It is
-overridable (`BoltServer::set_server_agent`) for the case where a client is
-found that does read it, because "no driver reads it" is a claim about drivers
-that have been tested.
+## What differs from Neo4j
 
-## Routing and namespaces
-
-`HELLO` accepts `realm` and `namespace` extras, and the server resolves them to
-the graph serving that coordinate. Per-namespace id spaces make those graphs
-naturally isolated: a node id means nothing outside its own `(realm,
-namespace)`, so two namespaces cannot collide.
-
-A default server serves realm 1, namespace 1, and you will not meet this unless
-you go looking for it. It is not yet an access-control boundary — with no
-authentication there is no identity to bind a realm to. See
-[Roadmap](../roadmap.md).
-
-## Connection limits and timeouts
-
-| flag | default | what a client sees |
-|---|---|---|
-| `--max-connections N` | 512 | connections past the cap are not accepted |
-| `--read-timeout-secs N` | 300 | a connection quiet for N seconds is reaped |
-| `--row-budget N` | derived from the process's memory ceiling, printed at startup | a query materialising more than its share is refused |
-
-Each connection costs **two OS threads** — a reader and a writer — which is why
-there is a cap at all.
-
-The read timeout catches long analytical queries as well as idle peers, because
-a client waiting on a query is quiet. If you run queries past five minutes,
-raise it. See [Result paging](./result-paging.md).
-
-## Backpressure
-
-A connection may have a bounded number of unacknowledged bytes queued to the
-engine (8 MiB). Past that the reader parks rather than growing the queue, so a
-fast client against a slow engine is slowed rather than allowed to consume
-memory without limit.
-
-This is invisible in normal use and is the reason a pathological client cannot
-push the server over on its own.
-
-## Errors
-
-Failures arrive as standard Bolt `FAILURE` messages carrying Neo4j status
-codes, so driver error handling works unchanged. From Bolt 5.7 the failure map
-also carries `gql_status`, `description`, `neo4j_code` and a diagnostic record.
-
-See [Errors](../reference/errors.md).
+| | Engram |
+|---|---|
+| Server name | `engram/<version>`, not `Neo4j/…`. A driver that insists on `Neo4j/` refuses to connect |
+| Routing | one server, `bolt` schemes only |
+| Databases | one per session, named `neo4j` |
+| Impersonation | refused with `Neo.ClientError.Security.Forbidden` |
+| Paths | sent as a list of nodes and relationships, not as a `Path` object |
+| Fetch size | does not bound the server's memory. See [Result paging](./result-paging.md) |
+| Points | not supported |
+| Cypher | see [Cypher support](./cypher-support.md) and [the gaps](./cypher-support-gaps.md) |
 
 ## Next
 
-- [Cypher support](./cypher-support.md) — what the engine accepts and refuses.
-- [Result paging](./result-paging.md) — why your fetch size is not a memory
-  bound.
-- [Bolt and PackStream](../reference/bolt.md) — the message set in detail.
+- [Cypher support](./cypher-support.md): what you can run.
+- [Transactions](./transactions.md): what concurrent sessions see, and how to
+  retry.
+- [Bolt and PackStream](../reference/bolt.md): the messages in detail.
+
+## In the source
+
+| what | where |
+|---|---|
+| Offered versions, `HELLO`, `LOGON`, `ROUTE` | [`crates/engram-bolt/src/server.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/server.rs): `BoltServer`, `secure_hello`, `secure_logon`, `finish_logon`, `HOME_DB` |
+| Which realm a logon binds | [`crates/engram-bolt/src/session.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/session.rs): `logon_realm` |
+| Accounts, certificates and namespaces as configured | [`crates/engram-server/src/config.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/config.rs): `SecurityConfig`, `LocalAccountSetting`, `CertBindingSetting` |
+| Tests | [`crates/engram-bolt/tests/an_authenticating_session.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/tests/an_authenticating_session.rs), [`crates/engram-server/tests/an_undeclared_namespace_refuses_rather_than_being_created_empty.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/tests/an_undeclared_namespace_refuses_rather_than_being_created_empty.rs) |

@@ -106,6 +106,10 @@ where
 {
     let mut out = Vec::new();
     for row in rows {
+        // A cancellation checkpoint per call (remediation plan H11): a
+        // procedure called once per input row — an algorithm run per source
+        // — is a loop no row budget sees.
+        crate::cancel::check()?;
         for produced in produce(row)? {
             let mut r = row.clone();
             for b in bindings {

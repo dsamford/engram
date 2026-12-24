@@ -522,7 +522,7 @@ fn paged_store_answers_identically_and_binary_searches() {
     let store = g.shared_store();
     drop(g);
 
-    let dir = std::env::temp_dir().join("engram_edge_probe_into_paged");
+    let dir = std::env::temp_dir().join(format!("engram_edge_probe_into_paged-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
     let _cache = store.into_paged(&dir, 8 * 1024).expect("into_paged");
@@ -561,7 +561,7 @@ fn open_paged_dir_answers_identically() {
     let store = g.shared_store();
     drop(g);
 
-    let dir = std::env::temp_dir().join("engram_edge_probe_open_paged_dir");
+    let dir = std::env::temp_dir().join(format!("engram_edge_probe_open_paged_dir-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
     let _ = store.into_paged(&dir, 1024 * 1024).expect("into_paged");

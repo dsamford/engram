@@ -4,7 +4,8 @@
 use engram_key::{Kind, Namespace, Partition, Realm};
 use engram_store::overlay::SystemTarget;
 use engram_store::{
-    NamespaceRegistry, NamespaceRole, OverlayError, Store, StoredValue, TenantSession, system_put,
+    NamespaceRegistry, NamespaceRole, OverlayError, SYSTEM_REALM, Store, StoredValue,
+    TenantSession, system_put,
 };
 
 const SYS_NS: Namespace = Namespace(1);
@@ -281,4 +282,68 @@ fn a_cross_namespace_EDGE_is_an_ordinary_row() {
             .expect("endpoint"),
         Some(vec![1])
     );
+}
+
+#[test]
+fn a_redeclaration_is_refused_by_name_and_changes_nothing() {
+    let mut reg = registry();
+    assert_eq!(
+        reg.declare(NS_A, NamespaceRole::TenantOverlay(T_A)),
+        Err(OverlayError::AlreadyDeclared(NS_A.0)),
+        "the error says what happened, not that the namespace is undeclared"
+    );
+    assert_eq!(
+        reg.declare(SYS_NS, NamespaceRole::System),
+        Err(OverlayError::AlreadyDeclared(SYS_NS.0))
+    );
+    assert_eq!(reg.role_in(T_A, NS_A), Some(NamespaceRole::TenantOverlay(T_A)));
+}
+
+/// Namespace numbers are per realm: namespace 1 of one tenant and namespace 1
+/// of another are two graphs, and declaring both is legal. A system corpus's
+/// number is shared, so it can be neither.
+#[test]
+fn one_namespace_number_may_be_declared_in_many_realms_but_never_beside_a_system_corpus() {
+    let mut reg = NamespaceRegistry::new();
+    reg.declare(Namespace(1), NamespaceRole::TenantOverlay(Realm(7)))
+        .expect("realm 7");
+    reg.declare(Namespace(1), NamespaceRole::TenantOverlay(Realm(9)))
+        .expect("realm 9, same number");
+    assert!(reg.serves(Realm(7), Namespace(1)) && reg.serves(Realm(9), Namespace(1)));
+    assert!(!reg.serves(Realm(8), Namespace(1)), "an undeclared realm is not served");
+    assert_eq!(
+        reg.declare(Namespace(1), NamespaceRole::System),
+        Err(OverlayError::AlreadyDeclared(1))
+    );
+    reg.declare(Namespace(2), NamespaceRole::System).expect("a system corpus");
+    assert!(reg.serves(SYSTEM_REALM, Namespace(2)));
+    assert!(
+        !reg.serves(Realm(7), Namespace(2)),
+        "a system corpus is served under the system realm, not a tenant's"
+    );
+    assert_eq!(
+        reg.declare(Namespace(2), NamespaceRole::TenantOverlay(Realm(7))),
+        Err(OverlayError::AlreadyDeclared(2))
+    );
+}
+
+/// The registry grows by extension: the parent is untouched, so a reader
+/// holding it keeps a consistent view, and the capability is minted once per
+/// lineage — an extension cannot mint what its parent already has, nor can the
+/// parent mint after an extension did.
+#[test]
+fn an_extended_registry_leaves_its_parent_unchanged_and_shares_the_one_capability() {
+    let mut parent = registry();
+    let mut child = parent
+        .extended(Namespace(42), NamespaceRole::TenantOverlay(T_A))
+        .expect("extend");
+    assert!(child.serves(T_A, Namespace(42)));
+    assert!(!parent.serves(T_A, Namespace(42)), "the parent is unchanged");
+    assert!(child.serves(T_A, NS_A), "the child keeps every earlier declaration");
+    assert!(child.mint_system_write().is_some(), "the lineage's one mint");
+    assert!(parent.mint_system_write().is_none(), "the parent shares it");
+    let mut again = parent
+        .extended(Namespace(42), NamespaceRole::TenantOverlay(T_A))
+        .expect("extend again");
+    assert!(again.mint_system_write().is_none(), "a second extension shares it too");
 }

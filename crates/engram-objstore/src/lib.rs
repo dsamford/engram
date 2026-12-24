@@ -33,7 +33,7 @@ pub mod seal;
 
 pub use beacon::{DiscoverError, Discovered, RootBeacon, advance_root, discover_root};
 pub use fault::{FaultPlan, FaultTier};
-pub use seal::{FetchError, Placement, PolicyRefused, SegmentKind, StoreRefused, TierPolicy};
+pub use seal::{FetchError, Placement, PolicyRefused, SealedObject, SegmentKind, StoreRefused, TierPolicy};
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -376,34 +376,40 @@ impl Subsystem for ObjectStorage {
             .gate(
                 Gate::new(
                     "tier bytes are ciphertext, per realm",
-                    Canary::new("store the marker plain and assert the tier scan finds it — the violating control"),
+                    Canary::new("d3-a-tier-object-is-stored-in-the-clear"),
                 )
-                .and_canary(Canary::new("fetch a sealed segment under the wrong realm's key and assert refusal")),
+                .and_canary(Canary::new("d3-every-realm-derives-one-tier-key")),
+            )
+            .gate(
+                Gate::new(
+                    "an object opens only as what it was stored as",
+                    Canary::new("g6-a-tier-chunks-binding-leaves-out-its-blob"),
+                ),
             )
             .gate(
                 Gate::new(
                     "corrupt bytes never reach a caller",
-                    Canary::new("return fetched bytes without the hash check and assert the flipped byte is caught"),
+                    Canary::new("d3-fetched-bytes-skip-their-content-check"),
                 ),
             )
             .gate(
                 Gate::new(
                     "discovery never silently rewinds",
-                    Canary::new("truncate the listing below the local floor and assert refusal, not an older root"),
+                    Canary::new("g6-discovery-takes-a-root-below-its-floor"),
                 )
-                .and_canary(Canary::new("make the listed-but-unfetchable beacon skip to the next-oldest and assert refusal")),
+                .and_canary(Canary::new("g6-discovery-steps-down-past-an-unfetchable-root")),
             )
             .gate(
                 Gate::new(
                     "vector segments never leave tier 0",
-                    Canary::new("construct a policy routing vectors to tier 1 and assert boot refuses"),
+                    Canary::new("d3-a-policy-routes-vectors-to-tier-1"),
                 )
-                .and_canary(Canary::new("hand store_sealed a vector segment and assert the mis-tier refusal")),
+                .and_canary(Canary::new("d3-a-vector-segment-is-uploaded")),
             )
             .gate(
                 Gate::new(
                     "an under-answered presence query refuses",
-                    Canary::new("pad the shortfall as present and assert the never-uploaded chunk is detected"),
+                    Canary::new("d3-a-presence-shortfall-reads-as-present"),
                 ),
             )
     }

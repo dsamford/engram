@@ -1,0 +1,152 @@
+# Gate G12, tests reach a server over TLS: every test that talks to a server
+# connects through the shared harness, crates/engram-test-tls, which completes
+# and verifies a handshake before it hands a session back, and the server it
+# starts is configured as production's is, with [tls] set and no development
+# profile (the owner's direction of 2026-10-13). `cargo xtask hygiene` holds
+# every test source to it ("tests over TLS", xtask/src/plaintext_tests.rs),
+# with the tests of the plaintext policy itself listed by function in
+# xtask/plaintext-tests.txt; the harness's own tests hold its clients to
+# verifying what they connect to.
+#
+# The first three entries undo the rule in a test, and the fourth in the
+# benchmark's source, where its tests' sessions are begun, and the hygiene
+# gate must fail; the last two undo it in the harness, and the harness's
+# tests must fail. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g12-a-test-reaches-its-server-with-a-plaintext-bolt-client"
+gate = "G12"
+what = "a server test connects with a Bolt client over a socket of its own, which speaks plaintext Bolt to a TLS listener, in place of the harness's client"
+file = "crates/engram-server/tests/socket.rs"
+old = '''
+    let addr = start_server();
+    let mut c = engram_test_tls::connect(addr).expect("client reaches Ready");
+'''
+new = '''
+    let addr = start_server();
+    let mut c = engram_bolt::client::Client::connect(addr).expect("client reaches Ready");
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = "a plaintext Bolt connection"
+
+[[canary]]
+name = "g12-a-tests-server-runs-under-the-development-profile"
+gate = "G12"
+what = "a server test's configuration sets the development profile, which lets a session log on and administer over plaintext, so the server is not configured as production's is"
+file = "crates/engram-server/tests/socket.rs"
+old = '''
+    let text = format!(
+        "{}
+[[namespace]]
+'''
+new = '''
+    let text = format!(
+        "profile = \"development\"
+{}
+[[namespace]]
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = "the development profile, which is what lets"
+
+[[canary]]
+name = "g12-a-test-replaces-the-certificate-verifier"
+gate = "G12"
+what = "a server test builds a client configuration whose certificate verifier it may replace, so a session could accept a certificate nobody verified"
+file = "crates/engram-server/tests/socket.rs"
+old = '''
+fn connect_ready(addr: std::net::SocketAddr) -> Stream {
+    let mut s = engram_test_tls::stream(addr).expect("connect");
+'''
+new = '''
+fn connect_ready(addr: std::net::SocketAddr) -> Stream {
+    let _ = rustls::ClientConfig::builder().dangerous();
+    let mut s = engram_test_tls::stream(addr).expect("connect");
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = "a certificate verifier that is not webpki's"
+
+[[canary]]
+name = "g12-the-benchmark-replaces-the-certificate-verifier"
+gate = "G12"
+what = "the benchmark's floor, which begins the TLS session of every arm its tests time, builds a client configuration whose certificate verifier it may replace, outside any test item, so an arm could accept a certificate nobody verified"
+file = "crates/engram-bench/src/floor.rs"
+old = '''
+    fn open(&self, cid: usize, namespace: Option<u32>) -> io::Result<Client> {
+        let Some((cfg, name)) = &self.tls else {
+'''
+new = '''
+    fn open(&self, cid: usize, namespace: Option<u32>) -> io::Result<Client> {
+        let _ = rustls::ClientConfig::builder().dangerous();
+        let Some((cfg, name)) = &self.tls else {
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = "a certificate verifier that is not webpki's"
+
+[[canary]]
+name = "g12-the-harness-hands-back-a-session-before-its-handshake"
+gate = "G12"
+what = "the harness hands a session back with its handshake not begun, as a bare TLS stream does, so a peer that does not speak TLS is taken for one until the first read, and a test's session is not yet proved TLS"
+file = "crates/engram-test-tls/src/lib.rs"
+old = '''
+    let addr = sock.peer_addr()?;
+    let mut conn = ClientConnection::new(cfg, name).map_err(io::Error::other)?;
+    handshake_on(&mut conn, &sock).map_err(|cause| {
+        io::Error::new(
+            cause.kind(),
+            format!("the peer at {addr} did not complete a TLS handshake: {cause}"),
+        )
+    })?;
+    HANDSHAKES.fetch_add(1, Ordering::Relaxed);
+'''
+new = '''
+    let conn = ClientConnection::new(cfg, name).map_err(io::Error::other)?;
+    HANDSHAKES.fetch_add(1, Ordering::Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-test-tls"
+test = "the_harness_trusts_only_its_authority"
+fn = "a_server_that_does_not_speak_tls_is_refused_by_name"
+expect = "the harness took a plaintext peer for a TLS one"
+
+[[canary.must_fail]]
+package = "engram-test-tls"
+test = "the_harness_trusts_only_its_authority"
+fn = "a_socket_already_open_to_a_server_that_does_not_speak_tls_is_refused_by_name"
+expect = "was handed back as a TLS one"
+
+[[canary.must_fail]]
+package = "engram-test-tls"
+test = "the_harness_trusts_only_its_authority"
+fn = "a_session_over_a_socket_already_open_is_verified_before_it_is_handed_back"
+expect = "a completed handshake has a version"
+
+[[canary]]
+name = "g12-the-harness-verifies-the-address-in-place-of-the-name-a-test-gives"
+gate = "G12"
+what = "a test that names the host its server's certificate must carry has the address it connects to verified instead, so a certificate that does not carry the name is accepted"
+file = "crates/engram-test-tls/src/lib.rs"
+old = '''
+        let name = ServerName::try_from(self.1.to_string())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: {e}", self.1)))?;
+        Ok((vec![self.0], name))
+'''
+new = '''
+        let _ = ServerName::try_from(self.1.to_string())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: {e}", self.1)))?;
+        Ok((vec![self.0], ServerName::IpAddress(self.0.ip().into())))
+'''
+
+[[canary.must_fail]]
+package = "engram-test-tls"
+test = "the_harness_trusts_only_its_authority"
+fn = "a_certificate_that_does_not_carry_the_name_is_refused"
+expect = "was accepted for engram.invalid"

@@ -214,7 +214,7 @@ pub const SNB_SHAPES: &[Shape] = &[
     },
 ];
 
-/// The platform's read shapes on the SNB schema — a two-engine Bolt
+/// An application's read shapes on the SNB schema — a two-engine Bolt
 /// comparison by construction, so the catalogue declares them unsupported in
 /// every other dialect rather than half-mapping them.
 pub const SNB_PLATFORM_SHAPES: &[Shape] = &[
@@ -312,7 +312,7 @@ pub enum Dataset {
     Synthetic,
     /// ATTACH to a server that already holds an LDBC SNB corpus.
     Snb,
-    /// The SNB corpus read through the platform's access shapes.
+    /// The SNB corpus read through an application's access shapes.
     SnbPlatform,
 }
 
@@ -764,7 +764,7 @@ pub const PLATFORM_LAST: [&str; 8] = [
 ];
 
 /// Fifty literal ids from `key` up — the `NOT id IN [...]` and `id IN [...]`
-/// lists the platform sends. Rendered as a literal because the harness renders
+/// lists an application sends. Rendered as a literal because the harness renders
 /// statements, not parameters, on every engine alike.
 #[must_use]
 pub fn platform_id_list(key: u64, space: u64) -> String {
@@ -786,7 +786,7 @@ fn p(pairs: &[(&str, Param)]) -> BTreeMap<String, Param> {
 ///
 /// Every derived value the old `render_read` computed inline lives here, and
 /// only here: `is7-replies`'s decorrelating multiply, the synthetic
-/// aggregate's `key % 16`, the platform name pair, the algorithm shapes'
+/// aggregate's `key % 16`, an application name pair, the algorithm shapes'
 /// second endpoint. That is what lets the plan carry bound values and the
 /// Python executor carry no arithmetic at all.
 #[must_use]

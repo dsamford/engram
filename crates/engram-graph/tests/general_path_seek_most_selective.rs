@@ -6,10 +6,10 @@
 //! The production shape (2026-09-04), the email listing:
 //!
 //! ```text
-//! MATCH (n:UserDataNode {nodeType: 'email', userId: $userId})
-//! WHERE n.classified = true AND (n.abuseStatus IS NULL OR …)
+//! MATCH (n:Alder {nodeType: 'email', userId: $userId})
+//! WHERE n.classified = true AND (n.cedarFrond IS NULL OR …)
 //! WITH n ORDER BY n.createdAt DESC SKIP … LIMIT …
-//! OPTIONAL MATCH (n)-[:HAS_ASK]->(a:EmailAsk) …
+//! OPTIONAL MATCH (n)-[:SPROUTS_FROM]->(a:Saffron) …
 //! ```
 //!
 //! Every columnar operator declines it (a bare `n` leaves the stage), so the
@@ -210,7 +210,7 @@ fn every_shape_on_the_start_seeks_the_declared_selective_key() {
 /// A count that lifts an existence PROBE seeks too: the columnar aggregate
 /// used to skip its seek whenever a probe or degree was read (the per-id
 /// path binds neither) and walked the whole label probing every member —
-/// `{nodeType: 'email', userId: $u} WHERE exists((n)-[:HAS_ASK]->(:EmailAsk))`
+/// `{nodeType: 'email', userId: $u} WHERE exists((n)-[:SPROUTS_FROM]->(:Saffron))`
 /// probed 38k emails (96 ms) to answer for the 10 the index named. The
 /// sought ids are now the WALK's population, which binds probes as the
 /// whole-label walk does.
@@ -244,7 +244,7 @@ fn a_count_with_a_probe_walks_the_probe_over_the_seek() {
 /// declared index seeks per row instead of memoising a scan of the whole
 /// label; an undeclared correlated key keeps the memo. Both agree with the
 /// seek-less path. On the mirror `UNWIND o.watchlist AS ticker OPTIONAL
-/// MATCH (c:Company {primaryTicker: ticker})` built its memo over every
+/// MATCH (c:Company {chestnutEbb: ticker})` built its memo over every
 /// Company for 31 tickers — 34.7 s against Neo4j's 2.6 ms.
 #[test]
 fn a_declared_correlated_key_seeks_per_row_instead_of_memoising_the_label() {

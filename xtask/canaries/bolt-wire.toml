@@ -1,0 +1,558 @@
+# The gates of engram-bolt's `BoltWire` subsystem that no earlier registry
+# file holds. A HELLO coordinate bound unproven and a revoked subject's next
+# statement break G2: what a principal's grants decide is not enforced end to
+# end. A bookmark of the store's commit clock breaks G3. The caps on what a
+# peer sends before it logs on, the connection hold at LOGON, the workers'
+# share and a password LOGON beside bearer LOGONs whose introspection does not
+# answer break G4. The rest are the wire's own, D3: the handshake, the failure
+# protocol, LOGOFF, the trace marker, what is said before authentication, the
+# audit trail's refusal, the administrative transport and step-up, the
+# bootstrap token, a LOGON verified off its session's thread, and PackStream.
+# The gate's other canaries are named where their entries are: g2-enforcement,
+# g3-non-interference, g4, g4-tenant-shares, g5-audit-shares and
+# h11-auth-pool.
+#
+# Each change builds without a warning, as CI builds.
+
+# ─── The handshake ────────────────────────────────────────────────────────────
+
+[[canary]]
+name = "d3-the-manifest-offers-a-version-it-does-not-speak"
+gate = "D3"
+what = "the manifest reply offers 4.4 beside 6.0 and 5.8, so a client that picks 4.4 negotiates a version the server does not speak"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+const OFFERED: [(u8, u8, u8); 2] = [(6, 0, 0), (5, 8, 8)];
+'''
+new = '''
+const OFFERED: [(u8, u8, u8); 3] = [(6, 0, 0), (5, 8, 8), (4, 4, 0)];
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "wire"
+fn = "a_pick_outside_the_offer_is_refused"
+
+[[canary]]
+name = "d3-a-split-manifest-pick-negotiates-early"
+gate = "D3"
+what = "a handshake varint whose continuation bit says more is coming is read as complete, so a pick split across two reads negotiates on its first half"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            return Ok(Some((value, i + 1)));
+        }
+    }
+    Ok(None)
+'''
+new = '''
+            return Ok(Some((value, i + 1)));
+        }
+    }
+    Ok(Some((value, bytes.len())))
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "wire"
+fn = "the_pick_waits_for_a_whole_varint"
+
+[[canary]]
+name = "d3-an-unknown-manifest-version-is-taken-for-v1"
+gate = "D3"
+what = "a proposal of major 0xFF minor 2, a manifest version the server does not speak, is taken for Manifest v1, so a client offering only v2 and 4.x is answered with a manifest it cannot read instead of refused"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if proposals.contains(&MANIFEST_V1) {
+'''
+new = '''
+        if proposals.iter().any(|p| p[3] == 0xFF && (1..=2).contains(&p[2])) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "wire"
+fn = "no_common_version_refuses"
+
+[[canary]]
+name = "d3-a-version-range-is-read-as-its-top"
+gate = "D3"
+what = "a legacy proposal is read as its newest version alone, the range ignored, so a driver whose range covers a version the server speaks only below its newest fails to negotiate"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            let low = minor.saturating_sub(range);
+'''
+new = '''
+            let low = minor.saturating_sub(range.min(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "wire"
+fn = "a_range_whose_newest_version_is_not_offered_negotiates_inside_it"
+
+# ─── Sessions ─────────────────────────────────────────────────────────────────
+
+[[canary]]
+name = "d3-a-failed-session-keeps-answering"
+gate = "D3"
+what = "after a FAILURE the session goes on answering what it is sent instead of IGNORED until RESET, so a driver's pipelined statements behind a failed one run"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if self.state == State::Failed && tag != MSG_RESET {
+'''
+new = '''
+        if self.state == State::Failed && tag != MSG_RESET && tag == u8::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "wire"
+fn = "the_failure_protocol_IGNOREs_until_reset"
+
+[[canary]]
+name = "d3-logoff-keeps-the-previous-principals-streams-and-transaction"
+gate = "D3"
+what = "LOGOFF keeps the open streams and the open transaction, so the next principal to log on pulls the previous principal's rows and commits its buffered write"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                self.end_streams();
+                self.in_explicit_tx = false;
+                self.read_only_tx = false;
+                self.tx_deadline = None;
+                // A point-in-time transaction too: its view is of the graph the
+'''
+new = '''
+                self.in_explicit_tx = self.in_explicit_tx && self.txn.is_some();
+                self.read_only_tx = false;
+                self.tx_deadline = None;
+                // A point-in-time transaction too: its view is of the graph the
+'''
+
+[[canary.edit]]
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                if let Some(txn) = self.txn.end() {
+                    self.graph.rollback_owned(txn);
+                    sometimes!("bolt.logoff rolled back an open transaction", true);
+'''
+new = '''
+                if let Some(txn) = Option::<GraphTxn>::None {
+                    self.graph.rollback_owned(txn);
+                    sometimes!("bolt.logoff rolled back an open transaction", true);
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_result_computed_before_logoff_cannot_be_pulled_after_the_next_logon"
+fn = "an_unpulled_result_is_gone_after_logoff"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_result_computed_before_logoff_cannot_be_pulled_after_the_next_logon"
+fn = "an_uncommitted_transaction_is_rolled_back_by_logoff"
+
+[[canary]]
+name = "d3-the-trace-marker-is-honoured-unpermitted"
+gate = "D3"
+what = "the per-statement trace marker is honoured whether or not the operator, or the principal's TRACE, permits it, so any client makes its statements run traced"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            if trace_permitted {
+'''
+new = '''
+            if trace_permitted || marked {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "the_trace_marker_is_honoured_only_when_the_operator_permits_it"
+fn = "the_marker_traces_only_where_the_operator_permits_it"
+expect = "ignored, not honoured"
+
+[[canary]]
+name = "g2-a-hello-coordinate-binds-unproven"
+gate = "G2"
+what = "LOGON binds the coordinate HELLO named whether or not the principal's grants open it, so a principal of realm 1 that names realm 2 reads realm 2"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let proven = realm.filter(|r| {
+'''
+new = '''
+        let proven = realm.filter(|r| r.0 < u32::MAX || {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_hello_that_names_a_realm_it_cannot_prove_is_refused_at_logon"
+
+[[canary]]
+name = "g2-a-revoked-subject-starts-a-statement"
+gate = "G2"
+what = "the statement boundary passes every session without revalidating its policy, so a subject whose sessions were revoked, or whose token expired, runs its next statement"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let passed = match validity {
+'''
+new = '''
+        let passed = match validity {
+            _ if now < u64::MAX => Ok(true),
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_revoked_subject_is_refused_on_its_next_statement_and_a_catalogue_change_recompiles"
+
+[[canary]]
+name = "d3-hello-sends-the-serving-hint"
+gate = "D3"
+what = "HELLO under authentication carries the serving hint, so a peer nobody has identified is told what the server serves under"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        meta.insert("server".to_string(), Value::Str(agent));
+'''
+new = '''
+        meta.insert("server".to_string(), Value::Str(agent));
+        if let Some(hint) = self.serving_hint {
+            meta.insert(crate::serving::SERVING_KEY.to_string(), hint.to_value());
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "nothing_describing_the_server_is_sent_before_authentication"
+expect = "HELLO told an unauthenticated peer"
+
+# The logon fuzz target's invariants see it too (ledger L-818).
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "hostile"
+fn = "a_fuzzed_logon_never_authenticates_without_the_credential"
+
+[[canary]]
+name = "g3-a-bookmark-is-the-plain-commit-clock"
+gate = "G3"
+what = "an authenticated session is issued the plain `eg:<ts>` bookmark instead of one sealed under its realm's key, so a second tenant reads the first's commit count off it"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            Some(cipher) => crate::session::seal_bookmark(cipher, self.graph.realm(), ts),
+'''
+new = '''
+            Some(cipher) => {
+                let _ = cipher;
+                format!("eg:{ts}")
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_second_tenant_cannot_read_the_first_tenants_commit_count_from_a_bookmark"
+
+[[canary]]
+name = "d3-a-logon-whose-record-was-refused-succeeds"
+gate = "D3"
+what = "a LOGON whose record the audit sink refused is answered SUCCESS, so a session is granted off the record"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if self.auth.audit_refused {
+'''
+new = '''
+        if self.auth.audit_refused && out.len() == usize::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_record_refused_after_the_check_turns_a_success_into_audit_unavailable"
+expect = "nothing is granted off the record"
+
+# ─── Administration and the bootstrap token ───────────────────────────────────
+
+[[canary]]
+name = "d3-an-administrative-statement-runs-over-plaintext"
+gate = "D3"
+what = "the transport check is dropped, so an administrative statement from a plaintext session off loopback reaches the executor"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        } else if !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) {
+'''
+new = '''
+        } else if !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) && query.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_administrative_statement"
+fn = "an_administrative_statement_needs_tls_and_its_refusal_is_on_the_record"
+
+[[canary]]
+name = "d3-plaintext-loopback-administers-outside-development"
+gate = "D3"
+what = "plaintext from loopback administers whether or not the server lets loopback administer, so outside the development profile a plaintext session through a proxy on the host reaches the executor"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        } else if !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) {
+'''
+new = '''
+        } else if !(self.auth.tls || self.auth.loopback) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_administrative_statement"
+fn = "an_administrative_statement_over_plaintext_loopback_is_refused_outside_development"
+expect = "an administrative statement over plaintext loopback ran"
+
+[[canary]]
+name = "d3-an-administrative-statement-needs-no-step-up"
+gate = "D3"
+what = "the step-up check is dropped, so an administrator who logged on with a password alone rotates keys"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        } else if sec.admin_step_up && !bootstrap && !strong {
+'''
+new = '''
+        } else if sec.admin_step_up && !bootstrap && !strong && query.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_administrative_statement"
+fn = "an_administrative_statement_without_step_up_is_refused"
+
+[[canary]]
+name = "d3-the-bootstrap-token-is-checked-off-loopback"
+gate = "D3"
+what = "the bootstrap token presented off loopback is checked instead of refused before it is, so a remote attempt spends a token that leaked"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if creds.claimed() == Some(engram_authz::BOOTSTRAP_PRINCIPAL) && !self.auth.loopback {
+'''
+new = '''
+        if creds.claimed() == Some(engram_authz::BOOTSTRAP_PRINCIPAL) && !self.auth.loopback && out.len() == usize::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_administrative_statement"
+fn = "the_bootstrap_token_is_refused_off_loopback_without_being_spent"
+
+[[canary]]
+name = "d3-a-plaintext-bootstrap-logon-is-taken-outside-development"
+gate = "D3"
+what = "the bootstrap token presented over plaintext loopback is checked whether or not the server lets loopback administer, so outside the development profile a plaintext LOGON with it is answered SUCCESS"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if creds.claimed() == Some(engram_authz::BOOTSTRAP_PRINCIPAL) && !self.auth.tls && !self.auth.loopback_administers {
+'''
+new = '''
+        if creds.claimed() == Some(engram_authz::BOOTSTRAP_PRINCIPAL) && !self.auth.tls && !self.auth.loopback_administers && out.len() == usize::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_administrative_statement"
+fn = "the_bootstrap_token_over_plaintext_loopback_is_refused_outside_development_without_being_spent"
+expect = "the bootstrap token opened a session over plaintext"
+
+# ─── A LOGON verified off its session's thread ────────────────────────────────
+
+[[canary]]
+name = "d3-a-handed-over-logon-is-answered-before-its-verdict"
+gate = "D3"
+what = "a LOGON handed over to be verified is answered SUCCESS at the hand-over and the session taken for ready, so a RUN pipelined behind it is answered before its credential is verified"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            self.state = State::Authenticating;
+            sometimes!("bolt.a logon was handed over to be verified off its session's thread", true);
+            return Ok(());
+'''
+new = '''
+            self.state = State::Ready;
+            sometimes!("bolt.a logon was handed over to be verified off its session's thread", true);
+            return self.send(out, MSG_SUCCESS, vec![Pack::Value(Value::Map(BTreeMap::new()))]);
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_deferred_logon_answers_nothing_until_its_verdict_is_delivered"
+expect = "answered before its credential was verified"
+
+[[canary]]
+name = "d3-a-handed-over-logon-skips-the-throttles-second-look"
+gate = "D3"
+what = "a LOGON handed over is verified without asking the throttle again where it is verified, so of five LOGONs handed over together, all are verified though the first failures should have throttled the rest"
+file = "crates/engram-bolt/src/session.rs"
+old = '''
+        let outcome = match checked {
+'''
+new = '''
+        let outcome = match checked.or(Ok(())) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "logons_handed_over_together_are_throttled_as_their_failures_count"
+expect = "the throttle frees two failures and blocks after the third"
+
+# ─── What a peer may cost before and at LOGON ─────────────────────────────────
+
+[[canary]]
+name = "g4-a-message-before-logon-has-no-value-cap"
+gate = "G4"
+what = "a message before LOGON succeeds is decoded without the value cap, so a HELLO of 5,000 one-byte integers is decoded whole and answered SUCCESS, and one of 64 million costs gigabytes before anyone is identified"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                    if self.preauth() {
+                        d = d.with_value_cap(PREAUTH_MAX_VALUES);
+'''
+new = '''
+                    if self.preauth() && message.is_empty() {
+                        d = d.with_value_cap(PREAUTH_MAX_VALUES);
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_preauth_hello_beyond_a_small_cap_is_refused_before_decoding"
+expect = "a HELLO of 5,000 values was answered"
+
+# Over a real socket too (remediation plan V13, ledger L-1199).
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_hostile_session_cases_hold_over_a_real_socket"
+fn = "a_ten_thousand_key_hello_over_a_socket_is_refused_and_the_server_keeps_serving"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "hostile_cases_over_a_socket"
+fn = "the_hostile_cases_are_refused_by_name_over_a_socket"
+
+[[canary]]
+name = "g4-a-message-before-logon-is-held-to-the-sessions-cap"
+gate = "G4"
+what = "an unauthenticated session is held to the session's message cap instead of 64 KiB, so 128 KiB of an unterminated HELLO is buffered from a peer nobody has identified"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if self.preauth() && self.max_message_bytes > PREAUTH_MAX_MESSAGE_BYTES {
+'''
+new = '''
+        if self.preauth() && self.max_message_bytes > PREAUTH_MAX_MESSAGE_BYTES && self.max_message_bytes == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_preauth_hello_beyond_a_small_cap_is_refused_before_decoding"
+expect = "128 KiB of a message before authentication was buffered"
+
+# Over a real socket too (remediation plan V13, ledger L-1199).
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_hostile_session_cases_hold_over_a_real_socket"
+fn = "a_one_mebibyte_logon_credential_over_a_socket_is_refused_and_the_server_keeps_serving"
+
+[[canary]]
+name = "g4-a-logon-takes-no-connection-hold"
+gate = "G4"
+what = "LOGON takes no place under the connection caps, so a realm's fifth session of eight slots logs on while its neighbour's next one waits for a slot"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if let Some(caps) = self.auth.connection_caps.clone() {
+'''
+new = '''
+        if let Some(caps) = self.auth.connection_caps.clone().filter(|_| false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "one_realm_cannot_hold_every_connection_slot"
+fn = "one_realm_cannot_hold_every_connection_slot"
+expect = "LOGON was accepted with realm 1 holding half of the eight connection slots"
+
+[[canary]]
+name = "g4-a-realm-shares-the-workers-at-workers-less-one"
+gate = "G4"
+what = "each realm may run on every worker but one whatever the number of realms served, so while realms 1, 3 and 4 run statements that do not end, the quiet realm's RETURN 1 gets no worker"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    (workers > 1 && realms > 1).then(|| ((workers - 1) / (realms - 1)).max(1))
+'''
+new = '''
+    (workers > 1 && realms > 1).then(|| ((workers - 1) / (realms - 1).min(1)).max(1))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "its worker is held"
+
+[[canary]]
+name = "g4-a-password-logon-waits-behind-unanswered-introspection"
+gate = "G4"
+what = "requests to the identity providers are not held to a number at once, so bearer LOGONs whose introspection never answers take every thread that verifies credentials, and a password LOGON over the wire waits behind them"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < self.requests_at_once).then_some(n + 1));
+'''
+new = '''
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n + 1));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_unreachable_identity_provider_does_not_stall_the_engine"
+fn = "a_provider_that_stops_answering_introspection_leaves_a_thread_for_a_password_logon"
+expect = "every thread verifying credentials waited on introspection"
+
+# ─── PackStream ───────────────────────────────────────────────────────────────
+
+[[canary]]
+name = "d3-packstream-swaps-two-int-widths"
+gate = "D3"
+what = "an integer in the 16-bit range is written as an INT_32, so the bytes on the wire differ from the encoding every driver expects of it"
+file = "crates/engram-bolt/src/packstream.rs"
+old = '''
+            out.push(0xC9);
+            out.extend_from_slice(&(i as i16).to_be_bytes());
+'''
+new = '''
+            out.push(0xCA);
+            out.extend_from_slice(&i32::from(i as i16).to_be_bytes());
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "wire"
+fn = "integer_width_goldens"
+
+# ─── The administrative authority a certificate verified to ───────────────────
+
+[[canary]]
+name = "d3-an-administrative-root-is-named-by-its-issuer-dn"
+gate = "D3"
+what = "a client certificate's authority is named by its issuer's distinguished name instead of by the anchor its chain verified to, so an intermediate a workload authority minted under the administrative authority's name is taken for that authority, and its certificates step up"
+file = "crates/engram-server/src/tls.rs"
+old = '''
+        let at = roots.anchors.iter().position(|a| a == path.anchor()).ok_or_else(unknown)?;
+'''
+new = '''
+        let at = roots
+            .anchors
+            .iter()
+            .position(|a| a.subject.as_ref() == leaf.issuer())
+            .or_else(|| roots.anchors.iter().position(|a| a == path.anchor()))
+            .ok_or_else(unknown)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "bolt_over_tls"
+fn = "a_peer_certificate_names_the_root_it_verified_to"
+expect = "an intermediate under the administrative authority's name was taken for that authority"

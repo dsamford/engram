@@ -1,0 +1,92 @@
+# The property-column cache's lock, taken one way, under a gate of
+# GraphLayer's (ledger L-2626).
+#
+# Every short read of a graph takes the cache's lock to learn whether its
+# columns are current, and a fold merged and sized a column of 1.23 million
+# values under it: every worker waited. The lock is now taken in one place,
+# which counts it found held and marks the thread holding it, so that work the
+# size of a column panics there in a build with the test hooks, but for the
+# work the cache's code still does under it, named.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-the-columns-lock-counts-no-lock-found-held"
+gate = "D3"
+what = "the cache's lock is waited for without a look first, so a lock another thread holds is never counted, and the reads held behind a fold leave no trace in engram_property_column_lock_found_taken_total"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        let guard = match self.prop_columns.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                counters::PROP_COLUMN_LOCK_FOUND_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.prop_columns.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+"""
+new = """
+        let guard = self.prop_columns.lock().unwrap_or_else(|e| e.into_inner());
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_lock_found_held_is_counted_and_waited_for"
+expect = "a lock found held was not counted"
+
+[[canary]]
+name = "d3-a-road-takes-the-columns-lock-itself"
+gate = "D3"
+what = "a road takes the cache's lock past the one helper, so it is neither counted found held nor marked, and work under it escapes the panic"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+            let cache = self.columns_lock();
+            r.prop_columns = cache.entries.len();
+"""
+new = """
+            let cache = self.prop_columns.lock().unwrap_or_else(|e| e.into_inner());
+            r.prop_columns = cache.entries.len();
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::the_cache_is_locked_in_one_place"
+expect = "lib.rs takes the cache's lock past"
+
+[[canary]]
+name = "d3-a-copy-of-a-held-column-may-run-under-the-columns-lock"
+gate = "D3"
+what = "a fold's copy of a held column is let pass under the cache's lock, so a road that made it there would hold every short read of the graph for the copy and no test would say so"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align"];
+"""
+new = """
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align", "fold_a_held_column"];
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::work_the_size_of_a_column_panics_under_the_lock"
+expect = "ran under the cache's lock without a panic"
+
+[[canary]]
+name = "d3-a-fold-is-counted-as-a-whole-reads-whoever-read"
+gate = "D3"
+what = "every fold is counted as a whole-label read's, so engram_property_column_folds_by_reader_total cannot say how many seeks, hops and partial walks fold"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        counters::PROP_COLUMN_FOLDS_BY_READER[reader as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+"""
+new = """
+        counters::PROP_COLUMN_FOLDS_BY_READER[(reader as usize).min(0)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_fold_is_counted_by_its_reader"
+expect = "a seek's fold was not counted as a seek's"

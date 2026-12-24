@@ -1,299 +1,141 @@
 # Cypher procedures
 
-Sixty-one procedures, declared in one catalogue (`engram-proc`). Eight are the
-data, introspection and operational procedures below; the other fifty-three are
-the graph algorithms, most of which are named by a scheme rather than listed one
-by one — see [Graph algorithms](#graph-algorithms). Any other name is refused with
-`Neo.ClientError.Statement.NotSupported`.
-
-> **`YIELD` is required only when the `CALL` is not the last clause.** A `CALL`
-> that ends a query returns the procedure's declared output columns, as
-> openCypher specifies:
->
-> ```cypher
-> CALL dbms.components()
-> ```
->
-> Anywhere else, `YIELD` is required and naming the columns is what binds them:
-> `CALL db.labels() RETURN label` is refused, because binding a procedure's
-> outputs implicitly would let a later clause capture a variable nobody wrote.
-
-Procedure names arrive lowercased (the parser's rule for callables), but
-`YIELD` field names are identifiers and keep their case, so the Neo4j spellings
-like `relationshipType` are matched exactly.
-
-## Data procedures
-
-### `db.index.vector.queryNodes`
-
-```cypher
-CALL db.index.vector.queryNodes(indexName, numberOfNearestNeighbours, query)
-YIELD node, score
-RETURN node.title AS title, score
-```
-
-| argument | type | |
-|---|---|---|
-| `indexName` | `String` | must name an existing vector index |
-| `numberOfNearestNeighbours` | `Integer` | how many results |
-| `query` | `List<Float\|Int>` | the query |
-
-Arguments are positional, so nothing has to spell those names — but they are
-the Neo4j spellings and they are what a wrong-arity refusal prints, so a
-message quoting `numberOfNearestNeighbours` is quoting this table.
-
-Yields `node` and `score`. The metric is **cosine similarity**, so an exact
-match scores 1.0:
-
-```text
-t      score
-a      1.0
-c      0.9938837346736189
-```
-
-Small indexes are answered by an exact scan; past 2,048 vectors an HNSW graph
-serves them. The graph is searched in `f32` over a beam of `max(400, 4k)`
-candidates, and every candidate the search returns is re-scored with the exact
-f64 cosine before it is ranked — so the approximation is in which candidates
-are considered and never in how they are ordered. Both paths are
-deterministic: the graph's level assignment draws from a hash of the element's
-own id rather than from ambient randomness, so two builds over one content
-produce the same graph.
-
-### `db.index.fulltext.queryNodes`
-
-```cypher
-CALL db.index.fulltext.queryNodes(indexName, queryString)
-YIELD node, score
-RETURN node.title AS title, score
-```
-
-Yields `node` and `score`. **Scoring is BM25 for an index created on a stock
-server, and term frequency for one created before that field existed.** The
-scoring is stamped into the index's catalogue row when the index is created
-and never re-derived, so an upgrade cannot re-rank an existing index — an
-absent field reads back as term frequency, which is what makes the change
-invisible to a deployment that already has indexes. `--no-bm25-by-default`
-stamps term frequency into anything created after it. `k1` and `b` are
-Lucene's 1.2 and 0.75 and are not configurable, and `SHOW INDEXES` does not
-report which scoring an index carries.
-
-The tokenizer splits on non-alphanumerics and lowercases; there is no
-stemming, no stopwords and no configurable analyzer.
-
-## Introspection
-
-Answered from maintained statistics and the crate version — no scans.
-
-### `db.labels`
-
-```cypher
-CALL db.labels() YIELD label RETURN label ORDER BY label
-```
-
-### `db.relationshipTypes`
-
-```cypher
-CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType
-```
-
-### `db.propertyKeys`
-
-```cypher
-CALL db.propertyKeys() YIELD propertyKey RETURN propertyKey
-```
-
-### `dbms.components`
+A procedure is a named operation you run from Cypher with `CALL`. Engram has 85 of them: searches over
+indexes, graph algorithms, the change feed, reads at an earlier point, exports and operational calls. Use
+this page to find one and its signature, and follow the link for arguments, examples and refusals.
 
 ```cypher
 CALL dbms.components() YIELD name, versions, edition
 RETURN name, versions, edition
 ```
 
-```text
-name     versions     edition
-Engram   ["0.2.1"]    engram
-```
+## How to call one
 
-The version is the crate version the server was built from. Useful as a
-connectivity check: if this returns, the wire, the parser, the interpreter and
-the procedure surface are all working.
+Arguments are positional and the parentheses are required. Procedure names are case-insensitive. The columns
+in `YIELD` are case-sensitive.
 
-### `db.awaitIndexes`
-
-```cypher
-CALL db.awaitIndexes() YIELD ok RETURN ok
-```
-
-| argument | type | |
-|---|---|---|
-| `timeOutSeconds` | `Integer`, optional | accepted and ignored |
-
-Yields `ok`, which is always `true`, returned immediately. Drivers call this on
-connect and expect to block until index builds finish; here there is nothing to
-wait for, because an index is built single-flight on the read path that first
-needs it rather than by a background job, so no build is ever outstanding
-between statements. The `true` is therefore a statement that nothing is
-pending, not a promise that a job completed.
-
-## Operational
-
-### `engram.checkpoint`
-
-```cypher
-CALL engram.checkpoint()
-YIELD spilled, segments, resident, tail
-RETURN spilled, segments, resident, tail
-```
-
-| field | meaning |
+| rule | example |
 |---|---|
-| `spilled` | segments written to disk by this call |
-| `segments` | segments on disk afterwards |
-| `resident` | segments still in memory |
-| `tail` | versions still in the unsealed tail |
+| A `CALL` that ends the query returns every declared column. | `CALL db.labels()` |
+| Anywhere else, `YIELD` is required and names the columns to bind. | `CALL db.labels() YIELD label RETURN label` |
+| `AS` renames a column, and `WHERE` filters the rows. | `CALL db.labels() YIELD label AS l WHERE l STARTS WITH 'P' RETURN l` |
+| A procedure runs once for each input row. | `MATCH (d:Doc) CALL db.create.setNodeVectorProperty(d, 'embedding', [0.1, 0.9])` |
+| The two `db.create.*` procedures yield nothing. Rows pass through them, and they never need `YIELD`. | as above |
 
-**Paged mode only** — refused otherwise, rather than silently doing nothing.
+`YIELD *` is not accepted: name the columns. A `YIELD` of a column the procedure does not have is refused,
+and the message lists the ones it does.
 
-This is what a drain-before-shutdown hook calls, and what bounds resident
-memory. In order, it:
+**Whole-number floats.** Some drivers send every number as a float. A count argument of a search procedure
+(`k`, `limit`, `skip`), the `ttlSeconds` of `engram.snapshot.pin` and the `appliedThrough` of
+`engram.follower.advance` accept a float whose value is whole: `10.0` is `10`, and `2.5` is refused. Cypher's
+own `SKIP`, `LIMIT` and `SEARCH … LIMIT`, function arguments, index options and the `limit` of
+`db.cdc.query` take an integer only.
 
-1. seals whatever the tail holds;
-2. writes every resident sealed segment into the paged directory, so
-   `resident` falls and `segments` rises, and checkpoints the WAL behind the
-   segments it wrote, so the next start has nothing to replay into a fresh
-   segment;
-3. brings every derived structure current — refresh passes until nothing is
-   deferred (at most 64), then a warm of whatever is still stale — and
-   persists the derived sidecar, named for the sealed set the next start will
-   find, so that start adopts the structures instead of rebuilding them.
+## Which page to read
 
-Step 3 runs only with headroom: when a memory ceiling is set and the resident
-set is over half of it, the drain is skipped and the server logs that it was.
-Bringing everything current after a large delete can briefly need a great deal
-of memory, and a skipped drain costs only a slower next start. The counts in
-the reply are read after all of it, so a write that lands meanwhile shows in
-`tail` rather than hiding behind the call's own seal.
+| page | answers |
+|---|---|
+| [Search and vectors](./procedures-search.md) | How do I search a vector, full-text or sparse index, fuse or rerank results, or write an embedding? |
+| [Graph algorithms](./procedures-algorithms.md) | How do I run PageRank, communities, centrality or shortest paths, and configure them? |
+| [Change feed](./procedures-change-feed.md) | How do I follow every committed change, and when is a position refused? |
+| [Point-in-time reads](./procedures-snapshots.md) | How do I read the graph as it stood earlier? |
+| [Exports](./procedures-exports.md) | How do I take a label or a relationship type out of the graph? |
+| [Introspection and operations](./procedures-operations.md) | What is in the graph, are its constraints sound, and how do I checkpoint, adopt identities or follow another engine? |
 
-It is **not** what keeps acknowledged writes. Paged mode is durable —
-`--paged-dir DIR` opens `DIR/engram.wal` unconditionally, and that log is
-appended and `fsync`'d before a write is acknowledged and replayed into the
-tail on open — so a crash without a checkpoint loses nothing that was
-acknowledged. See [Durability and recovery](../using/durability.md).
+## Every procedure
 
-## Graph algorithms
+An argument in square brackets is optional. **Mode** says what a call needs:
 
-Fifty-three of the sixty-one catalogue entries are `engram.algo.*`. Most are
-not listed here, because they are a grid rather than a list: twelve algorithms
-times four modes, plus five names that do not fit the grid.
-
-The shape is `engram.algo.<algorithm>.<mode>`. The modes are `stream` (a row
-per node), `stats` (one summary row), `mutate` (publish into the result cache
-under a caller-chosen key) and `write` (persist as a node property). The
-twelve algorithms are `pageRank`, `wcc`, `scc`, `degree`, `closeness`,
-`betweenness`, `bfs`, `sssp`, `triangleCount`,
-`localClusteringCoefficient`, `labelPropagation` and `louvain`.
-
-The five outside the grid are `engram.algo.kShortestPaths.stream`, which has a
-stream mode only because a route is not a per-node value;
-`engram.algo.result.list`, `.stream` and `.drop`, which read and remove what
-`mutate` published; and `engram.algo.project`, below.
-
-All fifty-three have a body: the interpreter routes the `engram.algo.` prefix
-to the algorithm runner, whose own dispatch covers all twelve algorithms and
-all four modes, and the five names above are handled before it. The
-catalogue's fallthrough arm exists anyway and refuses with "declared but not
-implemented", because a catalogue entry with no body is a mistake made at
-compile time and a database that panics on it is the worse outcome.
-
-### `engram.algo.kShortestPaths.stream`
-
-```cypher
-MATCH (s:Person {name: 'Ann'}), (t:Person {name: 'Bo'})
-CALL engram.algo.kShortestPaths.stream({nodeLabels: ['Person'],
-  relationshipTypes: ['KNOWS'], sourceNode: id(s), targetNode: id(t), k: 3})
-YIELD index, totalCost, nodeIds
-RETURN index, totalCost, nodeIds ORDER BY index
-```
-
-The `k` shortest **loopless** routes between two nodes, by Yen's algorithm.
-`sourceNode` and `targetNode` are required and are node ids; `k` defaults to 1.
-Yields `index`, `sourceNode`, `targetNode`, `totalCost`, `nodeIds` and `asOf`,
-one row per route, and fewer than `k` rows when the graph holds fewer distinct
-routes.
-
-### `engram.algo.project`
-
-```cypher
-MATCH (a:Person)-[r:KNOWS]->(b:Person)
-WITH collect({source: id(a), target: id(b), weight: 1.0 / (1.0 + r.years)}) AS edges
-CALL engram.algo.project({name: 'knows', nodeLabels: ['Person'], edges: edges})
-YIELD projection
-MATCH (s:Person {name: 'Ann'}), (t:Person {name: 'Bo'})
-CALL engram.algo.kShortestPaths.stream({projection: projection,
-  sourceNode: id(s), targetNode: id(t), k: 3})
-YIELD index, totalCost
-RETURN index, totalCost ORDER BY index
-```
-
-Builds an in-memory projection from **rows** rather than from stored
-relationships, for an algorithm whose edge weights are computed by the query
-rather than read from a property. It writes nothing to the graph.
-
-| config key | | |
+| mode | in a read-only transaction | right needed when sessions authenticate |
 |---|---|---|
-| `name` | `String`, required | non-empty, and must not contain `#` |
-| `nodeLabels` | `String` or `List<String>` | the vertices — so a node with no edges is still in the graph |
-| `edges` | `List<Map>`, required | each `{source, target, weight}`; `source` and `target` are nodes or node ids |
-| `orientation` | `NATURAL` (default), `REVERSE` or `UNDIRECTED` | |
+| read | allowed | `READ` on the graph |
+| write | refused | `WRITE` on the whole graph |
+| dbms | allowed | `READ` on the graph |
+| server | as its read or write kind | the `server_admin` role |
 
-Yields `projection`, `nodeCount`, `relationshipCount`, `outsideProjection` and
-`asOf`. Pass the yielded `projection` handle to an algorithm as its
-`projection:` key; it cannot be combined with `nodeLabels`,
-`relationshipTypes`, `relationshipWeightProperty` or `orientation`, because the
-projection has already fixed all four. Any other config key is refused.
+A few calls need more, noted in the table. See [Administration](../using/administration-grants.md#the-statements).
 
-A missing or non-numeric weight is **refused, never defaulted**: a projection
-whose every weight the caller computed has no business guessing one. The
-projection lives only until the statement that built it ends, and it must be
-built once, after an aggregation such as `collect()`, not per row of a
-parallel stage. Its size counts against the projection byte ceiling.
+| procedure | mode | purpose |
+|---|---|---|
+| [`ai.text.embedBatch(resources, provider, [configuration])`](./procedures-search.md#aitextembedbatch) | read | embed a list of texts in one provider call |
+| [`db.awaitIndexes([timeOutSeconds])`](./procedures-operations.md#dbawaitindexes) | read | answer `true` at once, for drivers that call it |
+| [`db.cdc.current()`](./procedures-change-feed.md) | read | the position after the graph's last change |
+| [`db.cdc.earliest()`](./procedures-change-feed.md) | read | the oldest position the feed can answer from |
+| [`db.cdc.query(from, [selectors], [options])`](./procedures-change-feed.md) | read | the changes after a position |
+| [`db.create.setNodeVectorProperty(node, key, vector)`](./procedures-search.md#dbcreatesetnodevectorproperty) | write | store a node's vector as `VECTOR<FLOAT32>` |
+| [`db.create.setRelationshipVectorProperty(relationship, key, vector)`](./procedures-search.md#dbcreatesetnodevectorproperty) | write | the same for a relationship |
+| [`db.index.fulltext.queryNodes(indexName, queryString, [options])`](./procedures-search.md#dbindexfulltextquerynodes) | read | full-text search |
+| [`db.index.vector.queryNodes(indexName, numberOfNearestNeighbours, query)`](./procedures-search.md#dbindexvectorquerynodes) | read | nearest nodes in a vector index |
+| [`db.index.vector.queryRelationships(indexName, numberOfNearestNeighbours, query)`](./procedures-search.md#dbindexvectorqueryrelationships) | read | nearest relationships in a vector index |
+| [`db.labels()`](./procedures-operations.md#what-is-in-the-graph) | read | every label in use |
+| [`db.propertyKeys()`](./procedures-operations.md#what-is-in-the-graph) | read | every property name the graph has used, deleted ones included |
+| [`db.relationshipTypes()`](./procedures-operations.md#what-is-in-the-graph) | read | every relationship type in use |
+| [`dbms.components()`](./procedures-operations.md#dbmscomponents) | dbms | the server's name, version and edition |
+| [`engram.algo.<algorithm>.stream([config])`](./procedures-algorithms.md) | read | one row per node, for each of the twelve algorithms below |
+| [`engram.algo.<algorithm>.stats([config])`](./procedures-algorithms.md) | read | one summary row |
+| [`engram.algo.<algorithm>.mutate([config])`](./procedures-algorithms.md) | write | keep the result in memory under a key |
+| [`engram.algo.<algorithm>.write([config])`](./procedures-algorithms.md) | write | store the result as a node property |
+| [`engram.algo.kShortestPaths.stream([config])`](./procedures-algorithms.md#engramalgokshortestpathsstream) | read | the `k` shortest loopless routes between two nodes |
+| [`engram.algo.project([config])`](./procedures-algorithms.md#engramalgoproject) | read | build a graph for an algorithm from rows |
+| [`engram.algo.result.list()`](./procedures-algorithms.md#reading-a-kept-result) | read | the results `mutate` kept |
+| [`engram.algo.result.stream(config)`](./procedures-algorithms.md#reading-a-kept-result) | read | the rows of a kept result |
+| [`engram.algo.result.drop(config)`](./procedures-algorithms.md#reading-a-kept-result) | write | remove a kept result |
+| [`engram.checkpoint()`](./procedures-operations.md#engramcheckpoint) | write, server | seal and spill the paged store |
+| [`engram.constraints.check()`](./procedures-operations.md#engramconstraintscheck) | read | verify uniqueness and key constraints, member by member |
+| [`engram.export.file(label, file, [options])`](./procedures-exports.md#engramexportfile) | read, and the `EXPORT` grant | write a label or type to a file on the server |
+| [`engram.export.nodes(label, [options])`](./procedures-exports.md#engramexportnodes) | read | return a label's nodes as rows |
+| [`engram.export.relationships(type, [options])`](./procedures-exports.md#engramexportrelationships) | read | return a type's relationships as rows |
+| [`engram.follower.advance(stream, appliedThrough)`](./procedures-operations.md#engramfolloweradvance) | write, and the `follower:<realm>` role | raise a follower stream's mark |
+| [`engram.follower.streams()`](./procedures-operations.md#engramfollowerstreams) | read, and the `follower:<realm>` role | where the caller's streams stand |
+| [`engram.fulltext.search(indexName, query, [options])`](./procedures-search.md#engramfulltextsearch) | read | full-text search that also yields ids |
+| [`engram.identity.adopt(node, elementId)`](./procedures-operations.md#engramidentityadopt) | write, and the `tenant_admin:<realm>` role | give a node the element id it had elsewhere |
+| [`engram.rerank.maxsim(query, candidates, [options])`](./procedures-search.md#engramrerankmaxsim) | read | rerank candidates by late interaction |
+| [`engram.search.hybrid(spec)`](./procedures-search.md#engramsearchhybrid) | read | fuse several searches by reciprocal rank |
+| [`engram.snapshot.list()`](./procedures-snapshots.md) | read, server | the graph's live pins |
+| [`engram.snapshot.pin(name, ttlSeconds)`](./procedures-snapshots.md) | read, server | pin the graph as it stands now |
+| [`engram.snapshot.release(name)`](./procedures-snapshots.md) | read, server | release a pin |
+| [`engram.snapshot.run(bookmark, statement, [params])`](./procedures-snapshots.md) | read | run a read statement at an earlier point |
+| [`engram.sparse.search(indexName, query, k, [options])`](./procedures-search.md#engramsparsesearch) | read | the best matches in a sparse index |
+| [`engram.stats.property(label, property)`](./procedures-operations.md#engramstatsproperty) | read | the planner's statistics for one property |
+| [`engram.vector.search(indexName, k, query, [options])`](./procedures-search.md#engramvectorsearch) | read | vector search with filters inside the index |
 
-See [Graph algorithms](../architecture/graph-algorithms.md) for the modes, the
-refusal ceilings and the two caches.
+The twelve algorithms are `betweenness`, `bfs`, `closeness`, `degree`, `labelPropagation`,
+`localClusteringCoefficient`, `louvain`, `pageRank`, `scc`, `sssp`, `triangleCount` and `wcc`. Each has all
+four modes, which makes 48 names.
+
+## What a refusal looks like
+
+| cause | status code |
+|---|---|
+| no such procedure | `Neo.ClientError.Statement.NotSupported`, naming it |
+| an index name that does not exist | `Neo.ClientError.Statement.ExecutionFailed` |
+| the wrong number of arguments, an argument of the wrong type, an unknown option key, a missing `YIELD` | `Neo.ClientError.Statement.SemanticError` |
+| the session lacks the right or the role, or may not read a property the call reads | `Neo.ClientError.Security.Forbidden` |
+| a write-mode call in a read-only transaction | `Neo.ClientError.Statement.AccessMode` |
+
+An unknown option is refused by name, so a misspelt `limit` never returns every row. Two refusals have another code: a
+full-text search's `analyzer` option is `NotSupported`, and a wrong selector of `db.cdc.query` is `ExecutionFailed`.
+ [Errors](./errors.md)
+says what to do about each code.
 
 ## What is not supported
 
-Calling anything else is refused by name:
+These are often called by Neo4j tooling and are not available:
 
-```text
-Neo.ClientError.Statement.NotSupported
-procedure `db.stats.retrieve`
-```
+- `db.schema.visualization`, `db.awaitIndex`, `db.stats.*`, `dbms.queryJmx`, `dbms.listQueries`;
+- `dbms.security.*`: manage roles, grants and bindings with
+  [administrative statements](../using/administration.md);
+- APOC.
 
-`db.awaitIndexes` is supported — see [above](#dbawaitindexes) — and answers
-`true` immediately, because saying so is more honest than blocking on nothing.
+You cannot add a procedure. There is no plugin interface: a procedure is a catalogue entry and a body in the
+engine's source.
 
-Notably absent, and commonly reached for by Neo4j tooling:
+## In the source
 
-- `db.schema.visualization`
-- `db.awaitIndex`
-- `db.stats.*`, `dbms.queryJmx`, `dbms.listQueries`
-- `dbms.security.*` — there is no user model
-- APOC, in general
-
-Driver-introspection procedures are partial, which is one reason the driver
-compatibility matrix is open rather than closed. See [Roadmap](../roadmap.md).
-
-There is also **no user-defined procedure mechanism** — no plugin surface, no
-way to register one. Adding a procedure means a catalogue entry and a body, not
-an edit to a chain of names.
-
-## Next
-
-- [Cypher support](../using/cypher-support.md) — the language.
-- [Schema, indexes and constraints](../using/schema.md) — creating the indexes
-  these query.
-- [Graph algorithms](../architecture/graph-algorithms.md) — the fifty-three
-  `engram.algo.*` procedures, their four modes and their refusal ceilings.
-- [Errors](./errors.md) — the status codes.
+| What | Where |
+|---|---|
+| the catalogue: every signature, mode and scope | [`crates/engram-proc/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-proc/src/lib.rs): `CATALOG`, `ProcedureSignature` |
+| dispatch to each body | [`crates/engram-graph/src/interp.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/interp.rs): `call_procedure`, `call_signature` |
+| `YIELD` binding | [`crates/engram-graph/src/procbind.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/procbind.rs): `resolve_bindings`, `emit_procedure_rows` |
+| the right each call needs | [`crates/engram-bolt/src/server.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/server.rs): `BoltServer` |
+| every procedure called through the library | [`crates/engram/tests/every_procedure_answers_through_the_library.rs`](https://github.com/dsamford/engram/blob/main/crates/engram/tests/every_procedure_answers_through_the_library.rs) |

@@ -7,6 +7,7 @@ use engram_log::{ChainVerify, CommitLog, Entry, HEADER_LEN, Op, RoutingHeader};
 
 fn header(realm: u32, ts: u64) -> RoutingHeader {
     RoutingHeader {
+        continues: false,
         realm: Realm(realm),
         namespace: Namespace(1),
         kind: Kind::NODE,

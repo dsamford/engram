@@ -1,0 +1,226 @@
+# The derived sidecar at a start, under a gate of GraphLayer's: a start
+# adopts no derived sidecar stamped above the clock its store opened at,
+# whichever graph's it is and however far the start's commits carry the clock,
+# and keeps one its store covers (ledger L-1865, L-1955, L-1961 to L-1963).
+#
+# A sidecar ahead of its store describes commits the store lost, or another
+# history of the directory: adopted, it serves rows the store does not have. A
+# start's commits before its adoption, or the next start's replay of them,
+# carry the clock to the stamp, so the file is judged by the clock the store
+# opened at, every graph's file before the first commit, and the default
+# graph's again at its adoption. A file at that clock is the store's own, and
+# a step that removed it would rebuild every structure at every clean restart.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-sidecar-ahead-of-its-store-is-adopted"
+gate = "D3"
+what = "an adoption takes a derived sidecar stamped above the clock its store opened at, so a file put back beside an older copy of its directory serves an edge only the file's history holds"
+file = "crates/engram-graph/src/merge_derived.rs"
+old = '''
+        if clock < reader.stamp() {
+'''
+new = '''
+        if clock < reader.stamp() && false {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "persisted_derived_bases"
+fn = "a_sidecar_stamped_above_the_clock_its_store_opens_at_is_refused"
+expect = "a sidecar stamped above the store's clock was adopted"
+
+[[canary]]
+name = "d3-a-starts-first-step-judges-its-default-graphs-sidecar-alone"
+gate = "D3"
+what = "a start's first step judges its default graph's derived sidecar alone, so another graph's file ahead of its store meets the start's commits, which carry the clock past its stamp, and the start that makes that graph its default adopts it"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        engram_graph::set_aside_derived_sidecars_ahead_of_their_store(dir, opened_at)
+'''
+new = '''
+        engram_graph::set_aside_derived_sidecar_ahead_of_its_store(dir, realm, ns, opened_at)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "derived_sidecar_gate"
+fn = "a_start_whose_default_is_another_graph_takes_a_sidecar_ahead_of_its_store_out_of_the_way"
+expect = "served what that graph's file ahead of its store holds"
+
+[[canary]]
+name = "d3-a-starts-adoption-judges-a-sidecar-by-the-clock-now"
+gate = "D3"
+what = "a start's adoption judges the default graph's derived sidecar by the clock after its own commits, so a file put in place after its first step is adopted once its constraint upgrades carry the clock to the stamp"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        let adopted = match warm_graph.under_maintenance_view(|| warm_graph.try_adopt_derived_sidecar(dir, opened_at)) {
+'''
+new = '''
+        let adopted = match warm_graph.under_maintenance_view(|| warm_graph.try_adopt_derived_sidecar(dir, store.now_ts())) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "derived_sidecar_gate"
+fn = "a_start_whose_boot_commits_reach_a_sidecars_stamp_still_refuses_it_as_ahead_of_its_store"
+expect = "the file put in place after the start's first step: the start did not refuse the file as ahead of its store"
+
+[[canary]]
+name = "d3-a-start-sets-aside-a-sidecar-its-store-covers"
+gate = "D3"
+what = "a start's first step sets aside a derived sidecar stamped at the very clock its store opened at, so every clean restart removes the file its last persist wrote, rebuilds every structure and says commits were lost"
+file = "crates/engram-graph/src/merge_derived.rs"
+old = '''
+        Some(stamp) if stamp > opened_at => refuse_ahead_of_its_store(path, stamp, opened_at).map(|()| true),
+'''
+new = '''
+        Some(stamp) if stamp >= opened_at => refuse_ahead_of_its_store(path, stamp, opened_at).map(|()| true),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "persisted_derived_bases"
+fn = "a_start_keeps_a_sidecar_stamped_at_the_clock_its_store_opens_at"
+expect = "a start's first step set aside a sidecar stamped at the clock its store opened at"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "derived_sidecar_gate"
+fn = "a_start_after_a_clean_stop_adopts_the_sidecar_its_last_host_persisted"
+expect = "the start after a clean stop refused the default graph's sidecar"
+
+# A compaction's own derived sidecar, under another gate of GraphLayer's: a
+# compaction finishes no file of its own, and notes none, over a write of its
+# graph's that lands while the file is written, in a store with a log (ledger
+# L-1964).
+#
+# Such a write is above the file's stamp and in the log: a stop's checkpoint
+# seals and spills it into a segment file the compaction's file does not name,
+# so no start after the stop adopts that file, and its vintage, noted, holds
+# back the persist of the current bases after it. The writer looks for the
+# write before each piece of the file and once more before it finishes it; a
+# write landing as the last piece is written meets only that last look.
+
+[[canary]]
+name = "d3-a-compactions-own-file-is-finished-over-a-write-landing-as-its-last-piece-is"
+gate = "D3"
+what = "a compaction's own derived sidecar is not looked at again after its last piece, so a write of its graph's landing as that piece is written leaves a finished file no start after a stop adopts, its vintage noted"
+file = "crates/engram-graph/src/merge_derived.rs"
+old = '''
+    if added.is_ok() && last_look.is_some_and(|(store, span)| holds_a_row_above(&store, &span, stamp)) {
+'''
+new = '''
+    if added.is_ok() && last_look.is_some_and(|(store, span)| holds_a_row_above(&store, &span, stamp)) && false {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "persisted_derived_bases"
+fn = "a_write_landing_as_a_compactions_own_file_paces_its_last_piece_leaves_no_file_and_nothing_noted"
+expect = "the compaction finished its own file over a write of its graph's that landed as its last piece was paced"
+
+# A running write of a graph's derived sidecar given up pauses the graph's
+# next: five seconds, doubled at each one given up after it, to thirty
+# minutes; ended by a file written or a start and by nothing else; one
+# running write at a time a directory (ledger L-2618).
+
+[[canary]]
+name = "d3-a-running-sidecar-write-given-up-does-not-pause"
+gate = "D3"
+what = "a running write of a graph's sidecar begins again at the next tick after one given up, so under steady writes each tick folds the graph's tables into whole copies for no file"
+file = "crates/engram-graph/src/merge_derived.rs"
+old = '''
+        if paced && self.derived_write_paused_for(now_secs) > 0 {
+'''
+new = '''
+        if paced && self.derived_write_paused_for(now_secs) > 0 && false {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_running_derived_write_given_up_pauses_the_next"
+fn = "a_running_write_given_up_waits_and_the_wait_doubles"
+expect = "a running write began inside the pause"
+
+[[canary]]
+name = "d3-a-running-sidecar-writes-pause-does-not-grow"
+gate = "D3"
+what = "the pause after a running write given up stays five seconds however many are given up in a row, so under steady writes a graph's tables are copied for no file every five seconds"
+file = "crates/engram-graph/src/merge_derived.rs"
+old = '''
+        prev.saturating_mul(2).min(DERIVED_WRITE_PAUSE_MAX_SECS)
+'''
+new = '''
+        prev.min(DERIVED_WRITE_PAUSE_FIRST_SECS).min(DERIVED_WRITE_PAUSE_MAX_SECS)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_running_derived_write_given_up_pauses_the_next"
+fn = "a_running_write_given_up_waits_and_the_wait_doubles"
+expect = "the pause after the running write given up at 5"
+
+[[canary]]
+name = "d3-a-moved-sealed-set-ends-a-running-writes-pause"
+gate = "D3"
+what = "a sealed set that moves ends the pause of a graph's running sidecar write, and under writes it moves every few seconds, so the pause ends as it begins"
+file = "crates/engram-graph/src/merge_derived.rs"
+old = '''
+        if paced && self.derived_write_paused_for(now_secs) > 0 {
+'''
+new = '''
+        if self.persisted_sealed_id.load(Relaxed) != self.derived_set_id() {
+            self.derived_write_paused_until.store(0, Relaxed);
+        }
+        if paced && self.derived_write_paused_for(now_secs) > 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_running_derived_write_given_up_pauses_the_next"
+fn = "a_moved_sealed_set_does_not_end_the_pause"
+expect = "a running write began inside the pause, its sealed set moved"
+
+[[canary]]
+name = "d3-running-sidecar-writes-begin-beside-one-another"
+gate = "D3"
+what = "a running write of a graph's sidecar begins while another graph's writes in the same directory, so a server holding many graphs folds a copy of each one's tables at once"
+file = "crates/engram-graph/src/merge_derived.rs"
+old = '''
+            let Some(held) = RunningDerivedWrite::take(dir) else {
+'''
+new = '''
+            let Some(held) = RunningDerivedWrite::take(dir).or_else(|| Some(RunningDerivedWrite(std::path::PathBuf::new()))) else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_running_derived_write_given_up_pauses_the_next"
+fn = "one_running_write_at_a_time_is_begun_for_a_directory"
+expect = "the second graph's running write was"
+
+[[canary]]
+name = "d3-an-idle-graphs-check-waits-for-another-graphs-running-write"
+gate = "D3"
+what = "a graph's running write that has nothing to write waits for another graph's running write in the same directory, so a server's idle graphs are counted waiting and their checks wait on one another's turn"
+file = "crates/engram-graph/src/merge_derived.rs"
+old = '''
+        self.last_tick_secs
+            .store(now_secs, std::sync::atomic::Ordering::Relaxed);
+'''
+new = '''
+        self.last_tick_secs
+            .store(now_secs, std::sync::atomic::Ordering::Relaxed);
+        if paced && RUNNING_DERIVED_WRITES.lock().unwrap_or_else(|e| e.into_inner()).contains(dir) {
+            counted!("graph.derived sidecar running write waited for another graph's");
+            return Persist::Declined;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_running_derived_write_given_up_pauses_the_next"
+fn = "a_graph_with_nothing_to_write_does_not_wait_for_another_graphs_running_write"
+expect = "a graph with nothing to write waited for another graph's running write"

@@ -1,0 +1,246 @@
+# A hop whose one end its row binds, driven from the nodes a seek names,
+# under a gate of GraphLayer's (ledger L-2635).
+#
+# The per-row matcher, the one every writing statement takes, drives such a
+# hop from the named nodes where they are fewer than the bound node's
+# relationships on the hop's side, asked only past 256 of them: each named
+# node's relationships to the bound node are read from the end with fewer.
+# For the commit's check it records the pair's range, present and absent,
+# the seek's predicate, and what the statement reads of each named node it
+# reads; a row whose pairs would pass the transaction's cap records the
+# bound node's range instead, as the walk does. Off with
+# `--no-bound-end-seek`.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-sought-nodes-pair-range-is-not-recorded"
+gate = "D3"
+what = "the range between a named node and the bound node is not recorded, so a relationship another transaction makes or deletes between them before the commit leaves the commit standing on an answer that changed"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let record = graph.records_hop_reads();
+'''
+new = '''
+    let record = graph.records_hop_reads() && path.hops.is_empty();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "each_way_the_answer_could_change_before_the_commit_refuses_it"
+expect = "the pair's range, absent): committed beside it"
+
+[[canary]]
+name = "d3-a-sought-nodes-predicate-is-not-registered"
+gate = "D3"
+what = "the seek's values are not registered as the sought node's predicate, so a node another transaction makes with one of them, or gives the label or the key, is never read and the commit stands"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    for v in &values {
+                        graph.note_restriction_values(&self.labels, &[(key.clone(), v.clone())]);
+'''
+new = '''
+                    for v in values.iter().take(0) {
+                        graph.note_restriction_values(&self.labels, &[(key.clone(), v.clone())]);
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                graph.note_restriction_values(&self.labels, &pairs);
+                counted!("interp.a sought node's map was registered as its predicate");
+'''
+new = '''
+                let _ = &pairs;
+                counted!("interp.a sought node's map was registered as its predicate");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "each_way_the_answer_could_change_before_the_commit_refuses_it"
+expect = "(the seek's predicate): committed beside it"
+
+# What the statement reads of a named node is held twice: by the demand its
+# predicate carries and by the read of the node. Each alone holds a change of
+# it, so the canary takes both.
+[[canary]]
+name = "d3-what-a-statement-reads-of-a-sought-node-is-not-held"
+gate = "D3"
+what = "a named node's predicate and its read carry only its labels and its existence, so a change of a property the WHERE read of it, such as losing `gone`, leaves the commit standing on an answer that changed"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let _demand = crate::restriction_demand_scope(read_note.1);
+'''
+new = '''
+        let _demand = crate::restriction_demand_scope(engram_store::ReadDemand::LABELS.with(engram_store::ReadDemand::EXISTS));
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let Some(node) = mat_node_noting(graph, id, start_props.as_ref(), read_note)? else {
+            continue;
+        };
+        if !node_satisfies(graph, &node, start, seed, params)? {
+'''
+new = '''
+        let unread = (read_note.0, engram_store::ReadDemand::LABELS.with(engram_store::ReadDemand::EXISTS));
+        let Some(node) = mat_node_noting(graph, id, start_props.as_ref(), unread)? else {
+            continue;
+        };
+        if !node_satisfies(graph, &node, start, seed, params)? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "each_way_the_answer_could_change_before_the_commit_refuses_it"
+expect = "(what the WHERE read of it): committed beside it"
+
+[[canary]]
+name = "d3-a-bound-node-of-few-relationships-asks-a-seek"
+gate = "D3"
+what = "a bound node of 256 relationships or fewer on the hop's side asks the other end's seek, which costs more than the walk it would replace"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if row <= BOUND_END_ROW_ASKS_A_SEEK {
+'''
+new = '''
+    if row <= BOUND_END_ROW_ASKS_A_SEEK / 256 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "the_walk_is_kept_by_the_numbers_and_left_by_them"
+expect = "a hub of 217 asked its start's seek"
+
+[[canary]]
+name = "d3-a-seek-naming-as-many-as-the-row-is-taken"
+gate = "D3"
+what = "a seek naming as many nodes as the bound node holds relationships is taken, where the walk reads no more"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if found.ids.len() >= row || found.ids.binary_search(&bound_id).is_ok() {
+'''
+new = '''
+    if found.ids.len() > row || found.ids.binary_search(&bound_id).is_ok() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "the_walk_is_kept_by_the_numbers_and_left_by_them"
+expect = "500 named beside a hub of 500"
+
+[[canary]]
+name = "d3-a-pair-is-read-from-the-named-node-whatever-its-row"
+gate = "D3"
+what = "a pair is read from the named node though the bound node holds fewer relationships on its side, so a named node with many relationships is the walk turned round"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        (Some(n), Some(f), _) if f < n => {
+'''
+new = '''
+        (Some(n), Some(f), _) if f < n && n == usize::MAX => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "a_pair_is_read_from_the_end_with_fewer"
+expect = "the wide node's pair was not read from the hub"
+
+[[canary]]
+name = "d3-the-bound-end-seek-ignores-its-lever"
+gate = "D3"
+what = "`--no-bound-end-seek` does not turn the road off: a one-hop path still seeks past its bound node"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if !graph.bound_end_seek_enabled()
+        || !graph.validates_reads()
+'''
+new = '''
+    if !(graph.bound_end_seek_enabled() || path.hops.len() == 1)
+        || !graph.validates_reads()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "the_counts_on_each_road_beside_each_other"
+expect = "bound_end_seek off sought its start"
+
+[[canary]]
+name = "d3-a-bound-starts-hop-never-seeks-its-end"
+gate = "D3"
+what = "a hop from a bound start to an end its map or its WHERE names walks every relationship of the start, as ninety hops in subqueries walked 2,700 each"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if bound.is_some() && !for_merge {
+'''
+new = '''
+    if bound.is_some() && for_merge {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "ninety_hops_in_subqueries_each_seek_their_end"
+expect = "each hop sought its end"
+
+[[canary]]
+name = "d3-a-row-past-the-cap-is-not-recorded-wide"
+gate = "D3"
+what = "a row whose pairs pass the transaction's cap records neither its pairs nor the bound node's range, so a relationship another transaction makes or deletes between a named node and the bound node before the commit leaves it standing"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        note_hop_expansion(graph, bound, bound_dir, Some(rel.types.as_slice()), start, seed, params, true)?;
+'''
+new = '''
+        let _ = bound_dir;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "each_way_the_answer_could_change_before_the_commit_refuses_it"
+expect = "committed beside it, bound_end_seek true, cap Some(0)"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "a_row_whose_pairs_pass_the_cap_is_recorded_wide"
+expect = "past the cap the two rows' hubs were recorded wide"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "the_cap_passed_inside_a_row_refuses_a_change_before_and_after_the_crossing"
+expect = "committed beside it, bound_end_seek true, cap Some(70)"
+
+[[canary]]
+name = "d3-the-cap-on-sought-pairs-is-ignored"
+gate = "D3"
+what = "a row records its pairs whatever the transaction holds already, so the ranges a commit checks one by one under the store's latch grow with rows times candidates"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let wide = record && pairs > graph.sought_pairs_left();
+'''
+new = '''
+    let wide = record && pairs > graph.sought_pairs_left().max(usize::MAX);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "each_way_the_answer_could_change_before_the_commit_refuses_it"
+expect = "past the cap the row was not recorded wide"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_sought_start_reads_its_pairs_not_its_bound_ends_row"
+fn = "a_row_whose_pairs_pass_the_cap_is_recorded_wide"
+expect = "the rows recorded wide"

@@ -4,6 +4,14 @@
 use engram_key::{KeyPrefix, Kind, Namespace, Partition, Realm};
 use engram_store::{Store, StoreError, StoredValue};
 
+/// Real ciphertext — the only thing `StoredValue::Sealed` accepts.
+fn sealer() -> engram_crypto::Sealer {
+    engram_crypto::Sealer::new(
+        engram_crypto::derive_dek(&[7; 32], Realm(1)),
+        engram_crypto::StreamId(0),
+    )
+}
+
 fn prefix(kind: Kind) -> KeyPrefix {
     KeyPrefix {
         realm: Realm(1),
@@ -51,15 +59,16 @@ fn an_UNKNOWN_protected_block_kind_is_refused_too() {
 #[test]
 fn a_sealed_put_to_a_protected_KIND_lands() {
     let s = Store::new();
+    let env = sealer().seal(&engram_crypto::Secret::new(vec![9, 9]));
     s.put(
         &prefix(Kind::PROTECTED_PROPERTY),
         b"k",
-        StoredValue::Sealed(vec![9, 9]),
+        StoredValue::Sealed(env.clone()),
     )
     .expect("sealed put lands");
     assert_eq!(
         s.get(&prefix(Kind::PROTECTED_PROPERTY), b"k"),
-        Some(vec![9, 9])
+        Some(env.into_vec())
     );
     assert_eq!(
         s.is_sealed(&prefix(Kind::PROTECTED_PROPERTY), b"k"),

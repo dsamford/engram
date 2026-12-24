@@ -1,0 +1,283 @@
+# Gate G4, the shares a tenant is held to and the failed-login throttle:
+# the fixes the review of M37, M41, M6 and the throttle made (remediation
+# plan R2), one taken out at a time.
+#
+# A realm's connection share (M41) and its realm-wide statement limits (M37)
+# are counted by the realm a session acts in and by the tenants the server
+# serves; a session's message cap behind a LOGON (M6) by whether it has
+# authenticated before; and the throttle backs off a certificate, a source
+# and an account by what each has shown. Each entry breaks one of those, and
+# its tests are the ones the fix was proved by. Taking out the recount of
+# the tenants served when a namespace is declared is registered once, with
+# both its tests, as `g4-a-tenant-declared-by-statement-is-not-counted`
+# (xtask/canaries/h11-workers.toml). A connection-slot test's own retry
+# (`log_on_patiently`) is not a fix, so it has no canary.
+
+# ─── A realm's share of the connections (M41) ───────────────────────────────
+
+[[canary]]
+name = "g4-logging-off-gives-the-realms-place-back"
+gate = "G4"
+what = "LOGOFF gives the connection's place under the connection caps back, so one realm logs on, logs off and opens the next until it holds every slot"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                self.auth.bound = false;
+                self.auth.acts_in = None;
+                // And so does the graph it bound (remediation plan L4): the
+'''
+new = '''
+                self.auth.bound = false;
+                self.auth.acts_in = None;
+                self.auth.connection = None;
+                // And so does the graph it bound (remediation plan L4): the
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_logged_off_connection_keeps_its_place_until_it_logs_on_again_or_closes"
+expect = "a logged-off connection gave its realm's place back"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "one_realm_cannot_hold_every_connection_slot"
+fn = "a_logged_off_connection_still_counts_against_its_realms_share"
+expect = "wendy's LOGON was accepted with realm 1's four logged-off connections open"
+
+[[canary]]
+name = "g4-every-declared-realm-counts-as-a-tenant"
+gate = "G4"
+what = "the tenants served are counted from every declared realm, the system realm of a shared namespace among them, so a server of one tenant divides its connections as if it had two"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        .filter(|(_, _, role)| matches!(role, engram_store::NamespaceRole::TenantOverlay(_)))
+        .filter(|(r, n, _)| !retired.contains(&(*r, *n)))
+        .map(|(r, _, _)| r)
+        .filter(|r| !admin::reserved_realm(*r))
+'''
+new = '''
+        .filter(|(r, n, _)| !retired.contains(&(*r, *n)))
+        .map(|(r, _, _)| r)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "one_realm_cannot_hold_every_connection_slot"
+fn = "the_tenants_dividing_the_server_are_counted_as_it_serves_them"
+expect = "alice's session 4 was refused beside a shared namespace, a server of one tenant"
+
+[[canary]]
+name = "g4-a-retired-tenant-is-still-counted"
+gate = "G4"
+what = "a realm shredded, or a namespace dropped, stays counted among the tenants the running server divides itself between until its next start, so a tenant gone keeps its share of the workers, the connections and the realm-wide limits"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        .filter(|(r, n, _)| !retired.contains(&(*r, *n)))
+'''
+# `retired` kept in use, so the change builds under CI's `-D warnings`.
+new = '''
+        .filter(|_| {
+            let _ = retired;
+            true
+        })
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_shredded_realm_or_a_dropped_namespace_is_no_longer_counted_among_the_tenants_served"
+expect = "a shredded realm is still counted among the tenants served"
+
+# ─── A realm's statement limits (M37) ───────────────────────────────────────
+
+[[canary]]
+name = "g4-a-session-bound-to-no-graph-is-charged-to-the-placeholder"
+gate = "G4"
+what = "a statement is charged to the realm of the graph its session is on, so a tenant's administrator, bound to no graph, spends the realm-wide allowance of whichever tenant the placeholder graph is in"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            let realm = self.auth.acts_in.unwrap_or(engram_authz::SYSTEM_REALM);
+            let now = (sec.clock)();
+'''
+new = '''
+            let realm = self.graph.realm();
+            let now = (sec.clock)();
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_session_bound_to_no_graph_is_held_to_the_limits_of_the_realm_it_acts_in"
+expect = "another tenant's administrator spent realm 1's allowance"
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_in_process_session_is_held_to_its_principals_grants"
+fn = "an_in_process_session_bound_to_no_graph_is_held_to_its_own_realms_limits"
+expect = "realm 2's administrator spent realm 1's allowance"
+
+[[canary]]
+name = "g4-a-realms-limits-are-never-applied"
+gate = "G4"
+what = "the limiter never applies a realm's limits, so a tenant with many identities runs at the rate of all of them together"
+file = "crates/engram-authz/src/limit.rs"
+old = '''
+            cfg.realm_limited() && realm != crate::SYSTEM_REALM && self.served.as_ref().is_none_or(|r| r.divided());
+'''
+new = '''
+            false && cfg.realm_limited() && realm != crate::SYSTEM_REALM && self.served.as_ref().is_none_or(|r| r.divided());
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "a_tenant_with_many_identities_is_held_to_its_realms_rate"
+expect = "a fifth identity's first statement ran past its realm's rate"
+
+# Its eight threads race past the cap on a host with CPUs to spare, but on
+# two CPUs they seldom overlap past three whatever the limiter does, and the
+# test fails at its next check, three tickets held and a fourth admitted.
+# Both checks say "the realm's three", which is what the probe expects, so a
+# hosted runner's two CPUs judge the change as this host's do (ledger L-1662).
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "a_realms_limits_hold_when_its_identities_are_admitted_at_once"
+expect = "the realm's three"
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "a_statement_its_realm_refuses_costs_its_principal_nothing"
+expect = "the realm's burst is spent"
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "a_realms_buckets_neither_refill_nor_drain_for_an_earlier_time"
+expect = "the realm's burst of two is spent"
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "a_realms_shares_follow_the_realms_served_as_they_are_admitted"
+expect = "past the realm's"
+
+# ─── What waits behind a LOGON being verified (M6) ──────────────────────────
+
+[[canary]]
+name = "g4-a-relogon-is-held-to-the-pre-authentication-cap"
+gate = "G4"
+what = "what a session queues behind a LOGON after LOGOFF is held to the pre-authentication cap, so a driver re-authenticating a pooled connection has its next RUN refused"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                        let (cap, when) = if self.auth.authenticated_before {
+'''
+new = '''
+                        let (cap, when) = if self.auth.authenticated_before && false {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_run_queued_behind_a_logon_after_logoff_is_held_to_the_usual_cap"
+expect = "was held to the pre-authentication cap"
+
+# ─── The failed-login throttle ──────────────────────────────────────────────
+
+[[canary]]
+name = "g4-a-certificate-claims-nobody"
+gate = "G4"
+what = "a client certificate claims no principal for the throttle, so a neighbour's failures from a shared address back off another tenant's certificate logon there"
+file = "crates/engram-authz/src/authn.rs"
+old = '''
+            Credentials::Certificate(c) => Some(certificate_claim(c)),
+'''
+new = '''
+            Credentials::Certificate(_) => None,
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_authenticating_session"
+fn = "a_neighbours_unbound_certificates_do_not_delay_another_tenants_certificate_logon"
+expect = "svc-one's certificate LOGON was delayed by another tenant's failures"
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "authenticators"
+fn = "a_certificate_claims_the_identity_its_transport_verified"
+expect = "a certificate claims its identity"
+
+# Gate G4's own run: its phase (viii) presents certificates no binding
+# matches from the shared address (G4-fair-share/admission, ledger L-1382),
+# and realm 2's certificate logon there is the assertion that fails.
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "realm 2's certificate logon from the shared address was refused"
+
+[[canary]]
+name = "g4-a-certificates-failures-back-it-off-everywhere"
+gate = "G4"
+what = "failures under a certificate's claim back it off at every address, as a password's name is, so anyone at a shared address can lock a workload's certificate out wherever it logs on from"
+file = "crates/engram-authz/src/throttle.rs"
+old = '''
+    !crate::authn::is_issued_claim(principal) && !crate::authn::is_certificate_claim(principal)
+'''
+new = '''
+    !crate::authn::is_issued_claim(principal)
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "throttling"
+fn = "a_certificates_failures_back_it_off_only_where_they_were_made"
+expect = "a certificate's failures at one address held it back at another"
+
+# Gate G4's own run: its phase (viii) presents certificates no binding
+# matches from the shared address and from its own (G4-fair-share/admission,
+# ledger L-1382), and realm 2's certificate logon from an address it never
+# used is the assertion that fails.
+[[canary.must_fail]]
+package = "engram-server"
+test = "no_tenant_can_stall_or_lock_out_another"
+fn = "no_tenant_can_stall_or_lock_out_another"
+expect = "realm 2's certificate logon from an address it had never used was refused"
+
+[[canary]]
+name = "g4-a-corrected-typo-charges-its-source-again"
+gate = "G4"
+what = "a success forgets that its source was charged for the account, so each typo-then-success cycle behind a shared address charges the address once more"
+file = "crates/engram-authz/src/throttle.rs"
+old = '''
+        let counted = self.pair(&key).counted;
+'''
+new = '''
+        let counted = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "throttling"
+fn = "a_typo_then_a_success_charges_the_source_once"
+expect = "one account's corrected typos were counted as many accounts against its source"
+
+[[canary]]
+name = "g4-a-quiet-source-is-never-forgiven"
+gate = "G4"
+what = "a source's count of failed accounts only grows, so a shared address that once saw enough accounts fail stays blocked at each next failure for the life of the process"
+file = "crates/engram-authz/src/throttle.rs"
+old = '''
+        if now >= self.blocked_until_ms.max(self.last_ms).saturating_add(cfg.max_ms) {
+'''
+new = '''
+        if false && now >= self.blocked_until_ms.max(self.last_ms).saturating_add(cfg.max_ms) {
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "throttling"
+fn = "a_quiet_source_is_forgiven_its_failed_accounts"
+expect = "a source quiet since its last block was held to the accounts it failed against before"

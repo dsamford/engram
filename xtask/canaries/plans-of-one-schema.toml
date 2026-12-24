@@ -1,0 +1,23 @@
+# Three plans are bound to the relationship names of one benchmark's schema and off by
+# default (ledger L-2725): what a server answers over that schema is what it answers over
+# any other.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2725-a-graph-takes-a-road-of-one-schema-unasked"
+gate = "D3"
+what = "a new graph has the plan for LDBC's IC2 on, so that schema's names are answered faster than the same query over any other, and a benchmark's time speaks for nobody else"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            ic2_ordered: BoolCell::new(false),
+'''
+new = '''
+            ic2_ordered: BoolCell::new(true),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "no_plan_is_for_one_schemas_names_by_default"
+fn = "a_new_graph_takes_no_plan_by_a_types_name"
+expect = "a new graph took a plan bound to one schema's relationship names"

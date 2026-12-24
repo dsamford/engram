@@ -1,0 +1,35 @@
+# L-2632: the largest message a client may send, and who it is raised for.
+
+[[canary]]
+name = "d3-a-raised-message-bound-reaches-a-client-before-its-logon"
+gate = "D3"
+what = "a client that has not logged on is held to the raised bound instead of 64 KiB"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if self.preauth() && self.max_message_bytes > PREAUTH_MAX_MESSAGE_BYTES {
+'''
+new = '''
+        if self.preauth() && self.max_message_bytes == MAX_MESSAGE_BYTES {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_raised_message_bound_reaches_no_client_before_its_logon"
+fn = "a_raised_message_bound_reaches_a_client_that_has_logged_on_and_no_other"
+
+[[canary]]
+name = "d3-a-raised-message-bound-reaches-no-session"
+gate = "D3"
+what = "the server hands its sessions the default bound whatever it was given"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                            server.set_max_message_bytes(max_message_bytes);
+'''
+new = '''
+                            server.set_max_message_bytes(max_message_bytes.min(engram_bolt::MAX_MESSAGE_BYTES));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_raised_message_bound_reaches_no_client_before_its_logon"
+fn = "a_raised_message_bound_reaches_a_client_that_has_logged_on_and_no_other"

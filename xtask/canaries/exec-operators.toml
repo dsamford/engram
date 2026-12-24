@@ -1,0 +1,130 @@
+# The gates of engram-exec's `ExecOperators` subsystem: a mask never widens
+# and never invents a row, its report is a count and not an estimate, and a
+# stage that never ran is reported as skipped. None is one of the plan's
+# twelve gates, so each entry names D3.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-semi-mask-is-an-or"
+gate = "D3"
+what = "the semi-mask ORs the mask into its input instead of ANDing it, so the output holds rows the scope never admitted"
+file = "crates/engram-exec/src/lib.rs"
+old = '''
+    let mut out = input.clone();
+    out.and_assign(&mask_set)?;
+'''
+new = '''
+    let mut out = input.clone();
+    out.or_assign(&mask_set)?;
+'''
+
+[[canary.edit]]
+file = "crates/engram-exec/src/lib.rs"
+old = '''
+            masked_out: before - after,
+'''
+new = '''
+            masked_out: before.saturating_sub(after),
+'''
+
+[[canary.must_fail]]
+package = "engram-exec"
+test = "semi_mask"
+fn = "the_output_is_always_a_SUBSET_of_the_input"
+expect = "appeared from nowhere"
+
+[[canary]]
+name = "d3-a-mask-over-another-group-is-taken"
+gate = "D3"
+what = "a mask over a group of another size is taken and ANDed word by word, so its offsets name rows of another universe and the result's offsets have no identity"
+file = "crates/engram-exec/src/lib.rs"
+old = '''
+    fn check_capacity(&self, other: &RowIdSet) -> Result<(), RowIdError> {
+        if self.capacity != other.capacity {
+'''
+new = '''
+    fn check_capacity(&self, other: &RowIdSet) -> Result<(), RowIdError> {
+        if self.capacity != other.capacity && self.capacity == usize::MAX {
+'''
+
+[[canary.edit]]
+file = "crates/engram-exec/src/lib.rs"
+old = '''
+    fn candidates(&self, capacity: usize) -> Result<RowIdSet, RowIdError> {
+        if self.capacity != capacity {
+'''
+new = '''
+    fn candidates(&self, capacity: usize) -> Result<RowIdSet, RowIdError> {
+        if self.capacity != capacity && capacity == usize::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-exec"
+test = "semi_mask"
+fn = "a_capacity_mismatch_is_REFUSED_not_truncated"
+
+[[canary.must_fail]]
+package = "engram-exec"
+test = "semi_mask"
+fn = "DIRECT_and_assign_refuses_a_capacity_mismatch"
+
+[[canary]]
+name = "d3-a-masks-report-is-an-estimate"
+gate = "D3"
+what = "the semi-mask reports half its input as masked out, an estimate, instead of the count it removed, so the scope's selectivity on the query is not measured"
+file = "crates/engram-exec/src/lib.rs"
+old = '''
+            masked_out: before - after,
+'''
+new = '''
+            masked_out: before / 2,
+'''
+
+[[canary.must_fail]]
+package = "engram-exec"
+test = "semi_mask"
+fn = "the_measurement_is_the_COUNTS_not_an_estimate"
+expect = "the identity broke"
+
+[[canary]]
+name = "d3-a-skipped-mask-is-left-out-of-the-report"
+gate = "D3"
+what = "a mask over an empty set leaves no stage in the report, so a plan whose set emptied reads as a shorter plan that ran in full"
+file = "crates/engram-exec/src/pipeline.rs"
+old = '''
+                detail: StageDetail::Skipped,
+            });
+            return Ok(self);
+'''
+new = '''
+                detail: StageDetail::Skipped,
+            });
+            self.report.stages.pop();
+            return Ok(self);
+'''
+
+[[canary.must_fail]]
+package = "engram-exec"
+test = "pipeline"
+fn = "an_emptied_pipeline_SKIPS_downstream_stages_and_says_so"
+expect = "every planned stage appears, skipped or not"
+
+[[canary]]
+name = "d3-a-skipped-expand-leaves-the-universe-behind"
+gate = "D3"
+what = "an expand over an empty set moves the directory to the destination and leaves the set in the source's offsets, so the stages after it read offsets of the wrong universe"
+file = "crates/engram-exec/src/pipeline.rs"
+old = '''
+            // The universe still moves: downstream stages expect dst offsets.
+            self.set = RowIdSet::empty(dst_dir.len());
+'''
+new = '''
+            // The universe still moves: downstream stages expect dst offsets.
+            let _ = RowIdSet::empty(dst_dir.len());
+'''
+
+[[canary.must_fail]]
+package = "engram-exec"
+test = "pipeline"
+fn = "a_skipped_expand_still_moves_the_universe"

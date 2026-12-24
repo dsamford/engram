@@ -56,7 +56,7 @@ fn type_of(k: i64) -> Option<&'static str> {
 
 /// 3,000 entities (`name`, a `type` on six in seven); user 0 mentions the
 /// first 1,500 `(k % 5) + 1` times each, user 1 the first 100 the same way,
-/// user 2 the first 1,500 once each AND twenty `Topic` nodes.
+/// user 2 the first 1,500 once each AND twenty `Plover` nodes.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let mut ents = Vec::with_capacity(3000);
@@ -71,38 +71,38 @@ fn corpus() -> Graph {
     let user = |g: &Graph, id: &str| {
         let mut m = BTreeMap::new();
         m.insert("userId".to_string(), Value::Str(id.into()));
-        g.create_node(&["UserDataNode".into()], &m).expect("user")
+        g.create_node(&["Alder".into()], &m).expect("user")
     };
     let u0 = user(&g, "user-0");
     for k in 0..1500i64 {
         for _ in 0..(k % 5) + 1 {
-            g.create_rel(u0, "MENTIONS", ents[k as usize], &BTreeMap::new())
+            g.create_rel(u0, "DRIFTS_TO", ents[k as usize], &BTreeMap::new())
                 .expect("m");
         }
     }
     let u1 = user(&g, "user-1");
     for k in 0..100i64 {
         for _ in 0..(k % 5) + 1 {
-            g.create_rel(u1, "MENTIONS", ents[k as usize], &BTreeMap::new())
+            g.create_rel(u1, "DRIFTS_TO", ents[k as usize], &BTreeMap::new())
                 .expect("m");
         }
     }
     let u2 = user(&g, "user-2");
     for k in 0..1500i64 {
-        g.create_rel(u2, "MENTIONS", ents[k as usize], &BTreeMap::new())
+        g.create_rel(u2, "DRIFTS_TO", ents[k as usize], &BTreeMap::new())
             .expect("m");
     }
     for t in 0..20i64 {
         let mut m = BTreeMap::new();
         m.insert("name".to_string(), Value::Str(format!("topic-{t:02}")));
-        let n = g.create_node(&["Topic".into()], &m).expect("topic");
-        g.create_rel(u2, "MENTIONS", n, &BTreeMap::new())
+        let n = g.create_node(&["Plover".into()], &m).expect("topic");
+        g.create_rel(u2, "DRIFTS_TO", n, &BTreeMap::new())
             .expect("m");
     }
     g
 }
 
-const STMT: &str = "MATCH (n:UserDataNode {userId: $userId})-[:MENTIONS]->(e) \
+const STMT: &str = "MATCH (n:Alder {userId: $userId})-[:DRIFTS_TO]->(e) \
     RETURN e.name AS name, coalesce(e.type, 'unknown') AS type, count(*) AS cnt \
     ORDER BY cnt DESC, name LIMIT 30";
 
@@ -135,7 +135,7 @@ fn a_the_ends_properties_are_read_through_their_discovered_label() {
     assert_eq!(got, want);
     assert_eq!(count_of(&c, DISCOVERED), 1, "{c:?}");
     assert!(count_of(&c, FROM_COLUMN) >= 1, "{c:?}");
-    let labelled = STMT.replace("-[:MENTIONS]->(e)", "-[:MENTIONS]->(e:Entity)");
+    let labelled = STMT.replace("-[:DRIFTS_TO]->(e)", "-[:DRIFTS_TO]->(e:Entity)");
     let (got, c) = traced(&g, &labelled, &params("user-0"));
     assert_eq!(got, want);
     assert_eq!(

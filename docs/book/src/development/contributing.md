@@ -1,187 +1,202 @@
 # Contributing
 
+This page follows a change from the first edit to the main branch, then lists
+the rules it is held to. It is written for a person or an agent working in the
+source tree.
+
+## The path of a change
+
+The diagram shows the steps. Most changes go round the middle loop several
+times.
+
+```mermaid
+flowchart TD
+    A["Find the code: Architecture chapters"] --> B["Write the test that should fail"]
+    B --> C["Make the change"]
+    C --> D["Run the crate's tests"]
+    D -->|fails| C
+    D --> E["Break the mechanism: does the test fail?"]
+    E -->|no| B
+    E --> F["Update the book and registers"]
+    F --> G["clippy, cargo xtask all, workspace tests"]
+    G -->|fails| C
+    G --> H["Open the pull request: CI runs"]
+```
+
+1. **Find the code.** [Crate map](../architecture/crate-map.md) says which
+   crate owns what, and
+   [Everything a change touches](../architecture/source-map.md#everything-a-change-touches)
+   lists the files and checks of ten common changes. Each Architecture page ends with the files it describes.
+2. **Write the test first**, in the crate that owns the behaviour.
+   [Testing](./testing.md#which-test-should-i-write) helps you pick the kind.
+3. **Make the change**, following the [coding rules](#coding-rules).
+4. **Prove the test.** Disable the mechanism you added and check that the test
+   fails. A test that passes either way checks nothing.
+5. **Update what describes it**: the book page, the CLI reference, and any
+   [register](#registers-a-change-may-need) a gate reads.
+6. **Run the checks** in the next section.
+7. **Open a pull request.** CI runs [these jobs](./gates-ci.md) on it.
+
 ## Before you push
 
 ```sh
-cargo build --workspace --all-targets
-cargo test --workspace
 cargo clippy --workspace --all-targets
 cargo xtask all
+cargo test --workspace
 ```
 
-`cargo xtask all` runs `d3`, `c-deps`, `msrv`, `determinism`, `hygiene` and
-`docs`. See [The gates](./gates.md).
+`cargo test --workspace` is long; [Building from source](./building.md#build-and-test-the-workspace)
+gives the settings CI uses. While you work, test the crates you touched and
+those that depend on them.
 
-## The one idea to absorb
+A checklist for the change:
 
-> **A rule nothing checks is a preference.**
+- [ ] A test fails without the change and passes with it.
+- [ ] A new mechanism has a lever, a counter where its frequency matters, and
+      its events, counters and crash points are
+      [declared](./simulation.md#declare-an-event-a-counter-or-a-crash-point).
+- [ ] A new setting, statement, flag or subcommand is in the book and has a row
+      in `xtask/surfaces.txt`.
+- [ ] A comment at the site says why the code is as it is.
+- [ ] No page or comment you made false is left behind.
+- [ ] `cargo xtask all` passes.
 
-Everything else on this page follows from it. If you add a rule, add the thing
-that fails when it is broken — and then break it once, deliberately, to prove
-that thing works.
+## Coding rules
+
+Each rule names what enforces it.
+
+| rule | why | enforced by |
+|---|---|---|
+| Use `BTreeMap` and `BTreeSet`, not `HashMap` and `HashSet` | a hash map's iteration order differs in every process | `disallowed-types` in `clippy.toml` |
+| Take time from the injected clock, never `Instant::now` or `SystemTime::now` | the simulation cannot see a direct clock read | `disallowed-methods` in `clippy.toml` |
+| No `thread::spawn` or `thread::sleep` in an engine crate | a shard's work is scheduled by its runtime | `disallowed-methods` in `clippy.toml` |
+| In `engram-server`, start a thread through its `Control` | a close joins every thread it handed out | `every_thread_is_started_through_the_control_or_is_named_here` |
+| No `unsafe` outside the C ABI's `ffi` module and six platform files | memory safety is reviewed in few places | [`cargo xtask unsafe-fence`](./gates-unsafe.md) |
+| Write a C ABI export by hand, as one call into the guard | a panic must not unwind into C, and the header is rendered from the text | [`unsafe-fence` and `capi-abi`](./gates-unsafe.md) |
+| Document every public item | the API reference is published | the `missing_docs` lint |
+| Library code reads no environment variable of its own accord | a setting comes from the caller | `the_library_reads_no_environment_unless_it_is_asked` |
+| Library code does not end the process | the embedding program decides, with `OnFatal` | review |
+| Write a log line through `engram_observe`'s log macros | a program's log sink must receive it | `a_database_with_a_log_sink_writes_nothing_to_its_processes_stderr` |
+| Print a client's text only escaped, and a statement only by its shape | a control character could forge a log line, and a literal could leak data | [`cargo xtask hygiene`](./gates-hygiene.md) |
+| Write a file only from a registered writer | an unreviewed file could hold one tenant's data in the clear | [`cargo xtask hygiene`](./gates-hygiene.md) |
+
+A crate that measures or serves may waive a clippy rule with an `#[allow]` and a
+reason. `engram-server` and `engram-bench` do, because sockets, threads and real
+clocks are their work; both sit outside the simulation. The
+[`determinism` gate](./gates-build.md#determinism) and the
+[simulation sweep](./simulation.md) check what an `#[allow]` would hide.
+
+Use `rustfmt`'s defaults and format what you touch. The tree as a whole is not
+rustfmt-clean, so CI does not run `cargo fmt --check`. Keep a wider reformat in
+a commit of its own. The commit that reformats the whole tree should also add the
+check to CI.
 
 ## Conventions
 
-### Comments explain *why*, at the site
+**A comment says why, at the site.** Record the reason, the alternative that was
+rejected, and what goes wrong without the code. "Take the lock before reading"
+is not useful; "without the lock both contenders pass the guard, and the first
+write is lost with no error" is. A comment the code has moved past is a bug.
 
-This codebase's comments are unusually long and that is deliberate. They record
-the reasoning, the alternative that was rejected, and — often — the incident
-that motivated the code.
+**A test is named after what it proves or what breaks**, as a sentence:
+`merge_lost_race_binds_the_winner`,
+`without_serialisable_autocommit_concurrent_increments_are_lost`.
 
-Compare:
+**Refuse rather than guess.** A bounded mechanism that reaches its bound gives
+up cleanly and leaves a correct fallback: a columnar scan declines past its
+budget, a recogniser declines a shape it does not know. The general path must
+always be correct on its own.
 
-```rust
-// Take the lock before reading.
-```
+**State what is missing.** A reader takes a list of features to be complete.
+Put a limit in [Known limits](../known-limits.md).
 
-with what is actually there:
-
-```rust
-// Under snapshot isolation the read returns the transaction's snapshot
-// instead, EVERY contender's guard passes, and ownership/tenancy/governance
-// writes lose updates silently — no error, no log line, just the last writer
-// winning a race nobody knew ran.
-```
-
-The second survives a reader who is considering changing it.
-
-**A comment that goes stale is a bug.** Two were found while writing this
-documentation: a test module doc describing a guarantee as unbuilt long after it
-shipped, and a constant's doc saying "default 4" where the constructor set 8.
-
-### Emphasis marks the load-bearing sentence
-
-Capitals and bold mark the claim a reader must not miss — *"the tail is strictly
-newer than every segment"*, *"a Skip is a gap in the harness, never a pass"*.
-Used sparingly, they work.
-
-### Name the failure, not the mechanism
-
-`hop_count_memo_keys_on_two_clocks.rs`,
-`without_serialisable_autocommit_concurrent_increments_are_lost`,
-`a_second_acquire_is_REFUSED_and_names_the_holder`.
-
-A test named after what breaks tells the next reader what they broke.
-
-### Refuse rather than guess
-
-Throughout: a bounded mechanism that gives up cleanly with a correct fallback
-behind it. A columnar scan **declines** past its budget. A span read **declines**
-rather than truncating. A recogniser **declines** an unfamiliar shape.
-
-Refusing is cheap and the general path is always correct. Guessing is not.
-
-### State absences
-
-Feature lists imply the rest exists. [Known limits](../known-limits.md) is
-written as absences for that reason, and `--help` says the server has no
-authentication.
+**A rule needs a check.** If you add a rule, add what fails when it is broken,
+then break it once to see that check fail.
 
 ## Adding a mechanism
 
-The expected shape:
+An optimisation, a cache or a new operator usually needs all of these:
 
-1. **Add a lever.** A `--no-*` flag or an env toggle, so the mechanism has a
-   control. This is why the [CLI reference](../reference/cli.md) is as long as
-   it is and why most of what it lists is not a setting. The rule is a ratchet
-   rather than an accomplished fact: four levers shipped documented and
-   reachable from nothing but a unit test, which meant the fixes behind them
-   could not be A/B'd at all, and
-   `every_lever_is_reachable_from_the_server` now freezes the remaining debt at
-   a named list — a lever not on the list must be wired, and one on it that
-   becomes wired must be removed, so the debt can only shrink.
-2. **Write the test, then break it.** Establish that it fails without the
-   mechanism — "proven to bite".
-3. **Pair the guarantee with its negative** where it is load-bearing: one test
-   asserting the behaviour, one demonstrating the loss with the lever off.
-4. **Add a counter** if the mechanism has a frequency worth knowing.
-5. **Register anything new in D3** — crash points, `sometimes!` events,
-   counters. `cargo xtask d3` checks all four categories.
-6. **Predict, then measure**, with both arms in the same window. See
-   [Benchmarking](./benchmarking.md).
+1. **A lever**: a `--no-*` flag or a setting that turns it off, so that it can
+   be measured against its absence on a running server. The test
+   `every_lever_is_reachable_from_the_server` holds a list of the levers the
+   server does not set, and that list may only shrink.
+2. **A row in the levers table** for a new `ServerConfig` field. The library and
+   the C ABI set a setting by that name. The test
+   `every_setting_is_a_lever_or_is_named_as_not_one` fails without it.
+3. **Two tests** where the guarantee matters: one asserts it, and one shows the
+   loss with the lever off.
+4. **A counter**, if how often the mechanism runs is worth knowing.
+5. **Declarations** for its crash points, `sometimes!` events, counters and
+   gates in its crate's `Subsystem`. See
+   [Deterministic simulation](./simulation.md#declare-an-event-a-counter-or-a-crash-point).
+6. **A measurement**, predicted first and taken with both arms in one session.
+   See [Benchmarking](./benchmarking.md).
 
 ## Adding a gate
 
-Two canaries, always:
+Write it in `xtask`, which has no dependencies, so that a gate cannot fail to
+build for an unrelated reason. A gate must:
 
-- a **positive** one proving it still catches what it is for;
-- a **negative** one proving it has not started matching everything.
+- prove on every run that it still finds what it is for, on a fixture that
+  breaks the rule;
+- prove that it does not match everything, on a fixture that must pass;
+- report what it scanned, and fail when that is implausibly little.
 
-An over-matching gate is not a safe failure. And report **what was scanned**,
-failing when your own reach is implausible — a gate that walked zero files
-prints "no findings" in exactly the same words as one that walked all of them.
+Then add it to `all` in `xtask/src/main.rs`, add a [canary](./gates-canaries.md)
+to `xtask/canaries/`, and describe it on [The gates](./gates.md).
 
-## Touching a frozen format
+## Registers a change may need
 
-The key encoding, the value tags, the WAL header and the commit-log hash rule
-are **frozen**. They are pinned by golden byte-level tests, so a change is a
-visible diff plus a failing test rather than an accident.
+| you add | update |
+|---|---|
+| an administrative statement, configuration key, subcommand or procedure | a row in `xtask/surfaces.txt`, naming the test that drives it |
+| code that creates or renames a file | a row in `xtask/file-writers.txt`, with its class |
+| a test that must speak plaintext or use the development profile | a row in `xtask/plaintext-tests.txt`, by function, with the reason |
+| a `sometimes!` event, a counter or a crash point | the `register` of the crate's `Subsystem` |
+| a test that loads every CPU | `SERIAL` in `xtask/src/serial_tests.rs`, and `#[ignore]` on the test |
+| a fuzz target | a `[[bin]]` in `fuzz/Cargo.toml` and a line in the scheduled matrix |
+| a C ABI export | `cargo xtask capi-abi --bless`, after raising the ABI version |
+| a file that is neither Rust nor TOML | an allow rule in `xtask/src/public_tree.rs`, if it must be published |
 
-If you believe one must change, it is an ADR, not a commit. See
-[ADR-001](./adr-001-on-disk-formats.md).
+## Changing a frozen format
 
-## Documentation
+The key encoding, the value tags and the commit log's hash rule are frozen, and
+golden byte tests pin them. Changing one is a format migration with a decision
+record of its own, not an edit: see
+[Architecture decision records](./adr.md). Files that carry a format version,
+such as the write-ahead log and segment files, change by a new version, which an
+older build refuses by number.
 
-The book is `docs/book`, and `cargo xtask docs` checks it: no orphan pages, no
-dead links, and the CLI reference and `--help` both agreeing with what
-`main.rs` parses — **in both directions**.
+## Writing documentation
 
-Two things worth knowing if you write a page:
+The book is `docs/book`, and its sources are `docs/book/src`.
 
-**Run what you document.** Writing this book against a live server caught two
-errors that reading the source had not: that `CALL dbms.components()` returned
-no rows without `YIELD … RETURN`, and that explicit-null versus absent
-properties are indistinguishable at the query level.
+- Check every claim against the code, not against a design document.
+- Run what you document against a live server.
+- Where a page states behaviour at the edge of the language, pin it with an
+  example that runs. See [Documentation examples](./testing-conformance.md#documentation-examples).
+- Run `cargo xtask docs`. It finds orphan pages, dead links, unknown statements
+  and quoted messages the source does not hold. See [The docs gate](./gates-docs.md).
 
-The first has since been closed — a `CALL` that ends a query now returns the
-procedure's declared output columns — and that is the other half of the same
-lesson. A documented gap needs something that fails when the gap closes, or the
-page is left telling people not to use what now works. See
-[Testing](./testing.md) for the example that does this, and for how its
-assertions were inverted as the gaps closed.
+## Reporting a security problem
 
-**Check the code, not the design notes.** Design documents are dated plans, and
-the tree moves past them. Three claims in early drafts of this book came from
-design documents and were wrong: that morsel parallelism did not exist, that
-frontier-BFS expansion was unimplemented, and that the engine loses on
-analytical queries.
+Report it privately through the repository's Security tab, not in a public
+issue. [Security posture](../using/security.md) gives the scope and response
+times.
 
-## Style
+## In the source
 
-- `rustfmt` defaults. **Note:** the tree is not yet rustfmt-clean, so
-  `cargo fmt --all --check` is not in CI. Format what you touch; the whole-tree
-  reformat belongs in its own commit, reviewed as the mechanical change it is,
-  and the check should join CI in the same change. Run
-  `cargo fmt --all --check` for the current count of files that differ rather
-  than trusting a number written down.
-- No `unsafe`. The workspace denies it.
-- `BTreeMap`/`BTreeSet`, not `HashMap`/`HashSet` — denied types, because
-  iteration order must be deterministic.
-- Time from the injected clock, never `Instant::now`.
-- No `thread::spawn` in an engine crate. `engram-server` owns the server's
-  threads; `engram-bench`'s client harnesses spawn their own, because a
-  concurrency harness cannot measure concurrency without them. Both are
-  adapter-class, outside the simulation envelope.
-
-## Adding a dependency
-
-A high bar. 44 packages resolve in `Cargo.lock` today, all permissively
-licensed, no copyleft.
-
-- `cargo deny check` must pass — allow-listed licences, advisories, banned
-  crates.
-- **One `cc` invocation at most.** No cmake, no bindgen, no external shared
-  library, no build-time process. `cargo xtask c-deps` enforces it.
-- No `reqwest` or `tonic` in an engine crate. Network adapters belong in adapter
-  crates, outside the simulation envelope.
-
-## Security
-
-Report privately through the repository's Security tab, not a public issue. See
-[Security posture](../using/security.md) for scope and response times.
+| What | Where |
+|---|---|
+| the determinism lints | [`clippy.toml`](https://github.com/dsamford/engram/blob/main/clippy.toml) |
+| the levers table, `LEVERS` and `NOT_LEVERS` | [`crates/engram-server/src/levers.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/levers.rs) |
+| thread ownership, `Control` | [`crates/engram-server/src/control.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/control.rs) |
+| `Subsystem`, `Registration` and the event macros | [`crates/engram-observe/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-observe/src/lib.rs) |
+| the log macros, `log_line` and `LogSink` | [`crates/engram-observe/src/log.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-observe/src/log.rs) |
+| what `all` runs, `main` | [`xtask/src/main.rs`](https://github.com/dsamford/engram/blob/main/xtask/src/main.rs) |
 
 ## Next
 
-- [The gates](./gates.md) — what must pass.
-- [Testing](./testing.md) — how the suite is organised.
-- [Architecture decision records](./adr.md) — how a frozen decision is recorded.
+- [Testing](./testing.md)
+- [The gates](./gates.md)

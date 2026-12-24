@@ -1,0 +1,84 @@
+# What answers a refusal once its statement took effect, what records a
+# denial in the graph's own form, and what opens a sealed log an older
+# revision wrote (ledger L-2650, L-2613). The first two are under a gate of
+# BoltWire's, the third under one of the store's.
+#
+# Each change builds without a warning, as CI builds.
+
+# The took-effect flag dropped where the failure is judged: every refusal a
+# driver retries is sent as it is, whatever took effect. It is dropped at its
+# read rather than where the run sets it, so that the unit test, which sets
+# what took effect itself (no statement takes effect and is then refused by
+# a road that wraps), goes through it too.
+[[canary]]
+name = "d3-a-refusal-once-it-took-effect-is-answered-as-one-to-run-again"
+gate = "D3"
+what = "a statement refused once it took effect is answered with the code its refusal carries, one a driver runs again, so a statement whose batches committed is run again and writes them twice"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let (code, message) = match self.took_effect.take() {
+'''
+new = '''
+        let (code, message) = match self.took_effect.take().filter(|_| false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statement_whose_batches_committed_is_not_run_again_for_a_refusal_for_memory"
+fn = "a_statement_whose_batches_committed_and_that_was_then_refused_for_memory_is_answered_as_committed"
+expect = "a statement whose batches committed was answered"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+lib = true
+fn = "server::lift_then_judge_tests::a_wrapped_refusal_for_memory_is_lifted_then_judged_by_what_took_effect"
+expect = "a refusal for memory once its statement took effect was answered"
+
+# The audit's match on another kind than the denial: a statement the graph
+# denied is answered Forbidden and put on no record.
+[[canary]]
+name = "d3-a-denial-in-the-graphs-own-form-goes-unrecorded"
+gate = "D3"
+what = "a denial the graph raises is answered Forbidden but put on no audit record, so a principal's refused writes leave no trace"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                if let RunError::Forbidden(why) = &e {
+'''
+new = '''
+                if let RunError::Semantic(why) = &e {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_denial_in_the_graphs_own_form_makes_one_audit_record_with_its_principal"
+fn = "a_denial_in_the_graphs_own_form_makes_exactly_one_audit_record_with_its_principal"
+expect = "not exactly one denial record"
+
+# The opener refusing an envelope whose counter a sealer that started at 0
+# could have reached, below 2^32, as a build after L-2613 practically never
+# writes one (its start is drawn below 2^63): a sealed log an older revision
+# wrote no longer opens with its keys. Below 2^32 rather than at 0 alone:
+# whether a seal outside the log took a stream's counter 0 first was not
+# read, and every counter an older sealer reached is far below 2^32.
+[[canary]]
+name = "d3-a-sealed-log-whose-counters-start-at-zero-is-refused"
+gate = "D3"
+what = "an envelope whose counter is one a sealer counting from 0 reaches is refused as a tamper, so every log, segment and sidecar a revision before L-2613 sealed is refused by the store that holds its keys"
+file = "crates/engram-crypto/src/lib.rs"
+old = '''
+    let nonce: [u8; NONCE_LEN] = envelope[6..HEADER_LEN].try_into().map_err(|_| OpenError)?;
+    Ok((nonce, &envelope[HEADER_LEN..]))
+'''
+new = '''
+    let nonce: [u8; NONCE_LEN] = envelope[6..HEADER_LEN].try_into().map_err(|_| OpenError)?;
+    if u64::from_be_bytes(nonce[4..].try_into().map_err(|_| OpenError)?) < 1 << 32 {
+        return Err(OpenError);
+    }
+    Ok((nonce, &envelope[HEADER_LEN..]))
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "what_main_522_sealed_opens_with_its_keys"
+fn = "what_main_522_sealed_opens_with_its_keys_and_is_refused_without"
+expect = "no longer opens with its keys"

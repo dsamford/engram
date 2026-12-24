@@ -57,10 +57,11 @@ This dependency is **target-conditional**: it is compiled only for musl targets,
 where the single-arena system allocator serialises concurrent allocation-heavy
 queries. A build for any other target does not include it.
 
-That is why per-target notices matter here, and why the release job emits
-`THIRD-PARTY-NOTICES-<triple>.txt` rather than one file: a notice listing
-mimalloc for a glibc build would be claiming a component that is not in it, and
-one omitting it for a musl build would be missing a component that is.
+That is why what a build contains is stated per target. The release job
+builds one target, `x86_64-unknown-linux-gnu`, and attaches a CycloneDX bill of
+materials of the crates compiled into that binary; mimalloc is not among them.
+A musl build made from this source does contain it, and whoever distributes
+one must carry this notice with it.
 
 ================================================================================
 openCypher TCK

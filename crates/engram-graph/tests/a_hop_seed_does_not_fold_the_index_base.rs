@@ -39,9 +39,14 @@
 //! `FOLD_AT` threshold itself (without the extra seek, 2,000 to 3,000 inserts
 //! all fold ZERO times, so this is not a fixture sitting near a boundary).
 //!
-//! IGNORED, NOT DELETED: these fail today. They describe the defect rather
-//! than the current behaviour, so they are the acceptance test for the fix —
-//! remove the `#[ignore]` when a reader no longer folds.
+//! A reader no longer folds on the default arm: its catch-up publishes the
+//! overlay and the maintenance pass folds (`Graph::set_deferred_range_fold`,
+//! `a_reader_leaves_the_range_fold_to_the_maintenance_pass`). The path tests
+//! below pin both arms: on the default arm this fixture's reader catches up
+//! without folding; on the off arm (`set_deferred_range_fold(false)`, the
+//! control) it folds, and the threshold lever governs it as before.
+//!
+//! The diagnostics stay `#[ignore]`d; they print and assert nothing:
 //!
 //!   cargo test -p engram-graph --test a_hop_seed_does_not_fold_the_index_base -- --ignored
 
@@ -66,6 +71,11 @@ fn count_of(t: &engram_observe::Trace, name: &str) -> u64 {
 const FOLDS: &str = "index.overlay folds";
 const SEEK: &str = "MATCH (m:Message {id: 1}) RETURN m.id";
 
+/// Inserts after the index is built: enough that the catch-up's overlay
+/// crosses `FOLD_AT` (4,096). A create is carried by key and withdraws
+/// nothing, so each adds one entry to the overlay.
+const INSERTS: usize = 4_100;
+
 /// `early_seek` is the variable under test — one extra indexed MATCH before
 /// the writes. Everything else is the existing test's fixture: a declared
 /// index and enough pending writes that a catch-up could cross `FOLD_AT`.
@@ -83,14 +93,21 @@ fn corpus(early_seek: bool) -> Graph {
         );
     }
     let _ = run(&g, SEEK); // build the index
-    for i in 0..2_050 {
+    for i in 0..INSERTS {
         run(&g, &format!("CREATE (:Message {{id: {}}})", 1_000 + i));
     }
     g
 }
 
 fn folds_for(rel: bool) -> (u64, engram_observe::Trace) {
+    folds_for_arm(rel, false)
+}
+
+/// As [`folds_for`], on the arm named: `deferred` true is the default (the
+/// maintenance pass folds), false the control (the reader folds).
+fn folds_for_arm(rel: bool, deferred: bool) -> (u64, engram_observe::Trace) {
     let g = corpus(rel);
+    g.set_deferred_range_fold(deferred);
     let (_, t) = engram_observe::with_trace(|| {
         let _ = run(&g, SEEK);
     });
@@ -103,18 +120,18 @@ fn folds_for(rel: bool) -> (u64, engram_observe::Trace) {
 /// the CHEAPER one locally.
 ///
 /// ```text
-/// control (no early seek)   folds=0  builds=1  caught_up=0  store.gets=2054
+/// control (no early seek)   folds=0  builds=1  caught_up=0  store.gets=4104
 /// with early seek           folds=1  builds=0  caught_up=1  store.gets=1
 /// ```
 ///
 /// The control avoids the fold by REBUILDING, which is also O(base) and here
-/// costs 2,054 store gets against the folding arm's 1. So the fold counter is
+/// costs 4,104 store gets against the folding arm's 1. So the fold counter is
 /// telling us WHICH path ran, not which is expensive, and a test that drove
 /// `folds` to zero would drive the engine onto the rebuild path.
 ///
 /// The SF10 cost lives somewhere this fixture cannot show: there the base is
 /// millions of rows, so `folded()` clones it in MEMORY — work that never
-/// appears as a store get and that a 2,050-row base makes free. This file
+/// appears as a store get and that a 4,100-row base makes free. This file
 /// therefore reproduces the code PATH and not the COST, which is why it
 /// asserts only what it can see.
 #[test]
@@ -139,19 +156,34 @@ fn the_early_seek_decides_which_maintenance_path_a_reader_takes() {
          O(base) is wrong: {:?}",
         t_no.counters()
     );
+    // ON THE DEFAULT ARM the same reader takes the catch-up and does NOT
+    // fold: the fold is the maintenance pass's.
+    let (folds_default, t_default) = folds_for_arm(true, true);
+    assert_eq!(
+        folds_default,
+        0,
+        "on the default arm the reader must not fold: {:?}",
+        t_default.counters()
+    );
+    assert_eq!(
+        count_of(&t_default, "graph.range index caught up"),
+        1,
+        "and must still catch up: {:?}",
+        t_default.counters()
+    );
 }
 
 /// IS THE REL WRITE A MECHANISM, OR JUST A FEW MORE LOG ENTRIES?
 ///
-/// ~2,050 inserts is where `added + removed` crosses `FOLD_AT` (4,096), so
-/// the control sits just BELOW the threshold by construction. If the
+/// ~4,100 inserts is where the overlay crosses `FOLD_AT` (4,096), so the
+/// control sits just past the threshold by construction. If the
 /// rel-creating write merely adds entries and tips it over, then raising the
 /// insert count alone reproduces the fold WITHOUT the relationship — and the
 /// "trigger" is a threshold artifact, not a mechanism.
 #[test]
 #[ignore = "diagnostic: prints, asserts nothing"]
 fn does_the_control_fold_if_we_simply_write_more() {
-    for n in [2_000usize, 2_050, 2_100, 2_200, 2_500, 3_000] {
+    for n in [4_000usize, 4_100, 4_200, 4_500, 5_000, 6_000] {
         let g = Graph::new(Store::new(), Realm(1), Namespace(1));
         ddl(&g, "CREATE INDEX m_id FOR (n:Message) ON (n.id)");
         run(&g, "CREATE (:Message {id: 1})");
@@ -190,7 +222,7 @@ fn does_catching_the_sibling_up_remove_the_fold() {
             "MATCH (m:Message {id: 1}), (c:Comment {id: 2}) CREATE (c)-[:REPLY_OF]->(m)",
         );
         let _ = run(&g, SEEK);
-        for i in 0..2_050 {
+        for i in 0..INSERTS {
             run(&g, &format!("CREATE (:Message {{id: {}}})", 1_000 + i));
         }
         if touch_sibling_after {
@@ -239,7 +271,7 @@ fn which_half_of_the_rel_write_causes_the_fold() {
             run(&g, q);
         }
         let _ = run(&g, SEEK);
-        for i in 0..2_050 {
+        for i in 0..INSERTS {
             run(&g, &format!("CREATE (:Message {{id: {}}})", 1_000 + i));
         }
         let (_, t) = engram_observe::with_trace(|| {
@@ -278,11 +310,16 @@ fn does_the_control_rebuild_instead_of_folding() {
 ///
 /// `folded()` walks and clones the whole base, so its cost is O(base) however
 /// much overlay it collapses. That is the whole argument for
-/// `--range-fold-at`: at SF10 a reader's fold is 3.7 s inside a query whose
-/// p95 is 1.25 ms, and a reader is the only thing that folds a range index.
+/// `--range-fold-at`: at SF10 a reader's fold was 3.7 s inside a query whose
+/// p95 is 1.25 ms, when a reader was the only thing that folded a range index.
+///
+/// On the off arm of `set_deferred_range_fold`, where a reader folds at the
+/// threshold as it used to; on the default arm no reader folds below 16 times
+/// it, whatever its value.
 #[test]
 fn raising_the_fold_threshold_removes_the_reader_fold() {
     let g = corpus(true);
+    g.set_deferred_range_fold(false);
     let (_, before) = engram_observe::with_trace(|| {
         let _ = run(&g, SEEK);
     });
@@ -294,6 +331,7 @@ fn raising_the_fold_threshold_removes_the_reader_fold() {
 
     // Same corpus, threshold raised past what this overlay reaches.
     let g = corpus(true);
+    g.set_deferred_range_fold(false);
     g.set_range_fold_at(1_000_000);
     let (_, after) = engram_observe::with_trace(|| {
         let _ = run(&g, SEEK);
@@ -320,6 +358,8 @@ fn raising_the_fold_threshold_removes_the_reader_fold() {
 #[test]
 fn zero_restores_the_built_in_threshold() {
     let g = corpus(true);
+    // The control arm, where the threshold decides whether the reader folds.
+    g.set_deferred_range_fold(false);
     g.set_range_fold_at(1_000_000);
     g.set_range_fold_at(0);
     assert_eq!(g.range_fold_at(), engram_store::RangeIndex::FOLD_AT);

@@ -1,0 +1,30 @@
+# The counters no Subsystem's Registration declares yet.
+#
+# A counter is a total the code keeps (`counted!("…")`): two runs of one seed
+# must agree on it, and a test reads it to see a mechanism run. A Subsystem's
+# registration is the list a reader, and the tests that read a registration,
+# take for what the subsystem counts (`.counter("…")` in its register). A
+# counter counted and declared nowhere is missing from that list without
+# anything saying so.
+#
+# So every `counted!` in crates/*/src names a counter a Registration of its own
+# crate's Subsystem declares, or is here, with the ledger unit that owes its
+# declaration and why it is not declared now. A `counted!` under
+# `#[cfg(test)]` is not held, since the shipped crate never counts it. cargo
+# xtask d3 fails on a counter declared nowhere and not here; on a declaration
+# no `counted!` its crate ships counts; on a line here whose counter is
+# declared now or counted nowhere; on a line whose owner names no ledger unit;
+# and on a line that is not well formed. Declaring a counter is one line in
+# its Subsystem's register, so a counter is owed only while the change that
+# declares it cannot be made with the one that counts it.
+#
+# Format, one per line:
+#   "<counter, exactly as counted>"  <who owes it>: <why it is not declared now>
+#
+# A counter named by a constant is owed by the constant's literal, and a family
+# named at run time by `format!` by its template, exactly as written.
+#
+# <who owes it> names the remediation ledger's unit that pays the debt,
+# `L-<n>`, or the package that carries it, `P-<id>`, as a word of its own,
+# with whoever works it beside it if that helps: a debt no unit carries is
+# one nobody is scheduled to pay.

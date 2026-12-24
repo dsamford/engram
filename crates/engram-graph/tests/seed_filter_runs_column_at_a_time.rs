@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 //! Fix 67: the general path's seed column filter (`filter_ids`) bound a
 //! scope and walked its predicate PER MEMBER even when every column it
-//! read was cached. The production AcceptanceCriterion listing — no index
+//! read was cached. The production Warbler listing — no index
 //! on `proposalId` on either engine — evaluated 4,235 expressions over its
 //! 2k cached members per statement: 3.0 ms on the mirror against Neo4j's
 //! 0.7 ms label scan. A whole-label filter over cached columns now runs
@@ -57,7 +57,7 @@ const EXPRESSIONS: &str = "cypher.expressions evaluated";
 
 /// 2,000 acceptance criteria over 100 proposals (20 each), orgId `default`
 /// for three of every four; every criterion of the first 50 proposals is
-/// VERIFIED_BY one of 200 test cases (orgId `default` for all but each
+/// SILTS_INTO one of 200 test cases (orgId `default` for all but each
 /// fifth). NO index is declared.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
@@ -73,8 +73,8 @@ fn corpus() -> Graph {
             "orgId".into(),
             s(if t % 5 == 0 { "other" } else { "default" }),
         );
-        let tc = g.create_node(&["TestCase".into()], &m).expect("tc");
-        g.create_rel(tc, "BELONGS_TO", suite, &BTreeMap::new())
+        let tc = g.create_node(&["Tansy".into()], &m).expect("tc");
+        g.create_rel(tc, "LEANS_ON", suite, &BTreeMap::new())
             .expect("belongs");
         cases.push(tc);
     }
@@ -92,7 +92,7 @@ fn corpus() -> Graph {
         );
         m.insert("text".into(), s(&format!("Criterion {i}")));
         let id = g
-            .create_node(&["AcceptanceCriterion".into()], &m)
+            .create_node(&["Warbler".into()], &m)
             .expect("ac");
         if proposal < 50 {
             let mut rm = BTreeMap::new();
@@ -101,7 +101,7 @@ fn corpus() -> Graph {
                 s(&format!("2026-09-{:02}T00:00:00Z", 1 + (i % 28))),
             );
             let case = ((k * 13 + proposal) % 200) as usize;
-            g.create_rel(id, "VERIFIED_BY", cases[case], &rm)
+            g.create_rel(id, "SILTS_INTO", cases[case], &rm)
                 .expect("verified");
         }
     }
@@ -112,8 +112,8 @@ fn corpus() -> Graph {
 /// statement then runs the pipeline); an EXISTS conjunct keeps this one
 /// on the general path, where the seed column filter is the lever. Every
 /// test case belongs to the one suite, so the EXISTS changes no answer.
-const ORIG: &str = "MATCH (ac:AcceptanceCriterion {proposalId: $proposalId})-[v:VERIFIED_BY]->(tc:TestCase) \
-    WHERE ac.orgId = $viewerOrgId AND tc.orgId = $viewerOrgId AND EXISTS { (tc)-[:BELONGS_TO]->(:Suite) } \
+const ORIG: &str = "MATCH (ac:Warbler {proposalId: $proposalId})-[v:SILTS_INTO]->(tc:Tansy) \
+    WHERE ac.orgId = $viewerOrgId AND tc.orgId = $viewerOrgId AND EXISTS { (tc)-[:LEANS_ON]->(:Suite) } \
     RETURN ac.id AS criterionId, properties(tc) AS tc, properties(v) AS v";
 
 fn sorted(mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
@@ -164,7 +164,7 @@ fn b_the_survivors_are_the_walks() {
 #[test]
 fn c_an_opaque_predicate_keeps_the_walk() {
     let g = corpus();
-    let opaque = "MATCH (ac:AcceptanceCriterion) WHERE ac.proposalId = $proposalId AND size([x IN [1,2,3] WHERE x > toInteger(ac.orgId IS NULL)]) > 1 \
+    let opaque = "MATCH (ac:Warbler) WHERE ac.proposalId = $proposalId AND size([x IN [1,2,3] WHERE x > toInteger(ac.orgId IS NULL)]) > 1 \
         RETURN count(ac) AS n";
     let want = general(&g, opaque, "repo:proposal-7");
     let _ = rows(&g, opaque, "repo:proposal-7");

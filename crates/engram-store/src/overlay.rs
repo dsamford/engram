@@ -23,9 +23,11 @@
 
 use engram_key::{KeyPrefix, Kind, Namespace, Partition, Realm};
 use engram_observe::sometimes;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{Store, StoreError, StoredValue};
+use crate::{Store, StoreError, StoredValue, Transaction};
 
 /// What a namespace IS. The role decides who may write it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +49,27 @@ pub enum NamespaceRole {
 #[derive(Debug)]
 pub struct SystemWriteCap(());
 
-/// The namespace registry: roles, and the one-shot system capability.
-#[derive(Debug, Default)]
+/// The namespace registry: which coordinates exist, their roles, and the
+/// one-shot system capability.
+///
+/// A SYSTEM namespace is one number, shared: its rows live under
+/// [`SYSTEM_REALM`] and every tenant may read it. A TENANT namespace is a
+/// `(realm, namespace)` pair — namespace 1 of realm 7 and namespace 1 of realm
+/// 9 are two graphs, separated by the realm in every key, so the same number
+/// may be declared for any number of realms. A number cannot be both.
+///
+/// **Extend-only.** A declaration is never removed and never changed, and a
+/// registry is grown by [`NamespaceRegistry::extended`], which returns a NEW
+/// registry sharing this one's capability state — so a server can publish each
+/// extension through an atomic swap, a reader never sees a coordinate
+/// disappear, and no copy can mint a second [`SystemWriteCap`].
+#[derive(Debug)]
 pub struct NamespaceRegistry {
-    roles: BTreeMap<u32, NamespaceRole>,
-    system_cap_minted: bool,
+    system: BTreeSet<u32>,
+    tenant: BTreeSet<(u32, u32)>,
+    /// Shared by every registry [`extended`](NamespaceRegistry::extended) from
+    /// this one: the capability is minted once per LINEAGE, not per value.
+    system_cap_minted: Arc<AtomicBool>,
 }
 
 /// Overlay-layer refusals.
@@ -68,6 +86,10 @@ pub enum OverlayError {
         /// The overlay's owner.
         owner: u32,
     },
+    /// The coordinate is already declared — with this role or another.
+    /// Redeclaring is refused rather than ignored: a role change reclassifies
+    /// every row already written, which is a migration, not a method call.
+    AlreadyDeclared(u32),
     /// The underlying store refused (protected KIND, invalid kind…).
     Store(StoreError),
 }
@@ -90,6 +112,9 @@ impl std::fmt::Display for OverlayError {
             OverlayError::ForeignOverlay { namespace, owner } => {
                 write!(f, "namespace {namespace} is tenant {owner}'s overlay")
             }
+            OverlayError::AlreadyDeclared(ns) => {
+                write!(f, "namespace {ns} is already declared; a declaration is never changed")
+            }
             OverlayError::Store(e) => write!(f, "{e}"),
         }
     }
@@ -99,24 +124,105 @@ impl std::error::Error for OverlayError {}
 
 impl NamespaceRegistry {
     /// An empty registry. Nothing is declared, so everything refuses.
+    ///
+    /// A server constructs exactly ONE, at boot, and grows it with
+    /// [`NamespaceRegistry::extended`]; `cargo xtask hygiene` holds the serving
+    /// crates to a single construction, because the capability's once-ness is
+    /// per lineage and a second lineage would be a second system writer.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self::default()
+        NamespaceRegistry {
+            system: BTreeSet::new(),
+            tenant: BTreeSet::new(),
+            system_cap_minted: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Declare a namespace's role. Redeclaration is refused — flipping a
     /// system corpus into a tenant overlay (or the reverse) reclassifies every
     /// row already written under it, which is a migration, not a method call.
     pub fn declare(&mut self, ns: Namespace, role: NamespaceRole) -> Result<(), OverlayError> {
-        if self.roles.contains_key(&ns.0) {
-            return Err(OverlayError::UndeclaredNamespace(ns.0)); // reused: "cannot (re)declare"
+        let taken = match role {
+            NamespaceRole::System => {
+                self.system.contains(&ns.0) || self.tenant.iter().any(|(_, n)| *n == ns.0)
+            }
+            NamespaceRole::TenantOverlay(r) => {
+                self.system.contains(&ns.0) || self.tenant.contains(&(r.0, ns.0))
+            }
+        };
+        if taken {
+            sometimes!("overlay.redeclaration refused", true);
+            return Err(OverlayError::AlreadyDeclared(ns.0));
         }
-        self.roles.insert(ns.0, role);
+        match role {
+            NamespaceRole::System => {
+                self.system.insert(ns.0);
+            }
+            NamespaceRole::TenantOverlay(r) => {
+                self.tenant.insert((r.0, ns.0));
+            }
+        }
         Ok(())
     }
 
-    /// The role of a namespace, if declared.
+    /// A new registry: this one plus one declaration. `self` is unchanged, so
+    /// a reader holding it keeps a consistent view; the capability state is
+    /// shared, so the extension cannot mint what this one already has.
+    pub fn extended(&self, ns: Namespace, role: NamespaceRole) -> Result<Self, OverlayError> {
+        let mut next = NamespaceRegistry {
+            system: self.system.clone(),
+            tenant: self.tenant.clone(),
+            system_cap_minted: Arc::clone(&self.system_cap_minted),
+        };
+        next.declare(ns, role)?;
+        Ok(next)
+    }
+
+    /// The role `ns` has for a session of `realm`: `System` for a shared
+    /// corpus, `TenantOverlay(realm)` for the realm's own namespace, another
+    /// owner's `TenantOverlay` when the number is declared only for other
+    /// realms, and `None` when it is declared for nobody.
+    pub fn role_in(&self, realm: Realm, ns: Namespace) -> Option<NamespaceRole> {
+        if self.system.contains(&ns.0) {
+            return Some(NamespaceRole::System);
+        }
+        if self.tenant.contains(&(realm.0, ns.0)) {
+            return Some(NamespaceRole::TenantOverlay(realm));
+        }
+        self.tenant
+            .iter()
+            .find(|(_, n)| *n == ns.0)
+            .map(|(r, _)| NamespaceRole::TenantOverlay(Realm(*r)))
+    }
+
+    /// The role of a namespace, if declared, for a caller with no realm of its
+    /// own: `System`, or the LOWEST realm it is declared for.
     pub fn role(&self, ns: Namespace) -> Option<NamespaceRole> {
-        self.roles.get(&ns.0).copied()
+        self.role_in(SYSTEM_REALM, ns)
+    }
+
+    /// Whether `(realm, ns)` is a coordinate this registry serves: a tenant
+    /// namespace declared for `realm`, or a system corpus addressed in the
+    /// system realm. What a server's resolver asks before it builds a graph —
+    /// an undeclared coordinate refuses rather than being created empty.
+    pub fn serves(&self, realm: Realm, ns: Namespace) -> bool {
+        self.tenant.contains(&(realm.0, ns.0))
+            || (realm == SYSTEM_REALM && self.system.contains(&ns.0))
+    }
+
+    /// Every declared coordinate, system corpora under [`SYSTEM_REALM`].
+    pub fn coordinates(&self) -> Vec<(Realm, Namespace, NamespaceRole)> {
+        let mut out: Vec<_> = self
+            .system
+            .iter()
+            .map(|n| (SYSTEM_REALM, Namespace(*n), NamespaceRole::System))
+            .collect();
+        out.extend(
+            self.tenant
+                .iter()
+                .map(|(r, n)| (Realm(*r), Namespace(*n), NamespaceRole::TenantOverlay(Realm(*r)))),
+        );
+        out
     }
 
     /// Mint the system-write capability. Succeeds EXACTLY once.
@@ -126,11 +232,10 @@ impl NamespaceRegistry {
     /// answerable. The embedder mints at boot and hands the object to the one
     /// component allowed to write the system layer.
     pub fn mint_system_write(&mut self) -> Option<SystemWriteCap> {
-        if self.system_cap_minted {
+        if self.system_cap_minted.swap(true, Ordering::AcqRel) {
             sometimes!("overlay.second system-cap mint refused", true);
             return None;
         }
-        self.system_cap_minted = true;
         Some(SystemWriteCap(()))
     }
 }
@@ -169,7 +274,7 @@ impl<'a> TenantSession<'a> {
     /// May this session READ `ns`? System corpora are shared; an overlay is
     /// readable by its owner only; undeclared refuses.
     fn check_read(&self, ns: Namespace) -> Result<(), OverlayError> {
-        match self.registry.role(ns) {
+        match self.registry.role_in(self.realm, ns) {
             None => {
                 sometimes!("overlay.undeclared namespace refused", true);
                 Err(OverlayError::UndeclaredNamespace(ns.0))
@@ -188,7 +293,7 @@ impl<'a> TenantSession<'a> {
 
     /// May this session WRITE `ns` (without the system capability)?
     fn check_write(&self, ns: Namespace) -> Result<(), OverlayError> {
-        match self.registry.role(ns) {
+        match self.registry.role_in(self.realm, ns) {
             None => {
                 sometimes!("overlay.undeclared namespace refused", true);
                 Err(OverlayError::UndeclaredNamespace(ns.0))
@@ -221,18 +326,28 @@ impl<'a> TenantSession<'a> {
         partition: Partition,
         body: &[u8],
     ) -> Result<Option<Vec<u8>>, OverlayError> {
-        self.check_read(ns)?;
-        let realm = match self.registry.role(ns) {
-            Some(NamespaceRole::System) => SYSTEM_REALM,
-            _ => self.realm,
-        };
+        let (realm, namespace) = self.source(ns)?;
         let p = KeyPrefix {
             realm,
-            namespace: ns,
+            namespace,
             kind,
             partition,
         };
         Ok(self.store.get(&p, body))
+    }
+
+    /// Where this session reads `ns` from: `(SYSTEM_REALM, ns)` for a system
+    /// corpus, `(realm, ns)` for this tenant's own, refused otherwise. The
+    /// one place "which realm does a read of this namespace belong to" is
+    /// decided — [`get`](Self::get) and a federated query's sources (security
+    /// milestone §7) both ask it, so the two cannot drift.
+    pub fn source(&self, ns: Namespace) -> Result<(Realm, Namespace), OverlayError> {
+        self.check_read(ns)?;
+        let realm = match self.registry.role_in(self.realm, ns) {
+            Some(NamespaceRole::System) => SYSTEM_REALM,
+            _ => self.realm,
+        };
+        Ok((realm, ns))
     }
 
     /// Write into this tenant's overlay.
@@ -297,19 +412,7 @@ pub fn system_put(
         kind,
         partition,
     } = target;
-    match registry.role(ns) {
-        Some(NamespaceRole::System) => {}
-        None => return Err(OverlayError::UndeclaredNamespace(ns.0)),
-        Some(NamespaceRole::TenantOverlay(owner)) => {
-            // The capability is not a skeleton key: it writes SYSTEM corpora,
-            // not tenant overlays. A system writer that could reach into an
-            // overlay would make the capability a cross-tenant write token.
-            return Err(OverlayError::ForeignOverlay {
-                namespace: ns.0,
-                owner: owner.0,
-            });
-        }
-    }
+    system_namespace(registry, ns)?;
     let p = KeyPrefix {
         realm: SYSTEM_REALM,
         namespace: ns,
@@ -317,4 +420,100 @@ pub fn system_put(
         partition,
     };
     store.put(&p, body, value).map_err(OverlayError::Store)
+}
+
+/// `ns` is a declared SYSTEM namespace, or the refusal that says why not.
+fn system_namespace(registry: &NamespaceRegistry, ns: Namespace) -> Result<(), OverlayError> {
+    match registry.role(ns) {
+        Some(NamespaceRole::System) => Ok(()),
+        None => Err(OverlayError::UndeclaredNamespace(ns.0)),
+        // The capability is not a skeleton key: it writes SYSTEM corpora,
+        // not tenant overlays. A system writer that could reach into an
+        // overlay would make the capability a cross-tenant write token.
+        Some(NamespaceRole::TenantOverlay(owner)) => Err(OverlayError::ForeignOverlay {
+            namespace: ns.0,
+            owner: owner.0,
+        }),
+    }
+}
+
+/// One write of a [`system_commit`].
+#[derive(Debug)]
+pub enum SystemWrite {
+    /// Put `value` at `body`.
+    Put {
+        /// The row's KIND.
+        kind: Kind,
+        /// The partition.
+        partition: Partition,
+        /// The key body.
+        body: Vec<u8>,
+        /// The value.
+        value: StoredValue,
+    },
+    /// Delete the row at `body`.
+    Delete {
+        /// The row's KIND.
+        kind: Kind,
+        /// The partition.
+        partition: Partition,
+        /// The key body.
+        body: Vec<u8>,
+    },
+}
+
+/// Write several rows of one SYSTEM namespace as ONE commit: every reader
+/// sees all of them or none, so a change that is several rows — a role and
+/// the grants that die with it — is never seen half made. Under the same
+/// capability as [`system_put`].
+pub fn system_commit(
+    store: &Store,
+    registry: &NamespaceRegistry,
+    cap: &SystemWriteCap,
+    ns: Namespace,
+    writes: Vec<SystemWrite>,
+) -> Result<u64, OverlayError> {
+    let mut txn = store.begin();
+    system_writes_in(&mut txn, registry, cap, ns, writes)?;
+    txn.commit().map_err(OverlayError::Store)
+}
+
+/// Buffer several rows of one SYSTEM namespace into `txn`, a transaction the
+/// caller commits — so a change that is also rows of a tenant's graph lands
+/// with them as ONE commit, or not at all: a column shred's catalogue row and
+/// the blind-index rows it deletes (remediation plan H13). Under the same
+/// capability as [`system_put`]; the tenant's rows are the caller's to write
+/// through its own authority, never through this one.
+pub fn system_writes_in(
+    txn: &mut Transaction,
+    registry: &NamespaceRegistry,
+    _cap: &SystemWriteCap,
+    ns: Namespace,
+    writes: Vec<SystemWrite>,
+) -> Result<(), OverlayError> {
+    system_namespace(registry, ns)?;
+    let prefix = |kind, partition| KeyPrefix {
+        realm: SYSTEM_REALM,
+        namespace: ns,
+        kind,
+        partition,
+    };
+    for w in writes {
+        match w {
+            SystemWrite::Put {
+                kind,
+                partition,
+                body,
+                value,
+            } => txn
+                .put(&prefix(kind, partition), &body, value)
+                .map_err(OverlayError::Store)?,
+            SystemWrite::Delete {
+                kind,
+                partition,
+                body,
+            } => txn.delete(&prefix(kind, partition), &body),
+        }
+    }
+    Ok(())
 }

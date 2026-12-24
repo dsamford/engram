@@ -1,0 +1,37 @@
+[package]
+name = "engram-oidc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "OpenID Connect authentication: bearer tokens verified against an issuer allow-list and its keys, Zitadel's organisation and role claims mapped to a realm and roles, step-up from acr/amr, and token introspection. An adapter crate: it owns a clock and the network."
+
+# An ADAPTER, like `engram-bao`: it fetches an issuer's keys and asks its
+# introspection endpoint, so it owns sockets and a clock. The engine never
+# links it; `engram-authz` defines the `Authenticator` it implements.
+[dependencies]
+engram-authz.workspace = true
+engram-key.workspace = true
+engram-observe.workspace = true
+ureq.workspace = true
+rustls.workspace = true
+# To name a TLS refusal in words: webpki's error, which rustls passes through
+# for a chain it has no variant for (a distrusted key). The version rustls
+# itself uses.
+rustls-webpki.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+jsonwebtoken.workspace = true
+rustls-native-certs.workspace = true
+zeroize.workspace = true
+# SHA-256 for the introspection cache's key: the same backend as everything else.
+ring = "0.17"
+
+[dev-dependencies]
+engram-crypto.workspace = true
+# The stand-in issuer the tests sign tokens with.
+rcgen = { workspace = true, features = ["x509-parser"] }
+
+[lints]
+workspace = true

@@ -3,9 +3,9 @@
 //! binds is `count(*)` — every member is exactly one row. The bare `v`
 //! inside the aggregate declined the columnar rewrite and the statement
 //! fell to the general path, which materialised every survivor and kept a
-//! serialised id per row: the NewsArticle classification aggregate
-//! (`MATCH (a:NewsArticle) WHERE a.classifiedAt IS NOT NULL AND a.pubDate >=
-//! $cutoff AND (a.abuseStatus IS NULL OR …) AND a.contentType IS NOT NULL
+//! serialised id per row: the Basin classification aggregate
+//! (`MATCH (a:Basin) WHERE a.chestnutSpan IS NOT NULL AND a.pubDate >=
+//! $cutoff AND (a.cedarFrond IS NULL OR …) AND a.contentType IS NOT NULL
 //! RETURN a.contentType AS key, count(DISTINCT a) AS n`) ran 305 ms on the
 //! mirror against 128 for the same statement spelt `count(a)`, Neo4j 225.
 //! A hop's start repeats across its edges, so a hop scan keeps DISTINCT.
@@ -79,21 +79,21 @@ fn corpus() -> Graph {
     }
     for i in 0..6000i64 {
         let mut m = BTreeMap::new();
-        m.insert("articleId".to_string(), Value::Str(format!("art-{i:05}")));
+        m.insert("cedarWhorl".to_string(), Value::Str(format!("art-{i:05}")));
         m.insert(
             "contentType".to_string(),
             Value::Str(types[(i % 7) as usize].into()),
         );
         if i % 3 != 0 {
             m.insert(
-                "classifiedAt".to_string(),
+                "chestnutSpan".to_string(),
                 Value::Str("2026-08-01T00:00:00Z".into()),
             );
         }
         if i % 10 == 0 {
-            m.insert("abuseStatus".to_string(), Value::Str("quarantined".into()));
+            m.insert("cedarFrond".to_string(), Value::Str("quarantined".into()));
         } else if i % 10 == 1 {
-            m.insert("abuseStatus".to_string(), Value::Str("clean".into()));
+            m.insert("cedarFrond".to_string(), Value::Str("clean".into()));
         }
         m.insert(
             "pubDate".to_string(),
@@ -103,11 +103,11 @@ fn corpus() -> Graph {
                 "2026-06-01T00:00:00Z".into()
             }),
         );
-        let a = g.create_node(&["NewsArticle".into()], &m).expect("article");
+        let a = g.create_node(&["Basin".into()], &m).expect("article");
         if i % 3 == 0 {
             g.create_rel(
                 a,
-                "MENTIONS",
+                "DRIFTS_TO",
                 ents[(i / 3 % 200) as usize],
                 &BTreeMap::new(),
             )
@@ -117,8 +117,8 @@ fn corpus() -> Graph {
     g
 }
 
-const PRED: &str = "a.classifiedAt IS NOT NULL AND a.pubDate >= $cutoff \
-    AND (a.abuseStatus IS NULL OR a.abuseStatus IN ['clean', 'approved']) AND a.contentType IS NOT NULL";
+const PRED: &str = "a.chestnutSpan IS NOT NULL AND a.pubDate >= $cutoff \
+    AND (a.cedarFrond IS NULL OR a.cedarFrond IN ['clean', 'approved']) AND a.contentType IS NOT NULL";
 
 /// The classification aggregate counts its members per type on the
 /// columnar aggregate scan — no node materialised — and answers exactly
@@ -127,10 +127,10 @@ const PRED: &str = "a.classifiedAt IS NOT NULL AND a.pubDate >= $cutoff \
 fn a_count_distinct_of_the_scanned_variable_runs_as_a_star_count() {
     let g = corpus();
     let orig = format!(
-        "MATCH (a:NewsArticle) WHERE {PRED} RETURN a.contentType AS key, count(DISTINCT a) AS n ORDER BY key"
+        "MATCH (a:Basin) WHERE {PRED} RETURN a.contentType AS key, count(DISTINCT a) AS n ORDER BY key"
     );
     let plain = format!(
-        "MATCH (a:NewsArticle) WHERE {PRED} RETURN a.contentType AS key, count(a) AS n ORDER BY key"
+        "MATCH (a:Basin) WHERE {PRED} RETURN a.contentType AS key, count(a) AS n ORDER BY key"
     );
     let want = general(&g, &orig);
     assert_eq!(want.len(), 7, "fixture");
@@ -153,9 +153,9 @@ fn a_count_distinct_of_the_scanned_variable_runs_as_a_star_count() {
 fn b_ungrouped_and_ordered_by_the_call() {
     let g = corpus();
     for src in [
-        format!("MATCH (a:NewsArticle) WHERE {PRED} RETURN count(DISTINCT a) AS n"),
+        format!("MATCH (a:Basin) WHERE {PRED} RETURN count(DISTINCT a) AS n"),
         format!(
-            "MATCH (a:NewsArticle) WHERE {PRED} RETURN a.contentType AS key, count(DISTINCT a) AS n ORDER BY count(DISTINCT a) DESC, key"
+            "MATCH (a:Basin) WHERE {PRED} RETURN a.contentType AS key, count(DISTINCT a) AS n ORDER BY count(DISTINCT a) DESC, key"
         ),
     ] {
         let want = general(&g, &src);
@@ -174,7 +174,7 @@ fn b_ungrouped_and_ordered_by_the_call() {
 fn c_a_property_distinct_and_a_hops_distinct_keep_their_sets() {
     let g = corpus();
     let prop =
-        format!("MATCH (a:NewsArticle) WHERE {PRED} RETURN count(DISTINCT a.contentType) AS n");
+        format!("MATCH (a:Basin) WHERE {PRED} RETURN count(DISTINCT a.contentType) AS n");
     let want = general(&g, &prop);
     assert_eq!(want, vec![vec![Value::Int(7)]], "fixture");
     let _ = rows(&g, &prop);
@@ -182,7 +182,7 @@ fn c_a_property_distinct_and_a_hops_distinct_keep_their_sets() {
     assert_eq!(got, want);
     assert_eq!(count_of(&c, STARRED), 0, "{c:?}");
     // Two articles mention each entity on average: distinct starts < edges.
-    let hop = "MATCH (a:NewsArticle)-[:MENTIONS]->(e:Entity) RETURN count(DISTINCT e) AS ents, count(*) AS edges";
+    let hop = "MATCH (a:Basin)-[:DRIFTS_TO]->(e:Entity) RETURN count(DISTINCT e) AS ents, count(*) AS edges";
     let want = general(&g, hop);
     let _ = rows(&g, hop);
     let (got, c) = traced(&g, hop);

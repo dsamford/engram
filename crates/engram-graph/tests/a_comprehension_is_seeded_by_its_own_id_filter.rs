@@ -247,7 +247,13 @@ fn ic14s_exact_term_pins_its_start() {
         &g,
         "MATCH (x:Person {id: 0}), (y:Person {id: 1}) CREATE (x)-[:KNOWS]->(y) RETURN 1 AS ok",
     );
-    let src = "MATCH path = allShortestPaths((p1:Person {id: 0})-[:KNOWS*0..]-(p2:Person {id: 1}))        WITH path, relationships(path) AS rs        WITH [r IN rs | reduce(w = 0.0, v IN          [(a:Person)<-[:HAS_CREATOR]-(:Comment)-[:REPLY_OF]->(:Post)-[:HAS_CREATOR]->(b:Person)           WHERE (a.id = startNode(r).id AND b.id = endNode(r).id)              OR (a.id = endNode(r).id AND b.id = startNode(r).id) | 1.0] | w + v)] AS w1        RETURN w1";
+    let src = "MATCH path = allShortestPaths((p1:Person {id: 0})-[:KNOWS*0..]-(p2:Person {id: 1})) \
+               WITH path, relationships(path) AS rs \
+               WITH [r IN rs | reduce(w = 0.0, v IN \
+               [(a:Person)<-[:HAS_CREATOR]-(:Comment)-[:REPLY_OF]->(:Post)-[:HAS_CREATOR]->(b:Person) \
+               WHERE (a.id = startNode(r).id AND b.id = endNode(r).id) \
+               OR (a.id = endNode(r).id AND b.id = startNode(r).id) | 1.0] | w + v)] AS w1 \
+               RETURN w1";
     let (r, t) = engram_observe::with_trace(|| rows(&g, src));
     assert!(!r.is_empty(), "the path is found and weighted: {r:?}");
     assert!(

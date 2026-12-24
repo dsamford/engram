@@ -9,8 +9,11 @@
 //!
 //! 1. RECORD-level: `SET` reads the node's record, changes one property and
 //!    writes the record back. Two sessions setting DIFFERENT properties must
-//!    not each write back a record missing the other's — the per-entity write
-//!    latch (`Graph::entity_latches`) gives this.
+//!    not each write back a record missing the other's. The per-entity write
+//!    latch (`Graph::entity_latches`) orders such writes, and outside a
+//!    transaction each change also runs in a transaction of its own, whose
+//!    commit validates the record it read (ledger L-2182);
+//!    `Graph::set_entity_latching(false)` turns both off for the canary.
 //! 2. STATEMENT-level: `SET n.hits = n.hits + 1` reads `n.hits` when `MATCH`
 //!    materialises the node, before the write. Two sessions can both read 5
 //!    and both write 6. No latch inside the write path can cover a read that
@@ -26,22 +29,27 @@
 //!    `#[ignore]` in this file and all four tests run.)
 
 use std::net::TcpListener;
+use std::sync::Arc;
 
-use engram_bolt::client::Client;
 use engram_key::{Namespace, Realm};
+use engram_server::config::SecurityConfig;
 use engram_store::Store;
+use engram_test_tls::{Client, pki};
 
 fn start(workers: usize) -> String {
     start_with(workers, true, true)
 }
 
 /// A server whose graphs have the entity latches and serialisable autocommit
-/// on or off — the canaries' arms are the `false` ones.
+/// on or off — the canaries' arms are the `false` ones — with authentication
+/// off and the harness's TLS.
 fn start_with(workers: usize, entity_latching: bool, serialisable: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
+    let sec = SecurityConfig::parse(&pki().unauthenticated_config()).expect("the test configuration parses");
     std::thread::spawn(move || {
         let cfg = engram_server::ServerConfig {
+            security: Some(Arc::new(sec)),
             workers,
             configure_graph: Some(std::sync::Arc::new(move |g: &engram_graph::Graph| {
                 g.set_entity_latching(entity_latching);
@@ -94,7 +102,7 @@ fn properties_lost(addr: &str) -> usize {
 
 fn connect(addr: &str) -> Client {
     for _ in 0..50 {
-        if let Ok(c) = Client::connect(addr) {
+        if let Ok(c) = engram_test_tls::connect(addr) {
             return c;
         }
     }

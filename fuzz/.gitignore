@@ -1,0 +1,7 @@
+target/
+# What the fuzzer found stays local; the seeds, written from real encodings by
+# the generator each target names, are kept.
+corpus/*/*
+!corpus/*/*.seed
+artifacts/
+coverage/

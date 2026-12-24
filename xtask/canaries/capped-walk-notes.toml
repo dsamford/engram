@@ -1,0 +1,70 @@
+# A writing statement's MATCH that stops at the rows the WITH after it keeps
+# notes its start's candidates as far as it went, under a gate of GraphLayer's
+# (ledger L-2682).
+#
+# Noted whole, a page of a large label is mostly the noting of the label, and
+# any write to the label refuses it. Noted short, a rival changes what the
+# answer rests on and the commit goes through.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2682-a-stopped-walk-notes-its-whole-label"
+gate = "D3"
+what = "a walk that stops at a page of rows notes every candidate of its label, so the page costs the label's noting and any write to the label refuses it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                if matches!(walked, Err(RunError::Saturated)) {
+'''
+new = '''
+                if matches!(walked, Err(RunError::Saturated)) && all.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_writing_match_ends_at_the_rows_its_with_keeps"
+fn = "a_stopped_walk_notes_its_label_as_far_as_it_went"
+expect = "a page of 50 noted"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_writing_match_ends_at_the_rows_its_with_keeps"
+fn = "a_write_in_the_part_a_stopped_walk_read_refuses_its_commit_and_one_past_it_does_not"
+expect = "a write past the stop refused the commit"
+
+[[canary]]
+name = "d3-l2682-a-stopped-walk-notes-only-the-starts-it-kept"
+gate = "D3"
+what = "a walk that stops at a page of rows leaves out of its read set the candidates its WHERE rejected on the way, so a rival makes one match and the commit goes through"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                        graph.note_node_reads_demanded(&all[noted..to], read_note.0, read_note.1);
+                        noted = to;
+'''
+new = '''
+                        noted = to;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_writing_match_ends_at_the_rows_its_with_keeps"
+fn = "a_write_in_the_part_a_stopped_walk_read_refuses_its_commit_and_one_past_it_does_not"
+expect = "a write in what it read was let through"
+
+[[canary]]
+name = "d3-l2682-a-walk-that-was-not-stopped-leaves-its-tail-unnoted"
+gate = "D3"
+what = "a walk whose rows do not fill the page leaves the candidates after its last start unnoted, so a rival brings one in and an answer about the whole label commits"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    graph.note_node_reads_demanded(&all[noted..], read_note.0, read_note.1);
+'''
+new = '''
+                    graph.note_node_reads_demanded(&all[noted..noted], read_note.0, read_note.1);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_writing_match_ends_at_the_rows_its_with_keeps"
+fn = "a_limit_its_rows_do_not_fill_notes_the_whole_label"
+expect = "brought in an asset a walk of the whole label had rejected"

@@ -53,7 +53,7 @@ fn corpus() -> Graph {
     for (f, forum) in forums.iter().enumerate() {
         for j in 0..5 {
             let post = node("Post", (f * 100 + j) as i64);
-            rel(*forum, "CONTAINS", post);
+            rel(*forum, "BURROWS_IN", post);
             rel(post, "TAG", t1);
             rel(post, "TAG", t2);
         }
@@ -83,7 +83,7 @@ fn the_repeated_tag_is_walked_once_and_every_row_answers_as_the_oracle_does() {
         let (rows, c) = run(
             &g,
             &format!(
-                "MATCH (t:Tag {{id: {tag}}}), (t)<-[:TAG]-(m1:Post)<-[:CONTAINS]-(f:Forum), \
+                "MATCH (t:Tag {{id: {tag}}}), (t)<-[:TAG]-(m1:Post)<-[:BURROWS_IN]-(f:Forum), \
                        (f)-[:MEMBER]->(p2:Person)<-[:BY]-(c:Comment)-[:TAG]->(t) \
                  RETURN m1.id, p2.id, c.id ORDER BY m1.id, p2.id, c.id"
             ),
@@ -91,7 +91,7 @@ fn the_repeated_tag_is_walked_once_and_every_row_answers_as_the_oracle_does() {
         let (oracle, _) = run(
             &g,
             &format!(
-                "MATCH (t:Tag {{id: {tag}}}) MATCH (t)<-[:TAG]-(m1:Post)<-[:CONTAINS]-(f:Forum) \
+                "MATCH (t:Tag {{id: {tag}}}) MATCH (t)<-[:TAG]-(m1:Post)<-[:BURROWS_IN]-(f:Forum) \
                  MATCH (f)-[:MEMBER]->(p2:Person)<-[:BY]-(c:Comment) WHERE (c)-[:TAG]->(t) \
                  RETURN m1.id, p2.id, c.id ORDER BY m1.id, p2.id, c.id"
             ),
@@ -113,13 +113,13 @@ fn an_end_seen_once_is_walked_as_before() {
     // one forum, one post: the both-bound leg runs for one row only
     let (rows, c) = run(
         &g,
-        "MATCH (t:Tag {id: 1}), (t)<-[:TAG]-(m1:Post {id: 300})<-[:CONTAINS]-(f:Forum), \
+        "MATCH (t:Tag {id: 1}), (t)<-[:TAG]-(m1:Post {id: 300})<-[:BURROWS_IN]-(f:Forum), \
                (f)-[:MEMBER]->(p2:Person)<-[:BY]-(c:Comment)-[:TAG]->(t) \
          RETURN count(*)",
     );
     let (oracle, _) = run(
         &g,
-        "MATCH (t:Tag {id: 1}) MATCH (t)<-[:TAG]-(m1:Post {id: 300})<-[:CONTAINS]-(f:Forum) \
+        "MATCH (t:Tag {id: 1}) MATCH (t)<-[:TAG]-(m1:Post {id: 300})<-[:BURROWS_IN]-(f:Forum) \
          MATCH (f)-[:MEMBER]->(p2:Person)<-[:BY]-(c:Comment) WHERE (c)-[:TAG]->(t) \
          RETURN count(*)",
     );

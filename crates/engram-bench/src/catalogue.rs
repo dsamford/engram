@@ -82,12 +82,38 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
 /// exact (a later edit moves the file off `after` and matches nothing), and
 /// `tests/the_frozen_lsqb_digest_is_pinned.rs` pins `after` to the file.
 ///
-/// One entry: `statements.json` on 2026-09-28 (v0.2.0), five prose notes that
-/// named benchmark pods and their script paths reworded for publication
-/// (`what_this_is`, `provenance/lsqb.sql`, `provenance/lsqb.cypher_ladybug`,
-/// and two notes under `stress/datasets/snb`). Every statement string and the
-/// document's shape were checked unchanged when the pair was declared.
-pub const EQUIVALENT_DIGESTS: &[(u64, u64)] = &[(0x6d90_c151_3a6a_cd0e, 0x2cf6_26ba_1f17_8f53)];
+/// The entries, each checked leaf by leaf when it was declared: every statement
+/// string and the document's shape unchanged, only the named notes moved.
+///
+/// * `statements.json`, 2026-09-28 (v0.2.0): five prose notes that named
+///   benchmark pods and their script paths reworded for publication
+///   (`what_this_is`, `provenance/lsqb.sql`, `provenance/lsqb.cypher_ladybug`,
+///   and two notes under `stress/datasets/snb`).
+/// * `snb-interactive.json`, 2026-09-28: ten notes that still said nothing in
+///   the file had run, or described the SQL, parameters and IC13/IC14 as they
+///   stood before 2026-09-23, marked superseded with the old text kept.
+/// * `snb-bi.json`, 2026-09-28: `every_entry_here_is_unverified` marked
+///   superseded, and `status_values` gained `rewrite`, the status bi10's
+///   `cypher_portable` text already carried without a declaration.
+/// * `finbench.json`, 2026-09-28: three notes that said no corpus or loader
+///   existed, marked superseded.
+/// * `snb-bi.json` as the harness that recorded the 0.2.0 comparison read it
+/// , declared 2026-10-07: the bytes of `51f30a97cca92150`
+///   with CRLF line endings, from a Windows checkout of that one file; the
+///   same 711 leaves. Against the current file it differs only in the two
+///   notes of the 2026-09-28 pair above. Every BI statement Engram ran under
+///   it, both dialects at SF3 and SF10, is byte-identical in the documents
+///   recorded under both digests.
+///
+/// `tests/the_frozen_lsqb_digest_is_pinned.rs` and
+/// `tests/every_published_family_is_pinned.rs` pin each `after` to its file.
+pub const EQUIVALENT_DIGESTS: &[(u64, u64)] = &[
+    (0x6d90_c151_3a6a_cd0e, 0x2cf6_26ba_1f17_8f53),
+    (0x4112_654a_0429_497d, 0x866c_9480_d249_b11a),
+    (0x51f3_0a97_cca9_2150, 0xa422_fc84_6d0c_6f06),
+    (0xd57a_9654_ec5a_ab55, 0xdac7_bf96_7942_8b18),
+    (0x1e52_7223_a70f_57eb, 0xa422_fc84_6d0c_6f06),
+];
 
 /// Whether two digests, as a result document prints them (16 hex digits),
 /// name the same statements: equal, or a pair in [`EQUIVALENT_DIGESTS`] in
@@ -226,12 +252,43 @@ pub const GRAPHALYTICS: Family = Family {
     shape: Shape::Procedures,
 };
 
+/// One application's retrieval statements — vector and full-text search, the
+/// exact arm of its constrained search, and the index DDL they read —
+/// transcribed byte for byte from its source rather than written for a
+/// benchmark.
+///
+/// Its texts keep the application's `$name` DRIVER parameters, not the
+/// `${name}` text placeholders the LDBC families render: that is how the
+/// application binds them, and a text rewritten to be rendered would no longer
+/// be the statement it sends. Nothing in it has been executed; today it holds
+/// Engram to parsing them
+/// (`tests/the_retrieval_family_holds_the_applications_statements.rs`).
+///
+/// The statements are the application's, so the file is kept outside the
+/// tree (ledger L-2405): it is `private/retrieval.json` where it is placed,
+/// compiled in only where it is present (`build.rs`).
+#[cfg(application_families)]
+pub const RETRIEVAL: Family = Family {
+    name: "retrieval",
+    source: include_str!("../private/retrieval.json"),
+    queries_path: &["queries"],
+    shape: Shape::Dialects,
+};
+
 /// Every family this binary was compiled with.
 ///
 /// A run stamps all of them, not just the one it drove: a document that lists
 /// what the binary held is a document a later reader can check a claim
-/// against, and the cost is four hex numbers.
-pub const FAMILIES: &[Family] = &[LSQB_STRESS, SNB_INTERACTIVE, SNB_BI, FINBENCH, GRAPHALYTICS];
+/// against, and the cost is one hex number per family.
+pub const FAMILIES: &[Family] = &[
+    LSQB_STRESS,
+    SNB_INTERACTIVE,
+    SNB_BI,
+    FINBENCH,
+    GRAPHALYTICS,
+    #[cfg(application_families)]
+    RETRIEVAL,
+];
 
 /// Look a family up by name, or `None`.
 ///
@@ -257,6 +314,8 @@ pub fn family_for_workload(workload: &str) -> Option<&'static Family> {
         "snb-interactive" => Some(&SNB_INTERACTIVE),
         "snb-bi" => Some(&SNB_BI),
         "finbench" => Some(&FINBENCH),
+        #[cfg(application_families)]
+        "retrieval" => Some(&RETRIEVAL),
         _ => None,
     }
 }
@@ -1081,6 +1140,78 @@ mod tests {
     }
 
     #[test]
+    fn a_rewrite_on_a_dialect_key_is_refused() {
+        // `rewrite` marks an alternative text kept under a key no reader
+        // parses (bi10's `cypher_portable`). On a dialect key the reader must
+        // refuse it, so a rewrite can never be run as the published text.
+        let c = Catalogue::parse(
+            r#"{"stress":{"read_shapes":{"s":{"cypher":{
+                 "status":"rewrite","rewrite_of":"cypher","text":"A"}}}}}"#,
+        )
+        .expect("parse");
+        let e = c
+            .read_shape("s", Dialect::Cypher)
+            .expect_err("a rewrite is not runnable text");
+        assert!(e.to_string().contains("verified/unverified/unsupported"), "{e}");
+        // bi10's own sits beside dialects the reader does parse.
+        let bi = SNB_BI.load().expect("parses");
+        assert!(bi.query(SNB_BI.queries_path, "bi10", Dialect::Cypher).is_ok());
+        assert!(bi.map_at(&["snb_bi", "queries", "bi10", "cypher_portable"]).is_ok());
+    }
+
+    #[test]
+    fn every_status_a_family_uses_is_one_it_declares() {
+        // A status the file does not define is a word each reader interprets
+        // for itself. bi10's `rewrite` was one until 2026-09-28: the file used
+        // it and `status_values` never said what it meant.
+        fn walk<'a>(v: &'a Value, at: &str, out: &mut Vec<(String, &'a str)>) {
+            match v {
+                Value::Map(m) => {
+                    if let Some(Value::Str(s)) = m.get("status") {
+                        out.push((at.to_string(), s.as_str()));
+                    }
+                    for (k, x) in m {
+                        walk(x, &format!("{at}.{k}"), out);
+                    }
+                }
+                Value::List(l) => {
+                    for (i, x) in l.iter().enumerate() {
+                        walk(x, &format!("{at}[{i}]"), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for f in FAMILIES.iter().filter(|f| f.shape == Shape::Dialects) {
+            let c = f.load().expect("parses");
+            let declared: Vec<String> = match c.root.get("status_values") {
+                Some(Value::Map(m)) => m.keys().cloned().collect(),
+                Some(Value::List(l)) => l
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                other => panic!("{} declares no status_values: {other:?}", f.name),
+            };
+            let mut used = Vec::new();
+            for (q, v) in c.map_at(f.queries_path).expect("queries") {
+                walk(v, q, &mut used);
+            }
+            assert!(!used.is_empty(), "{}: no statuses found", f.name);
+            for (at, s) in used {
+                assert!(
+                    declared.iter().any(|d| d == s),
+                    "{}: `{at}` has status `{s}`, which its status_values does not \
+                     declare ({declared:?})",
+                    f.name
+                );
+            }
+        }
+    }
+
+    #[test]
     fn every_family_parses_and_the_frozen_one_is_the_whole_file() {
         // The frozen family must BE `SOURCE`, not a copy of it: two sets of
         // bytes that are equal today are two sets of bytes that can diverge.
@@ -1098,6 +1229,11 @@ mod tests {
         assert_eq!(
             family_for_workload("stress").map(|f| f.name),
             Some("lsqb-stress")
+        );
+        #[cfg(application_families)]
+        assert_eq!(
+            family_for_workload("retrieval").map(|f| f.name),
+            Some("retrieval")
         );
         // An unknown workload answers nothing rather than the first family.
         assert!(family_for_workload("something-new").is_none());

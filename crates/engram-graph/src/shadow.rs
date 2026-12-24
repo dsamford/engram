@@ -1,6 +1,6 @@
 //! The shadow comparator — one statement, two engines, a named verdict.
 //!
-//! M8's shadow-read discipline in engine form, and the instrument the
+//! M8's comparison discipline in engine form, and the instrument the
 //! corpus-compatibility measurement runs on: the same statement executes
 //! against two graphs and the DECODED results are compared value by value.
 //! An agreed refusal is agreement (two engines refusing the same statement

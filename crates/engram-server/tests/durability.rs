@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use engram_bolt::client::Client;
+use engram_test_tls::pki;
 
 /// A scratch directory unique to this process and test.
 ///
@@ -33,9 +33,12 @@ use engram_bolt::client::Client;
 /// collide that way when two runs overlap, and a durability test that reads
 /// another run's WAL would be worse than no test.
 fn scratch(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!("engram-durability-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&p);
+    // The data directory is one level down, so the keystore a fresh data
+    // directory generates BESIDE itself (encryption at rest is on by default)
+    // lands inside this scratch root and goes with it.
+    let root = std::env::temp_dir().join(format!("engram-durability-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let p = root.join("data");
     std::fs::create_dir_all(&p).expect("scratch dir");
     p
 }
@@ -77,26 +80,32 @@ fn start_with(dir: &Path, port: u16, mode: &str) -> Option<Child> {
         );
         return None;
     }
-    // THE OPERATOR STEP after a kill -9.
+    // NO OPERATOR STEP after a kill -9.
     //
     // Every test here restarts a server it just killed without unwinding, so
-    // the data directory still holds the dead server's `LOCK`. On Linux the
-    // server proves the recorded pid is gone (`/proc/<pid>` is absent) and
-    // takes the lock over itself; on other platforms there is no such proof
-    // in std, so it refuses and tells the operator which file to remove. This
-    // line is that operator following the instruction — it is what makes the
-    // restart legitimate, not a way around the lock.
-    let _ = std::fs::remove_file(dir.join(engram_store::dirlock::LOCK_FILE));
+    // the data directory still holds the dead server's `LOCK` record. Nothing
+    // removes it: the kernel let go of the file lock the dead server held on
+    // `LOCK.held`, which only a process's end does, and the restart takes the
+    // directory over by itself, on every platform — which is what an
+    // orchestrator restarting a killed server needs, and what this lane
+    // exercises on each restart.
+    // Authentication is on by default; this lane is about durability, so its
+    // loopback server runs with it off, by the configuration file's choice,
+    // and serves TLS, as a deployment does.
+    let config = dir.with_extension("toml");
+    std::fs::write(&config, pki().unauthenticated_config()).expect("write the configuration");
     let mut child = Command::new(&bin)
         .arg(format!("127.0.0.1:{port}"))
         .arg(mode)
         .arg(dir)
+        .arg("--config")
+        .arg(&config)
         .spawn()
         .expect("spawn server");
     // Wait for the listener rather than sleeping a guessed amount.
     for _ in 0..80 {
         std::thread::sleep(Duration::from_millis(50));
-        if Client::connect(format!("127.0.0.1:{port}")).is_ok() {
+        if engram_test_tls::connect(format!("127.0.0.1:{port}")).is_ok() {
             return Some(child);
         }
     }
@@ -124,7 +133,7 @@ fn acknowledged_writes_survive_kill_9() {
         return;
     };
 
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
     for i in 0..50 {
         c.run(&format!("CREATE (:Durable {{k: {i}}})"))
             .unwrap_or_else(|e| panic!("write {i} was not acknowledged: {e}"));
@@ -136,7 +145,7 @@ fn acknowledged_writes_survive_kill_9() {
     let Some(child2) = start(&dir, port) else {
         return;
     };
-    let mut c2 = Client::connect(format!("127.0.0.1:{port}")).expect("reconnect");
+    let mut c2 = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("reconnect");
     let rows = c2
         .query("MATCH (n:Durable) RETURN count(n) AS c")
         .expect("count");
@@ -165,7 +174,7 @@ fn acknowledged_writes_survive_kill_9_in_paged_mode() {
         return;
     };
 
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
     for i in 0..50 {
         c.run(&format!("CREATE (:Durable {{k: {i}}})"))
             .unwrap_or_else(|e| panic!("write {i} was not acknowledged: {e}"));
@@ -182,7 +191,7 @@ fn acknowledged_writes_survive_kill_9_in_paged_mode() {
         let Some(child2) = start_with(&dir, port, "--paged-dir") else {
             return;
         };
-        let mut c2 = Client::connect(format!("127.0.0.1:{port}")).expect("reconnect");
+        let mut c2 = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("reconnect");
         let rows = c2
             .query("MATCH (n:Durable) RETURN count(n) AS c")
             .unwrap_or_else(|e| panic!("count after restart {round}: {e}"));
@@ -214,7 +223,7 @@ fn a_committed_transaction_is_all_or_nothing_across_a_kill() {
         return;
     };
 
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
     // Five writes in ONE statement: one commit, one write-set, one fsync.
     c.run("CREATE (:Txn {k: 0}), (:Txn {k: 1}), (:Txn {k: 2}), (:Txn {k: 3}), (:Txn {k: 4})")
         .expect("the transaction must be acknowledged");
@@ -224,7 +233,7 @@ fn a_committed_transaction_is_all_or_nothing_across_a_kill() {
     let Some(child2) = start(&dir, port) else {
         return;
     };
-    let mut c2 = Client::connect(format!("127.0.0.1:{port}")).expect("reconnect");
+    let mut c2 = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("reconnect");
     let rows = c2
         .query("MATCH (n:Txn) RETURN count(n) AS c")
         .expect("count");
@@ -250,7 +259,7 @@ fn recovery_is_idempotent_across_repeated_restarts() {
     let Some(child) = start(&dir, port) else {
         return;
     };
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("connect");
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("connect");
     for i in 0..20 {
         c.run(&format!("CREATE (:Rep {{k: {i}}})")).expect("write");
     }
@@ -260,7 +269,7 @@ fn recovery_is_idempotent_across_repeated_restarts() {
     let mut counts = Vec::new();
     for _ in 0..3 {
         let Some(ch) = start(&dir, port) else { return };
-        let mut cc = Client::connect(format!("127.0.0.1:{port}")).expect("reconnect");
+        let mut cc = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("reconnect");
         let rows = cc
             .query("MATCH (n:Rep) RETURN count(n) AS c")
             .expect("count");
@@ -288,7 +297,8 @@ fn a_foreign_file_in_the_data_dir_is_refused_not_truncated() {
     // prove only that a truncated file is refused — the interesting case is a
     // full-sized file that simply is not ours, which is what an operator
     // actually points at by mistake.
-    let contents: Vec<u8> = b"somebody's important file, definitely not a WAL, and long enough                               to clear the header length check so the MAGIC is what refuses it."
+    let contents: Vec<u8> = b"somebody's important file, definitely not a WAL, and long enough \
+                              to clear the header length check so the MAGIC is what refuses it."
         .to_vec();
     assert!(
         contents.len() > 64,
@@ -301,10 +311,16 @@ fn a_foreign_file_in_the_data_dir_is_refused_not_truncated() {
         eprintln!("SKIP: server binary not built");
         return;
     }
+    // Configured as a deployment is, with the harness's [tls]: what refuses
+    // the boot is the file, nothing else.
+    let config = dir.with_extension("toml");
+    std::fs::write(&config, pki().tls_section()).expect("write the configuration");
     let out = Command::new(&bin)
         .arg("127.0.0.1:7754")
         .arg("--data-dir")
         .arg(&dir)
+        .arg("--config")
+        .arg(&config)
         .output()
         .expect("run server");
 
@@ -362,7 +378,7 @@ fn a_crash_under_write_load_recovers_coherently() {
         let stop = std::sync::Arc::clone(&stop);
         let acked = std::sync::Arc::clone(&acked);
         writers.push(std::thread::spawn(move || {
-            let Ok(mut c) = Client::connect(format!("127.0.0.1:{port}")) else {
+            let Ok(mut c) = engram_test_tls::connect(format!("127.0.0.1:{port}")) else {
                 return;
             };
             let mut i = 0u64;
@@ -399,7 +415,7 @@ fn a_crash_under_write_load_recovers_coherently() {
     let Some(child2) = start(&dir, port) else {
         return;
     };
-    let mut c = Client::connect(format!("127.0.0.1:{port}")).expect("reconnect after crash");
+    let mut c = engram_test_tls::connect(format!("127.0.0.1:{port}")).expect("reconnect after crash");
 
     // 2. What came back is coherent: no node has a key without its marker.
     let incoherent = c

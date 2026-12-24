@@ -1,0 +1,75 @@
+# Each adjacency table the build thread builds is counted and said by why it
+# was built rather than repaired or kept, under a gate of GraphLayer's
+# (ledger L-2653).
+#
+# A build walks its side's whole span. The thread's line said how many tables
+# it built and nothing of why; each built table now has its reason: its slot
+# never filled since the start, let go of by a named pass of the memory
+# reclaim, retired or not adopted over the entry budget, retracted for a
+# poisoned log, let go of by the start's warm, or its table behind its epoch
+# and the repair refused by name. A reason lost is said as "never built",
+# which is what each change below makes of one.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-refused-repair-is-said-as-never-built"
+gate = "D3"
+what = "the repair's refusal is dropped from the build's reason, so a table behind its epoch whose repair no log reaches is said and counted as never built"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if let Some(why) = refused {
+            let reason = match why {
+'''
+new = '''
+        if let Some(why) = refused.filter(|_| false) {
+            let reason = match why {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_adjacency_table_the_build_thread_builds_says_why"
+fn = "a_table_whose_repair_no_log_reaches_is_built_for_that"
+expect = "a table whose repair no log reaches was built for another reason"
+
+[[canary]]
+name = "d3-a-table-the-reclaim-let-go-of-is-said-as-never-built"
+gate = "D3"
+what = "the reclaim's tiered passes let a table go without marking its slot, so its next build is said and counted as never built"
+file = "crates/engram-graph/src/reclaim.rs"
+old = '''
+                slot.note_emptied_by(pass as u8);
+                out.add(held, true);
+'''
+new = '''
+                let _ = pass;
+                out.add(held, true);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_adjacency_table_the_build_thread_builds_says_why"
+fn = "a_table_the_reclaim_let_go_of_is_built_for_the_pass_that_let_it_go"
+expect = "a table the cold pass let go of was built for another reason"
+
+[[canary]]
+name = "d3-a-retired-table-is-said-as-never-built"
+gate = "D3"
+what = "a lowered entry budget retires a table without marking its slot, so its next build is said and counted as never built"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            slot.retract();
+            slot.note_emptied_by(AdjEmptied::RetiredOverBudget as u8);
+'''
+new = '''
+            slot.retract();
+            if slot.load().is_some() && slot.load().is_none() {
+                slot.note_emptied_by(AdjEmptied::RetiredOverBudget as u8);
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_adjacency_table_the_build_thread_builds_says_why"
+fn = "a_table_a_lowered_budget_retired_is_built_for_that"
+expect = "a table a lowered budget retired was built for another reason"

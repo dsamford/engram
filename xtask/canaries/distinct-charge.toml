@@ -1,0 +1,71 @@
+# An aggregate with DISTINCT is charged for what it keeps, as it keeps it,
+# under a gate of GraphLayer's (ledger L-2624).
+#
+# A DISTINCT set keeps a value only the first time, and a node or a
+# relationship as its id; a collect(DISTINCT ...) keeps each new value whole
+# besides. Charged a value for every row, a few distinct values over many
+# rows filled a statement's share and the statement was refused for memory
+# it never held; charged nothing, a DISTINCT over many different values
+# held memory no meter saw.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-distinct-aggregate-is-charged-every-row"
+gate = "D3"
+what = "a DISTINCT aggregate is charged a value for every value it is given, seen or not, so a few distinct values over many rows fill the statement's share and the statement is refused for memory it never held"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            (Some(_), _) => 0,
+'''
+new = '''
+            (Some(_), _) => (std::mem::size_of::<Value>() as u64).saturating_add(whole),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_distinct_aggregate_is_charged_for_what_it_keeps"
+fn = "a_few_distinct_values_over_many_rows_are_charged_for_the_few_a_row_at_a_time_and_on_the_workers"
+expect = "were charged past what its DISTINCT sets keep"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_distinct_aggregate_is_charged_for_what_it_keeps"
+fn = "a_few_distinct_values_over_many_rows_are_charged_for_the_few_over_cached_columns"
+expect = "were charged past what its DISTINCT sets keep"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_distinct_aggregate_is_charged_for_what_it_keeps"
+fn = "a_few_distinct_nodes_and_relationships_over_many_rows_are_charged_for_the_few"
+expect = "were charged past what its DISTINCT sets keep"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_distinct_aggregate_is_charged_for_what_it_keeps"
+fn = "a_few_distinct_values_over_many_rows_are_answered_inside_a_small_pool_on_each_road"
+expect = "were refused inside a pool"
+
+[[canary]]
+name = "d3-a-distinct-aggregate-is-charged-nothing"
+gate = "D3"
+what = "a DISTINCT aggregate is charged nothing for a value new to its set, so a DISTINCT over many different values holds memory no meter sees, and neither the statement's share nor the reclaim's choice of whom to refuse counts it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            (Some(before), Some(now)) if now > before => (now - before).saturating_add(whole),
+'''
+new = '''
+            (Some(_), Some(_)) => 0,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_distinct_aggregate_is_charged_for_what_it_keeps"
+fn = "all_values_different_are_charged_for_all_they_keep_a_row_at_a_time"
+expect = "different values were charged under what"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_distinct_aggregate_is_charged_for_what_it_keeps"
+fn = "all_values_different_are_charged_for_all_they_keep_on_the_workers_and_over_cached_columns"
+expect = "different values were charged under what"

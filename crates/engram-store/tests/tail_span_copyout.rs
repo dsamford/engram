@@ -11,7 +11,7 @@
 //! its whole duration**, and only when the tail was non-empty — that is, only
 //! in a mixed workload.
 //!
-//! Measured on the bench pod at official LDBC SF1, with the two PURE profiles
+//! Measured on the benchmark machine at official LDBC SF1, with the two PURE profiles
 //! as the control:
 //!
 //! | profile | span reads excluding writers | rows merged under the latches |
@@ -269,22 +269,26 @@ fn the_copy_removes_the_writer_exclusion() {
     );
 }
 
-/// THE CAP DECLINES rather than truncating.
+/// PAST THE CAP THE COPY IS READ IN WINDOWS, rather than truncating or
+/// holding the latches (ledger L-2095).
 ///
 /// Copying is O(rows), and a full-span walk over SF1's adjacency is 17.26M rows
 /// — the one allocation a bigger-than-RAM store cannot make. Past the cap the
-/// borrow path is kept. Answering SHORT instead would be a wrong answer that no
-/// throughput number reveals, so the decline is asserted to still answer
-/// everything.
+/// copy declined and the borrow path was kept, every shard's latch held for
+/// the whole walk: every writer waited out a walk whose span held more of the
+/// tail than the cap. Each window now copies at most the cap and ends where
+/// its copy did. Answering SHORT instead would be a wrong answer that no
+/// throughput number reveals, so the windowed read is asserted to still
+/// answer everything, and to hold no latch.
 #[test]
-fn past_its_cap_the_copy_declines_and_still_answers_everything() {
+fn past_its_cap_the_copy_is_read_in_windows_and_still_answers_everything() {
     let _serial = serial();
     let s = Store::new();
     build(&s);
     s.set_tail_span_copyout(true);
 
     let full = walk(&s);
-    // A cap below the tail's row count in range: the copy must give up.
+    // A cap below the tail's row count in range: a window copies at most it.
     s.set_tail_copyout_cap(4);
     let e0 = SPAN_READS_EXCLUDING_WRITERS.load(Ordering::Relaxed);
     let capped = walk(&s);
@@ -292,13 +296,13 @@ fn past_its_cap_the_copy_declines_and_still_answers_everything() {
 
     assert_eq!(
         capped, full,
-        "a declined copy must fall back to the borrow path and answer EVERY \
-         row — truncating at the cap would answer short, silently"
+        "a span read in windows of the cap must answer EVERY row — truncating \
+         at the cap would answer short, silently"
     );
     assert_eq!(
-        excl, 1,
-        "and the fallback is the borrow path, which does take the latches: a \
-         zero here would mean the copy truncated instead of declining"
+        excl, 0,
+        "and no window takes the latches: a one here is the declined copy's \
+         borrow path, every writer held out for the whole walk"
     );
     s.set_tail_copyout_cap(65_536);
 }
@@ -327,4 +331,83 @@ fn an_empty_tail_neither_copies_nor_latches() {
         1,
         "and the read is counted on the latch-free arm"
     );
+}
+
+/// A RANGED WALK (`Store::for_each_key_range`, what an export walks a label
+/// with, a chunk of ids at a time) is the span walk cut at its bounds: the
+/// same rows in the same order, with the tail's precedence and its
+/// tombstones, for any part of the span — a start inside, below or past it,
+/// an end inside it, past it or before its start — and a visitor's stop holds
+/// in it. On a resident store of two segments and a tail, and on a paged
+/// store with one sealed segment (the streaming fast path), the copy on and
+/// off.
+#[test]
+fn a_ranged_key_walk_is_the_span_walk_cut_at_its_bounds() {
+    let _serial = serial();
+    let ranged = |s: &Store, from: &[u8], to: Option<&[u8]>, stop: usize| {
+        let mut out = Vec::new();
+        s.for_each_key_range(&pfx(), b"S", from, to, u64::MAX, &mut |body| {
+            out.push(body.to_vec());
+            out.len() < stop
+        });
+        out
+    };
+    let check = |s: &Store, arm: &str| {
+        for copy in [false, true] {
+            s.set_tail_span_copyout(copy);
+            let whole = walk(s);
+            assert!(whole.len() > 250, "{arm}: the fixture answers from the segments and the tail");
+            let parts: [(Vec<u8>, Option<Vec<u8>>); 8] = [
+                (Vec::new(), None),
+                (key(37), Some(key(211))),
+                (key(299), Some(key(301))),
+                (b"A".to_vec(), Some(key(5))),
+                (key(250), Some(b"T".to_vec())),
+                (key(200), Some(key(100))),
+                (key(200), Some(key(200))),
+                (key(9_999), None),
+            ];
+            for (from, to) in &parts {
+                let cut: Vec<Vec<u8>> = whole
+                    .iter()
+                    .filter(|b| b.as_slice() >= from.as_slice() && to.as_ref().is_none_or(|t| b.as_slice() < t.as_slice()))
+                    .cloned()
+                    .collect();
+                let got = ranged(s, from, to.as_deref(), usize::MAX);
+                assert_eq!(got, cut, "{arm}, copy {copy}: the part [{from:?}, {to:?}) is not the span cut at its bounds");
+                let stopped = ranged(s, from, to.as_deref(), 5);
+                assert_eq!(stopped, cut.iter().take(5).cloned().collect::<Vec<_>>(), "{arm}, copy {copy}: the stop");
+            }
+        }
+    };
+    let resident = Store::new();
+    build(&resident);
+    check(&resident, "resident");
+
+    let dir = TmpDir::new("ranged");
+    let paged = Store::new();
+    for i in 0..300u32 {
+        paged.put(&pfx(), &key(i), StoredValue::Plain(vec![1])).expect("put");
+    }
+    paged.seal();
+    let _cache = paged.into_paged(dir.path(), 8 << 20).expect("into_paged");
+    assert_eq!(paged.segment_count(), 1, "the streaming fast path needs one paged segment");
+    for i in 400..460u32 {
+        paged.put(&pfx(), &key(i), StoredValue::Plain(vec![7])).expect("tail after paging");
+    }
+    for i in (0..300u32).step_by(7) {
+        paged.delete(&pfx(), &key(i));
+    }
+    check(&paged, "paged");
+    // And with the tail sealed away, the paged segment streams alone.
+    let sealed = Store::new();
+    for i in 0..300u32 {
+        sealed.put(&pfx(), &key(i), StoredValue::Plain(vec![1])).expect("put");
+    }
+    sealed.seal();
+    let dir2 = TmpDir::new("ranged-sealed");
+    let _cache2 = sealed.into_paged(dir2.path(), 8 << 20).expect("into_paged");
+    for (from, to, n) in [(key(10), Some(key(20)), 10usize), (key(290), None, 10), (key(20), Some(key(10)), 0)] {
+        assert_eq!(ranged(&sealed, &from, to.as_deref(), usize::MAX).len(), n, "sealed paged [{from:?}, {to:?})");
+    }
 }

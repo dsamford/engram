@@ -62,9 +62,10 @@ pub(crate) mod modes;
 pub(crate) mod proc;
 pub(crate) mod run;
 
+pub use cache::CACHE_BYTES;
 pub use graph::{AlgoGraph, ProjectionKey};
-pub use modes::{AlgoConfig, AlgoResult, AlgoValues, Mode};
-pub use run::{AlgoError, Algorithm};
+pub use modes::{AlgoConfig, AlgoResult, AlgoValues, ComputedFrom, Mode};
+pub use run::{AlgoError, Algorithm, set_phase_timing};
 
 /// How many vertices a projection may hold before it is refused.
 pub const NODE_CEILING: u64 = 20_000_000;
@@ -126,10 +127,19 @@ pub struct Refusal {
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The lever is the server's variable. An embedded database reads no
+        // environment and sets the same ceiling by its setting's name, which
+        // is the variable's without the prefix.
+        let setting = self
+            .lever
+            .strip_prefix("ENGRAM_")
+            .unwrap_or(self.lever)
+            .to_ascii_lowercase();
         write!(
             f,
             "{}: this projection has {} {}, over the ceiling of {}. Narrow it with \
-             `nodeLabels`/`relationshipTypes`, or raise {}. Nothing was computed.",
+             `nodeLabels`/`relationshipTypes`, or raise {} (the setting `{setting}`). \
+             Nothing was computed.",
             self.algorithm, self.measured, self.what, self.ceiling, self.lever
         )
     }

@@ -1,0 +1,22 @@
+# A MATCH keyed by a row's value on a uniqueness constraint's key is sought a
+# row at a time, under a gate of GraphLayer's (ledger L-2661).
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2661-a-constraints-key-is-memoised-as-an-undeclared-one"
+gate = "D3"
+what = "a correlated map's key a uniqueness constraint's markers serve is not taken for a declared one, so from the second row on the stage reads the whole label into a memo, once a statement and once a morsel"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                        } else if served_by_markers(graph, labels, entries.iter().map(|(k, _)| k.as_str()))? {
+'''
+new = '''
+                        } else if served_by_markers(graph, labels, entries.iter().map(|(k, _)| k.as_str()))? && labels.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_row_keyed_match_on_a_constraints_key_is_sought_a_row_at_a_time"
+fn = "under_a_constraint_no_memo_is_built_and_the_reads_follow_the_keys"
+expect = "a memo was built over the label for a key a constraint's markers serve"

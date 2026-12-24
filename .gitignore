@@ -31,6 +31,9 @@
 /measurements/pod/*/*-new
 /measurements/pod/engram-server-v*
 /measurements/pod/*-v[0-9]*
+# A script whose name the pattern above matches, not a versioned binary: it
+# builds what the V12 pod batteries run.
+!/measurements/pod/build-v12-pod.sh
 
 # Loose measurement output at the root. The curated results live under
 # measurements/ with the command that produced them; these are the raw drops.
@@ -39,3 +42,5 @@
 /port-report.json
 /report-v*.json
 /snb-statements.json
+# Python bytecode, written by anything that imports a docs/bench script (ledger L-1872).
+__pycache__/

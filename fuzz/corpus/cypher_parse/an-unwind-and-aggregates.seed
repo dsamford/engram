@@ -1,0 +1,1 @@
+UNWIND range(1, 100) AS x WITH x % 7 AS k, sum(x) AS s, avg(x) AS m, min(x) AS lo, max(x) AS hi RETURN k, s, m, lo, hi ORDER BY k

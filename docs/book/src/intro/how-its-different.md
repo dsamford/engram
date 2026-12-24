@@ -1,81 +1,58 @@
 # How Engram is different
 
-Engram is a **single-process graph server** with an **MVCC log-structured
-store**, a **columnar pipeline with injected morsel parallelism**, and
-**adjacency held as a derived structure rather than as storage**. Every one of
-those is a choice with a live alternative, and this page is about what each
-buys and costs against the systems you have probably already used.
+This page compares Engram's design with the systems you may already use, and says what each choice buys and costs. Read
+it when you are choosing a database, or when you want to know why Engram behaves as it does.
 
-The short version: Engram is architecturally closest to an LSM key-value store
-with a graph model welded on, serving a wire protocol. That shape makes writes
-and point lookups cheap by construction; the analytical traversals were won
-back operator by operator and plan by plan. Where that leaves it against Neo4j
-and PostgreSQL today is [the measured standing](#the-measured-standing).
+In one sentence: Engram is a log-structured, multi-version key-value store with a graph model on top, run as one
+process. That makes writes and point lookups cheap. A large traversal is fast when the planner can use one of the
+batch operators.
 
-## The comparison set
+## The comparison
 
 | system | shape | storage | execution |
 |---|---|---|---|
-| **Neo4j** | JVM server, clusterable | fixed-size record store, doubly-linked relationship lists, page cache | row-at-a-time pipelined runtime |
-| **Kuzu / LadybugDB** | embedded library | columnar, CSR adjacency as join indices | vectorized + factorized, WCOJ |
-| **DuckDB** | embedded library | columnar, MVCC | vectorized push-based, morsel-parallel |
-| **SQLite** | embedded library | B-tree pages, row store | row-at-a-time VM |
-| **Engram** | single-process server | MVCC LSM: sharded memtable + immutable sealed segments | columnar `DataChunk` pipeline with morsel parallelism, row-at-a-time fallback |
+| **Neo4j** | JVM server, can be clustered | fixed-size records, linked relationship lists, page cache | a row at a time |
+| **Kuzu / LadybugDB** | embedded library | columnar, with adjacency stored as compressed sparse rows (CSR) | vectorized and factorized, with worst-case-optimal joins |
+| **DuckDB** | embedded library | columnar, multi-version | vectorized, parallel by morsel |
+| **SQLite** | embedded library | B-tree pages, rows | a row at a time |
+| **Engram** | one-process server, or embedded library | multi-version LSM: memory table and immutable segments | columnar batches, parallel by morsel, with a row-at-a-time fallback |
 
-Kùzu Inc. archived the Kuzu repository in October 2025; **LadybugDB** is the
-community continuation, with the same `Database`/`Connection` API, Cypher
-dialect and columnar storage. Where this page says "Kuzu-style" it means the
-architecture both share.
+A **morsel** is a small batch of rows that one thread works on. LadybugDB is the community continuation of Kuzu, whose
+repository Kùzu Inc. archived in October 2025.
 
-## Axis 1 — deployment shape
+## Which to choose
 
-Engram is a **server**, not a library. It binds a port and speaks Bolt, so
-stock Neo4j drivers connect and your application talks to it over a socket.
+| choose | when |
+|---|---|
+| **Kuzu / LadybugDB or DuckDB** | your work is analytical and embedded, and you want the best vectorized execution |
+| **Neo4j** | you need clustering, replication or a mature operational story |
+| **Engram** | you want a graph over a network protocol with no JVM or cluster, or the same engine in your process; you write a lot or look up single records; your graph is larger than memory; or you value reproducible runs |
 
-That puts it on Neo4j's side of the biggest fork in this space. Kuzu,
-LadybugDB, DuckDB and SQLite are **embedded**: they run inside your process,
-there is no wire protocol, and a query result crosses a function-call boundary
-rather than a socket.
+Engram is pre-release: one process, no replica, and no outside security test. Read
+[Known limits](../known-limits.md) first.
 
-The trade is the usual one, and neither side is subtle about it:
+## Server and library
 
-- **Embedded** wins on latency floor (no serialisation, no syscall), on
-  operational simplicity (no daemon), and on analytical throughput (the engine
-  can hand you Arrow buffers directly).
-- **A server** wins when more than one process, machine or language needs the
-  same graph concurrently, and when you want the database's lifetime to be
-  independent of any one application's.
+Neo4j is a server. Kuzu, DuckDB and SQLite run inside your process. Engram does both, with one engine.
 
-Engram takes the server side but keeps the **single-process** part: one shard,
-one process, no coordinator. It is closer to "SQLite with a socket" than to a
-distributed database, and [Known limits](../known-limits.md) is explicit that
-there is no clustering, replication or failover.
+- **As a server** it suits several programs or machines sharing one graph, and a database that outlives any one
+  program.
+- **As a library** it removes the socket. A session still runs on the engine's own threads through the code a Bolt
+  connection uses, so authorization, the audit trail and durability are the same. The cost is a hand-off between threads
+  for each statement, and results are not handed over as Arrow buffers.
 
-## Axis 2 — how a graph is actually stored
+A program can embed the database and serve it over Bolt at the same time. See
+[Embedding Engram](../embedding/overview.md).
 
-This is the deepest architectural difference, and the one most consequences
-follow from.
+## How the graph is stored
 
-**Neo4j** stores fixed-size records in dedicated stores, with relationships as
-doubly-linked lists threaded through both endpoint nodes. Traversal is pointer
-chasing: read a node record, follow its relationship chain, read the next node.
-It is very good at exactly that and it is why Neo4j's traversal has a low
-constant factor.
+This choice has the most consequences.
 
-**Kuzu-style systems** store node and relationship properties columnar, and
-adjacency as **CSR** (compressed sparse row) — a sorted, contiguous array of
-neighbours per node, with an offset directory. CSR is the right shape for
-set-at-a-time traversal: a hop is a slice, and slices vectorize.
-
-**Engram stores neither.** The authoritative representation is an **MVCC
-log-structured store** of versioned key-value rows:
-
-```text
-realm:u32 │ namespace:u32 │ KIND:u8 │ partition:u32 │ <body> │ !commit_ts:u64
-```
-
-A node is a record row. A relationship is a record row **plus two half-edge
-index rows** — one under the source, one under the destination:
+- **Neo4j** links relationships in lists through both end nodes. A traversal follows pointers, at a low cost for each
+  step.
+- **Kuzu** stores each node's neighbours together in a sorted array. A hop is a slice of that array, which suits
+  batches.
+- **Engram** stores rows in key order. A relationship is a record and two index rows, one under each end:
 
 ```text
 'O' ‖ src:u64 ‖ type:u32 ‖ dst:u64 ‖ rel:u64     out half-edge
@@ -83,73 +60,43 @@ index rows** — one under the source, one under the destination:
 'L' ‖ label:u32 ‖ node:u64                        label membership
 ```
 
-Because the key encoding is memcomparable, "every out-edge of node *n* of type
-*t*" is a **contiguous range scan** — the sort order is the index. There is no
-separate adjacency structure on disk at all.
+Keys sort byte by byte, so "every outgoing relationship of node *n* with type *t*" is one contiguous range.
 
-### Adjacency is derived, not stored
+For fast traversal, Engram also builds adjacency tables in memory from those rows, much like Kuzu's. They are a
+[derived structure](../architecture/derived-structures.md): a cache that can be rebuilt, and not the stored form.
 
-The CSR tables Kuzu keeps as *storage*, Engram builds as a **derived
-structure** — a cache over those half-edge rows, rebuildable from them at any
-time, caught up incrementally from a change log.
+| what follows | |
+|---|---|
+| **Writes are cheap** | Adding a relationship appends rows. Nothing is rewritten in place |
+| **Reads pay for freshness** | After a burst of writes, the tables must catch up. Background threads do it, and the server builds the tables before it accepts connections |
+| **The bad case is a slow first read** | If nothing reads during a long burst of writes, the next reader may find much to catch up on. `--refresh-after-writes` controls how often the background catches up. Answers are correct throughout |
+| **Segments are immutable** | They are read without locks, and in [paged mode](../architecture/paged-mode.md) block by block from disk, so memory follows the working set |
 
-That is a real architectural position with real consequences:
+## How a statement runs
 
-- **Writes are cheap and uniform.** Adding an edge appends rows. There is no
-  CSR to rebuild, no adjacency list to splice, no page to rewrite in place.
-  This is the LSM bargain, and it is why Engram's write path and point lookups
-  are its strongest suit.
-- **Reads pay for freshness.** A traversal wants a CSR, and the CSR may be
-  stale after a write burst. Engram's answer is a maintenance thread that
-  refreshes derived structures in the background, plus a startup warm that
-  builds them before the listener opens — which is what the
-  `warmed in … ms: … adjacency table(s)` line at startup is doing.
-- **The failure mode is a first-query stall**, not corruption. If a write-only
-  burst happens with no reader between, the next reader can find a large change
-  set to catch up on. That is the single most important operational
-  characteristic of this design, and it is why
-  [Derived structures](../architecture/derived-structures.md) exists as a page
-  and `--refresh-after-writes` exists as a knob.
+Engram runs what it can in columnar batches and splits large batches across threads. Other shapes run a row at a time.
 
-Neo4j and Kuzu do not have this failure mode, because their adjacency *is* the
-storage. Engram trades that for write-path simplicity and for the ability to
-serve a graph larger than memory out of immutable, block-addressed segments.
+Two expensive operators have a fast and a general form. A statement gets the fast form only when it provably gives the
+same answer:
 
-### Immutability, and bigger-than-RAM
+| operation | fast form | otherwise |
+|---|---|---|
+| variable-length paths | breadth-first, reaching each node once | enumerates every path |
+| `shortestPath` | breadth-first over visited nodes, from both ends when unbounded | enumerates |
 
-Sealed segments are **immutable** and read **lock-free**. That is the LSM
-property Neo4j's mutable page cache does not have, and it is what makes
-[paged mode](../architecture/paged-mode.md) possible: sealed segments spill to
-disk and are read block-by-block through a bounded cache, so the **working
-set** rather than the corpus sets the memory floor.
+[Fast operators](../known-limits-engine.md#fast-operators) lists the conditions. Widening them is on the
+[Roadmap](../roadmap.md#execution-engine).
 
-DuckDB reaches a similar place from the other direction — columnar blocks,
-read-mostly — but for analytical scans rather than for graph traversal.
+Engram also differs from Kuzu in two ways:
 
-## Axis 3 — execution model
+- It has no general factorization, which keeps a join's result compressed. It has a targeted form for `count`, where a
+  folded hop multiplies a weight and creates no rows.
+- It has no worst-case-optimal joins. They win on cyclic patterns and lose on acyclic ones, such as friends of friends,
+  which are most common here.
 
-All four are converging on the same vocabulary — vectors, morsels, ordered
-merges — and Engram has most of it. Where it is still behind is in the
-*operators*, not the framework.
+### Parallelism is passed in
 
-- **DuckDB** is the reference implementation of vectorized push-based execution
-  with morsel-driven parallelism: operators exchange batches of ~2048 values,
-  and work is split into morsels across threads.
-- **Kuzu** adds **factorization** — keeping intermediate results in a
-  compressed, un-flattened form so a many-to-many join does not materialise the
-  cross product — plus worst-case-optimal joins for cyclic patterns.
-- **Neo4j** is row-at-a-time but with a mature runtime and, crucially,
-  **set-at-a-time variable-length expansion**: a bounded `*1..n` followed by
-  `DISTINCT` becomes a frontier BFS over a visited set.
-- **Engram** has a columnar **`DataChunk`** pipeline — the same vector model
-  Kuzu and GraphflowDB use — carrying id vectors with a selection vector, plus
-  **morsel-parallel** `expand` and count-fold operators. Underneath it sits a
-  row-at-a-time streaming interpreter as the general fallback for shapes the
-  pipeline declines.
-
-### The parallelism seam is unusual, and worth its own paragraph
-
-Engram's morsel parallelism is **injected through a trait**, not built in:
+The engine never starts a thread. It asks an executor its host installs:
 
 ```rust
 pub trait ScopedExec: Send + Sync {
@@ -158,231 +105,98 @@ pub trait ScopedExec: Send + Sync {
 }
 ```
 
-`DataChunk::expand` splits its driving rows into morsels, runs them through
-whatever `ScopedExec` is installed, and concatenates the partials **in morsel
-order** — so a parallel run is byte-identical to the serial one, proven per
-operator by an A/B differential with a fired-counter canary.
-
-Who implements the trait decides everything, and there are three answers:
-
-| implementor | what runs |
+| installed | what runs |
 |---|---|
-| **absent** (default, and always in the simulation lane) | operators take their serial paths; one lever check on the hot path |
-| `SerialExec` | width 1, inline — the *parallel machinery* (morsel split, slot collection, ordered merge) exercised **deterministically** |
-| the server's thread-scope pool | real OS threads, work-stealing off an atomic cursor, behind `ENGRAM_QUERY_PARALLELISM` |
+| nothing (the engine's default, and the simulator) | serial code |
+| `SerialExec` | the parallel code path, on one thread |
+| the server's pool | real threads, as many as `--query-parallelism` says, by default every available CPU |
 
-That middle row is the architecturally interesting one. Because the engine
-itself never spawns a thread — a house rule with a lint behind it — the
-morsel machinery can be run single-threaded through the *same code path* the
-parallel pool uses. The deterministic simulation therefore covers parallel
-execution logic without threads, and the determinism digest is unaffected by
-whether parallelism is available. DuckDB and Kuzu, which own their thread
-pools, cannot make that separation.
+Results are joined in morsel order, so a parallel run gives exactly the serial answer. The middle row lets tests cover
+the parallel code deterministically, which an engine that owns its threads cannot do.
 
-The dispatch gates are stated rather than assumed, and each is load-bearing:
-the lever is off by default; an executor must be installed; there must be **no
-active transaction on the thread** (the read-your-writes overlays and the OCC
-read-set are thread-local, so a worker would silently read committed state and
-record nothing); there must be enough driving rows to beat the split's
-overhead; and weighted chunks stay serial.
+Work is split only when an executor is installed, enough rows are waiting, and no transaction is active on the thread.
+See [Concurrency](../architecture/concurrency.md).
 
-Read semantics are stated too: a morsel worker reads exactly as the serial loop
-it replaces — read-committed per row against the visible clock. Parallelism
-changes which rows are "later", not the anomaly class.
-
-### Two paths, and which one a statement gets
-
-Engram keeps **both** an enumerating and a set-at-a-time implementation of the
-expensive operators, and admits a statement to the faster one only when it can
-prove the answer is unchanged.
-
-**Variable-length expansion** has both. `expand_var_length` is depth-first over
-rel-distinct walks; `expand_var_length_bfs` is a **frontier BFS with a visited
-set**, where each reachable node is produced once at its shortest depth — so
-"the O(paths) flat rows the enumerating path builds and then collapses at the
-`DISTINCT` never exist." The admission conditions are stated in the source:
-`min == 1`, no relationship or path variable, no relationship-property test,
-and an end the breaker consumes `DISTINCT`-only. Anything else takes the
-enumerating path, unchanged.
-
-**`shortestPath`** likewise. `try_shortest_path_bfs` computes it by BFS over a
-visited-node set — bidirectional for an unbounded `*`, a memoised forward BFS
-tree for a bounded `*..max` — and the source records exactly why: it replaces
-an enumeration that "exhausts the process on an unbounded `(a)-[:KNOWS*]-(b)`
-— the LDBC IC13 OOM". It handles the shape IC1 and IC13 take, with both
-endpoints bound; every other shape falls back, so no accepted behaviour
-changes.
-
-**Intermediate representation.** The pipeline's `DataChunk` is the Kuzu-style
-vector model — one id column per variable, a selection vector that filters
-shrink while **id columns are never copied**, and properties fetched lazily by
-id. What it does not have is general *factorization* for projection. It does
-have a targeted one for counting: count-fold weights, where a folded hop
-multiplies a row's weight instead of materialising rows, and the product is the
-same count.
-
-So the honest statement is not "Engram lacks these operators" but "Engram has
-them behind admission conditions, and the general path underneath is the
-fallback when a statement does not qualify." The remaining work is widening
-what qualifies.
-
-Notably, the survey **rejected** worst-case-optimal joins for this workload:
-WCOJ wins on *cyclic* patterns and is substantially slower than binary joins on
-acyclic ones, and the friends-of-friends shape that dominates these queries is
-acyclic. Deciding that a celebrated technique does not apply is as
-architectural as adopting one.
-
-## The measured standing
-
-Architecture arguments are cheap, so here is what was measured.
-
-**Engram build rev70 against Neo4j 5.26.31 Community and PostgreSQL 17.11, each
-alone in a 40-CPU, 140 GiB container on the same server, on LDBC-derived
-workloads at two data sizes each: Engram answered every query of every family
-at both sizes — the only one of the three to do so — and was faster than Neo4j
-on 103 of the 119 queries both answered and faster than PostgreSQL on 90 of
-126.** The tables are not repeated here. They live once, with their method, on
-[Three engines at SF3 and SF10](../measurements/three-engines-sf3-sf10.md),
-which is where a correction has to land.
-
-Three things about the shape of those numbers bear on the architecture above.
-
-**Where the LSM bargain shows.** Writes that collide on one record are where a
-log-structured store with derived adjacency is strongest: at SF3 with 64
-clients Engram completes 7,553 updates a second on one hot record against about
-650 on both other engines. Plain inserts are where it is not: PostgreSQL writes
-about 12,000 new rows a second there against Engram's 7,600.
-
-**Where the row-at-a-time fallback shows.** Engram's losses concentrate on
-short statements whose cost is per-row interpretation rather than traversal —
-BI 5, Interactive IS3, and FinBench's transfer-path queries — which is the
-[two paths](#two-paths-and-which-one-a-statement-gets) cost model showing
-through. PostgreSQL's wins are the heavy BI joins LDBC's SQL is tuned for,
-where vectorised hash joins stream columns rather than resolving one adjacency
-row at a time.
-
-**The parallelism seam is off by default.** Every figure above ran with
-`ENGRAM_QUERY_PARALLELISM=40`. The morsel executor lives entirely behind that
-variable, with no CLI flag, so a default install runs each statement on one
-thread.
-
-### The q2 story, because it is the honest one
-
-LSQB q2 began the optimisation campaign well behind Neo4j and is now one of
-Engram's largest leads: 240 ms at SF3 against Neo4j's 6,891 and PostgreSQL's
-1,785. The path there is the useful part: a join order driven from the wrong
-side, then a repeated estimation, then an unpriced first estimation. **Three
-defects, none of them in the executor.**
-
-That is worth knowing before concluding anything from architecture alone. The
-analytical gap this page's execution-model section describes was real, and most
-of what closed it was planning rather than operators.
-
-### What these numbers do *not* say
-
-The measurement discipline here is strict, so the caveats travel with the
-result:
-
-- **One rig, one start per family.** Some queries move with the server's
-  start: BI 16 and BI 10 at SF10 each have two stable speeds that depend on it.
-- **SF10 is the largest size run.** SF30 and SF100 have not been.
-- **Neo4j is the Community edition**, which runs each query on one thread. Its
-  Enterprise parallel runtime was not measured.
-- **Kuzu and LadybugDB are not in the current comparison.**
-- **`shortestPath` is fast only for the bound-endpoint shape.** Other shapes —
-  multi-hop, `min > 1`, an unbounded endpoint — still fall back to enumeration.
-- **These are not official LDBC results.** The workloads are derived from
-  LDBC's benchmarks and run with this project's harness and rules.
-
-So the defensible claim is precise: *on these workloads, on this rig, Engram
-leads Neo4j on most queries and PostgreSQL on a majority, and each of them
-leads Engram somewhere specific.* It is not "Engram is faster than every graph
-database", and the project's own house rules would refuse that sentence.
-
-## Axis 4 — concurrency and isolation
+## Transactions
 
 | system | writers | isolation |
 |---|---|---|
-| Neo4j | multi-writer, locks | read committed by default, serializable available |
-| DuckDB / Kuzu | effectively single-writer | snapshot |
-| Engram | multi-writer, MVCC + OCC | reads are **read committed**; a transaction validates its **read set as well as its writes** |
+| Neo4j | several, with locks | read committed by default |
+| DuckDB / Kuzu | effectively one | snapshot |
+| Engram | several, optimistic | single statements read committed; a transaction that writes is validated at commit |
 
-Engram's choice is deliberate and argued at length in the store's own source,
-and it is two decisions rather than one.
-
-**Individual reads are read committed**, because the correctness of a
-compare-and-swap depends on **write-lock-then-read** ordering — take the lock,
-read the *current* committed value, compare, write. Under snapshot isolation
-the read returns the transaction's snapshot instead, **every contender's guard
-passes**, and ownership or governance writes lose updates silently: no error,
-no log line, just the last writer winning a race nobody knew had run. `cas` is
-the supported primitive and its body *is* that ordering.
-
-**A transaction validates its read set as well as its write set** at commit.
-The source is explicit that this is what "lifts this above bare snapshot
-isolation toward serializability: a stale READ that fed a decision aborts
-rather than commits." Autocommit statements get the same treatment by default —
-the Bolt adapter runs each one as a read-validated transaction, with a canary
-test that demonstrates the lost increments when it is turned off.
-
-What is *not* closed by default is phantoms; `--precision-locking` closes them
-and is documented as a behaviour change, because it aborts statements that
-currently commit.
-
-So `Store::cas` is the supported primitive and its read happens after lock
-acquisition *by construction*. Phantom protection is available as an opt-in
-isolation upgrade (`--precision-locking`), stated as a behaviour change because
-it aborts statements that currently commit.
+- **A transaction that writes is checked at commit.** If something it read or wrote has changed, it is refused, and a
+  driver retries it. A single writing statement gets the same check, and the server retries it.
+- **New rows count too, for the common forms.** The check covers rows that would now match a condition the transaction
+  recorded, at the cost of more retries. Some forms record none, so a phantom is still possible there: see
+  [Conditions that are recorded](../using/transactions-isolation.md#conditions-that-are-recorded). Use a constraint for
+  what must hold. `--no-precision-locking` turns it off.
+- **A read outside a transaction** can see part of a commit that lands while it runs. Use an explicit transaction for
+  one consistent view.
+- **Inside the store, `cas` takes its lock before it reads.** A compare-and-swap therefore sees the current value, and
+  two contenders cannot both succeed.
 
 See [Transactions and isolation](../using/transactions.md).
 
-## Axis 5 — the dependency and safety posture
+## Dependencies and safety
 
-Less glamorous, occasionally decisive:
+- **`unsafe` code** is allowed only in the C ABI crate and six platform files, and `cargo xtask unsafe-fence` fails on
+  any elsewhere.
+- **229 third-party crates** are in `Cargo.lock`, all permissively licensed. Authentication, TLS, key management, and
+  Parquet and Arrow files use established crates.
+- **A native dependency may need one C compiler call**, with no cmake, no bindgen and no shared library. The one recorded
+  exception is the mimalloc allocator, linked only into musl builds of the server.
+- **There is no JVM**, so there is no heap to size and no garbage-collection pause.
 
-- **No `unsafe`.** The workspace denies it outright.
-- **44 third-party crates**, all permissively licensed, no copyleft anywhere.
-- **A native dependency may need one `cc` invocation** — no cmake, no bindgen,
-  no external shared library, no build-time process. Enforced by a gate that
-  keys on `links`/build-script presence rather than on crate names.
-- **No JVM**, no GC pauses, and a single static binary.
+See [Memory safety and the supply chain](../using/security-hardening.md#memory-safety).
 
-Against Neo4j that is the sharpest practical contrast: no JVM to tune, no heap
-sizing, no GC pause at the 99th percentile.
+## The measured standing
 
-## So when would you actually choose it?
+> Engram's figures are from a build made shortly before 0.3.0. The [release notes](../release-notes.md#changed-after-the-benchmark)
+> list what changed after it.
 
-Honestly:
+Against Neo4j 5.26.31 Community and PostgreSQL 17.11, each alone in a 40-CPU, 140 GiB container on the same type of server:
+<!-- publish:headline:BEGIN -->Engram answered every query it was given<!-- publish:headline:END -->.
+[Three engines at SF3 and SF10](../measurements/three-engines-sf3-sf10.md) has the tables and the method.
 
-- **Choose Kuzu/LadybugDB or DuckDB** if your workload is analytical, embedded
-  suits you, and you want the best vectorized execution available today.
-- **Choose Neo4j** if you need clustering, authentication, or a mature
-  operational story.
-- **Engram is interesting** when you want a graph over a *wire protocol*
-  without a JVM or a cluster, your workload is write-heavy or point-lookup
-  heavy, you need a graph larger than memory from a single process, or you
-  value the reproducibility properties below.
+Three results reflect the design:
 
-And it is **pre-release**: no authentication, no TLS, no backup tooling. Read
-[Known limits](../known-limits.md) before that list of trade-offs matters to
-you at all.
+- **Contended writes suit it.** At SF3 with 64 clients Engram completes 8,749 updates a second on one hot record, against
+  713 on Neo4j and 571 on PostgreSQL. Plain inserts suit the others: 12,677 new rows a second on PostgreSQL and
+  5,795 on Neo4j, against Engram's 4,481.
+- **Short statements cost it.** Engram's losses concentrate where the work is interpreting each row and not
+  traversing: BI 5, Interactive IS3 and FinBench's transfer-path queries. PostgreSQL wins the heavy BI joins, where hash
+  joins stream columns.
+- **Parallelism was on.** Every figure ran with a query pool 40 wide, the container's CPU quota, which is the default.
 
-## The reproducibility property, briefly
+What the figures do not say:
 
-One architectural consequence is not about performance. Because time,
-randomness, scheduling and I/O are injected rather than reached for, and
-because the engine never spawns — parallelism is installed rather than
-assumed — **a seed reproduces a run exactly**: the same seed in two processes
-yields a byte-identical event trace.
+- At SF10 every engine had one start, so the spread between starts is not known there.
+- SF10 is the largest size run. SF30 and SF100 have not been.
+- Neo4j Community runs each query on one thread. Its Enterprise parallel runtime was not measured.
+- Kuzu and LadybugDB are not in the comparison.
+- These are not official LDBC results.
 
-That is unusual in this company and it is why the codebase looks the way it
-does. It has its own page: [The three decisions](../architecture/three-decisions.md).
+So, on these workloads and this machine, Engram leads Neo4j on most queries and PostgreSQL on a majority, and each of
+them leads Engram somewhere. A plan matters as much as an operator: see [The planner](../architecture/planner.md).
+
+## Reproducible runs
+
+Time, randomness and scheduling are passed into the engine's logic. The same seed in two processes gives a
+byte-identical trace of the simulated executor, and the simulation over the engine reproduces its trace within one
+process. The store's file access is real, and is tested by injected crashes. See
+[Deterministic simulation](../development/simulation.md).
+
+## In the source
+
+| what | where |
+|---|---|
+| The executor trait | [`crates/engram-graph/src/scoped_exec.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/scoped_exec.rs), `ScopedExec`, `SerialExec` |
+| Columnar batches | [`crates/engram-graph/src/pipeline.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/pipeline.rs), `DataChunk` |
+| Path operators | [`crates/engram-graph/src/interp.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/interp.rs), `expand_var_length_bfs`, `try_shortest_path_bfs` |
+| Serial and parallel answers are the same | [`crates/engram-graph/tests/parallel_fold_is_byte_identical.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/tests/parallel_fold_is_byte_identical.rs) |
 
 ## Next
 
-- [Architecture overview](../architecture/overview.md) — the map of the engine.
-- [The storage engine](../architecture/storage-engine.md) — the LSM in detail.
-- [Derived structures](../architecture/derived-structures.md) — the adjacency
-  design, and its operational consequences.
-- [Measurements](../measurements/index.md) — the numbers, each with its corpus
-  and command.
+- [Architecture overview](../architecture/overview.md)
+- [Measurements](../measurements/index.md)

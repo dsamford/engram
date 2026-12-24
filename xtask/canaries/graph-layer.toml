@@ -1,0 +1,349 @@
+# The gates of engram-graph's `GraphLayer` and `FederationSeam` subsystems.
+# Two tenants answering on one store as each does alone is G3's, and so is a
+# read of another namespace held to what the statement was handed and to its
+# key view. The rest are the graph layer's own, D3: a null property is
+# absent, DELETE without DETACH refuses a connected node, label membership
+# and the record agree, an unsupported construct refuses by name, the ANN arm
+# is never stale and scores as the exact arm does, uniqueness holds at the
+# write and at creation, and a single-namespace query never takes the
+# federation path.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g3-a-persisted-index-is-shared-between-namespaces"
+gate = "G3"
+what = "a persisted property index is looked up by its property token alone, so two namespaces of one realm that minted one token number for different properties are each served the other's index after a restart"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        self.inner
+            .persisted_indexes
+            .load()
+            .get(&(realm, ns, token, PARTITION_WIDE))
+            .map(|(idx, set, _)| (Arc::clone(idx), self.carried_index_set(realm, ns, *set)))
+'''
+new = '''
+        self.inner
+            .persisted_indexes
+            .load()
+            .iter()
+            .find(|((_, _, t, scope), _)| *t == token && *scope == PARTITION_WIDE)
+            .map(|(_, (idx, set, _))| (Arc::clone(idx), self.carried_index_set(realm, ns, *set)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_tenants_on_one_store_answer_exactly_as_each_does_alone"
+fn = "two_namespaces_of_one_realm_answer_exactly_as_each_does_alone"
+
+[[canary]]
+name = "d3-a-null-set-is-stored"
+gate = "D3"
+what = "SET to null stores a null instead of removing the property, so a removed property and a stored null are two states with two answers"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let enc = if matches!(v, Value::Null) {
+            None
+        } else {
+'''
+new = '''
+        let enc = if matches!(v, Value::Null) && key.is_empty() {
+            None
+        } else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "run"
+fn = "set_forms_and_null_removes"
+
+[[canary]]
+name = "d3-a-connected-node-is-deleted-without-detach"
+gate = "D3"
+what = "DELETE without DETACH deletes a node that still has relationships, leaving their adjacency pointing at a node that is gone"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                if connected {
+                    sometimes!("graph.delete refused a connected node", true);
+'''
+new = '''
+                if connected && id == u64::MAX {
+                    sometimes!("graph.delete refused a connected node", true);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "run"
+fn = "delete_refuses_connected_without_detach"
+expect = "expected the connected refusal"
+
+[[canary]]
+name = "d3-a-created-node-writes-no-membership"
+gate = "D3"
+what = "a node is created without its label membership rows, so a label scan that reads the rows misses a node its record says carries the label"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        crash_point("graph.between_node_and_membership");
+        for t in &tokens {
+'''
+new = '''
+        crash_point("graph.between_node_and_membership");
+        for t in tokens.iter().filter(|_| id == u64::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "run"
+fn = "label_scans_multi_label_and_property_filters"
+
+[[canary]]
+name = "d3-an-unknown-procedure-answers-no-rows"
+gate = "D3"
+what = "a call to a procedure the catalogue does not hold answers no rows instead of refusing by name, so a driver cannot tell an unsupported procedure from an empty answer"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        return Err(RunError::Unsupported(format!("procedure `{name}`")));
+    };
+'''
+new = '''
+        let _ = (&rows, name);
+        return Ok(Vec::new());
+    };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "run"
+fn = "procedures_refuse_BY_NAME"
+expect = "expected the named refusal"
+
+[[canary]]
+name = "d3-a-vector-index-folds-in-no-write"
+gate = "D3"
+what = "a vector index caught up from its change log takes none of the writes logged since its snapshot, so a vector written after the build is invisible to the search"
+file = "crates/engram-graph/src/vector_index.rs"
+old = '''
+            ids.extend(delta.iter().map(|(_ts, change)| change.id));
+'''
+new = '''
+            ids.extend(delta.iter().map(|(_ts, change)| change.id).filter(|_| false));
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/vector_index.rs"
+old = '''
+            ids.extend(delta.iter().map(|(_ts, (id, _joined, _))| *id));
+'''
+new = '''
+            ids.extend(delta.iter().map(|(_ts, (id, _joined, _))| *id).filter(|_| false));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "ann"
+fn = "a_write_between_queries_REBUILDS_and_the_new_row_is_findable"
+
+[[canary]]
+name = "d3-the-ann-arm-scores-in-f32"
+gate = "D3"
+what = "a candidate the ANN arm proposed is scored in f32 instead of rescored exactly, so the same node scores differently by the arm that found it and a ranking reveals the arm"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            let score = exact_score(&v);
+            if score.is_finite() {
+'''
+new = '''
+            let score = if matches!(arm, VectorArm::Exact) {
+                exact_score(&v)
+            } else {
+                f64::from(exact_score(&v) as f32)
+            };
+            if score.is_finite() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "ann"
+fn = "scores_are_IDENTICAL_across_arms"
+expect = "scored differently across arms"
+
+[[canary]]
+name = "d3-a-set-is-not-held-to-uniqueness"
+gate = "D3"
+what = "a SET is not checked against the constraints over its post-image, so it writes a value a uniqueness constraint already holds"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                let post = self.decode_props(columns::Row::node(id), &rec, &[P_LABELS])?;
+                self.enforce_constraints_naming(id, &labels, &post, key)?;
+                // Enforcement placed the post-tuple's marker; drop the
+'''
+new = '''
+                let post = self.decode_props(columns::Row::node(id), &rec, &[P_LABELS])?;
+                let _ = &labels;
+                // Enforcement placed the post-tuple's marker; drop the
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "schema"
+fn = "uniqueness_is_enforced_at_create_set_and_via_merge"
+
+[[canary]]
+name = "d3-a-constraint-certifies-a-population-it-was-not-checked-against"
+gate = "D3"
+what = "the build of a uniqueness constraint passes over a duplicate already in its population, so the constraint certifies data that violates it"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            self.enforce_one(c, id, c.def.on_relationships, &props)
+                .map_err(|e| match e {
+'''
+new = '''
+            self.enforce_one(c, id, c.def.on_relationships, &props)
+                .or_else(|e| if complete && matches!(e, GraphError::ConstraintViolation(_)) { Ok(()) } else { Err(e) })
+                .map_err(|e| match e {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "schema"
+fn = "constraint_creation_validates_the_EXISTING_population"
+
+# ─── Federation ───────────────────────────────────────────────────────────────
+
+[[canary]]
+name = "d3-a-use-of-the-own-namespace-takes-the-federation-path"
+gate = "D3"
+what = "a statement beginning USE NAMESPACE of its own graph's namespace is taken for a read of another namespace, so a single-namespace query takes the federation path and is refused without a federation"
+file = "crates/engram-graph/src/federation.rs"
+old = '''
+        Some(Clause::Use { namespace }) if *namespace != graph.namespace().0 => Some(*namespace),
+'''
+new = '''
+        Some(Clause::Use { namespace }) if *namespace != graph.namespace().0 || graph.realm().0 < u32::MAX => Some(*namespace),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_single_namespace_query_never_takes_the_federation_path"
+fn = "a_single_namespace_query_never_takes_the_federation_path"
+
+[[canary]]
+name = "g3-a-federation-takes-a-source-its-view-does-not-name"
+gate = "G3"
+what = "a statement's federation is built over a source its view does not name, so the engine is handed every declared namespace and a tenant reads another tenant's"
+file = "crates/engram-graph/src/federation.rs"
+old = '''
+            if !view.admits(r, n) {
+                return Err(format!("{}/{} is not in the view", r.0, n.0));
+'''
+new = '''
+            if !view.admits(r, n) && r.0 == u32::MAX {
+                return Err(format!("{}/{} is not in the view", r.0, n.0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "reading_another_namespace"
+fn = "a_read_of_another_namespace_is_refused_unless_the_statement_was_handed_it"
+
+[[canary]]
+name = "g3-a-source-outside-the-key-view-is-read"
+gate = "G3"
+what = "a source the statement's key view does not name is read through its graph, whose warm caches answer with no store read the view could refuse"
+file = "crates/engram-graph/src/federation.rs"
+old = '''
+        if !view.admits(sr, sn) {
+            sometimes!("federation.a source outside the statement's key view was refused", true);
+'''
+new = '''
+        if !view.admits(sr, sn) && sr.0 == u32::MAX {
+            sometimes!("federation.a source outside the statement's key view was refused", true);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_misrouted_statement_reads_nothing_of_another_namespace"
+fn = "a_misroute_through_use_namespace_is_refused"
+
+[[canary]]
+name = "d3-a-peer-is-matched-as-a-pattern-variable"
+gate = "D3"
+what = "an entity read from another namespace may be bound by a pattern here, so a peer's id is matched against this namespace's node of the same id"
+file = "crates/engram-graph/src/federation.rs"
+old = '''
+            Clause::Match { pattern, where_, .. } => {
+                for p in &pattern.paths {
+                    path(graph, p, tainted, "matching")?;
+                }
+'''
+new = '''
+            Clause::Match { pattern, where_, .. } => {
+                for p in pattern.paths.iter().filter(|_| tainted.is_empty()) {
+                    path(graph, p, tainted, "matching")?;
+                }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "reading_another_namespace"
+fn = "an_entity_read_from_another_namespace_is_never_matched_written_or_traversed_here"
+
+[[canary]]
+name = "d3-a-merge-records-nothing-of-the-relationships-it-found-none-between"
+gate = "D3"
+what = "a MERGE that creates a relationship between two nodes its row had bound records nothing of the relationships it found none of between them, so two transactions that each MERGE the relationship both commit and leave two"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if at_bound && hop_bound[i] {
+'''
+new = '''
+        if at_bound && hop_bound[i] && false {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_merges_of_one_relationship_between_two_bound_nodes_leave_one"
+fn = "the_second_of_two_merges_of_one_relationship_is_refused_and_run_again_matches"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_merges_of_one_relationship_between_two_bound_nodes_leave_one"
+fn = "a_merge_records_the_range_it_created_on_and_nothing_where_it_matched"
+
+[[canary]]
+name = "d3-a-transactions-gather-is-counted-as-lacking-an-executor"
+gate = "D3"
+what = "a gather run serially because it runs in a transaction is counted as one that found no executor, so a transaction's reads hide among the reads with no executor"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            crate::counters::GATHER_SERIAL_UNDER_MIN
+        } else if self.in_txn_with_writes() {
+'''
+new = '''
+            crate::counters::GATHER_SERIAL_UNDER_MIN
+        } else if !self.in_txn() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_read_of_known_ids_values_is_counted_by_its_road"
+fn = "a_transaction_whose_writes_came_to_nothing_has_written"
+expect = "not counted as gathered serially"
+
+[[canary]]
+name = "d3-a-column-over-its-budget-goes-uncounted"
+gate = "D3"
+what = "a property column larger than its graph's budget is gathered and dropped without being counted, so a column that can never be kept is gathered again by every statement and nothing says so"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            not_kept(counters::NOT_KEPT_OVER_BUDGET);
+'''
+new = '''
+            let _ = counters::NOT_KEPT_OVER_BUDGET;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_not_kept_is_counted_by_why"
+fn = "a_column_over_the_graphs_budget_is_counted_not_kept"
+expect = "a column over the budget was not counted not kept"

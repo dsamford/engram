@@ -1,0 +1,298 @@
+# V1, the differential: two tenants on one store answer exactly as each does
+# alone (remediation plan V1, ledger L-1230) — GraphLayer's gate G3, proven
+# by engram-graph's two_tenants_on_one_store_answer_exactly_as_each_does_alone.
+#
+# The six canaries V1 was proved by, and the two its review fixes added. Three
+# change the engine: a namespace's values sealed under another's key, one
+# name hasher for every namespace of a realm, and a parallel stage that loses
+# a morsel (the expand's, and the group fold's merge). Three change the test
+# itself, to show it is not vacuous: a six-wide cell that installs no
+# executor, so nothing runs in parallel; a binder that binds a parameter by a
+# wrong name, so half the corpus is skipped; and a restart that opens a
+# keystore the store was not sealed under. A differential that kept passing
+# under any of these would be checking less than it says. The eighth seals and
+# opens every namespace under one key, which no answer shows until a
+# tenant's key is destroyed and its values must stop opening.
+#
+# The last two hold the differential's Bolt column, engram-server's
+# two_tenants_over_bolt_answer_exactly_as_each_does_alone, to what only it
+# sees. One finds a persisted index by its token alone and serves it whatever
+# sealed set it was written over: over Bolt the sealed-set check (M39) alone
+# refuses the other tenant's sidecar, so store.toml's single edit changes no
+# answer there, and the second edit lets the hand-written battery's index
+# seeks reach the other tenant's index. The other writes the audit trail's
+# subject table in the clear beside its seal, in the server, which none of
+# engram-audit's own tests runs; d3-an-audit-record-reaches-the-chain-in-the-clear
+# (audit-seam.toml) is engram-audit's, and its own test catches it.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g3-a-namespace-is-sealed-under-another-namespaces-key"
+gate = "G3"
+what = "every namespace's values are sealed under namespace 1's key, so a tenant's values do not open under its own key after a restart"
+file = "crates/engram-store/src/at_rest.rs"
+old = '''
+        self.ring.sealer_in(realm, ns, now).map_err(from_key_error)
+'''
+new = '''
+        let _ = ns;
+        self.ring.sealer_in(realm, Namespace(1), now).map_err(from_key_error)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_tenants_on_one_store_answer_exactly_as_each_does_alone"
+fn = "two_tenants_on_a_sealed_store_answer_exactly_as_each_does_alone"
+
+[[canary]]
+name = "g3-one-name-hasher-keys-every-namespace"
+gate = "G3"
+what = "one name hasher, namespace 1's, keys the dictionary of every namespace of a realm, so two tenants' names are keyed alike and one tenant's dictionary rows tell another's names"
+file = "crates/engram-store/src/at_rest.rs"
+old = '''
+            .namespace_key(realm, ns, (self.clock)())
+            .map(NameHasher)
+'''
+new = '''
+            .namespace_key(realm, Namespace(1), (self.clock)())
+            .map(NameHasher)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_tenants_on_one_store_answer_exactly_as_each_does_alone"
+fn = "two_tenants_on_a_sealed_store_answer_exactly_as_each_does_alone"
+expect = "a name keyed the same dictionary row in both tenants"
+
+[[canary]]
+name = "g3-the-parallel-expand-loses-its-last-morsel"
+gate = "G3"
+what = "the parallel expand splits its rows into morsels and runs all but the last, so a tenant answered six wide loses the rows the last morsel would have expanded"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        let morsels: Vec<&[usize]> = selection.chunks(per).collect();
+        // Shared, read-only inputs the workers borrow; one SLOT per morsel
+'''
+new = '''
+        let morsels: Vec<&[usize]> = {
+            let mut m: Vec<&[usize]> = selection.chunks(per).collect();
+            if m.len() > 1 {
+                m.pop();
+            }
+            m
+        };
+        // Shared, read-only inputs the workers borrow; one SLOT per morsel
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_tenants_on_one_store_answer_exactly_as_each_does_alone"
+fn = "two_tenants_answer_as_they_do_alone_at_width_six"
+expect = "answered six wide unlike serially"
+
+[[canary]]
+name = "g3-the-parallel-group-fold-drops-a-morsel"
+gate = "G3"
+what = "the parallel group fold's merge passes over its first morsel's groups, so a grouped count answered six wide misses the rows that morsel folded"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    let mut index: BTreeMap<K, usize> = BTreeMap::new();
+    for slot in slots {
+'''
+new = '''
+    let mut index: BTreeMap<K, usize> = BTreeMap::new();
+    for slot in slots.into_iter().skip(1) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_tenants_on_one_store_answer_exactly_as_each_does_alone"
+fn = "two_tenants_answer_as_they_do_alone_at_width_six"
+expect = "answered six wide unlike serially"
+
+[[canary]]
+name = "g3-every-namespace-opens-under-one-key"
+gate = "G3"
+what = "every namespace's values are sealed and opened under namespace 1's key, so every answer stands, and a tenant's values still open after its own key is destroyed"
+file = "crates/engram-store/src/at_rest.rs"
+old = '''
+        self.ring.sealer_in(realm, ns, now).map_err(from_key_error)
+'''
+new = '''
+        let _ = ns;
+        self.ring.sealer_in(realm, Namespace(1), now).map_err(from_key_error)
+'''
+
+[[canary.edit]]
+file = "crates/engram-store/src/at_rest.rs"
+old = '''
+        let id = KeyId::in_namespace(realm, ns, epoch);
+'''
+new = '''
+        let id = KeyId::in_namespace(realm, Namespace(1), epoch);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_tenants_on_one_store_answer_exactly_as_each_does_alone"
+fn = "two_tenants_on_a_sealed_store_answer_exactly_as_each_does_alone"
+expect = "values opened after B's key was destroyed"
+
+# ─── The test held to itself ────────────────────────────────────────────────
+
+[[canary]]
+name = "g3-a-six-wide-cell-installs-no-executor"
+gate = "G3"
+what = "the differential's six-wide cell installs no executor, so every statement it calls six wide runs serially and the width arm compares serial answers with serial answers"
+file = "crates/engram-graph/tests/two_tenants_on_one_store_answer_exactly_as_each_does_alone.rs"
+old = '''
+    g.set_exec(six.then(|| Arc::new(Threads { width: WIDTH }) as Arc<dyn ScopedExec>));
+'''
+new = '''
+    g.set_exec(six.then(|| Arc::new(Threads { width: WIDTH }) as Arc<dyn ScopedExec>).filter(|_| false));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_tenants_on_one_store_answer_exactly_as_each_does_alone"
+fn = "two_tenants_answer_as_they_do_alone_at_width_six"
+expect = "the width arm is vacuous"
+
+[[canary]]
+name = "g3-the-corpus-binds-a-parameter-by-a-wrong-name"
+gate = "G3"
+what = "the corpus binder binds the person parameter as `personID`, so every statement that names `personId` is not run, and the differential compares half a corpus"
+file = "crates/engram-graph/tests/support/isolation_corpora.rs"
+old = '''
+        out.insert("personId", p.to_string());
+'''
+new = '''
+        out.insert("personID", p.to_string());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_tenants_on_one_store_answer_exactly_as_each_does_alone"
+fn = "two_tenants_answer_the_lsqb_and_snb_corpora_as_each_does_alone"
+expect = "bound and ran"
+
+[[canary]]
+name = "g3-a-restart-opens-another-keystore"
+gate = "G3"
+what = "the differential's restart opens a keystore the store was not sealed under, so a sealed store reopened under the wrong keys must be refused, not read"
+file = "crates/engram-graph/tests/two_tenants_on_one_store_answer_exactly_as_each_does_alone.rs"
+old = '''
+        Store::open_paged_dir_with(&self.data(), 1 << 20, self.keys.as_ref().map(KeyFiles::at_rest))
+'''
+new = '''
+        Store::open_paged_dir_with(
+            &self.data(),
+            1 << 20,
+            self.keys.as_ref().map(|_| {
+                let other = self.dir.path().join("other-keys");
+                std::fs::create_dir_all(&other).expect("mkdir other keys");
+                KeyFiles::create(&other).at_rest()
+            }),
+        )
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "two_tenants_on_one_store_answer_exactly_as_each_does_alone"
+fn = "two_sealed_tenants_on_one_store_answer_exactly_as_each_does_alone"
+
+[[canary]]
+name = "g3-a-persisted-index-is-served-by-its-token-alone-over-any-sealed-set"
+gate = "G3"
+what = "a persisted label-scoped index is looked up by its label and property tokens alone and served whatever sealed set it was written over, so after a restart a tenant over Bolt is served the index the other tenant persisted under the same token numbers for another label and property"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        self.inner
+            .persisted_indexes
+            .load()
+            .get(&(realm, ns, token, label))
+            .map(|(idx, set, _)| (Arc::clone(idx), self.carried_index_set(realm, ns, *set)))
+'''
+new = '''
+        self.inner
+            .persisted_indexes
+            .load()
+            .iter()
+            .find(|((_, _, t, scope), _)| *t == token && *scope == label)
+            .map(|(_, (idx, set, _))| (Arc::clone(idx), self.carried_index_set(realm, ns, *set)))
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if self.cache_vintage() == Some(0) && self.sealed_set_with_its_tail_clear() == Some(set) {
+            return ScopedAdoption::Adopted(idx, false);
+        }
+'''
+new = '''
+        if (self.cache_vintage() == Some(0) && self.sealed_set_with_its_tail_clear() == Some(set)) || set != u64::MAX {
+            return ScopedAdoption::Adopted(idx, false);
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "two_tenants_over_bolt_answer_exactly_as_each_does_alone"
+fn = "two_realms_over_bolt_answer_the_hand_written_battery_as_each_does_alone"
+expect = "answered differently on a shared server"
+
+[[canary]]
+name = "g3-the-audit-subject-table-is-written-in-the-clear-beside-its-seal"
+gate = "G3"
+what = "the server's audit trail writes its parties, and the plaintext of every frame of its subject table it seals, in the clear beside their sealed files, so the name of every account that logged on, in every tenant, is in the trail's directory as written"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+                    let sealed = cipher
+                        .seal(&plain, &party_binding(realm, generation))
+'''
+new = '''
+                    let _ = std::fs::write(path.with_extension("clear"), &plain);
+                    let sealed = cipher
+                        .seal(&plain, &party_binding(realm, generation))
+'''
+
+# The keys and subjects are written as frames of segments (L-1614), apart
+# from the parties, which are a realm a file (L-1737): each frame's
+# plaintext is appended beside its segment too, as a frame is appended and
+# as what stale segments hold is written whole as a segment of its own.
+# Appended, not written over: each frame holds only the subjects minted
+# since the last, so a copy of the newest frame alone names only the newest.
+[[canary.edit]]
+file = "crates/engram-server/src/audit.rs"
+old = '''
+            let sealed = cipher.seal(&plain, &segment_binding(n, frames)).map_err(|e| e.to_string())?;
+'''
+new = '''
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.segment_path(n).with_extension("clear"))
+                .and_then(|mut f| f.write_all(&plain));
+            let sealed = cipher.seal(&plain, &segment_binding(n, frames)).map_err(|e| e.to_string())?;
+'''
+
+[[canary.edit]]
+file = "crates/engram-server/src/audit.rs"
+old = '''
+                    let sealed = cipher.seal(&plain, &segment_binding(n, 0)).map_err(|e| e.to_string())?;
+'''
+new = '''
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path.with_extension("clear"))
+                        .and_then(|mut f| f.write_all(&plain));
+                    let sealed = cipher.seal(&plain, &segment_binding(n, 0)).map_err(|e| e.to_string())?;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "two_tenants_over_bolt_answer_exactly_as_each_does_alone"
+fn = "two_realms_over_bolt_answer_exactly_as_each_does_alone"
+expect = "in the server's audit directory as written"

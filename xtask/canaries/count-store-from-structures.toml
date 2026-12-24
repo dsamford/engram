@@ -1,0 +1,70 @@
+# The count store taken from the structures a graph holds counts every commit
+# once (ledger L-2654), under a gate of the graph's: the commit word is read
+# before the structures and again, holding the count store's slot, before
+# the install, and a commit landing between the two has the counts read
+# again. The change takes a commit that has finished between the reads for
+# none: its rows are in no structure read, and its change to the counts was
+# dropped while the store was unbuilt.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-count-store-from-structures-misses-a-commit-between-its-reads"
+gate = "D3"
+what = "a commit finishing between a count store's reads of the structures and its install is counted nowhere: the counts installed are short of the graph by what it wrote"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if self.cache_vintage() != Some(at) {
+'''
+new = '''
+            if self.cache_vintage() < Some(at) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_count_store_is_taken_from_the_structures_a_start_holds"
+fn = "a_commit_between_the_structures_and_the_install_is_counted_once"
+expect = "the install was not counted once"
+
+# A start that owes the file of its derived bases writes it before it
+# answers, as it did (ledger L-2654, under a gate of ServerSeam's): the
+# owed file written at the boot, the statement after it waits on it.
+[[canary]]
+name = "d3-a-start-writes-its-owed-derived-file-before-it-answers"
+gate = "D3"
+what = "a start writes the derived file it owes before it answers, so a start whose file is gigabytes keeps its clients waiting on the write"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            start_persists_owed.lock().unwrap_or_else(|e| e.into_inner()).insert(warm_graph.coordinate(), pressed);
+'''
+new = '''
+            let _ = warm_graph.persist_derived_at_start(cfg.paged_dir.as_deref().expect("a paged directory"), mono_secs());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_start_answers_before_it_writes_the_derived_file_it_owes"
+fn = "a_start_answers_before_it_writes_the_derived_file_it_owes"
+expect = "the start wrote the derived file it owed before it answered"
+
+# The relationships counted off the incoming table of every type where the
+# outgoing one is not current (ledger L-2654), under a gate of the graph's:
+# taken only where it is current for its epoch, as the outgoing one is. The
+# change takes it as it is published, behind or not.
+[[canary]]
+name = "d3-a-count-store-takes-the-incoming-table-behind-its-epoch"
+gate = "D3"
+what = "a count store's relationships are counted off the incoming table of every type though it is behind its epoch, so a start whose outgoing table is behind installs counts short of, or past, what the graph holds"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                let snap = self.every_type_table_current(b'I');
+'''
+new = '''
+                let snap = self.adj_tables.load().get(&(b'I', Vec::new())).and_then(|slot| slot.load());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_count_store_is_taken_from_the_structures_a_start_holds"
+fn = "both_tables_behind_their_epoch_have_the_relationships_walked"
+expect = "relationships counted off a table behind its epoch"

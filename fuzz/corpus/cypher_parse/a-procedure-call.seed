@@ -1,0 +1,1 @@
+CALL db.index.vector.queryNodes('docs', 10, $q) YIELD node, score WHERE score > 0.5 RETURN node.id, score

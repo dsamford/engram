@@ -5,7 +5,7 @@
 //! the breaker. The projector already stopped the producer at that cap, but
 //! the seed's BATCH path assembled the whole label's columns before the
 //! first row reached it, and the column-bound start read whole columns for
-//! a handful of rows: `MATCH (s:NewsStory) WITH s LIMIT 200 WITH s WHERE …
+//! a handful of rows: `MATCH (s:Brook) WITH s LIMIT 200 WITH s WHERE …
 //! RETURN count(*)` grew the mirror's pod by 1.8–5.2 GB per statement.
 //!
 //! Every answer is checked against the values the fixture fixes (the first
@@ -60,7 +60,7 @@ fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     for i in 0..20_000i64 {
         let mut m = BTreeMap::new();
-        m.insert("storyId".to_string(), Value::Str(format!("s-{i:05}")));
+        m.insert("chestnutBark".to_string(), Value::Str(format!("s-{i:05}")));
         m.insert("topic".to_string(), Value::Str(format!("t{}", i % 7)));
         m.insert(
             "status".to_string(),
@@ -89,7 +89,7 @@ fn a_plain_limit_over_a_lone_label_scan_reads_only_its_first_members() {
             200,
         ),
         (
-            "MATCH (s:Story) RETURN s.storyId AS id LIMIT 3",
+            "MATCH (s:Story) RETURN s.chestnutBark AS id LIMIT 3",
             vec![
                 vec![Value::Str("s-00000".into())],
                 vec![Value::Str("s-00001".into())],
@@ -98,7 +98,7 @@ fn a_plain_limit_over_a_lone_label_scan_reads_only_its_first_members() {
             3,
         ),
         (
-            "MATCH (s:Story) WITH s SKIP toInteger($off) LIMIT 2 RETURN s.storyId AS id",
+            "MATCH (s:Story) WITH s SKIP toInteger($off) LIMIT 2 RETURN s.chestnutBark AS id",
             vec![
                 vec![Value::Str("s-00010".into())],
                 vec![Value::Str("s-00011".into())],
@@ -137,12 +137,41 @@ fn a_plain_limit_over_a_lone_label_scan_reads_only_its_first_members() {
     let Value::Map(m) = &got[4][0] else {
         panic!("{:?}", got[4][0]);
     };
-    assert_eq!(m.get("storyId"), Some(&Value::Str("s-00004".into())));
+    assert_eq!(m.get("chestnutBark"), Some(&Value::Str("s-00004".into())));
     assert_eq!(
         m.get("content")
             .map(|v| matches!(v, Value::Str(s) if s.len() == 4_000)),
         Some(true)
     );
+}
+
+/// The label member ids a statement's label walks listed.
+const WALKED: &str = "graph.label member ids walked";
+
+/// A PLAIN LIMIT'S SEED STOPS ITS LABEL WALK AT ITS CAP (ledger L-2068). Its
+/// starts were the label's first members, but the seed walked the whole
+/// label's membership keys and cut the ids to its cap after: twenty thousand
+/// ids listed, and held, for a page of two hundred. The record reads were cut
+/// already, which is all the test above counts. Now the walk ends at the cap:
+/// of the twenty thousand members, the statement's label walks list the
+/// seed's cap, and no more.
+#[test]
+fn a_plain_limits_seed_stops_its_label_walk_at_its_cap() {
+    let g = corpus();
+    for (src, cap) in [
+        ("MATCH (s:Story) WITH s LIMIT 200 WITH s WHERE s.topic = 't3' AND s.status <> 'stale' RETURN count(*) AS n", 200),
+        ("MATCH (s:Story) WITH s LIMIT toInteger($k) RETURN count(*) AS n", 200),
+        ("MATCH (s:Story) WITH s SKIP toInteger($off) LIMIT 2 RETURN s.chestnutBark AS id", 12),
+    ] {
+        let (got, c) = traced(&g, src);
+        assert_eq!(got, general(&g, src), "general path: `{src}`");
+        assert!(count_of(&c, CUT) > 0, "the fixture: `{src}` cuts the seed: {c:?}");
+        let walked = count_of(&c, WALKED);
+        assert_eq!(
+            walked, cap,
+            "`{src}` listed {walked} of the label's 20,000 member ids for a seed of {cap}: its walk did not stop at its cap"
+        );
+    }
 }
 
 /// CONTROLS: an ORDER BY (a top-k, not a plain limit), an aggregate, a WHERE
@@ -156,7 +185,7 @@ fn ordered_aggregating_filtered_mapped_multi_label_hopped_and_fed_scans_are_not_
     let tag = g.create_node(&["Tag".into()], &u).expect("tag");
     for i in 0..3i64 {
         let mut m = BTreeMap::new();
-        m.insert("storyId".to_string(), Value::Str(format!("z-{i}")));
+        m.insert("chestnutBark".to_string(), Value::Str(format!("z-{i}")));
         let s = g
             .create_node(&["Story".into(), "Pinned".into()], &m)
             .expect("pinned");
@@ -164,13 +193,13 @@ fn ordered_aggregating_filtered_mapped_multi_label_hopped_and_fed_scans_are_not_
             .expect("rel");
     }
     for src in [
-        "MATCH (s:Story) WITH s ORDER BY s.storyId DESC LIMIT 3 RETURN s.storyId AS id",
+        "MATCH (s:Story) WITH s ORDER BY s.chestnutBark DESC LIMIT 3 RETURN s.chestnutBark AS id",
         "MATCH (s:Story) WITH count(s) AS n LIMIT 1 RETURN n",
-        "MATCH (s:Story) WHERE s.topic = 't3' WITH s LIMIT 3 RETURN s.storyId AS id ORDER BY id",
-        "MATCH (s:Story {topic: 't3'}) WITH s LIMIT 3 RETURN s.storyId AS id ORDER BY id",
-        "MATCH (s:Story:Pinned) WITH s LIMIT 2 RETURN s.storyId AS id ORDER BY id",
-        "MATCH (s:Story)-[:TAGGED]->(t:Tag) WITH s LIMIT 2 RETURN s.storyId AS id ORDER BY id",
-        "UNWIND [1, 2] AS x MATCH (s:Story) WITH x, s LIMIT 3 RETURN x, s.storyId AS id ORDER BY x, id",
+        "MATCH (s:Story) WHERE s.topic = 't3' WITH s LIMIT 3 RETURN s.chestnutBark AS id ORDER BY id",
+        "MATCH (s:Story {topic: 't3'}) WITH s LIMIT 3 RETURN s.chestnutBark AS id ORDER BY id",
+        "MATCH (s:Story:Pinned) WITH s LIMIT 2 RETURN s.chestnutBark AS id ORDER BY id",
+        "MATCH (s:Story)-[:TAGGED]->(t:Tag) WITH s LIMIT 2 RETURN s.chestnutBark AS id ORDER BY id",
+        "UNWIND [1, 2] AS x MATCH (s:Story) WITH x, s LIMIT 3 RETURN x, s.chestnutBark AS id ORDER BY x, id",
         "MATCH (s:Story) WITH DISTINCT s.topic AS t LIMIT 3 RETURN t ORDER BY t",
     ] {
         let want = general(&g, src);

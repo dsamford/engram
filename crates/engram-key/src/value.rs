@@ -130,8 +130,27 @@ impl Tag {
     pub const VECTOR_F32: Tag = Tag(0xA0);
     /// f64 vector: u32 BYTE length (= 8 × dim), then the little-endian f64s.
     pub const VECTOR_F64: Tag = Tag(0xA1);
-    /// int8 vector (the X2 storage form): u32 BYTE length (= dim), then the i8s.
+    /// int8 vector (the X2 storage form, and `VECTOR<INTEGER8>`): u32 BYTE
+    /// length (= dim), then the i8s.
     pub const VECTOR_I8: Tag = Tag(0xA2);
+    /// `VECTOR<INTEGER16>`: u32 BYTE length (= 2 × dim), then little-endian i16s.
+    pub const VECTOR_I16: Tag = Tag(0xA3);
+    /// `VECTOR<INTEGER32>`: u32 BYTE length (= 4 × dim), then little-endian i32s.
+    pub const VECTOR_I32: Tag = Tag(0xA4);
+    /// `VECTOR<INTEGER>`: u32 BYTE length (= 8 × dim), then little-endian i64s.
+    pub const VECTOR_I64: Tag = Tag(0xA5);
+    /// An Engram MATRIX of half floats (late interaction, D7): u32 BYTE
+    /// length, u32 rows, u32 dim, then `rows × dim` little-endian binary16s.
+    pub const MATRIX_F16: Tag = Tag(0xA6);
+    /// A MATRIX of `int8` codes: u32 BYTE length, u32 rows, u32 dim, one
+    /// little-endian f32 scale per row, then `rows × dim` codes.
+    pub const MATRIX_I8: Tag = Tag(0xA7);
+    /// A MATRIX of sign bits: u32 BYTE length, u32 rows, u32 dim, then
+    /// `dim.div_ceil(64)` little-endian u64 words per row.
+    pub const MATRIX_BIN: Tag = Tag(0xA8);
+    /// An Engram SPARSE vector (learned sparse retrieval, D8): u32 BYTE
+    /// length, u32 terms, then per term a little-endian u32 id and f32 weight.
+    pub const SPARSE_F32: Tag = Tag(0xA9);
 
     /// Wrap a raw byte.
     pub const fn from_byte(b: u8) -> Self {
@@ -159,6 +178,51 @@ impl Tag {
     /// Whether this byte may appear as a tag at all.
     pub const fn is_valid(self) -> bool {
         !matches!(self.block(), TagBlock::Invalid)
+    }
+
+    /// The name of an ASSIGNED tag — the constant's name above — or `None`
+    /// for a byte nothing is assigned to. One vocabulary for every reader
+    /// that reports tags (FC-10): a histogram, a metric, a validator.
+    pub const fn name(self) -> Option<&'static str> {
+        Some(match self.0 {
+            0x01 => "NULL",
+            0x02 => "BOOL",
+            0x03 => "INT64",
+            0x04 => "FLOAT64",
+            0x05 => "STRING",
+            0x06 => "BYTES",
+            0x07 => "LIST",
+            0x08 => "LIST_TEMPORAL",
+            0x10 => "DATE",
+            0x11 => "TIME",
+            0x12 => "LOCAL_TIME",
+            0x13 => "DATETIME_OFFSET",
+            0x14 => "DATETIME_ZONE_ID",
+            0x15 => "LOCAL_DATETIME",
+            0x16 => "DURATION",
+            0x70 => "POINT_2D",
+            0x71 => "POINT_3D",
+            0xA0 => "VECTOR_F32",
+            0xA1 => "VECTOR_F64",
+            0xA2 => "VECTOR_I8",
+            0xA3 => "VECTOR_I16",
+            0xA4 => "VECTOR_I32",
+            0xA5 => "VECTOR_I64",
+            0xA6 => "MATRIX_F16",
+            0xA7 => "MATRIX_I8",
+            0xA8 => "MATRIX_BIN",
+            0xA9 => "SPARSE_F32",
+            _ => return None,
+        })
+    }
+
+    /// [`Tag::name`], or the byte in hex for an unassigned one — a label
+    /// that never hides a tag the vocabulary does not know.
+    pub fn label(self) -> String {
+        match self.name() {
+            Some(n) => n.to_string(),
+            None => format!("0x{:02X}", self.0),
+        }
     }
 }
 

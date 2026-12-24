@@ -1,0 +1,1 @@
+RETURN datetime('2026-10-18T09:30:00+02:00') + duration('P1Y2M3DT4H') AS later, {a: 1, b: [true, null, 2.5e-3], c: {d: 'e'}}.c.d AS deep, $param.key AS fromParam

@@ -31,6 +31,10 @@ crates/engram-tck/features/** -text
 *.png     binary
 *.seg     binary
 *.wal     binary
+# A fuzz target's seeds are its input's bytes, however much of one reads as text.
+fuzz/corpus/**/*.seed binary
+# So are the logs a store's tests keep as an older revision wrote them.
+crates/engram-store/tests/fixtures/*.seed binary
 *.zst     binary
 *.diff    -text
 *.patch   -text

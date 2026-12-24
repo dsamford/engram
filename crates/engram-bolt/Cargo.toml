@@ -12,6 +12,63 @@ engram-graph.workspace = true
 engram-key.workspace = true
 engram-observe.workspace = true
 engram-store.workspace = true
+# Principals, session policy and the peer-certificate type. Pure: no clock,
+# no thread, no network, like this crate.
+engram-authz.workspace = true
+# The audit events a session records, and the bookmark key's sealing. Both
+# pure; `engram-audit` depends on nothing in this layer, so the arrow points
+# one way.
+engram-audit.workspace = true
+engram-crypto.workspace = true
+# The procedure catalogue: each procedure's mode and scope, which a
+# statement's authorization asks of every call it makes. Pure data.
+engram-proc.workspace = true
+# The literal-masked statement digest the audit trail records instead of text.
+blake3 = "1"
+
+[features]
+# `server::withhold_bookmarks_for_measurement`: withholds every secured
+# session's bookmarks in the process, so the Bolt floor (`boltfloor --ab
+# bookmarks`) can price the seal against its absence in one binary (security
+# milestone P12). For engram-bench ONLY, a harness that never serves: the
+# hygiene gate fails any other crate that enables it outside a
+# [dev-dependencies] table or names the switch.
+measurement-switches = []
+# `server::stall_seam_for_test`: a seam called with a session's realm at each
+# RUN and each LOGON's answer, which does nothing, for the availability
+# gate's canaries to put a stall confined to one realm in (ledger L-1731).
+# For tests (engram-server's, through its [dev-dependencies]) and the
+# simulation ONLY: the hygiene gate fails any other crate that enables it
+# outside a [dev-dependencies] table or names the seam.
+stall-seam-for-test = []
+
+[dev-dependencies]
+engram-crypto = { workspace = true, features = ["deterministic-keys"] }
+# The commit-window hook, for the tests that stand a reader inside a commit
+# between its rows becoming visible and its graph noting it, and the MERGE
+# race hook, for the test that stands another writer's create inside a MERGE.
+# Tests only: the hygiene fence holds `race-hooks-for-test` out of every build
+# that serves.
+engram-graph = { workspace = true, features = ["race-hooks-for-test"] }
+# The tests' TLS (crates/engram-test-tls): the authority each test binary
+# mints, the stand-in server's side of a handshake (`pki().accept`), and the
+# clients that verify it, which every test reaching a peer connects through.
+# It depends on this crate, for the client it hands back: Cargo allows the
+# cycle for a dev-dependency, and an integration test links the one
+# `engram-bolt` both sides name, so the client it returns is this crate's.
+# By path and without a version, so `cargo publish` leaves it out of the
+# published crate.
+engram-test-tls = { path = "../engram-test-tls" }
+
+# The allocator the server runs on, in the measurements the benchmark machine runs
+# from this crate's test binaries built for musl (measurements/pod/
+# build-v12-pod.sh, which refuses one built without it): musl's own allocator
+# is a single arena whose lock concurrent allocation contends on
+# (engram-server's Cargo.toml), so a figure taken on it would not be the
+# server's. Trusted with those test binaries' heap; a C library, allow-listed
+# in xtask's c-deps gate as `libmimalloc-sys`, and already beneath the server.
+[target.'cfg(target_env = "musl")'.dev-dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [lints]
 workspace = true

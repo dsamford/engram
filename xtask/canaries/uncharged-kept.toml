@@ -1,0 +1,23 @@
+# What the batch walk's and the pipeline's folds keep is counted by road and
+# charged once, under a gate of GraphLayer's (ledger L-2622, b0).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-b0-the-uncharged-count-charges"
+gate = "D3"
+what = "the count of what the batch walk's and the pipeline's folds keep is charged to the statement as it is counted, beside the charge b1 makes, so what they keep stands twice in the meter and a statement that fits is refused"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        let now = self.uncharged_kept[road].fetch_add(bytes, AcqRel).saturating_add(bytes);
+'''
+new = '''
+        let now = self.uncharged_kept[road].fetch_add(bytes, AcqRel).saturating_add(bytes);
+        self.grow(bytes);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_the_roads_that_charge_kept_values_nothing_would_have_charged_is_counted"
+fn = "the_batch_walks_kept_values_are_counted_and_charged_once"
+expect = "was charged twice"

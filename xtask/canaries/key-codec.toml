@@ -1,0 +1,114 @@
+# The gates of engram-key's `KeyCodec` subsystem: a key's byte order is its
+# logical order, no user property value reaches a key position, and the frozen
+# layout does not move. None is one of the plan's twelve gates, so each entry
+# names D3, the rule that has a subsystem declare its gates with canaries.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-commit-ts-is-written-uninverted"
+gate = "D3"
+what = "a key's commit timestamp is written as it is, not inverted, so an older version of a row sorts before a newer one and reading the current value scans to the end of the chain"
+file = "crates/engram-key/src/lib.rs"
+old = '''
+pub fn encode_commit_ts(commit_ts: u64, out: &mut Vec<u8>) {
+    out.extend_from_slice(&(!commit_ts).to_be_bytes());
+'''
+new = '''
+pub fn encode_commit_ts(commit_ts: u64, out: &mut Vec<u8>) {
+    out.extend_from_slice(&commit_ts.to_be_bytes());
+'''
+
+[[canary.must_fail]]
+package = "engram-key"
+test = "encoding"
+fn = "NEWER_versions_sort_FIRST"
+expect = "a newer version must sort before an older one"
+
+[[canary]]
+name = "d3-a-u32-component-is-written-little-endian"
+gate = "D3"
+what = "a realm is written little-endian, which round-trips and sorts realm 256 before realm 1, so a range scan over realms reads the wrong rows"
+file = "crates/engram-key/src/lib.rs"
+old = '''
+impl Structural for Realm {
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_be_bytes());
+'''
+new = '''
+impl Structural for Realm {
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_le_bytes());
+'''
+
+[[canary.must_fail]]
+package = "engram-key"
+test = "encoding"
+fn = "a_high_u32_still_sorts_after_a_low_one"
+
+[[canary]]
+name = "d3-a-variable-component-is-written-unescaped"
+gate = "D3"
+what = "a variable-length component's 0x00 bytes are not escaped, so a zero inside the payload reads as the component's end"
+file = "crates/engram-key/src/lib.rs"
+old = '''
+        out.push(*b);
+        if *b == 0x00 {
+            out.push(0xFF);
+'''
+new = '''
+        out.push(*b);
+        if *b == 0x00 && payload.is_empty() {
+            out.push(0xFF);
+'''
+
+[[canary.must_fail]]
+package = "engram-key"
+test = "encoding"
+fn = "an_embedded_zero_does_not_terminate_the_component"
+expect = "decodes"
+
+[[canary]]
+name = "d3-a-property-value-can-be-a-key-component"
+gate = "D3"
+what = "Structural loses its seal, so a type outside engram-key, a user's property value, can implement it and become a key component"
+file = "crates/engram-key/src/lib.rs"
+old = '''
+pub trait Structural: sealed::Sealed {
+'''
+new = '''
+pub trait Structural {
+'''
+
+[[canary.edit]]
+file = "crates/engram-key/src/lib.rs"
+old = '''
+mod sealed {
+'''
+new = '''
+#[allow(dead_code)]
+mod sealed {
+'''
+
+[[canary.must_fail]]
+xtask = "hygiene"
+expect = 'violation 1 of "a property value cannot become a key component (Structural is sealed)" BUILT'
+
+[[canary]]
+name = "d3-the-prefix-puts-the-namespace-before-the-realm"
+gate = "D3"
+what = "the key prefix writes the namespace before the realm, so the frozen on-disk layout moves and a realm is no longer one contiguous range"
+file = "crates/engram-key/src/lib.rs"
+old = '''
+        self.realm.encode_into(out);
+        self.namespace.encode_into(out);
+'''
+new = '''
+        self.namespace.encode_into(out);
+        self.realm.encode_into(out);
+'''
+
+[[canary.must_fail]]
+package = "engram-key"
+test = "encoding"
+fn = "GOLDEN_the_encoded_bytes_are_frozen"

@@ -1,0 +1,85 @@
+# The plants of a path walked from the end its WHERE names by id (ledger L-2730): with any one
+# of them it answers what the walk from its written start doesn't, or a worker is started for
+# nothing.
+#
+# Every change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2730-a-named-ends-path-given-as-walked"
+gate = "D3"
+what = "a path walked from the end its WHERE names is given out as it was walked"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            let mut in_written_order = |mut r: Row| {
+                restore_reversed_bindings(&mut r, path);
+                sink(r)
+            };
+'''
+new = '''
+            let mut in_written_order = |r: Row| sink(r);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_is_walked_from_the_end_its_where_names_by_id"
+fn = "an_end_named_by_id_answers_as_written"
+expect = "a named path: turned and as written answer apart"
+
+[[canary]]
+name = "d3-l2730-a-named-ends-path-ends-on-any-label"
+gate = "D3"
+what = "the written start, where the turned walk arrives, is a node of any label"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    by_id.var = path.var.clone();
+'''
+new = '''
+    by_id.var = path.var.clone();
+    if let Some((_, start)) = by_id.hops.last_mut() {
+        start.labels.clear();
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_is_walked_from_the_end_its_where_names_by_id"
+fn = "an_end_named_by_id_answers_as_written"
+expect = "equal: turned and as written answer apart"
+
+[[canary]]
+name = "d3-l2730-a-named-end-forgets-an-existence-test"
+gate = "D3"
+what = "a path whose start an existence test finds is walked from its other end, and loses the few starts the test names"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        || !matches!(seed_plan, Seed::Label(_) | Seed::AllNodes | Seed::Rels)
+'''
+new = '''
+        || matches!(seed_plan, Seed::Bound)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_is_walked_from_the_end_its_where_names_by_id"
+fn = "what_keeps_the_written_direction_answers_as_it_did"
+expect = "an existence test was turned"
+
+[[canary]]
+name = "d3-l2730-a-named-end-hidden-from-the-workers"
+gate = "D3"
+what = "workers are started for shares of a label the turned path never walks"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            || reverse_to_selective_end(graph, path, &input[0], params).is_some()
+            || reverse_to_the_end_named_by_id(graph, path, seed_plan, where_.as_ref(), &input[0], params).is_some())
+'''
+new = '''
+            || reverse_to_selective_end(graph, path, &input[0], params).is_some()
+            || (where_.is_none() && matches!(seed_plan, Seed::Bound)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_is_walked_from_the_end_its_where_names_by_id"
+fn = "a_grouping_by_the_start_is_not_split_where_the_path_is_turned"
+expect = "a worker was started"

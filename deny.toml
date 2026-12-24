@@ -53,6 +53,15 @@ ignore = []
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# A path dependency with no version is not a wildcard on crates.io: it is
+# the tests' TLS harness (crates/engram-test-tls), which every member takes
+# as a dev-dependency by path alone. `cargo publish` strips a versionless
+# dev-dependency from the crate it publishes, so the harness never needs to
+# be on crates.io; with a version, publishing engram-server or engram-bolt
+# would need it there. cargo-deny allows such a path only in a crate that is
+# not published or as a dev-dependency, so a published crate's normal
+# dependency is still refused without a version.
+allow-wildcard-paths = true
 
 # aws-lc-rs / aws-lc-sys are BANNED BY NAME, not merely unused.
 #

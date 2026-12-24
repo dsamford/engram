@@ -28,46 +28,14 @@
 use std::collections::BTreeMap;
 
 use engram_cypher::{Value, parse_statement};
-use engram_graph::{Dir, Graph, ScopedExec, run_query};
+use engram_graph::{Dir, Graph, run_query};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
 
-/// A REAL multi-thread executor — the engine never spawns, so the production
-/// implementor lives in the server and a test brings its own. Same shape as
-/// `parallel_fold_is_byte_identical`'s.
-#[derive(Debug)]
-struct TestExec {
-    width: usize,
-}
+#[path = "support/morsel_exec.rs"]
+mod morsel_exec;
 
-impl ScopedExec for TestExec {
-    fn width(&self) -> usize {
-        self.width
-    }
-    fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
-        let threads = self.width.min(n).max(1);
-        if threads <= 1 {
-            for i in 0..n {
-                f(i);
-            }
-            return;
-        }
-        let cursor = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    loop {
-                        let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        f(i);
-                    }
-                });
-            }
-        });
-    }
-}
+use morsel_exec::TestExec;
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -303,7 +271,7 @@ fn fold_walks_are_attributed_on_a_parallel_fold_too() {
         None,
         "the serial baseline went parallel: {sc:?}"
     );
-    g.set_exec(Some(std::sync::Arc::new(TestExec { width: 4 })));
+    g.set_exec(Some(std::sync::Arc::new(TestExec(4))));
     g.set_parallel_fold(true);
     g.set_parallel_fold_min_rows(2);
     let (parallel_rows, parallel) = engram_observe::with_trace(|| rows(&g, src));
@@ -590,7 +558,7 @@ fn the_hoist_threshold_reaches_the_morsel_threads() {
     g.set_columnar_scans(true);
     engram_graph::pipeline::set_count_fold(true);
     engram_graph::pipeline::set_fold_hoisted_close(true);
-    g.set_exec(Some(std::sync::Arc::new(TestExec { width: 4 })));
+    g.set_exec(Some(std::sync::Arc::new(TestExec(4))));
     g.set_parallel_fold(true);
     g.set_parallel_fold_min_rows(2);
     let c = |t: &engram_observe::Trace, k: &str| t.counters().get(k).copied().unwrap_or(0);

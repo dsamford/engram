@@ -17,12 +17,12 @@ use engram_observe::{
 fn a_gate_carries_at_least_one_canary() {
     let g = Gate::new(
         "no unindexed tail is skipped",
-        Canary::new("drop the tail and assert the count still matches"),
+        Canary::new("fixture-the-unindexed-tail-is-dropped"),
     );
     assert_eq!(g.canaries().len(), 1);
 
     let g = g.and_canary(Canary::new(
-        "return partial results without the incomplete flag",
+        "fixture-partial-results-lose-the-incomplete-flag",
     ));
     assert_eq!(g.canaries().len(), 2);
 }
@@ -46,9 +46,34 @@ impl Subsystem for Complete {
             .counter("commits")
             .gate(Gate::new(
                 "commits are durable",
-                Canary::new("skip the fsync"),
+                Canary::new("fixture-the-commit-skips-its-fsync"),
             ))
     }
+}
+
+/// A layer with no boundary a crash could tear, which says so in place of a
+/// crash point (ledger L-1773).
+struct Pure;
+impl Subsystem for Pure {
+    const NAME: &'static str = "pure";
+    fn register() -> Registration {
+        Registration::new()
+            .no_crash_points("it holds nothing durable")
+            .sometimes("a pure layer refused its input")
+            .counter("inputs")
+            .gate(Gate::new(
+                "its input is refused by name",
+                Canary::new("fixture-the-commit-skips-its-fsync"),
+            ))
+    }
+}
+
+#[test]
+fn a_subsystem_with_no_boundary_says_so_in_place_of_a_crash_point() {
+    let reg = register::<Pure>();
+    assert!(reg.missing().is_empty(), "{:?}", reg.missing());
+    assert!(reg.crash_points().is_empty());
+    assert_eq!(reg.no_crash_points_reason(), Some("it holds nothing durable"));
 }
 
 struct MissingTwo;

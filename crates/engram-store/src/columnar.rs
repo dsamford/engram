@@ -111,6 +111,7 @@ impl ColumnBlock {
     /// rules admit nothing else).
     pub(crate) fn version_at(&self, row: usize) -> Version {
         Version {
+            at_rest: false,
             commit_ts: self.commit_ts[row],
             value: Some(self.value_at(row).into()),
             sealed: false,
@@ -193,7 +194,9 @@ pub(crate) fn build_blocks(
             continue;
         }
         let v = &chain[0];
-        if v.sealed {
+        // A value its caller sealed is ciphertext to this layer, and so is one
+        // still sealed at rest in a keyless store.
+        if v.sealed || v.at_rest {
             continue;
         }
         let Some(bytes) = &v.value else { continue };
@@ -236,6 +239,13 @@ pub(crate) fn build_blocks(
                 builders[j].push(rec.get(crate::record::PropertyId(*id)).expect("signature"));
             }
         }
+        // A column's offsets are u32 over the whole group (ledger L-2402):
+        // a group one of whose columns would pass 4 GiB stays in row form,
+        // which holds a value of any length.
+        if builders.iter().any(|b| b.over) {
+            counted!("store.columnar kept a group out of a block: a column past 4 GiB");
+            continue;
+        }
         let columns: Vec<Column> = builders.into_iter().map(ColBuilder::finish).collect();
         counted!("store.columnar blocks built");
         for key in &keys {
@@ -254,6 +264,31 @@ pub(crate) fn build_blocks(
     blocks
 }
 
+/// Whether a value of `len` bytes appended at byte `at` of a column still
+/// ends at an offset a u32 holds (ledger L-2402).
+fn offset_fits(at: usize, len: usize) -> bool {
+    at.checked_add(len)
+        .and_then(|end| u32::try_from(end).ok())
+        .is_some_and(|end| end <= column_limit())
+}
+
+/// What [`offset_fits`] takes, lowered by a test.
+#[cfg(test)]
+fn column_limit() -> u32 {
+    COLUMN_LIMIT.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn column_limit() -> u32 {
+    u32::MAX
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A lower [`column_limit`], for the test of a group kept in rows.
+    static COLUMN_LIMIT: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
+
 /// Streaming column assembly: bytes accumulate once, and the fixed/var
 /// decision falls out at the end instead of requiring a second pass.
 struct ColBuilder {
@@ -261,6 +296,9 @@ struct ColBuilder {
     bytes: Vec<u8>,
     fixed_width: Option<usize>,
     rows: usize,
+    /// A value would have passed what a u32 offset holds: the group stays in
+    /// row form.
+    over: bool,
 }
 
 impl ColBuilder {
@@ -270,10 +308,17 @@ impl ColBuilder {
             bytes: Vec::new(),
             fixed_width: Some(0),
             rows: 0,
+            over: false,
         }
     }
 
     fn push(&mut self, v: &[u8]) {
+        // Past what a u32 offset holds the builder stops growing, and its
+        // group stays in row form (`build_blocks`).
+        if self.over || !offset_fits(self.bytes.len(), v.len()) {
+            self.over = true;
+            return;
+        }
         if self.rows == 0 {
             self.fixed_width = Some(v.len());
         } else if self.fixed_width != Some(v.len()) {
@@ -295,5 +340,130 @@ impl ColBuilder {
                 bytes: self.bytes,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod sealed_rows_stay_rows {
+    use super::*;
+    use crate::record::PropertyId;
+    use engram_key::value::Tag;
+    use engram_key::{KeyPrefix, Kind, Namespace, Partition, Realm};
+
+    /// A sealed version is kept out of a block BY ITS FLAG, whatever its bytes
+    /// decode as — here they are a perfectly canonical head record. The public
+    /// API can no longer build that state (`StoredValue::Sealed` takes only
+    /// real ciphertext, which never decodes as a record), so it is built here,
+    /// where a layout that looked at the bytes instead of the flag would pack
+    /// ciphertext into a column.
+    #[test]
+    fn a_sealed_version_is_never_blocked_even_when_its_bytes_decode_as_a_record() {
+        let prefix = KeyPrefix {
+            realm: Realm(1),
+            namespace: Namespace(1),
+            kind: Kind::NODE,
+            partition: Partition(1),
+        };
+        let mut entries: BTreeMap<LogicalKey, Vec<Version>> = BTreeMap::new();
+        for i in 0..COLUMNAR_MIN_ROWS as u32 + 8 {
+            let mut r = Record::new();
+            let mut id = vec![Tag::INT64.byte()];
+            id.extend_from_slice(&i64::from(i).to_le_bytes());
+            r.set(PropertyId(1), id);
+            entries.insert(
+                crate::Store::logical_key(&prefix, &i.to_be_bytes()),
+                vec![Version {
+                    commit_ts: u64::from(i) + 1,
+                    value: Some(r.encode().into()),
+                    sealed: true,
+                    at_rest: false,
+                }],
+            );
+        }
+        assert!(
+            build_blocks(&mut entries, COLUMNAR_MIN_ROWS).is_empty(),
+            "a sealed version was packed into a column block"
+        );
+        // The control: the same rows unsealed DO block, or the assertion above
+        // proves nothing.
+        for chain in entries.values_mut() {
+            chain[0].sealed = false;
+        }
+        assert!(
+            !build_blocks(&mut entries, COLUMNAR_MIN_ROWS).is_empty(),
+            "the control did not block, so the sealed case proves nothing"
+        );
+    }
+}
+
+#[cfg(test)]
+mod a_column_past_4_gib {
+    use super::*;
+    use crate::record::PropertyId;
+    use engram_key::value::Tag;
+    use engram_key::{KeyPrefix, Kind, Namespace, Partition, Realm};
+
+    /// A column's offsets are u32 over its whole group: a value ending past
+    /// `u32::MAX` does not fit, one ending at it does (ledger L-2402).
+    #[test]
+    fn an_offset_past_u32_does_not_fit() {
+        let max = u32::MAX as usize;
+        assert!(offset_fits(0, max));
+        assert!(offset_fits(max - 10, 10));
+        assert!(!offset_fits(max - 10, 11));
+        assert!(!offset_fits(usize::MAX, 1));
+    }
+
+    /// A group one of whose columns would pass what its offsets hold stays
+    /// in row form, counted, and every row of it is still there; the same
+    /// rows under the full limit are blocked, or the first half proves
+    /// nothing. The limit is lowered: 4 GiB of rows is none a test makes.
+    #[test]
+    fn a_group_whose_column_would_pass_its_offsets_stays_in_rows() {
+        let prefix = KeyPrefix {
+            realm: Realm(1),
+            namespace: Namespace(1),
+            kind: Kind::NODE,
+            partition: Partition(1),
+        };
+        let rows = COLUMNAR_MIN_ROWS as u32 + 8;
+        let entries = || {
+            let mut entries: BTreeMap<LogicalKey, Vec<Version>> = BTreeMap::new();
+            for i in 0..rows {
+                let mut r = Record::new();
+                let mut id = vec![Tag::INT64.byte()];
+                id.extend_from_slice(&i64::from(i).to_le_bytes());
+                r.set(PropertyId(1), id);
+                entries.insert(
+                    crate::Store::logical_key(&prefix, &i.to_be_bytes()),
+                    vec![Version {
+                        commit_ts: u64::from(i) + 1,
+                        value: Some(r.encode().into()),
+                        sealed: false,
+                        at_rest: false,
+                    }],
+                );
+            }
+            entries
+        };
+        // Nine bytes a value: the column holds 9 x rows, past a limit of 100.
+        let mut kept = entries();
+        COLUMN_LIMIT.with(|l| l.set(100));
+        let (blocks, trace) = engram_observe::with_trace(|| build_blocks(&mut kept, COLUMNAR_MIN_ROWS));
+        COLUMN_LIMIT.with(|l| l.set(u32::MAX));
+        assert!(blocks.is_empty(), "a group past its column's offsets was blocked");
+        assert_eq!(kept.len(), rows as usize, "a row of the group kept out of a block is gone");
+        assert_eq!(
+            trace
+                .counters()
+                .get("store.columnar kept a group out of a block: a column past 4 GiB")
+                .copied(),
+            Some(1)
+        );
+        let mut blocked = entries();
+        assert!(
+            !build_blocks(&mut blocked, COLUMNAR_MIN_ROWS).is_empty(),
+            "the control did not block, so the first half proves nothing"
+        );
     }
 }

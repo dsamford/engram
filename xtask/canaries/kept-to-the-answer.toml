@@ -1,0 +1,69 @@
+# A collect of most of its statement's share is charged once on its way to
+# its answer, and answered to the end as its session holds it, under a gate of
+# GraphLayer's (ledger L-2622b1, the reviewer's question).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-b1c-the-pipelines-rows-charged-again-beside-its-fold"
+gate = "D3"
+what = "the rows the pipeline's groups move into are charged as they are built while the fold's charge of the same lists still stands, so a collect of most of its share is refused though it fits"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+            &gkc,
+            groups,
+        )?,
+    };
+    finish(result)
+}
+'''
+new = '''
+            &gkc,
+            groups,
+        )?,
+    };
+    let mut again = crate::stmt_memory::Charge::new();
+    again.set(result.rows.iter().flatten().map(crate::stmt_memory::value_bytes).sum())?;
+    finish(result)
+}
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_of_most_of_its_share_is_charged_once_on_its_way_to_its_answer"
+fn = "the_pipelines_collect_of_most_of_its_share_is_charged_once_on_its_way_to_its_answer"
+expect = "on their way to its answer"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_collect_of_most_of_its_share_is_answered_to_the_end"
+fn = "the_pipelines_collect_of_most_of_its_share_is_answered_to_the_end"
+expect = "charged more than once on their way to its client"
+
+[[canary]]
+name = "d3-b1c-the-batch-walks-rows-charged-again-beside-its-fold"
+gate = "D3"
+what = "the rows the batch walk's groups move into are charged as they are built while the fold's charge of the same lists still stands, so a collect of most of its share is refused though it fits"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        rows = order_and_page_by_column(graph, params, rows, spec.order, spec.skip, spec.limit)?;
+        let Some(fin) = spec.final_ else {
+'''
+new = '''
+        rows = order_and_page_by_column(graph, params, rows, spec.order, spec.skip, spec.limit)?;
+        let mut again = crate::stmt_memory::Charge::new();
+        again.set(rows.iter().flatten().map(crate::stmt_memory::value_bytes).sum())?;
+        let Some(fin) = spec.final_ else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_of_most_of_its_share_is_charged_once_on_its_way_to_its_answer"
+fn = "the_batch_walks_collect_of_most_of_its_share_is_charged_once_on_its_way_to_its_answer"
+expect = "on their way to its answer"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_collect_of_most_of_its_share_is_answered_to_the_end"
+fn = "the_batch_walks_collect_of_most_of_its_share_is_answered_to_the_end"
+expect = "charged more than once on their way to its client"

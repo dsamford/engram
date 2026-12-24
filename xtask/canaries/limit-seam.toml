@@ -1,0 +1,114 @@
+# The gates of engram-authz's `LimitSeam` subsystem, the statement limiter: a
+# limited statement is refused with a retry time, the limiter's state is
+# bounded, a principal's concurrency and its debt hold however many others
+# churn the cap, rows are charged when a statement ends, and a realm's
+# principals together are held to the realm's limits. Each is G4's: no
+# tenant, however many identities it mints, can stall another.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g4-a-statement-past-its-principals-rate-is-admitted"
+gate = "G4"
+what = "a statement past its principal's rate is admitted instead of refused with a retry time, so one principal's burst takes the workers"
+file = "crates/engram-authz/src/limit.rs"
+old = '''
+            t.statements.ready(1, now_ms).err().map(|ms| (Limited::Statements, ms))
+'''
+new = '''
+            t.statements.ready(1, now_ms).err().filter(|_| false).map(|ms| (Limited::Statements, ms))
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "a_statement_past_its_principals_rate_is_refused_with_a_retry_time_and_never_waited_on"
+
+[[canary]]
+name = "g4-the-limiter-tracks-every-principal"
+gate = "G4"
+what = "the limiter's map of principals has no cap, so a client minting a million identities holds a million tallies in the server's memory"
+file = "crates/engram-authz/src/limit.rs"
+old = '''
+        let per = cfg.tracked.div_ceil(shards).max(1);
+'''
+new = '''
+        let per = usize::MAX;
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "the_limiters_state_is_bounded_however_many_principals_it_sees"
+
+[[canary]]
+name = "g4-a-principal-with-a-statement-running-is-evicted"
+gate = "G4"
+what = "a principal with a statement running may be evicted at the cap, so a flood of other identities resets its count and its next statement runs past its concurrency"
+file = "crates/engram-authz/src/limit.rs"
+old = '''
+        self.running > 0 || self.rows.in_debt_at(now_ms)
+'''
+new = '''
+        self.rows.in_debt_at(now_ms)
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "a_principal_with_a_statement_running_is_never_evicted_so_its_concurrency_holds"
+
+[[canary]]
+name = "g4-a-principal-in-debt-is-evicted"
+gate = "G4"
+what = "a principal whose rows are in debt may be evicted at the cap, so two hundred other identities logging on forgive its debt and it runs again at once"
+file = "crates/engram-authz/src/limit.rs"
+old = '''
+        self.running > 0 || self.rows.in_debt_at(now_ms)
+'''
+new = '''
+        self.running > 0 || (self.rows.in_debt_at(now_ms) && now_ms == u64::MAX)
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "a_principal_in_debt_is_never_evicted_so_its_debt_holds"
+
+[[canary]]
+name = "g4-a-statements-rows-are-never-charged"
+gate = "G4"
+what = "a statement's rows are not charged to its principal when it ends, so a principal returning ten times its rate is admitted again at once"
+file = "crates/engram-authz/src/limit.rs"
+old = '''
+                if cfg.rows_per_sec > 0 && rows > 0 {
+                    t.rows.debit(rows, now_ms);
+                }
+'''
+new = '''
+                if cfg.rows_per_sec > 0 && rows > 0 {
+                    let _ = (rows, now_ms);
+                }
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "rows_are_charged_when_a_statement_ends_and_a_principal_in_debt_is_refused_its_next"
+
+[[canary]]
+name = "g4-a-realms-principals-are-weighed-alone"
+gate = "G4"
+what = "a statement is weighed against its principal's buckets alone, never its realm's, so a tenant that mints a fifth identity runs past its realm's burst"
+file = "crates/engram-authz/src/limit.rs"
+old = '''
+            cfg.realm_limited() && realm != crate::SYSTEM_REALM && self.served.as_ref().is_none_or(|r| r.divided());
+'''
+new = '''
+            cfg.realm_limited() && realm.0 == u32::MAX && self.served.as_ref().is_none_or(|r| r.divided());
+'''
+
+[[canary.must_fail]]
+package = "engram-authz"
+test = "the_limits"
+fn = "a_tenant_with_many_identities_is_held_to_its_realms_rate"

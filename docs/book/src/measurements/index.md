@@ -1,117 +1,162 @@
 # How Engram is measured
 
-Performance claims here come with the corpus, the host shape and the command
-that produced them, or they do not appear. This page is the discipline that
-makes the numbers on the next page worth reading, and then the current
-standing.
+This part of the book holds Engram's published performance figures. This page gives
+the current standing, says how a figure is taken and when one engine is called
+faster, and says what the figures do not show.
 
-## The rules
-
-Every one of these exists because it was violated once and the resulting number
-was wrong.
-
-1. **One change per measurement.** A run that moves two things attributes
-   neither.
-2. **A lever per mechanism.** Nearly every optimisation has a `--no-*` flag or
-   an environment toggle, so an A/B has a real control rather than a different
-   binary. That is why most entries in the [CLI reference](../reference/cli.md)
-   are levers rather than settings. The rule is enforced rather than trusted: a
-   ratchet test scans every declared lever and requires each to be either set by
-   the server or named on a frozen list of those that are not, so a new
-   unreachable lever cannot be added and the debt can only shrink.
-3. **A canary proven to bite, before the A/B.** A test that would pass either
-   way measures nothing, so the instrument is broken deliberately first and
-   required to fail. A canary that has never been seen to fail is not evidence
-   that the thing it guards works.
-4. **Predictions recorded before the run**, in the measuring script. A number
-   explained afterwards explains anything.
-5. **Same-window pairs.** A "before" measured on one machine and an "after" on
-   another is not a comparison. Both arms run in one session, from fresh copies
-   of the same snapshot, because write profiles mutate the store. A cross-window
-   move is admissible as evidence **against** yourself and not for yourself.
-6. **Matched execution widths across arms, asserted rather than assumed.** Each
-   engine's parallelism is set explicitly and read back from its own startup
-   line, because a leaked setting collapses both arms onto one side just as
-   surely as a dropped one collapses them onto the other. The tell of a
-   configuration difference is that the inflation is **non-uniform** —
-   contention slows a battery roughly evenly, a configuration difference does
-   not.
-7. **Every run states its N and its start.** Passes inside one server share its
-   state, so they are not independent samples of a binary; a suspected
-   regression is checked across at least two fresh starts per binary from the
-   same start state before it is called one.
-8. **Throttle counters bracket every run.** A throttled run is reported as
-   throttled.
-9. **The harness self-verifies, and refuses.** Write profiles reconcile
-   acknowledged writes against what the store holds and **fail** the run on
-   loss — a throughput number over lost updates never prints as a pass. A level
-   that acked nothing, had every write refused, or spent half its window inside
-   one operation prints as **not quotable** beside its data rather than as a
-   rate. Answer counts are asserted per query against the other engines, and a
-   battery answering fewer queries than it names fails rather than being
-   averaged in, where a missing query reads as a speed-up.
-10. **A row count is not an answer.** Equal row counts cannot see a wrong value
-    inside a `LIMIT`. Where a query's answer can be wrong in that way, it is
-    checked value by value against an independent engine — the comparison page
-    shows one such check, and the defect it found.
-11. **Separation, not the ratio of medians.** A ratio of medians is not evidence
-    unless the two arms' distributions come apart.
-
-The recurring failure this guards against is the *silent instrument*: a
-harness that measures nothing and reports success — a probe whose cost was
-excluded from the reported time, a copy that wrote nothing, an audit that
-skipped the site it appeared to clear, a server that started without its saved
-structures and built them inside the measured pass. Each was converted into a
-loud failure rather than fixed quietly.
+| page | holds |
+|---|---|
+| [Three engines at SF3 and SF10](./three-engines-sf3-sf10.md) | every table of the comparison with Neo4j and PostgreSQL, its method and its gaps |
+| [The in-process floor](./in-process-floor.md) | what a statement costs through the library, against the same statement over Bolt |
+| [Benchmarking](../development/benchmarking.md) | how to run the tools yourself |
 
 ## The current standing
 
-**Engram build rev70 against Neo4j 5.26.31 Community and PostgreSQL 17.11, each
-alone in a 40-CPU, 140 GiB container on the same 48-core server, on
-LDBC-derived workloads at two data sizes each: Engram answered every query of
-every family at both sizes — the only one of the three engines to do so — and
-was faster than Neo4j on 103 of the 119 queries both answered and faster than
-PostgreSQL on 90 of 126.** The tables, the method and the gaps are on
-[Three engines at SF3 and SF10](./three-engines-sf3-sf10.md). In brief:
+> Engram's figures are from a build made shortly before 0.3.0. The [release notes](../release-notes.md#changed-after-the-benchmark)
+> list what changed after it.
 
-- **LSQB** (subgraph counting, SF3 and SF10): fastest on all nine queries at
-  both sizes, typically 54× Neo4j and 8× PostgreSQL at SF3. At SF10 Neo4j could
-  not answer q3 (transaction memory) or q9 (its 880 s limit).
-- **SNB Business Intelligence** (28 queries): faster than Neo4j on 19 of 20 at
-  SF3 and 16 of 17 at SF10, where Neo4j answers only 17; faster than
-  PostgreSQL on 14 of 22 and 12 of 22. PostgreSQL leads the heavy joins LDBC's
-  SQL is tuned for.
-- **SNB Interactive** (21 queries): faster than Neo4j on 18 of 21 at both
-  sizes, and than PostgreSQL on 15 and 17.
-- **FinBench** (SF1 and SF10): the mixed result. Engram loses the
-  transfer-path queries to both engines.
-- **Serving under load**: the highest read-only and read-heavy throughput of
-  the three at every client count measured (1 to 64) at both sizes — 7,723
-  requests a second at SF3 with 64 clients, against 3,158 and 1,377.
-- **Graphalytics** (Engram only): all six kernels on the ten S-size graphs, 57
-  of 57 jobs validated against LDBC's reference output.
+Engram beside Neo4j 5.26.31 Community and PostgreSQL 17.11, each alone in a 40-CPU, 140 GiB container on the same type of
+server. <!-- publish:headline:BEGIN -->Engram answered every query it was given<!-- publish:headline:END -->.
+[Three engines at SF3 and SF10](./three-engines-sf3-sf10.md) has the tables, the method and the gaps. In brief:
+
+- **LSQB**, counting patterns: Engram is the fastest on all nine queries at SF3, typically 57 times faster than Neo4j and
+  7 times faster than PostgreSQL.
+- **SNB Business Intelligence**: faster than Neo4j on 18 of 20 queries at SF3 and 16 of 17 at SF10, and than PostgreSQL
+  on 14 of 22 at SF3 and 12 of 22 at SF10. PostgreSQL leads the heavy joins.
+- **SNB Interactive**: no count, because five of its queries have no published figure.
+- **FinBench**: the mixed result. At SF1 Engram is faster than Neo4j on 8 of 12 queries and than PostgreSQL on 8 of 11. Both
+  beat it on the transfer paths.
+- **Serving under load**: 7,836 read requests a second at SF3 with 64 clients, against 3,408 on Neo4j and 1,466 on PostgreSQL.
 
 These are not official LDBC results; the comparison page says what that means.
 
 ### Query parallelism
 
-Query parallelism is **off unless `ENGRAM_QUERY_PARALLELISM` is set**, and
-there is no CLI flag for it. Every Engram figure on the comparison page ran
-with it set to 40, the container's CPU quota; a default install runs each
-statement on one thread. See [Environment variables](../reference/environment.md)
-and [Concurrency and the worker model](../architecture/concurrency.md).
+Every Engram figure on the comparison page ran with query parallelism at 40, the
+container's CPU quota. The default gives the same in that container: every CPU
+available to the process, a container's quota included. `--query-parallelism 1` runs
+each statement on one thread. See
+[Concurrency and the worker model](../architecture/concurrency.md).
+
+### In process
+
+[The in-process floor](./in-process-floor.md) was measured with another instrument, on
+a workstation. Do not compare its figures with the tables above.
+
+## How a figure is taken
+
+```mermaid
+flowchart TD
+    A["One corpus, loaded into each engine"] --> B["Fresh server"]
+    B --> C["Warm-up pass, discarded"]
+    C --> D["Recorded passes"]
+    D --> E["Counts compared across engines"]
+    E --> F["Verdict: slower pass against faster pass"]
+```
+
+The diagram shows the path of a query family. These rules hold for every published
+figure:
+
+1. **The conditions travel with the figure.** Each run's document records the machine,
+   the engine's version, its thread cap and cache budget, and a digest of the statements
+   it sent. The reporter refuses to compare two that disagree.
+2. **The settings are checked against the engine.** Engram sends its parallelism and
+   cache budget to the client when a session opens, PostgreSQL is asked with `SHOW`, and
+   Neo4j through `dbms.listConfig`. A contradiction stops the run. What an engine does not
+   answer is recorded as declared and not observed.
+3. **Each engine runs alone**, on the same machine and from the same corpus.
+4. **A fresh server, a discarded pass, then the recorded ones.** Graphalytics and stress
+   have rules of their own. The protocol for each workload is on
+   [Measuring well](../development/benchmarking-rules.md#how-many-passes).
+5. **Answers come first.** Row counts are compared for every query across the engines, and
+   a query whose counts differ gets no ratio. An empty answer fails the run, and so does a
+   set that answered fewer queries than it names.
+6. **A row count is not an answer.** Equal counts cannot show a wrong value. Where that
+   matters a query is checked value by value against an independent engine. The comparison
+   page [shows one such check](./three-engines-sf3-sf10.md#bi-17-checked-by-value).
+7. **Writes are reconciled.** After each stress level the acknowledged writes are compared
+   with what the store holds, and a lost write fails the run. A level that acknowledged
+   nothing, had every write refused, or spent half its window inside one operation is
+   printed as not quotable.
+
+[Measuring well](../development/benchmarking-rules.md) gives the rules for engineering
+comparisons too: one change at a time, a lever for each mechanism, a prediction before the
+run, and separated ranges rather than a ratio of medians.
+
+A server compiled with a mechanism removed for a measurement refuses to serve unless it is
+told that is what it is for. See
+[Cargo features](../development/building-platforms.md#cargo-features).
+
+## How faster, slower and level are decided
+
+<!-- publish:verdict:BEGIN -->
+
+Every head-to-head verdict on the comparison page, and every tally quoted from
+it here and elsewhere in this book, follows one rule.
+
+1. **Answers first.** Two engines' times for a query are compared only when both
+   answered it and every recorded pass that answered returned the same number of
+   rows (for LSQB, the same match count). A query one engine did not answer — it
+   timed out, ran out of memory, or could not run — is shown as such and is not
+   scored either way. Two engines that answer the same query differently are a
+   defect to find before anything is published, not a row to score.
+2. **The conservative pass.** Engram's slower recorded pass is set against the
+   other engine's faster one. Where an engine recorded a single pass, that pass
+   is used.
+3. **The level band.** If neither engine took at least 3% longer than the other,
+   the pair is level. Otherwise the engine that took less time wins the row.
+4. **The tallies.** "Faster on N of M" counts the rows Engram wins among the M
+   rows both engines answered with the same row count; the rest of M are the
+   rows it loses and the level ones. "Typically N×" is the geometric mean, over
+   the same M rows, of the other engine's time divided by Engram's, taken from
+   the pass the tables show (the first recorded pass); above 1× Engram is
+   faster.
+5. **Excluded rows are counted apart.** Where PostgreSQL answers from a table
+   LDBC's scripts build before the timer starts, its time is shown, marked, and
+   not compared: the row is outside M. A query an engine cannot run as written —
+   on Neo4j Community, the queries that need the APOC or GDS procedures — is
+   shown as not runnable and is likewise outside M.
+
+<!-- publish:verdict:END -->
 
 ## What these numbers do not say
 
-- **One rig, one start.** Each family was measured on one freshly started server
-  per size, and the first recorded pass is shown. Some queries move with the
-  start: BI 16 and BI 10 at SF10 each have two stable speeds that depend on it,
-  on every Engram build measured.
+- **One start at SF10.** The spread between starts is not known there. At SF3 and SF1, Engram's
+  figures rest on three.
 - **SF10 is the largest size run.** SF30 and SF100 have not been.
 - **Neo4j is the Community edition**, which runs each query on one thread. Its
   Enterprise parallel runtime was not measured.
-- **Not the same build everywhere.** The query benchmarks ran on rev70, the
-  stress tests on rev67 and Graphalytics on rev64; the builds between change
-  nothing those workloads run, and the comparison page says so per family.
+- **Two machines of one type.** The engines did not all run on the same server, and whether
+  the two are equally fast was not measured.
 - **Not official LDBC results.** The workloads are derived from LDBC's
   benchmarks and were run with this project's harness, parameters and rules.
+
+## Fair use and attribution
+
+<!-- publish:fairuse:BEGIN -->
+
+This is not an LDBC Benchmark.
+This is not an implementation of an LDBC Benchmark.
+These are not LDBC Benchmark Results. The workloads are derived from the Linked
+Data Benchmark Council's benchmarks and were run with this project's own
+harness, time limits and rules; how each family varies from LDBC's standard is
+set out on the comparison page, under [Fair use and
+attribution](./three-engines-sf3-sf10.md#fair-use-and-attribution).
+
+The benchmark specifications, query texts and data generators these workloads
+start from are the work of the Linked Data Benchmark Council
+(<https://ldbcouncil.org>). LDBC's benchmark specifications are licensed under
+the Creative Commons Attribution 4.0 International licence
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). LDBC has not
+reviewed or endorsed these measurements.
+
+<!-- publish:fairuse:END -->
+
+## In the source
+
+| What | Where |
+|---|---|
+| the harness that takes the figures | [`crates/engram-bench/src/bin/harness.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bench/src/bin/harness.rs) |
+| the statements each engine is sent | [`crates/engram-bench/catalogue`](https://github.com/dsamford/engram/blob/main/crates/engram-bench/catalogue) |
+| the reporter's refusals and thresholds, `CompareRefusal`, `NotQuotable` | [`crates/engram-bench/src/report.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bench/src/report.rs) |
+| the checks of thread cap and cache budget | [`crates/engram-bench/src/fairness.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bench/src/fairness.rs) |

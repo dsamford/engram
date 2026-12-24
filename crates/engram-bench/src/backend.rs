@@ -34,8 +34,10 @@
 //!
 //! # Autocommit is the only mode, and that is a decision
 //!
-//! `engram_bolt::client::Client` has no BEGIN/COMMIT: it is RUN + PULL, one
-//! statement per unit. `PgClient` has explicit transaction control but
+//! [`BoltBackend`] runs each statement as RUN + PULL, one statement per unit,
+//! though `engram_bolt::client::Client` also opens explicit transactions
+//! (`begin`, `commit`, `rollback`, `execute_write`). `PgClient` has explicit
+//! transaction control but
 //! defaults to autocommit, which is the same unit. So [`TxMode::Autocommit`]
 //! is what every measurement recorded so far was taken under, and it is what
 //! the converged harness uses. [`Backend::begin`] exists so a future
@@ -651,7 +653,11 @@ pub trait Backend: Send {
 /// agent string is the only thing that distinguishes them here, and it is read
 /// from the wire rather than passed as a flag somebody has to remember.
 pub struct BoltBackend {
-    addr: String,
+    /// Where its sessions go, over what and as whom: plaintext and scheme
+    /// `none` unless the target says TLS or a login
+    /// ([`crate::floor::target_from_args`]). Every reconnection is made the
+    /// same way.
+    target: crate::floor::Target,
     client: Option<engram_bolt::client::Client>,
     engine: String,
     version: String,
@@ -660,14 +666,92 @@ pub struct BoltBackend {
     serving: Option<engram_bolt::ServingHint>,
 }
 
+/// How a [`BoltBackend`] reaches its server over TLS: a client configuration
+/// that trusts the server's authority and nothing else, and the name the
+/// server's certificate must carry. Every connection is a full handshake
+/// that verifies the chain and the name before anything Bolt is said.
+#[derive(Clone)]
+pub struct BoltTls {
+    /// Trusts the server's authority alone ([`crate::floor::tls_trusting`]).
+    pub config: std::sync::Arc<rustls::ClientConfig>,
+    /// The name the server's certificate is checked against (`localhost`).
+    pub name: String,
+}
+
+impl BoltTls {
+    /// Trust the CA certificates in the PEM file `ca`, and check the
+    /// server's certificate against `name`.
+    ///
+    /// # Errors
+    /// The file cannot be read, or holds no certificate.
+    pub fn trusting(ca: &str, name: &str) -> Result<BoltTls, String> {
+        let pem = std::fs::read_to_string(ca).map_err(|e| format!("{ca}: {e}"))?;
+        Ok(BoltTls {
+            config: crate::floor::tls_trusting(&pem).map_err(|e| format!("{ca}: {e}"))?,
+            name: name.to_string(),
+        })
+    }
+}
+
+/// A Bolt session to `target`, as the floor's clients connect
+/// ([`crate::floor::Target::connect`]): over TLS when it says how, through
+/// the tests' TLS harness, the handshake completed and the certificate's
+/// chain and name verified before anything Bolt is said; logged on as its
+/// first login, or with scheme `none`.
+fn bolt_session(target: &crate::floor::Target) -> std::io::Result<engram_bolt::client::Client> {
+    target.connect(0)
+}
+
+/// A result document's `engine_version`: the peer's agent, and the build it
+/// announced when it announced one (`engram/0.2.1 build lore-267`).
+///
+/// The agent alone could not tell builds apart. The crate version did not
+/// move across a month of builds, so every document from rev64 to rev70b
+/// says `engram/0.1.0`. `compare` never requires two documents to share a
+/// version: a regression gate compares two builds on purpose. So the build
+/// can be carried here without changing what compares.
+#[must_use]
+pub fn engine_version(agent: &str, build: Option<&str>) -> String {
+    match build {
+        Some(b) => format!("{agent} build {b}"),
+        None => agent.to_string(),
+    }
+}
+
 impl BoltBackend {
     /// Connect and identify the peer from its HELLO SUCCESS.
     ///
     /// # Errors
     /// [`OpError::Transport`] if the address cannot be reached.
     pub fn connect(addr: &str) -> Result<BoltBackend, OpError> {
-        let client = engram_bolt::client::Client::connect(addr)
-            .map_err(|e| OpError::Transport(format!("connect {addr}: {e}")))?;
+        BoltBackend::connect_with(addr, None)
+    }
+
+    /// [`BoltBackend::connect`], over TLS when `tls` says how; every
+    /// reconnection is made the same way.
+    ///
+    /// # Errors
+    /// [`OpError::Transport`] if the address cannot be reached, or its TLS
+    /// handshake fails: a certificate the authority did not issue, or one
+    /// not for `tls.name`.
+    pub fn connect_with(addr: &str, tls: Option<BoltTls>) -> Result<BoltBackend, OpError> {
+        BoltBackend::connect_to(crate::floor::Target {
+            addr: addr.to_string(),
+            tls: tls.map(|t| (t.config, t.name)),
+            logins: Vec::new(),
+        })
+    }
+
+    /// [`BoltBackend::connect`] to `target`: over TLS when it says how, and
+    /// logged on as its first login (a tenant's account, `--auth`); every
+    /// reconnection is made the same way.
+    ///
+    /// # Errors
+    /// [`OpError::Transport`] if the address cannot be reached, its TLS
+    /// handshake fails, or its LOGON is refused.
+    pub fn connect_to(target: crate::floor::Target) -> Result<BoltBackend, OpError> {
+        let addr = target.addr.clone();
+        let client = bolt_session(&target).map_err(|e| OpError::Transport(format!("connect {addr}: {e}")))?;
         let agent = client.server_agent().to_string();
         // `Neo4j/5.26.0`, `engram/0.1.0` — product before the slash.
         let engine = match agent.split('/').next().unwrap_or("") {
@@ -675,11 +759,12 @@ impl BoltBackend {
             p => p.to_ascii_lowercase(),
         };
         let serving = client.serving_hint();
+        let version = engine_version(&agent, client.build_id());
         Ok(BoltBackend {
-            addr: addr.to_string(),
+            target,
             client: Some(client),
             engine,
-            version: agent,
+            version,
             serving,
         })
     }
@@ -812,9 +897,9 @@ impl Backend for BoltBackend {
     }
 
     fn reconnect(&mut self) -> Result<(), OpError> {
-        let c = engram_bolt::client::Client::connect(&self.addr)
-            .map_err(|e| OpError::Transport(format!("reconnect {}: {e}", self.addr)))?;
-        self.version = c.server_agent().to_string();
+        let c = bolt_session(&self.target)
+            .map_err(|e| OpError::Transport(format!("reconnect {}: {e}", self.target.addr)))?;
+        self.version = engine_version(c.server_agent(), c.build_id());
         self.serving = c.serving_hint();
         self.client = Some(c);
         Ok(())
@@ -944,7 +1029,7 @@ impl Backend for BoltBackend {
 
 /// Neo4j's own answer for its page cache size.
 ///
-/// `dbms.listConfig` is ADMIN-ONLY. The bench pod runs `NEO4J_AUTH=none`, where
+/// `dbms.listConfig` is ADMIN-ONLY. The benchmark machine runs `NEO4J_AUTH=none`, where
 /// every connection has full privileges, so it answers there; a server with
 /// auth enabled refuses it and the figure degrades to `declared`, which is the
 /// correct outcome and not a failure.
@@ -1061,7 +1146,7 @@ impl PgBackend {
             // `max_parallel_workers_per_gather` is the number of ADDITIONAL
             // worker processes a Gather may start; the leader participates as
             // well (`parallel_leader_participation` is on by default, and is
-            // `on` on the bench pod — read there, not assumed). So the width
+            // `on` on the benchmark machine — read there, not assumed). So the width
             // one query may reach is `per_gather + 1`, and setting per_gather
             // to the fairness cap gave Postgres SEVEN processes for a query
             // stamped `thread_cap: 6` — one more than engram's `--workers 6`
@@ -1355,6 +1440,18 @@ mod tests {
         assert_eq!(Cell::Text("-1".to_string()).as_int(), Some(-1));
         assert_eq!(Cell::Text("x".to_string()).as_int(), None);
         assert_eq!(Cell::Null.as_int(), None);
+    }
+
+    #[test]
+    fn engine_version_carries_the_build_only_when_the_peer_announced_one() {
+        assert_eq!(
+            engine_version("engram/0.2.1", Some("lore-267")),
+            "engram/0.2.1 build lore-267"
+        );
+        // A Neo4j, or an engram built without an identity: the agent alone,
+        // exactly as every earlier document recorded it.
+        assert_eq!(engine_version("Neo4j/5.26.31", None), "Neo4j/5.26.31");
+        assert_eq!(engine_version("engram/0.1.0", None), "engram/0.1.0");
     }
 
     #[test]

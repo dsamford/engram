@@ -1,5 +1,5 @@
 //! The risk-by-country wall, reproduced at production scale: 430 countries,
-//! 27k events (a tenth in the recency window), 23k sanctions, ~1k OCCURS_IN
+//! 27k events (a tenth in the recency window), 23k sanctions, ~1k PERCHES_ON
 //! rels. Times the exact statement shape that measured ~50 minutes per
 //! sample on the port pod before the clause-scan memo.
 //!
@@ -28,7 +28,7 @@ fn main() {
         countries.push(g.create_node(&["Country".into()], &props).expect("country"));
     }
     // Events: ~10% inside the window; every 9th carries regionId; every 27th
-    // gets an OCCURS_IN rel to a country.
+    // gets an PERCHES_ON rel to a country.
     for i in 0..27_000i64 {
         let recent = i % 10 == 0;
         let t = if recent {
@@ -51,21 +51,21 @@ fn main() {
             )),
         );
         let id = g
-            .create_node(&["GeopoliticalEvent".into()], &props)
+            .create_node(&["Crag".into()], &props)
             .expect("event");
         if i % 27 == 0 {
             let c = countries[(i as usize) % countries.len()];
-            g.create_rel(id, "OCCURS_IN", c, &BTreeMap::new())
+            g.create_rel(id, "PERCHES_ON", c, &BTreeMap::new())
                 .expect("rel");
         }
     }
     for i in 0..23_000i64 {
         let mut props = BTreeMap::new();
         props.insert(
-            "targetCountryIso3".to_string(),
+            "acornTide".to_string(),
             engram_cypher::Value::Str(format!("C{:03}", i % 500)),
         );
-        g.create_node(&["Sanction".into()], &props)
+        g.create_node(&["Quill".into()], &props)
             .expect("sanction");
     }
     // Production ratio: the labels above are ~1.5% of the node population.
@@ -80,30 +80,30 @@ fn main() {
 
     let params: BTreeMap<String, engram_cypher::Value> = BTreeMap::new();
     let stmt = "MATCH (country:Country) \
-        OPTIONAL MATCH (e:GeopoliticalEvent) \
+        OPTIONAL MATCH (e:Crag) \
           WHERE coalesce(e.eventTime, e.startAt) >= 1750000000000 \
-            AND (exists((e)-[:OCCURS_IN]->(country)) OR e.regionId = country.iso3) \
-        OPTIONAL MATCH (s:Sanction) WHERE s.targetCountryIso3 = country.iso3 \
-        RETURN country.iso3 AS iso3, count(DISTINCT e) AS geoEvents, count(DISTINCT s) AS sanctions \
+            AND (exists((e)-[:PERCHES_ON]->(country)) OR e.regionId = country.iso3) \
+        OPTIONAL MATCH (s:Quill) WHERE s.acornTide = country.iso3 \
+        RETURN country.iso3 AS iso3, count(DISTINCT e) AS cinderFrond, count(DISTINCT s) AS sanctions \
         LIMIT 10";
     for (name, sub) in [
         (
             "events-half",
             "MATCH (country:Country) \
-             OPTIONAL MATCH (e:GeopoliticalEvent)                WHERE coalesce(e.eventTime, e.startAt) >= 1750000000000                  AND (exists((e)-[:OCCURS_IN]->(country)) OR e.regionId = country.iso3) \
-             RETURN country.iso3 AS iso3, count(DISTINCT e) AS geoEvents LIMIT 10",
+             OPTIONAL MATCH (e:Crag) WHERE coalesce(e.eventTime, e.startAt) >= 1750000000000 AND (exists((e)-[:PERCHES_ON]->(country)) OR e.regionId = country.iso3) \
+             RETURN country.iso3 AS iso3, count(DISTINCT e) AS cinderFrond LIMIT 10",
         ),
         (
             "sanctions-half",
             "MATCH (country:Country) \
-             OPTIONAL MATCH (s:Sanction) WHERE s.targetCountryIso3 = country.iso3 \
+             OPTIONAL MATCH (s:Quill) WHERE s.acornTide = country.iso3 \
              RETURN country.iso3 AS iso3, count(DISTINCT s) AS sanctions LIMIT 10",
         ),
         (
             "events-no-exists",
             "MATCH (country:Country) \
-             OPTIONAL MATCH (e:GeopoliticalEvent)                WHERE coalesce(e.eventTime, e.startAt) >= 1750000000000                  AND e.regionId = country.iso3 \
-             RETURN country.iso3 AS iso3, count(DISTINCT e) AS geoEvents LIMIT 10",
+             OPTIONAL MATCH (e:Crag) WHERE coalesce(e.eventTime, e.startAt) >= 1750000000000 AND e.regionId = country.iso3 \
+             RETURN country.iso3 AS iso3, count(DISTINCT e) AS cinderFrond LIMIT 10",
         ),
     ] {
         let q = parse_statement(sub).expect("parse");
@@ -161,7 +161,7 @@ fn main() {
     // The degree-histogram census shape over every node (~550k here): the
     // statement that measured 670 s on the port pod at rev 47, whose cost
     // is carrying n through WITH n, d — the liveness target.
-    let census = "MATCH (n) WITH n, count { (n)--() } AS d         WITH d ORDER BY d WITH collect(d) AS ds         RETURN ds[toInteger(size(ds) * 0.50)] AS p50, ds[size(ds) - 1] AS max";
+    let census = "MATCH (n) WITH n, count { (n)--() } AS d WITH d ORDER BY d WITH collect(d) AS ds RETURN ds[toInteger(size(ds) * 0.50)] AS p50, ds[size(ds) - 1] AS max";
     let q = parse_statement(census).expect("parse");
     let t = std::time::Instant::now();
     let (r, trace) = engram_observe::with_trace(|| run_query(&g, &q, params.clone()).expect("run"));

@@ -64,8 +64,13 @@ fn a_second_warm_keeps_both_current_directions() {
     );
 }
 
+/// A relationship written since the last warm leaves both directions behind
+/// their epochs. The next warm catches them up from the change log, as a
+/// reader would, and keeps them: a walk of the whole side for one row is what
+/// a start after an unclean stop paid for every relationship it replayed
+/// (ledger L-1973). The kept tables carry the new edge.
 #[test]
-fn a_relationship_write_makes_the_next_warm_rebuild() {
+fn a_relationship_write_makes_the_next_warm_catch_both_directions_up() {
     let g = fixture();
     let _ = kept_by(&g);
     ddl(
@@ -74,10 +79,11 @@ fn a_relationship_write_makes_the_next_warm_rebuild() {
     );
     let (kept, report) = kept_by(&g);
     assert_eq!(
-        kept, 0,
-        "a relationship written since the last warm makes both directions stale"
+        kept, 2,
+        "both directions a relationship write left behind are caught up from the change log and kept"
     );
-    assert!(report.tables > 0, "and they are rebuilt: {report:?}");
-    // The rebuilt tables carry the new edge.
+    assert_eq!(report.tables, 0, "and nothing is walked again: {report:?}");
+    // The caught-up tables carry the new edge.
     assert_eq!(report.out_edges, 499 + 250 + 1);
+    assert_eq!(report.in_edges, 499 + 250 + 1);
 }

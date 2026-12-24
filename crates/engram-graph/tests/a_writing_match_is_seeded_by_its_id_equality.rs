@@ -158,9 +158,11 @@ fn the_seeded_write_writes_exactly_what_the_scan_wrote() {
     run(&a, &SET.replace("__L__", &lit(&pa)));
     // the control: the same write through a WHERE the seek cannot use
     // (`+ 0` keeps the equality but reads nothing new — still seekable), so
-    // spell it as a disjunction the extractor declines
-    let unseekable = "UNWIND __L__ AS t MATCH (a:P) WHERE (id(a) = t[0] OR false) \
-                      MATCH (a)-[r:R]-(b:P) WHERE (id(b) = t[1] OR false) \
+    // spell it as a disjunction the extractor declines, whose other operand
+    // is never true and reads the row (a constant `false` would be folded
+    // away before planning, ledger L-2169)
+    let unseekable = "UNWIND __L__ AS t MATCH (a:P) WHERE (id(a) = t[0] OR id(a) < 0) \
+                      MATCH (a)-[r:R]-(b:P) WHERE (id(b) = t[1] OR id(b) < 0) \
                       SET r.w = t[0] + t[1] RETURN count(r)";
     let (_, t) = engram_observe::with_trace(|| run(&b, &unseekable.replace("__L__", &lit(&pa))));
     assert_eq!(seeded(&t), 0, "the control must take the scan");

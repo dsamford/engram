@@ -1,0 +1,22 @@
+# The plant of an existence test struck from the WHERE of a path that is then walked from
+# another of its nodes (ledger L-2732): the rows the test refuses are answered.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2732-a-turned-path-is-not-asked-its-starts-existence-test"
+gate = "D3"
+what = "an existence test that could find a path's start is struck from the WHERE, and the path is walked from its other end"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                        ) if pattern.paths.first().is_some_and(|p| p.hops.is_empty()) => {
+'''
+new = '''
+                        ) if pattern.paths.first().is_some() => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_existence_test_is_asked_whichever_end_a_path_is_walked_from"
+fn = "a_test_on_a_paths_start_is_asked_of_every_start"
+expect = "the end by its key, columnar false"

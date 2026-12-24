@@ -25,14 +25,22 @@ on:
 permissions:
   contents: read
 
+# Every checkout below sets `persist-credentials: false`. Otherwise the job's
+# token is written into the clone's git configuration, where every later step
+# (a build script, a test, a tool just installed) can read it, and no job here
+# pushes with git. `cargo xtask pinned-actions` refuses a checkout without it.
+
 concurrency:
-  group: ci-${{ github.ref }}
+  # The event is part of the group, so that a push to main does not cancel
+  # the scheduled run, whose canaries job takes hours, and a schedule does
+  # not cancel a push's run.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-  # This workspace links 276 test binaries. With the dev profile's default
+  # This workspace links about 700 test binaries. With the dev profile's default
   # debug info that exhausted the runner — `ld terminated with signal 7 [Bus
   # error], core dumped` — and a linker that dies for want of memory reads
   # exactly like a compile failure. Line tables are enough for a backtrace.
@@ -57,9 +65,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # `review_fence_hammer`'s heavy arm is EXCLUDED here, and only here.
       #
       # It runs seven threads — four writers at 25k ops each, three readers —
@@ -80,9 +90,256 @@ jobs:
       #
       # Remove this skip if CI ever moves to a runner with more cores.
       - run: cargo test --workspace -- --skip four_writers_txn_batches_maintenance
+      # The tests that keep every CPU busy, ignored in the run above so they
+      # slow no other test, each run alone after it. `cargo xtask hygiene`
+      # fails a tree whose workflow drops this step.
+      - run: cargo xtask serial-tests
       # No `examples/` may rot: every runnable snippet the book promises is a
       # real example target, so this is what keeps the documentation honest.
       - run: cargo test --workspace --examples
+      # The library without its Bolt listener. Feature unification means the
+      # workspace run above only ever builds it WITH the listener, so the
+      # configuration an embedder with no network asks for is tested here or
+      # nowhere.
+      - run: cargo test -p engram --no-default-features
+      # A build given an identity tells it in HELLO; an authenticating session
+      # must not tell it before LOGON. A build with none has nothing to tell,
+      # so the rule against telling it (`bolt_logon`'s, in the session's
+      # hostile suite) could not fail above: these run again in one that has.
+      - name: A build's identity is told only where it may be
+        run: cargo test -p engram-bolt --test hostile --test a_build_identity_travels_in_hello_only_when_given
+        env:
+          ENGRAM_BUILD_ID: ci
+      # The official JavaScript driver, version 6, keeps its own bookmarks
+      # through a transaction bound to no graph, against a server over TLS
+      # whose certificate it verifies (ledger L-1561). The test says SKIP
+      # unless a driver is named, as it does in the workspace run above, so
+      # this step names one, and a SKIP fails it: a live test that passes by
+      # not running is the failure it is here to catch. The driver comes from
+      # the lock file beside the test's script, which pins it and every
+      # package it pulls in, each with its digest, so `npm ci` installs the
+      # same tree on every run and runs none of its install scripts. Its
+      # version moves by hand, in package.json and the lock file together
+      # (the book's building page lists it); `cargo xtask pinned-actions`
+      # refuses an `npm install` or `npx` in a workflow.
+      - name: A live driver keeps its bookmarks through a transaction bound to no graph
+        run: |
+          set -euo pipefail
+          driver="${RUNNER_TEMP}/neo4j-driver"
+          mkdir -p "$driver"
+          cp crates/engram-server/tests/live/package.json crates/engram-server/tests/live/package-lock.json "$driver/"
+          npm ci --prefix "$driver" --ignore-scripts --no-audit --no-fund
+          ENGRAM_TEST_NEO4J_DRIVER="$driver" cargo test -p engram-server \
+            --test a_live_driver_keeps_its_bookmarks_through_a_transaction_bound_to_no_graph -- --nocapture 2>&1 \
+            | tee live-driver.log
+          if grep -h 'SKIP' live-driver.log; then
+            echo "the live-driver test did not run"
+            exit 1
+          fi
+
+  # ── The live OpenBao files, against a throwaway OpenBao ─────────────────
+  #
+  # `engram-bao`'s `live_openbao`, the server's
+  # `custodian_paths_against_a_live_openbao`, and the live cases of the
+  # server's `openbao_end_to_end` and
+  # `a_shred_is_a_shred_under_either_custodian_over_the_wire` reach a real
+  # OpenBao only when one is named, so they ran only where someone named one
+  # by hand, and their assertions could go stale unseen, as the Zitadel
+  # harness's did twice (ledger L-1175; that harness now runs against an
+  # in-process stand-in in the job above). `bao server -dev` is one static
+  # binary, in memory, unsealed, its root token the run's own: not a
+  # deployment's OpenBao, whose live run this does not replace, since that
+  # run is what shows the real service still answers as this one does. It
+  # serves https (`-dev-tls`), under an authority it makes for the run, which
+  # every client here verifies it against, as a deployment's OpenBao is
+  # reached. A test that says SKIP fails this job: a live test that passes by
+  # not running is the failure it is here to catch.
+  #
+  # The root token stays off every command line, where any process on the
+  # runner could read it in `/proc/<pid>/cmdline` (ledger L-1599): the server
+  # takes it from `BAO_DEV_ROOT_TOKEN_ID` in its environment, with
+  # `-dev-no-store-token` so it writes no token file, and every client here
+  # reads it from its environment. `cargo xtask pinned-actions` refuses the
+  # forms of a token given as an argument it knows: `-dev-root-token-id`, a
+  # credential header, a `--token` flag, and `bao login` or `bao token
+  # lookup` given the token.
+  openbao:
+    name: the live OpenBao files against a throwaway OpenBao
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # One version, moved by hand: Dependabot does not see a download.
+      OPENBAO_VERSION: 2.7.1
+      OPENBAO_SHA256: 0e2f1ce10d124e03112b50dd2fbec6b78003783253bc3a91587938f39d1e2243
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Fetch OpenBao and check it against its published digest
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/openbao.tar.gz" \
+            "https://github.com/openbao/openbao/releases/download/v${OPENBAO_VERSION}/openbao_${OPENBAO_VERSION}_linux_amd64.tar.gz"
+          echo "${OPENBAO_SHA256}  ${RUNNER_TEMP}/openbao.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/openbao.tar.gz" -C "${RUNNER_TEMP}" bao
+      - name: The live OpenBao files run against bao server -dev over https, Transit enabled
+        run: |
+          set -euo pipefail
+          bao="${RUNNER_TEMP}/bao"
+          token="ci-$(openssl rand -hex 16)"
+          certs="${RUNNER_TEMP}/bao-tls"
+          mkdir -p "$certs"
+          BAO_DEV_ROOT_TOKEN_ID="$token" "$bao" server -dev -dev-tls -dev-tls-cert-dir="$certs" \
+            -dev-no-store-token -dev-listen-address=127.0.0.1:8200 > "${RUNNER_TEMP}/bao-server.log" 2>&1 &
+          export BAO_ADDR=https://127.0.0.1:8200 BAO_CACERT="$certs/vault-ca.pem" BAO_TOKEN="$token"
+          for _ in $(seq 1 50); do "$bao" status > /dev/null 2>&1 && break; sleep 0.2; done
+          "$bao" secrets enable transit
+          # A development server mounts KV version 2 at `secret`, where the
+          # key table's generation is checked.
+          export ENGRAM_TEST_BAO_ADDR="$BAO_ADDR" ENGRAM_TEST_BAO_TOKEN="$token" ENGRAM_TEST_BAO_CA="$BAO_CACERT" \
+            ENGRAM_TEST_BAO_KV=secret
+          cargo test -p engram-bao --test live_openbao -- --nocapture 2>&1 | tee live-bao.log
+          cargo test -p engram-server --test custodian_paths_against_a_live_openbao -- --nocapture 2>&1 \
+            | tee live-server.log
+          # The live cases beside the stand-in's, each named for a live OpenBao.
+          cargo test -p engram-server --test openbao_end_to_end \
+            --test a_shred_is_a_shred_under_either_custodian_over_the_wire -- --nocapture live_openbao 2>&1 \
+            | tee live-end-to-end.log
+          if grep -h 'SKIP' live-bao.log live-server.log live-end-to-end.log; then
+            echo "a live OpenBao test did not run"
+            exit 1
+          fi
+
+  # ── Windows: the checks the keystore makes there (gate G11) ──────────
+  #
+  # The jobs above run on Linux, so the keystore's Windows half — who an
+  # access control list lets read unlock material, the owner-only list its
+  # files are created with, and which volume a path is on (remediation plan
+  # M17) — would be compiled, linted and tested nowhere. Each of those tests
+  # is `cfg(windows)`, so a Linux run passes without them; this job is where
+  # they can fail. The UNC colocation test reaches the data's volume through
+  # the drive's administrative share, `\\localhost\C$`, which a hosted
+  # runner's administrator account can open.
+  windows:
+    name: keystore and secret files on Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: The keystore's Windows half is linted where it compiles
+        run: cargo clippy -p engram-keystore --all-targets -- -D warnings
+      - name: The keystore refuses readable or colocated unlock material and writes its files owner-only
+        # Unlock material on another filesystem from a data directory not
+        # made yet is taken: that control puts the directory on the runner's
+        # temporary directory, on another drive from TEMP's. A runner with one
+        # drive fails the test (it does not skip in CI), rather than passing
+        # it unrun.
+        env:
+          ENGRAM_TEST_OTHER_FILESYSTEM: ${{ runner.temp }}
+        run: cargo test -p engram-keystore
+      # `--lib` for the audit trail's beacons-beside-the-chain check, which
+      # compares volumes as the keystore does and is tested in the crate.
+      - name: The server's shares, bootstrap token and keys directory are owner-only, the profile follows the check, and beacons beside their chain are found by volume
+        # The production profile's positive control keeps its audit beacons
+        # on another filesystem from TEMP's: the runner's temporary directory,
+        # on the workspace's drive. A runner with one drive fails the test
+        # (it does not skip in CI), rather than passing it unrun.
+        env:
+          ENGRAM_TEST_OTHER_FILESYSTEM: ${{ runner.temp }}
+        run: >-
+          cargo test -p engram-server
+          --lib
+          --test no_secret_reaches_stderr
+          --test the_configuration_file
+          --test a_keystore_backup_is_verified_without_starting_a_server
+      - name: The key table's directory a server makes with every key in OpenBao is owner-only
+        run: cargo test -p engram-server --test openbao_end_to_end the_key_tables_directory
+      # The server's console handler (R4 audit-ops) and the memory governor's
+      # reader (ledger L-1462) are `cfg(windows)` too.
+      - name: The server's console handler and memory reader are linted where they compile
+        run: cargo clippy -p engram-server --lib -- -D warnings
+      - name: A console close, logoff or shutdown is held until the audit trail is beaconed
+        run: "cargo test -p engram-server --lib console::"
+      # `--lib` above ran the reader's own test; the production profile's
+      # boot, which refuses a ceiling it cannot enforce, ran with the
+      # configuration's tests.
+      - name: A ceiling the binary is given refuses a statement, and one it cannot read against is refused under production
+        run: cargo test -p engram-server --test the_memory_ceiling_queues_instead_of_killing
+      # `--lib` above put a child process in job objects with memory limits
+      # and read each limit back as the default ceiling (ledger L-1463).
+      - name: With no flag the ceiling is the job's limit or the physical memory, and the budgets and the checkpoint's drain follow it
+        run: cargo test -p engram-server --test the_default_memory_ceiling_is_the_hosts
+      # The CPUs the server sizes itself to (ledger L-1725), which the
+      # standard library counts here whatever confines the process: `--lib`
+      # above put a child process in job objects that cap its CPUs, and this
+      # starts one under `start /affinity`, on two CPUs and on one, as an
+      # operator would.
+      - name: A server confined to fewer CPUs sizes its workers, its query width, its hand-off spin and its maintenance pool to them
+        run: cargo test -p engram-server --test a_process_confined_to_fewer_cpus_sizes_itself_to_them
+      # The statement growth report reads the governor's figure through the
+      # reader the boot registers with it (ledger L-1548): on Linux both
+      # tests passed while the report read nothing here.
+      - name: The growth report reads the private commit as often as its setting says, and names a statement that grew it
+        run: >-
+          cargo test -p engram
+          --test the_resident_set_is_read_around_a_statement_only_when_asked
+          --test a_statement_that_grows_the_resident_set_still_names_itself
+
+  # ── macOS: the memory governor's reader (gate G11) ───────────────────
+  #
+  # The server reads the memory macOS holds against the process, its
+  # physical footprint, and the memory the machine has, `hw.memsize`, the
+  # ceiling's default, through `libc` (ledgers L-1462 and L-1463), in a file
+  # compiled only on macOS: nothing above compiles, lints or runs it, so
+  # this job is where it can fail. It runs the reader's own test, the memory
+  # ceiling's tests, the default ceiling's, the boot's weakened-default
+  # record of a ceiling, and the production profile's boot. A hosted macOS
+  # runner has one volume, and the production profile refuses audit beacons
+  # on the audit chain's filesystem, so a RAM disk is mounted for them.
+  macos:
+    name: memory governor on macOS
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: The server's macOS memory reader is linted where it compiles
+        run: cargo clippy -p engram-server --lib -- -D warnings
+      - name: The reader follows the process's memory, and costs a sliver of the governor's interval
+        run: "cargo test -p engram-server --lib process_memory:: -- --nocapture"
+      - name: A ceiling the binary is given refuses a statement, and one it cannot read against is refused under production
+        run: cargo test -p engram-server --test the_memory_ceiling_queues_instead_of_killing
+      - name: With no flag the ceiling is hw.memsize, and the budgets and the checkpoint's drain follow it
+        run: cargo test -p engram-server --test the_default_memory_ceiling_is_the_hosts
+      - name: The growth report reads the physical footprint as often as its setting says, and names a statement that grew it
+        run: >-
+          cargo test -p engram
+          --test the_resident_set_is_read_around_a_statement_only_when_asked
+          --test a_statement_that_grows_the_resident_set_still_names_itself
+      - name: An enforced ceiling is not on the boot's record of weakened defaults
+        run: >-
+          cargo test -p engram-server
+          --test every_weakened_default_printed_at_boot_is_in_the_configuration_record
+          a_memory_ceiling_this_process_cannot_enforce_is_on_the_configuration_record
+      - name: A filesystem apart from the temporary directory's, for the production profile's beacons
+        run: |
+          disk="$(hdiutil attach -nomount ram://262144 | awk '{print $1}')"
+          diskutil erasevolume HFS+ engram-beacons "$disk"
+          echo "ENGRAM_TEST_OTHER_FILESYSTEM=/Volumes/engram-beacons" >> "$GITHUB_ENV"
+      - name: The production profile boots, and refuses an unbounded server before its lock and its port
+        run: >-
+          cargo test -p engram-server
+          --test the_configuration_file
+          the_server_binary_refuses_an_unbounded_production_server_before_its_lock_and_its_port
 
   # ── The instrument's own smoke test ──────────────────────────────────
   #
@@ -100,9 +357,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: The harness and its lanes build
         run: cargo build -p engram-bench --bins
       - name: Every catalogue parses, and every family's digest is stable
@@ -141,23 +400,65 @@ jobs:
       - name: A battery runs end to end and the regression gate is live
         run: |
           set -euo pipefail
-          # --bin names targets across BOTH packages: without the server's
-          # own, `--bin harness` alone left engram-server unbuilt.
-          cargo build --release -p engram-server --bin engram-server -p engram-bench --bin harness
+          # Two invocations, never one: a cargo invocation builds each crate
+          # once, with every feature any crate it builds enables, and the
+          # bench builds engram-bolt with its measurement switch, so a server
+          # built beside it held the switch. The server is built alone, as the
+          # release builds it, and the hygiene gate refuses the two together.
+          # The harness's build builds engram-server's library, not its
+          # binary, so it leaves the server's binary as it was.
+          cargo build --release -p engram-server --bin engram-server
+          cargo build --release -p engram-bench --bin harness
           STORE="$(mktemp -d)"
+          # Authentication off BY THE CONFIGURATION FILE'S CHOICE, as
+          # measurements/pod/bench-lib.sh does for the pod. A server with no
+          # configuration authenticates every client and, with no account
+          # configured, refuses every LOGON -- the harness's first connection
+          # failed "LOGON was refused". Bound to loopback, so authentication
+          # off needs no `allow_off_loopback`. The file gets a directory of its
+          # own because the default audit beacons are written beside it.
+          #
+          # Over TLS, as production serves and as every test reaches its
+          # server: a throwaway authority and a certificate it issued for
+          # localhost and 127.0.0.1, minted here so no key is checked in. The
+          # harness trusts that authority alone (`--tls`) and verifies the
+          # server's chain and name on every connection.
+          CONF="$(mktemp -d)/engram-smoke.toml"
+          PKI="$(mktemp -d)"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+            -subj "/CN=engram CI smoke authority" -keyout "$PKI/ca.key" -out "$PKI/ca.pem"
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -subj "/CN=localhost" -keyout "$PKI/server.key" -out "$PKI/server.csr"
+          printf 'subjectAltName = DNS:localhost, IP:127.0.0.1\nextendedKeyUsage = serverAuth\nbasicConstraints = critical, CA:FALSE\n' \
+            > "$PKI/server.ext"
+          openssl x509 -req -in "$PKI/server.csr" -CA "$PKI/ca.pem" -CAkey "$PKI/ca.key" -CAcreateserial \
+            -days 1 -extfile "$PKI/server.ext" -out "$PKI/server.pem"
+          printf "[auth]\nmode = \"off\"\n\n[tls]\ncertificate = 'file:%s'\nprivate_key = 'file:%s'\n" \
+            "$PKI/server.pem" "$PKI/server.key" > "$CONF"
           # The fairness stamp must match the ENGINE, not the machine: the
           # harness refuses a run whose stamp contradicts the served width.
           ENGRAM_QUERY_PARALLELISM=1 ./target/release/engram-server 127.0.0.1:7899 \
+            --config "$CONF" \
             --paged-dir "$STORE" --paged-cache-mb 256 --workers 2 \
             --read-timeout-secs 0 > server.log 2>&1 &
-          for _ in $(seq 1 180); do grep -q 'warmed in' server.log && break; sleep 1; done
+          # `listening on` is the readiness line: the boot's last, said once
+          # its listener accepts. Its warm-up and its weakened defaults are
+          # said before it, so they are looked for only once it has come.
+          for _ in $(seq 1 180); do grep -q 'listening on' server.log && break; sleep 1; done
+          grep -q 'listening on' server.log || { echo "the server never said it was listening"; cat server.log; exit 1; }
+          grep -q 'listening on bolt+s://' server.log \
+            || { echo "the server is not serving TLS"; cat server.log; exit 1; }
           grep -q 'warmed in' server.log || { echo "server never warmed"; cat server.log; exit 1; }
+          # The weakening is REPORTED at boot, which is the point of turning it
+          # off in a file rather than by a flag.
+          grep -q 'WEAKENED DEFAULT: auth.mode = off' server.log \
+            || { echo "authentication off was not reported as weakened"; cat server.log; exit 1; }
           # Describe THIS runner rather than borrowing a rig name it has not
           # earned -- a wrong stamp compares, an absent one does not.
           RIG="ci-runner:gh-hosted:$(nproc):none:$(free -m | awk '/^Mem:/{print $2}')"
           ./target/release/harness stress 127.0.0.1:7899 balanced 2 5 \
             --writes single --rig "$RIG" --thread-cap 1 --cache-mb 256 \
-            --keys 500 --json run.json
+            --keys 500 --tls "$PKI/ca.pem" --json run.json
           # The gate must PASS against itself...
           ./target/release/harness report run.json --baseline run.json
           # ...and must FAIL on an injected regression. A gate nobody has seen
@@ -179,9 +480,11 @@ jobs:
     name: xtask gates
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # `c-deps` reads EXTRACTED package sources, and the registry cache is
       # populated as a side effect of building — so its reach becomes a
       # property of the host. A `cargo check` here got 18 of 39: every
@@ -191,11 +494,12 @@ jobs:
       # doc argues for.
       #
       # `cargo vendor` extracts the FULL lock file for every target without
-      # building anything, so the gate sees 39 of 39 on any host.
+      # building anything, so the gate sees every locked package on any host.
       - name: Vendor every locked package for the c-deps gate
         run: cargo vendor --versioned-dirs --quiet "${RUNNER_TEMP}/vendor"
-      # d3, c-deps, msrv, determinism, hygiene, docs. `scrub` is deliberately
-      # not in `all` — it is the release lane's gate, below.
+      # d3, c-deps, msrv, determinism, hygiene, docs, pinned-actions,
+      # fuzz-matrix, unsafe-fence, capi-abi, canary-registry. `scrub` is
+      # deliberately not in `all` — it is the release lane's gate, below.
       - run: cargo xtask all
         env:
           ENGRAM_CDEPS_SRC_DIRS: ${{ runner.temp }}/vendor
@@ -204,9 +508,11 @@ jobs:
     name: publishable tree
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # This job belongs to the SOURCE repository's release lane. The published
       # snapshot IS the output of `public-tree`, and it deliberately does not
       # carry the scrub gate's rules — so it cannot re-derive itself, and a job
@@ -269,9 +575,11 @@ jobs:
     name: clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # disallowed_methods/disallowed_types are denied in the workspace lints:
       # this is the first line on determinism, and `xtask determinism` is the
       # enforcement it cannot replace.
@@ -293,7 +601,9 @@ jobs:
     name: builds on the declared MSRV
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # `cargo xtask msrv` checks every member DECLARES the same rust-version.
       # This checks the declaration is TRUE, which is the half a declaration
       # cannot do for itself.
@@ -304,23 +614,304 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "MSRV is $v"
       - run: rustup toolchain install ${{ steps.msrv.outputs.version }} --profile minimal
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo +${{ steps.msrv.outputs.version }} build --workspace
 
   deny:
     name: supply chain
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
 
   tck:
     name: openCypher conformance
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # The ratchet lives in the test itself (MIN_PASS / MAX_FAIL), so this
       # job going green IS the claim in the README.
       - run: cargo test --release -p engram-tck --test baseline -- --nocapture
+
+  # Every fuzz target is BUILT on every push, though it is searched only on
+  # the schedule below: two targets once stopped compiling, and the scheduled
+  # search, which nobody waits on, was the only thing that could have said
+  # so. `cargo xtask fuzz-matrix` holds this job to building every target and
+  # the matrix below to listing every one.
+  fuzz-build:
+    name: every fuzz target builds
+    runs-on: ubuntu-latest
+    env:
+      # Not `-D warnings`. Nightly warns of what the pinned toolchain does not
+      # (a deprecation stable has yet to make), and denied, a workspace
+      # crate's warning would fail this build for a reason that has nothing to
+      # do with the targets. The workspace's warnings are gated on the pinned
+      # toolchain, by the clippy job.
+      RUSTFLAGS: ""
+      # Built with an identity, so that `bolt_logon`'s rule that HELLO never
+      # tells one before LOGON has one to catch (fuzz/.cargo/config.toml).
+      ENGRAM_BUILD_ID: fuzz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: fuzz
+      # One version, here and in the scheduled search below, moved by hand
+      # with the tools table in docs/book/src/development/building.md:
+      # Dependabot does not see a `cargo install`.
+      - run: cargo +nightly install cargo-fuzz --locked --version 0.13.2
+      # `cargo fuzz build` has no `--locked`: given a stale lock file it
+      # resolves afresh, against no `cargo deny`, and builds what it found.
+      - name: The fuzz lane's lock file is current
+        working-directory: fuzz
+        run: cargo +nightly metadata --locked --format-version 1 > /dev/null
+      - name: Build every fuzz target
+        working-directory: fuzz
+        run: cargo +nightly fuzz build
+
+  # Coverage-guided fuzzing of every target (security milestone §10): the
+  # pre-authentication surface, the on-disk decoders, the Cypher parser, the
+  # configuration file and the bookmark opener. Scheduled and on demand only:
+  # a fuzz run is a search, not a check, and a search on every push would
+  # either be too short to find anything or too long to wait for. `fuzz/` is
+  # its own workspace -- libFuzzer is C++ -- so nothing here touches the
+  # purity or licence gates. A crash fails the job and uploads its input; the
+  # fix lands with the input as a case in the matching `hostile.rs`.
+  fuzz:
+    name: fuzz every target
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Not `-D warnings`, and with an identity, for the reasons the
+      # fuzz-build job gives.
+      RUSTFLAGS: ""
+      ENGRAM_BUILD_ID: fuzz
+      # The file-backed targets (the log's replay, the key table, segments,
+      # sidecars) write each input to the temporary directory, and on a disk
+      # every open's fsyncs bound them: wal_replay ran 39 inputs a second and
+      # key_table_decode 631, against 506 and 8,679 on tmpfs, with more
+      # coverage in the same minute (ledger L-861). The fsyncs are the code
+      # under test, so they stay; the disk under them is tmpfs.
+      TMPDIR: /dev/shm
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - bolt_handshake
+          - bolt_messages
+          - bolt_logon
+          - packstream_decode
+          - cypher_parse
+          - range_index_decode
+          - envelope_open
+          - keystore_decode
+          - config_parse
+          - audit_record_decode
+          - catalogue_row_decode
+          - column_value_open
+          - oidc_claims
+          - derived_sidecar_decode
+          - wal_replay
+          - segment_decode
+          - paged_decode
+          - record_decode
+          - log_header_decode
+          - sealed_sidecar_open
+          - key_table_decode
+          - key_row_decode
+          - key_codecs
+          - bookmark_open
+          - blob_decode
+          - beacon_decode
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: fuzz
+      - run: cargo +nightly install cargo-fuzz --locked --version 0.13.2
+      - name: Fuzz ${{ matrix.target }} for ten minutes
+        working-directory: fuzz
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+
+  # The isolation matrix in full (remediation plan V1): every cell of
+  # {plain, sealed} x {serial, six wide}, two realms and two namespaces of one
+  # realm, every LSQB and SNB Interactive statement on larger networks and the
+  # hand-written battery, in two columns. The Bolt column runs a whole server
+  # in each cell: TLS, local accounts bound to their graphs by their grants,
+  # the audit trail, its own maintenance and a restart, and searches its data,
+  # audit, keystore and beacon directories for what the tenants wrote after
+  # its last stop. The default run carries each column's reduced matrix
+  # (`the_isolation_matrix_reduced`); these are ignored there, so the
+  # schedule runs each by name.
+  isolation-matrix:
+    name: the isolation matrix in full
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # libtest exits 0 having run nothing when no test has the name, so a
+      # renamed or moved test would leave this job green: it must run one.
+      - name: Every cell of the graph layer's matrix answers as each tenant does alone
+        run: |
+          set -euo pipefail
+          cargo test -p engram-graph \
+            --test two_tenants_on_one_store_answer_exactly_as_each_does_alone \
+            -- --ignored --exact the_isolation_matrix_in_full 2>&1 | tee matrix.log
+          grep -q 'test result: ok. 1 passed' matrix.log \
+            || { echo "the full isolation matrix did not run"; exit 1; }
+      - name: Every cell of the matrix's Bolt column answers as each tenant does alone
+        run: |
+          set -euo pipefail
+          cargo test -p engram-server \
+            --test two_tenants_over_bolt_answer_exactly_as_each_does_alone \
+            -- --ignored --exact the_isolation_matrix_in_full 2>&1 | tee bolt-matrix.log
+          grep -q 'test result: ok. 1 passed' bolt-matrix.log \
+            || { echo "the full isolation matrix's Bolt column did not run"; exit 1; }
+
+  # Gate G4 on two CPUs (ledger L-1377). The build-and-test job runs the
+  # availability gate on every CPU the runner has. Here it runs pinned to
+  # two, as a two-CPU host serves: its first test's server takes a worker for
+  # each CPU, and at least four, so four workers share two CPUs; its second
+  # serves two workers, fewer than its four realms, which take turns. Both
+  # must keep the quiet tenant inside its bounds there. `taskset` pins the
+  # tests and every server they start, and the standard library's count of
+  # CPUs reads that affinity.
+  two-cpus:
+    name: no tenant stalls another on two CPUs
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Build the availability gate's tests
+        run: cargo test -p engram-server --test no_tenant_can_stall_or_lock_out_another --no-run
+      # libtest exits 0 having run nothing when no test has the name, so the
+      # step must see both tests pass.
+      - name: No tenant stalls or locks out another on two CPUs
+        run: |
+          set -euo pipefail
+          taskset -c 0,1 cargo test -p engram-server \
+            --test no_tenant_can_stall_or_lock_out_another 2>&1 | tee two-cpus.log
+          grep -q 'test result: ok. 2 passed' two-cpus.log \
+            || { echo "the availability gate's two tests did not both run"; exit 1; }
+
+  # Executed canaries (gate G10). Each entry in `xtask/canaries` is a change
+  # to the code that must make the test it names fail: `cargo xtask canaries`
+  # copies the tree, makes each change in the copy with its own target
+  # directory, runs the test, requires it to fail and reverts. A canary whose
+  # test still passes fails this job, because that test no longer checks what
+  # its gate claims. Scheduled and on demand only: every canary rebuilds what
+  # its change touches, and the whole registry takes longer than one hosted
+  # job may run, so it runs as shards, one job each (`--shard K/N`: whole
+  # registry files dealt into N parts of about as many entries, which between
+  # them run every entry once).
+  canaries:
+    name: every gate's canary makes its test fail (shard ${{ matrix.shard }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # A shard is held to no gate's coverage. The registry is checked whole
+      # here, in every shard's job: each entry well formed and its site in
+      # its file once, and every gate G1-G12 with an entry of its own.
+      - name: The registry is whole, and every gate G1-G12 has a canary
+        run: cargo xtask canaries --check
+      # The runner's budget ends the run, with its verdict, before the step's
+      # limit, and the step's limit comes before the job's: a run that hangs
+      # fails this step with the hung canary named, instead of the job being
+      # cancelled before anything is said or uploaded. These limits, the
+      # Windows job's below and the runner's hour a test, are estimates that
+      # no hosted run has measured (ledger L-739, L-719): the runner prints
+      # each test's time, build included, and the run's, which size them.
+      # `--include-ignored` runs the entries whose test is #[ignore]d, the
+      # timings a run on a development machine names and leaves out.
+      - name: Every canary in the shard makes its test fail
+        timeout-minutes: 320
+        run: cargo xtask canaries --shard "${{ matrix.shard }}" --include-ignored --budget 18000 --scratch "${RUNNER_TEMP}/canaries"
+      # Each test's whole output, under its canary's name: the job log holds
+      # only the decisive lines.
+      - if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: canary-logs-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/canaries/logs
+      # Each test's time, its build included, kept whether the shard passed
+      # or not: what sizes the budgets above (ledger L-739).
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: canary-times-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/canaries/logs/times.tsv
+
+  # The entries whose change only builds on Windows (`platform = "windows"`:
+  # the key store's access checks, its renames and its volumes, gate G11) are
+  # named and skipped on Linux, so this job runs G11's entries on a Windows
+  # runner, where those changes are compiled and their tests built.
+  canaries-windows:
+    name: G11's canaries make their tests fail on Windows
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Every G11 canary makes its test fail on Windows
+        timeout-minutes: 220
+        shell: bash
+        # g11-every-windows-volume-is-the-datas is judged by a test that needs
+        # a filesystem apart from TEMP's: the runner's temporary directory, on
+        # another drive. With one drive that test fails without a change (it
+        # does not skip in CI), so the run fails with the entry not judged,
+        # rather than skipping the test and counting the entry survived.
+        env:
+          ENGRAM_TEST_OTHER_FILESYSTEM: ${{ runner.temp }}
+        run: cargo xtask canaries --gate G11 --budget 12600 --scratch "${RUNNER_TEMP}/canaries"
+      - if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: canary-logs-windows
+          path: ${{ runner.temp }}/canaries/logs
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: canary-times-windows
+          path: ${{ runner.temp }}/canaries/logs/times.tsv

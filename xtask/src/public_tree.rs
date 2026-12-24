@@ -3,18 +3,18 @@
 //!
 //! # Why a copy-allowlist and not a scrub-in-place
 //!
-//! An allowlist fails CLOSED and a `.gitignore` fails OPEN. Excluding
-//! `measurements/corpus.jsonl` by name protects against that one file; listing
-//! what may be copied protects against every file nobody thought about — which
-//! is the set that matters, because the private data in this tree arrived
-//! incidentally (a benchmark artifact, a census, a report) rather than by
-//! anyone deciding to put it there.
+//! An allowlist fails CLOSED and a `.gitignore` fails OPEN. Excluding a file
+//! by name protects against that one file; listing what may be copied protects
+//! against every file nobody thought about — which is the set that matters,
+//! because private data reaches a tree like this one incidentally (a benchmark
+//! artifact, a census, a report) rather than by anyone deciding to put it
+//! there.
 //!
-//! The tree holds, today, a 1.2 MB corpus of every Cypher statement in a
-//! private product with file paths and line numbers, a document publishing that
-//! product's authorization model including a privilege-escalation bypass, and
-//! internal deployment notes. None of that is subtle to remove once named. The
-//! risk is the file nobody names.
+//! What arrives that way is a corpus of an application's statements, a
+//! document of its authorization model, deployment notes. None of that is
+//! subtle to remove once named. The risk is the file nobody names, and the
+//! application's schema names spread through tests, which the foreign-names
+//! rule (`foreign_names.rs`) reads this tree's output for.
 //!
 //! (That sentence was itself rewritten because an earlier wording tripped this
 //! gate's own scrub — a rule fired on a phrase describing what the rule
@@ -97,6 +97,42 @@ const ALLOW: &[Allow] = &[
         dir: "xtask",
         exts: &["rs", "toml"],
     },
+    // The file-writer register the hygiene gate reads: without it the
+    // published tree's own `cargo xtask hygiene` fails on every writer.
+    Allow::File("xtask/file-writers.txt"),
+    // The docs-to-surface register the docs gate reads: without it the
+    // published tree's own `cargo xtask docs` holds no capability to a test.
+    Allow::File("xtask/surfaces.txt"),
+    // The tests that reach a server in the clear on purpose, which the
+    // hygiene gate reads: without it the published tree's own `cargo xtask
+    // hygiene` finds each of them unlisted.
+    Allow::File("xtask/plaintext-tests.txt"),
+    // The two lists the d3 gate reads: without them the published tree's own
+    // `cargo xtask d3` fails, and so `cargo xtask all`, which the release runs.
+    Allow::File("xtask/sometimes-owed.txt"),
+    Allow::File("xtask/counters-owed.txt"),
+    // The fuzzing lane: targets, manifest and lockfile. Its own workspace, so
+    // shipping it changes no gate of this one; the scheduled CI job needs it.
+    Allow::Tree {
+        dir: "fuzz",
+        exts: &["rs", "toml"],
+    },
+    Allow::File("fuzz/Cargo.lock"),
+    Allow::File("fuzz/.gitignore"),
+    // The targets' seeds, written from real encodings: the rest of a corpus
+    // is what a local run found, and is left behind.
+    Allow::Tree {
+        dir: "fuzz/corpus",
+        exts: &["seed"],
+    },
+    // The logs a store wrote under an older revision, kept as written: the
+    // store's own tests open them, so without them its suite fails on a tree
+    // that is otherwise whole. The `crates` rule above takes only `.rs` and
+    // `.toml`.
+    Allow::Tree {
+        dir: "crates/engram-store/tests/fixtures",
+        exts: &["seed"],
+    },
     // The vendored openCypher TCK: feature files, plus its own licence text.
     Allow::Tree {
         dir: "crates/engram-tck/features",
@@ -113,6 +149,34 @@ const ALLOW: &[Allow] = &[
     Allow::Tree {
         dir: "crates/engram-bench/tests/golden",
         exts: &["txt"],
+    },
+    // The C ABI's files that are not Rust. The `crates` rule above takes only
+    // `.rs` and `.toml`, and each of these is read by a gate or a test of the
+    // published tree: `cargo xtask capi-abi` compares the header and the two
+    // snapshots with what the source generates, and three tests compile the C
+    // programs and run the Python one. Without them the crate's own gate
+    // fails on a tree that is otherwise whole. One rule per directory, each
+    // with the one extension it holds, so that a build product dropped beside
+    // a `.c` file is not published by a rule written for the source.
+    Allow::Tree {
+        dir: "crates/engram-capi/include",
+        exts: &["h"],
+    },
+    Allow::Tree {
+        dir: "crates/engram-capi/abi",
+        exts: &["txt"],
+    },
+    Allow::Tree {
+        dir: "crates/engram-capi/tests/c",
+        exts: &["c"],
+    },
+    Allow::Tree {
+        dir: "crates/engram-capi/tests/py",
+        exts: &["py"],
+    },
+    Allow::Tree {
+        dir: "crates/engram-capi/examples/c",
+        exts: &["c"],
     },
     // The checked-in regression baselines: Engram's own recorded documents,
     // their parameter files, and the README that says how they were taken.
@@ -186,8 +250,12 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     for p in names {
         if p.is_dir() {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            // Build output and VCS metadata are never source.
-            if name == "target" || name == ".git" || name == "node_modules" {
+            // Build output and VCS metadata are never source. The rendered
+            // book is the book's build output (`mdbook build`; git ignores
+            // it): a working copy that holds one — a Lore checkout does —
+            // would otherwise publish its search index, which carries the
+            // text of pages the book has since removed.
+            if name == "target" || name == ".git" || name == "node_modules" || p.ends_with("docs/book/book") {
                 continue;
             }
             walk(&p, out);
@@ -429,9 +497,62 @@ pub fn run(root: &Path, dest: &Path) -> TreeReport {
         ));
     }
 
+    // The OUTPUT read for the foreign schema names too (ledger L-2405), from
+    // the source tree's list, which the output does not carry. No list, no
+    // publication: a scan against nothing passes everything.
+    let foreign_clean = match fs::read_to_string(root.join(crate::foreign_names::LIST_FILE))
+        .map_err(|e| e.to_string())
+        .and_then(|t| crate::foreign_names::parse_list(&t))
+    {
+        Ok(list) => {
+            let (_, found) = crate::foreign_names::scan(dest, &list);
+            let clean = found.is_empty();
+            findings.extend(
+                found
+                    .into_iter()
+                    .map(|f| format!("{f} — in the publishable tree")),
+            );
+            clean
+        }
+        Err(e) => {
+            findings.push(format!(
+                "{}: {e} — the publishable tree cannot be read for foreign names",
+                crate::foreign_names::LIST_FILE
+            ));
+            false
+        }
+    };
+
     TreeReport {
-        passed: report.passed && missing_legal.is_empty(),
+        passed: report.passed && missing_legal.is_empty() && foreign_clean,
         scanned,
         findings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The book's sources are selected and its rendered output is not.
+    #[test]
+    fn the_rendered_book_is_never_selected() {
+        let root = std::env::temp_dir().join(format!("engram-public-tree-book-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for f in [
+            "docs/book/book.toml",
+            "docs/book/src/SUMMARY.md",
+            "docs/book/book/searchindex-1.js",
+            "docs/book/book/css/general.css",
+        ] {
+            let path = root.join(f);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(&path, b"x").expect("write");
+        }
+        let mut out = Vec::new();
+        walk(&root.join("docs/book"), &mut out);
+        let got: Vec<String> = out.iter().map(|p| rel(&root, p)).collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(got, vec!["docs/book/book.toml", "docs/book/src/SUMMARY.md"]);
     }
 }

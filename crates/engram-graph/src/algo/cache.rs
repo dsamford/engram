@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 
 use engram_observe::counted;
 
-use super::modes::AlgoResult;
+use super::modes::{AlgoResult, ComputedFrom};
 
 /// How many bytes of cached results to keep.
 pub const CACHE_BYTES: usize = 512 * 1024 * 1024;
@@ -47,6 +47,11 @@ pub struct Cached {
 pub struct ResultCache {
     entries: BTreeMap<String, Cached>,
     bytes: usize,
+    /// The newest statement generation begun when the results computed from
+    /// each property were last dropped ([`ResultCache::drop_computed_from`]).
+    forgotten: BTreeMap<String, u64>,
+    /// The same, when every result was ([`ResultCache::forget_all`]).
+    forgotten_all: u64,
 }
 
 impl ResultCache {
@@ -118,6 +123,64 @@ impl ResultCache {
             }
             None => false,
         }
+    }
+
+    /// Remove every result that may have been computed from property `name`'s
+    /// values: weighted by it, or built from rows by a statement that could
+    /// read it. It has just been encrypted, and such a result is computed
+    /// from its plaintext. Returns how many went.
+    ///
+    /// `begun` is the newest statement generation begun now
+    /// (`interp::statement_seq_now`): a statement already running read the
+    /// property before it was encrypted, and its result is kept out when it
+    /// comes to be published ([`ResultCache::forgotten_since`]).
+    pub fn drop_computed_from(&mut self, name: &str, begun: u64) -> usize {
+        self.forgotten.insert(name.to_string(), begun);
+        let before = self.entries.len();
+        let mut freed = 0;
+        self.entries.retain(|_, c| {
+            let from = match &c.result.computed_from {
+                ComputedFrom::Properties(ps) => ps.iter().any(|p| p == name),
+                ComputedFrom::RowsReadingAllBut(unread) => !unread.contains(name),
+            };
+            if from {
+                freed += c.bytes;
+            }
+            !from
+        });
+        self.bytes -= freed;
+        before - self.entries.len()
+    }
+
+    /// Remove every result: the graph's realm was shredded, and its
+    /// plaintext must not stay in memory. `begun` as for
+    /// [`ResultCache::drop_computed_from`]: a statement already running is
+    /// not published after it.
+    pub fn forget_all(&mut self, begun: u64) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.forgotten_all = begun;
+    }
+
+    /// Whether a result computed `from`, by the statement of generation
+    /// `statement` (`interp::statement_gen`), may hold the plaintext of a
+    /// property whose results were dropped since that statement began — read
+    /// before the drop, and published after it, it would outlive the drop
+    /// that was to take it (the review of the follow-up L-1329). It is then
+    /// not published. A statement's generation is taken as it begins, before
+    /// it reads anything, and a drop notes the newest one begun, so a
+    /// statement that began before the drop is at or below it. A result
+    /// built from rows does not name what its statement read, so any drop
+    /// since the statement began keeps it out; generation 0, a call outside
+    /// any statement, began before every drop.
+    #[must_use]
+    pub fn forgotten_since(&self, from: &ComputedFrom, statement: u64) -> bool {
+        let since = |begun: u64| begun > 0 && begun >= statement;
+        since(self.forgotten_all)
+            || match from {
+                ComputedFrom::Properties(ps) => ps.iter().any(|p| self.forgotten.get(p).is_some_and(|b| since(*b))),
+                ComputedFrom::RowsReadingAllBut(_) => self.forgotten.values().any(|b| since(*b)),
+            }
     }
 
     /// Every cached result, in key order.

@@ -80,7 +80,7 @@ fn graph() -> Graph {
     for i in 0..2000i64 {
         let mut m = BTreeMap::new();
         m.insert(
-            "storyId".to_string(),
+            "chestnutBark".to_string(),
             Value::Str(format!("{i:08x}-b156-45c3-bcb7-13fa88498f21")),
         );
         m.insert(
@@ -100,7 +100,7 @@ fn graph() -> Graph {
             }),
         );
         m.insert(
-            "lastUpdatedAt".to_string(),
+            "acornHue".to_string(),
             Value::Str(format!("2026-08-{:02}T00:00:00Z", 1 + i % 28)),
         );
         m.insert("title".to_string(), Value::Str(format!("Story {i}")));
@@ -108,7 +108,7 @@ fn graph() -> Graph {
             "summary".to_string(),
             Value::Str("a summary of the story ".repeat(8)),
         );
-        g.create_node(&["NewsStory".into()], &m).expect("story");
+        g.create_node(&["Brook".into()], &m).expect("story");
     }
     g
 }
@@ -153,8 +153,8 @@ fn time_a_list_param_of_three_thousand_ids() {
                 .collect::<Vec<_>>().into(),
         )
     };
-    let pick = "MATCH (s:NewsStory) WHERE s.topic = $topic AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff AND NOT s.storyId IN $existingIds RETURN s.storyId AS storyId, s.title AS title, s.summary AS summary LIMIT 5";
-    let base = "MATCH (s:NewsStory) WHERE s.topic = $topic AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff RETURN s.storyId AS storyId, s.title AS title, s.summary AS summary LIMIT 5";
+    let pick = "MATCH (s:Brook) WHERE s.topic = $topic AND s.status <> 'stale' AND s.acornHue > $cutoff AND NOT s.chestnutBark IN $existingIds RETURN s.chestnutBark AS chestnutBark, s.title AS title, s.summary AS summary LIMIT 5";
+    let base = "MATCH (s:Brook) WHERE s.topic = $topic AND s.status <> 'stale' AND s.acornHue > $cutoff RETURN s.chestnutBark AS chestnutBark, s.title AS title, s.summary AS summary LIMIT 5";
     for n in [10usize, 200, 1000, 3000] {
         let mut p = BTreeMap::new();
         p.insert("topic".to_string(), Value::Str("crime".into()));

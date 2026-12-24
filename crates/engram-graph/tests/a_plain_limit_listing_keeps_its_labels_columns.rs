@@ -3,7 +3,7 @@
 //! kept walks the label WHOLE once — in id order, stopping at the limit —
 //! so its columns are kept and every later listing reads the cache.
 //!
-//! The production `MATCH (a:NewsArticle) RETURN a.articleId AS id, a.title
+//! The production `MATCH (a:Basin) RETURN a.cedarWhorl AS id, a.title
 //! AS title LIMIT 5000` gathered 5,000 fat records on every execution (54
 //! ms on the mirror, Neo4j 18.5): fix 52's cut walk reads only the first
 //! `cap` members, and the walk keeps whole-label columns alone.
@@ -54,13 +54,13 @@ fn corpus(tag: &str) -> (Graph, std::path::PathBuf) {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     for i in 0..N {
         let mut m = BTreeMap::new();
-        m.insert("articleId".to_string(), Value::Str(article_id(i)));
+        m.insert("cedarWhorl".to_string(), Value::Str(article_id(i)));
         m.insert("title".to_string(), Value::Str(format!("Article {i}")));
         m.insert(
             "content".to_string(),
             Value::Str("a paragraph of text ".repeat(10)),
         );
-        g.create_node(&["NewsArticle".into()], &m).expect("article");
+        g.create_node(&["Basin".into()], &m).expect("article");
         for f in 0..6 {
             let mut m = BTreeMap::new();
             m.insert("k".to_string(), Value::Int(i * 6 + f));
@@ -88,7 +88,7 @@ fn expected(limit: i64) -> Vec<Vec<Value>> {
         .collect()
 }
 
-const STMT: &str = "MATCH (a:NewsArticle) RETURN a.articleId AS id, a.title AS title LIMIT 5000";
+const STMT: &str = "MATCH (a:Basin) RETURN a.cedarWhorl AS id, a.title AS title LIMIT 5000";
 
 /// Cold, the walk is widened to the whole label and keeps its columns;
 /// warm, the listing reads the cache and gathers no record — both answer
@@ -108,7 +108,7 @@ fn a_the_first_listing_keeps_the_columns_and_the_next_reads_them() {
     // A smaller limit reads the same cache.
     let (got, c) = traced(
         &g,
-        "MATCH (a:NewsArticle) RETURN a.articleId AS id, a.title AS title LIMIT 500",
+        "MATCH (a:Basin) RETURN a.cedarWhorl AS id, a.title AS title LIMIT 500",
     );
     assert_eq!(got, expected(500));
     assert_eq!(count_of(&c, GETS), 0, "{c:?}");

@@ -1,180 +1,209 @@
 # Request lifecycle
 
-One connection, one statement, from socket to socket. This is the path
-[the overview](./overview.md) sketches, with the details that matter.
+This page follows one connection and one statement from socket to socket: how the database starts, which thread does
+what, when a reply is released, and how a stop ends it all. For what happens inside a statement, read
+[The query path](./query-path.md).
 
-## Startup, first
+## In short
 
-```mermaid
-flowchart TD
-    A["main()"] --> B["DirLock::acquire — BEFORE the bind"]
-    B --> C["TcpListener::bind"]
-    C --> D["open the store<br/>(WAL / paged / memory)"]
-    D --> E["build the GraphResolver closure"]
-    E --> F["store.seal() — drain a loaded tail"]
-    F --> G["spill + report (paged only)"]
-    G --> H["spawn maintenance threads<br/>(refresh, then storage)"]
-    H --> I["spawn counters thread"]
-    I --> J["warm: upgrade markers,<br/>adopt sidecar, build derived"]
-    J --> K["spawn N worker threads"]
-    K --> L["accept loop, on this thread"]
-```
-
-Two orderings are load-bearing:
-
-**The lock is taken before the bind**, not merely before serving. A second
-server that binds and *then* refuses has, for that moment, taken the port from
-the one that legitimately holds the data — which during a restart race is
-exactly when it happens, and turns a clean refusal into an outage.
-
-**The tail is sealed at startup**, because every read of a non-empty tail takes
-the latch writers hold. A recovered server that skipped this served its whole
-history from behind the write lock.
-
-**Warming happens before the listener accepts**, so the first query does not pay
-for the corpus.
-
-## A statement
+A reader thread takes bytes from the socket. An idle worker takes everything the connection has queued, runs it, and
+holds the replies. A flusher makes the writes durable with one `fsync` for many connections, then hands each reply to
+the connection's writer thread.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as client
-    participant R as reader thread
-    participant W as engine worker
+    participant C as Client
+    participant R as Reader
+    participant W as Worker
     participant B as BoltServer
-    participant I as interpreter
-    participant S as store
-    participant Wr as writer thread
-
+    participant S as Store
+    participant F as Flusher
+    participant Wr as Writer
     C->>R: bytes
-    R->>R: inflight.fetch_add(len)<br/>park if over 8 MiB
-    R->>W: ToEngine::Bytes{id, data}
-    Note over W: recv() then drain try_recv()<br/>— ONE batch
-    W->>W: inflight.fetch_sub(len) — release credit
-    W->>W: graph.set_wall_ms(now)
-    W->>B: catch_unwind(feed(&data))
-    B->>B: chunk assembly, PackStream decode
-    B->>I: parse_any → run_stmt
-    I->>S: reads / writes
-    S-->>I: rows
-    I-->>B: QueryResult
-    B-->>W: reply bytes
-    Note over W: HELD, not sent
-    W->>S: sync_pending() — ONE fsync for the batch
-    W->>W: seal / compact / refresh asks
-    W->>Wr: release the held replies
+    R->>W: queued on the connection
+    W->>B: feed(bytes)
+    B->>S: run the statement
+    S-->>B: rows
+    B-->>W: reply bytes, held
+    W->>F: replies of this turn
+    F->>S: one fsync for every waiting turn
+    F->>Wr: release the replies
     Wr->>C: bytes
 ```
 
-### Backpressure (step 2)
+## A statement, step by step
 
-A connection may have **8 MiB** of unacknowledged bytes queued to the engine.
-Past that the reader **parks**, one millisecond at a time.
+### The reader applies backpressure
 
-Before this existed, the reader sent into an unbounded channel as fast as it
-could read, so a fast client against a slow engine grew the queue without limit.
+Each connection may have 8 MiB of bytes queued and not yet taken by a worker (`max_inflight_bytes`). Past that, the
+reader waits before it reads more. Without the limit, a fast client could fill memory ahead of a slow engine.
 
-### One batch (step 4)
+### A worker takes a turn
 
-A worker does not process one message at a time. It blocks on `recv`, then
-drains everything else already waiting with `try_recv`, and treats the lot as
-one batch. That batching is what makes group commit work.
+A *turn* is every message that has come for one session since its last turn. A worker serves one session per turn. It
+does not go on to a neighbour, because the replies of a turn wait for the whole turn.
 
-### The wall clock (step 6)
+Sessions are not tied to workers. [Scheduling](./concurrency-scheduling.md) says which session goes next and how
+tenants share the workers.
 
-`set_wall_ms(now)` immediately before `feed` is **the only place a real clock
-enters the engine**. Everything below reads time from what it was handed, and
-anything needing ordering rather than wall time uses the store's commit counter.
+### The clock is set
 
-### Panic isolation (step 7)
+The worker calls `graph.set_wall_ms(now)` and then `BoltServer::feed`. Everything below reads the time it was given.
 
-`catch_unwind` around `feed`. A panic drops that session and **the worker
-survives**.
+### The session decides what may run
 
-Before it, one bad statement killed a worker and silently stranded every
-connection pinned to it — a failure that presents to those clients as a hang,
-not an error.
+`feed` assembles the message, decodes it, and moves the protocol's state machine. For a `RUN` it then:
 
-### The replies are held (step 13)
+1. checks that the login is still valid and the transaction has time left;
+2. reads an `EXPLAIN` or `PROFILE` prefix, if there is one;
+3. finds the parsed statement in the [statement cache](./planner-statement-cache.md), or parses it;
+4. checks the principal's rights and limits, and that any planner hint names an index that exists;
+5. runs the statement.
 
-The worker collects every reply its batch produced, pays **one** `fsync`, and
-only then releases them.
+A single statement that may write runs in a transaction of its own. If its commit finds that something it read or
+wrote has changed, the session runs it again. See [Locks and conflicts](./concurrency-locks.md#conflict-escalation).
 
-With one client nothing queues during the fsync, so it degrades to one fsync per
-write and costs nothing. With eight, the fsync's few milliseconds are long
-enough that all eight send their next request, so the next batch shares one
-fsync eight ways.
+### A panic ends one session
 
-Before group commit existed, every write paid an fsync of its own, so adding
-clients did not add write throughput.
+The worker catches a panic around `feed`. The client is answered with a database error, which drivers do not retry,
+and the session is then closed. The worker goes on to the next session. If there is no version negotiated yet, or the
+database can no longer promise durability, there is no answer to send and the connection is only closed.
 
-## Threads
+### The replies are held
 
-| thread | count | |
+The worker gives the turn's replies to the flusher. The flusher takes every turn waiting, runs one `fsync` that covers
+all of them, and releases the replies. With one client that is one `fsync` per write. With many clients, the turns that
+arrive during one `fsync` share the next.
+
+The worker releases a turn itself when the log is already durable past everything the turn could have read and none of
+the worker's earlier turns is still with the flusher. Replies are numbered per connection, so turns served by
+different workers are still sent in order.
+
+Without group commit (`--no-group-commit`), each write runs its own `fsync`.
+
+On a server that authenticates, a reply may also have to wait for the audit records it follows. A separate thread
+does that waiting. If a record does not become durable in time, the connection is closed without an answer, unless
+the audit policy says otherwise. See [Security posture](../using/security.md).
+
+### After the turn
+
+| Check | When it triggers | Who acts |
 |---|---|---|
-| accept loop | 1 (the main thread) | pins each connection to a worker by `id % workers` |
-| reader | 1 per connection | socket → engine, with the credit loop |
-| writer | 1 per connection | engine → socket |
-| engine worker | `--workers` | owns its sessions in a map; batches, runs, fsyncs, replies |
-| storage maintenance | 1 | compaction, spilling, log truncation |
-| derived refresh | 1 | the derived-structure refresh, on its own thread and its own ask channel (`--no-split-maintenance` puts it back on the storage thread) |
-| counters | 1 | the two stderr lines, every 30 s, on change only |
+| Refresh of derived structures | `--refresh-after-writes` commit stamps since the last request | The worker asks; the refresh thread runs it |
+| Seal the tail | `--seal-after` versions in the tail | The flusher, after the replies have gone; the worker without group commit |
+| Spill or compaction | Only after that seal: always in paged mode, otherwise past `--compact-after` segments or the tombstone ratio | The storage thread |
 
-**Two OS threads per connection** is why `--max-connections` exists at all.
+The storage thread also seals a tail that has stopped growing, or that has waited long, so that recent data reaches disk
+under a light load.
 
-**Two maintenance threads**, so that a derived refresh never queues behind a
-compaction or a spill (see [the overview](./overview.md#threads) for why that
-matters in paged mode). The refresh thread is spawned first, with
-its own `Sender`/`Receiver` pair, and the storage thread follows; a worker's
-post-batch refresh ask is routed to the refresh channel whenever
-`split_maintenance` is set, which it is by default. On the
-`--no-split-maintenance` arm the refresh returns to the tail of the storage
-loop, where it cannot start until that loop's spill or compaction returns.
+The tombstone ratio also needs a minimum number of versions (`tombstone_min_versions`), so a very small store is not
+compacted for a handful of deletes.
 
-A connection pins to `id % workers`, which means a worker's sessions are its
-own: no cross-worker session map, no lock around it.
+## What a client waits for
 
-## After the batch
-
-Before releasing replies, the worker checks three thresholds:
-
-| check | trigger |
+| A client waits for | A client does not wait for |
 |---|---|
-| seal | `tail_versions >= --seal-after`, checked after the fsync so the segment holds only durable versions |
-| compaction | asked **only when that seal happened** — past `--compact-after` segments, past the tombstone ratio (which also requires a minimum version count — `tombstone_min_versions`, a `ServerConfig` field with no flag — so a store holding four rows, three of them tombstones, does not compact on every seal), or, in paged mode, on **every** seal, because a spill is cheap and is what keeps RSS bounded |
-| derived refresh | `--refresh-after-writes` commit stamps since the last ask |
+| A worker to become free | Sealing |
+| Its own statement | Spilling to disk |
+| One `fsync`, shared with other turns | Compaction |
+| Its audit records, on a server that authenticates | The refresh of derived structures |
+| | Truncating the log |
 
-The compaction check is nested inside the seal rather than beside it: the code
-is `if tail_versions() >= seal_after && seal().is_some()`, so a batch that does
-not seal never asks. Compaction and refresh are *asks* — a message to a
-maintenance thread — so a worker never does that work on a statement's critical
-path. Sealing is done inline by whichever worker's batch crosses the threshold,
-because it must happen under the log latch anyway.
+A reader can still do some of the background work itself, when a structure it needs is out of date and cheap to
+repair. [Derived structures](./derived-structures.md) has the rules.
 
-## Session state
+## An in-process session
 
-A session is a `BoltServer` plus its reply channel and its inflight counter. The
-`BoltServer` holds the protocol state machine and any open result streams.
+A session opened through the library is served by the same workers and the same `BoltServer`. Its caller puts messages
+in the same queue that a socket's reader does, and its replies come back on a channel.
 
-`RESET` returns it to a known state; `GOODBYE` closes it; a panic drops it.
+One thing differs. A statement is sent as one `ToEngine::Run` message, which holds the `RUN` bytes and a typed call.
+The call takes the result out of the session directly (`BoltServer::take_result`), so the rows are not encoded and then
+decoded. The reply is held and released exactly as a socket's is.
 
-## What the client never waits on
+## Startup
 
-Worth listing, because they are the things that would otherwise show up as
-latency:
+```mermaid
+flowchart TD
+    A["Lock the data directory"] --> B["Bind the listener"]
+    B --> C["Open the keys and the store, replay the log"]
+    C --> D["Start the audit trail"]
+    D --> E["Seal the recovered tail"]
+    E --> F["Start background threads"]
+    F --> G["Warm the default graph"]
+    G --> H["Start the flusher and the workers"]
+    H --> I["Load TLS, accept connections"]
+```
 
-- **Compaction** — the storage maintenance thread.
-- **Spilling** — the storage maintenance thread.
-- **Derived refresh** — its own thread, which is the entire point. See
-  [Concurrency](./concurrency.md).
-- **Log truncation** — the storage maintenance thread.
+The lock and the bind belong to the server program. Everything from the store to the workers is one function, `boot`,
+which an embedded database runs too, through `Host::start`. An embedded database has no listener until you call
+`serve`.
 
-What a client *does* wait on: its statement, and one fsync shared with whatever
-else was in the batch.
+Three parts of the order matter:
+
+- **The lock comes before the bind.** A second server on the same data is refused without ever taking the port from
+  the first.
+- **The recovered tail is sealed.** Readers of the tail share latches with writers. Readers of a segment take none.
+- **Warming comes before the first connection.** The first query does not pay to build the graph's basic structures.
+  The setting `warm_caches` turns warming off.
+
+The server program gives `boot` the process's `ENGRAM_*` variables. An embedded database gives it none.
+
+If a thread the database needs cannot be started, `boot` fails and nothing is served.
+
+## Durability failure
+
+A failed `fsync` is fatal. The writes are already visible to other sessions and cannot be made durable, so no later
+answer can be trusted to survive a restart.
+
+| Where | What happens |
+|---|---|
+| The server program | It answers nothing more, stops in order, releases the directory's lock and exits with status 3. A restart recovers what was durable. |
+| An embedded database | It is *poisoned*. The failed replies are withheld, their connections are closed, and every later statement is refused. Your process goes on. Close the database and open it again. |
+
+A log that refuses a write behaves the same way. See
+[A write-ahead log that refuses a write](../using/durability.md#a-write-ahead-log-that-refuses-a-write).
+
+## Stopping
+
+`Host::shutdown` is the one way to stop. The server program uses it for a termination signal and for a durability
+failure.
+
+1. No new connections. Listeners close and periodic threads end their waits. A reader waiting on a quiet socket
+   notices within half a second.
+2. The workers finish what they were already given.
+3. After the grace period, statements still running are cancelled and answered as terminated by the close, which a
+   client may retry.
+4. Each socket's reading side is closed. Writers go on until the replies held for them are out.
+5. The flusher, the audit-release thread and the background threads end, and every thread is joined.
+6. The log is synced once more.
+7. The audit trail is closed with its last beacon.
+8. When every thread has ended, the graphs are dropped, the log is given up, the segment files are closed and the key
+   table is released.
+
+If a thread is still running at the end, the report names it and step 8 is not done. The caller must then keep the
+directory's lock. A second call waits again.
+
+## In the source
+
+| What | Where |
+|---|---|
+| Boot, the worker loop, the flusher | [`crates/engram-server/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/lib.rs): `boot`, `spawn_flusher`, `Serving` |
+| Accepting, readers, writers | [`crates/engram-server/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/lib.rs): `accept_loop`, `spawn_reader`, `spawn_writer` |
+| The messages a worker takes | [`crates/engram-server/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/lib.rs): `ToEngine`, `Route` |
+| TLS connections | [`crates/engram-server/src/tls.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/tls.rs) |
+| Start, connect, serve, stop | [`crates/engram-server/src/host.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/host.rs): `Host`, `ShutdownReport` |
+| Stop, thread list, durability policy | [`crates/engram-server/src/control.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/control.rs): `Control`, `FatalPolicy` |
+| The program's own stop and exit codes | [`crates/engram-server/src/process.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/src/process.rs): `serve_until_stopped`, `Stopped` |
+| The protocol state machine | [`crates/engram-bolt/src/server.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-bolt/src/server.rs): `BoltServer::feed`, `failure_after_a_panic` |
+| The directory lock | [`crates/engram-store/src/dirlock.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-store/src/dirlock.rs): `DirLock` |
+| Test: a panic is answered, then the session ends | [`crates/engram-server/tests/a_statement_a_panic_ends_is_answered_before_its_session_ends.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/tests/a_statement_a_panic_ends_is_answered_before_its_session_ends.rs) |
+| Test: replies keep their order | [`crates/engram-server/tests/replies_keep_their_order_beside_a_workers_audit_hold.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/tests/replies_keep_their_order_beside_a_workers_audit_hold.rs) |
+| Test: a stop releases everything | [`crates/engram-server/tests/a_stopped_database_releases_its_port_its_threads_and_its_data.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/tests/a_stopped_database_releases_its_port_its_threads_and_its_data.rs) |
 
 ## Next
 
-- [The query path](./query-path.md) — inside `run_stmt`.
-- [The write path](./write-path.md) — inside a commit.
-- [Concurrency](./concurrency.md) — the worker model in detail.
+- [The query path](./query-path.md): inside a statement
+- [The write path](./write-path.md): inside a commit
+- [Concurrency](./concurrency.md): workers, locks and background threads

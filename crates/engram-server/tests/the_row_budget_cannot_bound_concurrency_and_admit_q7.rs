@@ -5,7 +5,7 @@
 //!
 //! REQUIREMENT A — admit the widest real statement. LSQB q7 at SF10 needs
 //! 447,392,426 rows (live-verified 2026-09-11, the run that answered it with no
-//! flag). At the 160Gi bench pod that is EXACTLY what the derivation yields:
+//! flag). At the 160Gi benchmark machine that is EXACTLY what the derivation yields:
 //! 171,798,691,840 / 4 / 96 = 447,392,426. q7 is admitted with zero margin —
 //! it consumes the whole container-derived budget by itself.
 //!
@@ -30,7 +30,7 @@ use engram_server::derive_row_budget;
 const GIB: u64 = 1024 * 1024 * 1024;
 /// Rows LSQB q7 at SF10 actually materialised, live-verified.
 const Q7_ROWS_AT_SF10: u64 = 447_392_426;
-/// The bench pod's ceiling.
+/// The benchmark machine's ceiling.
 const FULLNODE_CEILING: u64 = 160 * GIB;
 
 #[test]

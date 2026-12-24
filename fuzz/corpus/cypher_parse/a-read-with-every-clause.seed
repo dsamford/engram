@@ -1,0 +1,1 @@
+MATCH (p:Person)-[k:KNOWS*1..3]->(f:Person) WHERE p.age > $min AND f.name STARTS WITH 'A' WITH p, count(DISTINCT f) AS friends ORDER BY friends DESC SKIP 1 LIMIT 10 RETURN p.name AS name, friends

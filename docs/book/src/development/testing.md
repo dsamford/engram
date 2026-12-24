@@ -1,249 +1,130 @@
 # Testing
 
-About **3,100 test functions across 500 integration test files**, plus the
-vendored openCypher TCK and a deterministic simulation sweep. The most recent
-full workspace run: **3,081 passed, 0 failed, 23 ignored.** The counts move
-with every feature, so they are rounded and re-derived rather than maintained:
-`ls crates/*/tests/*.rs | wc -l` and
-`grep -rn '#\[test\]' --include=*.rs crates/ | wc -l` are what produce them.
+Engram has about 9,000 test functions, in about 1,400 integration test files and
+in unit tests beside the code. They run on stock `cargo test`. This page says
+what kinds there are, how to run one, and which kind to write.
 
-Stock `cargo test`. No `criterion`, no `proptest`, no `benches/` directories —
-performance is measured by the [benchmark harness](./benchmarking.md) instead,
-where the discipline can be enforced.
-
-## Running
-
-```sh
-cargo test --workspace                          # everything
-cargo test -p engram-graph                      # one crate
-cargo test -p engram-graph --test adjacency_cost_repair
-cargo test -p engram-tck --test baseline -- --nocapture   # conformance
-```
-
-The full suite links roughly 500 binaries and moves real data. Raise the
-optimisation level and keep the assertions:
-
-```sh
-CARGO_PROFILE_TEST_OPT_LEVEL=2 CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true \
-  cargo test --workspace
-```
-
-## How it is organised
-
-One file per **property or behaviour**, not one per module. `engram-graph` has
-369 such files, and the names are sentences —
-`chain_count_folds_to_degrees.rs`, `hop_count_memo_keys_on_two_clocks.rs`,
-`merge_lost_race_binds_the_winner.rs`.
-
-| crate | integration files |
+| for | read |
 |---|---|
-| `engram-graph` | 369 |
-| `engram-store` | 39 |
-| `engram-server` | 29 |
-| `engram-bench` | 24 |
-| `engram-cypher` | 13 |
-| `engram-bolt` | 7 |
-| everything else | 1–3 each |
+| how to write a test, and the rules it must keep, TLS among them | [Writing a test](./testing-writing.md) |
+| the openCypher TCK, its ratchet, and the documentation's examples | [Conformance and documentation tests](./testing-conformance.md) |
+| what proves one tenant cannot affect another's answers | [Tenant isolation tests](./testing-isolation.md) |
+| the fuzz targets, their seeds, and what to do with a crash | [Fuzzing](./testing-fuzzing.md) |
+| seeded runs of the engine under a simulated clock | [Deterministic simulation](./simulation.md) |
 
-`engram-cypher` earned its own row when the regex and trigram suites landed,
-and `engram-bench` when the benchmark harness did: its files pin the statement
-catalogue's digests, the golden statement and op-sequence files, the
-quotability rules, the PostgreSQL wire client and the checked-in regression
-baselines. See [Benchmarking](./benchmarking.md).
-
-Unit tests live in `#[cfg(test)] mod tests` inside the source, near what they
-test.
-
-## The rules that make the suite worth having
-
-### A test must be able to fail
-
-The recurring phrase in this codebase is **"proven to bite"**: before a test is
-trusted, the thing it guards is deliberately broken and the test is required to
-fail.
-
-You see it in commit notes as *"a one-row-too-many cut fails 4 of 12"* — the
-canary establishing that the twelve tests were actually checking the property
-they claimed to.
-
-A test that would pass either way measures nothing.
-
-### Pair a guarantee with its negative
-
-Load-bearing behaviour comes in twos: one test asserting the guarantee, one
-demonstrating the loss with the mechanism turned off.
-
-`hot_key_updates.rs` is the model —
-`concurrent_autocommit_increments_of_one_node_all_land` beside
-`without_serialisable_autocommit_concurrent_increments_are_lost`, and the same
-pattern for the entity latch.
-
-### An instrument assertion is not a correctness assertion
-
-Concurrency tests assert both, and the distinction matters when one fails.
-
-`review_fence_hammer` checks correctness — every settled table equals the store
-row for row, the change log is unpoisoned — *and* separately that the race it
-claims to have run actually ran: readers took the table path on at least half
-their reads, and the fence actually clamped something.
-
-When CI failed it with *"readers did not take the table path"*, every
-correctness assertion had passed. It is skipped in CI with the reason recorded,
-because a two-core runner starves the readers; it passes locally, and it is the
-test to run before trusting a change to the write fence.
-
-### Skip cleanly, or not at all
-
-Tests needing an external corpus skip when their directory variable is unset,
-rather than failing for the wrong reason or silently passing.
-
-The benchmark crate's live-engine tests follow the same rule and add a way to
-make the skip fatal. The PostgreSQL wire client is tested against a real server
-only when `ENGRAM_PGWIRE_TEST_ADDR` names one; every behaviour it asserts is
-also asserted against a scripted backend that always runs; and
-`ENGRAM_PGWIRE_TEST_REQUIRE_LIVE=1` turns a missing address from a skip into a
-failure, wherever the live run is meant to happen.
-
-### Cross-platform means passing for the right reason
-
-A test can pass on one platform *because a feature is missing there*, and that
-is a defect.
-
-`dirlock.rs` has both shapes. One test says so in its doc comment — "this passes
-for the right reason everywhere, rather than passing on Windows because takeover
-is unimplemented there" — and the test beside it planted a lock naming a dead
-pid, which Linux's stale-takeover path correctly reclaimed. It passed only where
-the feature did not exist. Now it names a live process.
-
-## The openCypher TCK
+## Run a test
 
 ```sh
-cargo test --release -p engram-tck --test baseline -- --nocapture
+cargo test -p engram-server --test hot_key_updates                  # one file
+cargo test -p engram-server --test hot_key_updates -- latch         # its tests whose names contain `latch`
+cargo test -p engram-graph                                          # one crate
+cargo test -p engram --no-default-features                          # the library without its Bolt listener
+cargo test --workspace                                              # everything
 ```
 
-**3,769 of 3,773 evaluated scenarios pass** — 99.9%.
+An integration test file is a target of its own, so `--test` takes the file's
+name without `.rs`. Add `-- --nocapture` to see what a passing test prints.
 
-Each scenario runs in its own thread with a 5-second timeout, against a fresh
-graph. The fixture uses a fixed wall clock so temporal scenarios are
-deterministic.
+The whole workspace is slow at the default optimisation level.
+[Building from source](./building.md#build-and-test-the-workspace) gives the
+settings CI uses.
 
-### The integrity rule
+| test | why it does not run by default | run it with |
+|---|---|---|
+| timings, and the full isolation matrix | long, or its verdict depends on the machine | `cargo test ... -- --ignored --exact <name>` |
+| tests that load every CPU | they slow every test beside them | `cargo xtask serial-tests` |
+| tests against a live service | they skip, and say so, unless an address is configured | set the test's `ENGRAM_TEST_...` variables |
+| the heavy arm of `review_fence_hammer` | runs by default, but needs more cores than a small CI runner has, so CI skips it | `cargo test -p engram-graph --test review_fence_hammer` |
 
-Three outcomes, and the third is the important one:
+Run `review_fence_hammer` on a machine with cores to spare before you trust a
+change to the write fence or to how derived structures are published.
 
-| outcome | meaning |
+## The kinds of test
+
+```mermaid
+flowchart TD
+    U["Unit tests, beside the code"] --> I["Integration tests: one property a file"]
+    I --> S["Simulation sweep: many seeds"]
+    I --> T["openCypher TCK"]
+    I --> B["Server tests: over TLS, or the real binary"]
+    B --> L["Live services"]
+    S --> F["Fuzzing: scheduled search"]
+    I --> C["Canaries: does each gate's test fail when it should?"]
+```
+
+The diagram runs from the narrowest and fastest to the widest and slowest.
+
+| kind | where | runs |
+|---|---|---|
+| unit | `#[cfg(test)] mod tests` in the source file | every push |
+| integration | `crates/<crate>/tests/<sentence>.rs`, one property or behaviour a file | every push |
+| conformance | `crates/engram-tck` | every push |
+| simulation | `crates/engram-sim` | every push, 48 seeds |
+| server, end to end | `crates/engram-server/tests`, `crates/engram/tests` | every push |
+| C ABI | `crates/engram-capi/tests`, in Rust, C and Python | every push |
+| documentation examples | `crates/engram-graph/examples`, `crates/engram-capi/examples/c` | every push |
+| fuzzing | `fuzz/fuzz_targets` | built on every push, searched daily |
+| canaries | `xtask/canaries` | daily |
+
+Most integration tests are in the crates that hold most of the behaviour:
+
+| crate | test files | what they hold |
+|---|---|---|
+| `engram-graph` | about 740 | statements, plans, indexes, writes and isolation |
+| `engram-server` | about 260 | configuration, TLS, administration, limits and stops, over a connection |
+| `engram-store` | about 90 | the log, segments, paging and recovery |
+| `engram-bolt`, `engram-cypher` | about 45 each | the protocol and session state machine; the parser and evaluator |
+| `engram`, `engram-bench` | about 43 each | the library giving the same answers as the server; the benchmark's catalogues, golden files and rules |
+| `engram-capi` | 34 | the C ABI |
+| `engram-log`, `engram-authz` | 14 and 11 | the log's formats; accounts, grants and limits |
+| each other crate | 7 or fewer | that crate |
+
+To recount, run `ls crates/*/tests/*.rs | wc -l`.
+
+## Which test should I write?
+
+| the change | the test |
 |---|---|
-| **Pass** | fully evaluated, the answer matched |
-| **Fail** | fully evaluated, the answer did not match — an *engine* verdict |
-| **Skip** | the harness cannot evaluate it — a gap in the **harness**, never a pass |
-
-**The pass rate is `Pass / (Pass + Fail)`**, with Skips reported separately, so
-the number cannot be inflated by scenarios that were quietly not checked. A
-harness scoring its own blind spots as passes would measure nothing.
-
-A timeout is a Skip; a panic is a Fail.
-
-### The ratchet
-
-`MIN_PASS = 3768`, `MAX_FAIL = 4`, asserted in the test. A regression fails CI,
-which is what makes "CI-ratcheted" true rather than aspirational. The pass floor
-sits one below the current count, for the one scenario that rides the
-five-second timeout; the failure ceiling equals the current count, so a fifth
-failure fails CI.
-
-Of the four failures, three are scenarios in which the TCK expects a bare
-pattern used as a value — in a `RETURN` or `WITH` projection, or on the
-right-hand side of a `SET` — to be refused as a syntax error, and Engram accepts
-the query. The fourth is a time-zone-database expectation where this engine is
-arguably the more correct of the two.
-
-`ENGRAM_TCK_PRECISION_LOCKING=1` runs the suite with precision locking on, which
-changes which statements commit. **Nothing runs it automatically.** The
-conformance job is the one command above and there is no second arm, so a
-regression that appears only under precision locking is not currently gated. It
-is a hand-run arm until a second CI step exists.
-
-## The book's claims are tested
-
-Three examples under `crates/engram-graph/examples/` assert what the
-documentation says, so a page that goes stale fails a build rather than a
-reader:
-
-| example | asserts |
-|---|---|
-| `first_graph` | every result the tutorial page prints, including that `DISTINCT` collapses the two routes and `count(r)` gives 0 for a node with no matches |
-| `documented_gaps` | that the behaviours the pages document around former gaps still hold — `=~` evaluates, `UNION` inside `CALL {}` answers, a standalone `CALL` returns the procedure's declared columns, `YIELD … RETURN` works, and an explicit null is indistinguishable from an absent property |
-| `row_budget_and_folds` | that 2,500 rows are refused under a 100-row budget and `count(*)` answers them anyway |
-
-`documented_gaps` is the one worth understanding. A **gap** page rots in the
-more embarrassing direction: a limitation quietly fixed leaves the
-documentation telling people not to use something that works. So the example
-asserted every documented refusal *as* a refusal, with each failure message
-naming the pages to update.
-
-Three of them have since closed — `=~`, `UNION` inside `CALL {}` and the
-standalone `CALL` all answer now — and each assertion was inverted rather than
-deleted: it pins the behaviour, so if any of them stops answering, the example
-fails and names the pages — [Getting started](../intro/getting-started.md),
-[Cypher support](../using/cypher-support.md),
-[Cypher procedures](../reference/procedures.md),
-[Regular expressions](../reference/regex.md) and
-[Known limits](../known-limits.md) among them — that would then describe a
-feature the engine no longer has. The example and the book are meant to move in
-one change rather than four.
-
-Each example carries a `#[test]` that calls its own body, because
-`cargo test --examples` **compiles** an example without running its `main` —
-which would prove the snippet type-checks and nothing about whether it still
-answers.
-
-## The simulation sweep
-
-```sh
-cargo test -p engram-sim --test sweep
-ENGRAM_SWEEP_SEEDS=500 cargo test -p engram-sim --test sweep
-```
-
-48 seeds by default. Each derives its own configuration *from the seed* — op
-mix, key spread, seal cadence, crash arming — so the sweep explores the
-configuration space as well as the schedule space.
-
-It enforces a **coverage floor**: any declared `sometimes!` event that never
-fires across the sweep **fails the sweep**. See
-[Deterministic simulation](./simulation.md).
-
-## Determinism
-
-```sh
-cargo xtask determinism
-```
-
-Two processes, one seed, one identical trace digest. See
-[The gates](./gates.md).
+| a pure function: a codec, a rule, a parser production | a unit test beside it |
+| what a statement answers | an integration test in `engram-graph` that builds a small graph and runs the statement |
+| an operator or plan that must not change answers | one that runs the statement with the lever on and off and compares, and checks a counter to show each arm ran |
+| a rewrite whose failure is a silently wrong answer | one that generates many graphs or statements from a fixed seed and compares with the general path |
+| two writers, or a reader and a writer | a concurrency test on one shared `Graph`, with its negative beside it |
+| crash safety | a simulation scenario, or `with_crash_at` in the owning crate, then recovery |
+| a setting, flag, statement or refusal a client sees | a server test over TLS or of the real binary, with a row in `xtask/surfaces.txt` |
+| a decoder of bytes a peer or a disk supplies | a case in the crate's `hostile.rs`, and a [fuzz target](./testing-fuzzing.md) with seeds |
+| something one tenant must not see or affect | a two-tenant test: see [Tenant isolation tests](./testing-isolation.md) |
+| an export of the C ABI | a test in `engram-capi`, from C |
+| a claim the book makes at the edge of the language | an assertion in the `documented_gaps` example |
+| a rule about the source itself | a [gate](./gates.md), with a canary |
+| speed | no test: measure it with the [benchmark harness](./benchmarking.md) |
 
 ## What is not tested
 
-Stated as absences:
+- **No property-testing framework.** There is no `proptest` or `quickcheck`.
+  Where a mechanism's failure would be a silent wrong answer, the test generates
+  its own input from a fixed seed: `pipeline_reorder_review` compares 8,000
+  generated `count(*)` patterns and 8,000 generated `OPTIONAL` statements with
+  the interpreter, and `a_symmetry_broken_count_agrees_on_random_graphs` asks one
+  count three ways over 180 generated graphs.
+- **No multi-node tests.** Engram is one process.
+- **No performance assertion in the suite.** Timing on a shared machine is
+  unreliable. There is no `criterion` and no `benches/` directory.
+- **No fuzz search on a push.** It runs daily.
+- **The TCK runs with precision locking off.** See
+  [the second arm](./testing-conformance.md#the-precision-locking-arm).
 
-- **No fuzzing** of the wire protocol or the parser.
-- **No property-testing framework** — no `proptest` and no `quickcheck`
-  anywhere in `Cargo.lock`. Generated-input testing is hand-rolled instead,
-  and only where a mechanism's failure mode is a *silent wrong answer*:
-  `pipeline_reorder_review.rs` compares 8,000 generated `count(*)` patterns and
-  8,000 generated `OPTIONAL` statements against the interpreter as oracle, and
-  `a_symmetry_broken_count_agrees_on_random_graphs.rs` asks one count three ways
-  — symmetry on, symmetry off, fold off — over 180 generated graphs. Both
-  drive their generator from a fixed seed rather than from `rand`, so a
-  failure reproduces exactly; the symmetry suite prints the seed behind it.
-- **No fuzz or property testing of the examples** — they assert fixed shapes,
-  not generated ones.
-- **No multi-node testing**, because there is no multi-node.
-- **No performance assertion in the test suite.** Deliberate: timing in a unit
-  test is flaky, and performance belongs to the measurement lane where the
-  discipline can be enforced.
+## In the source
+
+| What | Where |
+|---|---|
+| the CI jobs that run the suite | [`.github/workflows/ci.yml`](https://github.com/dsamford/engram/blob/main/.github/workflows/ci.yml) |
+| the tests that load every CPU, `SERIAL` | [`xtask/src/serial_tests.rs`](https://github.com/dsamford/engram/blob/main/xtask/src/serial_tests.rs) |
+| the shared TLS harness, `pki` and `connect` | [`crates/engram-test-tls/src/lib.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-test-tls/src/lib.rs) |
+| a paired concurrency test to copy | [`crates/engram-server/tests/hot_key_updates.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-server/tests/hot_key_updates.rs) |
+| a randomised comparison to copy | [`crates/engram-graph/tests/a_symmetry_broken_count_agrees_on_random_graphs.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/tests/a_symmetry_broken_count_agrees_on_random_graphs.rs) |
 
 ## Next
 
-- [Deterministic simulation](./simulation.md) — the sweep in detail.
-- [The gates](./gates.md) — what runs alongside.
-- [Benchmarking](./benchmarking.md) — where performance is measured.
+- [The gates](./gates.md): what runs beside the tests.
+- [Contributing](./contributing.md): the path of a change.

@@ -2,8 +2,8 @@
 //! Fix 40: the columnar projection's predicate over ONE label whose columns
 //! are cached is evaluated COLUMN-AT-A-TIME, in chunks, stopping at the
 //! k-th survivor of a bare LIMIT — no scope bound and no expression walked
-//! per member. `MATCH (s:NewsStory) WHERE s.primaryTopic = $t AND s.status
-//! <> 'stale' AND s.lastUpdatedAt > $cutoff AND NOT s.storyId IN
+//! per member. `MATCH (s:Brook) WHERE s.chestnutLoam = $t AND s.status
+//! <> 'stale' AND s.acornHue > $cutoff AND NOT s.chestnutBark IN
 //! $existingIds RETURN … LIMIT 5` evaluated ~20k members at ~1 µs each with
 //! every column served from the cache: 153–183 ms on the mirror against
 //! Neo4j's 3–4, which exits after its first five matches.
@@ -76,9 +76,9 @@ fn corpus() -> Graph {
     let n = 5000i64;
     for i in 0..n {
         let mut m = BTreeMap::new();
-        m.insert("storyId".to_string(), Value::Str(format!("s-{i:05}")));
+        m.insert("chestnutBark".to_string(), Value::Str(format!("s-{i:05}")));
         m.insert(
-            "primaryTopic".to_string(),
+            "chestnutLoam".to_string(),
             Value::Str(if i % 50 == 0 {
                 "Sports".into()
             } else {
@@ -95,7 +95,7 @@ fn corpus() -> Graph {
         );
         let recent = i >= n - n / 12 || i % 97 == 0;
         m.insert(
-            "lastUpdatedAt".to_string(),
+            "acornHue".to_string(),
             Value::Str(if recent {
                 format!(
                     "2026-09-0{}T{:02}:{:02}:00.000Z",
@@ -118,12 +118,12 @@ fn corpus() -> Graph {
             m.insert("summary".to_string(), Value::Str("s".repeat(40)));
         }
         m.insert("score".to_string(), Value::Float((i % 100) as f64 / 100.0));
-        g.create_node(&["NewsStory".into()], &m).expect("story");
+        g.create_node(&["Brook".into()], &m).expect("story");
     }
     g
 }
 
-const PRED: &str = "s.primaryTopic = $t AND s.status <> 'stale' AND s.lastUpdatedAt > $cutoff";
+const PRED: &str = "s.chestnutLoam = $t AND s.status <> 'stale' AND s.acornHue > $cutoff";
 
 /// The answer equals the general path's and the second run was vectorised.
 fn check(g: &Graph, src: &str) -> BTreeMap<String, u64> {
@@ -161,7 +161,7 @@ fn check_capped(g: &Graph, src: &str, unlimited: &str) -> BTreeMap<String, u64> 
 #[test]
 fn a_bare_limit_stops_at_its_kth_survivor_without_a_scope_per_member() {
     let g = corpus();
-    let src = format!("MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId LIMIT 5");
+    let src = format!("MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark LIMIT 5");
     let c = check_capped(&g, &src, &src.replace(" LIMIT 5", ""));
     assert!(count_of(&c, VECTOR) > 0, "{c:?}");
     assert!(count_of(&c, STOPPED) > 0, "{c:?}");
@@ -173,7 +173,7 @@ fn a_bare_limit_stops_at_its_kth_survivor_without_a_scope_per_member() {
 fn skip_and_limit_together_cap_the_survivors() {
     let g = corpus();
     let src =
-        format!("MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId SKIP 3 LIMIT 4");
+        format!("MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark SKIP 3 LIMIT 4");
     let c = check_capped(&g, &src, &src.replace(" SKIP 3 LIMIT 4", ""));
     assert!(count_of(&c, VECTOR) > 0, "{c:?}");
 }
@@ -182,7 +182,7 @@ fn skip_and_limit_together_cap_the_survivors() {
 fn an_ordered_limit_evaluates_the_whole_population_column_at_a_time() {
     let g = corpus();
     let src = format!(
-        "MATCH (s:NewsStory) WHERE {PRED} RETURN s.storyId AS storyId ORDER BY s.lastUpdatedAt DESC, storyId LIMIT 5"
+        "MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutBark AS chestnutBark ORDER BY s.acornHue DESC, chestnutBark LIMIT 5"
     );
     let c = check(&g, &src);
     assert!(count_of(&c, VECTOR) > 0, "{c:?}");
@@ -193,12 +193,12 @@ fn an_ordered_limit_evaluates_the_whole_population_column_at_a_time() {
 fn a_constant_string_list_is_hashed_and_the_answer_is_unchanged() {
     let g = corpus();
     let src = format!(
-        "MATCH (s:NewsStory) WHERE {PRED} AND NOT s.storyId IN $existingIds RETURN s.storyId AS storyId, s.title AS title LIMIT 5"
+        "MATCH (s:Brook) WHERE {PRED} AND NOT s.chestnutBark IN $existingIds RETURN s.chestnutBark AS chestnutBark, s.title AS title LIMIT 5"
     );
     let c = check_capped(&g, &src, &src.replace(" LIMIT 5", ""));
     assert!(count_of(&c, VECTOR) > 0, "{c:?}");
     // A null needle against the list, and a needle that is in it.
-    let src2 = "MATCH (s:NewsStory) WHERE s.summary IN $existingIds OR s.storyId IN $existingIds RETURN s.storyId AS storyId ORDER BY storyId";
+    let src2 = "MATCH (s:Brook) WHERE s.summary IN $existingIds OR s.chestnutBark IN $existingIds RETURN s.chestnutBark AS chestnutBark ORDER BY chestnutBark";
     let c2 = check(&g, src2);
     assert!(count_of(&c2, VECTOR) > 0, "{c2:?}");
 }
@@ -207,7 +207,7 @@ fn a_constant_string_list_is_hashed_and_the_answer_is_unchanged() {
 fn presence_conjuncts_read_the_presence_columns() {
     let g = corpus();
     let src = format!(
-        "MATCH (s:NewsStory) WHERE {PRED} AND s.archivedAt IS NULL AND s.summary IS NOT NULL RETURN s.storyId AS storyId LIMIT 7"
+        "MATCH (s:Brook) WHERE {PRED} AND s.archivedAt IS NULL AND s.summary IS NOT NULL RETURN s.chestnutBark AS chestnutBark LIMIT 7"
     );
     let c = check_capped(&g, &src, &src.replace(" LIMIT 7", ""));
     assert!(count_of(&c, VECTOR) > 0, "{c:?}");
@@ -218,7 +218,7 @@ fn a_single_phase_projection_binds_only_the_survivors_from_its_walk() {
     let g = corpus();
     // The items read nothing beyond the predicate: one walk binds both.
     let src = format!(
-        "MATCH (s:NewsStory) WHERE {PRED} RETURN s.primaryTopic AS t, s.status AS st LIMIT 5"
+        "MATCH (s:Brook) WHERE {PRED} RETURN s.chestnutLoam AS t, s.status AS st LIMIT 5"
     );
     let c = check_capped(&g, &src, &src.replace(" LIMIT 5", ""));
     assert!(count_of(&c, VECTOR) > 0, "{c:?}");
@@ -228,10 +228,10 @@ fn a_single_phase_projection_binds_only_the_survivors_from_its_walk() {
 #[test]
 fn distinct_and_a_predicate_less_scan_are_unchanged() {
     let g = corpus();
-    let src = format!("MATCH (s:NewsStory) WHERE {PRED} RETURN DISTINCT s.status AS st");
+    let src = format!("MATCH (s:Brook) WHERE {PRED} RETURN DISTINCT s.status AS st");
     let c = check(&g, &src);
     assert!(count_of(&c, VECTOR) > 0, "{c:?}");
-    let src2 = "MATCH (s:NewsStory) RETURN s.storyId AS storyId LIMIT 3";
+    let src2 = "MATCH (s:Brook) RETURN s.chestnutBark AS chestnutBark LIMIT 3";
     let c2 = check(&g, src2);
     assert_eq!(count_of(&c2, VECTOR), 0, "{c2:?}");
 }
@@ -243,7 +243,7 @@ fn distinct_and_a_predicate_less_scan_are_unchanged() {
 #[test]
 fn a_predicate_the_vectoriser_declines_keeps_the_walk() {
     let g = corpus();
-    let src = "MATCH (s:NewsStory) WHERE s.primaryTopic = $t AND s.score + 0.5 > 1.2 RETURN s.storyId AS storyId LIMIT 5";
+    let src = "MATCH (s:Brook) WHERE s.chestnutLoam = $t AND s.score + 0.5 > 1.2 RETURN s.chestnutBark AS chestnutBark LIMIT 5";
     let c = check_capped(&g, src, &src.replace(" LIMIT 5", ""));
     assert_eq!(count_of(&c, VECTOR), 0, "{c:?}");
     assert!(
@@ -257,7 +257,7 @@ fn a_predicate_the_vectoriser_declines_keeps_the_walk() {
 #[test]
 fn a_non_boolean_predicate_errors_as_the_general_path_does() {
     let g = corpus();
-    let src = "MATCH (s:NewsStory) WHERE s.title RETURN s.storyId AS storyId LIMIT 5";
+    let src = "MATCH (s:Brook) WHERE s.title RETURN s.chestnutBark AS chestnutBark LIMIT 5";
     let want = general(&g, src).expect_err("the general path refuses a string WHERE");
     let _ = rows(&g, src); // warms the columns
     let got = rows(&g, src).expect_err("the columnar path refuses it too");

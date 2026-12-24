@@ -76,6 +76,33 @@ fn only_the_listed_forums_come_back() {
     assert_eq!(names(&r), vec!["top1", "top2"], "{r:?}");
 }
 
+/// A listed node is an end only where the pattern's own label and map hold for it.
+#[test]
+fn a_listed_node_without_the_ends_label_or_map_is_no_end() {
+    let g = fixture();
+    // Listed beside the forums, and with the person as a member too.
+    rows(&g, "MATCH (p:Person) CREATE (:Club {name: 'club'})-[:HAS_MEMBER]->(p) RETURN 1");
+    let listed = "MATCH (t) WHERE t.name IN ['top1', 'top2', 'club'] WITH collect(DISTINCT t) AS tops";
+    for (case, end, right) in [
+        ("a label", "(f:Forum)", vec!["top1", "top2"]),
+        ("a label only one has", "(f:Club)", vec!["club"]),
+        ("a label nobody listed has", "(f:Person)", vec![]),
+        ("two labels", "(f:Forum:Club)", vec![]),
+        ("a map", "(f:Forum {name: 'top1'})", vec!["top1"]),
+        ("a map alone", "(f {name: 'club'})", vec!["club"]),
+        ("no label", "(f)", vec!["club", "top1", "top2"]),
+    ] {
+        for roads in [false, true] {
+            g.set_columnar_scans(roads);
+            let found = format!("{listed} MATCH (p:Person)<-[:HAS_MEMBER]-{end} WHERE f IN tops");
+            let r = rows(&g, &format!("{found} RETURN f.name AS name"));
+            assert_eq!(names(&r), right, "{case}: the ends found, roads {roads}: {r:?}");
+            let n = rows(&g, &format!("{found} RETURN count(f) AS n"));
+            assert_eq!(n, vec![vec![Value::Int(right.len() as i64)]], "{case}: the ends counted, roads {roads}");
+        }
+    }
+}
+
 #[test]
 fn it_engages_on_bi4s_shape() {
     // THE SHAPE MATTERS, and the first version of this test got it wrong. A

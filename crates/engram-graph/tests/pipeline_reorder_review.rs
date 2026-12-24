@@ -56,12 +56,12 @@ const OPT_FOLD: &str = "interp.pipeline optional fold";
 
 /// The hazards the two operators must survive, in ONE graph:
 ///
-///   - `dual` carries BOTH `:Country` and `:Region`, so a label UNION is a real
+///   - `dual` carries BOTH `:Country` and `:Agate`, so a label UNION is a real
 ///     constraint and not a contradiction that trivially counts zero;
 ///   - pe0 carries TWO KNOWS SELF-LOOPS, the shape where an undirected walk and
 ///     an undirected edge COUNT can disagree (the O and I sides name one edge);
 ///   - pe0→pe1 is a PARALLEL pair, so a reversed walk's multiplicity is visible;
-///   - places split three ways (`:Country` only, `:Region` only, both), so a
+///   - places split three ways (`:Country` only, `:Agate` only, both), so a
 ///     stamped label that is dropped or widened changes the count.
 ///
 /// IS_PART_OF: ci0,ci1→co0; ci2→co1; ci3→dual; ci4→rg0.
@@ -78,8 +78,8 @@ fn advg() -> Graph {
     let e = BTreeMap::new();
     let co0 = mk(&["Country"], "ck", 0);
     let co1 = mk(&["Country"], "ck", 1);
-    let dual = mk(&["Country", "Region"], "ck", 2);
-    let rg0 = mk(&["Region"], "ck", 3);
+    let dual = mk(&["Country", "Agate"], "ck", 2);
+    let rg0 = mk(&["Agate"], "ck", 3);
     let ci: Vec<u64> = (0..5).map(|n| mk(&["City"], "yk", n)).collect();
     let pe: Vec<u64> = (0..6).map(|n| mk(&["Person"], "pk", n)).collect();
     for (city, place) in [(0, co0), (1, co0), (2, co1), (3, dual), (4, rg0)] {
@@ -239,9 +239,9 @@ fn an_expression_over_count_star_is_still_admitted() {
 fn a_multi_label_node_pattern_is_conjunctive() {
     let g = advg();
     for (src, want) in [
-        ("MATCH (x:Country:Region) RETURN count(*) AS n", 1),
+        ("MATCH (x:Country:Agate) RETURN count(*) AS n", 1),
         ("MATCH (x:Country) RETURN count(*) AS n", 3),
-        ("MATCH (x:Region) RETURN count(*) AS n", 2),
+        ("MATCH (x:Agate) RETURN count(*) AS n", 2),
         ("MATCH (x:Person:City) RETURN count(*) AS n", 0),
     ] {
         assert_eq!(oracle_agrees(&g, src), vec![vec![i(want)]], "`{src}`");
@@ -257,7 +257,7 @@ fn a_multi_label_node_pattern_is_conjunctive() {
 fn a_dropped_paths_labels_intersect_on_the_surviving_occurrence() {
     let g = advg();
     let both = "MATCH (place:Country) \
-                MATCH (place:Region) \
+                MATCH (place:Agate) \
                 MATCH (city:City)-[:IS_PART_OF]->(place) \
                 RETURN count(*) AS n";
     assert_eq!(
@@ -272,7 +272,7 @@ fn a_dropped_paths_labels_intersect_on_the_surviving_occurrence() {
             4,
         ),
         (
-            "MATCH (place:Region) MATCH (city:City)-[:IS_PART_OF]->(place) \
+            "MATCH (place:Agate) MATCH (city:City)-[:IS_PART_OF]->(place) \
              RETURN count(*) AS n",
             2,
         ),

@@ -1,0 +1,237 @@
+# Engram's C ABI, as `cargo xtask capi-abi --bless` last recorded it: every
+# function, constant and type, one a line. The gate judges the next change
+# against this file: an addition needs a higher minor version, and a removal
+# or a changed signature or value a higher major one. Do not edit it.
+abi 0.1
+callback typedef void (*engram_log_callback)(void *user, int32_t level, const uint8_t *line, size_t len);
+const ENGRAM_ABI_MAJOR UINT32_C(0)
+const ENGRAM_ABI_MINOR UINT32_C(1)
+const ENGRAM_CATEGORY_CLIENT 2
+const ENGRAM_CATEGORY_DATABASE 5
+const ENGRAM_CATEGORY_FATAL 6
+const ENGRAM_CATEGORY_MISUSE 1
+const ENGRAM_CATEGORY_SECURITY 4
+const ENGRAM_CATEGORY_TRANSIENT 3
+const ENGRAM_COUNTER_BUSY_REFUSALS UINT32_C(2)
+const ENGRAM_COUNTER_HANDLES_ISSUED UINT32_C(4)
+const ENGRAM_COUNTER_LOG_LINES_DROPPED UINT32_C(3)
+const ENGRAM_COUNTER_PANICS_CAUGHT UINT32_C(0)
+const ENGRAM_COUNTER_STALE_HANDLES UINT32_C(1)
+const ENGRAM_DEFAULT_CLOSE_GRACE_MS UINT64_C(30000)
+const ENGRAM_DIRECTION_BOTH 2
+const ENGRAM_DIRECTION_INCOMING 1
+const ENGRAM_DIRECTION_OUTGOING 0
+const ENGRAM_ENC_COMPAT UINT32_C(1)
+const ENGRAM_ENC_FULL UINT32_C(0)
+const ENGRAM_ERR_ACCESS_MODE 2006
+const ENGRAM_ERR_ARGUMENT 2004
+const ENGRAM_ERR_AUDIT_UNAVAILABLE 4004
+const ENGRAM_ERR_AUTHENTICATION_RATE_LIMIT 5004
+const ENGRAM_ERR_BAD_OPTION_VALUE 1005
+const ENGRAM_ERR_BUSY 1014
+const ENGRAM_ERR_CLOSED 1002
+const ENGRAM_ERR_CLOSE_INCOMPLETE 9002
+const ENGRAM_ERR_CONFLICT 3001
+const ENGRAM_ERR_CONSTRAINT_CREATION_FAILED 2010
+const ENGRAM_ERR_CONSTRAINT_VIOLATION 2009
+const ENGRAM_ERR_END_OF_DATA 1018
+const ENGRAM_ERR_EXECUTION_FAILED 2008
+const ENGRAM_ERR_FEATURE_NOT_BUILT 1006
+const ENGRAM_ERR_FORBIDDEN 5002
+const ENGRAM_ERR_FORBIDDEN_IN_TRANSACTION 3005
+const ENGRAM_ERR_GRAPH_NOT_SERVED 6001
+const ENGRAM_ERR_INDEX_NOT_FOUND 2013
+const ENGRAM_ERR_INTERNAL 6002
+const ENGRAM_ERR_INVALID_ARGUMENT 1001
+const ENGRAM_ERR_INVALID_BOOKMARK 3004
+const ENGRAM_ERR_INVALID_HANDLE 1011
+const ENGRAM_ERR_INVALID_USAGE 2007
+const ENGRAM_ERR_INVALID_UTF8 1013
+const ENGRAM_ERR_IO 6005
+const ENGRAM_ERR_KEYS_UNAVAILABLE 4003
+const ENGRAM_ERR_LOCKED 6004
+const ENGRAM_ERR_MEMORY_CEILING 4005
+const ENGRAM_ERR_NOT_OFFERED 1010
+const ENGRAM_ERR_NOT_SUPPORTED 2003
+const ENGRAM_ERR_NULL_POINTER 1012
+const ENGRAM_ERR_OPEN_FAILED 6003
+const ENGRAM_ERR_OVERLOADED 4006
+const ENGRAM_ERR_PANICKED 1015
+const ENGRAM_ERR_POISONED 9001
+const ENGRAM_ERR_PROTOCOL 1008
+const ENGRAM_ERR_PROVIDER_UNAVAILABLE 4002
+const ENGRAM_ERR_RATE_LIMITED 4001
+const ENGRAM_ERR_REQUEST_INVALID 2011
+const ENGRAM_ERR_SEMANTIC 2002
+const ENGRAM_ERR_SESSION_CLOSED 1003
+const ENGRAM_ERR_STATEMENT_TIMED_OUT 2012
+const ENGRAM_ERR_SYNTAX 2001
+const ENGRAM_ERR_TIMED_OUT 1009
+const ENGRAM_ERR_TOKEN_EXPIRED 5003
+const ENGRAM_ERR_TRANSACTION_COMMIT_FAILED 3003
+const ENGRAM_ERR_TRANSACTION_START_FAILED 3002
+const ENGRAM_ERR_TRANSACTION_STATE 1007
+const ENGRAM_ERR_TYPE 2005
+const ENGRAM_ERR_UNAUTHORIZED 5001
+const ENGRAM_ERR_UNKNOWN_OPTION 1004
+const ENGRAM_ERR_WRONG_KIND 1017
+const ENGRAM_ERR_WRONG_MODE 1016
+const ENGRAM_FORMAT_ARROW 1
+const ENGRAM_FORMAT_PARQUET 0
+const ENGRAM_HEALTH_CLOSED 3
+const ENGRAM_HEALTH_CLOSING 1
+const ENGRAM_HEALTH_POISONED 2
+const ENGRAM_HEALTH_READY 0
+const ENGRAM_KIND_BOOL 1
+const ENGRAM_KIND_DATE 10
+const ENGRAM_KIND_DATETIME 13
+const ENGRAM_KIND_DURATION 15
+const ENGRAM_KIND_END (-1)
+const ENGRAM_KIND_FLOAT 3
+const ENGRAM_KIND_INT 2
+const ENGRAM_KIND_LIST 5
+const ENGRAM_KIND_LOCAL_DATETIME 14
+const ENGRAM_KIND_LOCAL_TIME 12
+const ENGRAM_KIND_MAP 6
+const ENGRAM_KIND_MATRIX 18
+const ENGRAM_KIND_NODE 7
+const ENGRAM_KIND_NULL 0
+const ENGRAM_KIND_PATH 9
+const ENGRAM_KIND_PEER 16
+const ENGRAM_KIND_RELATIONSHIP 8
+const ENGRAM_KIND_SPARSE 19
+const ENGRAM_KIND_STRING 4
+const ENGRAM_KIND_TIME 11
+const ENGRAM_KIND_VECTOR 17
+const ENGRAM_LOG_DEBUG 3
+const ENGRAM_LOG_ERROR 0
+const ENGRAM_LOG_INFO 2
+const ENGRAM_LOG_WARN 1
+const ENGRAM_MAX_CLIENT_LABEL_BYTES UINT32_C(256)
+const ENGRAM_MAX_DEPTH UINT32_C(64)
+const ENGRAM_OK 0
+const ENGRAM_RUN_READ_ONLY UINT32_C(1)
+const ENGRAM_SERVE_ALLOW_OFF_LOOPBACK UINT32_C(2)
+const ENGRAM_SERVE_ALLOW_UNAUTHENTICATED UINT32_C(1)
+const ENGRAM_TX_READ_ONLY UINT32_C(1)
+fn int32_t engram_backup(const uint8_t *data_dir, size_t data_dir_len, const uint8_t *out, size_t out_len, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_database_close(engram_database database, uint64_t grace_ms, engram_error *error_out);
+fn int32_t engram_database_compact(engram_database database, engram_error *error_out);
+fn int32_t engram_database_health(engram_database database, int32_t *health, engram_error *error_out);
+fn int32_t engram_database_open(engram_options options, engram_database *database_out, engram_error *error_out);
+fn int32_t engram_database_report(engram_database database, const uint8_t *name, size_t name_len, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_database_seal(engram_database database, engram_error *error_out);
+fn int32_t engram_database_serve(engram_database database, const uint8_t *address, size_t address_len, uint32_t flags, engram_server *server_out, engram_error *error_out);
+fn int32_t engram_database_sync(engram_database database, engram_error *error_out);
+fn int32_t engram_error_category(engram_error error, int32_t *category);
+fn int32_t engram_error_code(engram_error error, int32_t *code);
+fn int32_t engram_error_free(engram_error error);
+fn int32_t engram_error_message(engram_error error, const uint8_t **message, size_t *message_len);
+fn int32_t engram_error_retry_after_ms(engram_error error, int32_t *has_retry_after, uint64_t *milliseconds);
+fn int32_t engram_error_retryable(engram_error error, int32_t *retryable);
+fn int32_t engram_error_status(engram_error error, const uint8_t **status, size_t *status_len);
+fn int32_t engram_export(const uint8_t *data_dir, size_t data_dir_len, const uint8_t *out, size_t out_len, const uint8_t *label, size_t label_len, const uint8_t *properties, size_t properties_len, int32_t has_as_of, uint64_t as_of, int32_t format, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_export_with(engram_options options, const uint8_t *data_dir, size_t data_dir_len, const uint8_t *out, size_t out_len, const uint8_t *label, size_t label_len, const uint8_t *properties, size_t properties_len, int32_t has_as_of, uint64_t as_of, int32_t format, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_graph_call(engram_session session, const uint8_t *name, size_t name_len, const uint8_t *arguments, size_t arguments_len, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_graph_count_nodes(engram_session session, const uint8_t *label, size_t label_len, uint64_t *count, engram_error *error_out);
+fn int32_t engram_graph_count_relationships(engram_session session, const uint8_t *rel_type, size_t rel_type_len, uint64_t *count, engram_error *error_out);
+fn int32_t engram_graph_find_nodes(engram_session session, const uint8_t *label, size_t label_len, const uint8_t *property, size_t property_len, const uint8_t *value, size_t value_len, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_graph_fulltext_search(engram_session session, const uint8_t *index, size_t index_len, const uint8_t *query, size_t query_len, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_graph_neighbors(engram_session session, uint64_t id, int32_t direction, const uint8_t *rel_type, size_t rel_type_len, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_graph_node_add_labels(engram_session session, uint64_t id, const uint8_t *labels, size_t labels_len, int32_t *found, engram_error *error_out);
+fn int32_t engram_graph_node_create(engram_session session, const uint8_t *labels, size_t labels_len, const uint8_t *properties, size_t properties_len, uint64_t *id, engram_error *error_out);
+fn int32_t engram_graph_node_delete(engram_session session, uint64_t id, int32_t detach, int32_t *found, engram_error *error_out);
+fn int32_t engram_graph_node_get(engram_session session, uint64_t id, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_graph_node_remove_labels(engram_session session, uint64_t id, const uint8_t *labels, size_t labels_len, int32_t *found, engram_error *error_out);
+fn int32_t engram_graph_node_set_properties(engram_session session, uint64_t id, const uint8_t *properties, size_t properties_len, int32_t *found, engram_error *error_out);
+fn int32_t engram_graph_relationship_create(engram_session session, uint64_t start, const uint8_t *rel_type, size_t rel_type_len, uint64_t end, const uint8_t *properties, size_t properties_len, uint64_t *id, engram_error *error_out);
+fn int32_t engram_graph_relationship_delete(engram_session session, uint64_t id, int32_t *found, engram_error *error_out);
+fn int32_t engram_graph_relationship_get(engram_session session, uint64_t id, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_graph_vector_search(engram_session session, const uint8_t *index, size_t index_len, const float *vector, size_t dimension, uint32_t k, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_hash_password(const uint8_t *password, size_t password_len, uint8_t *verifier, size_t capacity, size_t *verifier_len, engram_error *error_out);
+fn int32_t engram_import(const uint8_t *data_dir, size_t data_dir_len, const uint8_t *input, size_t input_len, const uint8_t *label, size_t label_len, int32_t plaintext, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_import_with(engram_options options, const uint8_t *data_dir, size_t data_dir_len, const uint8_t *input, size_t input_len, const uint8_t *label, size_t label_len, int32_t plaintext, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_library_counter(uint32_t which, uint64_t *value);
+fn int32_t engram_library_live_handles(uint64_t *count);
+fn int32_t engram_library_version(const uint8_t **version, size_t *version_len);
+fn int32_t engram_log_set_callback(engram_log_callback callback, void *user, int32_t min_level, engram_error *error_out);
+fn int32_t engram_options_free(engram_options options);
+fn int32_t engram_options_new(engram_options *options_out, engram_error *error_out);
+fn int32_t engram_options_set(engram_options options, const uint8_t *key, size_t key_len, const uint8_t *value, size_t value_len, engram_error *error_out);
+fn int32_t engram_read_bool(engram_reader reader, int32_t *value, engram_error *error_out);
+fn int32_t engram_read_date(engram_reader reader, int64_t *days, engram_error *error_out);
+fn int32_t engram_read_datetime(engram_reader reader, int64_t *epoch_seconds, uint32_t *nanoseconds, int32_t *offset_seconds, const uint8_t **zone, size_t *zone_len, engram_error *error_out);
+fn int32_t engram_read_duration(engram_reader reader, int64_t *months, int64_t *days, int64_t *seconds, int32_t *nanoseconds, engram_error *error_out);
+fn int32_t engram_read_float64(engram_reader reader, double *value, engram_error *error_out);
+fn int32_t engram_read_int64(engram_reader reader, int64_t *value, engram_error *error_out);
+fn int32_t engram_read_kind(engram_reader reader, int32_t *kind, engram_error *error_out);
+fn int32_t engram_read_list(engram_reader reader, uint64_t *count, engram_error *error_out);
+fn int32_t engram_read_local_datetime(engram_reader reader, int64_t *epoch_seconds, uint32_t *nanoseconds, engram_error *error_out);
+fn int32_t engram_read_local_time(engram_reader reader, int64_t *nanoseconds, engram_error *error_out);
+fn int32_t engram_read_map(engram_reader reader, uint64_t *count, engram_error *error_out);
+fn int32_t engram_read_node(engram_reader reader, uint64_t *id, engram_error *error_out);
+fn int32_t engram_read_null(engram_reader reader, engram_error *error_out);
+fn int32_t engram_read_path(engram_reader reader, uint64_t *count, engram_error *error_out);
+fn int32_t engram_read_peer(engram_reader reader, uint32_t *realm, uint32_t *namespace, engram_error *error_out);
+fn int32_t engram_read_raw(engram_reader reader, const uint8_t **bytes, size_t *bytes_len, engram_error *error_out);
+fn int32_t engram_read_relationship(engram_reader reader, uint64_t *id, uint64_t *start, uint64_t *end, const uint8_t **rel_type, size_t *rel_type_len, engram_error *error_out);
+fn int32_t engram_read_skip(engram_reader reader, engram_error *error_out);
+fn int32_t engram_read_string(engram_reader reader, const uint8_t **text, size_t *text_len, engram_error *error_out);
+fn int32_t engram_read_time(engram_reader reader, int64_t *nanoseconds, int32_t *offset_seconds, engram_error *error_out);
+fn int32_t engram_read_vector_f32(engram_reader reader, const uint8_t **coordinates, size_t *count, engram_error *error_out);
+fn int32_t engram_reader_free(engram_reader reader);
+fn int32_t engram_reader_open(const uint8_t *bytes, size_t bytes_len, engram_reader *reader_out, engram_error *error_out);
+fn int32_t engram_restore(const uint8_t *backup, size_t backup_len, const uint8_t *data_dir, size_t data_dir_len, int32_t has_as_of, uint64_t as_of, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_result_column_count(engram_result result, size_t *count, engram_error *error_out);
+fn int32_t engram_result_column_name(engram_result result, size_t index, const uint8_t **name, size_t *name_len, engram_error *error_out);
+fn int32_t engram_result_fetch(engram_result result, size_t max_rows, size_t max_bytes, const uint8_t **chunk, size_t *chunk_len, size_t *rows, engram_error *error_out);
+fn int32_t engram_result_free(engram_result result);
+fn int32_t engram_result_next_row(engram_result result, int32_t *has_row, engram_error *error_out);
+fn int32_t engram_result_row_count(engram_result result, uint64_t *count, engram_error *error_out);
+fn int32_t engram_result_set_encoding(engram_result result, uint32_t encoding, engram_error *error_out);
+fn int32_t engram_server_accepting(engram_server server, int32_t *accepting, engram_error *error_out);
+fn int32_t engram_server_address(engram_server server, const uint8_t **address, size_t *address_len, engram_error *error_out);
+fn int32_t engram_server_free(engram_server server);
+fn int32_t engram_server_shutdown(engram_server server, uint64_t within_ms, int32_t *stopped, engram_error *error_out);
+fn int32_t engram_server_weakened(engram_server server, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_session_authenticate(engram_database database, const uint8_t *scheme, size_t scheme_len, const uint8_t *principal, size_t principal_len, const uint8_t *credential, size_t credential_len, int32_t has_graph, uint32_t realm, uint32_t namespace, engram_session *session_out, engram_error *error_out);
+fn int32_t engram_session_authenticate_from(engram_database database, const uint8_t *client, size_t client_len, const uint8_t *scheme, size_t scheme_len, const uint8_t *principal, size_t principal_len, const uint8_t *credential, size_t credential_len, int32_t has_graph, uint32_t realm, uint32_t namespace, engram_session *session_out, engram_error *error_out);
+fn int32_t engram_session_begin(engram_session session, uint32_t flags, const uint8_t *as_of_bookmark, size_t as_of_bookmark_len, engram_error *error_out);
+fn int32_t engram_session_close(engram_session session);
+fn int32_t engram_session_commit(engram_session session, const uint8_t **bookmark, size_t *bookmark_len, engram_error *error_out);
+fn int32_t engram_session_in_transaction(engram_session session, int32_t *in_transaction, engram_error *error_out);
+fn int32_t engram_session_last_bookmark(engram_session session, const uint8_t **bookmark, size_t *bookmark_len, engram_error *error_out);
+fn int32_t engram_session_open(engram_database database, engram_session *session_out, engram_error *error_out);
+fn int32_t engram_session_open_on(engram_database database, uint32_t realm, uint32_t namespace, engram_session *session_out, engram_error *error_out);
+fn int32_t engram_session_rollback(engram_session session, engram_error *error_out);
+fn int32_t engram_session_run(engram_session session, const uint8_t *statement, size_t statement_len, const uint8_t *params, size_t params_len, uint32_t flags, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_status_category(int32_t status, int32_t *category);
+fn int32_t engram_status_name(int32_t status, const uint8_t **name, size_t *name_len);
+fn int32_t engram_verify_backup(const uint8_t *backup, size_t backup_len, engram_result *result_out, engram_error *error_out);
+fn int32_t engram_write_bool(engram_writer writer, int32_t value, engram_error *error_out);
+fn int32_t engram_write_date(engram_writer writer, int64_t days, engram_error *error_out);
+fn int32_t engram_write_datetime(engram_writer writer, int64_t epoch_seconds, uint32_t nanoseconds, int32_t offset_seconds, const uint8_t *zone, size_t zone_len, engram_error *error_out);
+fn int32_t engram_write_duration(engram_writer writer, int64_t months, int64_t days, int64_t seconds, int32_t nanoseconds, engram_error *error_out);
+fn int32_t engram_write_float64(engram_writer writer, double value, engram_error *error_out);
+fn int32_t engram_write_int64(engram_writer writer, int64_t value, engram_error *error_out);
+fn int32_t engram_write_list(engram_writer writer, size_t count, engram_error *error_out);
+fn int32_t engram_write_local_datetime(engram_writer writer, int64_t epoch_seconds, uint32_t nanoseconds, engram_error *error_out);
+fn int32_t engram_write_local_time(engram_writer writer, int64_t nanoseconds, engram_error *error_out);
+fn int32_t engram_write_map(engram_writer writer, size_t count, engram_error *error_out);
+fn int32_t engram_write_null(engram_writer writer, engram_error *error_out);
+fn int32_t engram_write_string(engram_writer writer, const uint8_t *text, size_t text_len, engram_error *error_out);
+fn int32_t engram_write_time(engram_writer writer, int64_t nanoseconds, int32_t offset_seconds, engram_error *error_out);
+fn int32_t engram_write_vector_f32(engram_writer writer, const float *coordinates, size_t count, engram_error *error_out);
+fn int32_t engram_writer_bytes(engram_writer writer, const uint8_t **bytes, size_t *bytes_len, engram_error *error_out);
+fn int32_t engram_writer_free(engram_writer writer);
+fn int32_t engram_writer_new(engram_writer *writer_out, engram_error *error_out);
+fn int32_t engram_writer_reset(engram_writer writer, engram_error *error_out);
+fn uint32_t engram_abi_version(void);
+type engram_database uint64_t
+type engram_error uint64_t
+type engram_options uint64_t
+type engram_reader uint64_t
+type engram_result uint64_t
+type engram_server uint64_t
+type engram_session uint64_t
+type engram_writer uint64_t

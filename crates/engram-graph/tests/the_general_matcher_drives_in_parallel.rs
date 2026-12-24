@@ -29,43 +29,14 @@
 use std::collections::BTreeMap;
 
 use engram_cypher::{Value, parse_statement};
-use engram_graph::{Graph, ScopedExec, run_query};
+use engram_graph::{Graph, run_query};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
 
-#[derive(Debug)]
-struct TestExec {
-    width: usize,
-}
+#[path = "support/morsel_exec.rs"]
+mod morsel_exec;
 
-impl ScopedExec for TestExec {
-    fn width(&self) -> usize {
-        self.width
-    }
-    fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
-        let threads = self.width.min(n).max(1);
-        if threads <= 1 {
-            for i in 0..n {
-                f(i);
-            }
-            return;
-        }
-        let cursor = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    loop {
-                        let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        f(i);
-                    }
-                });
-            }
-        });
-    }
-}
+use morsel_exec::TestExec;
 
 /// A graph with enough driving rows to clear `parallel_min_rows`.
 fn corpus(people: usize, deg: usize) -> Graph {
@@ -113,7 +84,7 @@ fn differential_engaging(src: &str, engages: bool) -> Vec<Vec<Value>> {
     g.set_parallel_min_rows(2);
     g.set_exec(None);
     let serial = run(&g, src);
-    g.set_exec(Some(std::sync::Arc::new(TestExec { width: 4 })));
+    g.set_exec(Some(std::sync::Arc::new(TestExec(4))));
     let (parallel, t) = engram_observe::with_trace(|| run(&g, src));
     g.set_exec(None);
     assert_eq!(parallel, serial, "parallel and serial disagree on `{src}`");
@@ -223,7 +194,7 @@ fn a_query_error_still_surfaces_from_a_worker() {
     // An error raised inside a morsel must reach the caller, not be swallowed
     // with the morsel's buffer.
     let g = corpus(200, 8);
-    g.set_exec(Some(std::sync::Arc::new(TestExec { width: 4 })));
+    g.set_exec(Some(std::sync::Arc::new(TestExec(4))));
     let q = parse_statement("MATCH (a:P)-[:K]-(b:P) RETURN a.id / 0 AS boom").expect("parses");
     let got = run_query(&g, &q, BTreeMap::new());
     g.set_exec(None);
@@ -240,7 +211,7 @@ fn every_eligible_stage_parallelises_not_just_the_first() {
     // are identical either way, so no answer assertion could have caught it.
     let g = corpus(200, 8);
     g.set_parallel_min_rows(2);
-    g.set_exec(Some(std::sync::Arc::new(TestExec { width: 4 })));
+    g.set_exec(Some(std::sync::Arc::new(TestExec(4))));
     let src = "MATCH (a:P)-[:K]-(b:P) WHERE a.id < b.id WITH DISTINCT a, b \
                MATCH (b)-[:K]-(c:P) WHERE b.id < c.id WITH DISTINCT a, b, c \
                RETURN count(*) AS n";

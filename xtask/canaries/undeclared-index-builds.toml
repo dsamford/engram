@@ -1,0 +1,168 @@
+# Undeclared indexes built off the statements that seek them (ledger L-2709),
+# under a gate of GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2709-an-undeclared-build-ends-with-its-asker"
+gate = "D3"
+what = "the statement that seeks an undeclared index builds it on its own thread, and throws it away when its client gives up"
+file = "crates/engram-graph/src/index_asks.rs"
+old = '''
+            && crate::cancel::current().is_some()
+'''
+new = '''
+            && crate::cancel::current().is_none()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "index_ask_tests::a_build_goes_on_when_its_asker_is_stopped_and_serves_the_next"
+expect = "did not begin on the build thread"
+
+[[canary]]
+name = "d3-l2709-an-ended-build-leaves-its-askers-waiting"
+gate = "D3"
+what = "a statement that waits for a build the server's stop or the memory ceiling ended goes on waiting until its own time is up"
+file = "crates/engram-graph/src/index_asks.rs"
+old = '''
+        *self.ask.ended.lock().unwrap_or_else(|e| e.into_inner()) = true;
+'''
+new = '''
+        *self.ask.ended.lock().unwrap_or_else(|e| e.into_inner()) = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "index_ask_tests::a_servers_stop_ends_the_build_and_lets_its_askers_go"
+expect = "was left waiting"
+
+[[canary]]
+name = "d3-l2709-every-copy-of-a-statement-waits"
+gate = "D3"
+what = "every copy of a statement waits for the index they all seek, each holding an engine worker, until none is left to answer anything else"
+file = "crates/engram-graph/src/waits.rs"
+old = '''
+        .fetch_update(Relaxed, Relaxed, |n| (n < most).then_some(n + 1))
+'''
+new = '''
+        .fetch_update(Relaxed, Relaxed, |n| (n < most.max(1_000)).then_some(n + 1))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "index_ask_tests::copies_share_one_build_and_those_past_the_places_do_not_wait"
+expect = "a copy past the places waited for the build"
+
+[[canary]]
+name = "d3-l2709-a-small-build-waits-behind-a-large-one"
+gate = "D3"
+what = "every undeclared index is built by the one build thread, so a statement over a label of a few nodes waits out the build of a label of a million"
+file = "crates/engram-graph/src/index_asks.rs"
+old = '''
+        records.is_some_and(|n| n <= most)
+'''
+new = '''
+        records.is_some_and(|n| n <= most.min(1))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "index_ask_tests::a_small_index_is_had_while_a_large_one_is_built"
+expect = "waited behind the build of a large one"
+
+[[canary]]
+name = "d3-l2709-a-small-build-stopped-is-forgotten"
+gate = "D3"
+what = "a small build a statement was stopped in is asked of nobody, and the next statement begins it again"
+file = "crates/engram-graph/src/index_asks.rs"
+old = '''
+        if let Some(build) = build {
+            self.join_index_ask(key, prop, label);
+'''
+new = '''
+        if let Some(build) = build {
+            let _ = (key, prop, label);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "index_ask_tests::a_small_build_stopped_with_its_statement_is_left_to_the_thread"
+expect = "was asked of nobody"
+
+[[canary]]
+name = "d3-l2709-an-index-is-waited-for-under-no-count"
+gate = "D3"
+what = "statements wait for an index beside half the workers that wait for gathers, or for another tenant's, until no worker is left to answer a one-row seek"
+file = "crates/engram-graph/src/index_asks.rs"
+old = '''
+        let ended = match crate::waits::place() {
+'''
+new = '''
+        let ended = match crate::waits::place_within(usize::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "waits_tests::a_seek_is_answered_while_statements_of_two_graphs_wait_for_a_gather_and_an_index"
+expect = "a one-row seek was not answered while statements waited"
+
+[[canary]]
+name = "d3-l2709-a-builds-guard-is-waited-at-uncounted"
+gate = "D3"
+what = "a worker that waits for another's build of a declared index is not among those that wait, and as many more as half may wait beside it"
+file = "crates/engram-graph/src/waits.rs"
+old = '''
+    crate::gather_gate::is_a_servers_worker().then(|| {
+'''
+new = '''
+    (crate::gather_gate::is_a_servers_worker() && most() == usize::MAX).then(|| {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "waits_tests::a_worker_that_waits_at_a_builds_guard_is_counted_and_not_refused"
+expect = "at a build's guard were counted"
+
+[[canary]]
+name = "d3-l2721-a-graph-asks-a-thread-unasked"
+gate = "D3"
+what = "a statement of a graph with no build thread asks one for its index, and waits for a thread that never comes"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            index_build_on_thread: BoolCell::new(false),
+'''
+new = '''
+            index_build_on_thread: BoolCell::new(true),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "index_ask_tests::by_default_a_statement_builds_its_index_and_hands_it_to_nobody"
+expect = "a statement waited for a thread its graph does not have"
+
+[[canary]]
+name = "d3-l2721-a-server-runs-the-build-thread-unasked"
+gate = "D3"
+what = "a server started with no flag builds the undeclared indexes on a thread of its own"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            index_build_thread: false,
+'''
+new = '''
+            index_build_thread: true,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_gather_in_turn_leaves_workers_and_ends_at_a_stop"
+fn = "a_server_told_nothing_has_its_statements_wait_for_no_other"
+expect = "a server runs the index-build thread unasked"
