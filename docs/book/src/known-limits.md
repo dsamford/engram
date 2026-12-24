@@ -13,7 +13,7 @@ planned to go.
 | One process, with no clustering, replication or failover | Availability is "restart it". See [Availability](#availability-and-operations) |
 | No outside security test | Do not expose a server to a network you do not control. See [Security posture](./using/security.md) |
 | Memory is only partly divided between tenants | One tenant's load can still affect another's. See [Tenancy](#tenants-sharing-a-server) |
-| **Wrong answers:** `rand()` in the `WHERE` after a `WITH` | It can keep no rows, or the wrong share of them. See [Sampling with `rand()`](#sampling-with-rand) |
+| **Wrong answers:** `rand()` in a condition, a `MERGE` or a `LIMIT` | It can keep no rows, or the wrong share of them. See [Sampling with `rand()`](#sampling-with-rand) |
 | Not a Neo4j drop-in | Some Cypher is refused and the driver matrix is open. See [Cypher](#cypher) |
 | The default server is in memory | A restart loses everything unless you pass `--data-dir` or `--paged-dir`. See [Durability](#durability-per-mode) |
 | A default install keeps its unlock key on the data's disk | A stolen disk is readable. Configure [`[keys]`](reference/configuration-keys.md#keys) |
@@ -171,21 +171,36 @@ bare pattern used as a value to be refused, and Engram accepts it. The fourth di
 
 ### Sampling with `rand()`
 
-**A `rand()` condition after a `WITH` can give a wrong answer, with no error.** On 86,481 nodes this should count about
+**A condition that uses `rand()` can give a wrong answer, with no error.** On 86,481 nodes this should count about
 half of them, and has counted 0:
 
 ```cypher
 MATCH (c:Person) WITH c WHERE rand() < 0.5 RETURN count(c);
 ```
 
-The fault is open and its cause is not known. In the same test, the condition was right in the `WHERE` of the
-`MATCH`, together with a condition on the node:
+A condition that names no variable is taken for a constant. It can be asked once for all rows, or twice for one row.
+Threads that work side by side also start `rand()` from the same seed. The cause was found by reading the code, and by
+the code it reaches these forms too:
+
+| form | what can go wrong |
+|---|---|
+| A drawn value to look nodes up by: `WHERE n.k = toInteger(rand() * 5)`, `IN`, ranges, `STARTS WITH`, `id()`, a map in the pattern | One value is looked up and another is tested |
+| `MERGE (n:L {k: toInteger(rand() * 5)})` | It can create a `k` that exists |
+| `SKIP` or `LIMIT` by `rand()`, under `ORDER BY` | A page can come short |
+| Grouping by a drawn value | The same group can be printed twice |
+| `rand()` over the relationships of a path, in `EXISTS`, or in a pattern comprehension | One draw can stand for several rows |
+| `rand()` on the first of two `MATCH` clauses | It is drawn for a pair of rows |
+
+`randomUUID()` is affected only where a drawn value is looked up.
+
+In the same test the condition was right in the `WHERE` of the `MATCH`, together with a condition on the node:
 
 ```cypher
 MATCH (c:Person) WHERE c.name IS NOT NULL AND rand() < 0.5 RETURN count(c);
 ```
 
-It was also right after an `UNWIND`. `randomUUID()` was right in `WITH`, `RETURN`, maps and lists.
+By the code, these are not affected: `rand()` in `RETURN`, `SET`, `CREATE`, `CASE`, `ORDER BY rand()`, and in list
+functions over plain lists. To be safe, draw in the client and send the value as a parameter.
 
 ### Indexes and search
 
