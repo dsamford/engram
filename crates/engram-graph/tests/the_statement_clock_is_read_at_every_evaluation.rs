@@ -2,11 +2,11 @@
 //! L-2666): `Graph::statement_ms`, the one its transaction names where it
 //! names one. The graph's own clock, `Graph::wall_ms`, is read in the
 //! crate's sources only where the engine keeps time of its own — a pinned
-//! snapshot's expiry and the notes of walks given up — once as a statement
-//! starts, for its run, and to fall back on where no clock is named. An
-//! evaluation scope added later with the graph's
-//! own clock would read the server's time inside a replay that named
-//! another, silently; this holds the sources to the list.
+//! snapshot's expiry, the notes of walks given up and of entities met gone,
+//! and how often a log line is written — once as a statement starts, for its
+//! run, and to fall back on where no clock is named. An evaluation scope added
+//! later with the graph's own clock would read the server's time inside a
+//! replay that named another, silently; this holds the sources to the list.
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,13 @@ const OWN_CLOCK: &[(&str, &str)] = &[
     ("lib.rs", "let Some(now) = self.wall_ms() else {"),
     // The statement's clock where its transaction names none.
     ("lib.rs", "statement_clock().or_else(|| self.wall_ms())"),
+    // The age of a note on an entity met gone (ledger L-2704).
+    ("lib.rs", "let now_ms = self.wall_ms();"),
+    // How often the line on a gather past its estimate is written.
+    (
+        "batch.rs",
+        "crate::gather_gate::note_held(label, held.saturating_add(gather_joined(graph, reads, label)), *peak, graph.wall_ms());",
+    ),
     // The statement's clock read once, as it starts (ledger L-2669).
     ("interp.rs", "if let Some(now) = graph.wall_ms() {"),
 ];

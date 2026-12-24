@@ -295,8 +295,17 @@ fn authorization_below_the_statement_holds_over_the_wire() {
     let (code, m) = refused(&mut sam, "MATCH (n:Person) WHERE n.salary > 15 RETURN n.name");
     assert_eq!(code, FORBIDDEN);
     assert!(m.contains("salary"), "{m}");
-    let text = wait_for_export(&d, "\"event\":\"denied\"");
-    assert!(text.lines().any(|l| l.contains("\"event\":\"denied\"") && l.contains("READ")), "{text}");
+    // Pat's refused write is on the record already, so the wait is for the
+    // refused read itself.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = wait_for_export(&d, "\"event\":\"denied\"");
+        if text.lines().any(|l| l.contains("\"event\":\"denied\"") && l.contains("READ")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no refused read in the audit export:\n{text}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // Everything else sam reads as before.
     assert_eq!(ok(&mut sam, "MATCH (n) RETURN count(n)"), vec![vec![Value::Int(4)]]);
 
