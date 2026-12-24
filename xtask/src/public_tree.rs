@@ -111,6 +111,8 @@ const ALLOW: &[Allow] = &[
     // `cargo xtask d3` fails, and so `cargo xtask all`, which the release runs.
     Allow::File("xtask/sometimes-owed.txt"),
     Allow::File("xtask/counters-owed.txt"),
+    // The SNB statements two of engram-bench's tests compile in.
+    Allow::File("snb-statements.json"),
     // The fuzzing lane: targets, manifest and lockfile. Its own workspace, so
     // shipping it changes no gate of this one; the scheduled CI job needs it.
     Allow::Tree {

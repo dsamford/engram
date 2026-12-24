@@ -1,0 +1,128 @@
+[
+{
+"file": "snb/IS1",
+"line": 1,
+"text": "MATCH (n:Person {id: 10})-[:IS_LOCATED_IN]->(p:City) RETURN n.firstName AS firstName, n.lastName AS lastName, n.birthday AS birthday, n.locationIP AS locationIP, n.browserUsed AS browserUsed, p.id AS cityId, n.gender AS gender, n.creationDate AS creationDate",
+"id": "IS1",
+"choke": "CP-3.3,CP-2.4"
+},
+{
+"file": "snb/IS2",
+"line": 1,
+"text": "MATCH (:Person {id: 10})<-[:HAS_CREATOR]-(message) WITH message, message.id AS messageId, message.creationDate AS messageCreationDate ORDER BY messageCreationDate DESC, messageId ASC LIMIT 10 MATCH (message)-[:REPLY_OF*0..]->(post:Post), (post)-[:HAS_CREATOR]->(person) RETURN messageId, coalesce(message.content, message.content) AS messageContent, messageCreationDate, post.id AS postId, person.id AS personId, person.firstName AS personFirstName, person.lastName AS personLastName ORDER BY messageCreationDate DESC, messageId ASC",
+"id": "IS2",
+"choke": "CP-7.3,CP-1.3"
+},
+{
+"file": "snb/IS3",
+"line": 1,
+"text": "MATCH (n:Person {id: 10})-[r:KNOWS]-(friend) RETURN friend.id AS personId, friend.firstName AS firstName, friend.lastName AS lastName, r.creationDate AS friendshipCreationDate ORDER BY friendshipCreationDate DESC, toInteger(personId) ASC",
+"id": "IS3",
+"choke": "CP-2.4,CP-1.1"
+},
+{
+"file": "snb/IS4",
+"line": 1,
+"text": "MATCH (m:Message {id: 500}) RETURN m.creationDate AS messageCreationDate, m.content AS messageContent",
+"id": "IS4",
+"choke": "CP-3.3"
+},
+{
+"file": "snb/IS5",
+"line": 1,
+"text": "MATCH (m:Message {id: 500})-[:HAS_CREATOR]->(p:Person) RETURN p.id AS personId, p.firstName AS firstName, p.lastName AS lastName",
+"id": "IS5",
+"choke": "CP-2.4"
+},
+{
+"file": "snb/IS6",
+"line": 1,
+"text": "MATCH (m:Message {id: 500})-[:REPLY_OF*0..]->(p:Post)<-[:CONTAINER_OF]-(f:Forum)-[:HAS_MODERATOR]->(mod:Person) RETURN f.id AS forumId, f.title AS forumTitle, mod.id AS moderatorId, mod.firstName AS moderatorFirstName, mod.lastName AS moderatorLastName",
+"id": "IS6",
+"choke": "CP-7.3,CP-8.6"
+},
+{
+"file": "snb/IS7",
+"line": 1,
+"text": "MATCH (m:Message {id: 500})<-[:REPLY_OF]-(c:Comment)-[:HAS_CREATOR]->(p:Person) OPTIONAL MATCH (m)-[:HAS_CREATOR]->(a:Person)-[r:KNOWS]-(p) RETURN c.id AS commentId, c.content AS commentContent, c.creationDate AS commentCreationDate, p.id AS replyAuthorId, p.firstName AS replyAuthorFirstName, p.lastName AS replyAuthorLastName, CASE r WHEN null THEN false ELSE true END AS knows ORDER BY commentCreationDate DESC, replyAuthorId",
+"id": "IS7",
+"choke": "CP-5.2,CP-4.2"
+},
+{
+"file": "snb/IC2",
+"line": 1,
+"text": "MATCH (:Person {id: 10})-[:KNOWS]-(friend:Person)<-[:HAS_CREATOR]-(message:Message) WHERE message.creationDate <= 1356998400000 RETURN friend.id AS personId, friend.firstName AS personFirstName, friend.lastName AS personLastName, message.id AS postOrCommentId, message.content AS postOrCommentContent, message.creationDate AS postOrCommentCreationDate ORDER BY postOrCommentCreationDate DESC, toInteger(postOrCommentId) ASC LIMIT 20",
+"id": "IC2",
+"choke": "CP-2.1,CP-1.3"
+},
+{
+"file": "snb/IC3",
+"line": 1,
+"text": "MATCH (countryX:Country {name: 'Country0'}), (countryY:Country {name: 'Country1'}), (person:Person {id: 10}) WITH person, countryX, countryY LIMIT 1 MATCH (city:City)-[:IS_PART_OF]->(country:Country) WHERE country IN [countryX, countryY] WITH person, countryX, countryY, collect(city) AS cities MATCH (person)-[:KNOWS*1..2]-(friend)-[:IS_LOCATED_IN]->(city) WHERE NOT person = friend AND NOT city IN cities WITH DISTINCT friend, countryX, countryY MATCH (friend)<-[:HAS_CREATOR]-(message), (message)-[:IS_LOCATED_IN]->(country) WHERE 1325376000000 > message.creationDate >= 1293840000000 AND country IN [countryX, countryY] WITH friend, CASE WHEN country = countryX THEN 1 ELSE 0 END AS mx, CASE WHEN country = countryY THEN 1 ELSE 0 END AS my WITH friend, sum(mx) AS xCount, sum(my) AS yCount WHERE xCount > 0 AND yCount > 0 RETURN friend.id AS friendId, friend.firstName AS friendFirstName, friend.lastName AS friendLastName, xCount, yCount, xCount + yCount AS xyCount ORDER BY xyCount DESC, friendId ASC LIMIT 20",
+"id": "IC3",
+"choke": "CP-2.1,CP-8.2"
+},
+{
+"file": "snb/IC4",
+"line": 1,
+"text": "MATCH (person:Person {id: 10})-[:KNOWS]-(friend:Person), (friend)<-[:HAS_CREATOR]-(post:Post)-[:HAS_TAG]->(tag) WITH DISTINCT tag, post WITH tag, CASE WHEN 1293840000000 <= post.creationDate < 1325376000000 THEN 1 ELSE 0 END AS valid, CASE WHEN post.creationDate < 1293840000000 THEN 1 ELSE 0 END AS inValid WITH tag, sum(valid) AS postCount, sum(inValid) AS inValidPostCount WHERE postCount > 0 AND inValidPostCount = 0 RETURN tag.name AS tagName, postCount ORDER BY postCount DESC, tagName ASC LIMIT 10",
+"id": "IC4",
+"choke": "CP-5.2,CP-4.2"
+},
+{
+"file": "snb/IC5",
+"line": 1,
+"text": "MATCH (person:Person {id: 10})-[:KNOWS*1..2]-(friend) WHERE NOT person = friend WITH DISTINCT friend MATCH (friend)<-[membership:HAS_MEMBER]-(forum) WHERE membership.joinDate > 1262304000000 WITH forum, collect(friend) AS friends OPTIONAL MATCH (friend)<-[:HAS_CREATOR]-(post)<-[:CONTAINER_OF]-(forum) WHERE friend IN friends WITH forum, count(post) AS postCount RETURN forum.title AS forumName, postCount ORDER BY postCount DESC, forum.id ASC LIMIT 20",
+"id": "IC5",
+"choke": "CP-2.1,CP-1.2"
+},
+{
+"file": "snb/IC6",
+"line": 1,
+"text": "MATCH (knownTag:Tag {name: 'Music'}) WITH knownTag.id AS knownTagId MATCH (person:Person {id: 10})-[:KNOWS*1..2]-(friend) WHERE NOT person = friend WITH knownTagId, collect(DISTINCT friend) AS friends UNWIND friends AS f MATCH (f)<-[:HAS_CREATOR]-(post:Post), (post)-[:HAS_TAG]->(t:Tag {id: knownTagId}), (post)-[:HAS_TAG]->(tag:Tag) WHERE NOT t = tag WITH tag.name AS tagName, count(post) AS postCount RETURN tagName, postCount ORDER BY postCount DESC, tagName ASC LIMIT 10",
+"id": "IC6",
+"choke": "CP-7.3,CP-1.2"
+},
+{
+"file": "snb/IC8",
+"line": 1,
+"text": "MATCH (start:Person {id: 10})<-[:HAS_CREATOR]-(:Message)<-[:REPLY_OF]-(comment:Comment)-[:HAS_CREATOR]->(person:Person) RETURN person.id AS personId, person.firstName AS personFirstName, person.lastName AS personLastName, comment.creationDate AS commentCreationDate, comment.id AS commentId, comment.content AS commentContent ORDER BY commentCreationDate DESC, commentId ASC LIMIT 20",
+"id": "IC8",
+"choke": "CP-2.1,CP-1.3"
+},
+{
+"file": "snb/IC9",
+"line": 1,
+"text": "MATCH (root:Person {id: 10})-[:KNOWS*1..2]-(friend:Person) WHERE NOT friend = root WITH collect(DISTINCT friend) AS friends UNWIND friends AS friend MATCH (friend)<-[:HAS_CREATOR]-(message:Message) WHERE message.creationDate < 1356998400000 RETURN friend.id AS personId, friend.firstName AS personFirstName, friend.lastName AS personLastName, message.id AS commentOrPostId, message.content AS commentOrPostContent, message.creationDate AS commentOrPostCreationDate ORDER BY commentOrPostCreationDate DESC, message.id ASC LIMIT 20",
+"id": "IC9",
+"choke": "CP-7.3,CP-1.3"
+},
+{
+"file": "snb/IC11",
+"line": 1,
+"text": "MATCH (person:Person {id: 10})-[:KNOWS*1..2]-(friend:Person) WHERE NOT (person = friend) WITH DISTINCT friend MATCH (friend)-[workAt:WORK_AT]->(company:Company)-[:IS_LOCATED_IN]->(:Country {name: 'Country0'}) WHERE workAt.workFrom < 2015 RETURN friend.id AS personId, friend.firstName AS personFirstName, friend.lastName AS personLastName, company.name AS organizationName, workAt.workFrom AS organizationWorkFromYear ORDER BY organizationWorkFromYear ASC, toInteger(personId) ASC, organizationName DESC LIMIT 10",
+"id": "IC11",
+"choke": "CP-7.3,CP-2.1"
+},
+{
+"file": "snb/IC12",
+"line": 1,
+"text": "MATCH (tag:Tag)-[:HAS_TYPE|IS_SUBCLASS_OF*0..]->(baseTagClass:TagClass) WHERE tag.name = 'Music' OR baseTagClass.name = 'Music' WITH collect(tag.id) AS tags MATCH (:Person {id: 10})-[:KNOWS]-(friend:Person)<-[:HAS_CREATOR]-(comment:Comment)-[:REPLY_OF]->(:Post)-[:HAS_TAG]->(tag:Tag) WHERE tag.id IN tags RETURN friend.id AS personId, friend.firstName AS personFirstName, friend.lastName AS personLastName, collect(DISTINCT tag.name) AS tagNames, count(DISTINCT comment) AS replyCount ORDER BY replyCount DESC, toInteger(personId) ASC LIMIT 20",
+"id": "IC12",
+"choke": "CP-7.3,CP-8.1"
+},
+{
+"file": "snb/IC1",
+"line": 1,
+"text": "MATCH (p:Person {id: 10}), (friend:Person {firstName: 'Ana'}) WHERE NOT p = friend WITH p, friend MATCH path = shortestPath((p)-[:KNOWS*1..3]-(friend)) WITH min(length(path)) AS distance, friend ORDER BY distance ASC, friend.lastName ASC, toInteger(friend.id) ASC LIMIT 20 MATCH (friend)-[:IS_LOCATED_IN]->(friendCity:City) RETURN friend.id AS friendId, friend.lastName AS friendLastName, distance AS distanceFromPerson, friendCity.name AS friendCityName ORDER BY distanceFromPerson ASC, friendLastName ASC, toInteger(friendId) ASC LIMIT 20",
+"id": "IC1",
+"choke": "CP-7.5,CP-8.1"
+},
+{
+"file": "snb/IC13",
+"line": 1,
+"text": "MATCH (person1:Person {id: 10}), (person2:Person {id: 60}), path = shortestPath((person1)-[:KNOWS*]-(person2)) RETURN CASE path IS NULL WHEN true THEN -1 ELSE length(path) END AS shortestPathLength",
+"id": "IC13",
+"choke": "CP-7.5,CP-7.8"
+}
+]

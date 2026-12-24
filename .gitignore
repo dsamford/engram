@@ -41,6 +41,5 @@
 /neo4j-results-*.json
 /port-report.json
 /report-v*.json
-/snb-statements.json
 # Python bytecode, written by anything that imports a docs/bench script (ledger L-1872).
 __pycache__/
