@@ -18,7 +18,7 @@ These are directions and not dated promises.
 |---|---|
 | Column keys the client holds, so the server never sees the key or the plaintext | **next** in column encryption. It is the only form that root on the running server could not read. A [customer-held key](reference/configuration-keys.md#keystenant--customer-held-keys) is different: the server still unwraps it |
 | Memory divided between tenants | **partly built**. Budgets and an estimate of statement memory are divided. Caches and connection buffers are not. See [Memory](./known-limits-access.md#memory) |
-| Signed releases with a bill of materials | **written, never run**. The release workflow signs every asset, and no release has been built by it |
+| Signed releases with a bill of materials | **done** from 0.3.0. See [Verifying a release](./using/security.md#verifying-a-release) |
 | Fuzzing | **first layer built**: 26 targets over the pre-login surface, the parser, the configuration file and the on-disk decoders |
 | An external penetration test | **not started**. The security work is not finished until its findings are dealt with |
 

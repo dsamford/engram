@@ -85,6 +85,8 @@ fn assert_owner_only(path: &Path) {
                  $me, $null, $null, $null)).GetSddlForm('Owner')",
             ])
             .env("ENGRAM_ACL_OF", path)
+            // A parent PowerShell 7 hands on its own modules, which this one cannot load.
+            .env_remove("PSModulePath")
             .output()
             .expect("run powershell");
         let text = String::from_utf8_lossy(&out.stdout).to_string();

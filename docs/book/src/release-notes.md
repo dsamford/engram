@@ -132,7 +132,7 @@ These can make a statement faster or slower than the benchmarked build. None of 
 ## What is missing
 
 - **Clustering, replication and failover.** Engram is one process.
-- **An outside security test, and a signed release.** Do not expose a server to a network you do not control.
+- **An outside security test.** Do not expose a server to a network you do not control.
 - **Full separation of tenants' memory.** One tenant's load can still affect another's.
 - **Some of Neo4j's Cypher**: quantified path patterns, `point()`, `LOAD CSV`, property type constraints, and most of
   APOC. The Python driver must be version 6 or later.

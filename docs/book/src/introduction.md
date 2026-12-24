@@ -6,7 +6,7 @@ Neo4j drivers, or from inside your own program through a Rust crate or a C ABI.
 It runs as one process that owns one data directory. A graph can be larger than memory. Clients authenticate, and data
 files are encrypted, by default.
 
-> **Pre-release.** No outside security test has been run, no release is signed yet, there is no replication or failover,
+> **Before you rely on it.** No outside security test has been run, there is no replication or failover,
 > and one tenant's memory is only partly kept apart from another's. Do not expose a server to a network you do not control. Read [Known limits](./known-limits.md) before you
 > rely on it.
 

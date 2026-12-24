@@ -23,7 +23,7 @@ to assess any one control in detail.
   default install keeps its unlock material on the data's disk, so **a stolen
   disk carries both**: see [Deployment checklist](#deployment-checklist).
 - **Keep the server inside a network boundary you control.** No tenant has a
-  memory pool of its own, and no release has been signed yet.
+  memory pool of its own, and no outsider has tested the server's security.
 
 A *realm* is a tenant. A *namespace* is one graph of a realm, written `7/1` for
 namespace 1 of realm 7.
@@ -89,8 +89,8 @@ and keys in full.
   so one can slow another with legitimate work within its limits.
 - **Column keys apart from tenant keys.** Both live in one key table, under one
   custodian.
-- **The origin of a release.** No release carries a signature, an attestation
-  or an SBOM yet. See [Verifying a release](#verifying-a-release).
+- **The origin of a release before 0.3.0.** Those carry no signature. Check a
+  later one yourself: see [Verifying a release](#verifying-a-release).
 - **A database that authenticates nobody.** One opened inside a program through
   the library has security off unless the program turns it on. See
   [Embedded databases](./security-access.md#embedded-databases).
@@ -130,12 +130,10 @@ file and the reason for each step.
 
 ## Verifying a release
 
-**No release has been signed or attested yet.** The first signed release will
-be the first one the release workflow builds; until then, no asset has a
-signature or an attestation to verify. From that release on, each release's
-assets will be signed by the release workflow, with no key to lose: the
-signature binds each file to the repository, the workflow and the tag that
-built it. With
+**0.3.0 is the first signed release.** Earlier ones have no signature or
+attestation to verify. The release workflow signs each asset, with no key to
+lose: the signature binds each file to the repository, the workflow and the tag
+that built it. With
 [cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
 
 ```sh
@@ -155,8 +153,8 @@ command they give.
 Take neither the command nor the tag from anything that came with the assets,
 and run no command or script that did. Whoever could replace an asset could
 replace a file beside it too, and a check they wrote would report whatever they
-liked. The release workflow is written to run this same command on every asset
-before it publishes any, and to publish no script of its own.
+liked. The release workflow runs this same command on every asset before it
+publishes any, and publishes no script of its own.
 
 **Never use a regular expression for the identity.** A pattern that matches the
 workflow's path also matches a workflow of that name in any other repository,

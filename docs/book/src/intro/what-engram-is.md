@@ -17,7 +17,7 @@ serves every session. There is no cluster.
 | a graph database with no JVM and no cluster to run | every Neo4j feature, plugin or APOC procedure |
 | a graph larger than memory, from one process | a system an outside party has security-tested |
 | many clients updating the same records | the best available speed on heavy analytical joins |
-| the same engine as a server and inside a program | official support or signed releases today |
+| the same engine as a server and inside a program | official support |
 | vector, full-text and graph queries in one statement | spatial types and indexes |
 
 ## What it is good at

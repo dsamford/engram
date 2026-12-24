@@ -56,11 +56,10 @@ workspace denies `unsafe` outside
 
 ## Verifying a release
 
-**No release has been signed or attested yet**, 0.2.1 included: the release
-workflow is written and has never run. From the first release it builds, each
-release will publish a CycloneDX SBOM beside its binaries, and every asset will
-be signed keylessly with Sigstore, and given a build-provenance attestation, by
-that workflow. Verify an asset before running it,
+**0.3.0 is the first signed release.** Earlier ones carry no signature. The release
+workflow publishes a CycloneDX SBOM beside its binaries, signs every asset
+keylessly with Sigstore, and gives each a build-provenance attestation. Verify an
+asset before running it,
 against the exact identity of the workflow that signed it:
 
 ```sh
@@ -75,9 +74,8 @@ tag of the release you downloaded, such as `v0.3.0`, as you knew it before you
 downloaded anything. Take neither the command nor the tag from anything that
 came with the assets, and run no command or script that did. Whoever could
 replace an asset could replace a file beside it too, and a check they wrote
-would report whatever they liked. The release workflow is written to run this
-same command on every asset before it publishes any, and to publish no script
-of its own.
+would report whatever they liked. The release workflow runs this same command
+on every asset before it publishes any, and publishes no script of its own.
 
 Never use a regular expression for the identity. A pattern that matches the
 workflow's path also matches a workflow of that name in any other repository,

@@ -11,7 +11,7 @@ planned to go.
 | limit | what it means for you |
 |---|---|
 | One process, with no clustering, replication or failover | Availability is "restart it". See [Availability](#availability-and-operations) |
-| No outside security test, and no signed release yet | Do not expose a server to a network you do not control. See [Security posture](./using/security.md) |
+| No outside security test | Do not expose a server to a network you do not control. See [Security posture](./using/security.md) |
 | Memory is only partly divided between tenants | One tenant's load can still affect another's. See [Tenancy](#tenants-sharing-a-server) |
 | Not a Neo4j drop-in | Some Cypher is refused and the driver matrix is open. See [Cypher](#cypher) |
 | The default server is in memory | A restart loses everything unless you pass `--data-dir` or `--paged-dir`. See [Durability](#durability-per-mode) |

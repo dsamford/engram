@@ -1652,6 +1652,7 @@ fn the_key_tables_directory_is_owner_only(t: &Transit) {
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:ENGRAM_ACL_OF).Sddl"])
             .env("ENGRAM_ACL_OF", &held)
+            .env_remove("PSModulePath")
             .output()
             .expect("run powershell");
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();

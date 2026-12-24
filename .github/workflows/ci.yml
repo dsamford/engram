@@ -43,9 +43,12 @@ env:
   # This workspace links about 700 test binaries. With the dev profile's default
   # debug info that exhausted the runner — `ld terminated with signal 7 [Bus
   # error], core dumped` — and a linker that dies for want of memory reads
-  # exactly like a compile failure. Line tables are enough for a backtrace.
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  # exactly like a compile failure. Line tables then filled the runner's disk, so
+  # there is none: a backtrace names its functions and not their lines.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_PROFILE_DEV_STRIP: debuginfo
+  CARGO_PROFILE_TEST_STRIP: debuginfo
   # Optimise the TEST build, but keep debug assertions on.
   #
   # This engine's tests move real data — one repairs a table of a fifth of a
@@ -63,8 +66,13 @@ jobs:
   test:
     name: build and test
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 150
     steps:
+      # The test binaries need more disk than the image leaves free.
+      - name: Free the disk of tools this job does not use
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false

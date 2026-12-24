@@ -4,10 +4,6 @@ A release is made by pushing a tag. This page is for the maintainer who pushes
 it: what to prepare, how to try it with a release candidate, and what the
 workflow does.
 
-> **No release has been signed or attested yet.** The release workflow has never
-> run to its end. Until it does, treat its publish steps as untested, and start
-> with a release candidate.
-
 ## Cut a release
 
 1. **Pick the commit.** Its CI run passed, `CHANGELOG.md` and the
@@ -27,17 +23,6 @@ workflow does.
 4. **Read the run** ([what it must show](#read-the-run)).
 5. **Check the assets as a reader would** ([below](#check-the-assets-as-a-reader-would)).
 6. **Tag the release** on the same commit, as `v0.3.0`, and repeat steps 4 and 5.
-
-**After the first signed release.** These places say that no release is signed yet. Change them once a release's own run
-has succeeded and step 5 has passed, and not before:
-
-- `README.md` and [the introduction](../introduction.md), in the note at the top;
-- `SECURITY.md`, under "Verifying a release" and in the list of what you may not assume;
-- [Security posture](../using/security.md), in three places, and
-  [Hardening](../using/security-hardening.md);
-- [What Engram is](../intro/what-engram-is.md), [Known limits](../known-limits.md), the
-  [Roadmap](../roadmap.md) and the [release notes](../release-notes.md);
-- the note at the top of this page.
 
 For a cheaper first try, start the workflow by hand on a branch from the Actions
 tab. It does everything but publish, under that branch's identity. Started by

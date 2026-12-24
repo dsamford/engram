@@ -3,7 +3,7 @@
 A property-graph database written in Rust. You query it in openCypher, over the Bolt protocol with standard Neo4j
 drivers, or from inside your own program through a Rust crate or a C ABI.
 
-> **Pre-release.** No outside security test has been run, no release is signed yet, there is no replication or failover,
+> **Before you rely on it.** No outside security test has been run, there is no replication or failover,
 > and one tenant's memory is only partly kept apart from another's. Do not expose a server to a network you do not
 > control. Read [SECURITY.md](SECURITY.md) and [Known limits](docs/book/src/known-limits.md) first.
 
