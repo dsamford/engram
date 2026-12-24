@@ -113,6 +113,8 @@ const ALLOW: &[Allow] = &[
     Allow::File("xtask/counters-owed.txt"),
     // The SNB statements two of engram-bench's tests compile in.
     Allow::File("snb-statements.json"),
+    // Neo4j's verdicts on generated statements, which the type check's test compiles in.
+    Allow::File("crates/engram-cypher/tests/fixtures/neo4j-5.26.27-compile-verdicts.tsv"),
     // The fuzzing lane: targets, manifest and lockfile. Its own workspace, so
     // shipping it changes no gate of this one; the scheduled CI job needs it.
     Allow::Tree {

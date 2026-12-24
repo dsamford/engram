@@ -16,6 +16,7 @@ CALL (code) {
 RETURN patient, d.name
 ```
 Tenants need a grant, can only read it, and never see who else uses it. Graphs join on values; stored relationships stay inside one graph.
+How it works: <https://dsamford.github.io/engram/using/shared-namespaces.html>
 
 ## Security
 **On by default:** logins, encrypted data files, an audit trail, and TLS for anything beyond localhost.
@@ -25,11 +26,12 @@ Tenants need a grant, can only read it, and never see who else uses it. Graphs j
 - **Your keys:** built-in keystore or OpenBao, where a tenant can hold its own key. Destroy a tenant's keys and its data is unreadable.
 - **Audit:** hash-chained, so tampering shows. Logins, denials and admin actions are recorded.
 - **Two-person approval** for destroying keys, dropping a tenant and other one-way steps.
+More: <https://dsamford.github.io/engram/using/security.html>
 
 ## Under the hood
 - **Storage:** multi-version LSM. Commits are synced to disk before they're acknowledged, and graphs can outgrow RAM.
 - **Writes:** many concurrent writers, validated at commit.
-- **Queries:** in-memory adjacency tables, columnar batches, one query across every core, `EXPLAIN`/`PROFILE`.
+- **Queries:** adjacency tables, columnar batches, one query across every core, `EXPLAIN`/`PROFILE`.
 - **Search:** vector, BM25, sparse and hybrid, in the same query as your traversal.
 - **Algorithms:** PageRank, Louvain, WCC/SCC, SSSP, betweenness, k-shortest paths.
 - **Operations:** online backup, change feed, point-in-time reads, Prometheus.
@@ -40,17 +42,21 @@ Against Neo4j 5.26 Community and PostgreSQL 17, each alone on the same type of s
 - **Analytics (SNB BI):** faster than Neo4j on 18 of 20 queries, PostgreSQL on 14 of 22.
 - **64 clients:** 7,836 reads/s (Neo4j 3,408, PostgreSQL 1,466). All updating one node: 8,749/s (713, 571).
 - **Where we lose:** PostgreSQL wins heavy joins and most write loads. Neo4j also wins plain writes at 64 clients. Both win on money-transfer paths (FinBench).
+Every table: <https://dsamford.github.io/engram/measurements/three-engines-sf3-sf10.html>
 
 ## Hello, World
 ```cypher
 CREATE (:Greeting {text: 'Hello'})-[:GREETS]->(:Place {name: 'World'});
 MATCH (g:Greeting)-[:GREETS]->(p:Place) RETURN g.text + ', ' + p.name + '!';
 ```
-**Start here:** <https://github.com/dsamford/engram>
+**Code:** <https://github.com/dsamford/engram>
+**Book:** <https://dsamford.github.io/engram/>
+**Getting started:** <https://dsamford.github.io/engram/intro/getting-started.html>
 
 ## Know before you go
 - **Cypher:** 3,769 of 3,773 evaluated openCypher TCK scenarios pass. From newer Cypher and Neo4j, we don't have quantified path patterns, label expressions like `(n:A|B)`, `COLLECT {}`, `LOAD CSV`, spatial types, or APOC beyond five functions.
 - **Single node:** no clustering or failover.
 - **Security review:** no outside audit yet, so keep it off the open internet.
+All limits: <https://dsamford.github.io/engram/known-limits.html>
 
 What would you throw at it first?
