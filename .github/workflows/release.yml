@@ -48,7 +48,7 @@ jobs:
     steps:
       # The job's token stays out of the clone: the job publishes with `gh`
       # and GH_TOKEN, never with git, and no step before that needs it.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
@@ -96,7 +96,7 @@ jobs:
             --format json --spec-version 1.5 --target "$TARGET" \
             --override-filename engram-server.cdx
           mv crates/engram-server/engram-server.cdx.json dist/
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign, keylessly
         run: |
           for f in dist/*; do
@@ -179,7 +179,7 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" --verify-tag $prerelease --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md."
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ github.ref_name }}
           path: dist/
