@@ -3375,7 +3375,7 @@ pub enum SameQuestions {
 /// asked where it lives: key by key.
 ///
 /// A digest moves on any byte, line endings included: the checked-in SNB BI
-/// baselines were recorded under `snb-bi`, the file
+/// baselines were recorded under `snb-bi` digest `1e527223a70f57eb`, the file
 /// read with CRLF line endings, and until that digest was declared
 /// ([`crate::catalogue::EQUIVALENT_DIGESTS`]) the whole-file rule refused every
 /// candidate gated against them.

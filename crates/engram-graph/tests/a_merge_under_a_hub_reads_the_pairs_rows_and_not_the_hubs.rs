@@ -1,8 +1,8 @@
 //! A relationship MERGE between two bound nodes, under a hub, reads the
 //! pair's adjacency rows and not the hub's (ledger L-2310).
 //!
-//! An application's scan report digest
-//! d5b542ecf1a52adf on a loaded server: 14 runs, 105 s in two hours) is
+//! An application's scan report
+//! (on a loaded server: 14 runs, 105 s in two hours) is
 //!
 //! ```text
 //! UNWIND $rows AS row

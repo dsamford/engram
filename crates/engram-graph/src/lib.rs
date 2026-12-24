@@ -10010,6 +10010,7 @@ fn aligned_slot_bytes((members, values): &AlignedColumn) -> usize {
 
 /// What an aligned copy is charged: its slots and what its values hold on the
 /// heap.
+#[cfg(any(test, debug_assertions))]
 fn aligned_charge(copy: &AlignedColumn) -> usize {
     aligned_slot_bytes(copy) + copy.1.iter().map(value_heap_bytes).sum::<usize>()
 }
@@ -20949,7 +20950,7 @@ impl Graph {
     /// and outside them, the log's replay among it, the index holds. What it
     /// holds above `c` the log holds too, and is read again. A store whose
     /// clock is behind `c`, its log lost, refuses the file, over the set it
-    /// names as well ([`Graph::persisted_scoped_index_adopted`]). An earlier
+    /// names as well (`Graph::persisted_scoped_index_adopted`). An earlier
     /// build reads the file as it reads its own.
     ///
     /// Nothing is built here, and nothing is written by a store with no log,

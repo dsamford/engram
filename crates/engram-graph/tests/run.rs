@@ -2888,8 +2888,8 @@ fn constant_count_stages_answer_exactly_as_the_general_path() {
     // the stage is the carried groups x C. Covers `MATCH (t:Toadflax)
     // WITH count(t) AS threads MATCH (:Thyme)-[r:BLOOMS_IN_FORAGES_IN]->
     // (:Toadflax) RETURN threads, count(r)` (4.2 s) and `OPTIONAL MATCH
-    // (kc:Cowslip {chestnutRipple: true}) RETURN cveCount, cpeCount, count(kc)` (the
-    // last stage of. The general path is forced
+    // (kc:Cowslip {chestnutRipple: true}) RETURN cveCount, cpeCount, count(kc)` (a
+    // last stage). The general path is forced
     // with a predicate over a carried variable (a join, which declines) or
     // `id(v) >= 0` (a bare use, which the scan declines).
     let g = graph();
@@ -3201,7 +3201,7 @@ fn presence_only_reads_and_label_disjunction_pushdown_answer_exactly() {
     // elsewhere loads it anyway. And `MATCH (m) WHERE (m:A OR (m:B AND …))`
     // walks A ∪ B instead of every node, with the label booleans served
     // from membership rather than the label column. Both target
-    // `` (5.0 s on the production port):
+    // a statement (5.0 s on the production port):
     // `MATCH (m) WHERE (m:AlderCaraway OR (m:Buttercup AND m.chestnutThaw
     // = 'research')) AND m.content IS NOT NULL RETURN count(m)`.
     let g = graph();

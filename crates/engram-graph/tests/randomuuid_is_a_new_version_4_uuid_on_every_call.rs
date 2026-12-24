@@ -2,8 +2,8 @@
 //! system's random source, a new one on every call and every row, as Neo4j's.
 //!
 //! An application takes a node's write lock with `SET n.cinderBloom =
-//! randomUUID()` before its guard reads post-lock state (
-//! ``, `acquireWriteLock`), about 45 write statements. Engram
+//! randomUUID()` before its guard reads post-lock state,
+//! in about 45 write statements. Engram
 //! refused the call (`UnknownFunction`), so every one of them failed on the
 //! shadow's follower, and the rows they write diverged from Neo4j's unseen. A
 //! value computed once and reused, by a fold or a hoist out of a loop, would

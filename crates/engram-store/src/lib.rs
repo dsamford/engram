@@ -4,7 +4,7 @@
 //! # L3 — why READ COMMITTED with write locks, stated once more where the code is
 //!
 //! The plan calls this the largest single correction in the research. The
-//! incumbent's `` is its only correct CAS, and its correctness
+//! incumbent's guarded write is its only correct CAS, and its correctness
 //! depends on **write-lock-then-read** ordering: take the lock, read the
 //! CURRENT committed value, compare, write. Under snapshot isolation the read
 //! returns the transaction's snapshot instead, **every contender's guard

@@ -392,8 +392,9 @@ fn sddl(path: &Path) -> (String, String) {
     let (s, me) = (lines.next().unwrap_or_default(), lines.next().unwrap_or_default());
     assert!(
         out.status.success() && s.starts_with("O:") && me.starts_with("O:"),
-        "Get-Acl {}: {text}",
-        path.display()
+        "Get-Acl {}: {text}{}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
     );
     (s.to_string(), me[2..].to_string())
 }

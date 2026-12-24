@@ -98,7 +98,7 @@ fn the_template_matcher_is_exact_where_it_must_be() {
 
 /// Each baseline, the dialect it ran, and whether the gate has to answer
 /// "same questions?" key by key. Each is decided by its digest: the BI
-/// baselines were recorded under `snb-bi` (the file
+/// baselines were recorded under `snb-bi` digest `1e527223a70f57eb` (the file
 /// read with CRLF line endings, before two notes were reworded) and the
 /// Interactive one under its own earlier digest, each a declared pair with
 /// this tree's.

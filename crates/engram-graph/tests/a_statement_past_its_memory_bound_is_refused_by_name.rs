@@ -1269,8 +1269,8 @@ fn a_column_read_of_the_write_tail_holds_what_its_column_holds_not_the_records()
     assert!(peak <= MIB, "a column read of twice-written rows peaked at {peak} bytes on its meter");
 }
 
-/// An application's read of each finding's latest scan run
-/// `loadPreviousForScope`), its visibility predicates left out: every
+/// An application's read of each finding's latest scan run,
+/// its visibility predicates left out: every
 /// (scan run, finding) pair sorted newest run first, then the newest run of
 /// each finding kept.
 const REPORTED: &str = "MATCH (s:Oasis)-[:ORBITS]->(f:Cairn) WHERE s.repoId = $repoId AND s.branch = $branch \
@@ -1350,8 +1350,7 @@ fn a_read_of_each_findings_latest_oasis_holds_what_it_reads_of_them_under_a_smal
     );
 }
 
-/// An application's rank of a user's open emails
-/// the reprioritisation's step 5).
+/// An application's rank of a user's open emails.
 const RANK: &str = "MATCH (n:Alder {nodeType: 'email', userId: $userId}) WHERE n.classified = true AND \
                     (n.cedarFrond IS NULL OR n.cedarFrond IN ['clean', 'approved']) AND n.acornDew IS \
                     NULL AND (n.actionRequired = true OR n.deadline IS NOT NULL OR \

@@ -98,7 +98,7 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
 /// * `finbench.json`, 2026-09-28: three notes that said no corpus or loader
 ///   existed, marked superseded.
 /// * `snb-bi.json` as the harness that recorded the 0.2.0 comparison read it
-/// , declared 2026-10-07: the bytes of `51f30a97cca92150`
+///   (`1e527223a70f57eb`), declared 2026-10-07: the bytes of `51f30a97cca92150`
 ///   with CRLF line endings, from a Windows checkout of that one file; the
 ///   same 711 leaves. Against the current file it differs only in the two
 ///   notes of the 2026-09-28 pair above. Every BI statement Engram ran under
