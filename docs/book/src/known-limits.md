@@ -13,6 +13,7 @@ planned to go.
 | One process, with no clustering, replication or failover | Availability is "restart it". See [Availability](#availability-and-operations) |
 | No outside security test | Do not expose a server to a network you do not control. See [Security posture](./using/security.md) |
 | Memory is only partly divided between tenants | One tenant's load can still affect another's. See [Tenancy](#tenants-sharing-a-server) |
+| **Wrong answers:** `rand()` in the `WHERE` after a `WITH` | It can keep no rows, or the wrong share of them. See [Sampling with `rand()`](#sampling-with-rand) |
 | Not a Neo4j drop-in | Some Cypher is refused and the driver matrix is open. See [Cypher](#cypher) |
 | The default server is in memory | A restart loses everything unless you pass `--data-dir` or `--paged-dir`. See [Durability](#durability-per-mode) |
 | A default install keeps its unlock key on the data's disk | A stolen disk is readable. Configure [`[keys]`](reference/configuration-keys.md#keys) |
@@ -168,12 +169,31 @@ bare pattern used as a value to be refused, and Engram accepts it. The fourth di
 | `(?i)` uses simple case folding | `ß` does not match `ss` |
 | Extended regex mode is refused only as `(?x)` | `(?ix)` is accepted, and ignores the spaces in a pattern. See [Regular expressions](./reference/regex.md#what-is-refused) |
 
+### Sampling with `rand()`
+
+**A `rand()` condition after a `WITH` can give a wrong answer, with no error.** On 86,481 nodes this should count about
+half of them, and has counted 0:
+
+```cypher
+MATCH (c:Person) WITH c WHERE rand() < 0.5 RETURN count(c);
+```
+
+The fault is open and its cause is not known. In the same test, the condition was right in the `WHERE` of the
+`MATCH`, together with a condition on the node:
+
+```cypher
+MATCH (c:Person) WHERE c.name IS NOT NULL AND rand() < 0.5 RETURN count(c);
+```
+
+It was also right after an `UNWIND`. `randomUUID()` was right in `WITH`, `RETURN`, maps and lists.
+
 ### Indexes and search
 
 | limit | consequence or workaround |
 |---|---|
 | Full-text search has one analyzer, which splits on non-alphanumerics and lowercases | No stemming, stop words, synonyms, phrases, proximity, field boosts or fuzzy matching |
 | An index keeps the scoring it was created with | An index with no recorded scoring uses term frequency. Drop and create it to change. BM25's `k1` (1.2) and `b` (0.75) are fixed |
+| Without an index, `MERGE` or `MATCH` on a map of several properties looks nodes up by the first one only | `MERGE (x:L {a: $a, id: row.id})` reads the whole label for each row when every node has the same `a`. Write the most selective property first, or declare an index on it |
 | A trigram index covers one label and one string property of nodes | One non-string value under the property disables it. See [Trigram index](./reference/trigram-index.md) |
 | Trigram and sparse indexes are not persisted | They are built again at each start, or by the first query that needs them |
 | A vector index is persisted only beside a paged store | Otherwise it is built at each start |
@@ -230,6 +250,7 @@ bare pattern used as a value to be refused, and Engram accepts it. The fourth di
 | The row budget defaults to a quarter of the process's memory at 96 bytes a row | A query past it is refused. `--row-budget 0` removes the bound |
 | Parallel workers are a process-wide budget | A second concurrent analytical statement may run on one thread. Set `ENGRAM_PARALLEL_SLOTS` |
 | The fastest operators apply only to some query shapes | Others take a slower, correct path. [Conditions](./known-limits-engine.md#fast-operators) |
+| On a paged server, `MERGE` of a relationship between two known nodes slows down as segments collect, until its type has an adjacency table | Such lookups do not ask for the table. Walk the type once after a start. [How](./architecture/derived-structures-catalogue.md#lookups-of-one-pair-do-not-ask-for-a-table) |
 | Performance is measured at SF3 and SF10 only | [Known slow cases](./known-limits-engine.md#measured-weak-spots) |
 
 ## What is built but not reachable

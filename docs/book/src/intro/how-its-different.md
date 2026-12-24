@@ -162,7 +162,7 @@ Against Neo4j 5.26.31 Community and PostgreSQL 17.11, each alone in a 40-CPU, 14
 Three results reflect the design:
 
 - **Contended writes suit it.** At SF3 with 64 clients Engram completes 8,749 updates a second on one hot record, against
-  713 on Neo4j and 571 on PostgreSQL. Plain inserts suit the others: 12,677 new rows a second on PostgreSQL and
+  713 on Neo4j and 744 on PostgreSQL. Plain inserts suit the others: 12,793 new rows a second on PostgreSQL and
   5,795 on Neo4j, against Engram's 4,481.
 - **Short statements cost it.** Engram's losses concentrate where the work is interpreting each row and not
   traversing: BI 5, Interactive IS3 and FinBench's transfer-path queries. PostgreSQL wins the heavy BI joins, where hash

@@ -26,7 +26,7 @@ server. <!-- publish:headline:BEGIN -->Engram answered every query it was given<
 - **SNB Interactive**: no count, because five of its queries have no published figure.
 - **FinBench**: the mixed result. At SF1 Engram is faster than Neo4j on 8 of 12 queries and than PostgreSQL on 8 of 11. Both
   beat it on the transfer paths.
-- **Serving under load**: 7,836 read requests a second at SF3 with 64 clients, against 3,408 on Neo4j and 1,466 on PostgreSQL.
+- **Serving under load**: 7,836 read requests a second at SF3 with 64 clients, against 3,408 on Neo4j and 1,450 on PostgreSQL.
 
 These are not official LDBC results; the comparison page says what that means.
 

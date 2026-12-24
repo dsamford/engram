@@ -39,7 +39,7 @@ More: <https://dsamford.github.io/engram/using/security.html>
 Against Neo4j 5.26 Community and PostgreSQL 17, same server type (40 cores, 140 GB). LDBC-derived, not official LDBC results. 9M nodes, 53M relationships. Engram's build is from just before release.
 - **Pattern counting (LSQB):** fastest on all 9 queries. Typically 57× Neo4j, 7× PostgreSQL.
 - **Analytics (SNB BI):** faster than Neo4j on 18 of 20 queries, PostgreSQL on 14 of 22.
-- **64 clients:** 7,836 reads/s (Neo4j 3,408, PostgreSQL 1,466). All updating one node: 8,749/s (713, 571).
+- **64 clients:** 7,836 reads/s (Neo4j 3,408, PostgreSQL 1,450). All updating one node: 8,749/s (713, 744).
 - **Where we lose:** PostgreSQL wins heavy joins and most write loads. Neo4j wins plain writes at 64 clients. Both win money-transfer paths (FinBench).
 Every table: <https://dsamford.github.io/engram/measurements/three-engines-sf3-sf10.html>
 

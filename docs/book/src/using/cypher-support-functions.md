@@ -114,7 +114,7 @@ refuse durations.
 | `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2(y, x)` | a Float, in radians |
 | `degrees(x)`, `radians(x)`, `haversin(x)` | a Float |
 | `pi()`, `e()` | constants |
-| `rand()` | a pseudo-random Float from 0 up to 1. Its sequence repeats after a restart, so never use it for secrets |
+| `rand()` | a pseudo-random Float from 0 up to 1. Its sequence repeats after a restart, so never use it for secrets. In the `WHERE` after a `WITH` it can [give a wrong answer](../known-limits.md#sampling-with-rand) |
 
 ## Strings
 

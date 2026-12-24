@@ -97,6 +97,35 @@ A paged server also gets adjacency tables from
 [a fold](./paged-mode-spill-compaction.md#a-fold-also-builds-derived-structures), so its maintenance pass
 leaves a table that would need a rebuild for one of those.
 
+### Lookups of one pair do not ask for a table
+
+A graph asks for a table once its statements have walked 1,024 hops. Looking up the relationship between two
+nodes already found is not such a walk. `MERGE (a)-[:KNOWS]->(b)` does this, and so does a `MATCH` between two
+bound nodes. Without a table, each lookup searches every segment of a paged store, so it slows down as segments
+collect:
+
+| 300 lookups in one batch | time |
+|---|---|
+| no table, 1 segment | 11 ms |
+| no table, 14 segments | 22 ms |
+| no table, 37 segments | 52 ms |
+| with the table | 4 ms |
+
+With many writers on the same pairs, waiting adds up: in one test the longest write went from about 1 second
+to between 9 and 17.
+
+If a workload mostly merges relationships, walk the type once in each direction after a start. The `UNWIND`
+repeats the walk, so that a small graph passes 1,024 hops too:
+
+```cypher
+UNWIND range(1, 4) AS x MATCH (a:Person) MATCH (a)-[r:KNOWS]->(b) RETURN count(r);
+UNWIND range(1, 4) AS x MATCH (a:Person) MATCH (a)<-[r:KNOWS]-(b) RETURN count(r);
+```
+
+The table is built in the background, so lookups become fast shortly after. A lower
+[`--compact-after`](./paged-mode-spill-compaction.md#what-asks-for-a-compaction) keeps fewer segments, at the
+price of more compaction.
+
 ## Membership views
 
 A membership view holds the ids of a label's nodes: a sorted base, plus the ids added and removed since.
