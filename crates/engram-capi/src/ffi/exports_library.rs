@@ -27,7 +27,7 @@ pub unsafe extern "C" fn engram_abi_version() -> u32 {
     guard::value(0, || consts::ABI_VERSION)
 }
 
-/// The library's version, as text: for this release, `0.3.0`.
+/// The library's version, as text: for this release, `0.3.1`.
 ///
 /// `version` receives a pointer to it and `version_len` its length. The text
 /// lives for as long as the library is loaded.

@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "engram-audit"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "engram-crypto",
  "engram-key",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "engram-authz"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "argon2",
  "engram-crypto",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "engram-bao"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "engram-crypto",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "engram-blob"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "engram-crypto",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "engram-bolt"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "engram-audit",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "engram-crypto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "engram-cypher"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "engram-observe",
  "engram-proc",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "engram-graph"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -651,14 +651,14 @@ dependencies = [
 
 [[package]]
 name = "engram-key"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "engram-observe",
 ]
 
 [[package]]
 name = "engram-keystore"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "argon2",
  "blahaj",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "engram-log"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "engram-key",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "engram-objstore"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "engram-crypto",
@@ -693,11 +693,11 @@ dependencies = [
 
 [[package]]
 name = "engram-observe"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "engram-oidc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "engram-authz",
@@ -716,11 +716,11 @@ dependencies = [
 
 [[package]]
 name = "engram-proc"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "engram-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "arrow-array",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "engram-store"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "blake3",

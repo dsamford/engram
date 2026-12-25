@@ -37,7 +37,8 @@ job. The diagram shows its order; a step that fails stops the job.
 flowchart TD
     A["Clean checkout, no build cache"] --> B["cargo xtask all"]
     B --> C["Build and package the server"]
-    C --> D["Write the SBOM"]
+    C --> O["Start it on old processors"]
+    O --> D["Write the SBOM"]
     D --> E["Sign every asset"]
     E --> F["Verify every signature"]
     F --> G["Attest every asset"]
@@ -52,6 +53,7 @@ flowchart TD
 |---|---|
 | gates | `cargo xtask all`, over a vendored copy of the lock file |
 | build | `cargo build --release --locked -p engram-server`, packed with `LICENSE` and `NOTICE` as `engram-server-x86_64-unknown-linux-gnu.tar.gz` |
+| old processor | `.github/scripts/starts-on-an-old-processor.sh` starts the finished binary on two emulated processors, a Core 2 of 2006 and a first-generation Opteron, each with a sealed store and a TLS handshake, and refuses one that needs a glibc newer than 2.34 |
 | SBOM | `cargo-cyclonedx` 0.5.9 writes `engram-server.cdx.json`, a CycloneDX 1.5 list of every crate compiled into the server for that target |
 | sign | `cosign sign-blob`, keylessly, writes `<asset>.sigstore.json` beside each asset |
 | verify signatures | `cosign verify-blob` on each asset, against this repository's release workflow at this ref, exactly; the step fails unless it verified at least two |
@@ -60,8 +62,8 @@ flowchart TD
 | publish | a GitHub release named after the tag, with the assets and their bundles; a tag with a suffix, such as `-rc.1`, is a pre-release |
 
 When every step passes, the assets are also kept as the run's artifact,
-`release-<ref name>`. The one published binary is for x86-64 Linux with glibc;
-build others from source.
+`release-<ref name>`. The one published binary is for x86-64 Linux with
+glibc 2.34 or later, on any x86-64 processor; build others from source.
 
 GitHub stores attestations for a private repository only on GitHub Enterprise
 Cloud. On another plan a private repository's run stops at the attestation and

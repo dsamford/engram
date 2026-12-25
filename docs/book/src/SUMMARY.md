@@ -11,7 +11,7 @@
 - [How Engram is different](./intro/how-its-different.md)
 - [Using this book as an agent](./intro/for-agents.md)
 - [Announcing 0.3.0](./announcement.md)
-- [Release notes: 0.3.0](./release-notes.md)
+- [Release notes: 0.3](./release-notes.md)
 
 # Using Engram
 

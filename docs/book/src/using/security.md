@@ -147,7 +147,7 @@ cosign verify-blob engram-server-x86_64-unknown-linux-gnu.tar.gz \
 Type the command from this page. Releases are built, signed and tagged in
 `dsamford/engram` and nowhere else, so the identity names it; fill in `<tag>`
 yourself, from what you knew before you downloaded anything: the tag of the
-release you downloaded, such as `v0.3.0`. `cargo xtask docs` fails unless this
+release you downloaded, such as `v0.3.1`. `cargo xtask docs` fails unless this
 page and `SECURITY.md` name that repository, exactly, in every verification
 command they give.
 

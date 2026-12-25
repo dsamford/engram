@@ -221,7 +221,7 @@ const ALLOW: &[Allow] = &[
     // asserted in `ci.yml` against the assembled tree as well.
     Allow::Tree {
         dir: ".github",
-        exts: &["yml"],
+        exts: &["yml", "sh"],
     },
 ];
 
