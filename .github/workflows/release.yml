@@ -59,6 +59,33 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # TRIAL BRANCH ONLY, never on main: the check must see the published file
+      # of 0.3.0 fail, and for its reason.
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      - name: The check fails on the file of 0.3.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          old="$RUNNER_TEMP/old"
+          f=engram-server-x86_64-unknown-linux-gnu.tar.gz
+          mkdir "$old"
+          gh release download v0.3.0 -R "$GITHUB_REPOSITORY" -p "$f*" -D "$old"
+          cosign verify-blob "$old/$f" --bundle "$old/$f.sigstore.json" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity https://github.com/dsamford/engram/.github/workflows/release.yml@refs/tags/v0.3.0
+          tar -xzf "$old/$f" -C "$old"
+          sha256sum "$old/engram-server"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          qemu-x86_64 --version | head -n 1
+          for cpu in Conroe Opteron_G1; do
+            code=0
+            bash .github/scripts/starts-on-an-old-processor.sh "$old/engram-server" "$cpu" > "$old/log" 2>&1 || code=$?
+            cat "$old/log"
+            [ "$code" -ne 0 ] || { echo "THE CHECK IS BLIND on $cpu: it passed the file of 0.3.0"; exit 1; }
+            grep -qE "ended with (132|4) at its start on $cpu" "$old/log" || { echo "it failed for another reason on $cpu"; exit 1; }
+          done
       - run: rustup show active-toolchain || rustup toolchain install
       # NO build cache in this job. A cache is written by other runs — any job
       # on the default branch saves one that a tag's run restores — so
