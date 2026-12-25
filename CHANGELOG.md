@@ -2,6 +2,11 @@
 
 Dates are UTC.
 
+## 0.3.1 — 2026-12-25
+
+The Linux download starts on any x86-64 processor. The one of 0.3.0 needs a processor with AVX2 (about 2013 and later)
+and ends with an illegal instruction on others. Nothing else changed: if 0.3.0 starts for you, you need not update.
+
 ## 0.3.0 — 2026-12-24
 
 The first full public release. The [release notes](docs/book/src/release-notes.md) say what is in it, what changed after

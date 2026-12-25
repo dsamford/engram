@@ -10,7 +10,7 @@ edition = "2024"
 # manifest would make a release bump one edit per crate, and a missed one a
 # crate published at the wrong version — the kind of mistake that is permanent
 # on crates.io.
-version = "0.3.0"
+version = "0.3.1"
 # MIT, per the owner's decision: everything public, no open core.
 #
 # NOTE: the workspace declares the licence; the LICENSE file at the root is what
@@ -62,33 +62,33 @@ rust-version = "1.89"
 # consumer of the published crate resolves.
 #
 # These must move together with `workspace.package.version`.
-engram-observe = { path = "crates/engram-observe", version = "0.3.0" }
-engram-runtime = { path = "crates/engram-runtime", version = "0.3.0" }
-engram-key = { path = "crates/engram-key", version = "0.3.0" }
-engram-store = { path = "crates/engram-store", version = "0.3.0" }
-engram-log = { path = "crates/engram-log", version = "0.3.0" }
-engram-sim = { path = "crates/engram-sim", version = "0.3.0" }
-engram-exec = { path = "crates/engram-exec", version = "0.3.0" }
-engram-crypto = { path = "crates/engram-crypto", version = "0.3.0" }
-engram-objstore = { path = "crates/engram-objstore", version = "0.3.0" }
-engram-blob = { path = "crates/engram-blob", version = "0.3.0" }
-engram-server = { path = "crates/engram-server", version = "0.3.0" }
-engram-bench = { path = "crates/engram-bench", version = "0.3.0" }
-engram-proc = { path = "crates/engram-proc", version = "0.3.0" }
-engram-cypher = { path = "crates/engram-cypher", version = "0.3.0" }
-engram-graph = { path = "crates/engram-graph", version = "0.3.0" }
-engram-bolt = { path = "crates/engram-bolt", version = "0.3.0" }
-engram-tck = { path = "crates/engram-tck", version = "0.3.0" }
-engram-keystore = { path = "crates/engram-keystore", version = "0.3.0" }
-engram-authz = { path = "crates/engram-authz", version = "0.3.0" }
-engram-audit = { path = "crates/engram-audit", version = "0.3.0" }
-engram-bao = { path = "crates/engram-bao", version = "0.3.0" }
-engram-oidc = { path = "crates/engram-oidc", version = "0.3.0" }
+engram-observe = { path = "crates/engram-observe", version = "0.3.1" }
+engram-runtime = { path = "crates/engram-runtime", version = "0.3.1" }
+engram-key = { path = "crates/engram-key", version = "0.3.1" }
+engram-store = { path = "crates/engram-store", version = "0.3.1" }
+engram-log = { path = "crates/engram-log", version = "0.3.1" }
+engram-sim = { path = "crates/engram-sim", version = "0.3.1" }
+engram-exec = { path = "crates/engram-exec", version = "0.3.1" }
+engram-crypto = { path = "crates/engram-crypto", version = "0.3.1" }
+engram-objstore = { path = "crates/engram-objstore", version = "0.3.1" }
+engram-blob = { path = "crates/engram-blob", version = "0.3.1" }
+engram-server = { path = "crates/engram-server", version = "0.3.1" }
+engram-bench = { path = "crates/engram-bench", version = "0.3.1" }
+engram-proc = { path = "crates/engram-proc", version = "0.3.1" }
+engram-cypher = { path = "crates/engram-cypher", version = "0.3.1" }
+engram-graph = { path = "crates/engram-graph", version = "0.3.1" }
+engram-bolt = { path = "crates/engram-bolt", version = "0.3.1" }
+engram-tck = { path = "crates/engram-tck", version = "0.3.1" }
+engram-keystore = { path = "crates/engram-keystore", version = "0.3.1" }
+engram-authz = { path = "crates/engram-authz", version = "0.3.1" }
+engram-audit = { path = "crates/engram-audit", version = "0.3.1" }
+engram-bao = { path = "crates/engram-bao", version = "0.3.1" }
+engram-oidc = { path = "crates/engram-oidc", version = "0.3.1" }
 # The library: what a program that embeds Engram depends on.
-engram = { path = "crates/engram", version = "0.3.0" }
+engram = { path = "crates/engram", version = "0.3.1" }
 # The C ABI over the library: `engram_c`, a shared library and a header, for
 # every language that can call C. Listed here so its own tests can name it.
-engram-capi = { path = "crates/engram-capi", version = "0.3.0" }
+engram-capi = { path = "crates/engram-capi", version = "0.3.1" }
 
 # ── The one-`cc`-invocation purity rule ────────────────────────────────────
 #

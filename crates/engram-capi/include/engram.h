@@ -1031,7 +1031,7 @@ typedef void (*engram_log_callback)(void *user, int32_t level, const uint8_t *li
 ENGRAM_API uint32_t engram_abi_version(void);
 
 /*
- * The library's version, as text: for this release, `0.3.0`.
+ * The library's version, as text: for this release, `0.3.1`.
  *
  * `version` receives a pointer to it and `version_len` its length. The text
  * lives for as long as the library is loaded.

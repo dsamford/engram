@@ -32,11 +32,19 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   TARGET: x86_64-unknown-linux-gnu
+  # The oldest x86-64 there is, for every C file compiled into the server.
+  # Rust compiles for it unless told otherwise; a C compiler compiles for what
+  # its distribution chose, and Ubuntu 26.04 chose x86-64-v3. 0.3.0 was built
+  # there, and dies at its start on a processor without AVX. What is faster on
+  # a newer processor is chosen as the server runs, and stays in the binary.
+  CFLAGS_x86_64_unknown_linux_gnu: -march=x86-64 -mtune=generic
 
 jobs:
   release:
     name: build, SBOM, sign, verify, publish
-    runs-on: ubuntu-latest
+    # One system by name, never `latest`: which compiler and which glibc a
+    # release is built with changes when somebody changes it here.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       # attach the assets to the release
@@ -73,6 +81,20 @@ jobs:
           ENGRAM_CDEPS_SRC_DIRS: ${{ runner.temp }}/vendor
       - name: Build
         run: cargo build --release --locked -p engram-server
+      # Before anything is signed: the finished file starts, seals a store and
+      # answers a TLS handshake on two emulated processors: a Core 2 of 2006,
+      # and an Opteron of the first years of x86-64. The file is the same one
+      # after as before.
+      - name: Start it on old processors
+        run: |
+          set -eu
+          sha256sum target/release/engram-server | tee "$RUNNER_TEMP/server.sha256"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          for cpu in Conroe Opteron_G1; do
+            bash .github/scripts/starts-on-an-old-processor.sh target/release/engram-server "$cpu"
+          done
+          sha256sum --check "$RUNNER_TEMP/server.sha256"
       - name: Package
         run: |
           mkdir -p dist

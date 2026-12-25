@@ -70,7 +70,7 @@ cosign verify-blob <asset> --bundle <asset>.sigstore.json \
 
 Type the command from this page. Releases are built, signed and tagged in
 `dsamford/engram` and nowhere else, so the identity names it; `<tag>` is the
-tag of the release you downloaded, such as `v0.3.0`, as you knew it before you
+tag of the release you downloaded, such as `v0.3.1`, as you knew it before you
 downloaded anything. Take neither the command nor the tag from anything that
 came with the assets, and run no command or script that did. Whoever could
 replace an asset could replace a file beside it too, and a check they wrote

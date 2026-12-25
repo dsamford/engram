@@ -40,7 +40,7 @@ RETURN name, versions, edition;
 
 ```text
 name     versions     edition
-Engram   ["0.3.0"]    engram
+Engram   ["0.3.1"]    engram
 ```
 
 The version is the one the server was built from. If this call answers, the connection, the parser and the
