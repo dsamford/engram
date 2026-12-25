@@ -142,13 +142,32 @@ never blocks a record or a reply.
   counts as delivering once it has stayed up for two seconds, and lines sent on
   one closed sooner are sent again. A collector can therefore receive a line
   twice, and tell by its `seq`.
-- **Syslog can lose lines.** Past 100,000 waiting lines the oldest are dropped, and
-  counted in `engram_audit_export_dropped_total`. Lines still waiting when the server
-  ends are not sent after the restart. The chain holds every record, and the
-  collector sees the gap in `seq`.
+- **Syslog can lose lines**: see [the next section](#a-syslog-collector-can-miss-records).
 - A connect, a TLS handshake or a write that waits ten seconds fails. A collector
   that takes the connection and never reads looks like one that delivers, until
   the connection's buffers fill and a write waits ten seconds.
+
+### A syslog collector can miss records
+
+This is a known fault, and a fix is in work. At any retention, records can fail to
+reach a syslog collector that
+
+- is away while the server restarts: lines still waiting then are not sent after it;
+- takes lines more slowly than the trail writes them: past 100,000 waiting lines some
+  are dropped, and counted in `engram_audit_export_dropped_total`.
+
+They are not sent again. The server's own chain still holds them for as long as their
+[retention](./configuration-audit-records.md#retention-is-a-minimum), and the collector
+can tell by a jump in `seq`.
+
+**Until then, export to a file**, alone or beside syslog, and let your log shipper read
+it. A file target resumes from its own saved position after an outage or a restart. It
+misses a record only if it is out for longer than that record is kept, or if the machine
+loses power, which can take the last lines written.
+
+**To get missed records back**, add a `jsonl` target *after* the others, at a place in the
+list that has never been used, and restart. It is sent every record the chain still
+holds.
 
 ### An outage is on the chain
 

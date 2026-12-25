@@ -22,7 +22,15 @@ kind    = "syslog"
 address = "siem.example:6514"
 tls     = true
 ca      = "/etc/engram/siem-ca.pem"
+
+[[audit.export]]
+kind = "jsonl"
+path = "/var/log/engram/audit.jsonl"
 ```
+
+Keep the file beside the collector: [a syslog collector can miss
+records](../reference/configuration-audit.md#a-syslog-collector-can-miss-records), and the
+file is sent them after an outage or a restart.
 
 Check a chain at any time, without a server and without changing it:
 

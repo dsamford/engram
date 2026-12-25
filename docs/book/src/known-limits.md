@@ -66,6 +66,7 @@ See [Limits on logins](./known-limits-access.md#limits-on-logins).
 
 | limit | consequence or workaround |
 |---|---|
+| **A syslog export can miss records**, at any retention | It happens when the collector is away across a restart of the server, or slower than the trail. They are not sent again, but the server's own chain keeps them. Export to a file as well: [what to do](./reference/configuration-audit.md#a-syslog-collector-can-miss-records). A fix is in work |
 | A kill, a crash or a power loss publishes no beacon | Records cut from the chain's end since the last beacon go unnoticed. [Detail](./known-limits-access.md#beacons) |
 | While the trail is stalled, about 640 source addresses can fill the share of clients not yet logged on | Other logins are refused until the trail drains |
 | With many tenants each keeping records waiting, later records of a tenant are refused under `fail_closed` | Each served tenant's first record has a place of its own |
