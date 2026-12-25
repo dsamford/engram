@@ -220,6 +220,7 @@ functions over plain lists. To be safe, draw in the client and send the value as
 |---|---|
 | A statement estimated to need more than 3 MiB of stack is refused | For example, more than 57 `MATCH` clauses. [Table](./known-limits-engine.md#statement-size) |
 | `ORDER BY` over values of several types uses another order of types than Neo4j | Values of one type sort as in Neo4j. [The order](using/cypher-support-types.md#order) |
+| `round()` sends a negative number exactly half way away from zero | `round(-1.5)` is `-2.0`, where Neo4j gives `-1.0`. For Neo4j's answer write `floor(x + 0.5)` |
 | Durations have no order | `<` between two is null, and `ORDER BY` leaves them as ties. Sort by a number that fits your data, such as `d.days` |
 | A value built at run time may nest 128 deep | Refused by `MAX_VALUE_DEPTH` |
 | When one side of an `AND` or `OR` decides it, the other side is still evaluated unless it contains a subquery | An error about its value is ignored, so `true OR 1/0 = 1` is true. Any other error still ends the statement. See [A condition can guard its neighbour](using/cypher-support-types.md#a-condition-can-guard-its-neighbour) |

@@ -23,16 +23,16 @@ Each of these is refused. Nothing here is accepted and ignored.
 | `ON ERROR`, `REPORT STATUS`, `CONCURRENT TRANSACTIONS` | handle errors in the client |
 | `CALL proc` without parentheses, `YIELD *`, `OPTIONAL CALL` | `CALL proc() YIELD a, b` |
 | dynamic labels, types and keys on write: `SET n[$k] = 1`, `SET n:$(x)` | `SET n += $map` |
-| a parameter map in `MERGE (n $props)` | a map literal with named keys |
 | `OFFSET` in place of `SKIP` | `SKIP` |
 | `LOAD CSV` | send rows as a parameter, or [import a file](./datasets.md) |
 | `FINISH`, `INSERT`, `LET`, `FILTER` | `RETURN`, `CREATE`, `WITH` |
 | `CASE x WHEN > 3 THEN …` | `CASE WHEN x > 3 THEN …` |
-| `!=`, `\|\|` | `<>`, `+` |
+| `\|\|` | `+`, which also turns numbers into text |
 | points: `point()`, `point.distance()`, point indexes | store the coordinates as numbers |
 | `USE database`, `CREATE DATABASE`, `SHOW DATABASES` | [namespaces](./shared-namespaces.md) |
 | `SHOW FUNCTIONS`, `SHOW PROCEDURES`, `SHOW TRANSACTIONS` | [Functions](./cypher-support-functions.md), [Procedures](../reference/procedures.md) |
-| property type constraints: `IS :: STRING`, `IS TYPED` | check in the application |
+| property type constraints: `REQUIRE n.x IS :: STRING` | check in the application. The test itself, `n.x IS :: STRING`, works in any expression |
+| `IS TYPED` in place of `IS ::` | `IS ::` |
 | full-text indexes on relationships | full-text on a node |
 | APOC, other than five functions | see [the functions list](./cypher-support-functions.md) |
 
@@ -55,6 +55,7 @@ the hyperbolic functions, `trim(BOTH …)`, `round` with a precision, and `sum` 
 | `CREATE (n:P) SET n.a = 1`, where `P.a` is required | accepted | refused. [Constraints](./schema-constraints.md#set-required-properties-in-the-clause-that-creates) are checked at each clause |
 | `ORDER BY` over values of several types | its own order of types | [another order](./cypher-support-types.md#order) |
 | `-0.0 >= 0` | false | true |
+| `round(-1.5)`, and any other negative number exactly half way | `-1.0`: a tie goes up | `-2.0`: a tie goes away from zero |
 | `MATCH ()-[r:T\|T]->() RETURN count(r)` | twice the count of `T`, on one plan | the count of `T` |
 | `9007199254740993 = 9007199254740992.0` | false in 5.26.33, true in some earlier 5.26 releases | false |
 | a datetime from an epoch past year 999999999 | a wrong date | refused |
