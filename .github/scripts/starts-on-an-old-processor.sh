@@ -3,9 +3,10 @@
 #
 # Whether a built engram-server runs on an old x86-64 processor: started on an
 # emulated one, by default Intel's Core 2 of 2006, which has neither AVX nor
-# BMI; `Opteron_G1` has not even SSSE3, and is where x86-64 began. The processor must be asked, and not the build's settings: 0.3.0's C
-# code was compiled for a newer one by a compiler's own default, which no
-# setting of this repository names.
+# BMI; `Opteron_G1` has not even SSSE3, and is where x86-64 began. The
+# processor must be asked, and not the build's settings: 0.3.0's C code was
+# compiled for a newer one by a compiler's own default, which no setting of
+# this repository names.
 #
 # It has to START, with a store it seals, and to answer a TLS HANDSHAKE: the
 # start asks the processor what it can do, and the handshake runs the elliptic
@@ -18,8 +19,18 @@ cpu=${2:-Conroe}
 address=127.0.0.1:17687
 dir=$(mktemp -d)
 pid=
+# A stopped server closes its store before it ends. The next run wants its
+# address, so this one is not over until the server is.
 end() {
-  [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 60); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 1
+    done
+    kill -9 "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
   rm -rf "$dir"
 }
 trap end EXIT
