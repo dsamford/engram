@@ -109,7 +109,8 @@ refuses to boot on most of the mistakes below. Then, in this order:
    OpenBao, or an unlock file on another volume.
 4. Keep the audit trail's beacons on persistent storage on another disk, and
    export the trail to your collector.
-5. Grant no more than each role needs.
+5. Grant no more than each role needs. Deny by name what a role must never see: a grant on one label also shows
+   that label's nodes that [carry others](./administration-grants.md#hidden-nodes-and-relationships).
 6. Keep the server inside a network boundary you control. An unpublished
    address, a non-standard port or a missing DNS record is not a control.
 

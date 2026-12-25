@@ -19,11 +19,11 @@ harness in `crates/engram-bench` writes one result document for each engine and 
 | LSQB | SF3 | 9 / 9 / 9 of 9 | 9 of 9 (typically 57.0×) | 9 of 9 (typically 7.3×) |
 | LSQB | SF10 | 9 / 8 / 9 of 9 | 8 of 8 (typically 40.7×) | 9 of 9 (typically 7.0×) |
 | SNB Business Intelligence | SF3 | 28 / 20 / 28 of 28 | 18 of 20 (typically 5.0×) | 14 of 22 (typically 1.6×) |
-| SNB Business Intelligence | SF10 | 28 / 17 / 28 of 28 | 16 of 17 (typically 4.7×) | 12 of 22 (typically 1.2×) |
+| SNB Business Intelligence | SF10 | 28 / 17 / 28 of 28 | 16 of 17 (typically 4.7×) | 12 of 22 (typically 1.3×) |
 | SNB Interactive | SF3 | 21 / 21 / 21 of 21 | not given | not given |
 | SNB Interactive | SF10 | 21 / 21 / 21 of 21 | not given | not given |
-| FinBench | SF1 | 12 / 12 / 11 of 12 | 8 of 12 (typically 2.0×) | 8 of 11 (typically 1.9×) |
-| FinBench | SF10 | 12 / 12 / 11 of 12 | 7 of 12 (typically 1.3×) | 7 of 11 (typically 1.0×) |
+| FinBench | SF1 | 12 / 12 / 11 of 12 | 8 of 12 (typically 2.0×) | 8 of 11 (typically 1.8×) |
+| FinBench | SF10 | 12 / 12 / 11 of 12 | 7 of 12 (typically 1.3×) | 5 of 11 (typically 0.9×) |
 
 "Typically" is the geometric mean of the other engine's time over Engram's. Above 1×, Engram is faster. The rules are in
 [How faster, slower and level are decided](./index.md#how-faster-slower-and-level-are-decided). Two points about this table:
@@ -56,8 +56,8 @@ harness in `crates/engram-bench` writes one result document for each engine and 
 | Caches | The same cache for each engine: 32 GiB for SNB, stress and LSQB at SF10, and 8 GiB for LSQB at SF3 and FinBench. Other memory comes on top: Engram's adjacency tables and 8 GiB of property columns, Neo4j's 31 GiB heap, PostgreSQL's 256 MB for each sort. |
 | Parallelism | Engram and PostgreSQL may use 40 cores for one query. Neo4j Community runs each query on one thread, which is how that edition ships |
 | Engram's settings | `--prop-column-restamp --seal-after 1000000 --compact-after 512 --compact-every 14400`, and 40 workers. FinBench also ran with `--expand-truncation`. The other two ran with the cache and memory settings above |
-| Protocol | A fresh server for each family, a discarded pass, then recorded passes. At SF3 and SF1 Engram had three starts, with two recorded passes each for most families; the tables show the first pass, and its slowest pass decides a verdict. At SF10 it had **one start**, so the spread there is not known |
-| Spread | Over the three starts, a query's slowest pass was typically 14% above its fastest. For BI 7 and IC12 it was about twice |
+| Protocol | A fresh server for each family, a discarded pass, then recorded passes. At SF3 and SF1 Engram had three starts, with two recorded passes each for most families; the tables show the first pass, and its slowest pass decides a verdict. At SF10 it had **one start**, so the spread there is not known. PostgreSQL's SNB and FinBench figures come from three starts after a `VACUUM` of its tables, shown and judged the same way: the first pass, and its fastest pass decides a verdict |
+| Spread | Over the three starts, a query's slowest pass was typically 14% above its fastest. For BI 7 and IC12 it was about twice. PostgreSQL's three starts were typically 7% to 16% apart, and 36% on FinBench at SF1. These ranged further, in ms. SF10: IC1 139 to 678, IC4 919 to 4,178, IC5 4,892 to 12,968, BI 19 60 to 439. SF1: tcr1 8.7 to 35. IS5 went from 1.5 to 2.7 over both sizes. The cause was not looked for |
 | Security | Off on all three engines, and Engram's data was not encrypted |
 | Time limits | LSQB 30 minutes. BI 15 minutes, and 40 for Engram at SF10. Interactive 15. FinBench 15, and 10 for Engram |
 | Answers | Row counts agree between engines on every query that both answered, at every size |
@@ -89,34 +89,34 @@ need a library it does not include.
 
 | query | Engram SF3 | Neo4j SF3 | PostgreSQL SF3 | Engram SF10 | Neo4j SF10 | PostgreSQL SF10 |
 |---|---:|---:|---:|---:|---:|---:|
-| bi1 | 947 | 2,542 | 1,549 | 3,175 | 8,862 | 8,220 |
-| bi2a | 470 | 5,547 | 8,281 | 1,721 | 26,134 | 32,796 |
-| bi2b | 472 | 5,641 | 8,819 | 1,661 | 26,459 | 31,657 |
-| bi3 | 429 | 1,596 | 2,602 | 1,437 | 4,410 | 8,828 |
-| bi4 | 6,844 | 9,451 | 75.6 ³ | 21,973 | 42,117 | 207 ³ |
-| bi5 | 63.9 | 27.7 | 946 | 303 | 129 | 6,786 |
-| bi6 | 2,562 | 13,119 | 58.1 ³ | 15,841 | 88,241 | 202 ³ |
-| bi7 | 22.1 | 32.4 | 79.8 | 53.2 | 122 | 216 |
-| bi8a | 5,016 | 376,160 | 298 | 32,893 | timed out | 791 |
-| bi8b | 4,965 | 392,203 | 310 | 32,444 | timed out | 798 |
-| bi9 | 6,834 | 17,164 | 4,807 | 23,212 | 56,572 | 7,310 |
-| bi10a | 1,291 | not runnable ¹ | 21,306 | 6,851 | not runnable ¹ | 84,885 |
-| bi10b | 1,223 | not runnable ¹ | 21,667 | 6,745 | not runnable ¹ | 83,539 |
-| bi11 | 3,651 | 5,394 | 682 | 21,140 | 31,982 | 4,292 |
-| bi12 | 2,554 | 20,470 | 369 | 8,586 | 77,068 | 1,205 |
-| bi13 | 538 | 1,080 | 3,862 | 2,279 | 4,593 | 13,818 |
-| bi14a | 5,361 | 157,459 | 11,399 | 19,309 | 624,227 | 41,887 |
-| bi14b | 5,417 | 159,194 | 11,424 | 19,199 | 609,089 | 41,526 |
-| bi15a | 13,571 | not runnable ¹ | 5,197 | 45,878 | not runnable ¹ | 14,944 |
-| bi15b | 14,474 | not runnable ¹ | 5,017 | 46,499 | not runnable ¹ | 15,002 |
-| bi16a | 99.8 | 370 | 165 | 1,160 | 12,023 | 347 |
-| bi16b | 76.7 | 372 | 143 | 1,079 | 11,642 | 345 |
-| bi17 | 15,590 | 25,912 | 3,155 | 95,641 | out of memory | 16,621 |
-| bi18 | 74.3 | 131 | 364 | 4.5 | 6.3 | 10.3 |
-| bi19a | 4,070 | not runnable ¹ | 69.0 ³ | 79,311 | not runnable ¹ | 59.8 ³ |
-| bi19b | 3,432 | not runnable ¹ | 69.2 ³ | 75,282 | not runnable ¹ | 58.5 ³ |
-| bi20a | 86.8 | not runnable ¹ | 20.9 ³ | 570 | not runnable ¹ | 177 ³ |
-| bi20b | 56.0 | not runnable ¹ | 19.9 ³ | 398 | not runnable ¹ | 176 ³ |
+| bi1 | 947 | 2,542 | 1,569 | 3,175 | 8,862 | 8,823 |
+| bi2a | 470 | 5,547 | 9,328 | 1,721 | 26,134 | 31,858 |
+| bi2b | 472 | 5,641 | 8,578 | 1,661 | 26,459 | 31,817 |
+| bi3 | 429 | 1,596 | 2,589 | 1,437 | 4,410 | 9,698 |
+| bi4 | 6,844 | 9,451 | 71.5 ³ | 21,973 | 42,117 | 237 ³ |
+| bi5 | 63.9 | 27.7 | 967 | 303 | 129 | 5,489 |
+| bi6 | 2,562 | 13,119 | 52.1 ³ | 15,841 | 88,241 | 205 ³ |
+| bi7 | 22.1 | 32.4 | 73.3 | 53.2 | 122 | 261 |
+| bi8a | 5,016 | 376,160 | 296 | 32,893 | timed out | 947 |
+| bi8b | 4,965 | 392,203 | 301 | 32,444 | timed out | 938 |
+| bi9 | 6,834 | 17,164 | 4,711 | 23,212 | 56,572 | 7,704 |
+| bi10a | 1,291 | not runnable ¹ | 20,858 | 6,851 | not runnable ¹ | 95,652 |
+| bi10b | 1,223 | not runnable ¹ | 21,074 | 6,745 | not runnable ¹ | 89,438 |
+| bi11 | 3,651 | 5,394 | 665 | 21,140 | 31,982 | 4,380 |
+| bi12 | 2,554 | 20,470 | 370 | 8,586 | 77,068 | 1,154 |
+| bi13 | 538 | 1,080 | 3,682 | 2,279 | 4,593 | 14,232 |
+| bi14a | 5,361 | 157,459 | 11,331 | 19,309 | 624,227 | 43,615 |
+| bi14b | 5,417 | 159,194 | 11,099 | 19,199 | 609,089 | 45,074 |
+| bi15a | 13,571 | not runnable ¹ | 4,904 | 45,878 | not runnable ¹ | 15,402 |
+| bi15b | 14,474 | not runnable ¹ | 4,877 | 46,499 | not runnable ¹ | 15,638 |
+| bi16a | 99.8 | 370 | 147 | 1,160 | 12,023 | 370 |
+| bi16b | 76.7 | 372 | 141 | 1,079 | 11,642 | 382 |
+| bi17 | 15,590 | 25,912 | 3,121 | 95,641 | out of memory | 16,856 |
+| bi18 | 74.3 | 131 | 368 | 4.5 | 6.3 | 11.1 |
+| bi19a | 4,070 | not runnable ¹ | 69.3 ³ | 79,311 | not runnable ¹ | 436 ³ |
+| bi19b | 3,432 | not runnable ¹ | 70.3 ³ | 75,282 | not runnable ¹ | 439 ³ |
+| bi20a | 86.8 | not runnable ¹ | 22.0 ³ | 570 | not runnable ¹ | 177 ³ |
+| bi20b | 56.0 | not runnable ¹ | 20.2 ³ | 398 | not runnable ¹ | 176 ³ |
 
 Milliseconds. Neo4j's BI 4 at SF3 is from two fresh starts that ran that query alone. Inside the full family it took 36 to 40 s, and
 the cause is not known. Engram's figure is from the family run, so the two were not taken alike.
@@ -127,27 +127,27 @@ The read queries of a social network: seven short lookups (IS) and fourteen long
 
 | query | Engram SF3 | Neo4j SF3 | PostgreSQL SF3 | Engram SF10 | Neo4j SF10 | PostgreSQL SF10 |
 |---|---:|---:|---:|---:|---:|---:|
-| IC1 | 7.2 | 22.6 | 50.2 | 12.3 | 59.4 | 686 |
+| IC1 | 7.2 | 22.6 | 49.0 | 12.3 | 59.4 | 141 |
 | IC2 | not published ² | not published ² | not published ² | not published ² | not published ² | not published ² |
 | IC3 | not published ² | not published ² | not published ² | not published ² | not published ² | not published ² |
-| IC4 | 178 | 440 | 3,295 | 292 | 826 | 4,241 |
-| IC5 | 7,417 ⁴ | 6,426 | 2,112 | 23,810 ⁴ | 22,372 | 5,043 |
-| IC6 | 711 | 4,083 | 100 | 2,956 | 14,251 | 275 |
-| IC7 | 89.0 | 26.6 | 38.3 | 47.6 | 13.0 | 72.9 |
-| IC8 | 7.7 | 12.3 | 34.4 | 28.9 | 5.2 | 22.7 |
-| IC9 | 12.9 ⁴ | 7,574 | 490 | 25.8 ⁴ | 26,694 | 1,577 |
-| IC10 | 1,118 | 2,209 | 1,091 | 2,298 | 4,789 | 3,606 |
+| IC4 | 178 | 440 | 3,262 | 292 | 826 | 983 |
+| IC5 | 7,417 ⁴ | 6,426 | 2,194 | 23,810 ⁴ | 22,372 | 10,072 |
+| IC6 | 711 | 4,083 | 96.0 | 2,956 | 14,251 | 268 |
+| IC7 | 89.0 | 26.6 | 37.6 | 47.6 | 13.0 | 73.3 |
+| IC8 | 7.7 | 12.3 | 28.4 | 28.9 | 5.2 | 30.5 |
+| IC9 | 12.9 ⁴ | 7,574 | 497 | 25.8 ⁴ | 26,694 | 1,590 |
+| IC10 | 1,118 | 2,209 | 1,094 | 2,298 | 4,789 | 3,452 |
 | IC11 | not published ² | not published ² | not published ² | not published ² | not published ² | not published ² |
 | IC12 | not published ² | not published ² | not published ² | not published ² | not published ² | not published ² |
-| IC13 | 1.4 | 3.0 | 99.3 | 1.5 | 3.1 | 165 |
-| IC14 | 758 | 1,010 | 2,899 | 851 | 1,246 | 3,407 |
-| IS1 | 0.32 | 2.4 | 1.2 | 0.39 | 2.1 | 1.2 |
+| IC13 | 1.4 | 3.0 | 100 | 1.5 | 3.1 | 166 |
+| IC14 | 758 | 1,010 | 2,175 | 851 | 1,246 | 3,961 |
+| IS1 | 0.32 | 2.4 | 1.3 | 0.39 | 2.1 | 1.4 |
 | IS2 | not published ² | not published ² | not published ² | not published ² | not published ² | not published ² |
-| IS3 | 8.6 | 5.7 | 8.0 | 12.0 | 7.9 | 16.1 |
-| IS4 | 0.23 | 1.1 | 1.5 | 0.25 | 1.2 | 1.3 |
-| IS5 | 0.23 | 2.5 | 1.8 | 0.22 | 1.1 | 1.8 |
-| IS6 | 0.30 | 1.1 | 2.6 | 0.29 | 0.94 | 2.5 |
-| IS7 | 2.0 | 1.3 | 2.5 | 1.0 | 1.5 | 2.6 |
+| IS3 | 8.6 | 5.7 | 7.3 | 12.0 | 7.9 | 17.1 |
+| IS4 | 0.23 | 1.1 | 1.6 | 0.25 | 1.2 | 1.4 |
+| IS5 | 0.23 | 2.5 | 1.8 | 0.22 | 1.1 | 1.9 |
+| IS6 | 0.30 | 1.1 | 2.4 | 0.29 | 0.94 | 2.8 |
+| IS7 | 2.0 | 1.3 | 2.4 | 1.0 | 1.5 | 3.4 |
 
 Milliseconds.
 
@@ -158,18 +158,18 @@ most of the rest by a few milliseconds.
 
 | query | Engram SF1 | Neo4j SF1 | PostgreSQL SF1 | Engram SF10 | Neo4j SF10 | PostgreSQL SF10 |
 |---|---:|---:|---:|---:|---:|---:|
-| tcr1 | 65.0 | 16.1 | 32.6 | 638 | 61.5 | 46.3 |
-| tcr2 | 7.9 | 5.8 | 4.3 | 56.0 | 9.5 | 8.5 |
+| tcr1 | 65.0 | 16.1 | 9.1 | 638 | 61.5 | 44.9 |
+| tcr2 | 7.9 | 5.8 | 4.2 | 56.0 | 9.5 | 7.2 |
 | tcr3 | 0.34 | 3.5 | timed out | 0.45 | 13.4 | timed out |
-| tcr4 | 1.1 | 3.0 | 3.5 | 1.1 | 2.3 | 2.4 |
-| tcr5 | 13.0 | 6.1 | 4.0 | 30.0 | 5.4 | 4.5 |
-| tcr6 | 2.8 | 5.0 | 4.1 | 3.8 | 3.9 | 4.8 |
-| tcr7 | 1.7 | 7.8 | 2.8 | 2.8 | 3.4 | 2.6 |
-| tcr8 | 56.7 | 41.2 | 1,227 | 2,572 | 3,567 | 11,675 |
-| tcr9 | 2.3 | 3.7 | 3.7 | 3.4 | 5.0 | 3.8 |
-| tcr10 | 1.0 | 5.4 | 1.9 | 1.2 | 5.1 | 2.3 |
-| tcr11 | 0.35 | 2.2 | 2.1 | 0.47 | 1.6 | 2.2 |
-| tcr12 | 0.45 | 2.7 | 2.4 | 0.49 | 1.9 | 2.4 |
+| tcr4 | 1.1 | 3.0 | 3.7 | 1.1 | 2.3 | 2.6 |
+| tcr5 | 13.0 | 6.1 | 3.7 | 30.0 | 5.4 | 3.6 |
+| tcr6 | 2.8 | 5.0 | 4.0 | 3.8 | 3.9 | 4.3 |
+| tcr7 | 1.7 | 7.8 | 3.9 | 2.8 | 3.4 | 2.7 |
+| tcr8 | 56.7 | 41.2 | 1,211 | 2,572 | 3,567 | 11,662 |
+| tcr9 | 2.3 | 3.7 | 3.7 | 3.4 | 5.0 | 3.3 |
+| tcr10 | 1.0 | 5.4 | 1.8 | 1.2 | 5.1 | 2.0 |
+| tcr11 | 0.35 | 2.2 | 2.3 | 0.47 | 1.6 | 2.3 |
+| tcr12 | 0.45 | 2.7 | 2.6 | 0.49 | 1.9 | 2.5 |
 
 Milliseconds.
 
@@ -226,7 +226,7 @@ as a set of people. The rest differ because LDBC's Cypher and SQL texts ask diff
 
 ## What these numbers do not say
 
-- **One start at SF10** for every engine.
+- **One start at SF10** for Engram and Neo4j. PostgreSQL had three for SNB and FinBench.
 - **Neo4j is the Community edition.** Its Enterprise parallel runtime was not measured.
 - **PostgreSQL ran LDBC's own SQL**, with the indexes and precomputed tables that LDBC's scripts create.
 - **SF10 is the largest size.** SF30 and SF100 were not run.

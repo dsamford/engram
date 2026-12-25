@@ -129,6 +129,13 @@ A node is hidden if it carries a denied label, or if the role was granted only s
 hop, a pattern predicate, `EXISTS`, `COUNT` or a comprehension, and no aggregate counts it. No write reaches it, however its
 id was learned.
 
+> **To keep a label away, deny it.** A grant on `Person` alone shows every node that carries `Person`, whole: a node that is
+> both `Person` and `Payroll` is seen, and `labels(n)` names both. A deny wins over any grant:
+>
+> ```cypher
+> DENY READ ON GRAPH 7/1 NODES Payroll TO support
+> ```
+
 One thing shows through: a plain `DELETE` of a node joined by a relationship the session cannot see is refused as still
 connected.
 
