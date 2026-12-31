@@ -243,10 +243,11 @@ gate = "G2"
 what = "what a statement does is read without the body of a CALL subquery, so a procedure nested in one is held to no grant"
 file = "crates/engram-cypher/src/stmt.rs"
 old = '''
-            Clause::CallSubquery { query, .. } => self.query(query),
+            Clause::CallSubquery { query, batches, .. } => {
+                self.query(query);
 '''
 new = '''
-            Clause::CallSubquery { .. } => {}
+            Clause::CallSubquery { batches, .. } => {
 '''
 
 [[canary.must_fail]]

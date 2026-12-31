@@ -1,0 +1,109 @@
+# Names from around a body. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-with-in-a-body-lets-go-of-a-name-from-around"
+gate = "D3"
+what = "a WITH in a body takes away what the CALL lists: a name read behind it is not in scope"
+file = "crates/engram-cypher/src/clause/lasting.rs"
+old = '''
+    lasting.retain(|x| given.contains(x) || here.contains(x) || behind(x));
+'''
+new = '''
+    lasting.retain(|x| given.contains(x) || ((here.contains(x) || behind(x)) && x.is_empty()));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_name_from_around_stays_through_a_body"
+fn = "what_a_call_lists_is_read_behind_a_with"
+expect = "a name stays, with nodes"
+
+[[canary]]
+name = "d3-a-name-handed-on-beside-an-aggregate-is-a-key"
+gate = "D3"
+what = "a name handed on beside an aggregate is a key to group by: over no row there is no group, and the count is gone"
+file = "crates/engram-cypher/src/clause/lasting.rs"
+old = '''
+    proj.items.extend(names.iter().map(|x| ProjItem::handing_on(x, aggregates)));
+'''
+new = '''
+    proj.items.extend(names.iter().map(|x| ProjItem::handing_on(x, aggregates && x.is_empty())));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_name_from_around_stays_through_a_body"
+fn = "it_is_there_behind_an_aggregate_over_none"
+expect = "a name stays, empty"
+
+[[canary]]
+name = "d3-a-name-made-anew-is-handed-on-from-around"
+gate = "D3"
+what = "a name the body has made anew is taken for the one from around"
+file = "crates/engram-cypher/src/clause/lasting.rs"
+old = '''
+            lasting.remove(anew);
+'''
+new = '''
+            lasting.remove(anew.trim_matches(|_: char| true));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_name_from_around_stays_through_a_body"
+fn = "one_made_anew_is_the_bodys_own_from_there"
+expect = "made anew, and let go of"
+
+[[canary]]
+name = "d3-an-encrypted-value-handed-on-by-the-parser-is-no-key"
+gate = "D3"
+what = "an encrypted value the parser hands on beside an aggregate is not held as one a statement hands on there"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                || (aggregating && (it.hands_on().is_some() || !crate::interp::contains_aggregate(&it.expr)));
+'''
+new = '''
+                || (aggregating && !crate::interp::contains_aggregate(&it.expr));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_name_from_around_stays_through_a_body"
+fn = "an_encrypted_property_is_held_as_by_a_with_that_hands_it_on"
+expect = "one who may"
+
+[[canary]]
+name = "d3-a-node-from-around-is-as-it-was-before-the-body-wrote"
+gate = "D3"
+what = "behind an aggregate over no row a node from around reads as before the body wrote to it"
+file = "crates/engram-graph/src/interp/from_around.rs"
+old = '''
+    let from = written.as_ref().unwrap_or(&kept.row);
+'''
+new = '''
+    let from = written.as_ref().filter(|r| r.is_empty()).unwrap_or(&kept.row);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_name_from_around_stays_through_a_body"
+fn = "a_body_that_writes_has_the_node_as_it_stands"
+expect = "the node as it stands"
+
+[[canary]]
+name = "d3-names-are-handed-on-without-a-bound"
+gate = "D3"
+what = "a statement has any number of names handed on, made in the parser where no memory is charged and no stop is heard"
+file = "crates/engram-cypher/src/clause/lasting.rs"
+old = '''
+        self.0 = self.0.and_then(|left| left.checked_sub(asked));
+'''
+new = '''
+        self.0 = self.0.map(|left| left.saturating_sub(asked));
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_name_from_around_is_carried_where_it_is_read"
+fn = "names_are_handed_on_so_often_and_no_oftener"
+expect = "handed on past the bound, and not refused"

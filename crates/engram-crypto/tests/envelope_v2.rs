@@ -41,6 +41,7 @@ fn the_v2_layout_is_version_alg_epoch_stream_counter_body_tag() {
 fn a_v1_envelope_is_refused_and_names_no_epoch() {
     let mut s = Sealer::new(derive_dek(&MASTER, Realm(1)), StreamId(0));
     let mut env = s.seal(&secret(b"x")).into_vec();
+    assert!(open(&derive_dek(&MASTER, Realm(1)), &env).is_ok(), "the control: as it was sealed");
     env[0] = 1;
     assert!(open(&derive_dek(&MASTER, Realm(1)), &env).is_err());
     assert_eq!(envelope_key_epoch(&env), None);
@@ -50,6 +51,7 @@ fn a_v1_envelope_is_refused_and_names_no_epoch() {
 fn an_unknown_algorithm_is_refused() {
     let mut s = Sealer::new(derive_dek(&MASTER, Realm(1)), StreamId(0));
     let mut env = s.seal(&secret(b"x")).into_vec();
+    assert!(open(&derive_dek(&MASTER, Realm(1)), &env).is_ok(), "the control: as it was sealed");
     env[1] = 2;
     assert!(open(&derive_dek(&MASTER, Realm(1)), &env).is_err());
     assert_eq!(envelope_key_epoch(&env), None);

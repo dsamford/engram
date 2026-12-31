@@ -145,6 +145,11 @@ pub enum IndexKey {
     /// field `Value::eq3` compares ([`ZonedKey`]). Boxed, so that the many
     /// keys that are not one are no larger for it.
     ZonedDateTime(Box<ZonedKey>),
+    /// A value that has `=` and no order here (a boolean, a duration, a point,
+    /// a list): a digest two of them share exactly where they are equal
+    /// ([`set_unordered_digest`]). Above every other class, in an order that
+    /// says nothing.
+    Unordered([u8; 16]),
 }
 
 /// A datetime's key under an offset other than zero, or in a named zone
@@ -171,9 +176,38 @@ pub struct ZonedKey {
 /// spells it; `None` for what the table does not know.
 pub type ZoneTable = fn(zone: &str, utc_seconds: i64) -> (Option<i32>, Option<&'static str>);
 
-/// The zone table a zone-id datetime's key is made by, once it is given
-/// ([`set_zone_table`]).
-static ZONE_TABLE: std::sync::OnceLock<ZoneTable> = std::sync::OnceLock::new();
+/// The zone table a zone-id datetime's key is made by and its version, once
+/// it is given ([`set_zone_table`]).
+static ZONE_TABLE: std::sync::OnceLock<(ZoneTable, &'static str)> = std::sync::OnceLock::new();
+
+/// The digest of a value, as it is stored, that has `=` and no order: `None`
+/// for one of another kind, and for one that is under no key.
+pub type UnorderedDigest = fn(tagged: &[u8]) -> Option<[u8; 16]>;
+
+/// What makes an [`IndexKey::Unordered`], once it is given.
+static UNORDERED_DIGEST: std::sync::OnceLock<UnorderedDigest> = std::sync::OnceLock::new();
+
+/// Give the store what an [`IndexKey::Unordered`] is made by: which values are
+/// equal is known to the layer that compares them, and it hands the store
+/// this one function, once, before an index is built; the first given stands.
+/// Until it is given such a value is under no key and counted as left out.
+pub fn set_unordered_digest(digest: UnorderedDigest) {
+    let _ = UNORDERED_DIGEST.set(digest);
+}
+
+/// Whether `image`, a range index's file, says that its keys were made by a zone
+/// table while this process was given none: it is refused for that alone.
+pub(crate) fn awaits_a_zone_table(image: &[u8]) -> bool {
+    // The mark, the vintage and the count; then the byte that says so, and
+    // how long the version's text is.
+    let says = image.starts_with(RangeIndex::MAGIC) && image.get(24) == Some(&1);
+    says && ZONE_TABLE.get().is_none() && image.get(25..33).is_some_and(|len| len != [0; 8])
+}
+
+/// The version of the zone table given; empty before one is.
+fn zone_table_version() -> &'static str {
+    ZONE_TABLE.get().map_or("", |(_, version)| version)
+}
 
 /// Give the store the zone table (ledger L-2254). A datetime stored with a
 /// zone's id takes its offset from the zone at its instant when it is read
@@ -183,8 +217,13 @@ static ZONE_TABLE: std::sync::OnceLock<ZoneTable> = std::sync::OnceLock::new();
 /// a statement compares. The store holds no zone table, so the layer that
 /// does hands it this one function, once; the first given stands. Until it
 /// is given, a key takes the offset and the spelling stored.
-pub fn set_zone_table(table: ZoneTable) {
-    let _ = ZONE_TABLE.set(table);
+///
+/// `version` names the table: another may give a zone another offset at one
+/// instant, and keys made by the two are not of one order. So a file that
+/// holds a key in a named zone says by which it was made
+/// ([`RangeIndex::from_bytes`]).
+pub fn set_zone_table(table: ZoneTable, version: &'static str) {
+    let _ = ZONE_TABLE.set((table, version));
 }
 
 impl Eq for IndexKey {}
@@ -204,6 +243,7 @@ impl Ord for IndexKey {
             (DateTime(..) | ZonedDateTime(..), DateTime(..) | ZonedDateTime(..)) => {
                 self.datetime_fields().cmp(&other.datetime_fields())
             }
+            (Unordered(a), Unordered(b)) => a.cmp(b),
             // Cross-type: tag-class order, stable and documented as arbitrary.
             _ => self.class().cmp(&other.class()),
         }
@@ -232,6 +272,7 @@ impl IndexKey {
             IndexKey::LocalTime(_) => 5,
             IndexKey::DateTime(..) | IndexKey::ZonedDateTime(..) => 6,
             IndexKey::LocalDateTime(..) => 7,
+            IndexKey::Unordered(_) => 8,
         }
     }
 
@@ -252,6 +293,33 @@ impl IndexKey {
         }
     }
 
+    /// Whether the zone table may have had a part in it: a datetime's in a
+    /// named zone has its offset, and a list may hold such a datetime.
+    fn is_the_zone_tables(&self) -> bool {
+        match self {
+            IndexKey::ZonedDateTime(k) => k.zone.is_some(),
+            IndexKey::Unordered(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The keys of a time's own class, `[low, high)`: every date for a date's,
+    /// and so on. `None` for a number's or a string's, whose bounds have rules
+    /// of their own, and for a value's with no order, which has no range.
+    pub fn class_of_times(&self) -> Option<(IndexKey, IndexKey)> {
+        let (dates, times) = (IndexKey::Date(i64::MIN), IndexKey::Time(i64::MIN, i32::MIN));
+        let (local_times, datetimes) = (IndexKey::LocalTime(i64::MIN), IndexKey::datetime(i64::MIN, 0, i32::MIN, None));
+        let (local_datetimes, last) = (IndexKey::LocalDateTime(i64::MIN, 0), IndexKey::Unordered([0; 16]));
+        Some(match self {
+            IndexKey::Int(_) | IndexKey::Float(_) | IndexKey::Str(_) | IndexKey::Unordered(_) => return None,
+            IndexKey::Date(_) => (dates, times),
+            IndexKey::Time(..) => (times, local_times),
+            IndexKey::LocalTime(_) => (local_times, datetimes),
+            IndexKey::DateTime(..) | IndexKey::ZonedDateTime(_) => (datetimes, local_datetimes),
+            IndexKey::LocalDateTime(..) => (local_datetimes, last),
+        })
+    }
+
     /// A datetime key's fields in the order they compare: the instant, the
     /// offset, the zone's id. `None` for a key of any other class.
     fn datetime_fields(&self) -> Option<(i64, u32, i32, Option<&str>)> {
@@ -262,8 +330,8 @@ impl IndexKey {
         }
     }
 
-    /// Interpret a tagged value as an index key. `None` for types this index
-    /// does not order (which the build COUNTS rather than skips silently).
+    /// Interpret a tagged value as an index key. `None` for a value under no
+    /// key (which the build COUNTS rather than skips silently).
     ///
     /// Temporals are ordered since 2026-09-24. Before that every typed date
     /// was unindexable, so on a corpus with typed temporals a range index over
@@ -292,7 +360,7 @@ impl IndexKey {
             // as `lt3` compares it.
             t if t == Tag::TIME => {
                 let offset = i32::from_le_bytes(tagged.get(9..13)?.try_into().ok()?);
-                Some(IndexKey::Time(i64_at(1)? - i64::from(offset) * 1_000_000_000, offset))
+                Some(IndexKey::Time(i64_at(1)?.checked_sub(i64::from(offset) * 1_000_000_000)?, offset))
             }
             // [nanos i64]
             t if t == Tag::LOCAL_TIME => Some(IndexKey::LocalTime(i64_at(1)?)),
@@ -314,7 +382,7 @@ impl IndexKey {
                 // its spelling are the zone table's, where the table knows
                 // it; the offset and the spelling stored beside it otherwise.
                 let (offset, spelled) = match ZONE_TABLE.get() {
-                    Some(table) => table(zone, seconds),
+                    Some((table, _)) => table(zone, seconds),
                     None => (None, None),
                 };
                 Some(IndexKey::datetime(seconds, nanos, offset.unwrap_or(stored), Some(spelled.unwrap_or(zone))))
@@ -323,7 +391,7 @@ impl IndexKey {
             t if t == Tag::LOCAL_DATETIME => {
                 Some(IndexKey::LocalDateTime(i64_at(1)?, u32_at(9)?))
             }
-            _ => None,
+            _ => UNORDERED_DIGEST.get().and_then(|digest| digest(tagged)).map(IndexKey::Unordered),
         }
     }
 
@@ -381,13 +449,85 @@ impl IndexKey {
             },
             IndexKey::LocalDateTime(s, n) if *n < u32::MAX => IndexKey::LocalDateTime(*s, n + 1),
             IndexKey::LocalDateTime(s, _) if *s < i64::MAX => IndexKey::LocalDateTime(s + 1, 0),
-            IndexKey::LocalDateTime(..) => self.clone(),
+            IndexKey::LocalDateTime(..) => IndexKey::Unordered([0; 16]),
+            IndexKey::Unordered(d) => match u128::from_be_bytes(*d).checked_add(1) {
+                Some(next) => IndexKey::Unordered(next.to_be_bytes()),
+                None => self.clone(),
+            },
         }
     }
 }
 
 /// One index entry: the typed key and the entity body it points at.
 type Entry = (IndexKey, Body);
+
+/// The entries of an index over one property that one reading of some records
+/// gave, in the order they were read, and how many of its values have no key.
+#[derive(Debug)]
+pub struct RangeRun {
+    entries: Vec<Entry>,
+    unindexable: u64,
+}
+
+impl RangeRun {
+    /// A run for each of `props`, from ONE reading of the records of `ids` in
+    /// `group` as they stood at `ts`, each run reserved for as many. `keep` is
+    /// given what a record has under `by`, and says whether it is taken; one it
+    /// turns away is not counted. `goes_on` is asked before each record, and ends
+    /// the reading.
+    ///
+    /// Read in runs that share a block's reading, for these properties alone, and
+    /// past the block cache where it is full ([`Store::get_many_projected_once_at_with`]):
+    /// a record is read once however many the indexes, a long value nobody asked
+    /// for is not opened where the store can pass it over, and no block a
+    /// statement uses makes room for a build. Best ascending.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read(
+        store: &Store,
+        group: &KeyPrefix,
+        props: &[PropertyId],
+        ts: u64,
+        ids: &[u64],
+        by: PropertyId,
+        keep: &mut dyn FnMut(Option<&[u8]>) -> bool,
+        goes_on: &mut dyn FnMut() -> bool,
+    ) -> Vec<RangeRun> {
+        let mut runs = RangeRun::for_each_of(props, ids.len());
+        let mut asked: Vec<u32> = props.iter().chain([&by]).map(|p| p.0).collect();
+        asked.sort_unstable();
+        asked.dedup();
+        let bodies = ids.iter().map_while(|id| goes_on().then(|| id.to_be_bytes()));
+        store.get_many_projected_once_at_with(group, bodies, &asked, ts, |place, record| {
+            if !keep(record.property(by).as_deref()) {
+                return;
+            }
+            RangeRun::take(&mut runs, props, ids[place], record);
+        });
+        runs
+    }
+
+    fn for_each_of(props: &[PropertyId], rows: usize) -> Vec<RangeRun> {
+        props.iter().map(|_| RangeRun { entries: Vec::with_capacity(rows), unindexable: 0 }).collect()
+    }
+
+    /// Take what `record`, `id`'s, has under each of `props` into its run. Whose
+    /// it is, the place the store gives with it says, and never which was asked
+    /// for last.
+    fn take(runs: &mut [RangeRun], props: &[PropertyId], id: u64, record: crate::Gathered<'_>) {
+        for (run, prop) in runs.iter_mut().zip(props) {
+            let Some(tagged) = record.property(*prop) else {
+                continue;
+            };
+            match IndexKey::from_tagged(&tagged) {
+                Some(key) => run.entries.push((key, Body::new(&id.to_be_bytes()))),
+                None => {
+                    run.unindexable += 1;
+                    sometimes!("index.row not orderable by this index", true);
+                }
+            }
+        }
+    }
+}
 
 /// The most bytes a [`Body`] holds inline.
 const BODY_INLINE: usize = 22;
@@ -752,6 +892,11 @@ pub struct RangeIndex {
     /// Rows whose indexed property carried a tag the index cannot order.
     /// Counted, never silently skipped: an index that quietly ignores a type
     /// reports "no matches" in the same words as one that indexed it.
+    ///
+    /// NEVER TOO LOW, and no more is promised: 0 says that every value given is
+    /// in the index, which [`RangeIndex::holds_only_strings`] rests on. A build
+    /// counts what it meets; a catch-up says when a row has come to hold one
+    /// ([`RangeIndex::having_met`]), and takes none away for a row that lost it.
     unindexable: u64,
 }
 
@@ -980,7 +1125,18 @@ pub struct RangeAnswer {
     pub unindexable: u64,
 }
 
+/// What an index says it left out ([`RangeIndex::unindexable`]) where that is
+/// not known: it was read from a file of a version that did not count all it
+/// met. More than any count, whatever is added to it, and written as it is.
+pub const LEFT_OUT_NOT_KNOWN: u64 = u64::MAX;
+
 impl RangeIndex {
+    /// Whether the count of the values this index left out is one: it was built
+    /// from the records since such values are counted ([`LEFT_OUT_NOT_KNOWN`]).
+    pub fn left_out_is_known(&self) -> bool {
+        self.unindexable != LEFT_OUT_NOT_KNOWN
+    }
+
     /// An index over `base` with nothing pending.
     fn over(def: IndexDef, base: Base, as_of: u64, unindexable: u64, chunk_target: usize) -> RangeIndex {
         RangeIndex {
@@ -1217,6 +1373,27 @@ impl RangeIndex {
         RangeIndex::over(def, Base::from_sorted(entries, CHUNK_ENTRIES), ts, unindexable, CHUNK_ENTRIES)
     }
 
+    /// The index over `def`'s property at vintage `ts` whose entries are those of
+    /// `runs`, in whatever order they were read: what a build of the same bodies
+    /// gives, entry for entry. Of several, each is let go of as it is taken over,
+    /// so that the entries are held twice and no more.
+    pub fn of_runs(def: IndexDef, ts: u64, runs: Vec<RangeRun>) -> RangeIndex {
+        let unindexable = runs.iter().map(|r| r.unindexable).fold(0, u64::saturating_add);
+        let all: usize = runs.iter().map(|r| r.entries.len()).sum();
+        let mut runs = runs.into_iter();
+        let mut entries = runs.next().map(|r| r.entries).unwrap_or_default();
+        entries.reserve_exact(all - entries.len());
+        for run in runs {
+            entries.extend(run.entries);
+        }
+        // In place, as `build` sorts.
+        entries.sort_unstable();
+        counted!("index.builds");
+        crate::INDEX_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        counted!("index.label-scoped builds");
+        RangeIndex::over(def, Base::from_sorted(entries, CHUNK_ENTRIES), ts, unindexable, CHUNK_ENTRIES)
+    }
+
     /// An index assembled from `entries` the caller has ALREADY derived —
     /// `(key, body)` pairs, sorted here — at vintage `ts`, with the
     /// `unindexable` floor the caller carries over. No store read: a
@@ -1298,13 +1475,16 @@ impl RangeIndex {
     /// `crates/engram-store/tests/index_incremental.rs` asserts equality
     /// against a fresh `build` at the same `ts` over the same store.
     ///
-    /// # When it declines
+    /// # A row it cannot order
     ///
-    /// `None` — meaning "rebuild instead" — when any changed row carried a
-    /// value this index cannot order. Such a row contributes to `unindexable`,
-    /// a count this method cannot maintain without knowing what the row held
-    /// BEFORE the change, and a wrong `unindexable` silently converts a floor
-    /// into a census. Rare, and cheaper to decline than to track.
+    /// Carried like any other: one that comes to hold such a value leaves the
+    /// index, and one that ceases to enters it under its new key, whatever
+    /// other rows hold. The entries are all a probe reads, and a value with no
+    /// key is under no probe, so they answer as a rebuild's do. `changes` says
+    /// `None` of such a value as of none at all, so whoever knows of one says so
+    /// besides ([`RangeIndex::having_met`]); `unindexable` is carried as it was.
+    ///
+    /// `Some`, always.
     pub fn with_changes(
         &self,
         changes: &BTreeMap<Vec<u8>, Option<IndexKey>>,
@@ -1334,11 +1514,6 @@ impl RangeIndex {
         ts: u64,
         fold_at: usize,
     ) -> Option<RangeIndex> {
-        if self.unindexable > 0 {
-            // The count cannot be maintained across a change to an unorderable
-            // row, and we cannot tell whether one of these bodies is such a row.
-            return None;
-        }
         // The changed bodies leave the base (and any earlier overlay entry).
         //
         // The shared set is carried by REFCOUNT and the new removals land in a
@@ -1386,7 +1561,7 @@ impl RangeIndex {
             removed_keyed_recent: self.removed_keyed_recent.clone(),
             chunk_target: self.chunk_target,
             as_of: ts,
-            unindexable: 0,
+            unindexable: self.unindexable,
         };
         // FOLD when the overlay has grown enough to start costing reads. Every
         // read merges two runs and tests each base entry against the
@@ -1398,6 +1573,15 @@ impl RangeIndex {
             return Some(next.folded());
         }
         Some(next)
+    }
+
+    /// This index, `rows` having come to hold a value it cannot order since it
+    /// was built: counted, a row told of twice twice, so that the count is never
+    /// too low.
+    #[must_use]
+    pub fn having_met(mut self, rows: u64) -> RangeIndex {
+        self.unindexable = self.unindexable.saturating_add(rows);
+        self
     }
 
     /// Carry this index forward to `ts` over changes that name each body's
@@ -1412,7 +1596,7 @@ impl RangeIndex {
     ///
     /// The contract is [`RangeIndex::with_changes`]'s: the result answers
     /// exactly as a fresh build at `ts` would. `None` — rebuild instead — when
-    /// the index carries unindexable rows, as there; when a change names an
+    /// a change names an
     /// old pair the index does not hold (neither among its pending additions
     /// nor in its base, or already withdrawn); and when a change would add a
     /// pair the index already holds, a second entry for one body. Each is an
@@ -1431,9 +1615,6 @@ impl RangeIndex {
         ts: u64,
         fold_at: usize,
     ) -> Option<RangeIndex> {
-        if self.unindexable > 0 {
-            return None;
-        }
         let mut added = self.added.clone();
         let mut withdrawn: Vec<Entry> = Vec::new();
         // Withdrawals first, while `added` is still sorted.
@@ -1445,6 +1626,10 @@ impl RangeIndex {
                 added.remove(at);
             } else if self.base.contains(old, body) && !self.base_entry_removed(old, body) {
                 withdrawn.push((old.clone(), Body::new(body)));
+            } else if self.unindexable > 0 && matches!(old, IndexKey::Unordered(_)) {
+                // Among those it left out, where it stands on a file from
+                // before such values had a key: nothing to withdraw.
+                counted!("index.keyed change withdrew a value the index had left out");
             } else {
                 counted!("index.keyed change named a key the index does not hold");
                 crate::INDEX_KEYED_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1501,7 +1686,7 @@ impl RangeIndex {
             removed_keyed_recent: recent,
             chunk_target: self.chunk_target,
             as_of: ts,
-            unindexable: 0,
+            unindexable: self.unindexable,
         };
         if next.overlay_len() > fold_at {
             return Some(next.folded());
@@ -1665,6 +1850,19 @@ impl RangeIndex {
         self.unindexable
     }
 
+    /// Whether every value it was given is a string (ledger L-2780): no entry of
+    /// another class, and none it could not order. By searches, with nothing
+    /// pending over it; and never a walk of its strings.
+    pub fn holds_only_strings(&self) -> bool {
+        let (first, after) = (IndexKey::Str(Vec::new()), IndexKey::Date(i64::MIN));
+        if self.unindexable > 0 || self.holds_any(&IndexKey::Int(i64::MIN), &first) {
+            return false;
+        }
+        let from = self.base.partition_point(|(k, _)| k < &after);
+        !self.base.iter_range(from, self.base.len()).any(|(k, b)| !self.base_entry_removed(k, b))
+            && self.added.last().is_none_or(|(k, _)| k < &after)
+    }
+
     /// Indexed entries.
     ///
     /// With only keyed removals pending this is exact without a scan: each
@@ -1743,6 +1941,13 @@ impl RangeIndex {
         n
     }
 
+    /// About how many entries fall in `[lo, hi)`: two binary searches whatever
+    /// is pending, which is left out. To choose by, never to answer from.
+    pub fn range_count_about(&self, lo: &IndexKey, hi: &IndexKey) -> usize {
+        let start = self.base.partition_point(|(k, _)| k < lo);
+        self.base.partition_point(|(k, _)| k < hi).saturating_sub(start)
+    }
+
     /// Whether any entry falls in `[lo, hi)`: two binary searches with
     /// nothing pending, and with an overlay the first live entry of the
     /// range, never a count of it.
@@ -1777,6 +1982,13 @@ impl RangeIndex {
             as_of: self.as_of,
             unindexable: self.unindexable,
         }
+    }
+
+    /// Entry `(key, body)` pairs with `lo <= key < hi`, in ASCENDING key order,
+    /// yielded lazily and borrowed: [`RangeIndex::iter_desc_below`]'s
+    /// counterpart, for a page read from a range's beginning.
+    pub fn iter_in<'a>(&'a self, lo: &IndexKey, hi: &IndexKey) -> impl Iterator<Item = (&'a IndexKey, &'a [u8])> {
+        self.live_range(lo, hi)
     }
 
     /// Entry `(key, body)` pairs with key **< `hi`**, in DESCENDING key order,
@@ -1830,10 +2042,16 @@ impl RangeIndex {
     /// L-2254) gives a time's key its offset and a datetime under an offset
     /// or in a zone a key of every field; a v2 file is read only when it
     /// holds no time and no datetime, whose keys it wrote by the instant
-    /// alone (see [`RangeIndex::from_bytes`]).
-    const MAGIC: &[u8; 8] = b"ENGRIDX3";
+    /// alone. v4 is v3 with a count of the values left out that is never too
+    /// low; an earlier file's is not known. v5 says by which zone table its
+    /// keys in a named zone were made, and holds the values that have `=` and
+    /// no order, which an earlier file left out and, from v4 on, counted
+    /// (see [`RangeIndex::from_bytes`]).
+    const MAGIC: &[u8; 8] = b"ENGRIDX5";
 
-    /// Serialise this index to bytes: `as_of`, `unindexable`, then the sorted
+    /// Serialise this index to bytes: `as_of`, `unindexable`, the version of
+    /// the zone table where it may have had a part in a key (a byte 1, its
+    /// length and its text; a byte 0 where it had none), then the sorted
     /// `(key, body)` entries, with a trailing BLAKE3 over all of it. The `def`
     /// is NOT stored — the caller supplies it on load (the file is named by its
     /// property), keeping the index a pure `(key -> body)` artifact.
@@ -1850,6 +2068,14 @@ impl RangeIndex {
         out.extend_from_slice(Self::MAGIC);
         out.extend_from_slice(&self.as_of.to_le_bytes());
         out.extend_from_slice(&self.unindexable.to_le_bytes());
+        if self.base.iter().any(|(k, _)| k.is_the_zone_tables()) {
+            let version = zone_table_version().as_bytes();
+            out.push(1);
+            out.extend_from_slice(&(version.len() as u64).to_le_bytes());
+            out.extend_from_slice(version);
+        } else {
+            out.push(0);
+        }
         out.extend_from_slice(&(self.base.len() as u64).to_le_bytes());
         for (key, body) in self.base.iter() {
             match key {
@@ -1894,6 +2120,10 @@ impl RangeIndex {
                     out.extend_from_slice(&s.to_le_bytes());
                     out.extend_from_slice(&n.to_le_bytes());
                 }
+                IndexKey::Unordered(digest) => {
+                    out.push(9);
+                    out.extend_from_slice(digest);
+                }
             }
             out.extend_from_slice(&(body.len() as u64).to_le_bytes());
             out.extend_from_slice(body);
@@ -1925,7 +2155,9 @@ impl RangeIndex {
         let magic = take(&mut p, 8)?;
         let v1 = magic == b"ENGRIDX1";
         let v2 = magic == b"ENGRIDX2";
-        if !v1 && !v2 && magic != Self::MAGIC {
+        let v3 = magic == b"ENGRIDX3";
+        let v4 = magic == b"ENGRIDX4";
+        if !v1 && !v2 && !v3 && !v4 && magic != Self::MAGIC {
             return None;
         }
         let as_of = u64::from_le_bytes(take(&mut p, 8)?.try_into().ok()?);
@@ -1938,6 +2170,28 @@ impl RangeIndex {
         if v1 && unindexable != 0 {
             return None;
         }
+        // Every file before v4 may say 0 of an index that had met such a value:
+        // one written after the build was carried in as no value. Its entries
+        // are right, and its count is not known until the index is built again.
+        let unindexable = if v4 || magic == Self::MAGIC { unindexable } else { LEFT_OUT_NOT_KNOWN };
+        // KEYS IN A NAMED ZONE ARE THE ZONE TABLE'S. Its offset at the instant
+        // is in them, and another table's may be another: a file made by one is
+        // not in the order this version looks in, and is refused, so that the
+        // index is built again. Nor does a file before v5 say by which it was
+        // made. A digest does not say whether it is a list's of such
+        // datetimes, so each is taken for one.
+        let zoned = match (magic == Self::MAGIC).then(|| take(&mut p, 1)).flatten().map(|b| b[0]) {
+            None | Some(0) => false,
+            Some(1) => {
+                let len = u64::from_le_bytes(take(&mut p, 8)?.try_into().ok()?) as usize;
+                if take(&mut p, len)? != zone_table_version().as_bytes() {
+                    return None;
+                }
+                true
+            }
+            Some(_) => return None,
+        };
+        let mut the_zone_tables = false;
         let n = u64::from_le_bytes(take(&mut p, 8)?.try_into().ok()?) as usize;
         // Reserved for no more entries than the bytes left could hold, each
         // at least its tag, an eight-byte key and its body's length: the
@@ -2005,6 +2259,7 @@ impl RangeIndex {
                         IndexKey::LocalDateTime(s, n)
                     }
                 }
+                9 if magic == Self::MAGIC => IndexKey::Unordered(take(&mut p, 16)?.try_into().ok()?),
                 _ => return None,
             };
             let blen = u64::from_le_bytes(take(&mut p, 8)?.try_into().ok()?) as usize;
@@ -2022,7 +2277,13 @@ impl RangeIndex {
             {
                 return None;
             }
+            the_zone_tables |= key.is_the_zone_tables();
             entries.push((key, bbody));
+        }
+        // One that holds such a key and doesn't say its table, or says one for
+        // no key.
+        if the_zone_tables != zoned {
+            return None;
         }
         // Its entries end where its hash begins, as the writer lays them
         // out: bytes past the last, under a hash that verifies, are a layout
@@ -2038,5 +2299,31 @@ impl RangeIndex {
             unindexable,
             CHUNK_ENTRIES,
         ))
+    }
+}
+
+#[cfg(test)]
+mod range_run_tests {
+    use super::*;
+
+    /// A RECORD IS THE NODE'S IT IS SAID TO BE, in whatever order they come: none
+    /// is filed under the one asked for last.
+    #[test]
+    fn a_record_is_filed_under_its_own_node_in_any_order() {
+        let (ids, prop) = ([11u64, 12, 13], PropertyId(3));
+        let record = |id: u64| {
+            let mut r = Record::new();
+            r.set(prop, int64_value(id as i64 * 100));
+            r.encode()
+        };
+        let mut runs = RangeRun::for_each_of(&[prop], ids.len());
+        for place in [2, 0, 1] {
+            RangeRun::take(&mut runs, &[prop], ids[place], crate::Gathered::Record(&record(ids[place])));
+        }
+        let index = RangeIndex::of_runs(IndexDef::new(3, prop), 1, runs);
+        let held: Vec<(IndexKey, Vec<u8>)> = index.live_entries().map(|(k, b)| (k.clone(), b.to_vec())).collect();
+        let want: Vec<(IndexKey, Vec<u8>)> =
+            ids.iter().map(|id| (IndexKey::Int(*id as i64 * 100), id.to_be_bytes().to_vec())).collect();
+        assert_eq!(held, want);
     }
 }

@@ -1,0 +1,22 @@
+[[canary]]
+name = "d3-a-statement-that-took-effect-is-told-as-stopped"
+gate = "D3"
+what = "a statement stopped as its commit was done is answered as stopped, though what it wrote stands"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                            crate::counters::record_win(attempt);
+                            break Ok(result);
+'''
+new = '''
+                            crate::counters::record_win(attempt);
+                            if engram_graph::cancel_requested() {
+                                break Err(engram_graph::RunError::Cancelled);
+                            }
+                            break Ok(result);
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_stop_is_told_as_what_became_of_the_work"
+fn = "a_stop_at_any_moment_is_told_as_what_became_of_the_work"
+expect = "what stands is not what answered as done"

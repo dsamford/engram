@@ -27,7 +27,7 @@ The peak matters more than the next step. In a cycle, the path that looks cheape
 work on far more rows. LSQB query 2 is such a case.
 
 The new order is used only if it leaves fewer variables to build than the text's order. `--no-order-peak-search` uses
-the greedy choice alone. [Three engines at SF3 and SF10](../measurements/three-engines-sf3-sf10.md) has the current
+the greedy choice alone. [Three engines at SF1, SF3 and SF10](../measurements/three-engines-sf3-sf10.md) has the current
 results.
 
 ## The fold

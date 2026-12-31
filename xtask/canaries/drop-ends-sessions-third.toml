@@ -1,0 +1,115 @@
+[[canary]]
+name = "d3-drop-a-late-commit-is-written-in-the-clear"
+gate = "D3"
+what = "a commit whose key was destroyed after it had asked whether its graph goes writes its rows into the log unsealed"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                ar.seal_into(prefix.realm, prefix.namespace, key, b, &mut out).map_err(StoreError::AtRest)?;
+'''
+new = '''
+                if ar.seal_into(prefix.realm, prefix.namespace, key, b, &mut out).is_err() {
+                    return Ok(Self::log_payload(body, Some(value.bytes()), false));
+                }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_commit_that_had_asked_before_a_drop_leaves_nothing_readable_behind_it"
+fn = "a_drop_within_a_commit_on_an_encrypted_store_leaves_nothing_that_can_be_read"
+expect = "a commit whose key was destroyed before its rows were sealed was taken"
+
+[[canary]]
+name = "d3-drop-a-late-commits-rows-outlive-the-purge"
+gate = "D3"
+what = "what a commit under way wrote after the drop of its database stays past the purge"
+file = "crates/engram-graph/src/database_info.rs"
+old = '''
+    store.queue_namespace_rows(realm, number);
+'''
+new = '''
+    if indexes_forgotten == usize::MAX {
+        store.queue_namespace_rows(realm, number);
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_commit_that_had_asked_before_a_drop_leaves_nothing_readable_behind_it"
+fn = "a_drop_within_a_commit_in_the_clear_leaves_nothing_past_the_purge"
+expect = "a file still holds what came after the drop, past the purge"
+
+[[canary]]
+name = "d3-drop-the-clock-looks-at-no-unfinished-drop"
+gate = "D3"
+what = "what lands after the purge of its database's drop stays readable in the files until some other drop or the next start"
+file = "crates/engram-server/src/databases/drops.rs"
+old = '''
+        self.look_at_unfinished(store);
+'''
+new = '''
+        if now_ms == 0 {
+            self.look_at_unfinished(store);
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_commit_that_had_asked_before_a_drop_leaves_nothing_readable_behind_it"
+fn = "a_commit_that_lands_after_the_drops_purge_waits_for_the_next"
+expect = "a commit that landed after the drop's purge waits for no other"
+
+[[canary]]
+name = "d3-drop-its-rows-are-looked-for-before-who-stands-on-it"
+gate = "D3"
+what = "a write that lands between the look at the rows and the question who stands is never looked for again"
+file = "crates/engram-server/src/databases/drops.rs"
+old = '''
+            let ended = self.nothing_stands_on(store, realm, number);
+            let held = store.may_hold_namespace(realm, number);
+'''
+new = '''
+            let held = store.may_hold_namespace(realm, number);
+            let ended = self.nothing_stands_on(store, realm, number);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_commit_that_had_asked_before_a_drop_leaves_nothing_readable_behind_it"
+fn = "a_first_write_after_the_drop_waits_for_a_purge"
+expect = "what landed after the drop of an empty database waits for no purge"
+
+[[canary]]
+name = "d3-drop-nobody-asks-who-stands-on-it"
+gate = "D3"
+what = "the clock looks at a drop once, while a statement still runs on the database, and never again"
+file = "crates/engram-server/src/databases/drops.rs"
+old = '''
+        going::is_marked(store, what) && self.drops.standing.get().is_none_or(|s| (s.0)(what) == 0)
+'''
+new = '''
+        going::is_marked(store, what) && self.drops.standing.get().is_none_or(|s| (s.0)(what) < usize::MAX)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_commit_that_had_asked_before_a_drop_leaves_nothing_readable_behind_it"
+fn = "a_commit_that_lands_after_the_drops_purge_waits_for_the_next"
+expect = "a drop was finished while a commit stood on the database"
+
+[[canary]]
+name = "d3-drop-is-finished-while-something-stands-on-it"
+gate = "D3"
+what = "a drop is written down as finished while a commit stands on the database, and the next start looks for nothing of it"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+            let ended = at_start || self.has_ended(store, realm, number);
+'''
+new = '''
+            let ended = at_start || self.has_ended(store, realm, number) || now_ms > 0;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_commit_that_had_asked_before_a_drop_leaves_nothing_readable_behind_it"
+fn = "a_commit_that_lands_after_the_drops_purge_waits_for_the_next"
+expect = "a drop was finished while a commit stood on the database"

@@ -1,0 +1,61 @@
+# What a graph keeps of its values goes with its keys, and no cache can be added that nobody looked at.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-cache-a-shred-does-not-know-of-is-named"
+gate = "D3"
+what = "a drop of a graph leaves one of its caches, and nothing says so"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        self.trigram_cache.store(Arc::new(BTreeMap::new()));
+'''
+new = '''
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_graph_keeps_of_its_values_goes_with_its_keys"
+fn = "every_field_of_a_graph_that_may_hold_a_value_goes_with_its_keys"
+expect = "a graph keeps these past its keys and nobody has said why"
+
+[[canary]]
+name = "d3-a-shred-leaves-the-pins"
+gate = "D3"
+what = "a pin, and what its view has cached, stands after the graph's keys are gone"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            std::mem::take(&mut *pins)
+        };
+        drop(pins);
+'''
+new = '''
+            let _ = &mut *pins;
+            BTreeMap::<String, u64>::new()
+        };
+        drop(pins);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_graph_keeps_of_its_values_goes_with_its_keys"
+fn = "a_pin_goes_with_its_graphs_caches"
+expect = "a pin and what its view cached outlived the graph's keys"
+
+[[canary]]
+name = "d3-a-shred-leaves-what-a-gather-noted"
+gate = "D3"
+what = "what a commit told a column being gathered stands after the graph's keys are gone"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            c.forget_gathers(|_| true);
+'''
+new = '''
+            c.forget_gathers(|_| false);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_graph_keeps_of_its_values_goes_with_its_keys"
+fn = "what_a_commit_told_a_column_being_gathered_goes_too"
+expect = "what a commit told a column being gathered stood past the graph's keys"

@@ -84,6 +84,8 @@ pub enum ValueKind {
     Matrix = 18,
     /// A sparse vector.
     Sparse = 19,
+    /// A point.
+    Point = 20,
 }
 
 /// A value a statement returned.
@@ -237,6 +239,8 @@ pub enum ValueRef<'a> {
     Matrix(MatrixRef<'a>),
     /// A sparse vector.
     Sparse(SparseRef<'a>),
+    /// A point, in one of four coordinate systems.
+    Point(engram_cypher::PointValue),
 }
 
 impl<'a> ValueRef<'a> {
@@ -314,6 +318,7 @@ impl<'a> ValueRef<'a> {
             Engine::Vector(x) => ValueRef::Vector(VectorRef(x)),
             Engine::Matrix(m) => ValueRef::Matrix(MatrixRef(m)),
             Engine::Sparse(s) => ValueRef::Sparse(SparseRef(s)),
+            Engine::Point(p) => ValueRef::Point(*p),
         }
     }
 
@@ -340,6 +345,7 @@ impl<'a> ValueRef<'a> {
             ValueRef::Vector(_) => ValueKind::Vector,
             ValueRef::Matrix(_) => ValueKind::Matrix,
             ValueRef::Sparse(_) => ValueKind::Sparse,
+            ValueRef::Point(_) => ValueKind::Point,
         }
     }
 
@@ -494,6 +500,7 @@ impl<'a> ValueRef<'a> {
             ValueRef::Vector(v) => Cow::Owned(Engine::Vector(std::sync::Arc::clone(v.0))),
             ValueRef::Matrix(m) => Cow::Owned(Engine::Matrix(std::sync::Arc::clone(m.0))),
             ValueRef::Sparse(s) => Cow::Owned(Engine::Sparse(std::sync::Arc::clone(s.0))),
+            ValueRef::Point(p) => Cow::Owned(Engine::Point(*p)),
         }
     }
 }

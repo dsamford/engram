@@ -100,6 +100,80 @@ pub fn root_stamp(keystore: &Path) -> PathBuf {
     keystore.with_extension("root-rotated")
 }
 
+/// The word a stamp that names its keys begins with. One without it is a moment
+/// alone.
+const PROVEN: &str = "proven ";
+
+/// Record beside `keystore` ([`backup_stamp`]) the verification of a copy that
+/// began at `began_ms` and found `report`: that moment and the number of keys on
+/// the first line, and each key the copy was proven to hold on one of its own.
+/// Written beside the last one, synced, and put in its place: the stamp is the one
+/// verification's or the other's, whole.
+pub fn record_proof(keystore: &Path, began_ms: u64, report: &BackupReport) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut said = format!("{PROVEN}{began_ms} {}\n", report.proven.len());
+    for key in &report.proven {
+        said.push_str(key);
+        said.push('\n');
+    }
+    let stamp = backup_stamp(keystore);
+    let beside = stamp.with_extension("backup-verified.new");
+    let placed = std::fs::File::create(&beside)
+        .and_then(|mut f| {
+            f.write_all(said.as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&beside, &stamp));
+    if let Err(e) = placed {
+        let _ = std::fs::remove_file(&beside);
+        return Err(e);
+    }
+    engram_log::sync_parent_dir(&stamp)
+}
+
+/// What a stamp says of the last copy that was proven whole.
+struct Proof<'a> {
+    began_ms: u64,
+    /// The keys it was found to hold; `None` where the stamp is a moment alone.
+    keys: Option<std::collections::BTreeSet<&'a str>>,
+}
+
+/// The proof `stamp` records. One that does not hold every line its first one
+/// counts, or ends within a line, is none.
+fn proof_in(stamp: &str) -> Option<Proof<'_>> {
+    let Some(ours) = stamp.strip_prefix(PROVEN) else {
+        return Some(Proof { began_ms: stamp.trim().parse().ok()?, keys: None });
+    };
+    let (first, names) = ours.split_once('\n')?;
+    let (began, count) = first.split_once(' ')?;
+    let ended = names.is_empty() || names.ends_with('\n');
+    if !ended || names.lines().count() != count.parse::<usize>().ok()? {
+        return None;
+    }
+    Some(Proof { began_ms: began.parse().ok()?, keys: Some(names.lines().collect()) })
+}
+
+/// How many live keys of `ring` the last copy of its keystore that was proven
+/// whole ([`backup_stamp`]) lacks, and when that was. With none proven, `None`
+/// and every live key: a copy made by hand can't be seen. By the keys the copy
+/// was found to hold, not by when each was made: a key's row says when it was
+/// asked for, and a key manager may answer long after. A stamp that names no key
+/// goes by that time. The table is walked again only once a key was made or
+/// destroyed, or a copy proven.
+pub fn keys_newer_than_a_copy(ring: &engram_crypto::KeyRing) -> Result<(Option<u64>, u64), engram_crypto::KeyError> {
+    let table = ring.table_file().map(Path::to_path_buf).unwrap_or_default();
+    // The table and the stamp lie beside the keystore, under its name.
+    let stamp = std::fs::read_to_string(backup_stamp(&table)).unwrap_or_default();
+    let proof = proof_in(&stamp);
+    let held = |id: engram_crypto::KeyId, made_ms: u64| match &proof {
+        None => false,
+        Some(Proof { began_ms, keys: None }) => made_ms < *began_ms,
+        Some(Proof { keys: Some(names), .. }) => names.contains(id.to_string().as_str()),
+    };
+    let newer = ring.keys_no_copy_holds(*blake3::hash(stamp.as_bytes()).as_bytes(), &held)?;
+    Ok((proof.map(|p| p.began_ms), newer))
+}
+
 /// What verifying a keystore backup found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupReport {
@@ -111,6 +185,9 @@ pub struct BackupReport {
     pub remote: usize,
     /// Destroyed keys — tombstones, which is what a shred leaves.
     pub destroyed: usize,
+    /// The live keys' names: a realm, a namespace and a generation each, and
+    /// nothing of a key.
+    pub proven: Vec<String>,
 }
 
 /// Prove a backed-up keystore — the keystore file and its key table beside it
@@ -129,7 +206,6 @@ pub struct BackupReport {
 /// live keystore and its table are refused as their own backup. Both tables
 /// are read only, so this runs beside the server that holds the live one.
 pub fn verify_backup(backup: &Path, keys: &KeySettings) -> Result<BackupReport, String> {
-    use engram_crypto::{Custodian, KeyRng, SystemKeyRng};
     use engram_keystore::{FileKeyTable, Keystore};
     let table_path = backup.with_extension("table");
     let live_table_path = keys.keystore.with_extension("table");
@@ -152,6 +228,47 @@ pub fn verify_backup(backup: &Path, keys: &KeySettings) -> Result<BackupReport, 
             table_path.display()
         ));
     }
+    // Read only: verifying a backup changes nothing in it.
+    let copy_table = || FileKeyTable::open_read_only(&table_path);
+    prove(keys, |source| Keystore::open(backup, source, None), copy_table)
+}
+
+/// [`verify_backup`] of a copy read from standard input
+/// ([`crate::key_copy`]), held in memory alone: the same proof against the same
+/// live keys. That it is no copy at all but the live files themselves can't be
+/// seen here.
+pub fn verify_copy(copy: &crate::key_copy::KeyCopy, keys: &KeySettings) -> Result<BackupReport, String> {
+    let missing = |what: &str| format!("the archive on standard input holds no `{what}`, and a copy of the keys is both files");
+    let (keystore, table) = names_of(keys);
+    let rows = copy.table.as_ref().ok_or_else(|| missing(&table))?;
+    if copy.keystore.is_none() && matches!(keys.custodian, crate::config::KeyCustodian::Keystore) {
+        return Err(missing(&keystore));
+    }
+    let roots = copy.keystore.as_ref().map_or(&[][..], |k| k.as_slice());
+    prove(
+        keys,
+        |source| engram_keystore::Keystore::open_copy(roots, source),
+        || engram_keystore::FileKeyTable::of_copy(rows),
+    )
+}
+
+/// What the live keystore and its key table are called, and so their copies.
+pub fn names_of(keys: &KeySettings) -> (String, String) {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    (name(&keys.keystore), name(&keys.keystore.with_extension("table")))
+}
+
+/// The proof both roads end in: every live key of `keys` is in the copy and
+/// unwraps from it to the live key itself. `copy` opens the copy's keystore with
+/// the live unlock material, asked only where a keystore holds the root.
+fn prove(
+    keys: &KeySettings,
+    copy: impl FnOnce(&engram_keystore::UnlockSource) -> Result<engram_keystore::Keystore, engram_keystore::KeystoreError>,
+    copy_table: impl FnOnce() -> Result<engram_keystore::FileKeyTable, engram_crypto::KeyError>,
+) -> Result<BackupReport, String> {
+    use engram_crypto::{Custodian, KeyRng, SystemKeyRng};
+    use engram_keystore::{FileKeyTable, Keystore};
+    let live_table_path = keys.keystore.with_extension("table");
     if !live_table_path.is_file() {
         return Err(format!(
             "no live key table at {}: a backup is proven against the live keys it must recover, \
@@ -167,17 +284,16 @@ pub fn verify_backup(backup: &Path, keys: &KeySettings) -> Result<BackupReport, 
         Some(c) => (Arc::clone(&c), c),
         None => {
             let source = crate::audit::unlock_source(&keys.unlock)?;
-            let copy = Keystore::open(backup, &source, None)
-                .map_err(|e| format!("the keystore does not open with the unlock material given: {e}"))?;
+            let copy =
+                copy(&source).map_err(|e| format!("the keystore does not open with the unlock material given: {e}"))?;
             let live = Keystore::open(&keys.keystore, &source, None).map_err(|e| {
                 format!("the live keystore {} does not open with the unlock material given: {e}", keys.keystore.display())
             })?;
             (Arc::new(copy.custodian(Arc::clone(&rng))), Arc::new(live.custodian(rng)))
         }
     };
-    // Read only: verifying a backup changes nothing in it, and takes no lock
-    // a live server could be holding.
-    let copy_table = FileKeyTable::open_read_only(&table_path).map_err(|e| format!("the key table: {e}"))?;
+    let copy_table = copy_table().map_err(|e| format!("the key table: {e}"))?;
+    // Read only: it takes no lock a live server could be holding.
     let live_table = FileKeyTable::open_read_only(&live_table_path)
         .map_err(|e| format!("the live key table {}: {e}", live_table_path.display()))?;
     let with = |first: Arc<dyn Custodian>| {
@@ -191,6 +307,7 @@ pub fn verify_backup(backup: &Path, keys: &KeySettings) -> Result<BackupReport, 
         live: proof.live,
         remote: proof.remote,
         destroyed: proof.destroyed,
+        proven: proof.proven.iter().map(ToString::to_string).collect(),
     })
 }
 
@@ -675,8 +792,14 @@ pub fn plaintext_log_weakened(dir: Option<&Path>, records: u64, checkpointed: bo
 /// of the configured keystore that nobody has verified within
 /// `verify_backup_within_days`. The boot puts them in its one list, which it
 /// prints and the configuration's audit record carries, so what the boot says
-/// of the keys is on the record too.
-pub fn weakened(sec: &SecurityConfig, dir: &Path, wal_dir: Option<&Path>) -> Vec<String> {
+/// of the keys is on the record too. With the `ring`, it says how many keys the
+/// copies known of lack, and when the schedule makes the next.
+pub fn weakened(
+    sec: &SecurityConfig,
+    dir: &Path,
+    wal_dir: Option<&Path>,
+    ring: Option<&engram_crypto::KeyRing>,
+) -> Vec<String> {
     let Some(keys) = &sec.keys else {
         return vec![generated_keys_weakened(&default_keys(dir), kept_apart(dir, wal_dir))];
     };
@@ -685,17 +808,25 @@ pub fn weakened(sec: &SecurityConfig, dir: &Path, wal_dir: Option<&Path>) -> Vec
     if within == 0 {
         return Vec::new();
     }
-    let stamp = std::fs::read_to_string(backup_stamp(&keys.keystore))
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok());
+    let stamp = std::fs::read_to_string(backup_stamp(&keys.keystore)).ok().and_then(|s| Some(proof_in(&s)?.began_ms));
     let stale = stamp.is_none_or(|t| crate::unix_ms().saturating_sub(t) > within * 86_400_000);
-    if !stale {
+    let newer = ring.and_then(|r| keys_newer_than_a_copy(r).ok()).map_or(0, |(_, newer)| newer);
+    if !stale && newer == 0 {
         return Vec::new();
     }
+    let lead = if stale {
+        format!("no backup of {} has been verified in the last {within} day(s)", keys.keystore.display())
+    } else {
+        format!("keys were made since a backup of {} was last verified, and it lacks them", keys.keystore.display())
+    };
+    let next = ring
+        .filter(|_| keys.rotate_every_days > 0)
+        .and_then(|r| r.next_rotation(keys.rotate_every_days.saturating_mul(86_400_000)).ok().flatten())
+        .map(|at| format!("; the schedule makes the next at {} or soon after", engram_audit::rfc3339(at)))
+        .unwrap_or_default();
     vec![format!(
-        "keys: no backup of {} has been verified in the last {within} day(s) — run \
-         `engram-server --config FILE --verify-keystore-backup BACKUP` against the copy",
-        keys.keystore.display()
+        "keys: {lead} — {newer} live key(s) are in no copy this server knows of{next}. Make a copy after every new \
+         key, and run `engram-server --config FILE --verify-keystore-backup BACKUP` against it"
     )]
 }
 

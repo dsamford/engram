@@ -922,6 +922,7 @@ pub(crate) fn open_paged(
     at: &Path,
     at_rest: Option<Arc<AtRest>>,
 ) -> Result<(Store, Arc<engram_store::paged::BlockCache>), String> {
+    engram_graph::Graph::give_the_store_its_keys();
     Store::open_paged_dir_with_wal_with(at, PAGED_CACHE_BYTES, &at.join("engram.wal"), at_rest)
         .map_err(|e| format!("the paged directory {}: {e}", at.display()))
 }

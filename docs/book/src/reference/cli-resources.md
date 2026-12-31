@@ -153,7 +153,8 @@ Neither replaces the other.
 A ceiling set below the default also sizes the row budget (unless `--row-budget` is given),
 the adjacency tables' budget and the statement caches. The adjacency budget never goes below
 64 M entries, 1.5 GiB at 24 bytes an entry, so a ceiling of 24 GiB or less leaves it at that
-floor. A ceiling above the default sizes none of them larger.
+floor. **With 2 GiB that alone may ask for more than fits beside the rest.** Give such a server more memory, or run fewer heavy queries
+at once. A ceiling above the default sizes none of them larger.
 
 ### What happens as memory rises
 

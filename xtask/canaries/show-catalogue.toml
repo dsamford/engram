@@ -1,0 +1,198 @@
+# `SHOW FUNCTIONS`, `SHOW PROCEDURES` and the two `db.schema.*` procedures. Each
+# change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-function-is-called-and-not-listed"
+gate = "D3"
+what = "a function a statement can call is in no SHOW FUNCTIONS"
+file = "crates/engram-cypher/src/functions.rs"
+old = '''
+    f(SCALAR, "timestamp() :: INTEGER", "The statement's time, in milliseconds since 1970 in UTC."),
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "every_function_is_listed_and_every_listed_one_is_read"
+fn = "every_function_the_evaluator_has_is_listed"
+expect = "not listed, and a statement can call them"
+
+[[canary]]
+name = "d3-a-function-is-listed-and-not-called"
+gate = "D3"
+what = "SHOW FUNCTIONS tells of a function no statement can call"
+file = "crates/engram-cypher/src/functions.rs"
+old = '''
+    f(SCALAR, "timestamp() :: INTEGER", "The statement's time, in milliseconds since 1970 in UTC."),
+'''
+new = '''
+    f(SCALAR, "timestamp() :: INTEGER", "The statement's time, in milliseconds since 1970 in UTC."),
+    f(SCALAR, "timestamps() :: INTEGER", "Nothing: there is no such function."),
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "every_function_is_listed_and_every_listed_one_is_read"
+fn = "every_entry_is_a_function_a_statement_can_call"
+expect = "listed, and no statement can call them"
+
+[[canary]]
+name = "d3-a-schema-listing-tells-of-hidden-nodes"
+gate = "D3"
+what = "db.schema.nodeTypeProperties() counts a node the session cannot see"
+file = "crates/engram-graph/src/schema_properties.rs"
+old = '''
+            if scope.as_ref().is_some_and(|s| !s.labels.sees(&labels)) {
+'''
+new = '''
+            if scope.as_ref().is_some_and(|s| !s.labels.sees(&labels) && labels.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_schema_procedures_tell_what_a_session_can_read"
+fn = "a_session_is_told_of_nothing_it_cannot_see"
+expect = "a hidden label's nodes are told of"
+
+[[canary]]
+name = "d3-a-schema-listing-tells-of-a-hidden-type"
+gate = "D3"
+what = "db.schema.relTypeProperties() counts a relationship of a type the session cannot see"
+file = "crates/engram-graph/src/schema_properties.rs"
+old = '''
+                if !s.types.sees(std::slice::from_ref(&ends.rel_type))
+'''
+new = '''
+                if (!s.types.sees(std::slice::from_ref(&ends.rel_type)) && ends.rel_type.is_empty())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_schema_procedures_tell_what_a_session_can_read"
+fn = "a_session_is_told_of_nothing_it_cannot_see"
+expect = "a relationship of a hidden type is told of"
+
+[[canary]]
+name = "d3-a-schema-listing-tells-of-a-relationship-of-a-hidden-node"
+gate = "D3"
+what = "db.schema.relTypeProperties() counts a relationship that begins at a node the session cannot see"
+file = "crates/engram-graph/src/schema_properties.rs"
+old = '''
+                    || !graph.export_sees_node(s, ends.src)?
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_schema_procedures_tell_what_a_session_can_read"
+fn = "a_session_is_told_of_nothing_it_cannot_see"
+expect = "a relationship with a hidden end is told of"
+
+[[canary]]
+name = "d3-a-schema-listing-of-nodes-is-held-to-no-commit"
+gate = "D3"
+what = "a transaction writes on what db.schema.nodeTypeProperties() told it while another makes a node"
+file = "crates/engram-graph/src/schema_properties.rs"
+old = '''
+    graph.note_label_count_read(None);
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_schema_procedures_tell_what_a_session_can_read"
+fn = "what_they_did_not_find_is_not_made_behind_a_transactions_back"
+expect = "a node was made behind the back"
+
+[[canary]]
+name = "d3-a-schema-listing-of-relationships-is-held-to-no-commit"
+gate = "D3"
+what = "a transaction writes on what db.schema.relTypeProperties() told it while another makes a relationship"
+file = "crates/engram-graph/src/schema_properties.rs"
+old = '''
+        graph.note_hop_type_read(&[]);
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_schema_procedures_tell_what_a_session_can_read"
+fn = "what_they_did_not_find_is_not_made_behind_a_transactions_back"
+expect = "a relationship was made behind the back"
+
+[[canary]]
+name = "d3-a-procedure-the-scope-refuses-is-listed"
+gate = "D3"
+what = "SHOW PROCEDURES tells a session that sees some labels alone of procedures every call of which it is refused"
+file = "crates/engram-graph/src/show_catalogue.rs"
+old = '''
+        | PropertyReads::NamedIndexes => p.scope == Scope::Server || !crate::access::rows_restricted_now(),
+'''
+new = '''
+        | PropertyReads::NamedIndexes => {
+            p.scope == Scope::Server || !crate::access::rows_restricted_now() || p.name.starts_with("db.")
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "show_functions_and_procedures_list_what_a_statement_can_call"
+fn = "a_session_held_to_a_scope_is_told_of_no_procedure_it_is_refused"
+expect = "is listed is not whether the scope lets it be called"
+
+[[canary]]
+name = "d3-a-whole-graph-procedure-is-listed-to-who-reads-a-part"
+gate = "D3"
+what = "SHOW PROCEDURES tells a session that may not read a property of the change feed, which it is refused"
+file = "crates/engram-graph/src/show_catalogue.rs"
+old = '''
+        PropertyReads::WholeGraph => reads_all && (writes_all || p.mode == ProcMode::Read),
+'''
+new = '''
+        PropertyReads::WholeGraph => {
+            (reads_all || !crate::access::rows_restricted_now()) && (writes_all || p.mode == ProcMode::Read)
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "show_functions_and_procedures_list_what_a_statement_can_call"
+fn = "a_session_held_to_a_scope_is_told_of_no_procedure_it_is_refused"
+expect = "is listed is not whether the scope lets it be called"
+
+[[canary]]
+name = "d3-a-procedure-the-rights-refuse-is-listed"
+gate = "D3"
+what = "SHOW PROCEDURES lists every procedure whatever was named for the session"
+file = "crates/engram-graph/src/show_catalogue.rs"
+old = '''
+    CALLABLE.with(|c| c.borrow().as_ref().is_none_or(|names| names.contains(p.name))) && the_scope_lets_call(p)
+'''
+new = '''
+    CALLABLE.with(|c| c.borrow().as_ref().is_none_or(|names| names.contains(p.name) || !names.is_empty()))
+        && the_scope_lets_call(p)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "show_functions_and_procedures_list_what_a_statement_can_call"
+fn = "a_session_is_told_of_the_procedures_its_rights_let_it_call"
+expect = "a procedure refused is told of"
+
+[[canary]]
+name = "d3-show-procedures-tells-every-session-of-them-all"
+gate = "D3"
+what = "a session that logged on is listed procedures its rights refuse it"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                if ["PROCEDURES", "FUNCTIONS"].iter().any(|s| subject.eq_ignore_ascii_case(s)) {
+'''
+new = '''
+                if ["PROCEDURE", "FUNCTIONS"].iter().any(|s| subject.eq_ignore_ascii_case(s)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "show_procedures_lists_what_a_session_may_call"
+fn = "a_session_is_told_of_the_procedures_it_may_call_and_of_no_other"
+expect = "is told of other procedures than it may call"

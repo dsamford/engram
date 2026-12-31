@@ -108,6 +108,9 @@ pub struct Control {
     /// wait on a condition of their own ([`Control::wake_at_stop`]). Taken
     /// by the first stop.
     wakers: Mutex<Vec<Waker>>,
+    /// What this database's backup rounds and its paged merges know of each
+    /// other.
+    rounds: Arc<crate::backup_rounds::Rounds>,
 }
 
 /// What wakes a thread waiting on a condition of its own at a stop.
@@ -171,6 +174,7 @@ impl Default for Control {
             tls_reloaded: Condvar::new(),
             ended: Arc::default(),
             wakers: Mutex::new(Vec::new()),
+            rounds: Arc::default(),
         }
     }
 }
@@ -336,6 +340,12 @@ impl Control {
         Arc::clone(&self.stop)
     }
 
+    /// What this database's backup rounds and its paged merges know of each
+    /// other.
+    pub(crate) fn rounds(&self) -> &Arc<crate::backup_rounds::Rounds> {
+        &self.rounds
+    }
+
     /// Sleep for `d`, or until a stop is asked. Returns `true` when the
     /// thread should end — a stop was asked, before or during the wait.
     ///
@@ -446,6 +456,7 @@ impl Control {
                 Conn {
                     socket: clone,
                     listener: None,
+                    closed: Arc::default(),
                 },
             );
         }
@@ -478,14 +489,21 @@ impl Control {
             .collect()
     }
 
-    /// End one connection's reader: its socket's read half is shut, its
-    /// reader sees end-of-stream and tells its worker the session closed.
-    /// Replies already produced still go out. `false` when no such
+    /// End one connection's reader: it hands its worker nothing more, its
+    /// socket's read half is shut, and it tells its worker the session
+    /// closed. Replies already produced still go out. `false` when no such
     /// connection is open.
+    ///
+    /// Nothing the client sends after this returns is run, and nothing it
+    /// sent before that the reader had yet to look at for the last time
+    /// ([`Registered::closed`]). What the reader had passed by then, one
+    /// read's bytes at most still on their way, is treated as when a client
+    /// goes: a statement running or waiting is stopped, and one that finishes
+    /// first may have committed and been answered.
     pub fn close_connection(&self, id: u64) -> bool {
         match lock(&self.conns).get(&id) {
             Some(c) => {
-                let _ = c.socket.shutdown(std::net::Shutdown::Read);
+                c.close(std::net::Shutdown::Read);
                 true
             }
             None => false,
@@ -496,7 +514,7 @@ impl Control {
     /// for one.
     pub fn close_connections(&self) {
         for c in lock(&self.conns).values() {
-            let _ = c.socket.shutdown(std::net::Shutdown::Read);
+            c.close(std::net::Shutdown::Read);
         }
     }
 
@@ -509,7 +527,7 @@ impl Control {
     /// taking it.
     pub fn close_connections_both(&self) {
         for c in lock(&self.conns).values() {
-            let _ = c.socket.shutdown(std::net::Shutdown::Both);
+            c.close(std::net::Shutdown::Both);
         }
     }
 
@@ -529,7 +547,7 @@ impl Control {
     pub fn close_connections_on(&self, listener: SocketAddr) {
         for c in lock(&self.conns).values() {
             if c.listener == Some(listener) {
-                let _ = c.socket.shutdown(std::net::Shutdown::Read);
+                c.close(std::net::Shutdown::Read);
             }
         }
     }
@@ -879,6 +897,19 @@ impl Control {
 struct Conn {
     socket: TcpStream,
     listener: Option<SocketAddr>,
+    /// Shared with the connection's reader ([`Registered::closed`]).
+    closed: Arc<AtomicBool>,
+}
+
+impl Conn {
+    /// Tell the reader, and then shut `half` of the socket: a read that
+    /// comes back after the shut finds the connection closed, whatever it
+    /// read. Shutting the read half alone does not keep back what had
+    /// arrived: a system may hand that out before the end of the stream.
+    fn close(&self, half: std::net::Shutdown) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.socket.shutdown(half);
+    }
 }
 
 /// Leave to spin ([`Control::spin_permit`]), given back when this drops.
@@ -897,16 +928,32 @@ impl Drop for SpinPermit<'_> {
 pub struct Registered {
     ctl: Arc<Control>,
     id: u64,
+    closed: Arc<AtomicBool>,
 }
 
 impl Registered {
     /// Take over the registration [`Control::register_connection`] made for
     /// `id`.
     pub fn new(ctl: &Arc<Control>, id: u64) -> Registered {
+        let closed = lock(&ctl.conns).get(&id).map(|c| Arc::clone(&c.closed));
         Registered {
             ctl: Arc::clone(ctl),
             id,
+            closed: closed.unwrap_or_default(),
         }
+    }
+
+    /// Whether the server has closed the connection
+    /// ([`Control::close_connection`] and the closes beside it). Its reader
+    /// asks last before it hands on what it read, after every wait, and then
+    /// hands on nothing: one load for each read.
+    ///
+    /// No lock joins the look to the handing over. Bytes looked at before the
+    /// close and handed on after it are as bytes handed on just before it,
+    /// which a worker may have yet to begin; bytes read after it are never
+    /// handed on, since it is said before the socket is shut.
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Whether the connection's database has been asked to stop.
@@ -1337,6 +1384,41 @@ mod tests {
         let seen = rx.recv_timeout(Duration::from_secs(5)).expect("the wait ended at the reload");
         assert_eq!(seen.loaded, 1);
         assert!(ctl.join(Duration::from_secs(5)).is_empty());
+    }
+
+    /// Every way a server closes connections tells their readers, and no
+    /// other connection's: one by its id, a listener's, and all of them. The
+    /// socket is a TLS session's, registered as three connections.
+    #[test]
+    fn every_close_tells_the_readers_of_the_connections_it_closes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepting = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("accept");
+            engram_test_tls::pki().accept(socket).expect("the server's side of the handshake")
+        });
+        let _client = engram_test_tls::stream(addr).expect("connect");
+        let session = accepting.join().expect("the handshake");
+        let elsewhere: SocketAddr = "127.0.0.2:7687".parse().expect("an address");
+        type Close = fn(&Control, SocketAddr);
+        let closes: [(&str, Close, [bool; 3]); 4] = [
+            ("by its id", |c, _| assert!(c.close_connection(3)), [false, false, true]),
+            ("a listener's", |c, on| c.close_connections_on(on), [true, false, false]),
+            ("all, to read", |c, _| c.close_connections(), [true; 3]),
+            ("all, both ways", |c, _| c.close_connections_both(), [true; 3]),
+        ];
+        for (which, close, expected) in closes {
+            let ctl = Control::new();
+            let readers = [1, 2, 3].map(|id| {
+                ctl.register_connection(id, session.get_ref());
+                Registered::new(&ctl, id)
+            });
+            ctl.accepted_on(1, addr);
+            ctl.accepted_on(2, elsewhere);
+            assert_eq!(readers.each_ref().map(Registered::closed), [false; 3], "{which}: closed before the close");
+            close(&ctl, addr);
+            assert_eq!(readers.each_ref().map(Registered::closed), expected, "{which}: the readers told");
+        }
     }
 
     #[test]

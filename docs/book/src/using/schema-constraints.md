@@ -1,7 +1,7 @@
 # Constraints
 
 A constraint is a rule the server enforces on every write. Declare one for
-whatever must be unique or must be present.
+whatever must be unique, must be present or must have a certain type.
 
 ## Uniqueness
 
@@ -30,11 +30,13 @@ constraint violation: `Person`.(`id`): a value already exists
   reads the relationships of the type.
 - **It makes `MERGE` and create-if-absent safe between sessions.** Two sessions can
   both look for a value, find nothing and create it. The second one to commit is
-  refused with an error that drivers retry.
+  refused with an error that drivers retry. This does not hold under
+  [`--bulk-ingest`](./bulk-loading-bulk-ingest.md#what-changes), and on relationships it has
+  [gaps](#on-relationships).
 
 The message names the label and the property, and never the node that holds the
-value. If the session may not read one of the properties, it names neither. It
-still tells the session that the value exists. See
+value. A session that `SHOW CONSTRAINTS` does not list the constraint to is told only `a constraint refused the write`. It
+still learns that the value exists. See
 [Known limits](../known-limits.md).
 
 ### A constraint does not serve ranges
@@ -65,23 +67,40 @@ CREATE CONSTRAINT person_name_exists IF NOT EXISTS FOR (p:Person) REQUIRE p.name
 It takes one property. A write that leaves the property out is refused with
 `` constraint violation: `Person`.`name` is required ``.
 
-### Set required properties in the clause that creates
+### Required properties are checked at the commit
 
-**A constraint is checked as each clause runs, and not at the commit.** So a required
-property must be there when the node is created. With the constraint above, this is refused,
-because the node has no name when `CREATE` ends:
+A required property may be given by a later clause, or by a later statement of the same transaction:
 
-```text
-CREATE (n:Person) SET n.name = 'Ada'
+```cypher
+CREATE (p:Person) SET p.name = 'Ada'
 ```
 
-Write the properties in the pattern, or give the pattern a map: `CREATE (n:Person $props)`.
-`MERGE` is held to the same rule, so its pattern, and not `ON CREATE SET`, must hold every
-required property. Neo4j checks required properties at the commit, so a statement written for
-it may need this change.
+- **In `BEGIN … COMMIT`, a missing property fails the `COMMIT`, not the `RUN`.** Look for the error at both. The whole
+  transaction is rolled back, and no driver runs it again. Until then the transaction itself can read the incomplete node.
+- **A long statement learns of one bad row at its end.** Load in batches, or look for the bad rows first. Each batch of
+  `CALL { … } IN TRANSACTIONS` is checked at its own commit.
+- Under [`--bulk-ingest`](./bulk-loading-bulk-ingest.md) each write is checked at once.
 
-Uniqueness is checked at each write too. So one statement cannot swap two unique values, or add 1
+Uniqueness is different: it is checked at each write. So one statement cannot swap two unique values, or add 1
 to every one of a run of unique numbers. Use a temporary value in between.
+
+## Property types
+
+```cypher
+CREATE CONSTRAINT person_born_type IF NOT EXISTS FOR (p:Person) REQUIRE p.born IS :: INTEGER | DATE
+```
+
+`CREATE (:Person {name: 'Ada', born: '1815'})` is then refused.
+
+- **Types:** `BOOLEAN`, `STRING`, `INTEGER`, `FLOAT`, `DATE`, `LOCAL TIME`, `ZONED TIME`, `LOCAL DATETIME`,
+  `ZONED DATETIME`, `DURATION`, `POINT`, a list of one of them such as `LIST<STRING NOT NULL>`, and several joined by `|`.
+- **A missing property passes.** Add an existence constraint to require it. An empty list passes every list type. `1` is not a
+  `FLOAT`.
+- It is checked at the commit, like a required property.
+- **A property has one type constraint.** A second one with another type is refused, with `IF NOT EXISTS` too. Write one
+  constraint with `|`.
+- **A stored vector passes `LIST<FLOAT NOT NULL>`** where its coordinates are floats. `VECTOR` is not taken as a type here.
+- A property that is [encrypted](./encryption-columns.md) cannot have one, and a property that has one cannot be encrypted.
 
 ## On relationships
 
@@ -89,10 +108,19 @@ to every one of a run of unique numbers. Use a temporary value in between.
 CREATE CONSTRAINT order_line IF NOT EXISTS FOR ()-[r:SHIPS]-() REQUIRE r.line IS UNIQUE
 ```
 
-`IS RELATIONSHIP KEY` and `IS NOT NULL` work the same way.
+`IS RELATIONSHIP KEY`, `IS NOT NULL` and `IS :: DATE` work the same way.
 
-A constraint without a name is called `constraint_` and then the label and the
-properties, as in `constraint_Person_name`. There is no property type constraint.
+**Uniqueness on relationships has gaps between sessions.** Two overlapping transactions can
+store one vector twice. A constraint from before 0.3.2 can let in other values as well. See
+[Known issues](../release-notes-0-3-2.md#known-issues).
+
+## Names
+
+A constraint without a name gets one that says what it is, such as `constraint_unique_node_Person_age` or
+`constraint_exists_rel_KNOWS_since`. If the label or a property holds a `_`, the length of each part follows:
+`constraint_unique_node_Person_born_on_6_7`. Give a name yourself if a script is to drop the constraint later.
+
+A uniqueness constraint and a key over the same properties do not stand together. The second is refused.
 
 ## Creating one on a graph that has data
 

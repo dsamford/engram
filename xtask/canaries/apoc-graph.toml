@@ -1,0 +1,19 @@
+# The APOC functions that read the graph. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-apoc-degree-counts-either-way"
+gate = "D3"
+what = "a degree asked for one direction counts the relationships of both"
+file = "crates/engram-cypher/src/apoc/graph.rs"
+old = '''
+                (false, true) => RelDir::Out,
+'''
+new = '''
+                (false, true) if p.is_empty() => RelDir::Out,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "apocs_graph_functions_are_read_as_the_cypher_they_stand_for"
+fn = "each_gives_the_tree_of_what_it_stands_for"
+expect = "apoc.node.degree"

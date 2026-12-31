@@ -57,7 +57,7 @@ fn an_error_met_before_a_non_null_argument_still_raises() {
     assert_eq!(answer("coalesce(null, 1/0)"), Err(EvalError::DivisionByZero), "the second argument is reached");
     assert_eq!(answer("coalesce(null, 1/0, 1)"), Err(EvalError::DivisionByZero), "an error before the answer");
     assert!(
-        matches!(answer("coalesce(size(5), 1/0)"), Err(EvalError::Function { ref name, .. }) if name == "size"),
+        matches!(answer("coalesce(size(5), 1/0)"), Err(EvalError::Type { ref what, .. }) if what.starts_with("size()")),
         "the first argument's error, not the second's: {:?}",
         answer("coalesce(size(5), 1/0)")
     );

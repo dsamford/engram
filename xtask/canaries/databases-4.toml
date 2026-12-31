@@ -1,0 +1,222 @@
+# What is changed of a database that stays, what follows a listing of them,
+# how many a namespace has, and the name a statement gives.
+
+[[canary]]
+name = "d3-databases-a-change-is-not-written"
+gate = "D3"
+what = "a database is stopped, or closed to writes, in memory alone, so the next start serves it again"
+file = "crates/engram-server/src/databases/change.rs"
+old = '''
+        write(store, registry, cap, vec![is.row()])?;
+'''
+new = '''
+        write(store, registry, cap, vec![was.row()])?;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_stopped_started_and_closed_to_writes"
+fn = "it_is_as_it_was_left_after_a_start"
+expect = "the next start forgot a change"
+
+[[canary]]
+name = "d3-databases-a-stopped-one-is-opened"
+gate = "D3"
+what = "a stopped database is found by its name: whoever asks the way to it is told it, and only the second question, as it is opened, still refuses it"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+            online: found.state == State::Online,
+'''
+new = '''
+            online: found.state != State::Dropped,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_listing_of_databases_takes_yield_and_where"
+fn = "a_stopped_database_is_opened_by_nobody_until_it_is_started"
+expect = "a stopped database is opened"
+
+[[canary]]
+name = "d3-databases-a-change-is-off-the-record"
+gate = "D3"
+what = "a database is stopped though the audit trail took no record of it"
+file = "crates/engram-server/src/databases/change.rs"
+old = '''
+        if !record(&is) {
+'''
+new = '''
+        if !record(&is) && is.name.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_stopped_started_and_closed_to_writes"
+fn = "a_change_is_on_the_record_before_it_is_made"
+expect = "a database was stopped and it is not on the record"
+
+[[canary]]
+name = "d3-databases-a-changes-name-is-looked-up-before-the-right"
+gate = "D3"
+what = "a session that may change no database is told whether there is one of the name"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+                    return Err(deny(cx, word, on, "this session may not change databases".into()));
+'''
+new = '''
+                    if self.registry.databases().find(realm, home, name).is_none() {
+                        return Ok(done());
+                    }
+                    return Err(deny(cx, word, on, "this session may not change databases".into()));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_stopped_started_and_closed_to_writes"
+fn = "who_may_not_change_one_learns_nothing_of_the_names"
+expect = "a session without the right is told whether a name is taken"
+
+[[canary]]
+name = "d3-databases-the-setting-is-not-read"
+gate = "D3"
+what = "the number of databases an operator gives a namespace room for is not the number it is held to"
+file = "crates/engram-server/src/databases/change.rs"
+old = '''
+        self.most.get().copied().unwrap_or(MOST)
+'''
+new = '''
+        self.most.get().map_or(MOST, |_| MOST)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "how_many_databases_a_namespace_has_is_a_setting"
+fn = "a_namespace_takes_no_more_than_it_says"
+expect = "a namespace took more databases than the setting says"
+
+[[canary]]
+name = "d3-databases-a-tail-is-not-stopped"
+gate = "D3"
+what = "what follows a listing of databases runs past its deadline, a RESET and its client leaving"
+file = "crates/engram-bolt/src/server/databases.rs"
+old = '''
+        let outcome = engram_graph::with_cancel(flag, || self.with_its_tail(cmd, params, outcome));
+'''
+new = '''
+        let outcome = engram_graph::with_cancel(flag.filter(|_| false), || self.with_its_tail(cmd, params, outcome));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_listing_of_databases_takes_yield_and_where"
+fn = "what_follows_a_listing_is_stopped_at_its_deadline"
+expect = "what follows a listing ran past its deadline"
+
+[[canary]]
+name = "d3-databases-a-tail-is-passed-over"
+gate = "D3"
+what = "a listing of databases is answered whole, whatever its YIELD and WHERE say"
+file = "crates/engram-bolt/src/server/databases.rs"
+old = '''
+        let Some(after) = show.tail.as_ref() else {
+'''
+new = '''
+        let Some(after) = show.tail.as_ref().filter(|_| false) else {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_listing_of_databases_takes_yield_and_where"
+fn = "what_follows_a_listing_reshapes_it"
+expect = "what follows a listing did not reshape it"
+
+[[canary]]
+name = "d3-databases-a-tail-reaches-the-graph"
+gate = "D3"
+what = "what follows a listing of databases matches in the graph, where nothing asks what the session may read"
+file = "crates/engram-cypher/src/admin/databases.rs"
+old = '''
+        if let Some(why) = tail.refusal() {
+'''
+new = '''
+        if let Some(why) = tail.refusal().filter(|_| false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_statement_on_databases_is_read_word_by_word"
+fn = "a_listing_is_read_with_what_follows_it"
+expect = "a listing's tail reaches the graph"
+
+[[canary]]
+name = "d3-databases-a-name-inside-is-passed-over"
+gate = "D3"
+what = "a subquery that names another database runs on the one the statement is on, and says nothing"
+file = "crates/engram-cypher/src/use_database.rs"
+old = '''
+            inner.push(name);
+'''
+new = '''
+            inner.push(name);
+            inner.clear();
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_statement_says_which_database_it_is_for"
+fn = "those_inside_are_told_apart_from_the_head"
+expect = "a name inside was passed over"
+
+[[canary]]
+name = "d3-databases-a-stranger-hears-that-one-is-stopped"
+gate = "D3"
+what = "whoever names a stopped database is told that it is, and so that there is one of the name, who may not see it in a listing too"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+            stopped if !stopped.online => sees.then_some(Named::Stopped(stopped.name)),
+'''
+new = '''
+            stopped if !stopped.online => (sees || !opens).then_some(Named::Stopped(stopped.name)),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_stopped_database_by_every_road"
+fn = "whoever_names_a_stopped_database_is_refused_by_every_road"
+expect = "who is not shown a database is told that it is stopped"
+
+[[canary]]
+name = "d3-databases-its-administrator-is-not-told-it-is-stopped"
+gate = "D3"
+what = "a stopped database is not there for whoever administers it and may not read it, though SHOW DATABASES lists it to them"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+                (opens, opens || policy.has_right(AdminRight::TenantSchema(home.0)))
+'''
+new = '''
+                (opens, opens)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_stopped_database_by_every_road"
+fn = "whoever_names_a_stopped_database_is_refused_by_every_road"
+expect = "who is shown a stopped database is not told that it is"
+
+[[canary]]
+name = "d3-databases-a-transaction-outlives-the-stop"
+gate = "D3"
+what = "a transaction open as its database is stopped goes on in it, and commits"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+        self.list.at(realm, number).is_some_and(|d| d.state == State::Online)
+'''
+new = '''
+        self.list.at(realm, number).is_some()
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_stopped_database_by_every_road"
+fn = "a_transaction_begun_before_the_stop_ends_with_it"
+expect = "a transaction begun before the STOP goes on"

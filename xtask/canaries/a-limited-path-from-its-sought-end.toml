@@ -10,13 +10,13 @@ gate = "D3"
 what = "a path walked from its other end is given out as it was walked"
 file = "crates/engram-graph/src/interp.rs"
 old = '''
-            let mut as_written = |mut r: Row| {
-                restore_reversed_bindings(&mut r, path);
-                sink(r)
-            };
+        let mut as_written = |mut r: Row| {
+            restore_reversed_bindings(&mut r, path);
+            sink(r)
+        };
 '''
 new = '''
-            let mut as_written = |r: Row| sink(r);
+        let mut as_written = |r: Row| sink(r);
 '''
 
 [[canary.must_fail]]
@@ -82,7 +82,7 @@ new = '''
 package = "engram-graph"
 test = "a_limited_path_is_walked_from_its_sought_end"
 fn = "what_the_turn_is_not_for_is_walked_as_written"
-expect = "an existence test was turned"
+expect = " was turned: `MATCH path = "
 
 [[canary]]
 name = "d3-l2729-a-turned-path-reads-a-map-too-early"
@@ -114,6 +114,7 @@ file = "crates/engram-graph/src/interp.rs"
 old = '''
     if graph.expand_truncation_enabled() || path_vars(path)'''
 new = '''
+    let _ = graph;
     if path_vars(path)'''
 
 [[canary.must_fail]]

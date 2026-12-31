@@ -1,0 +1,58 @@
+# A sync that fails for want of room, and who is told: a commit that syncs by itself, a
+# group, an offline import. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-commit-is-taken-behind-one-told-it-failed"
+gate = "D3"
+what = "a commit whose own sync failed is told so, its records are in the file, and the log takes the next commit behind them"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            self.log.fail_sink(&format!("a commit's own sync failed: {e}"));
+'''
+new = '''
+            let _ = e;
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_commit_whose_own_sync_failed_is_the_logs_last"
+fn = "nothing_is_written_behind_a_commit_that_was_told_it_failed"
+expect = "a commit was taken behind one that was told it failed"
+
+[[canary]]
+name = "d3-a-groups-failed-growth-ends-the-database"
+gate = "D3"
+what = "the log refuses everything after a growth the disk refused, though no commit was told and the room is back"
+file = "crates/engram-log/src/lib.rs"
+old = '''
+            filled?;
+            self.alloc = from + step;
+'''
+new = '''
+            self.latch(filled)?;
+            self.alloc = from + step;
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_commit_whose_own_sync_failed_is_the_logs_last"
+fn = "a_group_goes_on_once_the_room_a_background_sync_lacked_is_back"
+expect = "a database ended over a sync nobody was told of"
+
+[[canary]]
+name = "d3-an-import-calls-a-batch-refused-that-may-be-there"
+gate = "D3"
+what = "an offline import whose last batch's sync failed says that the graph refused a write, and not that the batch may be there"
+file = "crates/engram-server/src/dataset.rs"
+old = '''
+            engram_graph::GraphError::Store(engram_store::StoreError::Durability(_)) => DatasetError::OutcomeUnknown {
+'''
+new = '''
+            engram_graph::GraphError::Store(engram_store::StoreError::Durability(why)) if why.is_empty() => DatasetError::OutcomeUnknown {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_import_whose_last_batch_nobody_knows_of_says_so"
+fn = "it_names_the_batch_and_says_to_look"
+expect = "the import does not say that its last batch may be there"

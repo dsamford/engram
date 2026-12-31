@@ -44,10 +44,11 @@
 //! refused if it has none. Nothing is passed over for that: the row is
 //! there to fetch again with a smaller limit.
 
-use engram::{Error, ErrorCode, ResultSet};
+use engram::{Counters, Error, ErrorCode, ResultSet};
 use engram_cypher::Value;
 use engram_observe::sometimes;
 
+use super::consts;
 use super::errors::{nul_terminated, text_of};
 use super::eve::{self, Encoding};
 use super::handles::{self, Kind};
@@ -163,6 +164,15 @@ impl ResultState {
         }
     }
 
+    /// The number the element ids of the result's own entities name, where it
+    /// is of a database beside a home.
+    fn ids_number(&self) -> Option<u32> {
+        match &self.rows {
+            Rows::Set(set) => set.ids_number(),
+            _ => None,
+        }
+    }
+
     fn new(columns: &[String], rows: Rows) -> ResultState {
         ResultState {
             rows,
@@ -193,6 +203,14 @@ impl ResultState {
 
     fn row_count(&self) -> u64 {
         self.rows.len() as u64
+    }
+
+    /// What the statement changed: nothing, for rows this crate built.
+    fn counters(&self) -> Counters {
+        match &self.rows {
+            Rows::Set(set) => set.summary().counters,
+            Rows::Own(_) | Rows::Gone => Counters::default(),
+        }
     }
 
     fn set_encoding(&mut self, encoding: Encoding) -> Result<(), Error> {
@@ -232,7 +250,7 @@ impl ResultState {
         let mut taken = 0usize;
         // A node goes out under its imported identity where it has one
         // (ledger L-2348).
-        let _identities = eve::NodeIdentities::install(self.node_identities());
+        let _identities = eve::NodeIdentities::install(self.node_identities(), self.ids_number());
         while taken < limit {
             let Some(row) = self.rows.row(self.next + taken) else {
                 break;
@@ -305,7 +323,7 @@ impl ResultState {
         let _identities = eve::NodeIdentities::install(match &self.rows {
             Rows::Set(set) if !set.node_identities().is_empty() => Some(std::sync::Arc::clone(set.node_identities())),
             _ => None,
-        });
+        }, self.ids_number());
         if let Err(e) = eve::encode_row(row, self.encoding, &mut self.row) {
             // Passed over: the cursor is on no row, and the next call moves
             // to the row after this one.
@@ -373,6 +391,30 @@ pub(crate) fn column_name(result: u64, index: usize, put: impl FnOnce(&[u8])) ->
 /// How many rows the result has, read or not.
 pub(crate) fn row_count(result: u64) -> Result<u64, Error> {
     with(result, |r| Ok(r.row_count()))
+}
+
+/// How many of `which` (`ENGRAM_CHANGE_*`) the result's statement changed.
+pub(crate) fn change(result: u64, which: u32) -> Result<u64, Error> {
+    let c = with(result, |r| Ok(r.counters()))?;
+    Ok(match which {
+        consts::ENGRAM_CHANGE_NODES_CREATED => c.nodes_created,
+        consts::ENGRAM_CHANGE_NODES_DELETED => c.nodes_deleted,
+        consts::ENGRAM_CHANGE_RELATIONSHIPS_CREATED => c.relationships_created,
+        consts::ENGRAM_CHANGE_RELATIONSHIPS_DELETED => c.relationships_deleted,
+        consts::ENGRAM_CHANGE_PROPERTIES_SET => c.properties_set,
+        consts::ENGRAM_CHANGE_LABELS_ADDED => c.labels_added,
+        consts::ENGRAM_CHANGE_LABELS_REMOVED => c.labels_removed,
+        consts::ENGRAM_CHANGE_INDEXES_ADDED => c.indexes_added,
+        consts::ENGRAM_CHANGE_INDEXES_REMOVED => c.indexes_removed,
+        consts::ENGRAM_CHANGE_CONSTRAINTS_ADDED => c.constraints_added,
+        consts::ENGRAM_CHANGE_CONSTRAINTS_REMOVED => c.constraints_removed,
+        other => {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("{other} names no change: see the ENGRAM_CHANGE_* constants"),
+            ));
+        }
+    })
 }
 
 /// Choose the encoding rows are read in.

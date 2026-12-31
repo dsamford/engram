@@ -28,8 +28,9 @@
 //! exactly that. The cache's effect is measured by the `--no-regex-cache`
 //! lever and a benchmark, which is where a performance claim belongs anyway.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Regex, RegexError};
 
@@ -39,9 +40,36 @@ use super::{Regex, RegexError};
 /// above that and small enough that the linear scan is trivial.
 const CACHE_CAP: usize = 64;
 
+/// What a program was compiled for: to match a whole text, or to be searched for in one. One pattern is two programs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum For {
+    Match,
+    Search,
+}
+
 thread_local! {
-    static CACHE: RefCell<Vec<(String, Arc<regex::Regex>)>> = const { RefCell::new(Vec::new()) };
+    static CACHE: RefCell<Vec<(For, String, Arc<regex::Regex>)>> = const { RefCell::new(Vec::new()) };
     static ENABLED: RefCell<bool> = const { RefCell::new(true) };
+    /// The [`OUTDATED`] the thread's patterns were last held to.
+    static HELD_AT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How often the patterns of every thread were outdated.
+static OUTDATED: AtomicU64 = AtomicU64::new(0);
+
+/// A graph went, or a property was encrypted: no thread keeps a pattern it compiled before now,
+/// since a pattern may be a value. Each lets go of its own as its statement ends, as it next asks
+/// for a pattern, or as it stands idle ([`let_go_of_outdated_patterns`]).
+pub fn outdate_patterns() {
+    OUTDATED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Let go of this thread's patterns, where they were compiled before the last [`outdate_patterns`].
+pub fn let_go_of_outdated_patterns() {
+    let now = OUTDATED.load(Ordering::Acquire);
+    if HELD_AT.with(|at| at.replace(now)) != now {
+        CACHE.with(|c| *c.borrow_mut() = Vec::new());
+    }
 }
 
 /// Turn the compile cache off.
@@ -54,17 +82,27 @@ pub fn set_compile_cache(on: bool) {
 
 /// Compile `pattern`, reusing an already-compiled program where possible.
 pub fn compile_cached(pattern: &str) -> Result<Regex, RegexError> {
+    cached(For::Match, pattern, Regex::compile)
+}
+
+/// [`Regex::compile_search`], by the same cache and within the same bound.
+pub(crate) fn search_cached(pattern: &str) -> Result<Regex, RegexError> {
+    cached(For::Search, pattern, Regex::compile_search)
+}
+
+fn cached(what: For, pattern: &str, compile: fn(&str) -> Result<Regex, RegexError>) -> Result<Regex, RegexError> {
     if !ENABLED.with(|e| *e.borrow()) {
-        return Regex::compile(pattern);
+        return compile(pattern);
     }
+    let_go_of_outdated_patterns();
     let hit = CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        let found = c.iter().position(|(p, _)| p == pattern);
+        let found = c.iter().position(|(w, p, _)| *w == what && p == pattern);
         found.map(|i| {
             // Move to front, so the eviction order is a pure function of the
             // access sequence.
             let entry = c.remove(i);
-            let inner = Arc::clone(&entry.1);
+            let inner = Arc::clone(&entry.2);
             c.insert(0, entry);
             inner
         })
@@ -72,10 +110,10 @@ pub fn compile_cached(pattern: &str) -> Result<Regex, RegexError> {
     if let Some(inner) = hit {
         return Ok(Regex::from_inner(inner));
     }
-    let re = Regex::compile(pattern)?;
+    let re = compile(pattern)?;
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        c.insert(0, (pattern.to_string(), re.inner_arc()));
+        c.insert(0, (what, pattern.to_string(), re.inner_arc()));
         if c.len() > CACHE_CAP {
             // Not an event either, for the reason above: WHEN this happens is
             // a property of the thread's history, not of the statement.

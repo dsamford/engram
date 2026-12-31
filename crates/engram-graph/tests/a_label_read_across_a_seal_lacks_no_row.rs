@@ -110,11 +110,20 @@ fn a_column_kept_from_a_read_across_a_seal_holds_every_row() {
 
 /// A thread for each part of a split gather. Each part stops in its middle,
 /// once, until all have come so far and the first of them has sealed the store:
-/// to the others, a seal from another thread.
+/// to the others, a seal from another thread. A part that ends before its
+/// middle is told, and waits at its end, so that it fails the premise and
+/// holds up nobody.
 struct SealsBesideEveryPart {
     store: Store,
+    /// The parts of the first gather.
+    parts: Arc<AtomicU32>,
+    /// Those of them that stood in their middle as the seal landed.
     landed: Arc<AtomicU32>,
 }
+
+/// How far into a part its middle is: a gather of 2,100 cut for four threads
+/// ends in a run of 52.
+const MIDDLE: usize = 25;
 
 impl ScopedExec for SealsBesideEveryPart {
     fn width(&self) -> usize {
@@ -123,23 +132,38 @@ impl ScopedExec for SealsBesideEveryPart {
 
     fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
         let (reached, sealed) = (Arc::new(Barrier::new(n)), Arc::new(Barrier::new(n)));
-        let first = self.landed.load(Ordering::SeqCst) == 0;
+        let first = self.parts.load(Ordering::SeqCst) == 0;
+        if first {
+            self.parts.store(n as u32, Ordering::SeqCst);
+        }
         std::thread::scope(|s| {
             for part in 0..n {
                 let (reached, sealed) = (Arc::clone(&reached), Arc::clone(&sealed));
                 let (store, landed) = (self.store.clone(), Arc::clone(&self.landed));
                 s.spawn(move || {
-                    set_gather_hook_for_test(Some(Box::new(move |i| {
-                        if first && i == 100 {
+                    let waits = Rc::new(Cell::new(first));
+                    let until_sealed = {
+                        let waits = Rc::clone(&waits);
+                        move || {
+                            waits.set(false);
                             if reached.wait().is_leader() {
                                 store.seal().expect("the premise: the tail held the rows");
                             }
-                            landed.fetch_add(1, Ordering::SeqCst);
                             sealed.wait();
+                        }
+                    };
+                    let (at_the_middle, stands) = (until_sealed.clone(), Rc::clone(&waits));
+                    set_gather_hook_for_test(Some(Box::new(move |i| {
+                        if i == MIDDLE && stands.get() {
+                            landed.fetch_add(1, Ordering::SeqCst);
+                            at_the_middle();
                         }
                     })));
                     f(part);
                     set_gather_hook_for_test(None);
+                    if waits.get() {
+                        until_sealed();
+                    }
                 });
             }
         });
@@ -151,11 +175,13 @@ impl ScopedExec for SealsBesideEveryPart {
 #[test]
 fn a_gather_split_over_the_workers_across_a_seal_lacks_no_row() {
     let (store, g) = scattered();
-    let landed = Arc::new(AtomicU32::new(0));
-    g.set_exec(Some(Arc::new(SealsBesideEveryPart { store, landed: Arc::clone(&landed) })));
+    let (parts, landed) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    g.set_exec(Some(Arc::new(SealsBesideEveryPart { store, parts: Arc::clone(&parts), landed: Arc::clone(&landed) })));
     let first = count(&g, READ);
     g.set_exec(None);
-    assert_eq!(landed.load(Ordering::SeqCst), 4, "the premise: four parts read the label, and the seal landed in each");
+    let (parts, landed) = (parts.load(Ordering::SeqCst), landed.load(Ordering::SeqCst));
+    assert!(parts >= 4, "the premise: at least a part a thread read the label, not {parts}");
+    assert_eq!(landed, parts, "the premise: the seal landed in the middle of every part");
     assert_eq!((first, count(&g, READ)), (ALL, ALL), "a gather split over the workers, read across a seal, lacks rows");
 }
 

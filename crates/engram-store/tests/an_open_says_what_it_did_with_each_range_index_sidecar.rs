@@ -147,8 +147,8 @@ fn an_open_counts_the_sidecars_it_loaded_and_each_it_did_not_by_reason() {
 fn a_sidecar_of_an_earlier_format_is_not_loaded_and_is_counted() {
     let keys = ring(6);
     for (sealed, now, earlier) in [
-        (false, b"ENGRIDWP", [b"ENGRIDVP", b"ENGRIDVN", b"ENGRIDXN"]),
-        (true, b"ENGRIDWQ", [b"ENGRIDVQ", b"ENGRIDVS", b"ENGRIDXS"]),
+        (false, b"ENGRIDYP", [b"ENGRIDWP", b"ENGRIDVP", b"ENGRIDVN", b"ENGRIDXN"]),
+        (true, b"ENGRIDYQ", [b"ENGRIDWQ", b"ENGRIDVQ", b"ENGRIDVS", b"ENGRIDXS"]),
     ] {
         let d = TmpDir::new(if sealed { "earlier-sealed" } else { "earlier-clear" });
         let (s, idx) = an_index();

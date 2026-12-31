@@ -4,7 +4,7 @@
 //! A loaded server (1052) rebuilt 45,712 property columns in 23 hours, 42,024 of
 //! them retired "past the fold bound", a counter that also counted a commit
 //! whose changes were not carried. Held here: a commit within the bound
-//! notes its nodes on the column and retires nothing; one past an eighth of
+//! notes its nodes on the column and retires nothing; one past half of
 //! the label retires it, counted as past the pending bound and in the fold
 //! bound's total; and the column kept is named, by its label and property.
 
@@ -49,14 +49,14 @@ fn a_column_is_retired_by_why_and_named_when_kept() {
     assert!(count(&c, "graph.property column delta noted") >= 1, "{c:#?}");
     let (got, _) = counted(&g, read);
     assert_eq!(got, vec![vec![Value::Int(1_999_000 + 7000)]]);
-    // Past an eighth of the label's 2,000: 299 changed in one commit (7 is
+    // Past half of the label's 2,000: 1,100 changed in one commit (7 is
     // 7007 now).
-    let (_, c) = counted(&g, "MATCH (n:ColumnChurn) WHERE n.p < 300 SET n.p = n.p + 100000");
+    let (_, c) = counted(&g, "MATCH (n:ColumnChurn) WHERE n.p < 1101 SET n.p = n.p + 100000");
     assert!(count(&c, "graph.property column retired past the fold bound") >= 1, "{c:#?}");
     assert!(
         counters::PROP_COLUMNS_RETIRED_PAST_THE_PENDING_BOUND.load(Relaxed) > pending,
         "the retirement was not counted as past the pending bound"
     );
     let (got, _) = counted(&g, read);
-    assert_eq!(got, vec![vec![Value::Int(1_999_000 + 7000 + 299 * 100_000)]]);
+    assert_eq!(got, vec![vec![Value::Int(1_999_000 + 7000 + 1_100 * 100_000)]]);
 }

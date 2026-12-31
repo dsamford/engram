@@ -1526,8 +1526,46 @@ impl PagedSegment {
 
     /// Whether the file's hashes are keyed by its store's integrity key — a
     /// file a store that seals at rest wrote.
-    pub(crate) fn is_keyed(&self) -> bool {
+    pub fn is_keyed(&self) -> bool {
         self.check.is_keyed()
+    }
+
+    /// Whether the keys of `at_rest` open what the file holds sealed: the first
+    /// value it holds under each key generation of each graph is opened. The
+    /// file's own checks are keyed by the store's one stable key, which an older
+    /// copy of the key table has too: they pass where that table has never had
+    /// a generation the file was written under.
+    ///
+    /// A key that was destroyed answers, its values being gone. Of one that can't
+    /// be had now nothing can be told: those are returned, each a graph and the
+    /// generation of its key.
+    pub fn sealed_values_open(&self, at_rest: &crate::AtRest) -> Result<BTreeSet<crate::KeyNotHad>, SstError> {
+        let mut not_had = BTreeSet::new();
+        let _pass = crate::key_view::install(crate::key_view::every_realm_pass(Some(at_rest), |_| true));
+        let mut opener = at_rest.opener();
+        let mut met: BTreeSet<([u8; 8], engram_crypto::KeyEpoch)> = BTreeSet::new();
+        for bi in 0..self.index.len() {
+            for (k, versions) in self.block_in(bi, true)?.iter() {
+                for v in crate::Chain::Flat(versions).iter().filter(|v| v.at_rest) {
+                    let Some(value) = v.value else { continue };
+                    let graph = k.get(..8).and_then(|g| <[u8; 8]>::try_from(g).ok());
+                    let epoch = engram_crypto::envelope_key_epoch(value);
+                    if let (Some(graph), Some(epoch)) = (graph, epoch) {
+                        if !met.insert((graph, epoch)) {
+                            continue;
+                        }
+                    }
+                    match opener.open(k, value) {
+                        Ok(_) => {}
+                        Err(crate::AtRestError::Unavailable(_)) => {
+                            not_had.insert((graph.unwrap_or_default(), epoch.map_or(0, |e| e.0)));
+                        }
+                        Err(e) => return Err(SstError::AtRest(under_what(k, epoch, e))),
+                    }
+                }
+            }
+        }
+        Ok(not_had)
     }
 
     /// The segment's seal sequence.
@@ -1685,6 +1723,20 @@ impl PagedSegment {
             .map(|h| h.first_key.as_slice())
     }
 
+    /// The bytes of the file's blocks that can hold a key in `[lo, hi)`
+    /// (`None`: to the file's end), from the sparse index: two searches of it.
+    pub(crate) fn span_file_bytes(&self, lo: &[u8], hi: Option<&[u8]>) -> u64 {
+        if self.max_key.as_deref().is_some_and(|max| lo > max) {
+            return 0;
+        }
+        let start = self.index.partition_point(|h| h.first_key.as_slice() <= lo).saturating_sub(1);
+        let end = hi.map_or(self.index.len(), |hi| self.index.partition_point(|h| h.first_key.as_slice() < hi));
+        match (self.index.get(start), end.checked_sub(1).and_then(|last| self.index.get(last))) {
+            (Some(first), Some(last)) if start < end => last.offset.saturating_add(last.len).saturating_sub(first.offset),
+            _ => 0,
+        }
+    }
+
     /// `(tombstones, versions)` from the footer, or `None` for a v2 file that
     /// did not record them.
     ///
@@ -1783,7 +1835,7 @@ impl PagedSegment {
         crate::PAGED_PREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file = self.file.load();
         let file = file.as_deref().ok_or(SstError::Closed)?;
-        pread_exact(file, h.offset, &mut frame).map_err(|_| SstError::Truncated {
+        crate::counted_block_read(|| pread_exact(file, h.offset, &mut frame)).map_err(|_| SstError::Truncated {
             what: "data block pread",
         })?;
         // Indexed, NOT decoded nor opened: the cache holds the block as it is
@@ -2134,6 +2186,22 @@ impl PagedSegment {
     /// fuzz target holds to the resident reader's answer for the same file.
     pub fn to_resident(&self) -> Result<crate::segment::Segment, SstError> {
         Ok(crate::segment::Segment::new(self.seq, self.decode_all()?))
+    }
+}
+
+/// `why` a value at `key` did not open, naming the key generation `epoch` it is
+/// sealed under: what a copy of the keys lacks.
+pub(crate) fn under_what(
+    key: &[u8],
+    epoch: Option<engram_crypto::KeyEpoch>,
+    why: crate::AtRestError,
+) -> crate::AtRestError {
+    match (engram_key::KeyPrefix::decode(key), epoch) {
+        (Some((graph, _)), Some(epoch)) => crate::AtRestError::NoKey(format!(
+            "the key of {} is not among the keys given, or is another there",
+            engram_crypto::KeyId::in_namespace(graph.realm, graph.namespace, epoch)
+        )),
+        _ => why,
     }
 }
 

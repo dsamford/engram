@@ -66,6 +66,7 @@ every 100 ms, so 10 samples are a second.
 |---|---|---|
 | `MEMORY_HIGH_WATER_PCT` / `MEMORY_LOW_WATER_PCT` | **90** / **80** | percentages of the ceiling at which new statements start and stop being refused |
 | `MEMORY_RETRY_AFTER_MS` | **1,000** | the `retry_after_ms` a refused statement is told |
+| `UNSENT_AUDIT_SHARE_DIVISOR` / `MIN_UNSENT_AUDIT_BYTES` / `MAX_UNSENT_AUDIT_BYTES` | **64** / **64 MiB** / **1 GiB** | the share of the process's memory that audit records [waiting for an export](./configuration-audit.md#what-waits-for-an-export) may take, its least and its most. settable: `export_unsent_max_mb` |
 | `NARROW_WINDOW` | **30 samples** | how long refusals must see memory not fall before admission narrows to one statement for each tenant |
 | `NARROW_FALL_BP` / `NARROW_RISE_HOLD_BP` | **1%** / **0.5%** | over that time, a fall of this much of the ceiling, or a rise past it, keeps admission from narrowing |
 | `NARROW_RISE_BP` | **2%** | the rise above the lowest point since narrowing at which every statement is refused again |
@@ -73,7 +74,8 @@ every 100 ms, so 10 samples are a second.
 | `STOP_FLOOR_BP` / `STOP_FLOOR_BYTES` | **1%** / **64 MiB** | the least a statement holds, whichever is more, to be worth stopping |
 | `STOP_WAIT` | **10 samples** | how long the next stop waits for the last one's memory to go |
 | `STOP_ANY_PCT` / `STOP_ALL_PCT` | **97** / **98** | past 97% any holder may be stopped without waiting. Past 98% with memory rising, every running statement is |
-| `STORM_STOPS` | **3** | stops of one kind of statement in its tenant within a minute that have the kind refused there for the next minute |
+| `STORM_STOPS` | **3** | stops of one kind of statement in its tenant within a minute that have the kind refused there |
+| `STORM_REFUSED_MS` | **10 s** | how long that refusal lasts |
 
 ### Charging a statement
 
@@ -115,7 +117,7 @@ label. The first three rows are those gates. `--no-property-seek` forces the sca
 | `PROPERTY_SEEK_SELECTIVITY` | **16×** | a predicate less selective than this is scanned |
 | `PROPERTY_SEEK_MAX_PROBE` | **2,048** | ids a seek may match. Past it the scan wins however selective the ratio |
 | `INTERSECT_PROBE_CAP` | **16,384** | ids a second declared key may answer for an index intersection |
-| `PROP_COLUMN_BUDGET_BYTES` | **512 MiB** | the property-column cache's budget. settable: `--prop-column-budget-mb` |
+| `PROP_COLUMN_BUDGET_BYTES` | **1 GiB** | the most the property-column cache's budget is by default; a server takes a sixteenth of its memory where that is less. settable: `--prop-column-budget-mb` |
 | `WHOLE_LABEL_READ_MAX` | **262,144** | the label size past which a whole-label column read is declined. settable: `--whole-label-read-max` |
 | `MATCH_START_CHUNK` | **4,096** | start candidates a writing statement's matcher carries at once. settable: `--match-start-chunk` |
 | `WIDE_COLUMN_BYTES` | **64 MiB** | what a property's column may hold before a page reads it for its own rows. settable: `--wide-column-mb` |
@@ -142,7 +144,7 @@ See [Derived structures](../architecture/derived-structures.md) for what these a
 
 | constant | value | what it governs |
 |---|---|---|
-| `ADJ_TABLE_MAX_ENTRIES` | **64 M** | entries one adjacency table may hold: the engine's default, and the server's **floor**. The server sizes the budget as the memory ceiling ÷ 16 ÷ 24 B an entry, and never below this. It is divided among the tenants with graphs open, and each share among a tenant's graphs. The count of tenants moves in steps of about a sixteenth past 16, so a share may be up to a quarter below an equal one |
+| `ADJ_TABLE_MAX_ENTRIES` | **64 M** | entries one adjacency table may hold: the engine's default, and the server's **floor**. With 2 GiB of memory that alone may ask for more than fits beside the rest. The server sizes the budget as the memory ceiling ÷ 16 ÷ 24 B an entry, and never below this. It is divided among the tenants with graphs open, and each share among a tenant's graphs. The count of tenants moves in steps of about a sixteenth past 16, so a share may be up to a quarter below an equal one |
 | `ADJ_TABLE_CACHE_MAX` | **512** | adjacency tables cached. Past it the one asked for least recently goes. The key is the direction and the set of types, so this bounds a fan-out such as `-[:A\|B]->`, `-[:A\|C]->` … An LDBC SNB schema needs 32 |
 | `ADJ_LOG_CAP` | **262,144** | change-log entries for each side and type, about 4 MB a log |
 | `ADJ_OVERLAY_FOLD` | **4,096** | overlay rows before folding. settable: `--adj-overlay-fold` |
@@ -239,8 +241,10 @@ Level assignment is seeded from the external id, so the same data builds the sam
 | `MAX_RECORD_BYTES` | **1 GiB** | the most one write may log: a record with every property of its node or relationship. A larger one is refused before anything is written. A record a store already holds past it is still read |
 | `TAIL_SHARDS` | **64** | shards of the writable tail, each behind its own latch |
 | `VISIBILITY_RING` | **4,096** | commit timestamps in flight at once |
-| `COMMIT_WINDOW_CAP` | **65,536** | recent commits validation consults. A transaction whose snapshot is older falls back to a lookup for each key it read |
-| `PRECISION_MAX_DELTA` | **4,096** | rows committed meanwhile that predicate validation reads at a commit. Past it the pass is skipped and only the read set is validated, counted by `engram_store_precision_skipped_over_the_cap_total` |
+| `COMMIT_WINDOW_CAP` | **65,536** | recent commits validation consults. A transaction whose snapshot is older falls back to a lookup for each key it read, and walks the store to test its conditions |
+| `PRECISION_MAX_DELTA` | **4,096** | node records committed meanwhile that one round of the condition check reads. With more, a commit tests them in rounds, counted by `engram_store_precision_tested_before_the_latch_total` |
+| `PRECISION_ROUNDS_MAX` | **4** | rounds before such a commit is refused with a retryable error |
+| `RESTRICTIONS_PER_TXN_MAX` / `PRINTS_PER_TXN_MAX` | **10,000** / **1,000,000** | conditions a transaction holds one by one, and by a 64-bit print of their values. Past both it holds a label whole |
 | `TAIL_COPYOUT_CAP` | **65,536** | rows one span read may copy out of the tail. Past it the read declines and never truncates |
 | `SPAN_WINDOW_BLOCKS` | **64** | blocks of each paged segment one window of a span walk covers |
 | `COLUMN_SCAN_BYTE_BUDGET` | **256 MiB** | bytes a row-form column read may hold before it declines |

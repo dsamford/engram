@@ -35,7 +35,7 @@ const MEMBERS: i64 = 7_000;
 
 /// The column cache's budget: it holds the three columns, and under it the
 /// warm gathers 6,553 members a part, so each column is two parts.
-const BUDGET: usize = 2 << 20;
+const BUDGET: usize = 4 << 20;
 
 /// A read served from a cached column, and a column a commit retired, as a
 /// statement's trace counts them.

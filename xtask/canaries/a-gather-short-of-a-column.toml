@@ -1,0 +1,22 @@
+# A gather that gave fewer columns than it was asked for is an error (ledger
+# L-2777).
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2777-a-column-a-gather-lacks-reads-as-null"
+gate = "D3"
+what = "a gather that gave fewer columns than properties is taken, and the property left out reads as one nothing carries"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    if gathered.len() == props {
+'''
+new = '''
+    if gathered.len() <= props {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "one_column_each_tests::a_gather_that_gave_another_number_of_columns_is_an_error"
+expect = "properties were taken"

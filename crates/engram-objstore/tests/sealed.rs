@@ -92,6 +92,8 @@ fn the_wrong_realms_key_cannot_open_a_fetched_segment() {
         .await
         .expect("store");
 
+        let own = fetch_sealed(&tier, &derive_dek(&MASTER, Realm(1)), &name, SEG).await;
+        assert!(own.is_ok(), "the control: under its own realm's key");
         let dek_b = derive_dek(&MASTER, Realm(2));
         match fetch_sealed(&tier, &dek_b, &name, SEG).await {
             Err(FetchError::Sealed(_)) => {}

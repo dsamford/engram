@@ -1,0 +1,80 @@
+# The properties read of many nodes close together come from one read of each
+# record (ledger L-2779).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2779-each-sort-key-walks-the-span-by-itself"
+gate = "D3"
+what = "a page over a hub's nodes walks their span on one thread once for each property it is ordered by"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+    let gathers = sparse || graph.span_is_gathered(family, (lo, hi), distinct.len(), props.len());
+'''
+new = '''
+    let gathers = sparse || (props.is_empty() && graph.span_is_gathered(family, (lo, hi), distinct.len(), props.len()));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hubs_sort_keys_are_read_in_one_gather"
+fn = "both_sort_keys_are_read_in_one_gather"
+expect = "the span was walked for a sort key"
+
+[[canary]]
+name = "d3-l2779-a-walk-that-will-decline-is-begun"
+gate = "D3"
+what = "a walk of more than it may hold reads that much and gives up, before the records are read"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if declines {
+            return true;
+        }
+'''
+new = '''
+        if declines && ids == 0 {
+            return true;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hubs_sort_keys_are_read_in_one_gather"
+fn = "a_walk_past_its_bytes_is_not_begun"
+expect = "a walk was begun that could only give up"
+
+[[canary]]
+name = "d3-l2779-small-records-on-one-thread-are-gathered"
+gate = "D3"
+what = "a few small records close together are read one by one where one thread walks them for less"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+const POINT_READ_IN_ROWS: usize = 4;
+'''
+new = '''
+const POINT_READ_IN_ROWS: usize = 0;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hubs_sort_keys_are_read_in_one_gather"
+fn = "small_records_close_together_are_walked_by_one_thread"
+expect = "one thread read each small record by itself"
+
+[[canary]]
+name = "d3-l2779-a-gathered-key-is-filed-under-anothers-name"
+gate = "D3"
+what = "the properties gathered together are handed on under each other's names, and a page is ordered by the wrong one"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+        for (prop, column) in names[walked..].iter().zip(gathered) {
+'''
+new = '''
+        for (prop, column) in names[walked..].iter().rev().zip(gathered) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hubs_sort_keys_are_read_in_one_gather"
+fn = "rows_order_ties_and_nulls_are_as_they_were"
+expect = "other rows than the general plan's"

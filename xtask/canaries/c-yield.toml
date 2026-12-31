@@ -1,0 +1,61 @@
+# The names a CALL brings. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-optional-calls-column-takes-a-held-name"
+gate = "D3"
+what = "a body returns a column under a name the row holds, which it takes the place of"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                        for name in proj.items.iter().filter_map(projected_name) {
+'''
+new = '''
+                        for name in proj.items.iter().filter_map(projected_name).take(0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_a_call_brings_is_a_new_name"
+fn = "a_name_that_is_held_is_refused_and_names_no_value"
+expect = "a body"
+
+[[canary]]
+name = "d3-a-yield-takes-a-held-name"
+gate = "D3"
+what = "a procedure yields a column under a name the row holds, which it takes the place of"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                for (column, alias) in yields {
+                    new(alias.as_ref().unwrap_or(column), &held)?;
+'''
+new = '''
+                for (column, alias) in yields.iter().take(0) {
+                    new(alias.as_ref().unwrap_or(column), &held)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_a_call_brings_is_a_new_name"
+fn = "a_name_that_is_held_is_refused_and_names_no_value"
+expect = "a procedure"
+
+[[canary]]
+name = "d3-a-body-does-not-know-what-it-imported"
+gate = "D3"
+what = "a CALL inside a body takes the place of a name the body imported"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                        imports.iter().cloned().collect()
+                    };
+                    call_names_are_new(arm, within)?;
+'''
+new = '''
+                        imports.iter().take(0).cloned().collect()
+                    };
+                    call_names_are_new(arm, within)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_a_call_brings_is_a_new_name"
+fn = "a_name_that_is_held_is_refused_and_names_no_value"
+expect = "inside a body"

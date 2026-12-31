@@ -178,6 +178,11 @@ fn a_write_back_concurrent_with_another_writer_lands_every_projected_node() {
 
 #[test]
 fn a_write_back_racing_a_delete_leaves_the_store_consistent() {
+    // WHAT THIS SHOWS IS THAT NOTHING PANICS, and that the graph can be read
+    // after. Either side may be refused, and what each came to is let go of:
+    // the first assertion below holds whatever was written, since the nodes
+    // it counts are among those it is held against.
+    //
     // The other race: nodes leaving the projection while the write-back is
     // annotating it. The write-back computed over a snapshot that still had
     // them, so it may or may not annotate a deleted node — but the store must

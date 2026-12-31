@@ -117,6 +117,7 @@ fn a_truncated_or_altered_backup_is_refused() {
     }
     let bak = bak_dir.join("b.wal");
     backup(&src, &bak).expect("backup");
+    verify_backup(&bak).expect("THE CONTROL: as it was written");
 
     // Truncated: the same records less the last, rewritten as a valid WAL —
     // its chain verifies on its own; only the manifest's head refuses it.
@@ -143,7 +144,8 @@ fn a_truncated_or_altered_backup_is_refused() {
     bytes[at] ^= 0xFF;
     std::fs::write(&altered, &bytes).expect("write");
     std::fs::copy(manifest_path(&bak), manifest_path(&altered)).expect("copy the manifest");
-    assert!(verify_backup(&altered).is_err(), "an altered backup must be refused");
+    let said = verify_backup(&altered).expect_err("an altered backup must be refused");
+    assert!(!matches!(said, BackupError::Manifest(_) | BackupError::Io(_)), "refused for something else: {said}");
 
     // No manifest: a backup cannot prove it is whole.
     let bare = bak_dir.join("bare.wal");
@@ -179,7 +181,8 @@ fn a_non_empty_target_and_a_rotated_log_are_refused() {
     .expect("write");
     match backup(&rotated, &bak_dir.join("r.wal")) {
         Err(e @ BackupError::Rotated { first_seq: 5 }) => {
-            assert!(e.to_string().contains("--paged-dir"), "{e}");
+            let said = e.to_string();
+            assert!(said.contains("starts at record 5") && said.contains("copy the whole paged directory instead"), "{said}");
         }
         other => panic!("a rotated log must be refused: {other:?}"),
     }
@@ -248,6 +251,8 @@ fn a_paged_directory_is_not_backed_up_from_its_log_and_a_restore_target_is_empty
         Err(e @ BackupError::Paged(_)) => assert!(e.to_string().contains("segment"), "{e}"),
         other => panic!("a paged directory was backed up from its log alone: {other:?}"),
     }
+    std::fs::remove_file(paged.join("seg-00000001.seg")).expect("the segment");
+    backup(&paged, &bak_dir.join("p.wal")).expect("THE CONTROL: the same log with no segment beside it");
 
     // A restore target that holds no log is still not empty when it holds
     // segments, or the marker of a directory encrypted at rest.
@@ -259,6 +264,8 @@ fn a_paged_directory_is_not_backed_up_from_its_log_and_a_restore_target_is_empty
             other => panic!("a restore into a directory holding {file} was not refused: {other:?}"),
         }
         assert!(!target.join("engram.wal").exists(), "and it wrote no log there");
+        std::fs::remove_file(target.join(file)).expect("the file");
+        restore(&bak, &target, None).expect("THE CONTROL: the same directory, empty");
         let _ = std::fs::remove_dir_all(target);
     }
     for d in [src, bak_dir, paged] {
@@ -305,7 +312,9 @@ fn a_backup_of_a_purged_log_refuses_a_restore_beneath_its_history_floor() {
     assert_eq!(Wal::read_history_floor(&at.join("engram.wal")), Some(floor), "the restored log says the floor");
     let (store, g) = open(&at);
     assert_eq!(answers(&g), now, "a restore at the floor answers as the source did");
-    assert!(store.as_of(before_update).is_err(), "the restored store took a view beneath the floor");
+    let beneath = store.as_of(before_update).err().map(|e| format!("{e:?}"));
+    assert!(beneath.is_some_and(|e| e.contains("SnapshotUnavailable")), "the restored store took a view beneath the floor");
+    assert!(store.as_of(floor).is_ok(), "THE CONTROL: a view at the floor");
     drop((g, store));
     for d in [src, bak_dir, below, at] {
         let _ = std::fs::remove_dir_all(d);

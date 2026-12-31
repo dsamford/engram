@@ -2,11 +2,12 @@
 //! L-2666): `Graph::statement_ms`, the one its transaction names where it
 //! names one. The graph's own clock, `Graph::wall_ms`, is read in the
 //! crate's sources only where the engine keeps time of its own — a pinned
-//! snapshot's expiry, the notes of walks given up and of entities met gone,
-//! and how often a log line is written — once as a statement starts, for its
-//! run, and to fall back on where no clock is named. An evaluation scope added
-//! later with the graph's own clock would read the server's time inside a
-//! replay that named another, silently; this holds the sources to the list.
+//! snapshot's expiry, the notes of walks given up and of entities lost, the
+//! pace of its log lines — once as a statement
+//! starts, for its run, and to fall back on where no clock is named. An
+//! evaluation scope added later with the graph's
+//! own clock would read the server's time inside a replay that named
+//! another, silently; this holds the sources to the list.
 
 use std::path::{Path, PathBuf};
 
@@ -20,15 +21,26 @@ const OWN_CLOCK: &[(&str, &str)] = &[
     // The notes of walks given up, and their age.
     ("lib.rs", "let Some(now) = self.wall_ms() else {"),
     ("lib.rs", "let Some(now) = self.wall_ms() else {"),
+    // How long ago an entity whose record is gone was first met: the time that
+    // passed on the server since tells a delete still being recorded from an
+    // entity that is lost, and a clock a transaction names doesn't pass. No
+    // value of a statement: it decides whether the statement is refused.
+    ("lib.rs", "let now_ms = self.wall_ms();"),
+    // A log line's pace, once a minute at most: how far out a gather's estimate
+    // was. The statement is told nothing of it.
+    ("batch.rs", "crate::gather_gate::note_held(label, held, peak, graph.wall_ms());"),
+    // A log line's pace, one in ten seconds for a name of a graph: the
+    // statement is told nothing of it.
+    (
+        "cdc.rs",
+        "let told = UNREADABLE_TOLD.lock().unwrap_or_else(|e| e.into_inner()).tell(of, self.wall_ms().unwrap_or(0));",
+    ),
+    // Whether a pinned snapshot is still live, by the same clock its expiry was
+    // set with (`engram.snapshot.pin`): the engine's own time, no value of a
+    // statement.
+    ("shares.rs", "until > 0 && until > self.wall_ms().unwrap_or(0)"),
     // The statement's clock where its transaction names none.
     ("lib.rs", "statement_clock().or_else(|| self.wall_ms())"),
-    // The age of a note on an entity met gone (ledger L-2704).
-    ("lib.rs", "let now_ms = self.wall_ms();"),
-    // How often the line on a gather past its estimate is written.
-    (
-        "batch.rs",
-        "crate::gather_gate::note_held(label, held.saturating_add(gather_joined(graph, reads, label)), *peak, graph.wall_ms());",
-    ),
     // The statement's clock read once, as it starts (ledger L-2669).
     ("interp.rs", "if let Some(now) = graph.wall_ms() {"),
 ];

@@ -1,0 +1,400 @@
+[[canary]]
+name = "d3-file-role-alone-the-files-role-takes-the-stored-grants"
+gate = "D3"
+what = "a role of the configuration file has the grants of a stored role of its name"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+        self.role_of(row).is_some() && !matches!(row, CatalogueRow::Grant(g) if falls(g))
+'''
+new = '''
+        self.role_of(row).is_some() && !matches!(row, CatalogueRow::Grant(g) if falls(g)) && !matches!(row, CatalogueRow::Grant(_))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::the_files_role_has_nothing_of_the_stored_one_but_its_deny"
+expect = "a stored grant went to the file's role"
+
+[[canary]]
+name = "d3-file-role-alone-the-files-role-takes-the-stored-bindings"
+gate = "D3"
+what = "whom a stored role was bound to has the file's role of its name"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+        self.role_of(row).is_some() && !matches!(row, CatalogueRow::Grant(g) if falls(g))
+'''
+new = '''
+        self.role_of(row).is_some() && !matches!(row, CatalogueRow::Grant(g) if falls(g)) && !matches!(row, CatalogueRow::Binding { .. })
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::the_files_role_has_nothing_of_the_stored_one_but_its_deny"
+expect = "a stored binding gave the file's role"
+
+[[canary]]
+name = "d3-file-role-alone-a-deny-is-void-too"
+gate = "D3"
+what = "a stored deny forbids nothing while the file has its role's name"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+        let falls = |g: &Grant| g.effect() == Effect::Deny && file.grant_role(g).is_ok();
+'''
+new = '''
+        let falls = |g: &Grant| g.effect() == Effect::Deny && file.grant_role(g).is_err();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::the_files_role_has_nothing_of_the_stored_one_but_its_deny"
+expect = "a stored grant went to the file's role"
+
+[[canary]]
+name = "d3-file-role-alone-one-of-the-whole-server-is-passed-by"
+gate = "D3"
+what = "a role of the whole server in the file takes the grants of a realm's own role of that name"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+    a == b || a.is_none() || b.is_none()
+'''
+new = '''
+    a == b
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::the_files_role_has_nothing_of_the_stored_one_but_its_deny"
+expect = "a stored grant went to the file's role"
+
+[[canary]]
+name = "d3-file-role-alone-another-realms-takes-it-too"
+gate = "D3"
+what = "a role the file declares for one realm makes another realm's void"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+    a == b || a.is_none() || b.is_none()
+'''
+new = '''
+    a == b || a.is_none() || b.is_none() || a != b
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_role_of_another_realm_in_the_file_leaves_the_stored_one_whole"
+expect = "a role of realm 8 took from realm 7's"
+
+[[canary]]
+name = "d3-file-role-alone-it-is-not-said"
+gate = "D3"
+what = "a stored role is void and no start says so"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        weakened.extend(file_roles.said());
+'''
+new = '''
+        weakened.extend(file_roles.said().into_iter().take(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::the_files_role_has_nothing_of_the_stored_one_but_its_deny"
+expect = "is not said once"
+
+[[canary]]
+name = "d3-file-role-alone-a-void-grant-is-listed-as-enforced"
+gate = "D3"
+what = "SHOW PRIVILEGES says of a void grant that it is enforced"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+                text(VOID),
+'''
+new = '''
+                text(if rows.is_empty() { "enforced" } else { VOID }),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_void_grant_is_shown_as_void"
+expect = "a void grant is not listed as void"
+
+[[canary]]
+name = "d3-file-role-alone-one-is-given-to-be-void"
+gate = "D3"
+what = "a statement grants to a name whose stored role is void, and the next start takes the grant out of force"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+        match self.held().role_of(row) {
+'''
+new = '''
+        match self.held().role_of(row).filter(|_| row.encode().is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_drop_takes_the_stored_role_and_never_the_files"
+expect = "given beside a void role"
+
+[[canary]]
+name = "d3-file-role-alone-a-drop-leaves-its-bindings"
+gate = "D3"
+what = "a stored role is dropped and its bindings stay, for the next role of the name"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+            grants.chain(void.bindings.iter().cloned()).filter(|row| void.role_of(row) == Some(&key)).collect()
+'''
+new = '''
+            grants.chain(void.bindings.iter().take(0).cloned()).filter(|row| void.role_of(row) == Some(&key)).collect()
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_drop_takes_the_stored_role_and_never_the_files"
+expect = "the stored role's rows are not gone"
+
+[[canary]]
+name = "d3-file-role-alone-anybody-drops-it"
+gate = "D3"
+what = "a tenant's administrator drops a void role of another realm"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+            .filter(|r| may(*r) && realm.is_none_or(|want| *r == Some(want)))
+'''
+new = '''
+            .filter(|r| (may(*r) || !name.is_empty()) && realm.is_none_or(|want| *r == Some(want)))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_drop_takes_the_stored_role_and_never_the_files"
+expect = "another tenant's administrator dropped the stored role"
+
+[[canary]]
+name = "d3-file-role-alone-a-revoke-misses-what-is-void"
+gate = "D3"
+what = "a void grant can not be revoked, and is back once the file has the name no more"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        removed.extend(self.file_roles.grants_of(role, effect, action, &resource));
+'''
+new = '''
+        removed.extend(self.file_roles.grants_of(role, effect, action, &resource).into_iter().take(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::what_is_revoked_while_void_does_not_come_back"
+expect = "nothing grants READ"
+
+[[canary]]
+name = "d3-file-role-alone-one-is-made-beside-the-servers"
+gate = "D3"
+what = "a realm's role is made beside the server's of its name, which is void and in no policy, and the grants of the two run together"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        self.file_roles.may_be_made(name, realm)?;
+'''
+new = '''
+        let _ = self.file_roles.may_be_made(name, realm);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_stored_role_of_the_whole_server_is_void_beside_a_realms_in_the_file"
+expect = "a role was made beside the server's void one"
+
+[[canary]]
+name = "d3-file-role-alone-the-servers-takes-a-realms-grants"
+gate = "D3"
+what = "of a server's and a realm's stored role of one name the server's is taken for whose the grants are, and the realm's are void"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+        stored.sort_by_key(|(realm, _)| realm.is_none());
+'''
+new = '''
+        stored.sort_by_key(|(realm, _)| realm.is_some());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_stored_role_of_the_server_takes_nothing_from_a_realms_of_its_name"
+expect = "a grant of realm 8's role is void beside a file's of realm 7"
+
+[[canary]]
+name = "d3-file-role-alone-a-name-alone-comes-to-the-files"
+gate = "D3"
+what = "a binding by a name alone that two stored roles have binds to the file's role"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+            Err(e @ PolicyError::AmbiguousRole(_)) => Err(e),
+'''
+new = '''
+            Err(e @ PolicyError::AmbiguousRole(_)) if name.is_empty() => Err(e),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_binding_by_name_alone_does_not_come_to_the_files_role"
+expect = "a binding by name alone gave the file's role"
+
+[[canary]]
+name = "d3-file-role-alone-a-role-made-anew-has-the-old-ones-rights"
+gate = "D3"
+what = "what was granted to a role of the file is there still for the next role of its name"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+                    None => left.push(row),
+'''
+new = '''
+                    None if key.1.is_empty() => left.push(row),
+                    None => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_role_made_anew_has_nothing_that_was_given_to_one_of_the_file"
+expect = "a CREATE ROLE does not say what it took away and what stays"
+
+[[canary]]
+name = "d3-file-role-alone-a-void-grant-names-anybody"
+gate = "D3"
+what = "SHOW PRIVILEGES tells one realm's administrator who holds a void role of the whole server elsewhere"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+            let within = member_realm(g).filter(|_| key.is_some_and(|k| k.0.is_none()));
+'''
+new = '''
+            let within = member_realm(g).filter(|_| key.is_none());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_void_grant_names_no_identity_of_another_realm"
+expect = "a void grant told a realm's administrator of another's identity"
+
+[[canary]]
+name = "d3-file-role-alone-a-name-begins-a-line"
+gate = "D3"
+what = "a role's name with a line break in it begins a line of the server's log"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+        format!("`{}`", engram_observe::escape_for_log(&name.replace('`', "``")))
+'''
+new = '''
+        format!("`{}`", name.replace('`', "``"))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_name_with_a_line_break_makes_no_second_line"
+expect = "a role's name began a line of the log"
+
+[[canary]]
+name = "d3-file-role-alone-a-drop-says-nothing-of-the-denies"
+gate = "D3"
+what = "a stored role is dropped and nothing says that its DENYs stay on the file's"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+        let stay = self.denies_that_fall(&key);
+'''
+new = '''
+        let stay = self.denies_that_fall(&key).min(0);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_drop_takes_the_stored_role_and_never_the_files"
+expect = "a drop does not say how many DENYs stay"
+
+[[canary]]
+name = "d3-file-role-alone-a-tenant-is-not-told-what-takes-it-away"
+gate = "D3"
+what = "a tenant's administrator is told to create the role that is there and void"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+                    let why = self.file_roles.out_of_reach(role, Some(r)).unwrap_or_else(|| {
+'''
+new = '''
+                    let why = self.file_roles.out_of_reach(role, None).unwrap_or_else(|| {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_drop_takes_the_stored_role_and_never_the_files"
+expect = "a refusal does not say both ways out"
+
+[[canary]]
+name = "d3-file-role-alone-a-create-miscounts-what-went"
+gate = "D3"
+what = "CREATE ROLE says of the bindings it took away that they were grants"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+    let grants = left.iter().filter(|row| matches!(row, CatalogueRow::Grant(_))).count();
+'''
+new = '''
+    let grants = left.len();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_role_made_anew_has_nothing_that_was_given_to_one_of_the_file"
+expect = "a CREATE ROLE does not say what it took away"
+
+[[canary]]
+name = "d3-file-role-alone-a-role-is-made-anew-off-the-record"
+gate = "D3"
+what = "CREATE ROLE takes away what an earlier role of the name had though the audit trail did not take the record of it"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        self.record_left(cx, &key, &left)?;
+'''
+new = '''
+        let _ = self.record_left(cx, &key, &left);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_role_is_not_made_anew_off_the_record"
+expect = "a role was made though the trail did not take the record of REVOKE"
+
+[[canary]]
+name = "d3-file-role-alone-a-role-of-the-file-alone-loses-its-grants"
+gate = "D3"
+what = "what a statement granted to a role that only the configuration file has is void, with no stored role of its name there"
+file = "crates/engram-server/src/admin/file_roles.rs"
+old = '''
+        if self.roles.is_empty() {
+            return false;
+        }
+'''
+new = '''
+        if self.roles.is_empty() {
+            return matches!(row, CatalogueRow::Grant(g) if g.effect() == Effect::Allow && file.grant_role(g).is_ok());
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::file_roles::tests::a_role_of_the_file_alone_keeps_what_statements_gave_it"
+expect = "a role of the file alone lost what it was granted, start 1"

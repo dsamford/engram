@@ -62,6 +62,10 @@ pub enum Value {
     /// [`SparseValue`]. Built by `engram.sparse`, scored by
     /// `engram.sparse.dot` and searched through a SPARSE index.
     Sparse(Arc<SparseValue>),
+    /// A POINT, held here itself and behind nothing ([`crate::PointValue`]). It
+    /// equals only a point of the same system at the same coordinates, sorts
+    /// between the vectors and the temporals, and `<` does not compare it.
+    Point(crate::PointValue),
     /// A map. BTreeMap so equality and rendering are order-independent —
     /// two maps with one content are one value.
     Map(BTreeMap<String, Value>),
@@ -126,6 +130,9 @@ pub enum Value {
     /// the same source and id, and never to a local node. `value` is the
     /// `Node` or `Rel` as its own namespace materialised it, whole — nothing
     /// about it is ever read again from the graph a statement runs on.
+    ///
+    /// Or one in no graph at all, which `db.schema.visualization()` made up:
+    /// its source is where no graph is ([`crate::made_up`]).
     Peer {
         /// The source's realm.
         realm: u32,
@@ -825,6 +832,7 @@ impl Value {
             (Vector(a), Vector(b)) => Truth::from_bool(a == b),
             (Matrix(a), Matrix(b)) => Truth::from_bool(a == b),
             (Sparse(a), Sparse(b)) => Truth::from_bool(a == b),
+            (Point(a), Point(b)) => Truth::from_bool(a == b),
             (List(a), List(b)) => {
                 if a.len() != b.len() {
                     return Truth::False;
@@ -1076,9 +1084,11 @@ impl Value {
                     nanos: b,
                     offset_seconds: ob,
                 },
-            ) => Truth::from_bool(
-                (a - i64::from(*oa) * 1_000_000_000, oa) < (b - i64::from(*ob) * 1_000_000_000, ob),
-            ),
+            ) => {
+                // Wider than either, for a time a caller made of any number.
+                let utc = |nanos: i64, offset: i32| i128::from(nanos) - i128::from(offset) * 1_000_000_000;
+                Truth::from_bool((utc(*a, *oa), oa) < (utc(*b, *ob), ob))
+            }
             (
                 DateTime {
                     epoch_seconds: sa,
@@ -1148,6 +1158,7 @@ impl Value {
             Value::Vector(_) => "vector",
             Value::Matrix(_) => "matrix",
             Value::Sparse(_) => "sparse",
+            Value::Point(_) => "point",
             Value::Map(_) => "map",
             Value::Node { .. } => "node",
             Value::Rel { .. } => "relationship",

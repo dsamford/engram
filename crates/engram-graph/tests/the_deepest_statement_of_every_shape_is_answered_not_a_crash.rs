@@ -32,8 +32,10 @@
 #![allow(clippy::disallowed_methods)] // threads sized to the declared stack are the assertion
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use engram_cypher::{MIN_PARSER_STACK_BYTES, Value, parse_any};
+use engram_cypher::{MIN_PARSER_STACK_BYTES, Value, ZoneProvider, parse_any};
 use engram_graph::{Graph, run_stmt};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
@@ -120,7 +122,8 @@ fn answer_given(setup: Vec<String>, text: Option<String>, src: String) -> Result
 // ─── The shapes ─────────────────────────────────────────────────────────────
 
 fn nested_calls(n: usize) -> String {
-    format!("WITH 1 AS v {}RETURN v AS v{} RETURN v", "CALL (v) { ".repeat(n), " }".repeat(n))
+    // The innermost body returns a name of its own: `v` is in use around it.
+    format!("WITH 1 AS v {}RETURN v AS w{} RETURN v", "CALL (v) { ".repeat(n), " }".repeat(n))
 }
 fn nested_foreach(n: usize) -> String {
     format!("{}CREATE (:F){} RETURN 1 AS v", "FOREACH (i IN [1] | ".repeat(n), ")".repeat(n))
@@ -192,7 +195,9 @@ fn collects_of_a_value_at_the_depth_limit(n: usize) -> String {
     )
 }
 fn unwinds(n: usize) -> String {
-    format!("{}RETURN 1 AS v", "UNWIND [1] AS x ".repeat(n))
+    // Each gives its rows a name of its own: one in use is refused, and this is not to ask that.
+    let clauses: String = (0..n).map(|i| format!("UNWIND [1] AS x{i} ")).collect();
+    format!("{clauses}RETURN 1 AS v")
 }
 fn hops(n: usize) -> String {
     format!("MATCH (a:P {{id: 0}}){} RETURN count(*) AS v", "-[:T]->()".repeat(n))
@@ -217,6 +222,28 @@ fn comma_paths_of_a_hop(n: usize) -> String {
 fn hops_in_a_pattern_predicate(n: usize) -> String {
     format!("MATCH (a:P {{id: 0}}) WHERE (a){} RETURN count(*) AS v", "-[:T]->()".repeat(n))
 }
+/// A repeated part whose condition asks by a repeated part: the walk stands inside a walk.
+fn repeated_parts_that_ask_by_one(n: usize) -> String {
+    // Each stands at a node of its own name, one below the last.
+    let open: String = (0..n)
+        .map(|i| format!("EXISTS {{ MATCH (a{i}:P {{id: 0}}) ((x{i})-[:T]->(y{i}) WHERE "))
+        .collect();
+    let close: String = (0..n).rev().map(|i| format!("){{1}} (b{i}) }}")).collect();
+    format!("MATCH (n:P {{id: 0}}) WHERE {open}true{close} RETURN count(n) AS v")
+}
+fn matches_of_a_repeated_part(n: usize) -> String {
+    let clauses: String = (0..n)
+        .map(|i| format!("MATCH (a{i}:P {{id: 0}}) ((x{i})-[:T]->(y{i})){{2}} (b{i}) "))
+        .collect();
+    format!("{clauses}RETURN count(*) AS v")
+}
+fn the_hops_of_a_repeated_part(n: usize) -> String {
+    format!("MATCH (a:P {{id: 0}}) ((x){}){{1}} RETURN count(*) AS v", "-[:T]->()".repeat(n))
+}
+fn repeated_parts_side_by_side(n: usize) -> String {
+    let parts: String = (0..n).map(|i| format!("((x{i})-[:T]->(y{i})){{1}} ")).collect();
+    format!("MATCH (a:P {{id: 0}}) {parts}RETURN count(*) AS v")
+}
 
 /// Everything at once, which is what a budget on the SUM exists for: nested
 /// subqueries, each holding a `MATCH` with hops and an `OPTIONAL MATCH`, and
@@ -224,7 +251,7 @@ fn hops_in_a_pattern_predicate(n: usize) -> String {
 fn everything_at_once(n: usize) -> String {
     let open = "CALL (v) { MATCH p = (a:P {id: 0})-[:T]->()-[:T]->() OPTIONAL MATCH (a)-[:T]->(o) WITH v, a ";
     format!(
-        "WITH 1 AS v {}WITH v WHERE v = {}1{} RETURN v AS v{} RETURN v",
+        "WITH 1 AS v {}WITH v WHERE v = {}1{} RETURN v AS w{} RETURN v",
         open.repeat(n),
         "(1 * ".repeat(n * 4),
         ")".repeat(n * 4),
@@ -238,7 +265,11 @@ fn the_deepest_accepted_statement_of_every_shape_is_answered() {
     // `None` where the deepest form is a refusal by the ENGINE, which is an
     // answer; what it must never be is a dead process)
     type Shape = (&'static str, fn(usize) -> String, usize, Option<Value>);
-    let shapes: [Shape; 25] = [
+    let shapes: [Shape; 29] = [
+        ("a repeated part that asks by a repeated part", repeated_parts_that_ask_by_one, 4_000, Some(Value::Int(1))),
+        ("MATCH after MATCH of a repeated part", matches_of_a_repeated_part, 100_000, Some(Value::Int(1))),
+        ("the hops of a repeated part", the_hops_of_a_repeated_part, CHAIN, Some(Value::Int(1))),
+        ("repeated parts side by side", repeated_parts_side_by_side, CHAIN, Some(Value::Int(1))),
         ("CALL (v) { … } in itself", nested_calls, 4_000, Some(Value::Int(1))),
         ("FOREACH in FOREACH", nested_foreach, 4_000, Some(Value::Int(1))),
         ("EXISTS { … } in itself", nested_exists, 4_000, Some(Value::Int(1))),
@@ -281,8 +312,13 @@ fn the_deepest_accepted_statement_of_every_shape_is_answered() {
                 assert_eq!(rows.first(), Some(want), "{name} at {depth}, the deepest accepted");
             }
             (Some(_), Err(e)) => panic!("{name} at {depth}, the deepest accepted, was refused: {e}"),
-            // Answered either way: it came back.
-            (None, _) => {}
+            // Answered either way: it came back. But not for a name, which is asked before anything runs, so that such a
+            // refusal would hide the depth.
+            (None, Err(e)) => assert!(
+                !e.contains("already declared") && !e.contains("is shadowing"),
+                "{name} at {depth} was refused for a name, so its depth was not asked: {e}"
+            ),
+            (None, Ok(_)) => {}
         }
         // One hop of a bound path too many to match: the length is the depth.
         if name == "the hops of a path bound to a variable" {
@@ -290,6 +326,155 @@ fn the_deepest_accepted_statement_of_every_shape_is_answered() {
         }
         eprintln!("{name}: the deepest accepted is {depth}, and it is answered");
     }
+}
+
+/// Where a statement asks for this zone's time it is as deep as it gets: the
+/// provider says at which address of the stack it stands.
+struct Deep(Arc<AtomicUsize>);
+
+const DEEP: &str = "Test/Deep";
+
+impl ZoneProvider for Deep {
+    fn resolve(&self, zone: &str, _: i64) -> Option<i32> {
+        (zone == DEEP).then(|| {
+            self.0.fetch_min(here(), Ordering::Relaxed);
+            0
+        })
+    }
+}
+
+/// An address in the frame that calls it, or just under.
+#[inline(never)]
+fn here() -> usize {
+    let at = 0u8;
+    std::ptr::from_ref(std::hint::black_box(&at)) as usize
+}
+
+/// The stack `src` used, in bytes, from the thread's first frame to where its last
+/// clause asks for the time of [`DEEP`]. On a thread of four times the declared
+/// stack: a statement that needs more than it is told of, and does not end the
+/// process.
+fn used_by(src: String) -> usize {
+    std::thread::Builder::new()
+        .stack_size(4 * MIN_PARSER_STACK_BYTES)
+        .spawn(move || {
+            let top = here();
+            let deepest = Arc::new(AtomicUsize::new(top));
+            let g = graph();
+            g.set_zone_provider(Arc::new(Deep(Arc::clone(&deepest))));
+            let stmt = parse_any(&src).expect("it was accepted");
+            let rows = run_stmt(&g, &stmt, BTreeMap::new()).expect("it is answered").rows;
+            assert_eq!(rows, [vec![Value::Int(1)]], "the statement ran to its last clause");
+            let deepest = deepest.load(Ordering::Relaxed);
+            assert!(deepest < top, "the last clause never asked for the time");
+            top - deepest
+        })
+        .expect("spawn")
+        .join()
+        .expect("answered")
+}
+
+/// The condition of the last clause of a chain, on its node `v`: true, and asked for
+/// where every clause before it is still running.
+fn asks_for_the_time(v: &str) -> String {
+    format!("WHERE datetime({{year: 2000 + {v}.id, month: 1, day: 1, timezone: '{DEEP}'}}) > datetime('0500-01-01T00:00:00Z') ")
+}
+fn matches_timed(n: usize) -> String {
+    format!("{}{}RETURN count(*) AS v", "MATCH (n:P {id: 0}) ".repeat(n), asks_for_the_time("n"))
+}
+fn matches_of_a_hop_timed(n: usize) -> String {
+    let clauses: String = (0..n).map(|i| format!("MATCH (a{i}:P {{id: 0}})-[:T]->(b{i}) ")).collect();
+    format!("{clauses}{}RETURN count(*) AS v", asks_for_the_time(&format!("b{}", n - 1)))
+}
+fn optional_matches_timed(n: usize) -> String {
+    let clauses: String = (0..n).map(|i| format!("OPTIONAL MATCH (n)-[:T]->(m{i}) ")).collect();
+    format!("MATCH (n:P {{id: 0}}) {clauses}{}RETURN count(*) AS v", asks_for_the_time(&format!("m{}", n - 1)))
+}
+
+/// ROOM, AND NOT ONLY AN ANSWER. The parser takes a statement it reckons to need
+/// three quarters of the declared stack at most, and leaves the rest for what it does
+/// not reckon with. So a chain of MATCHes stays within those three quarters at its
+/// deepest: a frame that has outgrown its weight fails here, saying by how much, before
+/// it is a process that dies. What the two others use is said, and held to the stack.
+#[test]
+fn a_chain_of_matches_stays_within_what_it_is_reckoned() {
+    type Shape = (&'static str, fn(usize) -> String, usize);
+    let mut over = Vec::new();
+    let shapes: [Shape; 3] = [
+        ("MATCH after MATCH", matches_timed, 3),
+        ("MATCH of a hop after MATCH of a hop", matches_of_a_hop_timed, 4),
+        ("OPTIONAL MATCH after OPTIONAL MATCH", optional_matches_timed, 4),
+    ];
+    for (name, shape, quarters) in shapes {
+        let (depth, src) = deepest_accepted(shape, 100_000);
+        let used = used_by(src);
+        let said = format!(
+            "{name}: {depth} deep, {} KiB of the declared {} used, {} a clause",
+            used >> 10,
+            MIN_PARSER_STACK_BYTES >> 10,
+            (used / depth) >> 10
+        );
+        eprintln!("{said}");
+        if used > MIN_PARSER_STACK_BYTES / 4 * quarters {
+            over.push(said);
+        }
+    }
+    assert!(over.is_empty(), "past its share of the declared stack: {over:#?}");
+}
+
+/// The innermost body asks for the time of [`DEEP`], and nothing around it does.
+fn nested_calls_timed(n: usize) -> String {
+    format!(
+        "WITH '2000-01-01T00:00:00[{DEEP}]' AS v {}RETURN datetime(v) AS w{} RETURN 1 AS v",
+        "CALL (v) { ".repeat(n),
+        " }".repeat(n)
+    )
+}
+fn nested_foreach_timed(n: usize) -> String {
+    format!(
+        "{}CREATE (:F {{y: datetime('2000-01-01T00:00:00[{DEEP}]').year}}){} RETURN 1 AS v",
+        "FOREACH (i IN [1] | ".repeat(n),
+        ")".repeat(n)
+    )
+}
+fn hops_of_a_bound_path_timed(n: usize) -> String {
+    let path = "-[:T]->()".repeat(n - 1);
+    format!("MATCH p = (a:P {{id: 0}}){path}-[:T]->(b) {}RETURN count(p) AS v", asks_for_the_time("b"))
+}
+
+/// HOW NEAR A RUN INSIDE A RUN COMES TO THE STACK IT IS GIVEN. The deepest that is accepted leaves a tenth of the declared
+/// stack: a frame that grows fails here, with its figure. What asks for the time nests a little itself, so that fewer
+/// levels of it are taken than of the plain shape: the levels between are added at what one of them used. The hops of a
+/// path bound to a variable are said, and held to nothing.
+#[test]
+fn a_run_inside_a_run_leaves_a_tenth_of_the_stack() {
+    type Shape = (&'static str, fn(usize) -> String, fn(usize) -> String, usize, bool);
+    let shapes: [Shape; 3] = [
+        ("CALL (v) { … } in itself", nested_calls_timed, nested_calls, 4_000, true),
+        ("FOREACH in FOREACH", nested_foreach_timed, nested_foreach, 4_000, true),
+        ("the hops of a path bound to a variable", hops_of_a_bound_path_timed, hops_of_a_bound_path, CHAIN, false),
+    ];
+    let most = MIN_PARSER_STACK_BYTES / 10 * 9;
+    let mut over = Vec::new();
+    for (name, timed, shape, up_to, is_held) in shapes {
+        let (asked, src) = deepest_accepted(timed, up_to);
+        let (deepest, _) = deepest_accepted(shape, up_to);
+        let used = used_by(src);
+        let a_level = used / asked;
+        let reckoned = used + a_level * deepest.saturating_sub(asked);
+        let said = format!(
+            "{name}: {deepest} deep, {} KiB of the declared {}, {} a level ({} KiB used at {asked})",
+            reckoned >> 10,
+            MIN_PARSER_STACK_BYTES >> 10,
+            a_level >> 10,
+            used >> 10
+        );
+        eprintln!("{said}");
+        if is_held && reckoned > most {
+            over.push(said);
+        }
+    }
+    assert!(over.is_empty(), "nearer than a tenth to the end of the declared stack: {over:#?}");
 }
 
 /// A chain of operators is not bounded by the parser at all — it is built

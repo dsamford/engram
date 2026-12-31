@@ -192,9 +192,10 @@ fn a_restored_key_table_never_brings_a_shredded_realm_back() {
         "the shredded tenant's value opens again"
     );
     assert!(
-        ring.provision(Realm(5), NOW).is_err(),
+        ring.provision(Realm(5), NOW).is_err_and(|e| e.to_string().contains("was destroyed")),
         "a shredded realm is not provisioned again by asking"
     );
+    ring.provision(Realm(6), NOW).expect("THE CONTROL: the neighbour is");
     assert!(
         !ring.is_shredded(Realm(6)).expect("the neighbour"),
         "the neighbour is untouched"
@@ -617,7 +618,7 @@ fn an_open_export_or_a_ceremony_over_a_keys_directory_put_back_whole_is_held_to_
     copy_dir(&d.p("keys-copy"), &d.p("keys"));
     engram_keystore::create_dir_owner_only(&d.p("mine")).expect("an owner-only directory");
     let opened = d.p("mine/opened.jsonl");
-    let mut args = vec![arg(&d.p("exports/people.export"))];
+    let mut args = vec![arg(&d.p("exports/3/1/people.export"))];
     args.extend(config_and_data.iter().cloned());
     args.extend(["--out".to_string(), arg(&opened)]);
     assert_eq!(engram_server::export::command_open(&args), 0, "the export did not open");
@@ -1235,6 +1236,8 @@ impl Server {
             .arg("127.0.0.1:0")
             .arg("--paged-dir")
             .arg(paged)
+            // The test's volume is whatever it is.
+            .args(["--backup-reserve-mb", "0"])
             .arg("--config")
             .arg(config)
             .stderr(Stdio::piped())

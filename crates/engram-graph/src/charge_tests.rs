@@ -393,5 +393,72 @@ fn a_kept_column_is_charged_for_its_length_and_room() {
         panic!("a value column kept as presence");
     };
     assert_eq!(v.capacity(), 10 + 256, "the builder's capacity was kept whole");
-    assert_eq!(e.bytes, 266 * 40, "the column's length and room, at 40 bytes a slot");
+    assert_eq!(e.bytes, 266 * std::mem::size_of_val(&v[0]), "the column's length and room, at what a slot takes");
+}
+
+/// A COLUMN AND ITS ALIGNED COPY ARE CHARGED WHAT THEIR LISTS HAVE ALLOCATED
+/// (ledger L-2736), read off the lists themselves: numbers hold nothing on
+/// the heap, so slots and room are all there is. A slot was charged 40 bytes
+/// and an aligned one 32, and the two take 80 and 72.
+#[test]
+fn a_column_of_numbers_and_its_aligned_copy_are_charged_what_they_have_allocated() {
+    let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    let mut col = Vec::new();
+    for i in 0..1_000i64 {
+        let m = BTreeMap::from([("p".to_string(), Value::Int(i))]);
+        col.push((g.create_node(&["A".into()], &m).expect("a member"), Value::Int(i)));
+    }
+    let ids: Vec<u64> = col.iter().map(|(id, _)| *id).collect();
+    assert!(g.keep_prop_column("A", "p", g.column_stamp(), PropColumn::Values(std::sync::Arc::new(col))));
+    drop(g.prop_column_aligned("A", "p", &ids).expect("aligned"));
+    let cache = g.columns_lock();
+    let e = cache.entries.values().next().expect("the column kept");
+    let PropColumn::Values(v) = &e.col else {
+        panic!("a value column kept as presence");
+    };
+    let (members, values) = e.aligned.as_ref().expect("the copy kept beside its column");
+    let copy = values.capacity() * std::mem::size_of_val(&values[0]) + members.capacity() * 8;
+    assert_eq!(e.aligned_bytes, copy, "the aligned copy is not charged what it has allocated");
+    let column = v.capacity() * std::mem::size_of_val(&v[0]);
+    assert_eq!(e.bytes - e.aligned_bytes, column, "the column is not charged what it has allocated");
+}
+
+/// EVERY FORM A KEPT VALUE TAKES is charged by its size (ledger L-2778): the
+/// slot is the same for a number, a string, a time, and a relationship's value
+/// takes a column's slot; what each holds on the heap comes on top. A presence
+/// column's is an id, and a commit's note what a note takes.
+#[test]
+fn each_form_a_column_keeps_is_charged_what_it_takes() {
+    let time = |zone: Option<&str>| Value::DateTime {
+        epoch_seconds: 0,
+        nanos: 0,
+        offset_seconds: 0,
+        zone: zone.map(str::to_string),
+    };
+    let slot = std::mem::size_of::<(u64, Value)>();
+    for (what, v, heap) in [
+        ("an integer", Value::Int(7), 0),
+        ("a float", Value::Float(0.5), 0),
+        ("nothing", Value::Null, 0),
+        ("a string", Value::Str("twelve bytes".into()), 12),
+        ("a time", time(None), 0),
+        ("a time of a named zone", time(Some("Europe/Oslo")), 11),
+    ] {
+        let values: Vec<(u64, Value)> = (0..50).map(|i| (i, v.clone())).collect();
+        assert_eq!(crate::rel_prop_charge(&values), 50 * (slot + heap), "{what}, of a relationship");
+        let (bytes, on_the_heap) = crate::prop_column_charge(&PropColumn::Values(std::sync::Arc::new(values)));
+        assert_eq!((bytes, on_the_heap), (50 * (slot + heap), 50 * heap), "{what}, of a node");
+    }
+    let (bytes, heap) = crate::prop_column_charge(&PropColumn::Presence(std::sync::Arc::new((0..50).collect())));
+    assert_eq!((bytes, heap), (50 * 8, 0), "a presence column");
+    let note = crate::Note { id: 1, wrote: None, ts: 1 };
+    assert_eq!(crate::notes_bytes(&[note]), std::mem::size_of::<crate::Note>(), "a commit's note");
+}
+
+/// A list's items are values of their own, each in a slot on the heap.
+#[test]
+fn a_list_in_a_column_is_charged_what_its_items_take() {
+    let items: Vec<Value> = (0..100).map(Value::Int).collect();
+    let take = std::mem::size_of_val(items.as_slice());
+    assert_eq!(crate::value_heap_bytes(&Value::List(items.into())), take, "the list's items are not charged what they take");
 }

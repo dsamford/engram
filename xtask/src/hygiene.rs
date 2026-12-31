@@ -103,7 +103,8 @@
 //! the scans hold `sealers-for-test` and the sealers it gates to
 //! `engram-crypto` and `engram-sim`; they hold engram-bolt's
 //! `stall-seam-for-test` and the seam the availability gate's canaries stall
-//! one realm in to `engram-bolt` and `engram-sim`. The scans hold
+//! one realm in to `engram-bolt` and `engram-sim`, and its
+//! `databases-for-test` to `engram-bolt` and tests alone. The scans hold
 //! `measurement-switches` and the bookmark switch it gates to `engram-bolt`,
 //! `engram-sim` and `engram-bench`, which measures and never serves, and admit
 //! `engram-bench` to no other fence. "Outside a test" is outside a crate's
@@ -564,13 +565,15 @@ pub(crate) fn gate(root: &Path) -> GateResult {
     let wrapped = wrappings_do_not_grow(root, &mut findings);
     let foreign = crate::foreign_names::stay_out(root, &mut findings);
     let serial = crate::serial_tests::registered(root, &mut findings);
+    let databases = crate::databases_whole::served_whole(root, &mut findings);
+    let tall = crate::tall_trees::joined_shallow(root, &mut findings);
     GateResult {
         name: "hygiene",
         passed: findings.is_empty(),
         scanned: format!(
             "{pairs}; {fence}; {switches}; {register}; {registry}; {audit}; {materialise}; {choke}; {client_input}; \
              {secret_exits}; {statement_parses}; {statement_logs}; {client_text}; {every_realm}; {feed}; {tls_tests}; {continuations}; \
-             {decoded}; {control}; {temp_paths}; {held_checks}; {charged}; {wrapped}; {foreign}; {serial}"
+             {decoded}; {control}; {temp_paths}; {held_checks}; {charged}; {wrapped}; {foreign}; {serial}; {databases}; {tall}"
         ),
         findings,
     }
@@ -632,8 +635,9 @@ const SYSTEM_VIEWS: &[SystemView] = &[
     },
     // Reaches less than any other, and is held here for what it does not
     // do: it holds no remote unwraps, so work under it that is not nested in
-    // a view of its own would wait on a custodian. And its one site is where
-    // every administrative statement runs, so that site losing it — an
+    // a view of its own would wait on a custodian. And its sites are where
+    // every administrative statement runs, with a catalogue of who may and,
+    // for the databases alone, without one, so a site losing it — an
     // executor run with no view, whose read after the boot is refused by a
     // panic that ends the session — is found as a stale entry.
     SystemView {
@@ -645,6 +649,12 @@ const SYSTEM_VIEWS: &[SystemView] = &[
             "run_admin",
             "an administrative statement's executor, which reaches the catalogue and a graph's administration \
              through views of their own nested in it, so that an access outside them is refused by name",
+        ), (
+            "crates/engram-bolt/src/server/databases.rs",
+            "run_open_databases",
+            "a statement on databases where nobody logs on, whose executor writes the list under the catalogue's own \
+             view, nested in it, and reads no row: it asks the key table, and whether a number holds rows without \
+             opening one. An access outside that view fails the statement, as in run_admin",
         )],
     },
 ];
@@ -688,6 +698,17 @@ const ALL_REALMS_SITES: &[(&str, &str, &str)] = &[
         "crates/engram-store/src/compact_paged.rs",
         "compact_paged_merging",
         "compaction of the paged segments, and an opt-in rewriting those written without keys",
+    ),
+    (
+        "crates/engram-store/src/paged.rs",
+        "sealed_values_open",
+        "a backup's verification and restore: one value under each key of each graph a segment holds is opened, to \
+         find a key that is missing, and nothing of it is handed on",
+    ),
+    (
+        "crates/engram-store/src/lib.rs",
+        "log_values_open",
+        "the same of a backup's log",
     ),
 ];
 
@@ -1984,6 +2005,13 @@ const SERVING_SRC: &[&str] = &[
 /// A new parse is a new decision: list it, saying where its text comes from.
 const STATEMENT_PARSES: &[(&str, &str, usize, &str)] = &[
     (
+        "crates/engram-bolt/src/database_names.rs",
+        "parse_any",
+        1,
+        "the client's own statement, from past its EXPLAIN and with a space for each byte of its USE clauses: parsed \
+         to tell whether it is refused, before its shape is written down, and never run",
+    ),
+    (
         "crates/engram-bolt/src/server.rs",
         "parse_hinted",
         1,
@@ -2014,6 +2042,48 @@ const STATEMENT_PARSES: &[(&str, &str, usize, &str)] = &[
         1,
         "engram.snapshot.run's statement as the procedure runs it (snapshot_procedure): the client-given text the \
          server accepted only as a literal or a parameter",
+    ),
+    (
+        "crates/engram-graph/src/column_check_steps_tests.rs",
+        "parse_statement",
+        1,
+        "a unit test's file, compiled for tests alone: the test's own text",
+    ),
+    (
+        "crates/engram-graph/src/algo/build/model_tests.rs",
+        "parse_statement",
+        1,
+        "a unit test's file, compiled for tests alone: the test's own text",
+    ),
+    (
+        "crates/engram-graph/src/suffix_demands_tests.rs",
+        "parse_statement",
+        1,
+        "a unit test's file, compiled for tests alone: the test's own text",
+    ),
+    (
+        "crates/engram-graph/src/interp/match_paths_clause_tests.rs",
+        "parse_statement",
+        2,
+        "a unit test's file, compiled for tests alone: the test's own text",
+    ),
+    (
+        "crates/engram-graph/src/interp/match_paths_walk_tests.rs",
+        "parse_any",
+        1,
+        "a unit test's file, compiled for tests alone: the test's own text",
+    ),
+    (
+        "crates/engram-graph/src/algo/calls/room_tests.rs",
+        "parse_expression",
+        2,
+        "a unit test's file, compiled for tests alone: the test's own text",
+    ),
+    (
+        "crates/engram-server/src/embed/parts_tests.rs",
+        "parse_any",
+        1,
+        "a unit test's file, compiled for tests alone: the test's own text",
     ),
     (
         "crates/engram-graph/src/interp.rs",
@@ -2765,7 +2835,7 @@ fn is_ident(t: &str) -> bool {
 /// lexes it ([`rust_tokens`]), so a block comment, and a string's text over
 /// several lines, is no code: `/* fn decode_value */`, or a continuation
 /// line reading `fn decode_value`, hides no call (ledger L-766).
-fn code_tokens(text: &str) -> Vec<(usize, String)> {
+pub(crate) fn code_tokens(text: &str) -> Vec<(usize, String)> {
     let lexed = without_test_items(rust_tokens(text));
     let mut out = Vec::with_capacity(lexed.len());
     let mut i = 0;
@@ -3503,13 +3573,18 @@ const WRAPPING_DIR: &str = "crates/engram-graph/src";
 
 /// The direct wrappings each file of [`WRAPPING_DIR`] may hold, at most, by
 /// its path under it: what each held when the rule was written (ledger
-/// L-2650). A file not listed may hold none.
+/// L-2650), and four files that came after it, whose errors the statement's
+/// end lifts. A file not listed may hold none.
 const WRAPPINGS_HELD: &[(&str, usize)] = &[
     ("batch.rs", 106),
     ("export.rs", 1),
+    ("far_ends/stage.rs", 1),
     ("federation.rs", 2),
     ("interp.rs", 11),
     ("pipeline.rs", 33),
+    ("pipeline/newest_k.rs", 3),
+    ("pipeline/newest_walk.rs", 2),
+    ("pipeline/start_key.rs", 3),
     ("schema.rs", 1),
     ("vectorized.rs", 14),
 ];
@@ -4038,7 +4113,7 @@ const STORE_WRITERS: &[(&str, &str, &str)] = &[
     (
         "crates/engram-graph/src/lost_entity_tests.rs",
         "lose",
-        "a test takes a node's record out of the store, the damage it is about; compiled for tests alone",
+        "a unit test's loss of a node's record, compiled for tests alone: no statement reaches it",
     ),
     (
         "crates/engram-graph/src/lib.rs",
@@ -4727,6 +4802,14 @@ const FENCES: &[Fence] = &[
     Fence {
         feature: "race-hooks-for-test",
         declared_by: "engram-graph",
+        item: "set_warm_by_label_for_test",
+        defined_in: "crates/engram-graph/src/warm_ranges.rs",
+        definition: "pub fn set_warm_by_label_for_test(",
+        what: "the switch that has a start build its range indexes one after another, which a test compares with",
+    },
+    Fence {
+        feature: "race-hooks-for-test",
+        declared_by: "engram-graph",
         item: "set_counts_read_hook_for_test",
         defined_in: "crates/engram-graph/src/lib.rs",
         definition: "pub fn set_counts_read_hook_for_test(",
@@ -4793,6 +4876,14 @@ const FENCES: &[Fence] = &[
         defined_in: "crates/engram-graph/src/algo/proc.rs",
         definition: "pub fn set_algo_publish_race_hook_for_test(",
         what: "the hook that runs a caller's code inside an algorithm's mutate, between its result and its publish to the cache",
+    },
+    Fence {
+        feature: "race-hooks-for-test",
+        declared_by: "engram-graph",
+        item: "set_kept_result_hook_for_test",
+        defined_in: "crates/engram-graph/src/algo/kept.rs",
+        definition: "pub fn set_kept_result_hook_for_test(",
+        what: "the hook that runs a caller's code at each step of writing an algorithm's kept result",
     },
     // Remediation plan M39, from NEW-5: the race hooks a range-index
     // sidecar's tests run between its tail and set checks, where a seal
@@ -5000,6 +5091,14 @@ const FENCES: &[Fence] = &[
         definition: "pub fn set_version_from_read_for_test(",
         what: "the switch that validates every read from the transaction's snapshot rather than from the version it \
                read, for a test that pins what that validation refuses",
+    },
+    Fence {
+        feature: "race-hooks-for-test",
+        declared_by: "engram-graph",
+        item: "set_restrictions_held_one_by_one_for_test",
+        defined_in: "crates/engram-graph/src/lib.rs",
+        definition: "pub fn set_restrictions_held_one_by_one_for_test(",
+        what: "the seam that lowers how many restrictions a transaction holds before it holds them by the print of their values",
     },
     Fence {
         feature: "race-hooks-for-test",
@@ -5337,6 +5436,14 @@ const FENCES: &[Fence] = &[
         definition: "pub fn range_index_rows_and_a_build_for_test(",
         what: "a range index built over any property, declared or not, and a second built from the store",
     },
+    Fence {
+        feature: "race-hooks-for-test",
+        declared_by: "engram-graph",
+        item: "range_index_values_left_out_for_test",
+        defined_in: "crates/engram-graph/src/lib.rs",
+        definition: "pub fn range_index_values_left_out_for_test(",
+        what: "a range index built over any property, declared or not, to ask what it left out",
+    },
     // Reviewed as a report, it makes a pattern's expand: it repairs a stale
     // adjacency table from the logs and republishes it, rebuilds one it
     // cannot repair, and builds a missing one once the table is admitted
@@ -5596,7 +5703,29 @@ const FENCES: &[Fence] = &[
         definition: "fn stall_seam_for_test(",
         what: "the seam every session's statements and logons pass, where a canary stalls one realm",
     },
+    // A test's alone, no harness's ([`TESTS_ALONE`]).
+    Fence {
+        feature: "databases-for-test",
+        declared_by: "engram-bolt",
+        item: "serve_databases_for_test",
+        defined_in: "crates/engram-bolt/src/server/databases.rs",
+        definition: "pub fn serve_databases_for_test(",
+        what: "what turns a namespace's databases on, whether every portion of them is there or not",
+    },
+    Fence {
+        feature: "race-hooks-for-test",
+        declared_by: "engram-graph",
+        item: "always_walk_for_the_first_rows_for_test",
+        defined_in: "crates/engram-graph/src/pipeline/newest_walk.rs",
+        definition: "pub fn always_walk_for_the_first_rows_for_test(",
+        what: "the walk for a page's first rows taken wherever it can answer, whatever it costs",
+    },
 ];
+
+/// The features no harness builds with: a build of every member, which has
+/// each harness's, serves nothing by one of these. A test's
+/// [dev-dependencies] alone enable them.
+const TESTS_ALONE: &[&str] = &["databases-for-test"];
 
 /// The features that turn a mechanism off so that a same-binary A/B can
 /// price it against its absence (`boltfloor --ab`). `engram-bench` measures
@@ -5606,6 +5735,9 @@ const MEASUREMENT_SWITCHES: &[&str] = &["measurement-switches"];
 
 /// The harnesses that may build with `feature`.
 fn harnesses(feature: &str) -> &'static [&'static str] {
+    if TESTS_ALONE.contains(&feature) {
+        return &[];
+    }
     if MEASUREMENT_SWITCHES.contains(&feature) {
         &["engram-sim", "engram-bench"]
     } else {
@@ -6066,12 +6198,14 @@ fn one_fence(root: &Path, fence: &Fence, findings: &mut Vec<String>) -> String {
         what,
     } = fence;
     let harnesses = harnesses(feature);
+    let who = if harnesses.is_empty() { "no crate".to_string() } else { harnesses.join(" and ") };
 
     // Who enables the feature, and in which table. The workspace root is
     // read as well as the members: a feature named on a
     // `[workspace.dependencies]` entry is enabled for every member that
     // inherits the dependency, the server among them.
     let mut enablers = Vec::new();
+    let mut tests_enable = false;
     let root_manifest = root.join("Cargo.toml");
     for m in std::iter::once(root_manifest.clone()).chain(crate::member_manifests(root)) {
         let Ok(text) = fs::read_to_string(&m) else {
@@ -6102,19 +6236,25 @@ fn one_fence(root: &Path, fence: &Fence, findings: &mut Vec<String>) -> String {
                 || (!at_root && krate == *declared_by && table == "[features]")
                 || harness;
             if allowed {
+                tests_enable |= table.contains("dev-dependencies");
                 if harness {
                     enablers.push(krate.clone());
                 }
             } else {
                 findings.push(format!(
                     "{krate} enables `{feature}` in {table}: {what} would be in a build that \
-                     serves. Only {} may enable it outside a [dev-dependencies] table.",
-                    harnesses.join(" and ")
+                     serves. Only {who} may enable it outside a [dev-dependencies] table."
                 ));
             }
         }
     }
-    if enablers.is_empty() {
+    if harnesses.is_empty() && !tests_enable {
+        findings.push(format!(
+            "no manifest enables `{feature}` for its tests, and one must. The scan cannot find the one \
+             legitimate use, so it proves nothing about the others."
+        ));
+    }
+    if enablers.is_empty() && !harnesses.is_empty() {
         findings.push(format!(
             "no manifest enables `{feature}` — not even {}, which must. The scan cannot \
              find the one legitimate use, so it proves nothing about the others.",
@@ -6179,8 +6319,7 @@ fn one_fence(root: &Path, fence: &Fence, findings: &mut Vec<String>) -> String {
         }
         if fs::read_to_string(f).is_ok_and(|t| non_test_lines(&t).iter().any(|(_, l)| l.contains(item))) {
             findings.push(format!(
-                "{rel} names `{item}`: outside {declared_by} and {}, only a test may.",
-                harnesses.join(" and ")
+                "{rel} names `{item}`: outside {declared_by} and {who}, only a test may."
             ));
         }
     }
@@ -7781,6 +7920,47 @@ engram-graph = { path = \"crates/engram-graph\" }
             found.iter().any(|f| f.contains("not behind")),
             "the hook was gated on another feature, and the fence found {found:?}"
         );
+    }
+
+    /// What turns the databases on is a test's alone: a harness that enables
+    /// it, the simulation too, is refused as a crate that serves is, since a
+    /// build of the whole workspace has every harness's features. A tree where
+    /// no test enables it is refused as well: the scan found nothing.
+    #[test]
+    fn what_turns_the_databases_on_is_no_harness_s() {
+        let fence = FENCES.iter().find(|f| f.feature == "databases-for-test").expect("the databases are fenced");
+        let found = |name: &str, table: &str, enabled_by: &str| {
+            let root = std::env::temp_dir().join(format!("engram-xtask-databases-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let depends = format!("[{table}]\nengram-bolt = {{ workspace = true, features = [\"databases-for-test\"] }}\n");
+            for (path, text) in [
+                ("Cargo.toml".to_string(), "[workspace]\nmembers = [\"crates/*\"]\n".to_string()),
+                (
+                    "crates/engram-bolt/Cargo.toml".to_string(),
+                    "[package]\nname = \"engram-bolt\"\n\n[features]\ndatabases-for-test = []\n".to_string(),
+                ),
+                (
+                    fence.defined_in.to_string(),
+                    format!("#[cfg(any(test, feature = \"databases-for-test\"))]\n{}on: bool) {{}}\n", fence.definition),
+                ),
+                (format!("crates/{enabled_by}/Cargo.toml"), format!("[package]\nname = \"{enabled_by}\"\n\n{depends}")),
+            ] {
+                let p = root.join(path);
+                fs::create_dir_all(p.parent().expect("a parent")).expect("dir");
+                fs::write(&p, text).expect("fixture file");
+            }
+            let mut found = Vec::new();
+            one_fence(&root, fence, &mut found);
+            let _ = fs::remove_dir_all(&root);
+            found
+        };
+        for by in ["engram-sim", "engram-bench", "engram-server"] {
+            assert!(
+                found("built", "dependencies", by).iter().any(|f| f.starts_with(&format!("{by} enables `databases-for-test`"))),
+                "a build of {by} has what turns the databases on, and passed"
+            );
+        }
+        assert_eq!(found("tests", "dev-dependencies", "engram-server"), Vec::<String>::new());
     }
 
     /// The fences that hold the schema-declare hook.

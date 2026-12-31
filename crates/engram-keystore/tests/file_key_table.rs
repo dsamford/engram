@@ -161,6 +161,8 @@ fn a_file_that_is_not_a_key_table_refuses_rather_than_reading_as_empty() {
     let path = d.join("keys.tbl");
     std::fs::write(&path, b"ENGRAMKTnot really").expect("write");
     assert!(FileKeyTable::open(&path).is_err());
+    std::fs::remove_file(&path).expect("remove");
+    assert!(FileKeyTable::open(&path).is_ok(), "the control: the same place with no file there");
     let _ = std::fs::remove_dir_all(&d);
 }
 

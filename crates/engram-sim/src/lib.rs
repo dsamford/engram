@@ -474,11 +474,16 @@ pub fn run_seed(seed: u64) -> RunReport {
 
         // ── The index scenario ──────────────────────────────────────────
         // A range index built over seeded typed rows plus one deliberately
-        // unorderable row, so the declared event fires and the answer's floor
-        // contract is asserted per seed.
+        // unorderable row, a vector, which has a key on no road, so the
+        // declared event fires and the answer's floor contract is asserted
+        // per seed. And a boolean, which has a key and no order: in no range
+        // of the numbers, and found under its own.
         {
             use engram_key::value::Tag;
-            use engram_store::{IndexDef, IndexKey, PropertyId, RangeIndex, Record};
+            use engram_store::{IndexDef, IndexKey, PropertyId, RangeIndex, Record, encode_f32_vector};
+            // A graph gives the store what a boolean's key is made by, once a
+            // process: here, or the first seed of a run would have none.
+            drop(engram_graph::Graph::new(Store::new(), Realm(1), Namespace(1)));
             let istore = Store::new();
             let ig = KeyPrefix {
                 realm: Realm(1),
@@ -497,9 +502,12 @@ pub fn run_seed(seed: u64) -> RunReport {
                 r.set(prop, tagged);
                 let _ = istore.put(&ig, &[i as u8], StoredValue::Plain(r.encode()));
             }
-            let mut r = Record::new();
-            r.set(prop, vec![Tag::BOOL.byte(), 1]);
-            let _ = istore.put(&ig, b"boolrow", StoredValue::Plain(r.encode()));
+            let boolean = vec![Tag::BOOL.byte(), 1];
+            for (row, tagged) in [(&b"boolrow"[..], boolean.clone()), (&b"vectorrow"[..], encode_f32_vector(&[1.0, 0.5]))] {
+                let mut r = Record::new();
+                r.set(prop, tagged);
+                let _ = istore.put(&ig, row, StoredValue::Plain(r.encode()));
+            }
 
             let idx = RangeIndex::build(&istore, &ig, IndexDef::new(1, prop), istore.now_ts());
             let ans = idx.range(&IndexKey::Int(i64::MIN), &IndexKey::Int(i64::MAX));
@@ -514,6 +522,13 @@ pub fn run_seed(seed: u64) -> RunReport {
                     "index lost typed rows: {} of {n}",
                     ans.bodies.len()
                 ));
+            }
+            if ans.bodies.iter().any(|b| b == b"boolrow" || b == b"vectorrow") {
+                violations.push("a row that is no number came in the range of all numbers".into());
+            }
+            let under_its_own = IndexKey::from_tagged(&boolean).map(|key| idx.range(&key, &key.successor()).bodies);
+            if under_its_own != Some(vec![b"boolrow".to_vec()]) {
+                violations.push(format!("a boolean was not found under its own key: {under_its_own:?}"));
             }
         }
 
@@ -3403,7 +3418,7 @@ pub fn run_seed(seed: u64) -> RunReport {
                 )),
             }
             match run("CALL db.noSuchProcedure() YIELD x RETURN x") {
-                Err(RunError::Unsupported(_)) => {}
+                Err(RunError::NoProcedure(_)) => {}
                 other => violations.push(format!("procedure did not refuse: {other:?}")),
             }
             // A unique constraint refuses a duplicate (event), and the
@@ -4210,9 +4225,10 @@ pub fn run_seed(seed: u64) -> RunReport {
 
         // ── Precision locking at commit ─────────────────────────────────
         // A predicate guard checked against the recent-commit window: a
-        // phantom aborts, a delta past the cap and a missing window keep
-        // read-set validation.
+        // phantom aborts, in a delta past the bound too, and with no window.
         commit_window(seed, &mut violations);
+        // And MERGEs in transactions a window of a few keys does not reach.
+        old_transactions(seed, &mut violations);
 
         // ── The commit latch's budget of time ───────────────────────────
         // A range read's deletes, their point reads held to the latch's
@@ -7167,7 +7183,7 @@ fn points_in_the_engine(seed: u64, violations: &mut Vec<String>) {
 /// SEARCH that keeps its null row; a covered count answered by intersecting
 /// two indexes; a hop count estimated by sampling; a row projection whose
 /// edge reaches outside its labels; precision locking falling back for a
-/// pattern it cannot restrict; the store-wide checkpoint refused on a graph
+/// pattern it cannot restrict, whose reads then hold the commit; the store-wide checkpoint refused on a graph
 /// with no paged store; the derived structures' folds, by the maintenance pass
 /// and by a reader past the cap; and a retrieval sidecar that was damaged,
 /// refused and built instead.
@@ -7278,9 +7294,44 @@ fn engine_paths(seed: u64, violations: &mut Vec<String>) {
         expect(&format!("a row projection with an edge outside its labels was not built: {r:?}"), r == Ok(vec![vec![Value::Bool(true)]]));
     }
 
-    // Precision locking cannot restrict a pattern whose map holds a value
-    // that is no literal (a function's), so the scan keeps read-set
-    // validation; and the checkpoint is refused where no paged store is.
+    // Precision locking cannot restrict a pattern whose map reads its row
+    // before the statement runs, so what it read is held by read-set
+    // validation: a node it found that another changes to hold the value no
+    // longer refuses the commit, which no restriction on the value would, as
+    // it is asked of the node as it is now. A value every row shares is
+    // worked out and restricted, a function's of a literal too: a node made
+    // meanwhile with it refuses. Neither is refused for another label's node.
+    // The tally is another number each time: one set to what it is writes
+    // nothing, and a transaction that wrote nothing is held to nothing.
+    {
+        let k = 1 + rng.below(50) as i64;
+        let commits = |look: &str, meanwhile: &str| -> Result<bool, String> {
+            let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+            g.set_precision_locking(true);
+            run(&g, &format!("CREATE (:Held {{k: {k}, v: 1}}), (:Held {{k: 0, v: 2}}), (:Tally {{c: 0}})"))?;
+            let (open, looked) = g.with_txn(g.open_txn(), || run(&g, look));
+            let then = looked.and_then(|_| run(&g, meanwhile));
+            if let Err(e) = then {
+                g.rollback_owned(open);
+                return Err(e);
+            }
+            Ok(g.commit_owned(open).is_ok())
+        };
+        let by_its_row = format!("UNWIND [{k}] AS x MATCH (n:Held {{k: x}}) WITH sum(n.v) AS c MATCH (t:Tally) SET t.c = c + 1");
+        let by_a_function = format!("MATCH (n:NeverMinted {{k: toInteger('{k}')}}) WITH count(n) AS c MATCH (t:Tally) SET t.c = c + 1");
+        for (what, look, meanwhile, want) in [
+            ("a node read by a row's value and changed", &by_its_row, format!("MATCH (n:Held {{k: {k}}}) SET n.k = {k} + 100"), false),
+            ("a look by a row's value, another label's node", &by_its_row, format!("CREATE (:Elsewhere {{k: {k}}})"), true),
+            ("a node made that a function's value looked for", &by_a_function, format!("CREATE (:NeverMinted {{k: {k}}})"), false),
+            ("a look by a function's value, another label's node", &by_a_function, format!("CREATE (:Elsewhere {{k: {k}}})"), true),
+        ] {
+            let got = commits(look, &meanwhile);
+            expect(&format!("{what}: the commit was taken {got:?}, want {want}"), got == Ok(want));
+        }
+    }
+
+    // A scan of a label nobody has made answers nothing; and the checkpoint
+    // is refused where no paged store is.
     {
         let g = Graph::new(Store::new(), Realm(1), Namespace(1));
         g.set_precision_locking(true);
@@ -7438,9 +7489,9 @@ fn engine_paths(seed: u64, violations: &mut Vec<String>) {
 /// Precision locking at the store's commit (the write path's phase 0): a
 /// transaction carrying a predicate guard is checked against what committed
 /// after its snapshot, read from the recent-commit window. A row matching the
-/// predicate aborts it; a delta past the cap skips the predicate pass and
-/// keeps read-set validation; and with no window to read the commit falls
-/// back to the point loop, its guard unasked. Each verdict asserted, with the
+/// predicate aborts it, in a delta past the latch's bound too, which is tested
+/// before the latch; and with no window to read the store is walked for what
+/// was changed since (ledger L-2773). Each verdict asserted, with the
 /// rows each transaction meant to write present exactly when it committed.
 fn commit_window(seed: u64, violations: &mut Vec<String>) {
     use std::sync::Arc;
@@ -7478,36 +7529,136 @@ fn commit_window(seed: u64, violations: &mut Vec<String>) {
         &format!("a transaction a phantom entered committed: {r:?}"),
         matches!(r, Err(StoreError::Conflict)) && store.get(&p, &mine(1)).is_none(),
     );
-    // A delta past the cap: the predicate pass is skipped, not truncated —
-    // a phantom among the rows does not abort it — and read-set validation
-    // still decides. The delta is walked in key order, and the other rows
-    // are named to sort after the phantom, so a pass cut to its first
-    // `PRECISION_MAX_DELTA` keys would meet the phantom and abort: only a
-    // skipped one commits. Four thousand writes, so on even seeds; the
+    // A delta past the bound: tested before the commit latch (ledger L-2770),
+    // and a phantom among the rows aborts it. The delta is walked in key
+    // order, and the other rows are named to sort before the phantom, so a
+    // pass cut to its first `PRECISION_MAX_DELTA` keys would miss it. The same
+    // rows with no phantom commit. Four thousand writes, so on even seeds; the
     // membership fold (`engine_paths`) takes the odd ones.
     if seed.is_multiple_of(2) {
         let t = guarded(&store, 2);
         let past = 4_097 + seed % 8;
         for i in 0..past {
-            let _ = store.put(&p, format!("unguarded-{i}").as_bytes(), StoredValue::Plain(vec![3]));
+            let _ = store.put(&p, format!("another-{i}").as_bytes(), StoredValue::Plain(vec![3]));
         }
         let _ = store.put(&p, b"phantom-late", StoredValue::Plain(vec![2]));
         let r = t.commit();
         expect(
-            &format!("a transaction whose delta was past the cap did not commit on read-set validation: {r:?}"),
+            &format!("a transaction a phantom entered among more rows than the latch tests committed: {r:?}"),
+            matches!(r, Err(StoreError::Conflict)) && store.get(&p, &mine(2)).is_none(),
+        );
+        let t = guarded(&store, 2);
+        for i in 0..past {
+            let _ = store.put(&p, format!("again-{i}").as_bytes(), StoredValue::Plain(vec![3]));
+        }
+        let r = t.commit();
+        expect(
+            &format!("a transaction no phantom entered did not commit past the latch's bound: {r:?}"),
             r.is_ok() && store.get(&p, &mine(2)).is_some(),
         );
     }
-    // No window to read: the point loop validates, and the guard has nothing
-    // to iterate.
+    // No window to read: the store is walked, and a phantom in it aborts.
     store.set_commit_window_validation(false);
-    let t = guarded(&store, 3);
-    let _ = store.put(&p, b"phantom-unseen", StoredValue::Plain(vec![2]));
-    let r = t.commit();
-    expect(
-        &format!("a transaction with no window to read did not commit on read-set validation: {r:?}"),
-        r.is_ok() && store.get(&p, &mine(3)).is_some(),
-    );
+    for (n, body, stands) in [(3, b"phantom-unseen".as_slice(), false), (4, b"another-unseen".as_slice(), true)] {
+        let t = guarded(&store, n);
+        let _ = store.put(&p, body, StoredValue::Plain(vec![2]));
+        let r = t.commit();
+        expect(
+            &format!("a transaction with no window to read, its phantom {}: {r:?}", !stands),
+            r.is_ok() == stands && store.get(&p, &mine(n)).is_some() == stands,
+        );
+    }
+}
+
+/// NO TWO NODES OF ONE KEY, EVER (ledger L-2773): MERGEs of a few keys with no
+/// uniqueness constraint, in transactions left open while others commit, over
+/// a store whose commit window keeps a key or a few, so nearly every commit is
+/// of a transaction older than it. Seals and compactions fall between the
+/// steps and, by the walk's hook, inside a walk, as another tenant's commits
+/// do. A commit is refused as a conflict or stands; each key is made once.
+fn old_transactions(seed: u64, violations: &mut Vec<String>) {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use engram_cypher::{Value, parse_any};
+    use engram_graph::{Graph, GraphError, GraphTxn, run_stmt};
+
+    const KEYS: u64 = 4;
+    let mut rng = Rng::new(seed ^ 0x01D7_4A25_0000_0000);
+    let store = Store::new();
+    store.set_commit_window_capacity(1 + rng.below(4) as usize);
+    let g = Graph::new(store.clone(), Realm(1), Namespace(1));
+    let run = |src: &str| -> Result<Vec<Vec<Value>>, String> {
+        let stmt = parse_any(src).map_err(|e| e.to_string())?;
+        run_stmt(&g, &stmt, BTreeMap::new()).map(|r| r.rows).map_err(|e| e.to_string())
+    };
+    let _ = run("CREATE INDEX held_key FOR (n:Held) ON (n.key)");
+    g.set_precision_locking(true);
+    let far = prefix(9, Kind::NODE);
+    // One thing beside the transactions: another tenant's commits, a seal or a
+    // compaction.
+    let beside = move |store: &Store, rng: &mut Rng| match rng.below(4) {
+        0 => {
+            store.seal();
+        }
+        1 => {
+            store.compact_all();
+        }
+        _ => {
+            for _ in 0..=rng.below(3) {
+                let body = rng.below(1_000).to_be_bytes();
+                let _ = store.put(&far, &body, StoredValue::Plain(vec![1]));
+            }
+        }
+    };
+    // Inside a walk too, once in sixteen of its parts.
+    let (inside, held) = (Mutex::new(Rng::new(rng.next_u64())), store.clone());
+    store.set_span_window_hook(Some(Arc::new(move || {
+        let mut rng = inside.lock().unwrap_or_else(|e| e.into_inner());
+        if rng.below(16) == 0 {
+            beside(&held, &mut rng);
+        }
+    })));
+    let mut open: Vec<GraphTxn> = Vec::new();
+    let mut wrong = |what: String| violations.push(format!("old transactions: {what}"));
+    for step in 0..40 {
+        match rng.below(3) {
+            0 | 1 if open.len() < 4 => {
+                let src = format!("MERGE (n:Held {{key: {}}})", rng.below(KEYS));
+                let (txn, r) = g.with_txn(g.open_txn(), || run(&src));
+                if let Err(e) = r {
+                    wrong(format!("step {step}: `{src}`: {e}"));
+                }
+                open.push(txn);
+            }
+            2 => beside(&store, &mut rng),
+            _ => {
+                let txn = open.swap_remove(rng.below(open.len() as u64) as usize);
+                if let Err(e) = g.commit_owned(txn) {
+                    if !matches!(e, GraphError::TxnConflict) {
+                        wrong(format!("step {step}: a commit ended otherwise than by a conflict: {e:?}"));
+                    }
+                }
+            }
+        }
+    }
+    for txn in open {
+        let _ = g.commit_owned(txn);
+    }
+    // The hook holds the store, and the store the hook.
+    store.set_span_window_hook(None);
+    match run("MATCH (n:Held) WITH n.key AS k, count(*) AS c WHERE c > 1 RETURN k, c") {
+        Ok(rows) if rows.is_empty() => {}
+        r => wrong(format!("a key was made twice: {r:?}")),
+    }
+    // And one that nobody is beside commits.
+    for key in 0..KEYS {
+        let _ = run(&format!("MERGE (n:Held {{key: {key}}})"));
+    }
+    match run("MATCH (n:Held) RETURN count(n)") {
+        Ok(rows) if rows == [vec![Value::Int(KEYS as i64)]] => {}
+        r => wrong(format!("{KEYS} keys were merged at the end, and there are {r:?}")),
+    }
 }
 
 /// What one run of the commit latch's budget of time came to

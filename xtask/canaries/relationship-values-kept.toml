@@ -1,0 +1,111 @@
+# The relationship property values kept between statements are counted, and the
+# memory reclaim takes them (ledger L-2778), under the gate of a fold's charge,
+# GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2778-the-reclaim-passes-over-the-relationship-values"
+gate = "D3"
+what = "the property columns' rung lets go of columns alone, and the relationship values beside them stay"
+file = "crates/engram-graph/src/reclaim.rs"
+old = '''
+        let (mut out, gone) = memo.shed(bytes, tier, passed);
+'''
+new = '''
+        let (mut out, gone) = memo.shed(0, tier, passed);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_relationship_values_kept_are_counted_and_let_go_of"
+fn = "the_reclaim_lets_go_of_the_relationship_values"
+expect = "the relationship values were passed over"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::a_small_ceiling_with_its_columns_and_relationship_values_full_gets_under_its_line"
+expect = "the relationship values stayed and the columns went"
+
+[[canary]]
+name = "d3-l2778-the-relationship-values-are-freed-under-their-lock"
+gate = "D3"
+what = "the reclaim frees the relationship values it takes before it lets go of the memo, so every reader of a relationship's property waits while gigabytes are freed"
+file = "crates/engram-graph/src/reclaim.rs"
+old = '''
+        drop(memo);
+        self.free_rel_props(gone);
+'''
+new = '''
+        self.free_rel_props(gone);
+        drop(memo);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "reclaim::rel_props_freed_tests::relationship_values_are_freed_with_the_memo_let_go_of"
+expect = "the reclaim freed the values while their readers waited"
+
+[[canary]]
+name = "d3-l2778-an-encrypt-frees-the-relationship-values-under-their-lock"
+gate = "D3"
+what = "an ENCRYPT frees the relationship values kept before it lets go of the memo, so every reader of a relationship's property waits while they are freed"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            c.forget_gathers_of(t);
+        }
+        let gone = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner()).emptied();
+        self.free_rel_props(gone);
+'''
+new = '''
+            c.forget_gathers_of(t);
+        }
+        let mut memo = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = memo.emptied();
+        self.free_rel_props(gone);
+        drop(memo);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "reclaim::rel_props_freed_tests::an_encrypt_and_a_shred_free_the_relationship_values_with_the_memo_let_go_of"
+expect = "an ENCRYPT freed the values while their readers waited"
+
+[[canary]]
+name = "d3-l2778-the-report-leaves-the-relationship-values-out"
+gate = "D3"
+what = "the memory line attributes no byte to the relationship values kept, and calls them unattributed"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        r.prop_column_bytes += r.rel_prop_bytes;
+'''
+new = '''
+        r.prop_column_bytes += 0;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_relationship_values_kept_are_counted_and_let_go_of"
+fn = "the_report_counts_the_relationship_values_kept"
+expect = "the line's figure leaves them out"
+
+[[canary]]
+name = "d3-l2778-values-no-reader-may-be-served-are-kept-as-hot"
+gate = "D3"
+what = "values a commit has passed are judged by their last read, and stay though no statement is served them"
+file = "crates/engram-graph/src/reclaim.rs"
+old = '''
+        let passed = now != Some(memo.at);
+'''
+new = '''
+        let passed = now != Some(memo.at) && memo.cols.is_empty();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_relationship_values_kept_are_counted_and_let_go_of"
+fn = "the_reclaim_lets_go_of_the_relationship_values"
+expect = "values a commit has passed were kept as hot"

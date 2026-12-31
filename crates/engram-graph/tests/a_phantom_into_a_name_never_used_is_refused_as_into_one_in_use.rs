@@ -18,7 +18,7 @@
 //! nothing; a required hop over a type with no live relationship answers at
 //! once and records the type, so any relationship of it made meanwhile
 //! refuses; two MERGEs leave one node; past the transaction's cap both forms
-//! are admitted alike; a name minted between the commit's build of its
+//! are refused alike; a name minted between the commit's build of its
 //! predicates and their test under the latch is seen; and on a store sealed
 //! at rest, a namespace whose dictionary had not chosen its form refuses a
 //! reader its first mint raced, once, and the re-run commits.
@@ -357,14 +357,18 @@ fn two_merges_of_a_label_never_used_leave_one_node() {
     }
 }
 
-/// PAST THE TRANSACTION'S CAP both forms are admitted alike: the restriction
-/// past 10,000 is not registered, over a name in use or one never used, and
-/// the phantom it would have caught commits beside the reader. One under the
-/// cap still refuses, in both.
+/// PAST THE TRANSACTION'S CAP both forms are refused alike: the restriction
+/// past 10,000 is held by the print of its value (ledger L-2770), over a name
+/// in use or one never used, and a phantom of its value refuses the reader, as
+/// one of a value under the cap does. One of no value it read is admitted.
 #[test]
-fn past_the_cap_a_name_never_used_is_admitted_as_one_in_use_is() {
+fn past_the_cap_a_name_never_used_is_refused_as_one_in_use_is() {
     const READ: &str = "UNWIND range(1, 10001) AS x MATCH (n:L {k: x}) SET n.seen = 1 RETURN count(n) AS c";
-    for (phantom, refused) in [("CREATE (:L {k: 10001})", false), ("CREATE (:L {k: 1})", true)] {
+    for (phantom, refused) in [
+        ("CREATE (:L {k: 10001})", true),
+        ("CREATE (:L {k: 1})", true),
+        ("CREATE (:L {k: 10002})", false),
+    ] {
         for (before, rows) in [(Before::InUse, LABEL_AND_PROPERTY), (Before::Never, &[][..])] {
             let (got, c) = race(&[], rows, READ, phantom, LANES[0]);
             assert_eq!(got, refused, "{phantom} over {before:?}: {c:#?}");

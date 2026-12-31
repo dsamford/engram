@@ -103,7 +103,7 @@ fn sidecar(dir: &Path) -> Option<(PathBuf, Option<u64>)> {
         .map(|e| e.path())
         .find(|p| p.extension().is_some_and(|x| x == "idx") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("idx-")))?;
     let bytes = std::fs::read(&path).ok()?;
-    let adopted = [&b"ENGRIDWP"[..], b"ENGRIDWQ"];
+    let adopted = [&b"ENGRIDYP"[..], b"ENGRIDYQ"];
     let set = (bytes.len() >= 16 && adopted.iter().any(|magic| bytes.starts_with(magic)))
         .then(|| u64::from_le_bytes(bytes[8..16].try_into().expect("8")));
     Some((path, set))

@@ -55,7 +55,16 @@ burst, or set both to `0`.
 | `statement_timeout_seconds` | seconds | `1800` | `0` is no limit, a **weakened default** | how long one statement may run before it is cancelled with `Neo.ClientError.Transaction.TransactionTimedOut`. A driver's `tx_timeout` may shorten it for a transaction, never lengthen it |
 | `unpulled_results_mb` | MiB | `1024` | `0` is no bound, a **weakened default** | results one identity's sessions may hold built and not yet delivered, together. See [Unpulled results](#unpulled-results) |
 | `expired_stream_drain_secs` | seconds | `600` | 0 to 600. More refuses the boot | how long a result keeps streaming after its session's credential expires. See [Expired credentials](#results-after-a-credential-expires) |
+| `snapshot_pin_max_secs` | seconds | `86400` | `0`: none is pinned | the longest a [snapshot may be pinned](./procedures-snapshots.md#pins). A longer `ttlSeconds` is refused |
 | `list_values` | integer | none | `0` is no bound, a **weakened default**. Under 1,000,000 is one too | the most list values one evaluation of an expression may hold, strings counted at one value for each 64 bytes. Unset, it is `--row-budget`, never under 1,000,000 |
+
+### Databases in `[limits]`
+
+| key | type | default | effect |
+|---|---|---|---|
+| `databases_per_namespace` | integer, 0 to 10000 | `100` | how many [databases](../using/databases.md) a namespace may have beside its home. `0`: none can be made. Lowering it takes none away |
+| `database_drops_per_day` | integer, 0 to 1000 | `100` | how many databases a tenant may drop in a day. A `CREATE OR REPLACE` over one that exists counts. `0`: a tenant drops none itself |
+| `dropped_databases_purge_minutes` | integer, at least 1 | `60` | without encryption at rest, the minutes between purges of dropped databases. Until a purge, their rows can be read in the files |
 
 ### Bookkeeping in `[limits]`
 
@@ -175,7 +184,7 @@ the [`TRACE` privilege](./configuration-auth.md#tracing-is-a-privilege). The
 | `trace_plan` | bool | `false` | | write the plan each statement gets. **Weakened default** |
 | `trace_statement_text` | bool | `false` | | write a traced statement's text instead of its shape. **Weakened default** |
 | `slow_statement_ms` | milliseconds | `1000` | `0` names none | name in the log a statement that takes this long from its bytes queued to its reply released, with each phase's share. At most one line a second, saying how many were passed over. It carries a shape and no literal. See [Where a statement's time goes](observability-tracing.md#where-a-statements-time-goes) |
-| `type_check` | string | `"off"` | `"off"`, `"report"` | `"report"` gives each statement the verdict Neo4j's compiler would, and counts and logs by digest one it would refuse. The statement still runs. See [Cypher support](../using/cypher-support-gaps.md#type-checks-happen-when-a-statement-runs) |
+| `type_check` | string | `"refuse"` | `"refuse"`, `"report"`, `"off"` | `"refuse"` refuses a statement whose types cannot fit before it runs, as Neo4j does. `"report"` runs it, counts it, and logs it by digest. `"off"` checks nothing. See [Cypher support](../using/cypher-support-gaps.md#the-type-check-before-a-statement-runs) |
 
 A log line never carries a statement's text by default. It carries the statement's
 **shape**: keywords, names and parameters as written, every literal replaced by `?`, a
@@ -208,12 +217,34 @@ each one it ignores. No variable switches on `trace_statement_text`.
   list on Windows. If it is opened to others later, each file export into it is
   refused.
 - It may not be the data directory or inside it.
+- Each graph has a folder of its own: namespace 1 of realm 7 writes to `DIR/7/1/`. **Use the path the answer gives**, not one
+  you put together.
 - A file takes the plain name the call gives: no path, no `..`, and never over a file
   already there.
 - It is sealed under the graph's own key unless the call asks `{cleartext: true}`. The
   `EXPORT` grant is needed either way.
 - Under `"production"` the directory and each cleartext export are weakened defaults,
   reported in the log and on the audit trail.
+
+## `[load_csv]`
+
+| key | type | default | effect |
+|---|---|---|---|
+| `dir` | path | none | the folder [`LOAD CSV`](../using/bulk-loading.md#load-csv) reads from. Without it the clause is refused, and the server opens no file for a statement |
+| `without_authentication` | boolean | `false` | serve the files off loopback with authentication off, where any client may read them. Reported at every boot |
+
+- **Each graph has a folder of its own.** A statement on namespace 3 of realm 7 reads `dir/7/3/NAME` and nothing else.
+  A [database](../using/databases.md) beside the home has `dir/7/DATABASEID/`.
+  The server makes none of these folders.
+- The boot is refused if `dir` is missing or if others than its owner may write to it. It may not be, hold or lie in one
+  of the server's own directories, nor hold a file the server reads a secret from.
+- `dir` and the two folders under it are checked again at each open: nobody but their owner may write to them. On Linux
+  they may belong to any user, and `/proc` must be mounted. On other systems their owner is root or the data directory's
+  owner. **Except under gVisor:** there `LOAD CSV` does not notice a folder swapped for a link, so leave `dir` unset.
+- Put plain files there. Files with a second name (hard links), pipes and devices are not read.
+- A statement needs the `IMPORT` grant on the graph, and each file opened is on the audit trail.
+
+Let only people you trust write in these folders, and keep nothing in them but the files statements may read.
 
 ## In the source
 

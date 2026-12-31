@@ -1,0 +1,178 @@
+# The parsed statements the workers keep and the imported identities: on the memory report and line by name, and
+# the statements let go of under pressure before the block cache is cut, but none that runs.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-caches-on-the-line-the-statements-are-unattributed"
+gate = "D3"
+what = "the memory line names the parsed statements and leaves them out of its sum, so they stand as memory nobody holds as well"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        .saturating_add(report.cached_statement_bytes)
+'''
+new = '''
+        .saturating_add(report.cached_statement_bytes.min(1))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_memory_line_names_what_the_process_keeps_beside_its_graphs"
+fn = "the_lines_sum_moves_by_what_the_process_keeps"
+expect = "what the line names is unattributed still"
+
+[[canary]]
+name = "d3-caches-on-the-line-one-worker-stands-for-all"
+gate = "D3"
+what = "the report has what one worker keeps of the parsed statements, a part of what the process holds"
+file = "crates/engram-cypher/src/cache/pressure.rs"
+old = '''
+            for h in lock(shard).values().flat_map(|l: &Ledger| l.by_cache.values()) {
+'''
+new = '''
+            for h in lock(shard).values().flat_map(|l: &Ledger| l.by_cache.values().take(1)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_memory_line_names_what_the_process_keeps_beside_its_graphs"
+fn = "the_lines_sum_moves_by_what_the_process_keeps"
+expect = "the report has one worker's statements and not all"
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "cache::pressure::tests::all_but_what_runs_goes_and_is_parsed_again"
+expect = "the figure is not what the caches hold"
+
+[[canary]]
+name = "d3-caches-on-the-line-the-statements-stay-under-pressure"
+gate = "D3"
+what = "the memory reclaim cuts the block cache, which every statement reads through, and leaves the parsed statements"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+        let by_statements = if left > 0 { self.let_go_of_statements(left) } else { 0 };
+'''
+new = '''
+        let by_statements = if left > u64::MAX - 1 { self.let_go_of_statements(left) } else { 0 };
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::the_parsed_statements_give_way_first_and_are_parsed_again_to_the_same_answer"
+expect = "the parsed statements stayed under pressure"
+
+[[canary]]
+name = "d3-caches-on-the-line-one-that-runs-is-let-go-of"
+gate = "D3"
+what = "a statement that runs is let go of: it frees nothing, and is parsed again and held beside itself"
+file = "crates/engram-cypher/src/cache/pressure.rs"
+old = '''
+            if let Some(e) = self.by_text.get(text).filter(|e| Arc::strong_count(&e.stmt) == 1) {
+'''
+new = '''
+            if let Some(e) = self.by_text.get(text).filter(|e| Arc::strong_count(&e.stmt) >= 1) {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "cache::pressure::tests::all_but_what_runs_goes_and_is_parsed_again"
+expect = "one that runs was let go of"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::the_parsed_statements_give_way_first_and_are_parsed_again_to_the_same_answer"
+expect = "one that runs is held still"
+
+[[canary]]
+name = "d3-caches-on-the-line-every-realm-gives-alike"
+gate = "D3"
+what = "under pressure a realm that holds a few statements gives them all for one that holds thousands"
+file = "crates/engram-cypher/src/cache/pressure.rs"
+old = '''
+            return sum.saturating_sub(want) / (at + 1);
+'''
+new = '''
+            return sum.saturating_sub(want) / (at + 1) * usize::from(want == 0);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "cache::pressure::tests::the_largest_gives_first_and_its_least_recently_used"
+expect = "statements of"
+
+[[canary]]
+name = "d3-caches-on-the-line-spent-ones-are-asked-at-every-step"
+gate = "D3"
+what = "under pressure that stays, every step lets go of what the workers send all the time, and each parses it again before the next"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+            self.statements_spent_at = Some(self.wakes);
+'''
+new = '''
+            self.statements_spent_at = Some(self.wakes).filter(|at| *at == u64::MAX);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::the_parsed_statements_give_way_first_and_are_parsed_again_to_the_same_answer"
+expect = "they were asked again at the next step"
+
+[[canary]]
+name = "d3-caches-on-the-line-left-alone-while-memory-is-short"
+gate = "D3"
+what = "parsed statements that gave all once are left for thirty seconds with memory at 95%, and running statements are stopped instead"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+            self.pressed || self.statements_spent_at.is_none_or(|at| self.wakes.saturating_sub(at) >= RESTORE_QUIET);
+'''
+new = '''
+            self.statements_spent_at.is_none_or(|at| self.wakes.saturating_sub(at) >= RESTORE_QUIET);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::the_parsed_statements_are_asked_past_what_runs_and_while_memory_is_short"
+expect = "they were left alone while memory is short"
+
+[[canary]]
+name = "d3-caches-on-the-line-what-runs-stands-before-the-rest"
+gate = "D3"
+what = "where the realm holding most runs all it holds nothing is let go of, and the others' statements are taken for spent"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+            if went >= need || ask >= cache.held_together().1 {
+'''
+new = '''
+            if went >= need || ask > 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::the_parsed_statements_are_asked_past_what_runs_and_while_memory_is_short"
+expect = "a realm that runs all it holds stood before one that runs nothing"
+
+[[canary]]
+name = "d3-caches-on-the-line-a-few-hold-back-a-stop"
+gate = "D3"
+what = "a few kilobytes of statements parsed again count as something cold, and past the high-water mark the largest holder runs on for them"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+        let parsed = if self.pressed || by_statements < MIB { 0 } else { by_statements };
+'''
+new = '''
+        let parsed = by_statements;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::the_parsed_statements_are_asked_past_what_runs_and_while_memory_is_short"
+expect = "a few kilobytes of parsed statements hold back a stop"

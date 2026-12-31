@@ -38,6 +38,30 @@ new = '''
         Some(set)
 '''
 
+
+[[canary.edit]]
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let (lo, hi) = self.key_span();
+        if self.store.tail_holds_within(&lo, hi.as_deref()) {
+            return None;
+        }
+        if let Some(hook) = crate::vector_index::take_range_sidecar_check_hook() {
+            hook(self);
+        }
+        Some(self.store.sealed_set_parts_within(&lo, hi.as_deref()).1)
+'''
+new = '''
+        let (lo, hi) = self.key_span();
+        let parts = self.store.sealed_set_parts_within(&lo, hi.as_deref()).1;
+        if let Some(hook) = crate::vector_index::take_range_sidecar_check_hook() {
+            hook(self);
+        }
+        if self.store.tail_holds_within(&lo, hi.as_deref()) {
+            return None;
+        }
+        Some(parts)
+'''
 [[canary.must_fail]]
 package = "engram-graph"
 test = "another_tenants_write_before_a_restart_leaves_this_graphs_range_index_sidecar_served"
@@ -85,7 +109,7 @@ fn = "a_range_index_is_not_persisted_while_rows_of_its_graph_are_in_the_tail"
 [[canary.must_fail]]
 package = "engram-graph"
 test = "another_tenants_write_before_a_restart_leaves_this_graphs_range_index_sidecar_served"
-fn = "this_graphs_own_write_before_a_restart_still_refuses_its_range_index_sidecar"
+fn = "this_graphs_own_write_before_a_restart_refuses_its_range_index_sidecar_unless_sealed_after_it"
 
 [[canary]]
 name = "d3-a-dropped-declared-index-keeps-its-scoped-sidecar"

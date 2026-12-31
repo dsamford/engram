@@ -1,0 +1,78 @@
+# A row one condition is null for is still asked those that may raise: `null AND <error>`
+# raises, over the stages and behind a list made first.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-null-of-a-stage-hides-the-error-beside-it"
+gate = "D3"
+what = "of a row a condition of a third stage is null for, the error another raises is not told, and the statement answers without the row"
+file = "crates/engram-graph/src/pipeline.rs"
+old = """
+    let hides = a_null_may_hide_an_error(wheres, params);
+"""
+new = """
+    let hides = a_null_may_hide_an_error(wheres, params) && hops.is_empty();
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_stages_conditions_are_asked_as_soon_as_they_can_be"
+fn = "a_null_of_one_condition_does_not_hide_the_error_of_another"
+expect = "an error beside a null, three stages"
+
+[[canary]]
+name = "d3-a-row-a-condition-is-null-for-is-answered-with"
+gate = "D3"
+what = "a row that a condition of its stage is null for stands in the answer, where another of them may raise"
+file = "crates/engram-graph/src/pipeline.rs"
+old = """
+        for &i in nulls {
+"""
+new = """
+        for &i in nulls.iter().filter(|i| **i > wheres.len()) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_stages_conditions_are_asked_as_soon_as_they_can_be"
+fn = "a_null_of_one_condition_does_not_hide_the_error_of_another"
+expect = "a row that a condition is null or false for"
+
+[[canary]]
+name = "d3-a-false-beside-an-error-stays-to-raise"
+gate = "D3"
+what = "a row one condition is false for is asked another that raises, and the stage is left to the general plan for nothing"
+file = "crates/engram-graph/src/pipeline.rs"
+old = """
+        self.selection = all_but(&all, &self.selection);
+        Ok(Some(self.selection.len() > hold))
+"""
+new = """
+        self.selection = all;
+        Ok(Some(self.selection.len() > hold))
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_stages_conditions_are_asked_as_soon_as_they_can_be"
+fn = "a_null_of_one_condition_does_not_hide_the_error_of_another"
+expect = "an error beside a false, three stages: left to the general plan for nothing"
+
+[[canary]]
+name = "d3-a-list-is-made-first-for-a-null-that-hides-an-error"
+gate = "D3"
+what = "a list is made first where a null of its IN hides the error of a condition beside it, and the statement answers"
+file = "crates/engram-graph/src/pipeline/list_prelude.rs"
+old = """
+    if a_null_may_hide_an_error_in(&rest.clauses, &known) {
+"""
+new = """
+    if a_null_may_hide_an_error_in(&rest.clauses, &known) && lists.is_empty() {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_only_an_in_reads_is_made_first"
+fn = "a_null_of_an_in_does_not_hide_the_error_beside_it"
+expect = "null beside an error: "

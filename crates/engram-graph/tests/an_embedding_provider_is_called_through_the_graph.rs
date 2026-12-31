@@ -68,7 +68,7 @@ fn the_function_answers_a_float32_vector_in_the_space_asked_for() {
         ("RETURN ai.text.embed('x', 'nobody')", "no embedding provider `nobody` is installed"),
         ("RETURN ai.text.embed('x', 'hash', {space: 'bgem3@1'})", "serves `hash-64@1`, not `bgem3@1`"),
         ("RETURN ai.text.embed('x', 'hash', {model: 'm'})", "not a configuration key"),
-        ("RETURN ai.text.embed(3, 'hash')", "must be a string"),
+        ("RETURN ai.text.embed(3, 'hash')", "text must be a string"),
     ] {
         let e = refused(&g, src);
         assert!(e.contains(says), "{src}: {e}");
@@ -92,8 +92,9 @@ fn the_batch_form_makes_one_call_and_answers_one_row_per_text() {
             vec![Value::Int(2), Value::Str("gamma".into()), Value::Bool(true)],
         ]
     );
-    // One batch call, then one per `ai.text.embed` in the RETURN.
-    assert_eq!(p.0.load(Ordering::SeqCst), 3);
+    // One batch call, and what it answered is what each `ai.text.embed` in the
+    // RETURN is answered: the statement asks for no text twice.
+    assert_eq!(p.0.load(Ordering::SeqCst), 1);
 }
 
 /// A provider that answers wrongly in one of several ways.
@@ -103,6 +104,7 @@ impl Embedder for Wrong {
     fn embed(&self, texts: &[String], _space: Option<&str>) -> Result<Embedded, EmbedError> {
         let one = vec![1.0f32, 0.0];
         Ok(match self.0 {
+            "right" => Embedded { space: "s@1".into(), vectors: vec![one; texts.len()] },
             "count" => Embedded { space: "s@1".into(), vectors: vec![one; texts.len() + 1] },
             "space" => Embedded { space: "t@1".into(), vectors: vec![one; texts.len()] },
             "nan" => Embedded { space: "s@1".into(), vectors: vec![vec![f32::NAN]; texts.len()] },
@@ -114,6 +116,8 @@ impl Embedder for Wrong {
 #[test]
 fn a_wrong_or_absent_answer_is_refused_with_the_reason() {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    g.set_embedder("w", Some(Arc::new(Wrong("right"))));
+    run(&g, "RETURN ai.text.embed('x', 'w', {space: 's@1'})");
     for (kind, says) in [
         ("count", "answered 2 vectors for 1 texts"),
         ("space", "answered in space `t@1`, not the `s@1` asked for"),

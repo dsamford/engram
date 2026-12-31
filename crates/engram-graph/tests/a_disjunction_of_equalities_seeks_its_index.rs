@@ -97,6 +97,9 @@ fn run(g: &Graph, src: &str) {
 /// writes on the strength of its read.
 fn estate() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    // Past the cap a label is held whole, as it is past the room for the
+    // prints of values (ledger L-2770), which this does without filling.
+    g.set_restrictions_cap_for_test(10_000);
     g.set_wall_ms(NOW);
     run(&g, "CREATE INDEX bramble_status FOR (e:Bramble) ON (e.status)");
     run(

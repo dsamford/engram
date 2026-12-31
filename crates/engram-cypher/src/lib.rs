@@ -15,44 +15,58 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+mod apoc;
 pub mod ast;
 pub mod bindings;
 pub mod cache;
 pub mod cancel;
 pub mod clause;
+pub mod csv;
+pub mod functions;
 pub mod reads;
 pub mod regex;
 pub use bindings::VarMap;
-pub use cache::{CacheScope, IndexHints, StatementCache, StatementCacheStats, held_hints};
+pub use cache::{CacheScope, IndexHints, StatementCache, StatementCacheStats, expr_bytes, held_hints};
 pub mod eval;
 pub mod json;
+pub mod made_up;
+mod options;
 pub mod parser;
+pub mod point;
+mod split_text;
 mod stack;
 pub mod stmt;
 pub mod temporal;
 pub mod token;
+pub mod use_database;
 pub mod typecheck;
 pub mod types;
+mod unicode;
 pub mod value;
 
 pub use admin::{AdminCmd, AdminCondition, AdminResource, AdminUser};
+pub use apoc::write::instead_of as instead_of_an_apoc_name;
 pub use ast::{BinOp, Expr, Fold};
 pub use clause::{
-    ClausesDo, PlanMode, index_hints, parse_any, parse_any_hinted, parse_statement, plan_prefix, what_its_clauses_do,
-    writes_at_a_clause,
+    ClausesDo, PlanMode, TransactionIds, TransactionsCmd, asks_of_transactions_alone, index_hints, parse_any,
+    parse_any_hinted, parse_statement, plan_prefix, what_its_clauses_do, writes_at_a_clause,
 };
 pub use eval::{
-    EvalError, GraphHooks, ListAllowance, ListGrowth, ListMeter, MAX_VALUE_DEPTH, Scope, eval, eval_with,
-    list_allowance, set_list_growth, set_list_meter,
+    DurationTotal, EvalError, Gathered, GraphHooks, ListAllowance, ListGrowth, ListMeter, MAX_VALUE_DEPTH, Scope, eval,
+    eval_with, let_go_of_list_memos, list_allowance, set_copy_meter, set_list_growth, set_list_meter,
+    take_evaluation_made,
 };
 pub use parser::{MIN_PARSER_STACK_BYTES, ParseError, parse_expression};
 pub use stmt::{
-    ArgForm, Clause, ConstraintKind, Effects, FilterOp, IndexHint, IndexHintKind, NodePattern, OrderItem,
-    PathPattern, Pattern, ProjItem, Projection, Query, RelDir, RelPattern, RemoveItem, SchemaCmd, Search,
-    SearchFilter, SearchKind, SetItem, Shortest, ShowTail, SingleQuery, Stmt, SubqueryBody, VarLength,
+    ANY_OF, ArgForm, Batches, Clause, ConstraintKind, Effects, FilterOp, Gives, IndexHint, IndexHintKind, NameAt, NamePlace,
+    NamedClause, NoName, NodePattern, OnError,
+    OrderItem, PathPattern, Pattern, ProjItem, Projection, Query, RelDir, RelPattern, RemoveItem, RowsBody, SchemaCmd, Search,
+    SearchFilter, SearchKind, SetItem, SetOf, Shortest, ShowTail, SingleQuery, Stmt, SubqueryBody, VarLength, Which,
 };
 pub use temporal::{FixedZones, ZoneProvider};
+pub use options::{options_are_refused, tokens_of_statement};
 pub use token::{LexError, ParameterNames, Token, TokenKind, escape_for_log, parameter_names, tokenize};
+pub use point::{NoPoint, PointValue, Srid};
 pub use value::{MatrixCodes, MatrixValue, SparseValue, Truth, Value, VectorValue, maxsim};
 
 use engram_observe::{Canary, Gate, Registration, Subsystem};
@@ -230,6 +244,7 @@ impl Subsystem for CypherFrontend {
             .sometimes("cypher.parse refused")
             .sometimes("cypher.null propagated through a predicate")
             .sometimes("cypher.unknown function refused")
+            .counter("csv.a record past its bound was refused")
             .counter("cypher.expressions parsed")
             .counter("cypher.statements parsed")
             .counter("cypher.expressions evaluated")
@@ -250,6 +265,9 @@ impl Subsystem for CypherFrontend {
             .counter("cypher.values refused past the nesting limit")
             .counter("cypher.comprehension membership hoisted to a set")
             .counter("cypher.subquery operand skipped by a decided connective")
+            // Counted in stmt.rs.
+            .counter("cypher.a subquery's names were gathered to tell whether it asks a provider")
+            // Counted in eval.rs.
             .counter("cypher.an operand's error was hidden by the operand that decided its connective")
             // Counted in parser.rs.
             .counter("cypher.long connective chains built balanced")
@@ -275,15 +293,114 @@ impl Subsystem for CypherFrontend {
             )
             .gate(
                 Gate::new(
+                    "an APOC function is charged for what it builds before it builds it, and a set holds each value once",
+                    Canary::new("d3-an-apoc-list-is-built-before-it-is-charged"),
+                )
+                .and_canary(Canary::new("d3-an-apoc-set-tells-an-integer-from-its-float"))
+                .and_canary(Canary::new("d3-an-apoc-replacement-is-built-before-it-is-charged"))
+                .and_canary(Canary::new("d3-an-apoc-text-passes-over-an-empty-match"))
+                .and_canary(Canary::new("d3-an-apoc-split-is-charged-for-its-text-alone"))
+                .and_canary(Canary::new("d3-an-apoc-degree-counts-either-way"))
+                .and_canary(Canary::new("d3-an-apoc-merge-takes-its-names-from-a-value"))
+                .and_canary(Canary::new("d3-a-statements-options-hide-its-first-word"))
+                .and_canary(Canary::new("d3-an-option-nobody-knows-is-passed-over"))
+                .and_canary(Canary::new("d3-a-with-forgets-the-record-its-row-came-from"))
+                .and_canary(Canary::new("d3-an-index-is-asked-for-letters-a-pattern-does-not-need"))
+                .and_canary(Canary::new("d3-a-mistyped-option-shows-a-databases-name"))
+                .and_canary(Canary::new("d3-a-call-read-as-its-clause-loses-its-name"))
+                .and_canary(Canary::new("d3-a-session-is-told-of-a-merge-it-is-refused"))
+                .and_canary(Canary::new("d3-an-apoc-date-is-read-at-the-epochs-offset"))
+                .and_canary(Canary::new("d3-an-apoc-number-is-rounded-up-at-its-half"))
+                .and_canary(Canary::new("d3-an-apoc-dates-months-have-no-bound"))
+                .and_canary(Canary::new("d3-an-apoc-dates-hundred-years-begin-on-no-day")),
+            )
+            .gate(
+                Gate::new(
+                    "a text is brought into a normal form within its charge and its statement's stop",
+                    Canary::new("d3-a-normal-form-is-made-before-it-is-charged"),
+                )
+                .and_canary(Canary::new("d3-a-run-of-marks-hears-no-stop")),
+            )
+            .gate(
+                Gate::new(
+                    "INSERT, LET and FILTER are read as the clauses they mean, and a LET gives no variable a second value",
+                    Canary::new("d3-a-let-gives-a-variable-again"),
+                )
+                .and_canary(Canary::new("d3-a-let-in-a-subquery-gives-a-variable-again"))
+                .and_canary(Canary::new("d3-a-filter-is-an-optional-matchs-where"))
+                .and_canary(Canary::new("d3-a-filter-is-a-shortest-paths-where"))
+                .and_canary(Canary::new("d3-a-let-in-a-call-of-all-gives-a-variable-again"))
+                .and_canary(Canary::new("d3-a-let-that-begins-a-call-takes-the-row-in"))
+                .and_canary(Canary::new("d3-an-insert-is-told-for-a-read")),
+            )
+            .gate(
+                Gate::new(
+                    "SHOW FUNCTIONS lists the functions a statement can call, every one and no other",
+                    Canary::new("d3-a-function-is-called-and-not-listed"),
+                )
+                .and_canary(Canary::new("d3-a-function-is-listed-and-not-called")),
+            )
+            .gate(
+                Gate::new(
                     "an unknown function is a NAMED refusal, never null",
                     Canary::new("d3-an-unknown-function-is-null"),
                 ),
             )
             .gate(
                 Gate::new(
+                    "a sort's words and END name a variable as they stand, and a word that tells a write from a read \
+                     does not",
+                    Canary::new("d3-end-names-no-variable"),
+                )
+                .and_canary(Canary::new("d3-with-names-a-variable")),
+            )
+            .gate(
+                Gate::new(
+                    "the type check passes what Neo4j was not measured to refuse: a UNION's column of several types, a \
+                     subquery's own names, a list or a map that is worked out",
+                    Canary::new("d3-a-unions-column-is-typed-by-its-last-arm"),
+                )
+                .and_canary(Canary::new("d3-a-subquerys-own-name-types-the-one-around-it"))
+                .and_canary(Canary::new("d3-a-worked-out-list-is-refused-as-a-literal-is")),
+            )
+            .gate(
+                Gate::new(
+                    "a date no calendar has and a time no clock has is refused, from a map, a truncation and a text, and \
+                     a day taken from another date is shortened to the month",
+                    Canary::new("d3-a-given-day-is-held-to-no-month"),
+                )
+                .and_canary(Canary::new("d3-a-texts-day-is-held-to-no-month"))
+                .and_canary(Canary::new("d3-a-text-names-a-week-its-year-has-not"))
+                .and_canary(Canary::new("d3-a-bases-day-is-not-shortened-to-the-month"))
+                .and_canary(Canary::new("d3-a-truncated-time-loses-its-millisecond")),
+            )
+            .gate(
+                Gate::new(
+                    "a point is held to its coordinate system wherever it comes from, and equal points are the same bits",
+                    Canary::new("d3-a-point-keeps-the-zero-below-zero"),
+                )
+                .and_canary(Canary::new("d3-a-clients-point-may-be-nowhere"))
+                .and_canary(Canary::new("d3-a-longitude-stays-past-the-meridian"))
+                .and_canary(Canary::new("d3-points-of-two-systems-are-one"))
+                .and_canary(Canary::new("d3-points-of-two-systems-have-a-distance"))
+                .and_canary(Canary::new("d3-a-distance-is-another-in-its-last-digit"))
+                .and_canary(Canary::new("d3-a-box-has-no-borders"))
+                .and_canary(Canary::new("d3-a-box-does-not-cross-the-meridian"))
+                .and_canary(Canary::new("d3-a-null-is-not-asked-for-first")),
+            )
+            .gate(
+                Gate::new(
                     "a MERGE's properties are a map literal: a parameter there is refused before anything runs",
                     Canary::new("d3-a-merge-takes-a-parameter-map"),
                 ),
+            )
+            .gate(
+                Gate::new(
+                    "CALL { .. } IN TRANSACTIONS inside another subquery, or in an arm of a UNION, is refused before \
+                     anything is written (ledger L-2772)",
+                    Canary::new("d3-batches-stand-inside-another-query"),
+                )
+                .and_canary(Canary::new("d3-batches-stand-in-an-arm-of-a-union")),
             )
             .gate(
                 Gate::new(
@@ -303,10 +420,93 @@ impl Subsystem for CypherFrontend {
             )
             .gate(
                 Gate::new(
+                    "a `_` between two digits says nothing, and the least integer is written with its sign and no other way",
+                    Canary::new("d3-a-number-ends-at-its-underscore"),
+                )
+                .and_canary(Canary::new("d3-the-least-integer-is-taken-from-what-stands-before-it"))
+                .and_canary(Canary::new("d3-the-least-integer-is-refused-in-hex")),
+            )
+            .gate(
+                Gate::new(
+                    "COLLECT { .. }, and a COUNT { .. } over a UNION, is told by every arm: what it draws, calls and reads by \
+                     parameter; and `collect {..}` is a projection where a key follows its brace",
+                    Canary::new("d3-collect-draws-once-for-every-row"),
+                )
+                .and_canary(Canary::new("d3-collect-calls-nothing"))
+                .and_canary(Canary::new("d3-collect-is-remembered-without-its-parameters"))
+                .and_canary(Canary::new("d3-collect-takes-a-projection-for-a-query")),
+            )
+            .gate(Gate::new(
+                "shortestPath(..) and allShortestPaths(..) as an expression are read between two nodes the row names",
+                Canary::new("d3-shortest-expr-takes-an-end-without-a-name"),
+            )
+            .and_canary(Canary::new("d3-shortest-expr-written-twice-is-two")))
+            .gate(
+                Gate::new(
+                    "a clause with a name chosen at run time is told for what it does with the name in it, and a value \
+                     that is no name is refused and never told",
+                    Canary::new("d3-what-gives-a-name-is-not-told"),
+                )
+                .and_canary(Canary::new("d3-a-chosen-names-parameter-is-not-told"))
+                .and_canary(Canary::new("d3-a-clause-with-a-chosen-name-only-reads"))
+                .and_canary(Canary::new("d3-any-of-several-labels-asks-for-all"))
+                .and_canary(Canary::new("d3-any-of-no-labels-asks-for-nothing"))
+                .and_canary(Canary::new("d3-a-refusal-tells-the-value-of-a-name")),
+            )
+            .gate(
+                Gate::new(
+                    "a CSV file's records are the same in whatever pieces it comes, held to their bounds, and a fault in \
+                     one is told by its line and never by its text",
+                    Canary::new("d3-a-csv-files-mark-is-its-first-header"),
+                )
+                .and_canary(Canary::new("d3-a-csv-quote-is-closed-by-the-next"))
+                .and_canary(Canary::new("d3-a-csv-record-has-no-bound"))
+                .and_canary(Canary::new("d3-a-csv-delimiter-in-two-pieces-is-text"))
+                .and_canary(Canary::new("d3-a-csv-fault-tells-no-line")),
+            )
+            .gate(
+                Gate::new(
+                    "a whole number is a boolean, 0 false and any other true, and a list is no path to length(), \
+                     nodes() and relationships()",
+                    Canary::new("d3-a-whole-number-past-one-is-no-true"),
+                )
+                .and_canary(Canary::new("d3-a-list-has-a-length-as-a-path-has"))
+                .and_canary(Canary::new("d3-a-list-has-nodes-as-a-path-has")),
+            )
+            .gate(Gate::new(
+                "split() at an empty text gives the characters of a text, each whole, and no empty one beside them",
+                Canary::new("d3-a-text-split-at-nothing-has-empty-ends"),
+            ))
+            .gate(Gate::new(
+                "split() at a list of separators ends a piece at the nearest, and of two at one place at the first in \
+                 the list",
+                Canary::new("d3-of-two-separators-at-one-place-the-last-wins"),
+            ))
+            .gate(
+                Gate::new(
+                    "split() looks at what it splits an empty text at after the text, and is charged its pieces at a \
+                     list before it builds one",
+                    Canary::new("d3-an-empty-text-is-split-at-a-text-alone"),
+                )
+                .and_canary(Canary::new("d3-a-split-at-a-list-is-charged-once-built")),
+            )
+            .gate(
+                Gate::new(
                     "nullIf(a, b) is CASE WHEN a = b THEN null ELSE a END: null where the two are equal by Cypher's \
                      equality, a otherwise (ledger L-2644)",
                     Canary::new("d3-nullif-never-answers-null"),
                 ),
+            )
+            .gate(
+                Gate::new(
+                    "a constraint asks a property for a type a property can be of, in one form whatever its words, and \
+                     no type nests past its limit",
+                    Canary::new("d3-a-list-that-may-hold-null-is-asked-for"),
+                )
+                .and_canary(Canary::new("d3-a-types-union-stands-as-written"))
+                .and_canary(Canary::new("d3-a-types-union-stands-in-the-order-of-its-names"))
+                .and_canary(Canary::new("d3-a-types-lists-stand-among-its-single-values"))
+                .and_canary(Canary::new("d3-a-type-nests-past-the-limit")),
             )
     }
 }

@@ -1,0 +1,185 @@
+# The files `LOAD CSV` opens (`engram_server::csv_files`), under a gate of the
+# server's. The links, the pipe and the swap are asked on Linux, where these run.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-csv-file-is-opened-through-a-link"
+gate = "D3"
+what = "a link in the CSV folder is followed to the file it names, wherever that is"
+file = "crates/engram-server/src/csv_files.rs"
+old = '''
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+'''
+new = '''
+        o.custom_flags(libc::O_NONBLOCK);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "load_csv_opens_only_its_graphs_own_files"
+fn = "on_unix::a_link_leads_nowhere"
+expect = "a link was followed"
+
+[[canary]]
+name = "d3-a-csv-pipe-is-waited-for"
+gate = "D3"
+what = "a pipe in the CSV folder is waited for, and holds its worker for good"
+file = "crates/engram-server/src/csv_files.rs"
+old = '''
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+'''
+new = '''
+        o.custom_flags(libc::O_NOFOLLOW);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "load_csv_opens_only_its_graphs_own_files"
+fn = "on_unix::a_pipe_and_a_device_hold_nobody"
+expect = "a pipe held its reader"
+
+[[canary]]
+name = "d3-a-csv-file-of-two-names-is-read"
+gate = "D3"
+what = "a hard link in the CSV folder gives a statement the file it is another name of"
+file = "crates/engram-server/src/csv_files.rs"
+old = '''
+    if of.names != 1 {
+'''
+new = '''
+    if of.names == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "load_csv_opens_only_its_graphs_own_files"
+fn = "a_file_of_two_names_is_not_read"
+expect = "a hard link gave a file"
+
+[[canary]]
+name = "d3-a-csv-folder-others-may-write-to-is-read"
+gate = "D3"
+what = "a CSV folder others may write to is read from: they choose what the server reads"
+file = "crates/engram-server/src/csv_files.rs"
+old = '''
+    if mode & 0o022 != 0 {
+'''
+new = '''
+    if mode & 0o022 == 0o1_000 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "load_csv_opens_only_its_graphs_own_files"
+fn = "on_unix::a_folder_others_may_write_to_is_not_read_from"
+expect = "csv was"
+
+[[canary]]
+name = "d3-a-swapped-csv-folder-is-followed"
+gate = "D3"
+what = "a CSV folder put aside for a link once it was opened leads the server to another graph's file"
+file = "crates/engram-server/src/csv_files.rs"
+old = '''
+    let file = open_here(&below(&folder, name)).map_err(|e| Refused::of("a file that does not open", &at, e))?;
+'''
+new = '''
+    let file = open_here(if below(&folder, name).is_absolute() { &at } else { dir }).map_err(|e| Refused::of("a file that does not open", &at, e))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "csv_files::tests::a_folder_swapped_for_a_link_after_it_was_opened"
+expect = "it read another graph"
+
+[[canary]]
+name = "d3-the-logs-directory-may-be-the-csv-folder"
+gate = "D3"
+what = "the write-ahead log's directory of its own is taken for a folder of CSV files"
+file = "crates/engram-server/src/csv_files.rs"
+old = '''
+    if let Some(d) = &cfg.wal_dir {
+'''
+new = '''
+    if let Some(d) = cfg.wal_dir.as_ref().filter(|d| d.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "load_csv_opens_only_its_graphs_own_files"
+fn = "every_place_of_the_servers_own_is_held_against_it"
+expect = "the boot took write-ahead log inside"
+
+[[canary]]
+name = "d3-every-refused-csv-file-has-a-line"
+gate = "D3"
+what = "each refused CSV file writes a line to the log, as many as a client asks for"
+file = "crates/engram-graph/src/csv_source.rs"
+old = '''
+            Some((_, last, silent)) if now_ms.saturating_sub(*last) < Self::EVERY_MS => {
+'''
+new = '''
+            Some((_, last, silent)) if now_ms.saturating_sub(*last) < Self::EVERY_MS / 100 => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "csv_source::tests::a_kind_has_a_line_in_ten_seconds"
+expect = "a second line after 1 s"
+
+[[canary]]
+name = "d3-a-csv-file-that-grows-is-read-on"
+gate = "D3"
+what = "a CSV file that grows while it is read is read past the end it had, and its statement may never end"
+file = "crates/engram-server/src/csv_files.rs"
+old = '''
+        let most = into.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+'''
+new = '''
+        self.left = self.left.max(into.len() as u64);
+        let most = into.len();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "load_csv_opens_only_its_graphs_own_files"
+fn = "a_file_that_changes_while_it_is_read"
+expect = "read on"
+
+[[canary]]
+name = "d3-a-refused-csv-file-keeps-its-turn"
+gate = "D3"
+what = "a CSV file that is refused is counted among those being read for good"
+file = "crates/engram-server/src/csv_files.rs"
+old = '''
+        self.0.fetch_sub(1, Ordering::AcqRel);
+'''
+new = '''
+        self.0.fetch_sub(0, Ordering::AcqRel);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "load_csv_opens_only_its_graphs_own_files"
+fn = "so_many_files_are_read_at_once"
+expect = "a refused one kept its turn"
+
+[[canary]]
+name = "d3-any-client-reads-the-csv-folder"
+gate = "D3"
+what = "with authentication off, a server off loopback serves the CSV folder to any client without a word"
+file = "crates/engram-server/src/config.rs"
+old = '''
+            && !self.load_csv_without_authentication
+'''
+new = '''
+            && self.load_csv_dir.is_none()
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "load_csv_opens_only_its_graphs_own_files"
+fn = "authentication_off_wants_a_word_of_its_own"
+expect = "any client could read the files"

@@ -537,6 +537,14 @@ fn the_headers_prose_says_what_the_library_is_tested_to_do() {
         "or a `longjmp` across it, is undefined behaviour",
         "a callback that was installed is still installed",
         "one still waiting in the queue when the callback is removed is counted",
+        // The embedding callback.
+        "SEVERAL AT ONCE: up to 64",
+        "with NO NUL after them",
+        "While 16 such calls stand, or hold 64 MiB, the function is not called again",
+        // An embedding service outside the process.
+        "EVERY TEXT a statement asks a vector for is sent to the host it names",
+        "No redirect is followed",
+        "After `ENGRAM_ERR_CLOSE_INCOMPLETE` a call may still be running",
         // A failed read.
         "moves nothing: the reader is where it was before the call",
         // Health while closing.

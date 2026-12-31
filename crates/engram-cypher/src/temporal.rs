@@ -8,6 +8,8 @@
 //! a construction that would need tz rules refuses by name instead of
 //! guessing an offset.
 
+pub(crate) mod fields;
+
 /// Days from civil date (proleptic Gregorian) — Hinnant's algorithm.
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -36,7 +38,9 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// ISO-8601 date in any of the calendar, ordinal, or week forms, extended
 /// (`-`-separated) OR basic (separator-less): `YYYY-MM-DD`, `YYYYMMDD`,
 /// `YYYY-MM`, `YYYY`, `YYYY-DDD`/`YYYYDDD` (ordinal), `YYYY-Www-D`/`YYYYWwwD`
-/// (ISO week), and the truncated `YYYY-Www`/`YYYY-MM` forms.
+/// (ISO week), and the truncated `YYYY-Www`/`YYYY-MM` forms. `None` for any
+/// other text, and for a date in one of those forms that the calendar does
+/// not have: 30 February, day 366 of a year of 365, week 53 of one of 52.
 pub fn parse_date(s: &str) -> Option<i64> {
     let (neg, body) = match s.strip_prefix('-') {
         Some(r) => (true, r),
@@ -66,16 +70,14 @@ pub fn parse_date(s: &str) -> Option<i64> {
             None if r.as_bytes().first().is_some_and(u8::is_ascii_digit) => take_1(r)?,
             None => (1, r),
         };
-        if !r.is_empty() || !(1..=53).contains(&week) || !(1..=7).contains(&dow) {
+        if !r.is_empty() {
             return None;
         }
-        let jan4 = days_from_civil(y, 1, 4);
-        let week1_monday = jan4 - (jan4 + 3).rem_euclid(7);
-        return Some(week1_monday + i64::from(week - 1) * 7 + i64::from(dow - 1));
+        return fields::week_date(y, week, dow);
     }
 
     if rest.is_empty() {
-        return Some(days_from_civil(y, 1, 1)); // year only → Jan 1
+        return fields::calendar_date(y, 1, 1); // year only → Jan 1
     }
 
     let extended = rest.starts_with('-');
@@ -83,11 +85,7 @@ pub fn parse_date(s: &str) -> Option<i64> {
 
     // Ordinal day-of-year: exactly three digits, nothing after.
     if rest.len() == 3 && rest.bytes().all(|b| b.is_ascii_digit()) {
-        let doy: i64 = rest.parse().ok()?;
-        if !(1..=366).contains(&doy) {
-            return None;
-        }
-        return Some(days_from_civil(y, 1, 1) + doy - 1);
+        return fields::ordinal_date(y, rest.parse().ok()?);
     }
 
     // Calendar month[-day] (day defaults to the 1st when omitted).
@@ -99,10 +97,10 @@ pub fn parse_date(s: &str) -> Option<i64> {
     } else {
         take_2(r)?
     };
-    if !r.is_empty() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !r.is_empty() {
         return None;
     }
-    Some(days_from_civil(y, m, d))
+    fields::calendar_date(y, m, d)
 }
 
 fn take_1(s: &str) -> Option<(u32, &str)> {
@@ -405,7 +403,9 @@ fn parse_signed(s: &str) -> Option<(i64, i64, &str)> {
 /// ISO-8601 duration: the unit form `PnYnMnWnDTnHnMnS` (each component may be
 /// signed and may carry a fraction that cascades into seconds), or the
 /// alternative date-time form `PYYYY-MM-DDThh:mm:ss`. Returns (months, days,
-/// seconds, nanos). All accumulation is exact integer arithmetic (i128) — a
+/// seconds, nanos). All accumulation is exact integer arithmetic (i128), but
+/// for months and days, which stop at i64's end: no duration holds as many,
+/// and [`check`] refuses them — a
 /// fractional month is `frac × 2_629_746 s`, a fractional day `frac × 86_400 s`.
 pub fn parse_duration(s: &str) -> Option<(i64, i64, i64, i32)> {
     let (neg, body) = match s.strip_prefix('-') {
@@ -437,7 +437,7 @@ pub fn parse_duration(s: &str) -> Option<(i64, i64, i64, i32)> {
         if dparts.next().is_some() {
             return None;
         }
-        months = y * 12 + mo;
+        months = y.saturating_mul(12).saturating_add(mo);
         days = d;
         let mut tparts = tp.split(':');
         let h: i64 = tparts.next()?.parse().ok()?;
@@ -468,19 +468,19 @@ pub fn parse_duration(s: &str) -> Option<(i64, i64, i64, i32)> {
             let fns = i128::from(frac_ns);
             match (in_time, unit) {
                 (false, 'Y') => {
-                    months += whole * 12;
+                    months = months.saturating_add(whole.saturating_mul(12));
                     date_frac_ns += fns * 12 * AVG_MONTH_SECS;
                 }
                 (false, 'M') => {
-                    months += whole;
+                    months = months.saturating_add(whole);
                     date_frac_ns += fns * AVG_MONTH_SECS;
                 }
                 (false, 'W') => {
-                    days += whole * 7;
+                    days = days.saturating_add(whole.saturating_mul(7));
                     date_frac_ns += fns * 7 * 86_400;
                 }
                 (false, 'D') => {
-                    days += whole;
+                    days = days.saturating_add(whole);
                     date_frac_ns += fns * 86_400;
                 }
                 (true, 'H') => time_ns += (i128::from(whole) * 3600) * 1_000_000_000 + fns * 3600,
@@ -498,16 +498,16 @@ pub fn parse_duration(s: &str) -> Option<(i64, i64, i64, i32)> {
 
     // Apply a whole-duration `-` before splitting.
     if neg {
-        months = -months;
-        days = -days;
+        months = months.saturating_neg();
+        days = days.saturating_neg();
         date_frac_ns = -date_frac_ns;
         time_ns = -time_ns;
     }
     // Promote whole days out of the date cascade (truncating, so the day and the
     // sub-day remainder keep one sign); the time part is added to the remainder.
-    days += (date_frac_ns / DAY_NS) as i64;
+    days = days.saturating_add((date_frac_ns / DAY_NS) as i64);
     let total_ns = date_frac_ns % DAY_NS + time_ns;
-    let seconds = total_ns.div_euclid(1_000_000_000) as i64;
+    let seconds = i64::try_from(total_ns.div_euclid(1_000_000_000)).ok()?;
     let nanos = total_ns.rem_euclid(1_000_000_000) as i32;
     Some((months, days, seconds, nanos))
 }

@@ -1,0 +1,165 @@
+# What a backup is held against of its keys, and what a copy of them is said to hold.
+
+[[canary]]
+name = "d3-backup-keys-one-rings-count-is-anothers"
+gate = "D3"
+what = "a database opened again is told what an earlier opening counted of the keys no copy holds"
+file = "crates/engram-crypto/src/keyring.rs"
+old = '''
+        let mut counted = self.newer.lock().unwrap_or_else(|e| e.into_inner());
+'''
+new = '''
+        static OF_ALL: Mutex<Option<(u64, [u8; 32], u64)>> = Mutex::new(None);
+        drop(self.newer.lock());
+        let mut counted = OF_ALL.lock().unwrap_or_else(|e| e.into_inner());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_copy_of_the_keys_is_known_to_be_out_of_date"
+fn = "the_count_is_of_the_keys_a_copy_lacks_whenever_they_were_asked_for"
+expect = "another ring's count was given"
+
+[[canary]]
+name = "d3-backup-keys-a-key-made-meanwhile-is-taken-for-proven"
+gate = "D3"
+what = "a key asked for before a copy was proven and made after is said to be in the copy"
+file = "crates/engram-server/src/at_rest.rs"
+old = '''
+        Some(Proof { keys: Some(names), .. }) => names.contains(id.to_string().as_str()),
+'''
+new = '''
+        Some(Proof { began_ms, keys: Some(names) }) => made_ms < *began_ms || names.contains(id.to_string().as_str()),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_copy_of_the_keys_is_known_to_be_out_of_date"
+fn = "the_count_is_of_the_keys_a_copy_lacks_whenever_they_were_asked_for"
+expect = "a key made as the copy was proven is taken to be in it"
+
+[[canary]]
+name = "d3-backup-keys-an-accepted-backup-is-opened-under-keys-it-has-none-of"
+gate = "D3"
+what = "a backup in the clear cannot be restored once keys are given"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    let at_rest = at_rest.filter(|_| said.sealed);
+'''
+new = '''
+    let at_rest = at_rest.filter(|_| said.sealed || said.mac.is_none());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_is_held_against_its_keys_and_says_what_it_could_not_ask"
+fn = "a_backup_in_the_clear_is_restored_in_the_clear_with_keys_given_or_none"
+expect = "keys given: a backup in the clear is not restored"
+
+[[canary]]
+name = "d3-backup-keys-a-key-that-cannot-be-had-is-not-told-of"
+gate = "D3"
+what = "a backup whose key could not be had is said to open under the keys given"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+            not_had.extend(opened);
+'''
+new = '''
+            drop(opened);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_is_held_against_its_keys_and_says_what_it_could_not_ask"
+fn = "a_key_that_cannot_be_had_is_counted_and_not_taken_for_asked"
+expect = "a key that could not be had goes unsaid"
+
+[[canary]]
+name = "d3-backup-keys-a-lock-on-a-file-taken-away-holds-a-place"
+gate = "D3"
+what = "two restores write one stage, the lock of one on a file that has gone"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+            if Self::is_at(&file, &at) {
+'''
+new = '''
+            if Self::is_at(&file, &at) || at.is_absolute() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "paged_backup::tests::a_lock_on_a_file_that_was_taken_away_holds_no_place"
+expect = "two restores hold one place"
+
+[[canary]]
+name = "d3-backup-keys-a-restore-is-silent-of-a-key-it-could-not-ask-for"
+gate = "D3"
+what = "a restore that could not have a key says that the backup opens under the keys given"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+        Ok((m.segments.len(), entries, verified.authenticated, verified.keys_unasked))
+'''
+new = '''
+        Ok((m.segments.len(), entries, verified.authenticated, 0))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_is_held_against_its_keys_and_says_what_it_could_not_ask"
+fn = "a_key_that_cannot_be_had_is_counted_and_not_taken_for_asked"
+expect = "a restore says nothing of a key that could not be had"
+
+[[canary]]
+name = "d3-backup-keys-a-backup-is-silent-of-a-key-it-could-not-ask-for"
+gate = "D3"
+what = "a backup is taken and its answer keeps back what its own check could not ask"
+file = "crates/engram-server/src/backup.rs"
+old = '''
+    verify_backup_with(out, keys)
+'''
+new = '''
+    verify_backup_with(out, keys).map(|v| Verified { keys_unasked: 0, ..v })
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_sealed_backup_opens_with_the_keys_it_was_taken_under_and_no_others"
+fn = "a_backup_says_as_it_is_taken_how_many_keys_could_not_be_asked_for"
+expect = "a backup says something else of its keys than its check found"
+
+[[canary]]
+name = "d3-backup-keys-a-stamp-that-was-cut-is-a-proof"
+gate = "D3"
+what = "a record of a verification that lost some of its keys' names is taken for a whole one"
+file = "crates/engram-server/src/at_rest.rs"
+old = '''
+    if !ended || names.lines().count() != count.parse::<usize>().ok()? {
+'''
+new = '''
+    if !ended && names.lines().count() != count.parse::<usize>().ok()? {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_copy_of_the_keys_is_known_to_be_out_of_date"
+fn = "a_stamp_that_was_cut_is_no_proof_and_a_moment_alone_goes_by_the_time"
+expect = "a stamp that was cut is taken for a proof"
+
+[[canary]]
+name = "d3-backup-keys-a-stamp-is-written-over-in-its-place"
+gate = "D3"
+what = "the last record of a verification is gone before the next is whole"
+file = "crates/engram-server/src/at_rest.rs"
+old = '''
+    let beside = stamp.with_extension("backup-verified.new");
+'''
+new = '''
+    let beside = stamp.clone();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_copy_of_the_keys_is_known_to_be_out_of_date"
+fn = "a_stamp_is_put_in_the_place_of_the_last_and_never_written_over_it"
+expect = "the last stamp was written over in its place"

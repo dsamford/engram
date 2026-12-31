@@ -118,9 +118,9 @@ fn an_in_process_export_is_held_to_its_principals_keys_and_grants() -> Result<()
     // Alice's: sealed by default, in the clear when asked.
     alice.run("CALL engram.export.file('P', 'payroll.sealed') YIELD rows RETURN rows", ())?;
     alice.run("CALL engram.export.file('P', 'payroll.jsonl', {cleartext: true}) YIELD rows RETURN rows", ())?;
-    let sealed = std::fs::read(exports.join("payroll.sealed")).expect("the sealed export");
+    let sealed = std::fs::read(exports.join("1/1/payroll.sealed")).expect("the sealed export");
     assert!(!sealed.windows(SALARY.len()).any(|w| w == SALARY.as_bytes()), "a sealed export holds the salary in the clear");
-    let clear = std::fs::read_to_string(exports.join("payroll.jsonl")).expect("the cleartext export");
+    let clear = std::fs::read_to_string(exports.join("1/1/payroll.jsonl")).expect("the cleartext export");
     assert!(clear.contains(SALARY), "{clear}");
     // Erin may write a file and holds no DECRYPT: a cleartext one that names
     // the salary is refused by the engine, by name, and nothing is written.
@@ -133,7 +133,7 @@ fn an_in_process_export_is_held_to_its_principals_keys_and_grants() -> Result<()
         .expect_err("a cleartext export of a column the session cannot decrypt");
     assert_eq!(e.code(), ErrorCode::Forbidden, "{e}");
     assert!(e.message().contains("DECRYPT") && e.message().contains("`salary`"), "{e}");
-    assert!(!exports.join("x.jsonl").exists(), "a refused export left a file");
+    assert!(!exports.join("1/1/x.jsonl").exists(), "a refused export left a file");
     drop((tad, alice, dan, erin));
     db.close()?;
 
@@ -251,7 +251,7 @@ fn an_in_process_relationship_export_and_a_scoped_export_are_held_as_over_bolt()
     assert_eq!(e.code(), ErrorCode::Forbidden, "{e}");
     assert!(e.message().contains("EXPORT"), "{e}");
     alice.run("CALL engram.export.file('PAID', 'paid.jsonl', {relationships: true, cleartext: true}) YIELD rows RETURN rows", ())?;
-    let clear = std::fs::read_to_string(exports.join("paid.jsonl")).expect("the cleartext export");
+    let clear = std::fs::read_to_string(exports.join("1/1/paid.jsonl")).expect("the cleartext export");
     assert!(clear.contains(SALARY) && clear.contains("\"type\":\"PAID\""), "{clear}");
     // Held to its scope: the relationship to the hidden node is left out, and
     // the hidden label is refused by name.

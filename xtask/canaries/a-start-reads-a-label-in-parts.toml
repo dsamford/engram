@@ -1,0 +1,43 @@
+# A label's reading for its range indexes is cut in parts that run beside each
+# other, under the gate of the start that reads a label once.
+#
+# The changes build without a warning, as CI builds.
+
+[[canary]]
+name = "d3-warm-a-part-of-a-label-is-lost"
+gate = "D3"
+what = "a label read in parts keeps all of them but the last"
+file = "crates/engram-graph/src/warm_ranges.rs"
+old = '''
+        for runs in read {
+'''
+new = '''
+        for runs in read.into_iter().take(parts.len() - 1) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "warm_ranges_tests::a_label_read_in_parts_gives_the_indexes_of_one_reading"
+expect = "is another index than the one built alone"
+
+[[canary]]
+name = "d3-warm-a-stop-of-one-part-is-not-the-labels"
+gate = "D3"
+what = "a stop one part of a label's reading heard ends that part alone, and the others read on to the label's end"
+file = "crates/engram-graph/src/warm_ranges.rs"
+old = '''
+            let hears = || ended.get().copied().or_else(look);
+            if ended.get().is_some() {
+                return;
+            }
+'''
+new = '''
+            let hears = || look();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "warm_ranges_tests::a_stop_ends_every_part_of_a_labels_reading"
+expect = "parts were begun after the stop"

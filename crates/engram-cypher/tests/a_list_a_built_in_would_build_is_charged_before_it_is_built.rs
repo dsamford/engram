@@ -74,12 +74,23 @@ fn a_json_document_is_charged_every_array_value_at_every_depth() {
     held_at("size(apoc.convert.fromJsonList($j))", &[("j", s(&nested))], 201);
 }
 
+/// At a list of separators the pieces are what is charged, as at one.
+#[test]
+fn a_split_at_several_separators_is_charged_its_pieces() {
+    let at = |of: &[&str]| Value::List(of.iter().map(|t| s(t)).collect::<Vec<_>>().into());
+    held_at("size(split($t, $at))", &[("t", s("a,b;c,d")), ("at", at(&[",", ";"]))], 4);
+    // Into characters, with two of the five taken out.
+    held_at("size(split($t, $at))", &[("t", s("a-b-c")), ("at", at(&["-", ""]))], 3);
+    held_at("size(split($t, $at))", &[("t", s(&",;".repeat(2_000))), ("at", at(&[";", ","]))], 4_001);
+}
+
 /// A malformed call is refused for what is wrong with it, and never judged for a size it would not build.
 #[test]
 fn a_malformed_call_is_refused_for_what_is_wrong_with_it() {
     let _allowance = ListAllowance::install(Some(1));
     for (src, wrong) in [
-        ("split(1, ',')", "takes two strings"),
+        ("split(1, ',')", "takes a string and what to split it at"),
+        ("split('a', [1])", "separators must be strings"),
         ("replace('a', 1, 'b')", "takes three strings"),
         ("range(1, 1000000, 0)", "step must not be zero"),
         ("apoc.convert.fromJsonList(1)", "takes a string"),

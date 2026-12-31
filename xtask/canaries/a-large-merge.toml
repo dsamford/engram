@@ -1,0 +1,123 @@
+# A MERGE makes no second node of a key another made meanwhile, however large
+# it is or what is committed beside it (ledger L-2770), under one gate of
+# GraphSeam's.
+
+[[canary]]
+name = "d3-l2770-a-predicate-past-the-cap-is-let-go"
+gate = "D3"
+what = "a transaction's predicates past the ten thousand it holds one by one are let go of, so a large MERGE makes a second node of a key another transaction made meanwhile (ledger L-2770)"
+file = "crates/engram-graph/src/precision.rs"
+old = '''
+        Arc::make_mut(&mut past.groups[i].prints).insert(print);
+'''
+new = '''
+        let _ = (Arc::make_mut(&mut past.groups[i].prints), print);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_large_merge_does_not_double_a_key_another_made"
+fn = "a_load_past_the_cap_is_refused_for_a_key_another_made_meanwhile"
+expect = "a load past its cap committed beside keys it had not found"
+
+[[canary]]
+name = "d3-l2770-a-label-is-held-whole-in-place-of-its-keys"
+gate = "D3"
+what = "past the cap a MERGE holds its label whole rather than its keys, so a load is refused by every other writer of the label and may never commit (ledger L-2770)"
+file = "crates/engram-graph/src/precision.rs"
+old = '''
+        if past.held + takes > room {
+'''
+new = '''
+        if past.held + takes > room.min(0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_large_merge_does_not_double_a_key_another_made"
+fn = "a_load_past_the_cap_is_not_refused_for_a_key_it_did_not_ask_for"
+expect = "refused for keys it did not ask for"
+
+[[canary]]
+name = "d3-l2770-a-key-past-the-cap-is-held-under-another-rows-label"
+gate = "D3"
+what = "past the cap a key is held under the labels of the first row that asked for its properties, not its own row's, so a statement that asks under many labels guards the first alone (ledger L-2770)"
+file = "crates/engram-graph/src/precision.rs"
+old = '''
+        let found = past.at.get(&key).copied();
+'''
+new = '''
+        let found = past.at.get(&key).copied().or_else(|| past.groups.iter().position(|g| g.props == key.2));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_large_merge_does_not_double_a_key_another_made"
+fn = "a_key_past_the_cap_is_held_under_the_label_its_row_asked_for"
+expect = "beside 110 labels' keys"
+
+[[canary]]
+name = "d3-l2770-two-equal-dates-print-differently"
+gate = "D3"
+what = "two equal dates have different prints, so a date asked for by a transaction is not found among those another made meanwhile, and a MERGE by a date makes a second node of it (ledger L-2770)"
+file = "crates/engram-graph/src/precision.rs"
+old = '''
+        Value::Date(days) => (4u8, *days).hash(h),
+'''
+new = '''
+        Value::Date(days) => (4u8, *days, std::ptr::from_ref(v) as usize).hash(h),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "precision::tests::temporals_and_lists_share_a_print_exactly_where_they_are_equal"
+expect = "the print and `eq3` disagree"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_large_merge_does_not_double_a_key_another_made"
+fn = "a_load_past_the_cap_is_held_by_its_dates_and_not_its_label"
+expect = "committed beside its own values"
+
+[[canary]]
+name = "d3-l2770-a-large-delta-is-not-tested"
+gate = "D3"
+what = "a commit beside more node records than the latch may test goes on without testing them, so a MERGE beside a large load makes second nodes of its keys (ledger L-2770)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                    if guard.conflicts_changed(&store, key, is_put, moves.changed_after(held_from)) {
+'''
+new = '''
+                    if guard.conflicts_changed(&store, key, is_put, moves.changed_after(held_from)) && hold == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_delta_over_the_bound_is_tested_before_the_latch"
+fn = "a_delta_over_the_bound_is_tested"
+expect = "went untested"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_large_merge_does_not_double_a_key_another_made"
+fn = "a_small_merge_is_refused_for_a_key_a_large_load_made_meanwhile"
+expect = "a MERGE committed beside a load that had made its keys"
+
+[[canary]]
+name = "d3-l2770-a-commit-beside-the-rounds-is-not-seen"
+gate = "D3"
+what = "a round before the latch counts as tested what was committed while it ran, so a row committed between its last look and the latch is seen by neither (ledger L-2770)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            tested_to = up_to;
+'''
+new = '''
+            tested_to = store.now_ts().max(up_to);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_delta_over_the_bound_is_tested_before_the_latch"
+fn = "what_is_committed_between_a_round_and_the_latch_is_tested"
+expect = "after the round's last look went unseen"

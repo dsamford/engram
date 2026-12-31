@@ -103,7 +103,7 @@ Do not make a gate pass by weakening it. [The gates](../development/gates.md) sa
 
 | do not assume | because |
 |---|---|
-| Neo4j features exist | The language and protocol are shared, the rest is not. There is no `LOAD CSV`, `point()`, quantified path pattern, `CREATE USER`, `CREATE DATABASE` or `SHOW PROCEDURES`, and only five `apoc.*` functions |
+| Neo4j features exist | The language and protocol are shared, the rest is not. There is no `CREATE USER`, there are no database aliases, and of APOC only [45 functions and five procedures](../using/cypher-support-functions.md#apoc). Ask the server: `SHOW FUNCTIONS`, `SHOW PROCEDURES` |
 | Neo4j's procedure names | Algorithms are `engram.algo.*`, not `gds.*` |
 | `neo4j://` works | Use `bolt://`, or `bolt+s://` with TLS |
 | A new server accepts logins | It refuses every one until the configuration names an account |

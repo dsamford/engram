@@ -1,0 +1,37 @@
+# `normalize()` and `IS NORMALIZED`. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-normal-form-is-made-before-it-is-charged"
+gate = "D3"
+what = "a text is charged for what it is before it is brought into a normal form, and not for what it may become"
+file = "crates/engram-cypher/src/unicode.rs"
+old = '''
+        Form::Nfkc | Form::Nfkd => len.saturating_mul(11 + 16),
+'''
+new = '''
+        Form::Nfkc | Form::Nfkd => len,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_text_is_brought_into_a_normal_form"
+fn = "it_is_charged_for_the_most_it_may_become"
+expect = "answered"
+
+[[canary]]
+name = "d3-a-run-of-marks-hears-no-stop"
+gate = "D3"
+what = "a statement told to stop goes on to the end of a run of marks"
+file = "crates/engram-cypher/src/unicode.rs"
+old = '''
+            self.stopped.set(true);
+'''
+new = '''
+            self.stopped.set(false);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "unicode::tests::a_stop_ends_a_run_of_marks"
+expect = "Cancelled"

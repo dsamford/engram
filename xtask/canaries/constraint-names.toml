@@ -1,0 +1,94 @@
+# The names of constraints and indexes declared without one, and what a made-up name that
+# another rule holds is answered as. A gate of GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-unnamed-constraint-is-named-without-its-scope"
+gate = "D3"
+what = "an unnamed constraint over relationships is given the name of the one over nodes of the same word and property, so the second of the two is not made"
+file = "crates/engram-graph/src/rule_names.rs"
+old = '''
+    let over = if on_relationships { "rel" } else { "node" };
+'''
+new = '''
+    let over = if on_relationships { "node" } else { "node" };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_unnamed_rule_stands_beside_every_other_rule"
+fn = "rules_that_differ_in_one_thing_stand_together"
+expect = "FOR ()-[r:Link]-() REQUIRE r.since IS NOT NULL`"
+
+[[canary]]
+name = "d3-an-unnamed-rules-name-does-not-tell-its-properties-apart"
+gate = "D3"
+what = "an unnamed constraint over (a, b) and one over a_b are given one name, so the second of the two is not made"
+file = "crates/engram-graph/src/rule_names.rs"
+old = '''
+    if parts.iter().any(|p| p.contains('_')) {
+'''
+new = '''
+    if parts.iter().any(|p| p.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_unnamed_rule_stands_beside_every_other_rule"
+fn = "rules_that_differ_in_one_thing_stand_together"
+expect = "REQUIRE n.a_b IS UNIQUE`"
+
+[[canary]]
+name = "d3-a-made-up-name-another-rule-holds-is-taken-for-the-rule"
+gate = "D3"
+what = "an unnamed constraint or index IF NOT EXISTS whose made-up name another rule holds is answered as one that exists, and nothing is declared"
+file = "crates/engram-graph/src/rule_names.rs"
+old = '''
+        NewRule::Constraint(c) => name == of_constraint(c.kind, c.on_relationships, &c.label, &c.props),
+'''
+new = '''
+        NewRule::Constraint(c) => name.is_empty() && name == of_constraint(c.kind, c.on_relationships, &c.label, &c.props),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_unnamed_rule_stands_beside_every_other_rule"
+fn = "a_made_up_name_another_rule_holds_is_refused"
+expect = "FOR (p:P) REQUIRE p.k IS UNIQUE` where another rule holds its name"
+
+[[canary]]
+name = "d3-a-made-up-name-is-refused-though-an-equivalent-rule-stands"
+gate = "D3"
+what = "an unnamed rule IF NOT EXISTS whose made-up name another rule holds is refused though an equivalent rule stands under a name of its own"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            if refused && if_not_exists && crate::rule_names::is_made_up(name, rule) {
+'''
+new = '''
+            if refused && !if_not_exists && crate::rule_names::is_made_up(name, rule) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_unnamed_rule_stands_beside_every_other_rule"
+fn = "an_equivalent_rule_is_found_whatever_its_name"
+expect = "where an equivalent rule stands"
+
+[[canary]]
+name = "d3-a-made-up-name-taken-since-the-decision-is-taken-for-the-rule"
+gate = "D3"
+what = "an unnamed constraint IF NOT EXISTS whose made-up name another constraint took between its decision and its row is answered as one that exists, and nothing is declared"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+                    if if_not_exists && self.standing_name_is_nothing(name, &def)? {
+'''
+new = '''
+                    if if_not_exists && (self.standing_name_is_nothing(name, &def)? || !name.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rule_names::tests::a_made_up_name_taken_since_the_decision_is_nothing_only_to_its_own_rule"
+expect = "a made-up name another constraint took was answered as declared"

@@ -46,7 +46,8 @@
 //!   column once at most, and for the warm's within that wait's limit, and has a new
 //!   number as it comes back. A gather that reads waits for nothing, so no two
 //!   wait for each other;
-//! - **no more than half the server's workers wait** ([`crate::waits`]), for this
+//! - **no more than half the server's workers wait** ([`crate::waits`]), the
+//!   standby workers among them but while memory is short, for this
 //!   or for anything else, over every graph. A waiter
 //!   sleeps on its worker, and with every worker asleep a one-row seek is answered
 //!   by nobody. One past that gathers for itself: what it gathers is on its
@@ -131,6 +132,12 @@ const LOOKS_EVERY_MS: u64 = 250;
 /// milliseconds: a stated bound, well inside what a client waits.
 const WARM_WAIT_MS: u64 = 3_000;
 
+/// The walks that asked for a label's cold columns that are remembered, the latest.
+const WANTED: usize = 1_024;
+
+/// How long a label counts as wanted once a walk asked for cold columns of it.
+const WANTED_FOR_MS: u64 = 60_000;
+
 /// The columns a gather lately ended without keeping that are remembered.
 const UNKEPT: usize = 256;
 
@@ -161,6 +168,12 @@ pub(crate) struct WarmWait {
     asked: Option<u64>,
     /// It has left the line for a statement's gather of its column, as it does once.
     left_the_line: bool,
+    /// The gather whose end it was last counted as waiting for. Its asking ends
+    /// as ANY gather of the process ends, to look at the cache again, and it
+    /// asks anew: still waiting for the same one, it is the same wait.
+    counted_for: Option<u64>,
+    /// Its label was noted as wanted, once for a walk.
+    noted: bool,
 }
 
 impl WarmWait {
@@ -188,6 +201,37 @@ fn now_ms(graph: u64) -> Option<u64> {
 #[cfg(test)]
 static TEST_TIMES: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
 
+/// How often a waiter of each graph was sent to look at the cache again.
+#[cfg(test)]
+static TEST_LOOKS: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+thread_local! {
+    /// What runs once between a walk's look, which found a column cold, and its
+    /// asking for a turn.
+    static ONCE_LOOKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Have `then` run once on this thread, after its next walk has found a column
+/// cold and before it asks for its turn.
+#[cfg(test)]
+pub(crate) fn once_looked_for_test(then: impl FnOnce() + 'static) {
+    ONCE_LOOKED.with(|o| *o.borrow_mut() = Some(Box::new(then)));
+}
+
+/// A walk has found a column cold ([`once_looked_for_test`]).
+#[cfg(test)]
+pub(crate) fn looked_for_test() {
+    if let Some(then) = ONCE_LOOKED.with(|o| o.borrow_mut().take()) {
+        then();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn looks_for_test(graph: u64) -> u64 {
+    TEST_LOOKS.lock().unwrap_or_else(|e| e.into_inner()).get(&graph).copied().unwrap_or(0)
+}
+
 /// Have the waits of `graph`'s statements for the warm read the time `ms`.
 #[cfg(test)]
 pub(crate) fn set_time_for_test(graph: u64, ms: u64) {
@@ -207,6 +251,8 @@ struct Gate {
     unkept: VecDeque<(u64, ColumnKey)>,
     /// The graph of each statement that waits.
     waiting: Vec<u64>,
+    /// When a walk asked for cold columns, of which graph and label, oldest first.
+    wanted: VecDeque<(u64, u64, u32)>,
 }
 
 static GATE: Mutex<Gate> = Mutex::new(Gate {
@@ -217,6 +263,7 @@ static GATE: Mutex<Gate> = Mutex::new(Gate {
     running: Vec::new(),
     unkept: VecDeque::new(),
     waiting: Vec::new(),
+    wanted: VecDeque::new(),
 });
 /// A gather ended, or one that reads asks its waiters to look at their stops.
 static MOVED: Condvar = Condvar::new();
@@ -255,9 +302,28 @@ pub(crate) struct Reads {
     turn: u64,
     /// The flag its server sets as it stops, where it has one.
     server_stops: Option<Arc<AtomicBool>>,
+    /// The bytes from which what it has read is told its meter as it ends, though they are
+    /// under the next step (`GATHER_TOLD_FROM`).
+    pub(crate) told_from: u64,
 }
 
 impl Reads {
+    /// How one of a split gather's runs reads, where each worker's share is `runs` of them:
+    /// what they leave untold together is no more than one run a worker's was.
+    pub(crate) fn of_one_run_in(&self, runs: usize) -> Reads {
+        Reads { told_from: self.told_from / runs.max(1) as u64, ..self.clone() }
+    }
+
+    /// Whether the next run of a split gather is not to be begun: its statement was stopped,
+    /// and it is not one that reads on. A run's charge hears a stop at each mebibyte, which a
+    /// run may not reach; so where there is a meter, or it looks for its stop, it is asked
+    /// here between them.
+    pub(crate) fn ends_between_runs(&self) -> bool {
+        crate::cancel::cancel_requested()
+            && (self.hears_its_stop || crate::stmt_memory::current().is_some())
+            && !self.reads_on()
+    }
+
     /// How a gather begun on this thread reads. `in_turns`: its graph's gathers take
     /// turns; `warming`: it is the warm's.
     ///
@@ -275,6 +341,7 @@ impl Reads {
             hears_its_stop: in_turns,
             turn: HOLDS.with(Cell::get),
             server_stops: SERVER_STOPS.with(|s| s.borrow().clone()),
+            told_from: crate::GATHER_TOLD_FROM,
         }
     }
 
@@ -472,6 +539,17 @@ pub(crate) fn beside_the_warm() -> bool {
     turn != 0 && gate().running.iter().any(|r| r.turn == turn && r.beside_the_warm)
 }
 
+/// How many walks asked for cold columns of each of `labels` of `graph` within the
+/// last [`WANTED_FOR_MS`]: what the warm reads first. A label nobody asks for any
+/// more, its columns kept, falls back by itself.
+pub(crate) fn wanted(graph: u64, labels: &[Option<u32>]) -> Vec<u64> {
+    let now = now_ms(graph).unwrap_or(0);
+    let g = gate();
+    let lately = |at: u64| now.saturating_sub(at) <= WANTED_FOR_MS;
+    let of = |label: u32| g.wanted.iter().filter(|(at, of, l)| *of == graph && *l == label && lately(*at)).count();
+    labels.iter().map(|label| label.map_or(0, |label| of(label) as u64)).collect()
+}
+
 /// What the gathers in flight may hold together, under the memory ceiling as it
 /// stands; no bound where there is no ceiling.
 fn bound() -> u64 {
@@ -543,6 +621,13 @@ fn ask_within(
     // Before the gate's lock, so that it leaves the line after that is let go of.
     let mut stands = InLine(None);
     let mut g = gate();
+    if let Some((label, ..)) = keys.first().filter(|_| !warm.noted) {
+        warm.noted = true;
+        if g.wanted.len() >= WANTED {
+            g.wanted.pop_front();
+        }
+        g.wanted.push_back((now_ms(graph).unwrap_or(0), graph, *label));
+    }
     let ended = g.ended;
     // The turn waited for by its column, once there is one.
     let mut anothers: Option<u64> = None;
@@ -557,6 +642,8 @@ fn ask_within(
             // Looked at again as ANY gather ends: one past the waiters' bound may
             // have kept the column while the one waited for reads.
             if g.ended != ended {
+                #[cfg(test)]
+                TEST_LOOKS.lock().unwrap_or_else(|e| e.into_inner()).entry(graph).and_modify(|n| *n += 1).or_insert(1);
                 return Asked::Look {
                     its: !the_warms && !g.running.iter().any(|r| r.turn == turn),
                 };
@@ -607,7 +694,10 @@ fn ask_within(
                 }
             }
             if anothers.is_some() && !full {
-                counted!("graph.a whole-label gather waited for another's of its column");
+                if warm.counted_for != anothers {
+                    counted!("graph.a whole-label gather waited for another's of its column");
+                    warm.counted_for = anothers;
+                }
             } else {
                 if full {
                     counted!("graph.a whole-label gather waited for nothing: half the workers wait");

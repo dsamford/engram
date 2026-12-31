@@ -162,11 +162,17 @@ A healthy server has nearly everything in `won@1`.
 | `escalations` high | Contenders wait in a queue instead of racing | Nothing: this is the remedy working |
 | `engram_bolt_conflict_class_total{class="0"}` high | Relationship writes to one busy node | Keep the guard exemption on |
 | Conflicts you cannot place | A statement reads widely and then writes. Reads are validated too | Narrow its `MATCH` |
-| `engram_label_wide_restrictions_past_the_cap_total` rising | A transaction reads by more than 10,000 values of one label | Split it |
+| `engram_label_wide_restrictions_past_the_cap_total` rising | A transaction reads by more values of one label than it can hold one by one or in compact form | Split it |
 
 `ENGRAM_CONFLICT_ESCALATION=0` and `--no-guard-exemption` exist for comparison only.
 
 ## "Writes are slower than they should be"
+
+**After a large load,** let the merge that follows it end before you let writers in: `paged-compacted` in the log says so. Beside it,
+writing was up to 43% slower [in our test](../measurements/three-engines-sf3-sf10.md#writing-beside-the-merge-after-a-load).
+
+**Under steady heavy writing** a large store may keep merging. The log on a disk of its own (`--wal-dir`) should help. We have not
+measured it.
 
 **Confirm.** Subtract `engram_audit_batches_total` from `engram_log_fsyncs_total`, because the first series counts the
 audit chain's syncs, and compare the rest with the write rate. About one sync a write, with many clients writing, means
@@ -205,8 +211,88 @@ Work down this list.
    `engram_store_span_rows_under_latches_total` shows it. The tail is sealed at the start and then every `--seal-after`
    versions. A lower value makes more segments and more compaction.
 5. **Are there many segments?** A point read looks through segments from the newest. `engram_store_segments` should stay
-   near `--compact-after` (default 8).
+   near `--compact-after` (default 8). A paged store with that many or more is merged in the background, also when it is only
+   read. After a large load, reads are faster once the log says `paged-compacted`.
 6. **Does it run in parallel?** See [Parallelism](#parallelism).
+
+## "An algorithm is refused for its size"
+
+An algorithm is priced before it starts, and refused if it would need more than a limit. The error gives the size
+needed, the limit, and the variable that moves it:
+
+| Limit | Default | Variable |
+|---|---|---|
+| Memory for one run | 2 GiB | `ENGRAM_ALGO_BYTE_CEILING`, in bytes |
+| Edges | 200,000,000 | `ENGRAM_ALGO_EDGE_CEILING` |
+| Nodes | 20,000,000 | `ENGRAM_ALGO_NODE_CEILING` |
+
+**How much a run needs.** Count each relationship once if the run follows one direction, and twice if it is
+undirected.
+
+| | Bytes |
+|---|---|
+| each edge | 8 |
+| each edge, with `relationshipWeightProperty` | 24 |
+| each node | 40, and 8 to 60 more by algorithm: closeness 16, communities and components 20 to 24, PageRank 32, betweenness 60 |
+
+What that comes to, reckoned and not measured, with 64 bytes a node:
+
+| Undirected relationships, 10 million nodes | Without weights | With weights |
+|---|---|---|
+| 20 million | 1.0 GB | 1.6 GB |
+| 50 million | 1.4 GB | 3.0 GB: refused at the default |
+| 100 million | 2.2 GB: refused at the default | 5.4 GB: refused at the default |
+| 200 million | 3.8 GB: refused, and by its edges too | 10.2 GB: refused, and by its edges too |
+
+Above 100 million undirected relationships, raise the limit of edges as well.
+
+**Change.**
+
+1. Run the algorithm once. If it is refused, the error names the size it needs. Take the largest of the runs you want,
+   and add a quarter for growth.
+2. Keep it to **a sixteenth of the server's memory**. Projections kept between runs take at most another
+   sixteenth, for all graphs together, and are let go when memory is short.
+3. Set the variable and restart. The start's log names each limit raised above its default.
+
+If a run needs more than that, narrow it with `nodeLabels` and `relationshipTypes`, or leave the weights out where
+they do not matter. Or give the server more memory.
+
+A run also counts as memory of its statement. On a busy server it can be [refused past its
+share](./tuning-memory.md#a-statement-is-refused-past-its-share) under the limit. Run large algorithms one at a time.
+
+## "Analytical queries read the same properties again"
+
+A query that filters or sums a property over a whole label keeps what it read as a [property
+column](../architecture/derived-structures-property-columns.md). `--prop-column-budget-mb` bounds them all together:
+by default a sixteenth of the memory, at most 1,024. The start's line `kept for speed at most:` gives your figure.
+
+**When to raise it.** Read these twice, some minutes of your usual load apart:
+
+| What rises | Meaning |
+|---|---|
+| `engram_property_columns_let_go_for_room_total`, beside `engram_property_columns_kept_total` | Columns push each other out. Raise the budget |
+| `engram_property_columns_not_kept_total{reason="over_budget"}` | One column is larger than the whole budget. Raise it |
+| Neither | The budget is enough. More changes nothing |
+
+**How much.** A column takes 80 bytes for each node that has the property, and the text of strings besides. A copy in
+the label's order, made where a query needs one, takes as much again for each node of the label. So for each property
+your queries read over a whole label, take 160 bytes a node:
+
+| Nodes of the label | One property | Ten properties |
+|---|---|---|
+| 1 million | 0.16 GB | 1.6 GB |
+| 10 million | 1.6 GB | 16 GB |
+
+Add up the labels and properties you read again and again, not all you have. Raise the budget to that figure, but at
+first to no more than **a sixteenth of the server's memory**: the same figure again is allowed for properties of
+relationships, so the two may take an eighth. Go further only if the sum in [Sizing the block
+cache](./tuning-memory.md#sizing-the-block-cache) still holds, and count twice the budget in it.
+
+**Confirm.** After a few minutes the first counter stands still, and `property columns` on the memory line stays below
+the budget.
+
+**Beside large writes.** One commit that changes tens of thousands of nodes of a label with many cached columns takes longer to
+publish, up to about a second in our measurement, and readers of those columns wait for it. Smaller batches avoid that.
 
 ## "Short queries wait behind long ones"
 

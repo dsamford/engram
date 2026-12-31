@@ -1,0 +1,112 @@
+# What a statement says of its database, `system`, and a database closed to
+# writes.
+
+[[canary]]
+name = "d3-databases-a-use-is-passed-over"
+gate = "D3"
+what = "a statement that says USE runs where its session stands, and says nothing"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+        if let Some(name) = used.head.as_ref() {
+'''
+new = '''
+        if let Some(name) = used.head.as_ref().filter(|_| false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "a_statement_runs_where_its_use_says"
+expect = "a statement did not run where its USE says"
+
+[[canary]]
+name = "d3-databases-a-use-inside-is-passed-over"
+gate = "D3"
+what = "a subquery that names another database is answered from the one its statement is on"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+        if used.inner.iter().all(|name| name.eq_ignore_ascii_case(self.in_use())) {
+'''
+new = '''
+        if used.inner.len() < 1_000 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "a_use_leaves_neither_its_transaction_nor_its_statement"
+expect = "it was answered"
+
+[[canary]]
+name = "d3-databases-system-answers-from-the-home"
+gate = "D3"
+what = "a statement sent to `system` runs on the home of its session"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+        if self.at.on_system {
+            self.fail(
+'''
+new = '''
+        if self.at.on_system && explained {
+            self.fail(
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "system_takes_administrative_statements_and_no_other"
+expect = "`system` answered from the home's graph"
+
+[[canary]]
+name = "d3-databases-a-closed-database-takes-a-write"
+gate = "D3"
+what = "ALTER DATABASE SET ACCESS READ ONLY is listed and holds no statement to it"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+        if !explained && super::writes_anything(parsed) && self.is_read_only() {
+'''
+new = '''
+        if explained && super::writes_anything(parsed) && self.is_read_only() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "what_is_closed_or_stopped_takes_nothing_more"
+expect = "a database closed to writes took one"
+
+[[canary]]
+name = "d3-databases-a-commit-does-not-ask-whether-it-may-write"
+gate = "D3"
+what = "a transaction open as its database is closed to writes commits what it wrote"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+        if !wrote || !self.is_read_only() {
+'''
+new = '''
+        if !wrote || self.at.name().is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "what_is_closed_or_stopped_takes_nothing_more"
+expect = "a transaction committed its writes to a database closed to them"
+
+[[canary]]
+name = "d3-databases-db-info-names-the-home"
+gate = "D3"
+what = "db.info() answers of every database that it is the home"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+        if graph.database_info().is_none() {
+'''
+new = '''
+        if graph.database_info().is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "a_database_says_what_it_is"
+expect = "db.info() names another database"

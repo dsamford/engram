@@ -1,0 +1,79 @@
+# A statement is refused whether or not the cache holds its columns (batch.rs,
+# vectorized.rs, raises_behind_a_false); and the reasons of a column not lined up
+# that a commit after a fold and copies lost to commits give (lib.rs).
+
+[[canary]]
+name = "d3-a-refusal-behind-a-false-is-lost-once-columns-are-held"
+gate = "D3"
+what = "WHERE n.k < 0 AND 1 is refused the first time, and answers no rows once the cache holds the column"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+    eval_with(&behind, &nobody, None).is_err()
+'''
+new = '''
+    eval_with(&behind, &nobody, None).is_err_and(|_| pred.conjuncts().is_empty())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_refusal_is_the_same_with_columns_cold_and_warm"
+fn = "a_refusal_doesnt_depend_on_what_the_cache_holds"
+expect = "asked again with its columns held"
+
+[[canary]]
+name = "d3-a-fold-over-held-columns-loses-a-refusal"
+gate = "D3"
+what = "a grouped aggregate over held columns answers a statement that is refused with its columns cold"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            if crate::vectorized::raises_behind_a_false(pred, scope) {
+                return Ok(false);
+            }
+'''
+new = '''
+            if crate::vectorized::raises_behind_a_false(pred, scope) && plan.items.is_empty() {
+                return Ok(false);
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_refusal_is_the_same_with_columns_cold_and_warm"
+fn = "a_refusal_doesnt_depend_on_what_the_cache_holds"
+expect = "groups, asked again with its columns held"
+
+[[canary]]
+name = "d3-a-note-pending-is-told-as-not-held"
+gate = "D3"
+what = "a column held, with a commit's note after its last fold, is told as one the cache doesn't hold"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                copies.set(copies.get().because(commit_ends::WhyNot::NotePending));
+'''
+new = '''
+                copies.set(copies.get().because(commit_ends::WhyNot::NotHeld));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "look_tests::a_column_not_lined_up_for_a_note_pending_says_so"
+expect = "a note pending was not told as one"
+
+[[canary]]
+name = "d3-copies-lost-to-commits-are-told-as-not-held"
+gate = "D3"
+what = "a column whose copies were lost to commits is told as one the cache doesn't hold"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                        copies.set(copies.get().because(commit_ends::WhyNot::Copies));
+'''
+new = '''
+                        copies.set(copies.get().because(commit_ends::WhyNot::NotHeld));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "look_tests::a_column_not_lined_up_for_copies_lost_to_commits_says_so"
+expect = "copies lost to commits were not told as such"

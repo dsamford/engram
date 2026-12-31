@@ -1,12 +1,13 @@
 # Operators and functions
 
 Every operator and every function the evaluator has. A name that is not here is
-refused with `unknown function`, `Neo.ClientError.Statement.SemanticError`.
+refused with `Neo.ClientError.Statement.SyntaxError`. `SHOW FUNCTIONS` lists them too.
 Function names ignore case.
 
 Unless a row says otherwise, **a function given null returns null**, and one
 given a value of the wrong type is refused with
-`Neo.ClientError.Statement.ArgumentError`.
+`Neo.ClientError.Statement.TypeError`. A value of the right type that will not do, such as `left('a', -1)`, is an
+`ArgumentError`.
 
 ## Operators
 
@@ -19,12 +20,15 @@ From loosest to tightest:
 | `AND` | |
 | `NOT` | |
 | `=` `<>` `<` `<=` `>` `>=` | comparison. `a < b <= c` means `a < b AND b <= c` |
-| `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~`, `IS NULL`, `IS NOT NULL`, `IS :: T`, `IS NOT :: T`, `:: T` | membership, text, null and type tests |
-| `+` `-` | |
+| `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~`, `IS NULL`, `IS NOT NULL`, `IS :: T`, `IS TYPED T`, `IS NOT :: T`, `:: T` | membership, text, null and type tests |
+| `+` `-` `\|\|` | |
 | `*` `/` `%` | |
 | `^` | power. Always gives a Float. Groups from the left |
 | unary `-` `+` | |
 | `x.key`, `x[i]`, `x[a..b]`, `x:Label`, `x {…}` | access, label test, map projection |
+
+**In a map projection, write a node or relationship as `b: b`:** `a {.name, b: b}`. With the bare name, `a {.name, b}`, the statement
+can be refused, or the node can come back without its properties. A bare name that holds a plain value works.
 
 Details that matter:
 
@@ -41,7 +45,9 @@ Details that matter:
   `'foo' =~ '.*oo'` is true. Backreferences and lookaround are refused by name.
   See [Regular expressions](../reference/regex.md).
 - `[1, 2, 3][-1]` counts from the end. An index past the end gives null.
-- `!=` and `||` do not exist. Write `<>` and `+`.
+- `||` joins two strings or two lists, and converts nothing: `'a' || 1` is refused,
+  where `'a' + 1` is `'a1'`. Null on either side gives null.
+- `!=` does not exist. Write `<>`.
 
 ## CASE
 
@@ -52,8 +58,24 @@ RETURN p.name AS name, era, CASE p.name WHEN 'Ada' THEN 1 ELSE 0 END AS isAda
 ORDER BY name
 ```
 
-`CASE x WHEN > 3` and other comparisons after `WHEN` are not supported. Use the
-first form.
+After `CASE x`, a `WHEN` takes a value, a comparison, or several of them between
+commas. An arm is chosen when one of its tests is true:
+
+```cypher
+UNWIND [-1, 0, 7, null] AS x
+RETURN x, CASE x WHEN IS NULL THEN 'none' WHEN 0, < 0 THEN 'low' ELSE 'high' END AS level
+```
+
+```text
+x      level
+-1     low
+0      low
+7      high
+null   none
+```
+
+The tests are `=`, `<>`, `<`, `<=`, `>`, `>=`, `STARTS WITH`, `ENDS WITH`, `=~`,
+`IS NULL`, `IS TYPED T`, and the last two with `NOT`.
 
 ## Lists and predicates over lists
 
@@ -71,8 +93,6 @@ first form.
 | `reverse(list)` | the list backwards |
 | `range(start, end[, step])` | integers from `start` to `end`, both included. A step of 0 is refused, and so is a null |
 | `isEmpty(list)` | true if empty. Also takes a string or a map |
-| `apoc.coll.toSet(list)` | duplicates removed, first ones kept in order |
-| `apoc.coll.min(list)` | the least element, nulls skipped |
 
 ```cypher
 RETURN [x IN range(1, 5) WHERE x % 2 = 0 | x * 10] AS lc,
@@ -92,8 +112,8 @@ lc          red
 |---|---|---|
 | `count(*)` | 0 | rows |
 | `count(x)` | 0 | rows where `x` is not null |
-| `sum(x)` | 0 | numbers. Integer overflow is refused |
-| `avg(x)` | null | numbers. Gives a Float |
+| `sum(x)` | 0 | numbers, or durations. Overflow of an integer or a duration is refused |
+| `avg(x)` | null | numbers, giving a Float, or durations |
 | `min(x)`, `max(x)` | null | any type. See [ordering](./cypher-support-types.md#order) |
 | `collect(x)` | `[]` | a list, without nulls |
 | `stDev(x)`, `stDevP(x)` | 0.0 | sample and population. 0.0 for fewer than two values |
@@ -101,7 +121,19 @@ lc          red
 | `percentileDisc(x, p)` | null | a value from the data |
 
 All skip nulls. All take `DISTINCT`: `count(DISTINCT p.city)`. `sum` and `avg`
-refuse durations.
+refuse numbers and durations mixed.
+
+```cypher
+UNWIND [duration('P1M'), duration('P40D'), duration('PT25H')] AS d RETURN sum(d) AS total
+```
+
+```text
+total
+P1M40DT25H
+```
+
+These names mean the same: `collect_list` for `collect`, `percentile_cont` and
+`percentile_disc`, `stdev_samp` for `stDev` and `stdev_pop` for `stDevP`.
 
 ## Numbers
 
@@ -109,26 +141,47 @@ refuse durations.
 |---|---|
 | `abs(x)` | the magnitude, in the same type |
 | `sign(x)` | -1, 0 or 1 |
-| `ceil(x)`, `floor(x)`, `round(x)` | a Float. `round` takes one argument, and sends halves away from zero: `round(-1.5)` is `-2.0` |
-| `sqrt(x)`, `exp(x)`, `log(x)`, `log10(x)` | a Float. `log` is the natural logarithm |
+| `ceil(x)`, `floor(x)` | a Float. `ceiling` is another name for `ceil` |
+| `round(x[, places[, mode]])` | a Float. [Rounding](#rounding) says where a number half way goes |
+| `sqrt(x)`, `exp(x)`, `log(x)`, `log10(x)` | a Float. `log` is the natural logarithm, and `ln` is another name for it |
 | `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2(y, x)` | a Float, in radians |
+| `sinh(x)`, `cosh(x)`, `tanh(x)`, `coth(x)` | a Float, the hyperbolic functions |
 | `degrees(x)`, `radians(x)`, `haversin(x)` | a Float |
+| `isNaN(x)` | true if the number is NaN |
 | `pi()`, `e()` | constants |
-| `rand()` | a pseudo-random Float from 0 up to 1. Its sequence repeats after a restart, so never use it for secrets. In a condition it can [give a wrong answer](../known-limits.md#sampling-with-rand) |
+| `rand()` | a pseudo-random Float from 0 up to 1. Its sequence repeats after a restart, so never use it for secrets. It is drawn anew for each row that asks, so `WHERE rand() < 0.5` keeps about half |
+
+### Rounding
+
+| call | a number half way between two goes | example |
+|---|---|---|
+| `round(x)`, `round(x, 0)` | up | `round(-1.5)` is `-1.0` |
+| `round(x, places)` | away from zero | `round(-1.55, 1)` is `-1.6` |
+| `round(x, places, mode)` | as the mode says | `round(1.25, 1, 'HALF_EVEN')` is `1.2` |
+
+The modes are `UP`, `DOWN`, `CEILING`, `FLOOR`, `HALF_UP`, `HALF_DOWN` and
+`HALF_EVEN`. `UP` and `DOWN` mean away from zero and toward it. Rounding goes by the
+decimal digits you see, so `1.55` counts as half way at one place. A negative
+number of places is refused.
 
 ## Strings
 
-Positions and lengths count characters, not bytes.
+Positions and lengths count Unicode code points, not bytes. An emoji made of several code points, such as a flag, counts as
+several.
 
 | function | gives |
 |---|---|
-| `toUpper(s)`, `toLower(s)` | changed case |
+| `toUpper(s)`, `toLower(s)` | changed case. Also `upper` and `lower` |
 | `trim(s)`, `lTrim(s)`, `rTrim(s)` | without white space at both ends, the start, the end |
+| `bTrim(s[, chars])`, `lTrim(s, chars)`, `rTrim(s, chars)` | without any of the characters in `chars`: `bTrim('xxyhixy', 'xy')` is `'hi'` |
+| `trim(BOTH 'x' FROM s)` | without that one character. `LEADING` and `TRAILING` trim one end |
 | `left(s, n)`, `right(s, n)` | the first or last `n` characters |
 | `substring(s, start[, length])` | from `start`, counted from 0 |
 | `replace(s, from, to)` | every occurrence replaced |
-| `split(s, separator)` | a list. An empty separator splits every character and adds an empty string at each end |
+| `split(s, separator)` | a list. The separator is a string or a list of strings. An empty one splits every character: `split('abc', '')` is `['a', 'b', 'c']` |
 | `reverse(s)`, `size(s)`, `isEmpty(s)` | backwards, the length, whether it is empty |
+| `char_length(s)`, `character_length(s)` | the length of a string. They refuse a list |
+| `normalize(s[, form])` | the text in a Unicode normal form: `NFC` (the default), `NFD`, `NFKC` or `NFKD`. By Unicode 17.0. `s IS NORMALIZED` and `s IS NFD NORMALIZED` test it |
 
 `size` takes a string or a list. It refuses a map.
 
@@ -138,17 +191,16 @@ Positions and lengths count characters, not bytes.
 |---|---|
 | `toInteger(x)` | from a number, string or boolean. A Float is cut toward zero. `'2.9'` gives `2`. Text that is no number gives null |
 | `toFloat(x)` | from a number or a string. Text that is no number gives null |
-| `toBoolean(x)` | from a boolean, or the text `true` or `false`. Other text gives null |
+| `toBoolean(x)` | from a boolean, the text `true` or `false`, or an integer: 0 is false and any other true. Other text gives null |
 | `toString(x)` | from a scalar, a temporal value, a vector, a matrix or a sparse vector |
 | `toIntegerOrNull(x)`, `toFloatOrNull(x)`, `toBooleanOrNull(x)`, `toStringOrNull(x)` | null for a value that cannot be converted. `toIntegerOrNull` is stricter than `toInteger`: it gives null for `'2.9'` and for a boolean |
 | `toIntegerList(x)`, `toFloatList(x)` | from a list or a vector. An element that does not convert becomes null |
+| `toStringList(x)`, `toBooleanList(x)` | the same, from a list |
 | `valueType(x)` | the type's name, such as `INTEGER NOT NULL` |
 | `coalesce(a, b, …)` | the first that is not null |
 | `nullIf(a, b)` | null if `a = b`, and `a` otherwise. `nullIf(1, 1.0)` is null |
-| `apoc.convert.toJson(x)` | JSON text. Null becomes `null` |
-| `apoc.convert.fromJsonMap(s)`, `apoc.convert.fromJsonList(s)` | a map or a list, from JSON text |
 
-`x IS :: INTEGER` tests a type. See
+`x IS :: INTEGER`, or `x IS TYPED INTEGER`, tests a type. See
 [Type predicates](./cypher-support-types.md#type-predicates).
 
 ## Nodes, relationships and paths
@@ -162,8 +214,8 @@ Positions and lengths count characters, not bytes.
 | `elementId(x)` | a string such as `n:12` or `r:7`, or the node's [imported identity](./imported-identity.md) |
 | `id(x)` | the integer id. Unique only within one namespace |
 | `startNode(r)`, `endNode(r)` | a node |
-| `nodes(p)`, `relationships(p)` | the parts of a path, in order |
-| `length(p)` | the number of relationships in a path |
+| `nodes(p)`, `relationships(p)` | the parts of a path, in order. They refuse a list |
+| `length(p)` | the number of relationships in a path. Also `path_length`. For the list `r` of `-[r*]->`, write `size(r)` |
 | `exists(n.prop)` | true if the property is set. `IS NOT NULL` says the same |
 
 ## Temporal
@@ -190,7 +242,7 @@ Units: `millennium`, `century`, `decade`, `year`, `weekYear`, `quarter`,
 
 | function | gives |
 |---|---|
-| `randomUUID()` | a new version 4 UUID, from the operating system's random source |
+| `randomUUID()` | a new version 4 UUID for each row that asks, from the operating system's random source |
 
 ## Vectors and retrieval
 
@@ -209,6 +261,48 @@ Units: `millennium`, `century`, `decade`, `year`, `weekYear`, `quarter`,
 | `engram.matrix(rows, dimension, codes)` | a `MATRIX` |
 | `engram.matrix.rows(m)`, `engram.matrix.dimension(m)`, `engram.matrix.toList(m)` | the shape, the rows as lists |
 | `engram.maxsim(q, d)`, `engram.maxsim.normalized(q, d)` | a late-interaction score |
+
+## APOC
+
+Engram has 45 of APOC's functions built in, with nothing to install:
+
+| group | functions |
+|---|---|
+| lists: `apoc.coll.` | `avg`, `contains`, `flatten`, `frequencies`, `indexOf`, `intersection`, `max`, `min`, `pairs`, `sort`, `subtract`, `sum`, `toSet`, `union`, `zip` |
+| maps: `apoc.map.` | `fromLists`, `fromPairs`, `groupBy`, `merge`, `mergeList`, `removeKey`, `removeKeys`, `setKey`, `submap`, `values` |
+| text: `apoc.text.` | `capitalize`, `clean`, `join`, `regexGroups`, `replace`, `split` |
+| numbers and dates | `apoc.number.format`, `apoc.date.format`, `apoc.date.parse`, `apoc.date.currentTimestamp` |
+| the graph | `apoc.node.degree`, `apoc.node.degree.in`, `apoc.node.degree.out`, `apoc.any.properties`, `apoc.label.exists` |
+| JSON | `apoc.convert.toJson`, `apoc.convert.fromJsonMap`, `apoc.convert.fromJsonList` |
+| other | `apoc.create.uuid`, `apoc.util.sha256` |
+
+```cypher
+RETURN apoc.coll.toSet([1, 2, 2]) AS set, apoc.text.join(['a', 'b'], '-') AS text
+```
+
+```text
+set       text
+[1, 2]    a-b
+```
+
+`SHOW FUNCTIONS YIELD name, signature WHERE name STARTS WITH 'apoc.'` gives the arguments of each. Five
+[procedures that write](../reference/procedures.md#apoc-procedures) are there too.
+
+Any other APOC name is refused, and for the common ones the message says what to use:
+`apoc.periodic.iterate` names `CALL { … } IN TRANSACTIONS`.
+
+Some answers differ from APOC's:
+
+- **Lists.** A set keeps the first of equal values, in the order they came. `apoc.coll.sort` refuses nulls and mixed types.
+- **Maps.** A node where a map belongs is refused. Use `properties(n)`.
+- **Dates.** `apoc.date.format` and `parse` take no week letters (`Y`, `w`, `W`, `F`), and refuse an unknown time zone.
+- **Numbers.** `apoc.number.format` knows fourteen languages (da, de, en, es, he, id, it, ja, ko, nl, pt, th, tr, zh), and no
+  exponent or currency sign.
+- **The graph.** `apoc.node.degree(null)` is 0, and `apoc.label.exists` of null is null. Write out the types that `degree`
+  counts.
+- **Encryption.** `apoc.any.properties(n, ['name'])` counts as computed from every encrypted property of `n`, so a comparison
+  with its result can be refused. `n {.name}` counts only the properties it lists.
+- `apoc.util.sha256` refuses nodes, points and vectors.
 
 ## Bits
 
@@ -271,6 +365,7 @@ more is refused before it builds anything.
 |---|---|
 | Every scalar function | [`crates/engram-cypher/src/eval.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-cypher/src/eval.rs): `call_function_unheld`, `is_known_function` |
 | Operators | the same file: `bin`, `comparison`, `temporal_bin` |
+| APOC | [`crates/engram-cypher/src/apoc.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-cypher/src/apoc.rs), and the catalogue `SHOW FUNCTIONS` lists: [`functions.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-cypher/src/functions.rs) |
 | Aggregates | [`crates/engram-graph/src/interp.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-graph/src/interp.rs): `fold_aggregate_values`, `percentile_value` |
 | Precedence | [`crates/engram-cypher/src/parser.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-cypher/src/parser.rs): `or_expr` to `postfix` |
 | Tests | [`crates/engram-cypher/tests/expressions.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-cypher/tests/expressions.rs), [`crates/engram-cypher/tests/a_float_where_an_integer_is_wanted_is_taken_as_neo4j_takes_it.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-cypher/tests/a_float_where_an_integer_is_wanted_is_taken_as_neo4j_takes_it.rs), [`crates/engram-cypher/tests/the_bits_functions_work_on_integer_words.rs`](https://github.com/dsamford/engram/blob/main/crates/engram-cypher/tests/the_bits_functions_work_on_integer_words.rs) |

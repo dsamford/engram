@@ -131,13 +131,13 @@ new = '''
 [[canary.edit]]
 file = "crates/engram-bolt/src/server.rs"
 old = '''
-                if let Some(txn) = self.txn.end() {
-                    self.graph.rollback_owned(txn);
+                if let Some(open) = self.txn.end() {
+                    open.roll_back();
                     sometimes!("bolt.logoff rolled back an open transaction", true);
 '''
 new = '''
-                if let Some(txn) = Option::<GraphTxn>::None {
-                    self.graph.rollback_owned(txn);
+                if let Some(open) = Option::<OpenTxn>::None {
+                    open.roll_back();
                     sometimes!("bolt.logoff rolled back an open transaction", true);
 '''
 
@@ -237,7 +237,7 @@ gate = "G3"
 what = "an authenticated session is issued the plain `eg:<ts>` bookmark instead of one sealed under its realm's key, so a second tenant reads the first's commit count off it"
 file = "crates/engram-bolt/src/server.rs"
 old = '''
-            Some(cipher) => crate::session::seal_bookmark(cipher, self.graph.realm(), ts),
+            Some(cipher) => crate::session::seal_bookmark(cipher, self.at.graph().realm(), ts),
 '''
 new = '''
             Some(cipher) => {
@@ -277,11 +277,12 @@ gate = "D3"
 what = "the transport check is dropped, so an administrative statement from a plaintext session off loopback reaches the executor"
 file = "crates/engram-bolt/src/server.rs"
 old = '''
-        } else if !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) {
+        } else if administers && !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) {
 '''
 new = '''
-        } else if !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) && query.is_empty() {
+        } else if administers && !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) && query.is_empty() {
 '''
+
 
 [[canary.must_fail]]
 package = "engram-bolt"
@@ -294,11 +295,12 @@ gate = "D3"
 what = "plaintext from loopback administers whether or not the server lets loopback administer, so outside the development profile a plaintext session through a proxy on the host reaches the executor"
 file = "crates/engram-bolt/src/server.rs"
 old = '''
-        } else if !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) {
+        } else if administers && !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) {
 '''
 new = '''
-        } else if !(self.auth.tls || self.auth.loopback) {
+        } else if administers && !(self.auth.tls || self.auth.loopback) {
 '''
+
 
 [[canary.must_fail]]
 package = "engram-bolt"
@@ -312,11 +314,12 @@ gate = "D3"
 what = "the step-up check is dropped, so an administrator who logged on with a password alone rotates keys"
 file = "crates/engram-bolt/src/server.rs"
 old = '''
-        } else if sec.admin_step_up && !bootstrap && !strong {
+        } else if administers && sec.admin_step_up && !bootstrap && !strong {
 '''
 new = '''
-        } else if sec.admin_step_up && !bootstrap && !strong && query.is_empty() {
+        } else if administers && sec.admin_step_up && !bootstrap && !strong && query.is_empty() {
 '''
+
 
 [[canary.must_fail]]
 package = "engram-bolt"

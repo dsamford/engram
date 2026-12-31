@@ -1,0 +1,143 @@
+# What a WHERE says of a hop's relationship alone is asked before a row is made
+# of it (ledger L-2777).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2777-a-relationships-condition-waits-for-its-row"
+gate = "D3"
+what = "a hop's relationships are made rows and the WHERE is asked of each"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    let asks = rel_where.filter(|_| defer_props);
+'''
+new = '''
+                    let asks = rel_where.filter(|_| defer_props && is_var_length);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_own_condition_is_asked_before_its_row"
+fn = "a_refused_relationship_makes_no_row_and_an_optional_keeps_its_null_row"
+expect = "asked; topic 3's thirty are too few"
+
+[[canary]]
+name = "d3-l2777-a-condition-that-raises-refuses-its-relationship"
+gate = "D3"
+what = "a relationship whose condition raises is dropped at the hop, and an OPTIONAL MATCH answers its null row in place of the error"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    .any(|c| eval_expr(graph, c, &alone, params).is_ok_and(|v| refuses(&v)))
+'''
+new = '''
+                    .any(|c| eval_expr(graph, c, &alone, params).map_or(true, |v| refuses(&v)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_own_condition_is_asked_before_its_row"
+fn = "a_condition_that_raises_is_raised_by_the_where"
+expect = "asked at the hop"
+
+# A refused relationship is in the read set by one thing alone, the read by
+# itself. The hop that takes the batch in a transaction reads the same values
+# and notes nothing.
+[[canary]]
+name = "d3-l2777-a-refused-relationship-is-not-in-the-read-set"
+gate = "D3"
+what = "a transaction's hop asks its relationships from the batch, which notes none of those it refuses"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if graph.in_txn() {
+        return Ok(None);
+    }
+    let mut ids: Vec<u64> = rels.collect();
+'''
+new = '''
+    if graph.in_txn_with_writes() {
+        return Ok(None);
+    }
+    let mut ids: Vec<u64> = rels.collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_own_condition_is_asked_before_its_row"
+fn = "a_relationship_refused_at_the_hop_is_in_the_read_set"
+expect = "committed beside a change that lets one pass"
+
+[[canary]]
+name = "d3-l2777-the-end-of-a-refused-relationship-is-not-in-the-read-set"
+gate = "D3"
+what = "a transaction that validates its reads commits without the nodes at the ends of the relationships its hop refused"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let note_ends = graph.validates_reads();
+'''
+new = '''
+    let note_ends = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_own_condition_is_asked_before_its_row"
+fn = "the_read_set_is_as_large_as_it_was"
+expect = "SET i.n = n"
+
+[[canary]]
+name = "d3-l2777-a-condition-that-draws-is-asked-at-the-hop"
+gate = "D3"
+what = "a condition that calls rand() is drawn at the hop and by the WHERE again"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if contains_opaque(c) || c.draws() {
+                return false;
+            }
+'''
+new = '''
+            if contains_opaque(c) {
+                return false;
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_own_condition_is_asked_before_its_row"
+fn = "a_condition_that_draws_or_reads_more_is_left_to_the_where"
+expect = "was asked at the hop"
+
+[[canary]]
+name = "d3-l2777-a-first-hops-survivors-serve-another-condition"
+gate = "D3"
+what = "the statement's memo of a first hop's ends does not say what was asked of the hop's relationships"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let said: &[Expr] = if asked.is_empty() {
+'''
+new = '''
+    let said: &[Expr] = if asked.len() < usize::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_own_condition_is_asked_before_its_row"
+fn = "a_first_hops_survivors_are_not_another_conditions"
+expect = "the second clause took the first's survivors"
+
+[[canary]]
+name = "d3-l2777-a-writers-path-turned-round-is-not-asked"
+gate = "D3"
+what = "the matcher of a writing statement forgets the WHERE where it walks the path from its bound end"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                return match_path_under(graph, &rev, seed, params, for_merge, demand, None, rel_where, None, &mut |mut row| {
+'''
+new = '''
+                return match_path_under(graph, &rev, seed, params, for_merge, demand, None, None, None, &mut |mut row| {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_own_condition_is_asked_before_its_row"
+fn = "a_relationship_refused_at_the_hop_is_in_the_read_set"
+expect = "a writer's hop from its bound end doesn't ask its relationships their condition"

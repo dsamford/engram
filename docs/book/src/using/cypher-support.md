@@ -7,7 +7,8 @@ Start here to find out whether a statement will run.
 | page | what it answers |
 |---|---|
 | [Clauses](./cypher-support-clauses.md) | what each clause accepts, with examples. Subqueries, updates, procedures, parameters, `EXPLAIN` |
-| [Patterns and subquery expressions](./cypher-support-patterns.md) | how patterns match. Variable length, shortest paths, `EXISTS { }`, comprehensions |
+| [Patterns and subquery expressions](./cypher-support-patterns.md) | how patterns match. Variable length, quantified relationships, shortest paths, `EXISTS { }`, `COLLECT { }`, comprehensions |
+| [Repeated parts and path selectors](./cypher-support-paths.md) | `((a)-->(b)){1,3}`, `SHORTEST 2`, `ALL SHORTEST`, and where a condition goes |
 | [Operators and functions](./cypher-support-functions.md) | the complete list, taken from the evaluator |
 | [Types and values](./cypher-support-types.md) | null, numbers, temporal values, vectors, equality and ordering, what a property can hold |
 | [Search](./cypher-support-search.md) | vector, full-text, sparse and hybrid search, the `SEARCH` clause, reranking, embedding |
@@ -17,26 +18,30 @@ Start here to find out whether a statement will run.
 
 | clause | supported | notes |
 |---|---|---|
-| `MATCH`, `OPTIONAL MATCH` | yes | labels are joined by `:` only. No label expressions such as `A\|B` |
-| `WHERE` | yes | after `MATCH`, `WITH`, `YIELD` and inside subqueries. Not inside a node or relationship pattern |
+| `MATCH`, `OPTIONAL MATCH` | yes | with [label expressions](./cypher-support-patterns.md#label-expressions) such as `A\|B` |
+| `WHERE` | yes | after `MATCH`, `WITH`, `YIELD`, inside subqueries, and [inside a pattern](./cypher-support-patterns.md#a-condition-inside-a-pattern) |
 | `RETURN`, `WITH` | yes | `DISTINCT`, `*`, aliases, grouping |
-| `ORDER BY`, `SKIP`, `LIMIT` | yes | `OFFSET` only inside a full-text `SEARCH` |
+| `ORDER BY`, `SKIP`, `LIMIT` | yes | `OFFSET` is another word for `SKIP` |
 | `UNWIND` | yes | |
-| `UNION`, `UNION ALL` | yes | also inside `CALL { }`. The two cannot be mixed |
+| `UNION`, `UNION ALL` | yes | also inside `CALL { }`, `EXISTS { }`, `COUNT { }` and `COLLECT { }`. The two cannot be mixed |
 | `CREATE` | yes | takes a parameter map: `CREATE (n:Person $props)` |
 | `MERGE` | yes | `ON CREATE SET`, `ON MATCH SET`. Properties are written as a map literal |
-| `SET`, `REMOVE` | yes | properties, `= map`, `+= map`, labels |
+| `SET`, `REMOVE` | yes | properties, `= map`, `+= map`, labels, and [names chosen at run time](./cypher-support-clauses.md#names-chosen-at-run-time) |
 | `DELETE`, `DETACH DELETE` | yes | |
 | `FOREACH` | yes | |
-| `CALL { }` | yes | `CALL (a, b) { }`, `CALL (*) { }`, and `CALL { WITH a … }` |
-| `CALL { } IN TRANSACTIONS` | yes | `OF n ROWS`. Not with `CALL (a) { }`. No `ON ERROR` or `REPORT STATUS` |
-| `CALL procedure() YIELD` | yes | parentheses required. No `YIELD *` |
+| `FINISH` | yes | ends a statement that returns nothing |
+| `CALL { }`, `OPTIONAL CALL` | yes | `CALL (a, b) { }`, `CALL (*) { }`, and `CALL { WITH a … }` |
+| `CALL { } IN TRANSACTIONS` | yes | `OF n ROWS`, `ON ERROR`, `REPORT STATUS`. Not inside another subquery or in a `UNION` |
+| `CALL procedure() YIELD` | yes | a call that is the whole statement may leave the parentheses out, and may say `YIELD *` |
 | `SEARCH` | yes | vector and full-text indexes |
-| `USE NAMESPACE n` | yes | Engram's own. Neo4j's `USE database` is not supported |
+| `USE NAMESPACE n` | yes | Engram's own. It reads a [shared namespace](./shared-namespaces.md) |
+| `USE database` | yes | at the start of a statement. See [Several databases](./databases.md) |
 | `USING INDEX`, `USING SCAN`, `USING JOIN` | checked, not followed | [planner hints](./cypher-support-clauses.md#planner-hints) |
 | `EXPLAIN`, `PROFILE` | yes | |
 | `CREATE` and `DROP` of indexes and constraints, `SHOW` | yes | [Schema](./schema.md) |
-| `LOAD CSV`, `FINISH`, `INSERT`, `LET`, `FILTER` | no | [Gaps](./cypher-support-gaps.md) |
+| `LOAD CSV` | yes | [From a folder on the server](./bulk-loading.md#load-csv) |
+| `INSERT`, `LET`, `FILTER` | yes | GQL's words for `CREATE`, and for `WITH` and its `WHERE` |
+| `CYPHER 5`, `CYPHER 25` and options | read, and change nothing | |
 
 Administrative statements such as `GRANT READ ON GRAPH 0/5 TO clinicians` have
 their own page, [Administration](./administration.md).
@@ -107,9 +112,12 @@ Failures use Neo4j's status codes, so a driver's error handling works.
 | condition | code |
 |---|---|
 | it does not parse | `Neo.ClientError.Statement.SyntaxError` |
-| a construct or procedure Engram does not have | `Neo.ClientError.Statement.NotSupported` |
-| it parses but makes no sense, such as an unknown variable or function | `Neo.ClientError.Statement.SemanticError` |
-| a function or operator got a value it cannot take | `Neo.ClientError.Statement.ArgumentError` |
+| a construct Engram does not have | `Neo.ClientError.Statement.NotSupported` |
+| a function that does not exist, or types that cannot fit | `Neo.ClientError.Statement.SyntaxError` |
+| a procedure that does not exist | `Neo.ClientError.Procedure.ProcedureNotFound` |
+| it parses but makes no sense, such as an unknown variable | `Neo.ClientError.Statement.SemanticError` |
+| a function or operator got a value of the wrong type | `Neo.ClientError.Statement.TypeError` |
+| it got a value of the right type that will not do | `Neo.ClientError.Statement.ArgumentError` |
 | a parameter was not sent | `Neo.ClientError.Statement.ParameterMissing` |
 | a failure while running | `Neo.ClientError.Statement.ExecutionFailed` |
 | a constraint refused a write | `Neo.ClientError.Schema.ConstraintValidationFailed` |
@@ -120,8 +128,8 @@ and a diagnostic record. See [Errors](../reference/errors.md).
 
 ## Conformance
 
-**3,769 of 3,773 evaluated scenarios of the openCypher TCK pass**, which is
-99.9%. A test in CI fails if fewer than 3,768 pass or more than four fail. The
+**3,772 of 3,776 evaluated scenarios of the openCypher TCK pass**, which is
+99.9%. A test in CI fails if fewer than 3,771 pass or more than four fail. The
 one pass of margin is for a scenario that runs close to the harness's
 five-second limit.
 

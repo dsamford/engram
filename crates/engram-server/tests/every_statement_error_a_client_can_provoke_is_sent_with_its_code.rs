@@ -11,11 +11,23 @@
 //! * `Unsupported`, an index type there is nothing to build for:
 //!   `Neo.ClientError.Statement.NotSupported`;
 //! * `Semantic`, a MERGE holding a null: `Neo.ClientError.Statement.SemanticError`;
-//! * `Eval`, a division by a zero parameter: `Neo.ClientError.Statement.ArgumentError`;
+//! * `Eval`, a division by a zero parameter: `Neo.ClientError.Statement.ArithmeticError`;
+//! * the type check, a boolean parameter added to a number: `Neo.ClientError.Statement.SyntaxError`;
+//! * `Eval`, a boolean out of a map added to a number, which the type check
+//!   cannot see: `Neo.ClientError.Statement.TypeError`;
+//! * `Eval`, the first -1 characters of a text: `Neo.ClientError.Statement.ArgumentError`;
+//! * `Eval`, a pattern that is none: `Neo.ClientError.Statement.SemanticError`;
+//! * `NoFunction` and `NoProcedure`, names nobody has: `Neo.ClientError.Statement.SyntaxError`
+//!   and `Neo.ClientError.Procedure.ProcedureNotFound`;
+//! * `Graph(NotStorable)`, a map as a property: `Neo.ClientError.Statement.TypeError`;
 //! * `Eval(Unavailable)`, an embedding provider that cannot answer:
 //!   `Neo.TransientError.General.ProviderUnavailable`;
-//! * `Graph` of any other kind, a DELETE of a node that still has a
-//!   relationship: `Neo.ClientError.Statement.ExecutionFailed`;
+//! * `Graph(StillConnected)`, a DELETE of a node that still has a
+//!   relationship: `Neo.ClientError.Schema.ConstraintValidationFailed`;
+//! * `Graph(SchemaRefused)` of a DROP of an index or a constraint there is none of:
+//!   `Neo.DatabaseError.Schema.IndexDropFailed` and `ConstraintDropFailed`;
+//! * `Graph` of any other kind, an index option there is none of:
+//!   `Neo.ClientError.Statement.ExecutionFailed`;
 //! * `Graph(TransactionType)`, a schema statement after a write in one
 //!   transaction: `Neo.ClientError.Transaction.ForbiddenDueToTransactionType`;
 //! * `Graph(SchemaRefused)`, each of the catalogue's five codes:
@@ -52,9 +64,9 @@
 //!   its arm, and its code, with `StatementMemory`, provoked here;
 //! * `StoppedTooOften`: the reclaim's third stop of a statement in a minute;
 //! * `Saturated`: a stage's internal signal, answered inside the engine;
-//! * `Cancelled` and `MemoryPressure`: the handler answers both before the
-//!   match, by the stop's reason and with the time to retry after, so the
-//!   match's arms for them are never reached from a statement.
+//! * `Cancelled`, `MemoryPressure` and `StoppedTooOften`: the handler answers
+//!   them before the match, by the stop's reason and with the time to retry
+//!   after, so the match's arms for them are never reached from a statement.
 //!
 //! The memory case sets the process's statement pool, which every statement
 //! in this binary is metered against, so the tests run one at a time.
@@ -310,7 +322,7 @@ fn the_engines_refusals_each_carry_their_code() {
     refused_with(
         &mut sock,
         "Unsupported: an index type with nothing to build",
-        "CREATE POINT INDEX FOR (n:L) ON (n.k)",
+        "CREATE LOOKUP INDEX FOR (n) ON EACH labels(n)",
         &[],
         "Neo.ClientError.Statement.NotSupported",
     );
@@ -326,19 +338,71 @@ fn the_engines_refusals_each_carry_their_code() {
         "Eval: a division by zero",
         "RETURN 1 / $z AS r",
         &[("z", Value::Int(0))],
-        "Neo.ClientError.Statement.ArgumentError",
+        "Neo.ClientError.Statement.ArithmeticError",
+    );
+    refused_with(
+        &mut sock,
+        "the type check: a boolean added to a number",
+        "RETURN 1 + $z AS r",
+        &[("z", Value::Bool(true))],
+        "Neo.ClientError.Statement.SyntaxError",
+    );
+    refused_with(
+        &mut sock,
+        "Eval: a boolean out of a map added to a number",
+        "WITH {v: $z} AS m RETURN 1 + m.v AS r",
+        &[("z", Value::Bool(true))],
+        "Neo.ClientError.Statement.TypeError",
+    );
+    for (what, q, z, code) in [
+        ("Eval: a text's first -1 characters", "RETURN left('a', $z) AS r", Value::Int(-1), "Statement.ArgumentError"),
+        ("Eval: a pattern that is none", "RETURN 'a' =~ $z AS r", Value::Str("[".into()), "Statement.SemanticError"),
+        ("NoFunction", "RETURN nobody_has_it($z) AS r", Value::Int(1), "Statement.SyntaxError"),
+        ("NoProcedure", "CALL nobody.hasIt($z)", Value::Int(1), "Procedure.ProcedureNotFound"),
+        ("Graph: a map as a property", "CREATE (:L {m: $z})", Value::Map(map(&[])), "Statement.TypeError"),
+        ("Eval: a function of APOC's", "RETURN apoc.text.join($z, ',') AS r", Value::Int(1), "Procedure.ProcedureCallFailed"),
+    ] {
+        refused_with(&mut sock, what, q, &[("z", z)], &format!("Neo.ClientError.{code}"));
+    }
+    refused_with(
+        &mut sock,
+        "Graph: a DROP of an index there is none of",
+        "DROP INDEX nobody_has_it",
+        &[],
+        "Neo.DatabaseError.Schema.IndexDropFailed",
+    );
+    refused_with(
+        &mut sock,
+        "Graph: a DROP of a constraint there is none of",
+        "DROP CONSTRAINT nobody_has_it",
+        &[],
+        "Neo.DatabaseError.Schema.ConstraintDropFailed",
+    );
+    refused_with(
+        &mut sock,
+        "Graph: an index option there is none of",
+        "CREATE VECTOR INDEX v FOR (n:L) ON (n.e) OPTIONS {indexConfig: {`vector.colour`: 1}}",
+        &[],
+        "Neo.ClientError.Statement.ExecutionFailed",
     );
     refused_with(
         &mut sock,
         "Graph: a DELETE of a node that has a relationship",
         "MATCH (n:L0 {k: 1}) DELETE n",
         &[],
-        "Neo.ClientError.Statement.ExecutionFailed",
+        "Neo.ClientError.Schema.ConstraintValidationFailed",
     );
     refused_with(
         &mut sock,
         "HintRefused: an index the graph does not hold",
         "MATCH (n:L) USING INDEX n:L(k) WHERE n.k = 1 RETURN n.k",
+        &[],
+        "Neo.ClientError.Schema.IndexNotFound",
+    );
+    refused_with(
+        &mut sock,
+        "Graph: a wait for an index there is none of",
+        "CALL db.awaitIndex('nobody_has_it', 1)",
         &[],
         "Neo.ClientError.Schema.IndexNotFound",
     );
@@ -371,7 +435,29 @@ fn schema_refusals_carry_the_catalogues_codes() {
     let mut sock = session(&server);
     ok(&mut sock, "CREATE INDEX i FOR (n:L) ON (n.k)", &[]);
     ok(&mut sock, "CREATE CONSTRAINT c FOR (n:L0) REQUIRE n.k IS UNIQUE", &[]);
+    ok(&mut sock, "CREATE CONSTRAINT t FOR (n:L1) REQUIRE n.k IS :: INTEGER", &[]);
+    ok(&mut sock, "CREATE CONSTRAINT u FOR ()-[r:R]-() REQUIRE r.k IS :: INTEGER", &[]);
     for (what, q, code) in [
+        (
+            "another type for a node's property",
+            "CREATE CONSTRAINT FOR (n:L1) REQUIRE n.k IS :: STRING",
+            "Neo.ClientError.Schema.ConstraintAlreadyExists",
+        ),
+        (
+            "another type for a relationship's property",
+            "CREATE CONSTRAINT FOR ()-[r:R]-() REQUIRE r.k IS :: STRING",
+            "Neo.ClientError.Schema.ConstraintAlreadyExists",
+        ),
+        (
+            "a type no constraint takes, of a node's property",
+            "CREATE CONSTRAINT FOR (n:L1) REQUIRE n.m IS :: LIST<INTEGER>",
+            "Neo.ClientError.Statement.SyntaxError",
+        ),
+        (
+            "a type no constraint takes, of a relationship's property",
+            "CREATE CONSTRAINT FOR ()-[r:R]-() REQUIRE r.m IS :: ANY",
+            "Neo.ClientError.Statement.SyntaxError",
+        ),
         (
             "the same index under the same name",
             "CREATE INDEX i FOR (n:L) ON (n.k)",

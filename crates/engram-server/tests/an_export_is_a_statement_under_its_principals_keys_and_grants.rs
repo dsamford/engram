@@ -428,20 +428,20 @@ fn an_export_never_contains_a_column_the_principal_cannot_decrypt() {
          RETURN rows, sealed, decrypted, withheld",
     );
     assert_eq!(rows, vec![vec![Value::Int(2), Value::Bool(true), Value::List(vec![].into()), Value::List(vec![s("salary")].into())]]);
-    let opened = engram_server::export::open_sealed_export(&d.p("exports/staff.sealed"), &keys(&config)).expect("opens");
+    let opened = engram_server::export::open_sealed_export(&d.p("exports/7/1/staff.sealed"), &keys(&config)).expect("opens");
     assert_eq!(opened.nodes.len(), 2);
     assert!(opened.nodes.iter().all(|n| !n.contains(SALARY)), "{:?}", opened.nodes);
     // In the clear, every property it CAN read; one it names and cannot is
     // refused by name, and nothing is written.
     ok(&mut dan, "CALL engram.export.file('P', 'staff.jsonl', {cleartext: true}) YIELD rows RETURN rows");
-    let text = std::fs::read_to_string(d.p("exports/staff.jsonl")).expect("the cleartext export");
+    let text = std::fs::read_to_string(d.p("exports/7/1/staff.jsonl")).expect("the cleartext export");
     assert!(text.contains("\"ann\"") && !text.contains(SALARY), "{text}");
     refused(
         &mut dan,
         "CALL engram.export.file('P', 'named.jsonl', {cleartext: true, properties: ['name', 'salary']}) YIELD rows RETURN rows",
         &["DECRYPT", "`salary`"],
     );
-    assert!(!d.p("exports/named.jsonl").exists(), "a refused export left a file");
+    assert!(!d.p("exports/7/1/named.jsonl").exists(), "a refused export left a file");
     drop(srv);
     assert!(holding(&d.p("exports"), SALARY).is_empty(), "an export holds a salary its principal could not read");
 }
@@ -470,7 +470,7 @@ fn a_cleartext_file_export_needs_the_export_grant_and_decrypt() {
          YIELD rows, sealed, keyId, decrypted RETURN rows, sealed, keyId, decrypted",
     );
     assert_eq!(rows, vec![vec![Value::Int(2), Value::Bool(false), Value::Null, Value::List(vec![s("salary")].into())]]);
-    let text = std::fs::read_to_string(d.p("exports/payroll.jsonl")).expect("the cleartext export");
+    let text = std::fs::read_to_string(d.p("exports/7/1/payroll.jsonl")).expect("the cleartext export");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 4, "a header, two nodes and the end: {text}");
     assert!(lines[0].contains("\"engramExport\"") && lines[3].contains("\"rows\":2"), "{text}");
@@ -494,7 +494,7 @@ fn a_sealed_file_export_opens_only_with_its_keys() {
     assert_eq!(rows[0][0], Value::Bool(true));
     let Value::Str(key) = &rows[0][1] else { panic!("a key id: {rows:?}") };
     assert!(key.contains("realm 7") && key.contains("namespace 1") && key.contains("generation"), "{key}");
-    let path = d.p("exports/payroll.sealed");
+    let path = d.p("exports/7/1/payroll.sealed");
     assert!(holding(&d.p("exports"), SALARY).is_empty(), "a sealed export holds the salary in the clear");
     // The key holder opens it: every node, the salary decrypted.
     let opened = engram_server::export::open_sealed_export(&path, &keys(&config)).expect("it opens with its keys");
@@ -541,14 +541,14 @@ fn a_sealed_file_export_opens_only_with_its_keys() {
 
     // Changed, cut short, or opened under other keys: refused.
     let bytes = std::fs::read(&path).expect("read");
-    let changed = d.p("exports/changed.sealed");
+    let changed = d.p("exports/7/1/changed.sealed");
     let mut b = bytes.clone();
     let at = b.len() - 40;
     b[at] ^= 0x40;
     std::fs::write(&changed, &b).expect("write");
     let e = engram_server::export::open_sealed_export(&changed, &keys(&config)).expect_err("a changed export opened");
     assert!(e.contains("does not open"), "{e}");
-    let cut = d.p("exports/cut.sealed");
+    let cut = d.p("exports/7/1/cut.sealed");
     let mut at = 36usize;
     let mut ends = Vec::new();
     while at < bytes.len() {
@@ -563,7 +563,7 @@ fn a_sealed_file_export_opens_only_with_its_keys() {
     let other_config = other.config("");
     drop(engram_server::at_rest::prepare(&SecurityConfig::load(&other_config).expect("loads"), &other.p("data")).expect("other keys"));
     let e = engram_server::export::open_sealed_export(&path, &keys(&other_config)).expect_err("other keys opened it");
-    assert!(e.contains("key"), "{e}");
+    assert!(e.contains("the export's key (realm 7"), "{e}");
 }
 
 /// A configuration that keeps no audit trail records nothing, and so holds
@@ -581,7 +581,7 @@ fn an_export_opened_with_no_audit_trail_reads_the_keys_beside_a_running_server()
     let mut alice = session(srv.addr, "alice");
     let rows = ok(&mut alice, "CALL engram.export.file('P', 'payroll.sealed') YIELD sealed RETURN sealed");
     assert_eq!(rows[0][0], Value::Bool(true));
-    let path = d.p("exports/payroll.sealed");
+    let path = d.p("exports/7/1/payroll.sealed");
     // The server's keys, with no trail.
     let text = std::fs::read_to_string(&config).expect("read the configuration");
     assert_eq!(text.matches("[audit]\n").count(), 1, "the premise: one [audit] table: {text}");
@@ -671,7 +671,7 @@ fn a_parquet_file_export_is_sealed_under_its_graphs_key_and_opens_only_with_it()
     };
     assert!(key.contains("realm 7") && key.contains("namespace 1") && key.contains("generation"), "{key}");
     assert_eq!(decrypted.to_vec(), vec![s("salary")]);
-    let sealed = d.p("exports/payroll.sealed");
+    let sealed = d.p("exports/7/1/payroll.sealed");
     let bytes = std::fs::read(&sealed).expect("the sealed export");
     assert!(bytes.starts_with(b"ENGREXP1"), "a sealed Parquet export is not framed as a sealed export is");
     assert!(!holds(&bytes, b"PAR1"), "a sealed Parquet export holds the Parquet file's marks in the clear");
@@ -693,7 +693,7 @@ fn a_parquet_file_export_is_sealed_under_its_graphs_key_and_opens_only_with_it()
          YIELD rows, sealed, keyId RETURN rows, sealed, keyId",
     );
     assert_eq!(rows, vec![vec![Value::Int(2), Value::Bool(false), Value::Null]]);
-    let (columns, people) = parquet_people(&d.p("exports/payroll.parquet"));
+    let (columns, people) = parquet_people(&d.p("exports/7/1/payroll.parquet"));
     assert_eq!(columns, ["id", "element_id", "labels", "name", "salary"]);
     assert_eq!(
         people,
@@ -705,21 +705,21 @@ fn a_parquet_file_export_is_sealed_under_its_graphs_key_and_opens_only_with_it()
          YIELD rows RETURN rows",
         &["DECRYPT", "`salary`"],
     );
-    assert!(!d.p("exports/named.parquet").exists(), "a refused export left a file");
+    assert!(!d.p("exports/7/1/named.parquet").exists(), "a refused export left a file");
     // A format it does not write is refused by name.
     refused(
         &mut alice,
         "CALL engram.export.file('P', 'p.csv', {format: 'csv'}) YIELD rows RETURN rows",
         &["format", "jsonl", "parquet"],
     );
-    assert!(!d.p("exports/p.csv").exists(), "a refused export left a file");
+    assert!(!d.p("exports/7/1/p.csv").exists(), "a refused export left a file");
 
     // Under other keys, changed, or cut short: refused.
     let other = Scratch::new("parquet-other");
     let other_config = other.config("");
     drop(engram_server::at_rest::prepare(&SecurityConfig::load(&other_config).expect("loads"), &other.p("data")).expect("other keys"));
     let e = engram_server::export::open_sealed_export(&sealed, &keys(&other_config)).expect_err("other keys opened it");
-    assert!(e.contains("key"), "{e}");
+    assert!(e.contains("the export's key (realm 7"), "{e}");
     // Where each record ends: the header, the Parquet file's parts, the end.
     let (mut at, mut ends) = (36usize, Vec::new());
     while at < bytes.len() {
@@ -727,14 +727,14 @@ fn a_parquet_file_export_is_sealed_under_its_graphs_key_and_opens_only_with_it()
         ends.push(at);
     }
     assert!(ends.len() >= 3, "a header, the Parquet file and an end: {ends:?}");
-    let changed = d.p("exports/changed.sealed");
+    let changed = d.p("exports/7/1/changed.sealed");
     let mut b = bytes.clone();
     // A byte of the Parquet file's first part.
     b[(ends[0] + ends[1]) / 2 + 2] ^= 0x40;
     std::fs::write(&changed, &b).expect("write");
     let e = engram_server::export::open_sealed_export(&changed, &keys(&config)).expect_err("a changed export opened");
     assert!(e.contains("does not open"), "{e}");
-    let cut = d.p("exports/cut.sealed");
+    let cut = d.p("exports/7/1/cut.sealed");
     std::fs::write(&cut, &bytes[..ends[ends.len() - 2]]).expect("write");
     let e = engram_server::export::open_sealed_export(&cut, &keys(&config)).expect_err("a cut-short export opened");
     assert!(e.contains("no end record"), "{e}");
@@ -742,7 +742,7 @@ fn a_parquet_file_export_is_sealed_under_its_graphs_key_and_opens_only_with_it()
     // whole, every row, and with two of its parts swapped it opens nothing.
     ok(&mut dan, "UNWIND range(1, 20000) AS i CREATE (:Q {i: i * 7919, tag: 'q' + toString(i * 104729)})");
     ok(&mut alice, "CALL engram.export.file('Q', 'many.sealed', {format: 'parquet'}) YIELD rows RETURN rows");
-    let many = d.p("exports/many.sealed");
+    let many = d.p("exports/7/1/many.sealed");
     let opened = engram_server::export::open_sealed_export(&many, &keys(&config)).expect("it opens with its keys");
     assert_eq!(opened.rows, 20_000);
     assert!(opened.nodes.is_empty(), "a Parquet export opened as JSON lines");
@@ -766,7 +766,7 @@ fn a_parquet_file_export_is_sealed_under_its_graphs_key_and_opens_only_with_it()
     records.swap(1, 2);
     let mut swapped = bytes[..36].to_vec();
     swapped.extend(records.concat());
-    let swapped_path = d.p("exports/swapped.sealed");
+    let swapped_path = d.p("exports/7/1/swapped.sealed");
     std::fs::write(&swapped_path, &swapped).expect("write");
     let e = engram_server::export::open_sealed_export(&swapped_path, &keys(&config)).expect_err("a reordered export opened");
     assert!(e.contains("does not open in its place"), "{e}");
@@ -819,7 +819,7 @@ fn a_parquet_file_export_is_sealed_under_its_graphs_key_and_opens_only_with_it()
     assert_eq!(std::fs::read(&opened).expect("read"), before, "open-export changed a file already there");
     // Dan's export never held the salary: no column of it, nor a value.
     let staff = mine.join("staff.parquet");
-    let out = open_export(&d.p("exports/staff.sealed"), Some(&staff));
+    let out = open_export(&d.p("exports/7/1/staff.sealed"), Some(&staff));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let (columns, people) = parquet_people(&staff);
     assert_eq!(columns, ["id", "element_id", "labels", "name"]);
@@ -876,7 +876,7 @@ fn an_opened_export_is_never_written_into_the_data_directory() {
     let mut alice = session(srv.addr, "alice");
     ok(&mut alice, "CALL engram.export.file('P', 'payroll.sealed', {format: 'parquet'}) YIELD rows RETURN rows");
     drop(srv);
-    let sealed = d.p("exports/payroll.sealed");
+    let sealed = d.p("exports/7/1/payroll.sealed");
     let open_export = |out: &Path, data_dir: bool| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_engram-server"));
         c.arg("open-export").arg(&sealed).arg("--config").arg(&config).arg("--out").arg(out);
@@ -938,10 +938,10 @@ fn a_parquet_export_of_a_property_named_id_is_refused_by_name() {
             &format!("CALL engram.export.file('{label}', '{name}', {options}) YIELD rows RETURN rows"),
             &[prop, "JSON lines"],
         );
-        assert!(!d.p("exports").join(name).exists(), "a refused export left {name}");
+        assert!(!d.p("exports/7/1").join(name).exists(), "a refused export left {name}");
     }
     ok(&mut alice, "CALL engram.export.file('Every', 'every.jsonl', {cleartext: true}) YIELD rows RETURN rows");
-    let text = std::fs::read_to_string(d.p("exports/every.jsonl")).expect("the cleartext export");
+    let text = std::fs::read_to_string(d.p("exports/7/1/every.jsonl")).expect("the cleartext export");
     assert!(text.contains("\"properties\":{\"id\":1,") && text.contains("\"properties\":{\"id\":2,"), "{text}");
     ok(
         &mut alice,
@@ -949,7 +949,7 @@ fn a_parquet_export_of_a_property_named_id_is_refused_by_name() {
          YIELD rows RETURN rows",
     );
     drop(srv);
-    let file = d.p("exports/names.parquet");
+    let file = d.p("exports/7/1/names.parquet");
     let (columns, people) = parquet_people(&file);
     assert_eq!(columns, ["id", "element_id", "labels", "name"]);
     assert_eq!(people, vec![("a".to_string(), None), ("b".to_string(), None)]);
@@ -991,7 +991,7 @@ fn an_export_file_given_up_by_a_panic_is_removed() {
         ("p.jsonl", true, ExportFormat::JsonLines),
         ("p.parquet", true, ExportFormat::Parquet),
     ] {
-        let path = d.p("exports").join(name);
+        let path = d.p("exports/7/1").join(name);
         let mut created = false;
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut w = sink.create(&file(name, cleartext, format)).expect("created");
@@ -1006,7 +1006,7 @@ fn an_export_file_given_up_by_a_panic_is_removed() {
     let mut w = sink.create(&file("done.parquet.sealed", false, ExportFormat::Parquet)).expect("created");
     w.node(1, vec!["P".to_string()], ann()).expect("a node");
     w.finish(1).expect("finished");
-    assert!(d.p("exports/done.parquet.sealed").exists(), "a finished export was removed");
+    assert!(d.p("exports/7/1/done.parquet.sealed").exists(), "a finished export was removed");
 }
 
 /// `what`, asked by one key administrator and approved by the other: a
@@ -1044,7 +1044,7 @@ fn a_sealed_export_opens_nothing_once_its_namespace_is_dropped_or_its_realm_shre
     let one = key_of(ok(&mut sibling, "CALL engram.export.file('P', 'one.sealed') YIELD sealed, keyId RETURN sealed, keyId"));
     let two = key_of(ok(&mut dropped, "CALL engram.export.file('P', 'two.sealed') YIELD sealed, keyId RETURN sealed, keyId"));
     assert!(one.contains("namespace 1") && two.contains("namespace 2"), "{one}; {two}");
-    let (one_path, two_path) = (d.p("exports/one.sealed"), d.p("exports/two.sealed"));
+    let (one_path, two_path) = (d.p("exports/7/1/one.sealed"), d.p("exports/7/2/two.sealed"));
     // The control: both open with their keys.
     for (path, n) in [(&one_path, 2), (&two_path, 1)] {
         let opened = engram_server::export::open_sealed_export(path, &keys(&config)).expect("it opens with its keys");
@@ -1203,11 +1203,11 @@ fn a_scoped_sessions_export_holds_only_what_its_scope_reads() {
     // file, and no file is made.
     refused(&mut sid, "CALL engram.export.nodes('Secret') YIELD id RETURN id", &["`Secret`"]);
     refused(&mut sid, "CALL engram.export.file('Secret', 'secret.sealed') YIELD rows RETURN rows", &["`Secret`"]);
-    assert!(!d.p("exports/secret.sealed").exists(), "a refused export left a file");
+    assert!(!d.p("exports/7/1/secret.sealed").exists(), "a refused export left a file");
     // Sealed: the three people it reads, and nothing of the rest.
     let rows = ok(&mut sid, "CALL engram.export.file('P', 'scoped.sealed') YIELD rows RETURN rows");
     assert_eq!(rows, vec![vec![Value::Int(3)]]);
-    let opened = engram_server::export::open_sealed_export(&d.p("exports/scoped.sealed"), &keys(&config)).expect("opens");
+    let opened = engram_server::export::open_sealed_export(&d.p("exports/7/1/scoped.sealed"), &keys(&config)).expect("opens");
     assert_eq!(opened.nodes.len(), 3, "{:?}", opened.nodes);
     for n in &opened.nodes {
         assert!(!n.contains("notemark") && !n.contains("spy") && !n.contains(SALARY), "{n}");
@@ -1215,7 +1215,7 @@ fn a_scoped_sessions_export_holds_only_what_its_scope_reads() {
     // In the clear: every property it may read. One it names and may not is
     // refused by name, and nothing is written.
     ok(&mut sid, "CALL engram.export.file('P', 'scoped.jsonl', {cleartext: true}) YIELD rows RETURN rows");
-    let text = std::fs::read_to_string(d.p("exports/scoped.jsonl")).expect("the cleartext export");
+    let text = std::fs::read_to_string(d.p("exports/7/1/scoped.jsonl")).expect("the cleartext export");
     assert_eq!(text.lines().count(), 5, "a header, three people and the end: {text}");
     assert!(text.contains("\"cy\"") && !text.contains("notemark") && !text.contains("spy"), "{text}");
     refused(
@@ -1223,7 +1223,7 @@ fn a_scoped_sessions_export_holds_only_what_its_scope_reads() {
         "CALL engram.export.file('P', 'named.jsonl', {cleartext: true, properties: ['name', 'note']}) YIELD rows RETURN rows",
         &["`note`"],
     );
-    assert!(!d.p("exports/named.jsonl").exists(), "a refused export left a file");
+    assert!(!d.p("exports/7/1/named.jsonl").exists(), "a refused export left a file");
     // Held to the scope, not to DECRYPT alone: with DECRYPT on the salary
     // and the salary denied, the export holds no salary, and neither its
     // result, nor its file, nor its record names it as left decrypted — nor
@@ -1246,7 +1246,7 @@ fn a_scoped_sessions_export_holds_only_what_its_scope_reads() {
         vec![vec![Value::Int(3), none.clone(), none]],
         "an export names a property its scope denies, as left decrypted or withheld"
     );
-    let opened = engram_server::export::open_sealed_export(&d.p("exports/denied.sealed"), &keys(&config)).expect("opens");
+    let opened = engram_server::export::open_sealed_export(&d.p("exports/7/1/denied.sealed"), &keys(&config)).expect("opens");
     assert!(!opened.header.contains("salary"), "the file's header names a property the scope denies: {}", opened.header);
     assert!(opened.nodes.iter().all(|n| !n.contains(SALARY)), "{:?}", opened.nodes);
     let record = exports_on_the_trail(&d, &mut srv, &["denied.sealed"], 1);
@@ -1329,7 +1329,7 @@ fn an_export_of_a_relationship_type_is_held_to_its_principals_keys_and_grants() 
          RETURN rows, sealed, withheld",
     );
     assert_eq!(rows, vec![vec![Value::Int(2), Value::Bool(true), Value::List(vec![s("salary")].into())]]);
-    let opened = engram_server::export::open_sealed_export(&d.p("exports/paid.sealed"), &keys(&config)).expect("opens");
+    let opened = engram_server::export::open_sealed_export(&d.p("exports/7/1/paid.sealed"), &keys(&config)).expect("opens");
     assert!(opened.header.contains("\"type\":\"PAID\""), "{}", opened.header);
     assert_eq!(opened.nodes.len(), 2, "{:?}", opened.nodes);
     for r in &opened.nodes {
@@ -1342,7 +1342,7 @@ fn an_export_of_a_relationship_type_is_held_to_its_principals_keys_and_grants() 
         "CALL engram.export.file('PAID', 'paid.jsonl', {relationships: true, cleartext: true, properties: ['memo', 'salary']}) \
          YIELD rows RETURN rows",
     );
-    let text = std::fs::read_to_string(d.p("exports/paid.jsonl")).expect("the cleartext export");
+    let text = std::fs::read_to_string(d.p("exports/7/1/paid.jsonl")).expect("the cleartext export");
     assert_eq!(text.lines().count(), 4, "{text}");
     assert!(text.contains(&format!("{SALARY}-pay")) && text.contains("\"elementId\":\"r:"), "{text}");
     // Named in the clear by a session that cannot decrypt it: refused by
@@ -1353,7 +1353,7 @@ fn an_export_of_a_relationship_type_is_held_to_its_principals_keys_and_grants() 
          YIELD rows RETURN rows",
         &["DECRYPT", "`salary`"],
     );
-    assert!(!d.p("exports/named.jsonl").exists(), "a refused export left a file");
+    assert!(!d.p("exports/7/1/named.jsonl").exists(), "a refused export left a file");
     // A Parquet file of relationships is written as a label's nodes are, a
     // row each of its own columns and its properties (changed deliberately:
     // it was refused by name, as JSON lines only).
@@ -1363,7 +1363,7 @@ fn an_export_of_a_relationship_type_is_held_to_its_principals_keys_and_grants() 
          YIELD rows RETURN rows",
     );
     assert_eq!(rows, vec![vec![Value::Int(2)]]);
-    let file = std::fs::File::open(d.p("exports/paid.parquet")).expect("the Parquet file");
+    let file = std::fs::File::open(d.p("exports/7/1/paid.parquet")).expect("the Parquet file");
     let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file).expect("a Parquet file");
     let columns: Vec<String> = builder.schema().fields().iter().map(|f| f.name().clone()).collect();
     assert_eq!(columns, ["id", "element_id", "type", "start_id", "end_id", "memo", "salary"]);
@@ -1425,6 +1425,106 @@ fn a_file_export_goes_only_to_the_export_directory() {
     assert!(said.contains("[export] dir") && said.contains("data directory"), "{said}");
     assert!(!d.p("data").join(engram_store::dirlock::LOCK_FILE).exists(), "the refused boot left its lock:\n{said}");
     assert!(!d.p("data/exports").exists(), "the refused export directory was made inside the data directory");
+}
+
+/// `LOAD CSV` over a connection: a file of its graph's own folder, for whoever
+/// was given IMPORT and for nobody else, each opening on the audit trail.
+#[test]
+fn load_csv_reads_its_graphs_folder_for_whoever_was_given_import() {
+    let d = Scratch::new("loadcsv");
+    let folder = d.p("csv/7/1");
+    std::fs::create_dir_all(&folder).expect("mkdir");
+    #[cfg(unix)]
+    for f in ["csv", "csv/7", "csv/7/1"] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d.p(f), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    std::fs::write(folder.join("people.csv"), "id,name\n1,csvmark_Ada\n2,csvmark_Bo,over\n").expect("write");
+    let config = d.config(&format!("[load_csv]\ndir = '{}'\n", d.p("csv").display()));
+    let mut srv = Server::start(&config, &d.p("data"));
+    set_up(srv.addr);
+    let load = "LOAD CSV WITH HEADERS FROM 'file:///people.csv' AS p CREATE (:Q {id: toInteger(p.id), name: p.name})";
+    let mut dan = session(srv.addr, "dan");
+    refused(&mut dan, load, &["IMPORT"]);
+    let mut tad = session(srv.addr, "tad");
+    ok(&mut tad, "CREATE ROLE loaders FOR REALM 7");
+    ok(&mut tad, "GRANT IMPORT ON GRAPH 7/1 TO loaders");
+    ok(&mut tad, "GRANT ROLE loaders TO USER 'dan'");
+    let mut dan = session(srv.addr, "dan");
+    ok(&mut dan, load);
+    assert_eq!(ok(&mut dan, "MATCH (q:Q) RETURN count(q) AS n, sum(q.id) AS s"), vec![vec![Value::Int(2), Value::Int(3)]]);
+    assert_eq!(
+        ok(&mut dan, "CALL engram.load.csv('people.csv', {headers: true}) YIELD line, leftOut RETURN max(line) AS l, sum(leftOut) AS o"),
+        vec![vec![Value::Int(3), Value::Int(1)]]
+    );
+    let says = refused(&mut dan, "LOAD CSV FROM 'none.csv' AS row RETURN row", &["no readable file"]);
+    assert!(!says.contains(&d.0.display().to_string()), "a path of the server's was told: {says}");
+    // The log tells what was left out, and nothing of the file.
+    // Both are written beside the answer, so they are waited for.
+    let until = Instant::now() + Duration::from_secs(30);
+    let trail = || std::fs::read_to_string(d.p("trail/audit.jsonl")).unwrap_or_default();
+    let openings = |trail: &str| trail.lines().filter(|l| l.contains("\"import\"")).count();
+    while (openings(&trail()) < 3 || !srv.said().contains("more fields than the headers")) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log = srv.said();
+    assert!(log.contains("more fields than the headers") && !log.contains("csvmark_"), "{log}");
+    drop(srv);
+    let trail = trail();
+    let openings: Vec<&str> = trail.lines().filter(|l| l.contains("\"import\"")).collect();
+    assert_eq!(openings.len(), 3, "{trail}");
+    assert!(openings[0].contains("people.csv") && openings[2].contains("none.csv") && openings[2].contains("refused"), "{openings:?}");
+    assert!(!trail.contains("csvmark_"), "what a file holds is on the trail");
+}
+
+/// With authentication off, a server any client reaches serves the CSV folder
+/// only where its configuration says so by a word of its own: the boot is
+/// refused without it, before anything listens.
+#[test]
+fn a_csv_folder_is_served_without_authentication_only_by_its_own_word() {
+    let d = Scratch::new("loadcsvoff");
+    std::fs::create_dir_all(d.p("csv")).expect("mkdir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d.p("csv"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let boot = |word: &str| {
+        let config = d.p("conf/off.toml");
+        let text = format!(
+            "{}\n[auth]\nmode = \"off\"\nallow_off_loopback = true\n\
+             [audit]\nenabled = false\nallow_unaudited = true\n[load_csv]\ndir = '{}'\n{word}",
+            pki().tls_section(),
+            d.p("csv").display()
+        );
+        std::fs::write(&config, text).expect("write");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_engram-server"))
+            .arg("0.0.0.0:0")
+            .arg("--data-dir")
+            .arg(d.p("data"))
+            .arg("--config")
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the server");
+        let mut said = String::new();
+        for l in BufReader::new(child.stderr.take().expect("stderr")).lines().map_while(Result::ok) {
+            said.push_str(&l);
+            said.push('\n');
+            if l.contains("listening on ") {
+                break;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        said
+    };
+    let said = boot("");
+    assert!(!said.contains("listening on ") && said.contains("without_authentication"), "{said}");
+    let said = boot("without_authentication = true\n");
+    assert!(said.contains("listening on ") && said.contains("load_csv.without_authentication"), "{said}");
 }
 
 /// Give `dir` to the local users group to read: by its mode on Unix, by an
@@ -1537,7 +1637,7 @@ fn an_export_directory_opened_to_others_after_boot_is_refused() {
     open_to_others(&d.p("exports"));
     let e = sink.create(&file("after.jsonl")).err().expect("an export into a directory opened to others");
     assert!(e.contains("[export] dir") && e.contains("open to others"), "refused by name: {e}");
-    assert!(!d.p("exports/after.jsonl").exists(), "a refused export made its file");
+    assert!(!d.p("exports/7/1/after.jsonl").exists(), "a refused export made its file");
 }
 
 /// A Parquet export's columns are the properties it names that its session
@@ -1574,7 +1674,7 @@ fn a_parquet_export_naming_a_property_its_scope_denies_has_no_column_of_it() {
          YIELD rows RETURN rows",
     );
     drop(srv);
-    let opened = engram_server::export::open_sealed_export(&d.p("exports/named.sealed"), &keys(&config)).expect("opens");
+    let opened = engram_server::export::open_sealed_export(&d.p("exports/7/1/named.sealed"), &keys(&config)).expect("opens");
     let whole = d.p("named.parquet");
     std::fs::write(&whole, &opened.parquet).expect("write");
     let (columns, people) = parquet_people(&whole);
@@ -1597,7 +1697,7 @@ fn a_parquet_export_naming_a_property_its_scope_denies_has_no_column_of_it() {
     }
     drop(srv);
     let header = |name: &str| {
-        let opened = engram_server::export::open_sealed_export(&d.p(&format!("exports/{name}")), &keys(&config)).expect("opens");
+        let opened = engram_server::export::open_sealed_export(&d.p(&format!("exports/7/1/{name}")), &keys(&config)).expect("opens");
         let whole = d.p(&format!("{name}.parquet"));
         std::fs::write(&whole, &opened.parquet).expect("write");
         let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(

@@ -27,6 +27,7 @@
 //! distinction is the whole file: `Err` is safe, `Ok(false)` on a pattern that
 //! should have matched is a silent hole.
 
+use engram_cypher::regex::prefilter::hir_of;
 use engram_cypher::regex::{Regex, RegexError};
 use engram_cypher::{Scope, Value, eval, parse_expression};
 
@@ -134,32 +135,48 @@ fn a_repetition_bomb_is_refused_rather_than_expanded() {
         );
     }
 
-    // `a{999}{999}` is refused too, but as a SYNTAX error rather than a size
-    // one: the second `{999}` has nothing to repeat. That is the more accurate
-    // diagnosis and the one Java gives. Pinned separately so that the
-    // distinction is deliberate rather than an accident of ordering — what
-    // matters is that it never compiles into "999 a's then five literal
-    // characters", which is what a permissive brace reading produced.
-    assert!(Regex::compile("a{999}{999}").is_err());
-    // A dangling quantifier with nothing to repeat is refused outright.
-    assert!(Regex::compile("{2}").is_err());
+    // A quantifier with nothing to repeat is refused outright; a count is
+    // passed over (below).
     assert!(Regex::compile("*").is_err());
 }
 
+/// A COUNT OF A COUNT COUNTS NOTHING, as in Java: `java.util.regex.Pattern` reads the second `{2}` of `a{2}{2}` as repeating
+/// the empty text. So it is `a{2}`, and no automaton grows by it, whatever number stands there.
 #[test]
-fn a_stacked_quantifier_composes_rather_than_being_refused() {
-    // A DOCUMENTED DIVERGENCE FROM JAVA, recorded rather than left to be
-    // discovered. Java rejects `a{2}{2}`; this engine reads it as `a{4}`,
-    // which is unambiguous and harmless — the composition is bounded, and the
-    // bomb version of it (`a{999}{999}`) is refused by the size limit above.
-    //
-    // It is pinned here because the SAFE outcome is the one to guard: what
-    // must never happen is the pattern compiling into something that matches a
-    // different set of strings, and `a{4}` is exactly what the characters say.
-    let re = Regex::compile("a{2}{2}").expect("composes");
-    assert!(re.is_full_match("aaaa"));
-    assert!(!re.is_full_match("aa"));
-    assert!(!re.is_full_match("aaaaa"));
+fn a_count_with_nothing_to_repeat_is_passed_over() {
+    for (pattern, same) in [
+        ("a{2}{2}", "a{2}"),
+        ("a{2}{3,}{0}", "a{2}"),
+        ("a{999}{999}", "a{999}"),
+        ("a*{3}", "a*"),
+        ("a{2}?{5}?b", "a{2}?b"),
+        ("(ab){2}{2}c", "(ab){2}c"),
+        ("{2}", ""),
+        ("{2}a", "a"),
+        ("(b|{3}){2}", "(b|){2}"),
+        ("(?:{2}a)", "(?:a)"),
+        ("[a{2}]{2}{2}", "[a{2}]{2}"),
+        // A `]` first in a class, or right after its `^`, is a letter of it.
+        ("[^](|{2})]", "[^]({|2})]"),
+        ("[](|{2})]{2}{2}", "[](|{2})]{2}"),
+        (r"\p{L}{2}{2}", r"\p{L}{2}"),
+        (r"\x{61}{2}", "a{2}"),
+        (r"a\{2}{2}", r"a\{2\}{2}"),
+    ] {
+        let (is, was) = (Regex::compile(pattern).expect(pattern), Regex::compile(same).expect(same));
+        for text in ["", "a", "aa", "aaa", "aaaa", "aaaaaa", "ab", "aab", "ababc", "ababababc", "b", "bb", "{", "{{", "a{2}}", "a{2}{2}", "22", "\u{e9}\u{e9}"] {
+            assert_eq!(is.is_full_match(text), was.is_full_match(text), "`{pattern}` is not `{same}` for `{text}`");
+        }
+        // What an index is asked for goes by the same reading: a row it leaves out is never looked at.
+        let condition = |p: &str| format!("{:?}", hir_of(p).expect(p));
+        assert_eq!(condition(pattern), condition(same), "`{pattern}`: an index is asked for other letters than it matches");
+    }
+    let re = Regex::compile("a{2}{2}").expect("compiles");
+    assert!(re.is_full_match("aa") && !re.is_full_match("aaaa"));
+    // A count that is none, or has its ends the wrong way round, is refused where Java refuses it.
+    for pattern in ["a{foo}", "a{2,1}", "a{2}{2,1}", "a{", "a{2"] {
+        assert!(Regex::compile(pattern).is_err(), "`{pattern}`");
+    }
 }
 
 #[test]
@@ -385,7 +402,7 @@ fn a_hex_escape_is_bounded_and_validated() {
 
 #[test]
 fn a_pattern_of_pure_metacharacters_refuses_rather_than_guesses() {
-    for pattern in ["*", "+", "?", "|*", "**", "{2}", "(*)", "[]", "[^]"] {
+    for pattern in ["*", "+", "?", "|*", "**", "(*)", "[]", "[^]"] {
         let out = Regex::compile(pattern);
         assert!(
             out.is_err(),

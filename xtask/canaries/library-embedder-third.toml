@@ -1,0 +1,197 @@
+# What the reading of a program's own embedding function and of the C edge
+# found, under gates of ServerSeam's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-third-a-key-that-is-none-is-read"
+gate = "D3"
+what = "a credential handed over with the kind that says there is none is read through its pointer all the same"
+file = "crates/engram-capi/src/ffi/exports_options.rs"
+old = '''
+                    if key_kind == consts::ENGRAM_EMBED_KEY_NONE {
+'''
+new = '''
+                    if key_kind == consts::ENGRAM_EMBED_KEY_NONE && spec.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+test = "a_c_program_connects_to_an_external_embedding_service"
+fn = "a_key_that_is_none_is_not_looked_at"
+expect = "a key of the kind NONE was read"
+
+[[canary]]
+name = "d3-third-an-ended-statement-asks-for-the-rest"
+gate = "D3"
+what = "a statement that was told to stop has a program's function called for all the rest of its batch, where each call answers at once"
+file = "crates/engram-server/src/own_embedder.rs"
+old = '''
+            if engram_graph::cancel_requested() {
+'''
+new = '''
+            if texts.is_empty() && engram_graph::cancel_requested() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "own_embedder::tests::a_statement_that_ended_asks_for_no_more_of_its_batch"
+expect = "a batch was asked for to its end for a statement that had ended"
+
+[[canary]]
+name = "d3-third-a-function-takes-the-built-in-ones-name"
+gate = "D3"
+what = "a program's function is given the name of the library's own embedder, and which of the two answers hangs on the order they were set in"
+file = "crates/engram/src/embed.rs"
+old = '''
+    if name == engram_server::built_in::NAME {
+'''
+new = '''
+    if name == engram_server::built_in::NAME && name.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+test = "a_c_programs_embedder_answers_and_its_failures_are_the_statements"
+fn = "the_name_of_the_librarys_own_embedder_is_refused_for_a_function"
+expect = "a function took the name of the library's own"
+
+[[canary]]
+name = "d3-third-a-session-is-closed-inside-the-callback"
+gate = "D3"
+what = "a session is closed from inside an embedding function of its database, which the header says is refused"
+file = "crates/engram-capi/src/safe/session.rs"
+old = '''
+        if e.code() == ErrorCode::Busy {
+'''
+new = '''
+        if e.code() == ErrorCode::Busy && session == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+test = "a_c_programs_embedder_answers_and_its_failures_are_the_statements"
+fn = "a_call_back_into_the_database_is_refused_as_busy_and_breaks_nothing"
+expect = "an idle one's time and close, from inside the function"
+
+[[canary]]
+name = "d3-third-a-database-let-go-of-inside-keeps-its-directory"
+gate = "D3"
+what = "a database whose last handle goes inside its own embedding function is closed on that function's thread, which cannot wait for itself, and keeps its directory for the life of the process"
+file = "crates/engram/src/database.rs"
+old = '''
+        if !open.called_from_its_embedder() {
+'''
+new = '''
+        if !open.called_from_its_embedder() || true {
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "what_a_program_lets_go_of_inside_its_own_embedder_is_let_go_of"
+fn = "the_last_handle_let_go_of_inside_the_function_frees_the_directory"
+expect = "keeps the directory for the process's life"
+
+[[canary]]
+name = "d3-third-a-call-nobody-waits-for-is-made"
+gate = "D3"
+what = "a call that waited its turn is made though its statement has ended, so statements that end fill the queue of a function that is slow"
+file = "crates/engram-server/src/own_embedder.rs"
+old = '''
+        if take_back(&mut state, call) {
+'''
+new = '''
+        if call.texts.is_empty() && take_back(&mut state, call) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "own_embedder::tests::a_call_that_waits_its_turn_goes_with_its_statement"
+expect = "a call was made that nobody waited for"
+
+[[canary]]
+name = "d3-third-a-close-nobody-waits-for-gives-up"
+gate = "D3"
+what = "the close of a database let go of inside its own embedding function gives up when that function takes longer than one wait, and its directory stays locked for the life of the process"
+file = "crates/engram/src/database.rs"
+old = '''
+            if !matches!(&closed, Err(e) if e.code() == ErrorCode::CloseIncomplete) {
+'''
+new = '''
+            if !matches!(&closed, Err(e) if e.code() == ErrorCode::CloseIncomplete) || closed.is_err() {
+'''
+
+[[canary.must_fail]]
+package = "engram"
+lib = true
+fn = "database::tests::a_close_nobody_waits_for_goes_on_until_the_function_has_returned"
+expect = "a close that gave up once keeps the directory for the process's life"
+
+[[canary]]
+name = "d3-third-a-lost-call-that-panics-stays-lost"
+gate = "D3"
+what = "a call nobody waits for counts as lost for ever where the function panics in the end, so a program's function is called no more after sixteen of them"
+file = "crates/engram-server/src/own_embedder.rs"
+old = '''
+                if lost {
+                    state.lost -= 1;
+'''
+new = '''
+                if lost && said.is_some() {
+                    state.lost -= 1;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "own_embedder::tests::a_lost_call_that_panics_is_lost_no_longer"
+expect = "never came: a call after they panicked"
+
+[[canary]]
+name = "d3-third-a-transaction-let-go-of-inside-waits"
+gate = "D3"
+what = "a transaction let go of inside an embedding function of its database is rolled back by asking a worker and waiting for it, and the worker waits for the function"
+file = "crates/engram/src/session.rs"
+old = '''
+        if self.tx == Tx::Open && self.conn.called_from_its_embedder() {
+            self.end(crate::embed::called_back());
+'''
+new = '''
+        if self.tx == Tx::Open && self.conn.called_from_its_embedder() {
+            if let Ok(frame) = wire::frame(wire::MSG_ROLLBACK, &[]) {
+                let _ = self.conn.send(frame).and_then(|_| self.conn.recv());
+            }
+            self.end(crate::embed::called_back());
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "what_a_program_lets_go_of_inside_its_own_embedder_is_let_go_of"
+fn = "a_transaction_let_go_of_inside_the_function_waits_for_nobody_and_leaves_nothing"
+expect = "the function answers"
+
+[[canary]]
+name = "d3-third-keys-nobody-could-ask-are-not-told-in-c"
+gate = "D3"
+what = "a C program that verifies a backup while the key manager is away is told that no key went unasked"
+file = "crates/engram-capi/src/safe/tools.rs"
+old = '''
+        ("keys_unasked", seq(report.keys_unasked)),
+    ]
+}
+
+pub(super) fn backup_result'''
+new = '''
+        ("keys_unasked", seq(report.keys_unasked * 0)),
+    ]
+}
+
+pub(super) fn backup_result'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+lib = true
+fn = "safe::tools::tests::keys_nobody_could_ask_are_counted_in_each_row"
+expect = "a backup's row does not say what could not be asked"

@@ -38,10 +38,9 @@ For a statement on its own, the answer says so:
 
 | answer | what is committed |
 |---|---|
-| `Neo.TransientError.*`, except `Transaction.Terminated` | nothing. Send it again |
-| `Neo.TransientError.Transaction.Terminated` | the server is shutting down. A `CALL { … } IN TRANSACTIONS` keeps the batches it committed. Drivers do not retry this |
+| `Neo.TransientError.*` | nothing. Send it again. After `Transaction.Terminated` the server is shutting down, so wait until it is back |
 | `Neo.ClientError.Statement.ExecutionFailed`, with a message that begins `the statement was refused once it had taken effect:` | **the statement.** Sent again, it writes again |
-| any other refusal of a `CALL { … } IN TRANSACTIONS` | the batches before the one that failed |
+| any other refusal of a `CALL { … } IN TRANSACTIONS` | the batches before the one that failed. If the statement was stopped, the message says how many batches and rows stand. Run again as it is, it writes them again |
 | `Neo.DatabaseError.General.UnknownError` | not known. Check |
 | the connection closed with no answer | not known. Send it again only if running it twice does no harm, such as a `MERGE` on a key. A managed transaction does send it again |
 
@@ -53,7 +52,7 @@ For a statement on its own, the answer says so:
 |---|---|---|
 | `Neo.TransientError.Transaction.Outdated` | another commit changed what this one relied on. Nothing was published | run the transaction again |
 | `Neo.TransientError.Transaction.MaximumTransactionLimitReached` | the graph already holds 16 views of its past, for transactions, pins and point-in-time reads | retry when one has ended. Release [pins](./procedures-snapshots.md#pins) you no longer need |
-| `Neo.TransientError.Transaction.Terminated` | the server closed before the statement finished. Drivers do not retry this one | reconnect when the server is back |
+| `Neo.TransientError.Transaction.Terminated` | the server closed before the statement finished. Of the official drivers, only .NET retries this one | reconnect when the server is back |
 | `Neo.TransientError.General.MemoryPoolOutOfMemoryError` | the server is short of memory, or results you have not read take all the room allowed | read or discard open results, then retry. If it persists, see [Tuning](tuning-memory.md#statements-are-refused-for-memory) |
 | `Neo.TransientError.General.RateLimitExceeded` | a limit on statements or rows was reached, for you or your tenant | wait `retry_after_ms`. See [`[limits]`](configuration-limits.md#limits) |
 | `Neo.TransientError.General.ConnectionLimitExceeded` | too many connections, for the server, your identity or your tenant | close idle connections or use a smaller pool |
@@ -67,22 +66,27 @@ For a statement on its own, the answer says so:
 
 | code | meaning | what to do |
 |---|---|---|
-| `Neo.ClientError.Statement.SyntaxError` | the statement does not parse, or a planner hint names a label its variable does not have | fix the text. The message gives a byte offset |
-| `Neo.ClientError.Statement.SemanticError` | it parses but cannot run as written. This includes the row budget and most procedure refusals | change the statement. For the row budget, return or materialise less |
-| `Neo.ClientError.Statement.NotSupported` | a construct or procedure Engram does not have | see [Cypher support](../using/cypher-support-gaps.md#what-is-missing) |
-| `Neo.ClientError.Statement.ArgumentError` | a bad argument or a failed evaluation: a wrong operand type, a division by zero, a date out of range | fix the value |
+| `Neo.ClientError.Statement.SyntaxError` | the statement does not parse, its types cannot fit, a function does not exist, or a planner hint names a label its variable does not have | fix the text. The message gives a byte offset |
+| `Neo.ClientError.Statement.SemanticError` | it parses but cannot run as written. This includes the row budget, a bad regular expression and most procedure refusals | change the statement. For the row budget, return or materialise less |
+| `Neo.ClientError.Statement.NotSupported` | a construct Engram does not have | see [Cypher support](../using/cypher-support-gaps.md#what-is-missing) |
+| `Neo.ClientError.Statement.ArgumentError` | a value of the right type that will not do, such as `left('a', -1)` or a date that does not exist. Also the wrong number of arguments | fix the value |
+| `Neo.ClientError.Statement.ArithmeticError` | a division of integers by zero, or an integer past 64 bits | fix the value |
+| `Neo.ClientError.Statement.EntityNotFound` | the node or relationship was deleted, or is not there | read it again |
 | `Neo.ClientError.Statement.ParameterMissing` | the statement names parameters you did not send. The message lists them | send them |
-| `Neo.ClientError.Statement.TypeError` | a node, relationship, path or unsupported structure was sent as a parameter | send its `elementId` |
+| `Neo.ClientError.Statement.TypeError` | a value of the wrong type that shows only as the statement runs, such as `toUpper(n.age)` where `n.age` is a number; a map stored as a property, or a node, relationship, path or unsupported structure sent as a parameter | fix the type. For a node send its `elementId` |
 | `Neo.ClientError.Statement.AccessMode` | a write in a transaction or statement opened for reading | open it for writing |
 | `Neo.ClientError.Statement.InvalidUsage` | `PULL` or `DISCARD` with no open result, or an unknown `qid` | a driver error |
-| `Neo.ClientError.Statement.ExecutionFailed` | the graph refused it, such as deleting a node that still has relationships. Also a failure after some of its writes took effect | read the message. Check the data before you run it again |
+| `Neo.ClientError.Statement.ExecutionFailed` | the graph refused it. Also a failure after some of its writes took effect | read the message. Check the data before you run it again |
+| `Neo.ClientError.Procedure.ProcedureNotFound` | no such procedure | see [the list](./procedures.md), or `SHOW PROCEDURES` |
+| `Neo.ClientError.Procedure.ProcedureCallFailed` | an APOC function or procedure failed | read the message |
+| `Neo.ClientError.Procedure.ProcedureTimedOut` | `db.awaitIndex` ran out of time | wait longer |
 | `Neo.ClientError.Request.Invalid` | a malformed request, such as an unknown `mode` or a bad `n` | a driver or client error |
 
 ### Client: the schema
 
 | code | meaning | what to do |
 |---|---|---|
-| `Neo.ClientError.Schema.ConstraintValidationFailed` | a write would break a constraint | change the data. The message names the label and properties |
+| `Neo.ClientError.Schema.ConstraintValidationFailed` | a write would break a constraint: at the statement for a value already taken, at the `COMMIT` of an explicit transaction for a missing property or a wrong type. Also `DELETE` of a node that still has relationships | change the data. The message names the label and properties. For the delete use `DETACH DELETE` |
 | `Neo.ClientError.Schema.ConstraintCreationFailed` | existing data breaks the constraint you are creating | clean the data, then create it |
 | `Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists` | the same rule exists | nothing, or use `IF NOT EXISTS` |
 | `Neo.ClientError.Schema.ConstraintAlreadyExists` | a constraint already covers this | drop it first, or keep it |
@@ -100,7 +104,7 @@ five "already exists" codes.
 |---|---|---|
 | `Neo.ClientError.Transaction.TransactionTimedOut` | the statement ran past the server's timeout | make it cheaper, or raise `statement_timeout_seconds` |
 | `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` | it ran past the `tx_timeout` your client set | raise your timeout |
-| `Neo.ClientError.Transaction.Terminated` | your client sent `RESET` or disconnected, or the read timeout closed the connection | nothing, if you meant it |
+| `Neo.ClientError.Transaction.Terminated` | your client sent `RESET` or disconnected, the read timeout closed the connection, an administrator stopped the transaction, or its graph was dropped. For a `CALL { … } IN TRANSACTIONS` with batches committed, also the server's shutdown and an expired login | nothing, if you meant it. The message says which batches stand |
 | `Neo.ClientError.Transaction.TransactionStartFailed` | a transaction is already open, or the point you asked to read is no longer held | end the first one, or take a newer bookmark |
 | `Neo.ClientError.Transaction.TransactionCommitFailed` | the commit failed. Nothing was published | read the message |
 | `Neo.ClientError.Transaction.InvalidBookmark` | a bookmark this server did not issue for this graph | drop it |
@@ -115,7 +119,10 @@ five "already exists" codes.
 | `Neo.ClientError.Security.TokenExpired` | the credential expired | get a new one and log in again |
 | `Neo.ClientError.Security.AuthenticationRateLimit` | too many failed logins | wait. There is no `retry_after_ms`, so a guesser learns nothing |
 | `Neo.ClientError.Security.Forbidden` | you are logged in and may not do this | ask for the [grant](../using/administration.md) the message names |
-| `Neo.ClientError.Database.DatabaseNotFound` | the graph or database named is not served to you. One message covers every reason | check the realm, the namespace and the `db` name, which must be `neo4j` |
+| `Neo.ClientError.Database.DatabaseNotFound` | the graph or database named is not served to you. One message covers every reason | check the realm, the namespace and the [database](../using/databases.md) name. To someone who may list a stopped database, the message says that it is stopped |
+| `Neo.ClientError.Database.ExistingDatabaseFound` | the namespace has a database of this name | use another name, or `CREATE DATABASE … IF NOT EXISTS` |
+| `Neo.ClientError.Database.DatabaseLimitReached` | the namespace has as many databases as it may, or the tenant dropped as many as it may in a day | drop one, wait, or raise the [limit](./configuration-limits.md#databases-in-limits) |
+| `Neo.ClientError.General.WriteOnReadOnlyAccessDatabase` | the database is `READ ONLY` | write elsewhere, or ask its administrator to open it to writes |
 
 ### Database
 
@@ -126,8 +133,9 @@ five "already exists" codes.
 | `Neo.DatabaseError.Transaction.TransactionCommitFailed` | the store could not publish the commit, for example because the log could not be written | check the server's disk and log |
 | `Neo.DatabaseError.Transaction.TransactionStartFailed` | a point-in-time view could not be opened | check the server log |
 | `Neo.DatabaseError.Schema.ConstraintCreationFailed` | at `COMMIT`, a constraint the transaction created does not fit the data. Nothing was published | clean the data, then create it |
+| `Neo.DatabaseError.Schema.IndexDropFailed`, `Neo.DatabaseError.Schema.ConstraintDropFailed` | there is no index or constraint of that name | use `IF EXISTS` |
 
-These 46 `Neo` codes and one `Engram` code are all the server sends. `engram_bolt_failures_by_code_total` counts
+These 56 `Neo` codes and one `Engram` code are all the server sends. `engram_bolt_failures_by_code_total` counts
 failures by code (see [Observability](./observability.md)).
 
 ## What a client receives

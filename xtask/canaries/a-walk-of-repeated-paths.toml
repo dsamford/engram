@@ -1,0 +1,242 @@
+# The walk of a MATCH of repeated paths: what is a path, what of it a session sees, and
+# which a selector takes.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-paths-a-hidden-node-is-walked-over"
+gate = "D3"
+what = "a node the session may not see is walked over as any other, and a selector counts the paths over it"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+        if !self.node_may_be_seen(made)? {
+            return Ok(false);
+        }
+'''
+new = '''
+        let _ = self.node_may_be_seen(made)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::what_a_session_may_not_see_is_not_there"
+expect = "a hidden node too"
+
+[[canary]]
+name = "d3-paths-a-hidden-relationship-is-walked-over"
+gate = "D3"
+what = "a relationship of a type the session may not see is walked over"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+            if !self.may_see(sight, &value)? {
+                return Ok(false);
+            }
+'''
+new = '''
+            let _ = self.may_see(sight, &value)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::what_a_session_may_not_see_is_not_there"
+expect = "a hidden type"
+
+[[canary]]
+name = "d3-paths-a-hidden-first-node-begins-one"
+gate = "D3"
+what = "a path begins at a node the session may not see"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+        if !walk.node_may_be_seen(0)? {
+            continue;
+        }
+'''
+new = '''
+        let _ = walk.node_may_be_seen(0)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::what_a_session_may_not_see_is_not_there"
+expect = "a hidden first node"
+
+[[canary]]
+name = "d3-paths-a-relationship-is-walked-twice"
+gate = "D3"
+what = "a path goes over a relationship it has gone over"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+            if taken.binary_search(&e.rel).is_ok() {
+'''
+new = '''
+            if taken.binary_search(&e.rel).is_ok() && taken.len() > 1 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::it_answers_what_the_definition_says"
+expect = "every path"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::the_way_back_is_found_wherever_there_is_one"
+expect = "the way back:"
+
+[[canary]]
+name = "d3-paths-the-paths-of-a-clause-share-a-relationship"
+gate = "D3"
+what = "a second path of a clause goes over a relationship of the first"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+        taken.extend_from_slice(self.used);
+'''
+new = '''
+        taken.extend_from_slice(&self.used[..0]);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::the_paths_of_a_clause_share_no_relationship"
+expect = "each relationship once"
+
+[[canary]]
+name = "d3-paths-a-longer-path-is-taken-beside-the-shortest"
+gate = "D3"
+what = "ALL SHORTEST takes a length more than it is asked for"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+            for node in reached {
+                *taken.entry(node).or_default() += 1;
+            }
+'''
+new = '''
+            for node in reached {
+                *taken.entry(node).or_default() += u64::from(length > 1);
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::it_answers_what_the_definition_says"
+expect = "before:"
+
+[[canary]]
+name = "d3-paths-the-way-back-goes-over-the-way-out"
+gate = "D3"
+what = "the shortest way back to the first node is looked for among the shortest ways out, and is not found where it is longer than they are"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+        let back_by_itself = leg.min == 0 || leg.hops.iter().all(|h| h.dir != Dir::Both);
+'''
+new = '''
+        let back_by_itself = leg.min <= 1 || leg.hops.iter().all(|h| h.dir != Dir::Both);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::it_answers_what_the_definition_says"
+expect = "before:"
+
+[[canary]]
+name = "d3-paths-a-list-is-left-turned-round"
+gate = "D3"
+what = "a path walked from its last node tells its lists from the last to the first"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+                    let back: Vec<Value> = list.iter().rev().cloned().collect();
+'''
+new = '''
+                    let back: Vec<Value> = list.to_vec();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::a_repeated_parts_names_are_lists_in_the_order_written"
+expect = "from its last node"
+
+[[canary]]
+name = "d3-paths-a-subquery-reads-a-name-beside-the-part"
+gate = "D3"
+what = "a repeated part that asks by a subquery whose names cannot be told is let through"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+            if exists_subquery_updates(e) {
+                continue;
+            }
+            return refused(
+'''
+new = '''
+            if exists_subquery_updates(e) || group.is_some() {
+                continue;
+            }
+            return refused(
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::clause_tests::a_repeated_parts_names_are_its_own"
+expect = "by one of every name"
+
+[[canary]]
+name = "d3-paths-a-longer-way-is-left-out-for-a-node-that-asks-by-the-way"
+gate = "D3"
+what = "a node come to before is not come to again where its map reads how long the way was, and the longer way that meets it is never walked"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+            && !the_end_asks_by_the_way
+'''
+new = '''
+            && (!the_end_asks_by_the_way || leg.min <= 1)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::a_last_node_that_counts_its_way_is_come_to_by_the_longer_one"
+expect = "by the longer way"
+
+[[canary]]
+name = "d3-paths-the-ways-back-leave-each-other-out"
+gate = "D3"
+what = "a node come to from one relationship of the first node is left out of the ways that begin with another, and where two of them meet on a ring neither goes on to the way back"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+                    let began = if ways == Ways::Back && length == 1 { self.links[made].rel } else { began };
+'''
+new = '''
+                    let began = if ways == Ways::Back && length == 1 { self.links[made].rel.min(0) } else { began };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::the_way_back_is_found_wherever_there_is_one"
+expect = "the way back:"
+
+[[canary]]
+name = "d3-paths-a-last-nodes-map-does-not-know-its-own-leg"
+gate = "D3"
+what = "the map of the node after a repeated part is asked without that part's names, so a statement that reads one there fails"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+                    match self.bound(at, leg + 1)? {
+'''
+new = '''
+                    match self.bound(at, leg)? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::walk_tests::a_last_node_that_counts_its_way_is_come_to_by_the_longer_one"
+expect = "UnknownVar"

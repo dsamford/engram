@@ -37,6 +37,9 @@ impl LogSink for Lines {
 /// Forty `Far`s, precision locking on.
 fn graph() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    // Past the cap a label is held whole, as it is past the room for the
+    // prints of values (ledger L-2770), which this does without filling.
+    g.set_restrictions_cap_for_test(10_000);
     for i in 0..40i64 {
         let props = BTreeMap::from([
             ("id".to_string(), Value::Int(i)),

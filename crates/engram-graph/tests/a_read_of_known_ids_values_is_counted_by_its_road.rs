@@ -11,10 +11,13 @@
 //!   written (`serial_in_txn`), with no executor wider than one
 //!   (`serial_no_executor`), or under the 1,024 ids a split is worth
 //!   (`serial_under_min`);
-//! * a gather of one property, one point read per id (`per_property`), as a
-//!   relationship property the memo lacks is read;
+//! * a gather of one property, one point read per id, on one thread
+//!   (`per_property`), which few roads still take;
 //! * a walk of the ids' span, one property at a time (`span_walk`), where the
 //!   ids lie close together.
+//!
+//! The relationship properties the memo lacks are gathered together (ledger
+//! L-2777).
 //!
 //! The counters are the process's, so the tests here take one lock and run
 //! one at a time, each reading them before and after what it measures.
@@ -380,10 +383,10 @@ fn a_seek_whose_ids_lie_close_together_is_read_by_walking_their_span() {
     );
 }
 
-/// A relationship property the memo of earlier reads lacks is gathered one
-/// property at a time.
+/// A relationship property the memo of earlier reads lacks is gathered from
+/// the relationships' records, with whatever else is asked of them.
 #[test]
-fn a_relationship_property_the_memo_lacks_is_gathered_a_property_at_a_time() {
+fn a_relationship_property_the_memo_lacks_is_gathered_from_the_records() {
     let _one = one_at_a_time();
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     stmt(
@@ -398,13 +401,13 @@ fn a_relationship_property_the_memo_lacks_is_gathered_a_property_at_a_time() {
             BTreeMap::new(),
         );
     });
-    let r = road("per_property");
+    let r = road("serial_under_min");
     assert!(
         gathers[r] >= 1,
-        "the relationships' properties were not counted as gathered one at a time: {gathers:?}"
+        "the relationships' property was not counted as gathered from their records: {gathers:?}"
     );
     assert!(
         ids[r] >= 40,
-        "the per-property gather was not counted with its ids: {ids:?}"
+        "the gather was not counted with its ids: {ids:?}"
     );
 }

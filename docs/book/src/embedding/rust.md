@@ -10,7 +10,7 @@ The crate is not on crates.io. Use a path or git dependency:
 
 ```toml
 [dependencies]
-engram = { git = "https://github.com/dsamford/engram" }
+engram = { git = "https://github.com/dsamford/engram", tag = "v0.3.2" }
 ```
 
 The one Cargo feature, `server`, is on by default and adds [Bolt serving](./serving.md).
@@ -163,7 +163,8 @@ fn record_events(db: &Database) -> Result<(), Error> {
 
 Statements run on the database's own worker threads, one for each available CPU unless you set `workers`. One
 session uses one worker at a time, so use several sessions to run statements in parallel. A statement blocks the
-calling thread. In async code, call it from a blocking task.
+calling thread. In async code, call it from a blocking task. Give a calling thread at least 512 KiB of stack: musl gives
+128 KiB where nobody says otherwise.
 
 ## Skip Cypher for simple work
 
@@ -185,6 +186,12 @@ for row in g.neighbors(ada, Direction::Outgoing, Some("WROTE"))?.iter() {
 
 Each call is one statement, so a loop of calls costs a statement each. See
 [Typed graph operations](./rust-api.md#typed-graph-operations).
+
+## Go further
+
+- [Limit or stop a statement](./rust-api.md#limit-or-stop-a-statement) from another thread.
+- [Turn text into vectors](./rust-api.md#turning-text-into-vectors) with a function of yours, a service or a built-in model.
+- [Back up a running database](./rust-api.md#back-up-a-running-database).
 
 ## Close
 

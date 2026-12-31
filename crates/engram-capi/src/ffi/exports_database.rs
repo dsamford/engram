@@ -153,6 +153,11 @@ pub unsafe extern "C" fn engram_database_health(
 ///                                       no label: one row a counter. A
 ///                                       counter kept as several labelled
 ///                                       series is not in this report
+/// metrics       text                    every counter, the labelled ones too, in
+///                                       one row, as one text: what the
+///                                       database's Prometheus listener
+///                                       would answer. They are the
+///                                       process's
 /// store         segments, tail_versions, durable_seq
 /// memory        adjacency_tables, adjacency_bytes, memberships,
 ///               membership_bytes, range_indexes, range_index_bytes,
@@ -203,6 +208,61 @@ pub unsafe extern "C" fn engram_database_report(
             // call, as this function's contract in engram.h requires (rule
             // 1); the borrow does not leave its closure.
             let result = unsafe { with_text("name", name, name_len, |name| database::report(database, name)) }?;
+            out.put(result);
+            Ok(())
+        },
+    )
+}
+
+/// Back the paged database up to `directory`, which is absent or empty, while
+/// it runs: what `BACKUP STORE TO` does, and `engram_restore_paged` restores.
+/// Returns once the backup is whole. Statements go on meanwhile, on this
+/// handle's other threads; what commits after the cut isn't in it.
+///
+/// Begun only where the directory's volume has room for the copy and the
+/// setting `backup_reserve_mb` beside it: unless set, the larger of a twentieth
+/// of that volume and 20 GiB. One backup runs at a time; another is refused with
+/// `ENGRAM_ERR_BUSY`. A close ends one that runs, with `ENGRAM_ERR_CLOSED`, and
+/// one that did not come to its end is taken by no restore.
+///
+/// On a database that authenticates its sessions it is refused with
+/// `ENGRAM_ERR_NOT_OFFERED`: there a backup is a right, asked for in a session by
+/// `BACKUP STORE TO`. A database whose `storage` is `durable` is backed up by
+/// `engram_backup`.
+///
+/// The result's one row is `engram_backup`'s, of the log the backup holds beside
+/// its segments. It is not read back, so `keys_unasked` is 0 and says nothing:
+/// `engram_verify_backup_with` asks.
+///
+/// # Safety
+///
+/// `directory` is an input of `directory_len` bytes (rule 1). `result_out` is
+/// a required out-parameter (rule 2). `error_out` may be null (rule 3).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engram_database_backup(
+    database: EngramDatabase,
+    directory: *const u8,
+    directory_len: usize,
+    result_out: *mut EngramResult,
+    error_out: *mut EngramError,
+) -> i32 {
+    guard::call(
+        database,
+        // SAFETY: `error_out` is null or writable, as this function's
+        // contract in engram.h requires (rule 3).
+        unsafe { ErrorOut::new(error_out) },
+        || {
+            // SAFETY: `result_out` is writable, as this function's contract
+            // in engram.h requires (rule 2).
+            let out = unsafe { Out::new("result_out", result_out) }?;
+            // SAFETY: `directory` is readable for `directory_len` bytes for
+            // the whole call, as this function's contract in engram.h requires
+            // (rule 1); the borrow does not leave its closure.
+            let result = unsafe {
+                with_text("directory", directory, directory_len, |directory| {
+                    database::backup(database, directory)
+                })
+            }?;
             out.put(result);
             Ok(())
         },

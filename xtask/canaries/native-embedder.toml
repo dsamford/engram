@@ -1,0 +1,165 @@
+[[canary]]
+name = "d3-builtin-a-file-of-another-sum-is-used"
+gate = "D3"
+what = "a model's file is used though its sum is not the one it was named by"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+        if let Some(due) = due.filter(|due| *due != sum) {
+'''
+new = '''
+        if let Some(due) = due.filter(|due| due.is_empty() && *due != sum) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_built_in_embedder_is_off_until_a_folder_is_named"
+fn = "its_model_is_counted_given_back_and_held_to_the_files_it_was_named_by"
+expect = "another file than it was named by"
+
+[[canary]]
+name = "d3-builtin-a-weights-file-may-overlap-itself"
+gate = "D3"
+what = "a weights' file whose tensors lie over each other is read on"
+file = "crates/engram-embed/src/file.rs"
+old = '''
+            if from != end || to < from {
+'''
+new = '''
+            if to < from {
+'''
+
+[[canary.must_fail]]
+package = "engram-embed"
+test = "a_file_that_is_not_the_model_is_refused_before_anything_is_taken_for_it"
+fn = "a_weights_file_with_one_thing_wrong_is_refused"
+expect = "a stretch that overlaps"
+
+[[canary]]
+name = "d3-builtin-a-mark-somebody-wrote-is-a-mark"
+gate = "D3"
+what = "a mark of the model's that stands in a user's text is taken for one"
+file = "crates/engram-embed/src/words.rs"
+old = '''
+            if !a.special {
+'''
+new = '''
+            if !a.special || a.id > 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-embed"
+test = "a_text_is_cut_into_the_words_the_model_was_taught"
+fn = "a_text_is_split_first_and_joined_within_its_pieces"
+expect = "is cut otherwise"
+
+[[canary]]
+name = "d3-builtin-the-oldest-is-always-next"
+gate = "D3"
+what = "one tenant's many texts keep every other tenant waiting for all of them"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+            .min_by_key(|(n, realm)| (*realm <= self.last, *realm, *n))
+'''
+new = '''
+            .min_by_key(|(n, realm)| (realm.1 == u32::MAX, *n))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::the_turn_goes_round_the_tenants"
+expect = "a tenant had a second turn before another had its first"
+
+[[canary]]
+name = "d3-builtin-a-stop-waits-for-a-layer"
+gate = "D3"
+what = "a stop waits for the whole of a weight to be gone through"
+file = "crates/engram-embed/src/modernbert.rs"
+old = '''
+            if stop() {
+                return Err(Stopped);
+'''
+new = '''
+            if from == 0 && stop() {
+                return Err(Stopped);
+'''
+
+[[canary.must_fail]]
+package = "engram-embed"
+test = "a_vector_is_what_a_slow_plain_computation_gives"
+fn = "a_stop_is_heard_within_a_layer"
+expect = "a stop is looked for"
+
+[[canary]]
+name = "d3-builtin-a-model-nothing-vouches-for-is-used"
+gate = "D3"
+what = "a known model is used in a build that has no vectors to check it by"
+file = "crates/engram-embed/src/model.rs"
+old = '''
+        if known && due.len() != CHECKED.len() * width {
+'''
+new = '''
+        if known && due.is_empty() {
+            return Ok(());
+        }
+        if known && due.len() != CHECKED.len() * width {
+'''
+
+[[canary.must_fail]]
+package = "engram-embed"
+test = "a_vector_is_what_a_slow_plain_computation_gives"
+fn = "a_known_model_that_fails_its_own_check_is_not_used"
+expect = "a model nothing vouches for was taken"
+
+[[canary]]
+name = "d3-builtin-the-memory-line-does-not-name-it"
+gate = "D3"
+what = "the model the built-in embedder holds is told as unattributed"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        .saturating_add(report.embedding_model_bytes)
+'''
+new = '''
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_memory_line_names_the_builds_in_flight"
+fn = "the_memory_line_names_what_the_graphs_hold_beside_their_derived_structures"
+expect = "what the line calls unattributed still holds what it names"
+
+[[canary]]
+name = "d3-builtin-it-is-read-without-room"
+gate = "D3"
+what = "the built-in embedder's model is read again with no room for it under the memory ceiling"
+file = "crates/engram-graph/src/build_budget.rs"
+old = '''
+            reserve(bytes, gave).ok().map(|room| Room { _held: room })
+'''
+new = '''
+            reserve(bytes, gave).ok().or_else(|| Some(reserve_always(bytes))).map(|room| Room { _held: room })
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_built_in_embedder_is_off_until_a_folder_is_named"
+fn = "its_model_is_counted_given_back_and_held_to_the_files_it_was_named_by"
+expect = "there is no room"
+
+[[canary]]
+name = "d3-builtin-another-word-stands-for-a-byte-without-one"
+gate = "D3"
+what = "a byte the word list has no word for is taken for the list's first word"
+file = "crates/engram-embed/src/tokenizer.rs"
+old = '''
+        let ids: Vec<u32> = bytes.iter().filter_map(|b| self.words.byte(*b)).collect();
+'''
+new = '''
+        let ids: Vec<u32> = bytes.iter().map(|b| self.words.byte(*b).unwrap_or(1)).collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-embed"
+test = "a_text_is_cut_into_the_words_the_model_was_taught"
+fn = "a_byte_without_a_word_is_left_out_and_its_neighbours_are_joined"
+expect = "is cut otherwise by a list without a word for each byte"

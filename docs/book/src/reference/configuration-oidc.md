@@ -33,8 +33,8 @@ sequenceDiagram
 
 ## `[[oidc.issuer]]` — single sign-on
 
-URLs must be `https`, or `http` to `localhost` or an IPv4 loopback address.
-`http://[::1]` is refused.
+URLs must be `https`, or `http` to this machine (`localhost`, `127.x.x.x` or `[::1]`), without a user or password in them. No
+redirect is followed: if the discovery document or the key set is behind one, name its place with `jwks_uri`.
 
 | key | type | default | effect |
 |---|---|---|---|

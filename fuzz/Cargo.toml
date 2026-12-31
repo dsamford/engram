@@ -100,6 +100,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "csv_records"
+path = "fuzz_targets/csv_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "range_index_decode"
 path = "fuzz_targets/range_index_decode.rs"
 test = false

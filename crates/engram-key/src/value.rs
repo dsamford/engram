@@ -94,6 +94,11 @@ impl Tag {
     /// rule steps over it by its u32 length), then a u32 count and each element
     /// as its own tagged, length-framed encoding. Packed lists cannot hold
     /// variable-width elements, so this envelope carries them instead.
+    ///
+    /// Behind the last element, within the length, there may be a MARK that says
+    /// it is something else: `mark:u8 | srid:u32`, the mark [`Tag::POINT_2D`]'s
+    /// or [`Tag::POINT_3D`]'s byte, is a point of its two or three FLOAT64. So
+    /// whoever walks a record steps by the length and never by the count.
     pub const LIST_TEMPORAL: Tag = Tag(0x08);
     // ── Temporal (Bolt-facing; payloads mirror what PackStream needs) ───
     /// Days since the epoch, i64.
@@ -113,6 +118,9 @@ impl Tag {
     /// arithmetic (a month is not a fixed length).
     pub const DURATION: Tag = Tag(0x16);
     // ── Spatial block (FC-5) ────────────────────────────────────────────
+    // A property's point is not stored under these: a version from before there
+    // were points refuses the record that holds one. It is a LIST_TEMPORAL with
+    // the tag's byte as its mark.
     /// FC-5: `srid:u32 │ x:f64 │ y:f64` — 20 bytes, exactly.
     pub const POINT_2D: Tag = Tag(0x70);
     /// FC-5: `srid:u32 │ x:f64 │ y:f64 │ z:f64` — 28 bytes, exactly.

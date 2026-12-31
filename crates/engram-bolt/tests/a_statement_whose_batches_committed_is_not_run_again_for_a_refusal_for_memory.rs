@@ -76,7 +76,8 @@ fn refused_after_batches() -> String {
 /// What a statement refused once it took effect is answered with.
 const TOOK_EFFECT_CODE: &str = "Neo.ClientError.Statement.ExecutionFailed";
 const TOOK_EFFECT: &str = "the statement was refused once it had taken effect:";
-const COMMITTED: &str = "its writes were committed before it was refused";
+const COMMITTED: &str = "what 3 batches of its CALL { ... } IN TRANSACTIONS, of 30 rows, had committed before it was \
+                         refused stands, and nothing it wrote after them does";
 
 /// What a refusal for memory that took no effect is answered with.
 const TRANSIENT: &str = "Neo.TransientError.General.MemoryPoolOutOfMemoryError";
@@ -233,8 +234,8 @@ fn batches_written(g: &Graph) -> Vec<Vec<Value>> {
 
 /// A STATEMENT WHOSE BATCHES COMMITTED AND THAT WAS THEN REFUSED FOR MEMORY
 /// IS ANSWERED AS COMMITTED AND NEVER RUN AGAIN. Its thirty nodes are there
-/// once; the client is told `ExecutionFailed`, that the statement took effect
-/// and its writes were committed, and what it held; no row goes out; the
+/// once; the client is told `ExecutionFailed`, that the statement took effect,
+/// that its batches alone stand, and what it held; no row goes out; the
 /// server runs nothing again; and the refusal is counted once. The body ran
 /// on the general path: the lanes stood aside for the recording transaction,
 /// and nothing came up wrapped.
@@ -266,7 +267,7 @@ fn a_statement_whose_batches_committed_and_that_was_then_refused_for_memory_is_a
     );
     assert!(
         message.starts_with(TOOK_EFFECT) && message.contains(COMMITTED) && message.contains(HELD),
-        "the answer does not say the statement took effect, its writes were committed, and what it held: \
+        "the answer does not say the statement took effect, that its batches alone stand, and what it held: \
          {message}"
     );
     assert!(

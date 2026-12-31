@@ -1,0 +1,114 @@
+# A range index is carried over writes whatever other values its property holds.
+
+[[canary]]
+name = "d3-one-value-out-of-order-has-the-index-built-after-every-write"
+gate = "D3"
+what = "a range index that holds one value it cannot order, a boolean or a list among numbers, is built again from every node of its label after each write of the property"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let mut next: Option<engram_store::RangeIndex> = None;
+        if !bodied.is_empty() {
+'''
+new = '''
+        let mut next: Option<engram_store::RangeIndex> = None;
+        if snap.value.unindexable() > 0 {
+            return None;
+        }
+        if !bodied.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_with_values_it_cannot_order_is_carried_over_writes"
+fn = "an_index_built_over_such_values_is_carried_over_every_write"
+expect = "was built again after a write"
+
+[[canary]]
+name = "d3-a-value-under-no-key-stays-under-its-old-one"
+gate = "D3"
+what = "a file caught up at a start leaves a node that holds a value of another kind now under the key it had, so a seek of the old value reads it for nothing and the index is not what a build makes"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if key.is_some() || in_index {
+'''
+new = '''
+            if key.is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_file_of_an_older_set_is_adopted_over_what_followed_it"
+fn = "a_file_beside_values_the_index_cannot_order_is_adopted_and_caught_up"
+expect = "answers otherwise than a fresh build"
+
+[[canary]]
+name = "d3-an-index-is-not-told-of-a-value-it-cannot-order"
+gate = "D3"
+what = "a list that is under no key, for it holds a NaN or is long, is carried into an index over one property as no value where it is written after the index was built, so the index says that it left none out, and a page read in its order lacks the node that comes first"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let met = if snap.value.unindexable() > 0 { 0 } else { unordered };
+'''
+new = '''
+        let met = if snap.value.unindexable() > 0 { 0 } else { unordered.min(0) };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_in_its_indexs_order_lacks_no_value_of_another_kind"
+fn = "an_index_over_one_property_is_told_of_a_value_under_no_key"
+expect = "a page by one property lacks a node ORDER BY puts first"
+
+[[canary]]
+name = "d3-an-earlier-index-files-count-is-believed"
+gate = "D3"
+what = "a range index's file written by a version that did not count such a value is believed where it says there is none"
+file = "crates/engram-store/src/index.rs"
+old = '''
+        let unindexable = if v4 || magic == Self::MAGIC { unindexable } else { LEFT_OUT_NOT_KNOWN };
+'''
+new = '''
+        let unindexable = if v4 || magic == Self::MAGIC { unindexable } else { unindexable.max(0) };
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "an_index_orders_typed_temporals"
+fn = "an_index_says_that_it_holds_only_strings_where_it_does"
+expect = "an earlier file's count was believed"
+
+[[canary]]
+name = "d3-a-views-index-is-not-told-of-a-value-it-cannot-order"
+gate = "D3"
+what = "a transaction's view takes the index from its graph over a boolean or a list written since, and the index says that it holds every value"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        Some(std::sync::Arc::new(carried.having_met(met)))
+'''
+new = '''
+        Some(std::sync::Arc::new(carried.having_met(met.min(0))))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_with_values_it_cannot_order_is_carried_over_writes"
+fn = "an_index_says_when_it_has_come_to_hold_a_value_it_cannot_order"
+expect = "a view's index says that it holds every value"
+
+[[canary]]
+name = "d3-an-adopted-index-is-not-told-of-a-value-it-cannot-order"
+gate = "D3"
+what = "a start catches an index file up over a boolean or a list written since, and the index says that it holds every value"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            Some(next) => Ok((std::sync::Arc::new(next.having_met(met)), read)),
+'''
+new = '''
+            Some(next) => Ok((std::sync::Arc::new(next.having_met(met.min(0))), read)),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_range_index_file_of_an_older_set_is_adopted_over_what_followed_it"
+fn = "a_file_caught_up_over_a_value_the_index_cannot_order_says_so"
+expect = "what the adopted index over"

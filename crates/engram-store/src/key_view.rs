@@ -496,7 +496,7 @@ impl MaintenanceView {
     /// session it ran in. It holds no remote unwraps, as the views nested in
     /// it resolve their keys at their own starts: nothing is read under it,
     /// so nothing waits on a custodian under a latch. `cargo xtask hygiene`
-    /// holds its call sites to the one reviewed for it.
+    /// holds its call sites to those reviewed for it.
     pub fn administrative_statement() -> Arc<KeyView> {
         Arc::new(KeyView {
             reach: Reach::Nothing,

@@ -1,0 +1,112 @@
+# A read's lone hop whose far end a unique key of its row names reads the
+# relationships to that end alone, under a gate of GraphLayer's.
+
+[[canary]]
+name = "d3-a-hops-end-is-not-named-by-its-unique-key"
+gate = "D3"
+what = "no far end is named by a unique key, so every relationship of the hop's start is read again for each row"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        || end.labels.is_empty()
+        || (end.var.is_some() && end.var == path.start.var)
+'''
+new = '''
+        || path.hops.len() == 1
+        || (end.var.is_some() && end.var == path.start.var)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_end_named_by_its_rows_unique_key_is_the_one_edge_read"
+fn = "a_rows_other_relationships_are_not_walked"
+expect = "graph.rels materialised in full"
+
+[[canary]]
+name = "d3-an-end-named-by-its-key-is-not-held-to-the-rest-of-its-map"
+gate = "D3"
+what = "the node a unique key names is taken for an end without a test of the pattern's other keys, so a node that has the key and not the rest is a row"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if node_satisfies(graph, &node, end, seed, params)? {
+'''
+new = '''
+        if node_satisfies(graph, &node, end, seed, params)? || end.labels.len() == 1 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_end_named_by_its_rows_unique_key_is_the_one_edge_read"
+fn = "every_shape_gives_the_rows_of_the_walk_in_its_order"
+expect = "{key: k, m: 1}"
+
+[[canary]]
+name = "d3-a-pair-across-two-windows-comes-out-of-the-walks-order"
+gate = "D3"
+what = "several relationships of one pair are cut from a row of many windows, so they come out in another order than the walk of the windows gives"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                            ends_from != EndsFrom::UniqueKey
+'''
+new = '''
+                            ends_from != EndsFrom::Row
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_end_named_by_its_rows_unique_key_is_the_one_edge_read"
+fn = "a_pair_across_two_windows_keeps_the_walks_order"
+expect = "left == right"
+
+[[canary]]
+name = "d3-the-full-walk-reads-every-edge-past-a-known-end"
+gate = "D3"
+what = "a hop that binds its relationship whole reads every relationship of its start, though its ends are known"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                None if !is_var_length && end_set.is_some() => {
+'''
+new = '''
+                None if is_var_length && end_set.is_some() => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_end_named_by_its_rows_unique_key_is_the_one_edge_read"
+fn = "a_rows_other_relationships_are_not_walked"
+expect = "properties(r) AS r"
+
+[[canary]]
+name = "d3-a-hop-to-no-node-walks-its-start"
+gate = "D3"
+what = "a hop to a key no node has walks its start's relationships to find none"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if !is_var_length && end_set.is_some_and(<[u64]>::is_empty) {
+'''
+new = '''
+    if is_var_length && end_set.is_some_and(<[u64]>::is_empty) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_end_named_by_its_rows_unique_key_is_the_one_edge_read"
+fn = "a_rows_other_relationships_are_not_walked"
+expect = "left == right"
+
+[[canary]]
+name = "d3-a-hop-to-a-null-key-walks-its-start"
+gate = "D3"
+what = "a null in the end's map is left to the walk, which reads every relationship of the start to match none"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if keyed.iter().any(|(_, vs)| matches!(vs[0], Value::Null)) {
+'''
+new = '''
+        if keyed.iter().any(|(_, vs)| vs.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_end_named_by_its_rows_unique_key_is_the_one_edge_read"
+fn = "a_rows_other_relationships_are_not_walked"
+expect = "a null key walked its start"

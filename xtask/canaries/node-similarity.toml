@@ -1,0 +1,110 @@
+# Which nodes are alike by the neighbours they share, under a gate of
+# GraphLayer's.
+
+[[canary]]
+name = "d3-a-shared-neighbour-is-left-out-of-the-price"
+gate = "D3"
+what = "the steps of a node similarity are counted without the first node of the projection, so where that is the one everybody shares the call runs far past the work ceiling"
+file = "crates/engram-graph/src/algo/similarity.rs"
+old = '''
+    reached.iter().fold(0u64, |sum, c| sum.saturating_add(u64::from(*c).saturating_mul(u64::from(*c))))
+'''
+new = '''
+    reached.iter().skip(1).fold(0u64, |sum, c| sum.saturating_add(u64::from(*c).saturating_mul(u64::from(*c))))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "nodes_are_alike_by_the_neighbours_they_share"
+fn = "a_book_everybody_borrowed_is_priced_before_it_is_walked"
+expect = "was answered"
+
+[[canary]]
+name = "d3-a-stop-is-not-heard-inside-a-nodes-row"
+gate = "D3"
+what = "a worker comparing nodes never reads its statement's flag inside a node's row, so one node of a million pairs is deaf"
+file = "crates/engram-graph/src/algo/ranking.rs"
+old = '''
+        if self.0 < STEPS_PER_CHECK {
+'''
+new = '''
+        if self.0 < STEPS_PER_CHECK || n > 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "algo::ranking::tests::a_stop_is_heard_inside_one_nodes_row"
+expect = "it went on for"
+
+[[canary]]
+name = "d3-the-nodes-compared-are-on-no-meter"
+gate = "D3"
+what = "what two nodes' neighbours are compared in, the pairs kept above all, is held to the byte ceiling and is on no statement's meter, so many calls at once pass the server's share"
+file = "crates/engram-graph/src/algo/similarity.rs"
+old = '''
+        held.set((fixed - apart).saturating_add(worker.saturating_mul(workers))).map_err(AlgoError::from_run)?;
+'''
+new = '''
+        held.set((fixed - apart).saturating_add(worker.saturating_mul(workers)) * 0).map_err(AlgoError::from_run)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_algorithms_rows_are_on_its_statements_meter"
+fn = "the_pairs_of_the_nodes_compared_are_on_the_meter"
+expect = "engram.algo.nodeSimilarity holds its pairs on no meter"
+
+[[canary]]
+name = "d3-the-rows-of-pairs-are-not-priced"
+gate = "D3"
+what = "a stream of pairs is not held to the byte ceiling, so `topK` multiplies its rows past anything the ceiling was asked about"
+file = "crates/engram-graph/src/algo/pairs.rs"
+old = '''
+        self.algo_hold_bytes(&of.algorithm, "bytes of rows to answer", count.saturating_mul(ROW + BOUND))
+'''
+new = '''
+        self.algo_hold_bytes(&of.algorithm, "bytes of rows to answer", count.saturating_mul(ROW + BOUND) * 0)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "nodes_are_alike_by_the_neighbours_they_share"
+fn = "its_memory_and_its_rows_are_held_to_the_byte_ceiling"
+expect = "was answered"
+
+[[canary]]
+name = "d3-a-bottomn-of-nought-hides-topn"
+gate = "D3"
+what = "`bottomN: 0`, which is all, written beside `topN` takes its place, and every pair is answered where the best few were asked for"
+file = "crates/engram-graph/src/algo/similarity.rs"
+old = '''
+        let of_all = least_of_all.or(asked.top_n.filter(|n| *n > 0)).map(|n| (n as u64).min(pairs));
+'''
+new = '''
+        let of_all = asked.bottom_n.or(asked.top_n).filter(|n| *n > 0).map(|n| (n as u64).min(pairs));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "nodes_are_alike_by_the_neighbours_they_share"
+fn = "a_count_of_nought_leaves_the_other_standing"
+expect = "a count of nought hid the other"
+
+[[canary]]
+name = "d3-a-weighted-pair-shares-the-greater-weight"
+gate = "D3"
+what = "two nodes share of a common neighbour the greater of their two weights and not the lesser"
+file = "crates/engram-graph/src/algo/similarity.rs"
+old = '''
+                shared.add(u, mine.min(*w));
+'''
+new = '''
+                shared.add(u, mine.max(*w));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "nodes_are_alike_by_the_neighbours_they_share"
+fn = "it_answers_what_comparing_every_pair_would"
+expect = "not what every pair gives"

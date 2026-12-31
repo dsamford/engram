@@ -36,7 +36,9 @@
 //! package = "engram-server"
 //! test = "the_test_target"           # or `lib = true`, or `bin = "name"`
 //! fn = "the_test_fn"                 # libtest's full name, run `--exact`
-//! expect = "text the failure prints" # optional
+//! expect = "text the failure prints" # required, but of those that
+//!                                    #   xtask/canaries-without-expect.txt
+//!                                    #   names, a list that only shrinks
 //! ignored = true                     # optional: it is #[ignore]d; run it,
 //!                                    #   in a run given `--include-ignored`
 //! release = true                     # optional: run it in an optimised build
@@ -312,6 +314,15 @@ impl Probe {
         }
     }
 
+    /// Its test's `fn`, or `xtask` and the gate: with its canary's name, what
+    /// [`WITHOUT_EXPECT`] calls it by.
+    fn named(&self) -> String {
+        match &self.kind {
+            ProbeKind::Test { func, .. } => func.clone(),
+            ProbeKind::Xtask { gate } => format!("xtask {gate}"),
+        }
+    }
+
     /// The command a reader runs to see the same result.
     fn describe(&self) -> String {
         match &self.kind {
@@ -420,6 +431,57 @@ pub(crate) fn load(root: &Path) -> (Registry, Vec<Refusal>) {
     }
     registry.canaries = unique;
     (registry, refused)
+}
+
+/// The tests whose entries have no `expect` yet, relative to the root: one a
+/// line, by the canary's name and [`Probe::named`].
+const WITHOUT_EXPECT: &str = "xtask/canaries-without-expect.txt";
+
+/// How many [`WITHOUT_EXPECT`] names. It goes down with the list and never up.
+const WITHOUT_EXPECT_MOST: usize = 291;
+
+/// What is wrong with the entries that do not say what their test's failure
+/// prints: one that `list`, the text of [`WITHOUT_EXPECT`], does not name; and
+/// a line of it that names none, or that another has said, or past the most.
+fn unsaid(canaries: &[Canary], list: &str) -> Vec<String> {
+    let mut findings = Vec::new();
+    let mut listed: BTreeMap<&str, usize> = BTreeMap::new();
+    for (k, line) in list.lines().map(str::trim).enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(first) = listed.insert(line, k + 1) {
+            findings.push(format!("{WITHOUT_EXPECT}:{}: `{line}` is on line {first} already", k + 1));
+        }
+    }
+    let names = listed.len();
+    if names > WITHOUT_EXPECT_MOST {
+        findings.push(format!(
+            "{WITHOUT_EXPECT}: it names {names} tests, and at most {WITHOUT_EXPECT_MOST} were without an `expect` when \
+             the rule came: give the new entry its `expect`, and no line"
+        ));
+    }
+    for c in canaries {
+        for p in c.must_fail.iter().filter(|p| p.expect.is_none()) {
+            let named = format!("{} {}", c.name, p.named());
+            if listed.remove(named.as_str()).is_none() {
+                findings.push(format!(
+                    "{}: canary `{}`: {} must fail and nothing says how: without an `expect`, the text the failure \
+                     prints, any failure of it is taken for the one the change makes",
+                    c.at,
+                    c.name,
+                    p.describe()
+                ));
+            }
+        }
+    }
+    findings.extend(listed.into_iter().map(|(line, at)| {
+        format!(
+            "{WITHOUT_EXPECT}:{at}: `{line}` names no entry without an `expect`: take the line out, and one off \
+             WITHOUT_EXPECT_MOST"
+        )
+    }));
+    findings
 }
 
 /// The edits of `canary`, applied in order to the files `read` returns: each
@@ -1627,6 +1689,10 @@ pub(crate) fn registry_gate(root: &Path) -> GateResult {
     let read = |f: &str| fs::read_to_string(root.join(f)).ok();
     refused.extend(sites(&registry.canaries, &read));
     let mut findings: Vec<String> = refused.iter().map(ToString::to_string).collect();
+    match read(WITHOUT_EXPECT) {
+        Some(list) => findings.extend(unsaid(&registry.canaries, &list)),
+        None => findings.push(format!("{WITHOUT_EXPECT} is missing, so no entry is held to its `expect`")),
+    }
     let fixture = self_test();
     if let Err(e) = &fixture {
         findings.push(e.clone());
@@ -1670,6 +1736,11 @@ pub(crate) fn gate(root: &Path, opts: &Options) -> GateResult {
     let stale_names: BTreeSet<String> = stale.iter().map(|r| r.canary.clone()).collect();
     refused.extend(stale);
     let mut findings: Vec<String> = refused.iter().map(ToString::to_string).collect();
+    // A root without the list is a fixture's: the tree's own is held to have
+    // it by `canary-registry`, which `all` runs.
+    if let Some(list) = read(WITHOUT_EXPECT) {
+        findings.extend(unsaid(&registry.canaries, &list));
+    }
     let fixture_ok = match self_test() {
         Ok(_) => true,
         Err(e) => {
@@ -2938,6 +3009,7 @@ error: test failed, to rerun pass `--test arith`
              [[canary.edit]]\nfile = \"src/label.rs\"\nold = '\"fixture\"'\nnew = '\"changed\"'\n\
              [[canary.must_fail]]\npackage = \"fixture\"\nlib = true\nfn = \"tests::the_label_is_not_empty\"\n",
         );
+        write(&root, WITHOUT_EXPECT, "adds-subtracts adds\nlabel-and-sum-change tests::the_label_is_not_empty\n");
         let check = |root: &Path| {
             let all = registry_gate(root);
             let canaries = gate(root, &Options { check_only: true, uncovered_ok: true, ..Options::default() });
@@ -2970,6 +3042,60 @@ error: test failed, to rerun pass `--test arith`
         }
         assert!(canaries.scanned.contains("none run"), "{}", canaries.render());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// AN ENTRY SAYS WHAT ITS TEST'S FAILURE PRINTS, or is one of those that did not when the
+    /// rule came. The list of them only shrinks: a line that names no such entry is refused, and
+    /// so is one more line than there were.
+    #[test]
+    fn an_entry_without_an_expect_is_refused_unless_it_was_there_before_the_rule() {
+        let mut said = canary("says-it", "G1");
+        said.must_fail = vec![test_probe("one", Some("the sum is wrong"))];
+        let mut old = canary("was-there", "G1");
+        old.must_fail = vec![
+            test_probe("one", None),
+            test_probe("two", Some("the sum is wrong")),
+            Probe {
+                kind: ProbeKind::Xtask { gate: "hygiene".into() },
+                ..test_probe("", None)
+            },
+        ];
+        let mut new = canary("is-new", "G1");
+        new.must_fail = vec![test_probe("one", None)];
+        let list = "# why\n\nwas-there one\nwas-there xtask hygiene\n";
+
+        assert_eq!(unsaid(&[said.clone(), old.clone()], list), Vec::<String>::new());
+        let refused = unsaid(&[said.clone(), old.clone(), new.clone()], list);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].contains("`is-new`") && refused[0].contains("nothing says how"), "{refused:?}");
+        // Each test of an entry is held by itself.
+        let refused = unsaid(std::slice::from_ref(&old), "was-there one\n");
+        assert!(refused.len() == 1 && refused[0].contains("cargo xtask hygiene"), "{refused:?}");
+        // The debt is paid, or the entry is gone.
+        old.must_fail[0].expect = Some("the sum is wrong".into());
+        for canaries in [&[said.clone(), old.clone()][..], std::slice::from_ref(&old)] {
+            let refused = unsaid(canaries, list);
+            assert!(refused.len() == 1 && refused[0].contains(":3: `was-there one` names no entry"), "{refused:?}");
+        }
+        assert_eq!(unsaid(std::slice::from_ref(&said), list).len(), 2);
+        let twice = unsaid(&[old], "was-there xtask hygiene\nwas-there xtask hygiene\n");
+        assert!(twice.len() == 1 && twice[0].contains("on line 1 already"), "{twice:?}");
+        // One more than there were, though each names an entry.
+        let mut many = said;
+        many.must_fail = (0..=WITHOUT_EXPECT_MOST).map(|i| test_probe(&format!("t{i}"), None)).collect();
+        let list: String = many.must_fail.iter().map(|p| format!("{} {}\n", many.name, p.named())).collect();
+        let refused = unsaid(&[many], &list);
+        assert!(refused.len() == 1 && refused[0].contains("at most"), "{refused:?}");
+    }
+
+    /// The most is what the tree's list holds: a line taken out takes one off it, so none comes
+    /// back in its place.
+    #[test]
+    fn the_list_of_entries_without_an_expect_is_as_long_as_its_most() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let list = fs::read_to_string(root.join(WITHOUT_EXPECT)).expect("the list");
+        let names = list.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
+        assert_eq!(names, WITHOUT_EXPECT_MOST, "take off WITHOUT_EXPECT_MOST what was taken out of {WITHOUT_EXPECT}");
     }
 
     /// A full run requires every gate G1 to G12 to have an executed canary,

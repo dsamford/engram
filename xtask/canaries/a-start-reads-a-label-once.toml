@@ -1,0 +1,132 @@
+# A start's range indexes are built a label at a time, from one reading of its
+# records, under a gate of GraphLayer's.
+#
+# The changes build without a warning, as CI builds.
+
+[[canary]]
+name = "d3-warm-each-index-reads-its-label-again"
+gate = "D3"
+what = "a start reads a label's records once for each of its indexes, one index after another"
+file = "crates/engram-graph/src/warm_ranges.rs"
+old = '''
+        let missing: Vec<usize> = (0..pairs.len()).filter(|&i| self.lacks_range_index(pairs[i])).collect();
+'''
+new = '''
+        let missing: Vec<usize> = (0..pairs.len()).filter(|&i| self.lacks_range_index(pairs[i])).take(1).collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "warm_ranges_tests::a_labels_indexes_are_those_built_alone_from_one_reading"
+expect = "a reading for each label, and an index for each declared property"
+
+[[canary]]
+name = "d3-warm-a-label-is-stamped-past-what-it-read"
+gate = "D3"
+what = "the indexes of a label are stamped as they are published, past what landed while it was read, which no look then carries in"
+file = "crates/engram-graph/src/warm_ranges.rs"
+old = '''
+            slot.publish(held, Arc::new(Ranged::scanned(Arc::clone(&idx), at)));
+'''
+new = '''
+            slot.publish(self.store.now_ts().max(held), Arc::new(Ranged::scanned(Arc::clone(&idx), at)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "warm_ranges_tests::a_write_that_lands_as_a_label_is_read_is_in_its_indexes"
+expect = "a write that landed as"
+
+[[canary]]
+name = "d3-warm-an-index-with-no-room-is-built-with-the-others"
+gate = "D3"
+what = "an index of a label is built with the others though its graph's share has no room for it"
+file = "crates/engram-graph/src/warm_ranges.rs"
+old = '''
+            let bytes = (rows as u64).saturating_mul(per_row);
+'''
+new = '''
+            let bytes = (rows as u64).saturating_mul(per_row).min(1);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "warm_ranges_tests::an_index_there_is_no_room_for_does_not_keep_the_others_from_being_built"
+expect = "the index over long texts has no room in the graph's share"
+
+[[canary]]
+name = "d3-warm-a-node-that-left-its-label-is-taken"
+gate = "D3"
+what = "a record the caller turns away, a node that does not carry the label at the reading's point, is in the index"
+file = "crates/engram-store/src/index.rs"
+old = '''
+            if !keep(record.property(by).as_deref()) {
+                return;
+            }
+'''
+new = '''
+            let _ = keep(record.property(by).as_deref());
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "one_reading_of_records_gives_each_index_its_own_build"
+fn = "one_reading_of_records_gives_each_index_its_own_build"
+expect = "is another index than the one built alone"
+
+[[canary]]
+name = "d3-warm-a-start-says-nothing-of-how-far-it-is"
+gate = "D3"
+what = "a start that builds its indexes for minutes does not say how many it has built, and of how many"
+file = "crates/engram-graph/src/warm_ranges.rs"
+old = '''
+        self.warm_at.of.store(labels.values().map(Vec::len).sum(), Relaxed);
+'''
+new = '''
+        self.warm_at.of.store(labels.values().take(0).map(Vec::len).sum(), Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "warm_ranges_tests::a_warm_says_how_many_indexes_it_has_built"
+expect = "a warm does not say how far it is"
+
+[[canary]]
+name = "d3-warm-an-index-that-is-not-kept-is-built-for-ever"
+gate = "D3"
+what = "an index a start built and could not keep is missing still, and its label is read for it again and again, before the port opens"
+file = "crates/engram-graph/src/warm_ranges.rs"
+old = '''
+                    Reading::Tried(tried) => left.retain(|p| !tried.contains(&p.prop_token)),
+'''
+new = '''
+                    Reading::Tried(_) => left.retain(|p| self.lacks_range_index(p)),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "warm_ranges_tests::a_start_ends_though_an_index_it_built_is_not_kept"
+expect = "a start reads a label for ever"
+
+[[canary]]
+name = "d3-warm-a-key-is-filed-under-another-node"
+gate = "D3"
+what = "a record's keys are filed under the first node of the reading and not its own"
+file = "crates/engram-store/src/index.rs"
+old = '''
+            RangeRun::take(&mut runs, props, ids[place], record);
+'''
+new = '''
+            RangeRun::take(&mut runs, props, ids[place / ids.len()], record);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "one_reading_of_records_gives_each_index_its_own_build"
+fn = "one_reading_of_records_gives_each_index_its_own_build"
+expect = "is another index than the one built alone"

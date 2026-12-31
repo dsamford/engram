@@ -1,0 +1,61 @@
+# How a number is written. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-number-ends-at-its-underscore"
+gate = "D3"
+what = "a number written with a `_` between its digits is read as the digits before it, and the statement refused"
+file = "crates/engram-cypher/src/token.rs"
+old = '''
+        } else if b.get(i) == Some(&b'_') && (leading || i > from) && b.get(i + 1).is_some_and(&digit) {
+'''
+new = '''
+        } else if b.get(i) == Some(&b'_') && leading && i > from && b.get(i + 1).is_some_and(&digit) {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_number_is_written_with_underscores_and_down_to_the_least"
+fn = "an_underscore_between_digits_says_nothing"
+expect = "1_000"
+
+[[canary]]
+name = "d3-the-least-integer-is-taken-from-what-stands-before-it"
+gate = "D3"
+what = "`0 - 9223372036854775808` is read, though what is taken away is past the greatest integer"
+file = "crates/engram-cypher/src/parser.rs"
+old = '''
+            TokenKind::LeastInt => Err(ParseError::Lex(LexError::BadNumber {
+                at: self.pos(),
+                text: i64::MIN.unsigned_abs().to_string(),
+            })),
+'''
+new = '''
+            TokenKind::LeastInt => {
+                self.bump();
+                Ok(Expr::Int(i64::MIN))
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_number_is_written_with_underscores_and_down_to_the_least"
+fn = "the_least_integer_is_written_with_its_sign"
+expect = "0 - 9223372036854775808"
+
+[[canary]]
+name = "d3-the-least-integer-is-refused-in-hex"
+gate = "D3"
+what = "`-0x8000000000000000` is refused as past the greatest integer, though the same number in decimal is read"
+file = "crates/engram-cypher/src/token.rs"
+old = '''
+        let kind = integer(&without_underscores(&src[digits..i]), 16, signed);
+'''
+new = '''
+        let kind = integer(&without_underscores(&src[digits..i]), 16, signed && digits > i);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_number_is_written_with_underscores_and_down_to_the_least"
+fn = "the_least_integer_is_written_with_its_sign"
+expect = "-0x8000000000000000"

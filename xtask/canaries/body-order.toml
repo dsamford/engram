@@ -1,0 +1,19 @@
+# A CALL body's ORDER BY reads a node by the name the body returns it under.
+
+[[canary]]
+name = "d3-a-call-body-is-ordered-by-a-name-and-not-by-its-node"
+gate = "D3"
+what = "a property that the ORDER BY of a CALL body reads by the name the body returns a node under is not asked of the node"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if out_demand.is_some() {
+'''
+new = '''
+            if out_demand.is_some_and(BTreeMap::is_empty) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_call_body_orders_by_the_name_it_returns_a_node_under"
+fn = "the_rows_of_a_body_are_those_its_order_names"
+expect = "the body's order is not its rows'"

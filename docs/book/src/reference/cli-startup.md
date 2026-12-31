@@ -65,7 +65,7 @@ No refusal leaves the data directory's lock behind.
 | `--bulk-ingest` with `--data-dir` | 1 |
 | `--wal-dir` or `--accept-lost-log` without `--paged-dir` | 2 |
 | `--backup-every`, `--backup-keep` or `--backup-reserve-mb` without `--backup-dir` | 2 |
-| `--backup-dir` without `--paged-dir`, on a server that does not authenticate, not absolute, inside the paged directory or beside its log; `--backup-every` under 60; `--backup-keep 0` | 2, before the lock and the bind |
+| `--backup-dir` without `--paged-dir`, on a server that does not authenticate, not absolute, inside the paged directory or its log's own; `--backup-every` under 60; `--backup-keep 0` | 2, before the lock and the bind |
 | a flag beside its `--no-` form (`--precision-locking`, `--parallel-group-fold`, `--planner-statistics`) | 2 |
 | an unknown `--statement-growth-report` mode, or an `--embed-provider` spec that cannot be used | 2 |
 | `--realm-worker-reserve 0`, or beside `--no-realm-worker-share` | 2, under any profile |

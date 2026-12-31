@@ -80,7 +80,7 @@ fn estate() -> Graph {
         }
     }
     g.shared_store().seal();
-    g.set_prop_column_budget(1 << 20);
+    g.set_prop_column_budget(2 << 20);
     g
 }
 

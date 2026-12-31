@@ -1,0 +1,121 @@
+# A uniqueness constraint holds each value beside another transaction, by its marker or,
+# where it has none, by what the walk looked for. Under one gate of GraphSeam's.
+
+[[canary]]
+name = "d3-a-constraint-beside-an-odd-value-keeps-no-markers-and-holds-nothing"
+gate = "D3"
+what = "a constraint declared beside a NaN or a vector keeps no markers and walks for every value, and nothing holds what the walk did not find, so two overlapping transactions make two nodes of one value"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+                            json::to_json(&constraint_row_value(def, true, false)).into_bytes(),
+'''
+new = '''
+                            json::to_json(&constraint_row_value(def, all_encodable, false)).into_bytes(),
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+        self.note_restriction_values(std::slice::from_ref(&c.def.label), &props);
+'''
+new = '''
+        let _ = &props;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_unique_value_is_held_whatever_else_its_property_holds"
+fn = "two_transactions_make_no_two_nodes_of_one_value"
+expect = "a NaN stood: CREATE, then CREATE, the first's commit unrecorded: false: 2 nodes"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_unique_value_is_held_whatever_else_its_property_holds"
+fn = "a_constraint_declared_beside_an_odd_value_has_its_markers"
+expect = "there is not sought by its markers"
+
+[[canary]]
+name = "d3-a-constraint-beside-an-odd-value-keeps-no-markers"
+gate = "D3"
+what = "a constraint declared beside a NaN or a vector keeps no markers, so every write of any value of it walks the label and no lookup is served by it"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+                            json::to_json(&constraint_row_value(def, true, false)).into_bytes(),
+'''
+new = '''
+                            json::to_json(&constraint_row_value(def, all_encodable, false)).into_bytes(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_unique_value_is_held_whatever_else_its_property_holds"
+fn = "a_constraint_declared_beside_an_odd_value_has_its_markers"
+expect = "there is not sought by its markers"
+
+[[canary]]
+name = "d3-a-value-without-a-marker-is-not-held"
+gate = "D3"
+what = "a value that has no marker is looked for by a walk and not held for the commit, so two overlapping transactions make two nodes of one vector"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+        self.note_restriction_values(std::slice::from_ref(&c.def.label), &props);
+'''
+new = '''
+        let _ = &props;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_unique_value_is_held_whatever_else_its_property_holds"
+fn = "two_transactions_make_no_two_nodes_of_one_value"
+expect = "the value is a vector: CREATE, then CREATE, the first's commit unrecorded: false: 2 nodes"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_unique_value_is_held_whatever_else_its_property_holds"
+fn = "two_nodes_given_the_label_are_no_two_of_one_value"
+expect = "the value is a vector, overlapping: 2 nodes"
+
+[[canary]]
+name = "d3-an-upgrade-beside-an-odd-value-gives-no-markers"
+gate = "D3"
+what = "the upgrade of a constraint without markers writes them and leaves it without where a NaN or a vector is among its members, and counts it upgraded at every start"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            json::to_json(&constraint_row_value(&def, true, false)).into_bytes(),
+'''
+new = '''
+            json::to_json(&constraint_row_value(&def, all_encodable, false)).into_bytes(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_unique_value_is_held_whatever_else_its_property_holds"
+fn = "an_upgrade_gives_a_constraint_its_markers_beside_an_odd_value"
+expect = "among its members was upgraded and given no markers"
+
+[[canary]]
+name = "d3-a-declarations-window-is-served-the-list-from-before-it"
+gate = "D3"
+what = "a constraint's declaration lets go of the kept list only once it is recorded, so what is written while its commit is visible and not yet recorded is held to the list from before it"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            self.constraint_ddl_in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *cache = None;
+'''
+new = '''
+            self.constraint_ddl_in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _ = &mut *cache;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_constraint_holds_from_the_moment_its_declaration_is_visible"
+fn = "two_of_one_value_beside_a_declaration_are_one"
+expect = "two nodes of one value got in beside the constraint's declaration"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_constraint_holds_from_the_moment_its_declaration_is_visible"
+fn = "a_node_that_breaks_it_beside_a_declaration_is_refused"
+expect = "a node without the property got in beside the constraint's declaration"

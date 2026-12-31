@@ -1,0 +1,61 @@
+# What a server keeps for speed by a budget is sized from the memory it may use.
+
+[[canary]]
+name = "d3-the-block-cache-is-sized-by-no-ceiling"
+gate = "D3"
+what = "the block cache takes 4 GiB whatever memory the server may use, twice a container of 2 GiB, and every statement is refused once it is full"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        block_cache: ceiling / 4,
+'''
+new = '''
+        block_cache: (ceiling / 4).max(WHOLE_SHARES_FROM / 4),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "what_is_kept_for_speed_fits_the_ceiling"
+fn = "each_part_has_its_share_of_the_ceiling"
+expect = "a ceiling of"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "what_is_kept_for_speed_fits_the_ceiling"
+fn = "together_they_leave_the_rest_room"
+expect = "the block cache alone is over a quarter"
+
+[[canary]]
+name = "d3-the-columns-take-a-quarter-of-a-small-ceiling"
+gate = "D3"
+what = "the property columns take a quarter of a small server's memory, and the relationship values kept beside them another"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        columns: ceiling / 16,
+'''
+new = '''
+        columns: (ceiling / 4).min(WHOLE_SHARES_FROM / 16),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_column_budget_fits_the_container"
+fn = "a_small_container_gives_its_columns_a_sixteenth"
+expect = "the columns of a container of"
+
+[[canary]]
+name = "d3-a-ceiling-named-sizes-no-block-cache"
+gate = "D3"
+what = "the block cache's default follows the machine's memory and not --memory-max-mb, so a server held to 1 GiB on a large host opens its store with a cache of 4"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    usize::try_from(kept_for_speed(speed_ceiling_bytes(memory_max_mb)).block_cache >> 20).unwrap_or(usize::MAX)
+'''
+new = '''
+    usize::try_from(kept_for_speed(speed_ceiling_bytes(memory_max_mb.filter(|_| false))).block_cache >> 20).unwrap_or(usize::MAX)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "what_is_kept_for_speed_fits_the_ceiling"
+fn = "a_named_ceiling_sizes_them_and_a_flag_is_said_as_given"
+expect = "the block cache of a server held to 1 GiB"

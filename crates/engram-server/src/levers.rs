@@ -537,7 +537,7 @@ pub static LEVERS: &[Lever] = &[
     lever!(
         OptPath,
         backup_dir,
-        "Paged storage only, on a server that authenticates: the directory the server backs its paged store up into on a schedule, every `backup_every_secs`, as `BACKUP STORE` does, each backup in a directory of its own named `engram-` and the UTC moment it began (`engram-20261130T044000Z`). A round that finds a backup running is skipped. Once a round's backup finishes, the newest `backup_keep` complete backups are kept, and older ones, and incomplete ones older than the newest complete, are deleted, the round's own always kept; nothing of another name is touched, and a round that fails deletes no backup, only the partial copy it made itself. A round is begun only with room for its copy and `backup_reserve_mb` beside it. A backup's directories and files are readable by the server's user alone. The path must be absolute, and neither inside the paged directory nor beside its log. Default `none`: no schedule."
+        "Paged storage only, on a server that authenticates: the directory the server backs its paged store up into on a schedule, every `backup_every_secs`, as `BACKUP STORE` does, each backup in a directory of its own named `engram-` and the UTC moment it began (`engram-20261130T044000Z`). A round that finds a backup running is skipped. Once a round's backup finishes, the newest `backup_keep` complete backups are kept, and older ones, and incomplete ones older than the newest complete, are deleted, the round's own always kept; nothing of another name is touched, and a round that fails deletes no backup, only the partial copy it made itself. A round is begun only with room for its copy and `backup_reserve_mb` beside it. A backup's directories and files are readable by the server's user alone. The path must be absolute, and neither inside the paged directory nor inside its log's own. Default `none`: no schedule."
     ),
     lever!(
         U64,
@@ -552,7 +552,7 @@ pub static LEVERS: &[Lever] = &[
     lever!(
         OptU64,
         backup_reserve_mb,
-        "The MiB the backup schedule's directory's volume keeps free after a round's copy: a round is begun only with room for its copy (the store's segments, its log and a tenth of the segments more) and this beside it, so a directory on the write-ahead log's volume never fills it. A round runs before it prunes, so the volume holds `backup_keep` + 1 copies at its peak. Default `none`: the larger of a twentieth of the volume and 20 GiB, judged at each round; `0` keeps nothing back. Nothing without `backup_dir`."
+        "The MiB the volume a backup is written to keeps free after its copy: a round's of the backup schedule, a program's own, and, where this is set, a `BACKUP STORE`'s, which needs room for the backup alone otherwise. One is begun only with room for its copy (the store's segments, its log and a tenth of the segments more) and this beside it, so a directory on the write-ahead log's volume never fills it. A round runs before it prunes, so the volume holds `backup_keep` + 1 copies at its peak. Default `none`: the larger of a twentieth of the volume and 20 GiB, judged at each backup; `0` keeps nothing back."
     ),
     lever!(
         Bool,
@@ -563,6 +563,11 @@ pub static LEVERS: &[Lever] = &[
         Bool,
         lazy_stale_serve,
         "Whether a read of one node's relationships that finds its adjacency table stale first asks whether that node changed, and reads the row the table already holds when it did not. Default on; off: every such reader repairs the table for the whole set of changes on its own thread."
+    ),
+    lever!(
+        Bool,
+        sorted_distinct_ids,
+        "Whether the distinct ids of a chunk's rows, which a condition, a page's order and a grouping are each asked of once, are gathered in one list, sorted and charged to the statement, and a condition's rows asked by a set of one bit an id. Default on; off: they go through a tree, uncharged, and each row is searched for among those that passed. The rows are the same."
     ),
     lever!(
         Bool,
@@ -596,6 +601,36 @@ pub static LEVERS: &[Lever] = &[
     ),
     lever!(
         Bool,
+        few_far_ends,
+        "Whether a hop from a start its pattern leaves alone, to a label of at most 1,024 nodes or to nodes a key of its WHERE names, begins at those nodes, where their own relationships cost less to read than the walk the start is left to. Default on; off: that walk answers, over every relationship of the graph where the types' adjacency table is not held. The rows are the same."
+    ),
+    lever!(
+        Bool,
+        distinct_by_alias,
+        "Whether a DISTINCT over a hop that is ordered by the names of its items (`RETURN DISTINCT n.k AS k ORDER BY k`) is answered in columns, as one ordered by the items themselves is. Default on; off: the general plan answers it, a row at a time, to the same rows in the same order."
+    ),
+    lever!(
+        Bool,
+        judged_by_batches,
+        "Whether the nodes of a walk that no cached column was lined up with are judged a batch at a time, over the walk's own columns, each later condition asked only of the nodes the ones before it left. Default on; off: each node is asked every condition by itself. The rows and the errors are the same."
+    ),
+    lever!(
+        Bool,
+        wait_by_price,
+        "Whether a statement whose conditions could be asked over cached columns, one of them not served as a commit publishes, waits for the commit: at the most as long as the walk of its label would take, by what the process has measured such walks at, once in all, and with half of the workers at the most waiting. Default on; off: it walks at once. The answers are the same."
+    ),
+    lever!(
+        Bool,
+        column_work_outside_lock,
+        "Whether a cached property column is lined up with its label's nodes, and one the cache lets go of is freed, with the cache's lock let go. Default on; off: both are done under it, and every short read and commit of the graph waits for them. The answers are the same."
+    ),
+    lever!(
+        Bool,
+        list_prelude,
+        "Whether a list a statement's first clause collects (`MATCH .. WITH collect(v.p) AS l`), which the rest reads only as the right side of an IN, is made first and put into the rest as a parameter, where the rest is a shape the columnar pipeline takes. Default on; off: the general plan answers such a statement, with the same rows."
+    ),
+    lever!(
+        Bool,
         bound_end_seek,
         "Whether a hop whose one end its row binds, and whose other a seek names by its map or its WHERE on a declared key, is driven from the named nodes where they are fewer than the bound node's relationships on the hop's side, in a transaction that can write (a writing statement's, its EXISTS, COUNT and pattern comprehensions included, or any statement's in an explicit transaction that can write): each named node's relationships to the bound node are read from the end with fewer, and the pair's range recorded, up to 10,000 a transaction, past which a row records the bound node's range. Default on; off: the hop walks every relationship of its bound node, with the same rows."
     ),
@@ -607,7 +642,12 @@ pub static LEVERS: &[Lever] = &[
     lever!(
         Bool,
         undeclared_map_seek,
-        "Whether a writing statement's start whose map has several keys, none of them declared, is sought by its first key's undeclared index, the one a read of the same map seeks, where that beats walking the label: a MERGE's where it names no more nodes than the label holds, any other where it would beat the walk as a per-id seek does. Each node it names is read and held to the whole pattern. Default on; off: such a start walks its label, with the same rows in the same order."
+        "Whether a writing statement's start whose map has several keys is sought by the undeclared index of the key that names the fewest nodes, where that beats walking the label, or beats its declared keys: a MERGE's where it names no more nodes than the label holds, any other where it would beat the walk as a per-id seek does. Each node it names is read and held to the whole pattern. Default on; off: such a start walks its label, with the same rows in the same order."
+    ),
+    lever!(
+        Bool,
+        stage_conditions_early,
+        "Whether, in a statement of several stages (MATCH .. WITH .. MATCH ..) run over columns, each condition of a later stage is asked as soon as every name it reads is bound, so that no later hop makes a row it drops. Default on; off: they are asked after the stage's last hop. The rows and their order are the same."
     ),
     lever!(
         Bool,
@@ -800,6 +840,11 @@ pub static LEVERS: &[Lever] = &[
         "Whether a newly created fulltext index is stamped for BM25 scoring. Default on; off: it is stamped for term-frequency scoring. An index keeps the scoring it was created with however this is set."
     ),
     lever!(
+        Bool,
+        fulltext_query_language,
+        "Whether a full-text query under `db.index.fulltext.queryNodes`, `queryRelationships` and `SEARCH` is read in the query language (`AND`, `OR`, `NOT`, `+`, `-`, parentheses, `title:x`, phrases, `lat*`). Default on; off: it is read as plain words, and its signs only part them."
+    ),
+    lever!(
         U64,
         degree_table_after,
         "Direct adjacency probes tolerated within one adjacency epoch before a degree or adjacency table may be built, so a one-off query does not pay for a table it uses once. Default 1024; `0` builds on the first probe. The count restarts whenever a relationship of any type is written."
@@ -886,6 +931,11 @@ pub static LEVERS: &[Lever] = &[
     ),
     lever!(
         Bool,
+        sorted_keys,
+        "Whether the distinct rows and the joined rows of the columnar pipeline, told apart by one node or two, are found by sorting them where there are many. Default on; off: a tree of keys finds them. The rows and their order are the same."
+    ),
+    lever!(
+        Bool,
         prop_column_epoch_currency,
         "Whether a cached property column is judged current by the change epochs of its own label and property, so a commit that changed neither leaves it valid. Default on; off: any commit retires every cached column."
     ),
@@ -926,6 +976,26 @@ pub static LEVERS: &[Lever] = &[
     ),
     lever!(
         Bool,
+        index_order_page,
+        "Whether the first page of an ORDER BY by the keys of a declared index, of a whole label or of the nodes an equality on its first keys names, is read from the index's beginning or end instead of by reading and sorting every such node. Default on; off: every such node is read and sorted. The rows are the same."
+    ),
+    lever!(
+        Bool,
+        relationship_indexes,
+        "Whether a declared index over a property of relationships is made and sought where a pattern of one hop says a value or a range of it, instead of every relationship of the type being read. Default on; off: none is made. The rows are the same."
+    ),
+    lever!(
+        Bool,
+        ordered_page_behind,
+        "Whether the first page of an ORDER BY by a property of the nodes a pattern's last hop reaches is gathered a part of the nodes before that hop at a time, each reached node read once for its conditions and its order, instead of from every row of the pattern made first. Default on; off: every row is made first. The rows are the same."
+    ),
+    lever!(
+        Bool,
+        composites_of_every_kind,
+        "Whether a declared index over several properties holds every node that has the first of them, whatever kind its values are and whether or not it has the others, and is sought by its first two keys or more. Default on; off: it holds the nodes whose values are all strings and is sought by all its keys, which takes less memory. The rows are the same."
+    ),
+    lever!(
+        Bool,
         path_estimate,
         "Whether a path of three or more hops with both ends bound chooses the end to start from by an estimate of the whole path (its measured first hop and a cached estimate of the rest) rather than by comparing the two ends' first hops. Default off: it helps some query shapes and costs others."
     ),
@@ -937,22 +1007,27 @@ pub static LEVERS: &[Lever] = &[
     lever!(
         Bool,
         prop_column_restamp,
-        "Whether a commit that touched neither a cached property column's label nor its property advances that column's stamp instead of retiring it, which keeps columns of properties that have no change log valid across unrelated writes. Default off: it is the one cache-currency setting that could serve a stale column if a write path failed to report what it wrote."
+        "Whether a commit that touched neither a cached property column's label nor its property advances that column's stamp instead of retiring it, which keeps columns of properties that have no change log valid across unrelated writes. With it off, a read that waits for a commit to end before it reads a cached column gains nothing by the wait, unless the property has a change log: the commit retires the column. Default on."
     ),
     lever!(
         Bool,
         prop_column_fold,
-        "Whether a commit that touched a cached property column's label or its property notes the nodes it changed, which the column reads again at its next use, instead of retiring the column so that the next statement reads the whole label again. Default on; it acts only with `prop_column_restamp` on. Past an eighth of the label changed since the column was read, the column is retired either way."
+        "Whether a commit that touched a cached property column's label or its property notes the nodes it changed, which the column reads again at its next use, instead of retiring the column so that the next statement reads the whole label again. Default on; it acts only with `prop_column_restamp` on. Past half of the label changed since the column was read, or an eighth of it where a change does not carry the value written, the column is retired either way."
     ),
     lever!(
         OptUsize,
         prop_column_budget_mb,
-        "The property-column cache's size limit, in MiB. Default `none`, which keeps the built-in 512; `0` turns the cache off."
+        "The property-column cache's size limit, in MiB. Default `none`, a sixteenth of the memory the process may use and at most 1,024; `0` turns the cache off."
     ),
     lever!(
         OptU64,
         walk_note_age_ms,
         "How long, in milliseconds, a note of a walk of a label's columns that gave up at its statement's share stands without another give-up: the statements after it whose room under their share is no more than what the walk reached decline the walk for their lane's cheaper road. Default `none`, which keeps the built-in ten minutes; `0` keeps no note, so every statement walks such a walk, and gives up, as its own. The rows are the same."
+    ),
+    lever!(
+        Bool,
+        column_in_lookup,
+        "Whether a column of values tested with IN against a constant list that is not all strings is looked up in the list's sorted values. Default on; off: each value is compared with each item, to the same answers."
     ),
     lever!(
         Bool,
@@ -1047,7 +1122,15 @@ pub static NOT_LEVERS: &[(&str, &str)] = &[
     ),
     (
         "embedders",
-        "embedding providers are built from their specifications by the server binary (`--embed-provider`), not held as text",
+        "embedding providers are built from their specifications, by the server binary (`--embed-provider`) or as a program opens its database (`Options::embed_provider` in Rust, the option `embed_provider` in C), not held as text",
+    ),
+    (
+        "files_of_flags",
+        "it is gathered from the files the server binary's own flags name, so that no statement may read one; to set it alone would only name a file that nothing opens",
+    ),
+    (
+        "own_embedders",
+        "they are functions of the program that embeds the database, given as it opens it (`Options::embedder` in Rust, `engram_options_set_embedder` in C): code, not a value",
     ),
     (
         "memory_ceiling_off",

@@ -5,6 +5,7 @@ How to load data, from a few thousand rows to a corpus that does not fit in memo
 | you are | do this |
 |---|---|
 | loading thousands to a few million rows into a running server | [batches of `UNWIND`](#batches), below |
+| loading a CSV file that lies on the server | [`LOAD CSV`](#load-csv), below |
 | loading a Parquet or Arrow file with no server running | [`engram-server import`](./datasets.md#import) |
 | loading a very large graph once, and able to start again if it fails | [bulk-ingest mode](./bulk-loading-bulk-ingest.md) |
 | adding embeddings to rows that exist, while the graph serves | [a backfill with a checkpoint](./bulk-loading-embeddings.md) |
@@ -71,12 +72,38 @@ MERGE (a)-[:KNOWS]->(b)
 - **To change or delete many existing rows**, use
   [`CALL { } IN TRANSACTIONS`](./cypher-support-clauses.md#call---in-transactions).
 
-If a batch breaks a constraint, the data has duplicates. The message names the label and
-the property.
+If a batch breaks a constraint, the data has a duplicate, lacks a required property or holds one of another type. The
+message names the label and the property.
+
+## LOAD CSV
+
+The server reads a CSV file and makes a row of each record. Set the folder first, with
+[`[load_csv] dir`](../reference/configuration-limits.md#load_csv), and grant the role `IMPORT` on the graph. The file of
+namespace 1 of realm 1 lies in `dir/1/1/`.
+
+```cypher
+LOAD CSV WITH HEADERS FROM 'file:///people.csv' AS row
+MERGE (p:Person {id: row.id}) SET p.name = row.name, p.born = toInteger(row.born)
+```
+
+- **Only people you trust should be able to write in that folder**, because a statement can read every file in it.
+- Give the folder a place of its own. The server refuses to start if it is, holds or lies in the folder of the configuration, of the
+  data or of the keys.
+- `WITH HEADERS` makes `row` a map by the first record. Without it, `row` is a list.
+- **Every field is a string.** Convert it, as `toInteger` does here. An empty field is null, and a quoted empty one is `''`.
+- `FIELDTERMINATOR ';'` after the name parts fields by another character.
+- With headers, a record with fewer fields leaves the rest null. Fields beyond the headers are left out.
+- `linenumber()` is the record of the row, counted from 1 with the header, and `file()` the file as the statement names
+  it. Name them before a `WITH` that gathers: `WITH row, linenumber() AS line`.
+- The text must be UTF-8. A record holds at most 16 MiB and 16,384 fields.
+- The rows stand in memory at once. For a large file, write in batches with
+  [`CALL { } IN TRANSACTIONS`](./cypher-support-clauses.md#call---in-transactions).
+
+The rules are Neo4j's but for two: text that is not UTF-8 is refused, and `file()` never tells where the files lie on
+the server.
 
 ## What does not exist
 
-- **No `LOAD CSV`.** Read the file in your program and send rows as parameters.
 - **No importer that writes storage files directly.** `engram-server import` uses the
   ordinary durable write path.
 - **No coordination between parallel loaders.** Plan for one loader and one server.

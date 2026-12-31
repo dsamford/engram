@@ -23,13 +23,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engram_cypher::stmt::{
-    Clause, NodePattern, PathPattern, Pattern, Projection, Query, RelDir, RelPattern, RemoveItem, SchemaCmd,
-    SearchKind, SetItem, Shortest, SingleQuery,
+    Clause, MatchPaths, NodePattern, OnError, PathGroup, PathMatch, PathPattern, PathSelector, PathStep, Pattern, Projection,
+    Query, RelDir, RelPattern, RemoveItem, SchemaCmd, SearchKind, SetItem, Shortest, SingleQuery,
 };
+use engram_cypher::stmt::PathMode;
 use engram_cypher::{Expr, Stmt, Value};
 
 use crate::Graph;
 use crate::interp::{Attempt, DeclaredSeek, RunError, SeedWon};
+
+mod levels;
+pub use levels::PLAN_LEVELS_MAX;
 
 /// One operator of a plan: what Bolt carries as a `plan` (or `profile`)
 /// map, `{operatorType, args, identifiers, children}`.
@@ -50,6 +54,8 @@ pub struct PlanOperator {
     pub children: Vec<PlanOperator>,
     /// What ran, under `PROFILE`.
     pub ran: Option<Ran>,
+    /// How many operators deep it is, itself the first ([`PLAN_LEVELS_MAX`]).
+    pub(crate) levels: u32,
 }
 
 /// What `PROFILE` read of an operator's run. engram fuses operators as it
@@ -122,7 +128,7 @@ pub struct Plan {
 /// counter every seed site moves when an attempt of it answers
 /// ([`SeedWon::counter`]): the name `PROFILE` reads is by construction the
 /// one that fired, and the order is [`Attempt`]'s.
-const WON: [(SeedWon, &str); 12] = [
+const WON: [(SeedWon, &str); 13] = [
     (SeedWon::Empty, "EmptyRow"),
     (SeedWon::NoMember, "EmptyRow (a label holds no node)"),
     (SeedWon::ById, "NodeByIdSeek"),
@@ -132,6 +138,7 @@ const WON: [(SeedWon, &str); 12] = [
     (SeedWon::Undeclared, "NodeIndexSeek (an undeclared key's index)"),
     (SeedWon::Trigram, "NodeIndexSeek (a trigram index)"),
     (SeedWon::ExistsEnd, "Argument (an existence probe's end)"),
+    (SeedWon::FarEnd, "NodeByLabelScan (a hop's few far ends)"),
     (SeedWon::Rels, "RelationshipTypeScan"),
     (SeedWon::Label, "NodeByLabelScan"),
     (SeedWon::AllNodes, "AllNodesScan"),
@@ -146,6 +153,7 @@ pub fn describe(graph: &Graph, stmt: &Stmt, params: &BTreeMap<String, Value>) ->
                 graph,
                 params,
                 foreign: std::cell::Cell::new(false),
+                writes: q.may_write(),
             };
             let (body, columns) = walk.query(q, None, &BTreeSet::new())?;
             let kind = if !q.may_write() {
@@ -165,6 +173,7 @@ pub fn describe(graph: &Graph, stmt: &Stmt, params: &BTreeMap<String, Value>) ->
                 details: (!columns.is_empty()).then(|| columns.join(", ")),
                 estimated_rows: None,
                 identifiers: columns.clone(),
+                levels: body.levels + 1,
                 children: vec![body],
                 ran: None,
             };
@@ -180,6 +189,7 @@ pub fn describe(graph: &Graph, stmt: &Stmt, params: &BTreeMap<String, Value>) ->
                     details: None,
                     estimated_rows: None,
                     identifiers: Vec::new(),
+                    levels: leaf.levels + 1,
                     children: vec![leaf],
                     ran: None,
                 },
@@ -309,9 +319,14 @@ fn query_reads(q: &Query) -> bool {
 
 fn clauses_read(clauses: &[Clause]) -> bool {
     clauses.iter().any(|c| match c {
-        Clause::Match { .. } | Clause::Search(_) | Clause::CallProcedure { .. } | Clause::Merge { .. } => true,
+        Clause::Match { .. }
+        | Clause::MatchPaths(_)
+        | Clause::Search(_)
+        | Clause::CallProcedure { .. }
+        | Clause::Merge { .. } => true,
         Clause::CallSubquery { query, .. } => query_reads(query),
         Clause::Foreach { updates, .. } => clauses_read(updates),
+        Clause::Named(n) => clauses_read(std::slice::from_ref(&n.clause)),
         _ => false,
     })
 }
@@ -322,21 +337,29 @@ fn schema_operator(cmd: &SchemaCmd) -> &'static str {
         SchemaCmd::CreateFulltextIndex { .. } => "CreateFulltextIndex",
         SchemaCmd::CreateTrigramIndex { .. } => "CreateTrigramIndex",
         SchemaCmd::CreateSparseIndex { .. } => "CreateSparseIndex",
-        SchemaCmd::CreateUnsupportedIndex { .. } => "CreateIndex",
+        SchemaCmd::CreateUnsupportedIndex { .. } | SchemaCmd::CreatePointIndex { .. } => "CreateIndex",
         SchemaCmd::CreateRangeIndex { .. } => "CreateIndex",
         SchemaCmd::CreateConstraint { .. } => "CreateConstraint",
         SchemaCmd::Show { .. } => "ShowSchema",
+        SchemaCmd::Transactions(cmd) if cmd.terminate => "TerminateTransactions",
+        SchemaCmd::Transactions(_) => "ShowTransactions",
         SchemaCmd::DropIndex { .. } => "DropIndex",
         SchemaCmd::DropConstraint { .. } => "DropConstraint",
     }
 }
 
+/// Whether `name` is the engine's own, which begins with NUL: none is shown.
+fn is_the_engines(name: &str) -> bool {
+    name.starts_with('\u{0}')
+}
+
 fn op(name: &str, details: Option<String>, scope: &BTreeSet<String>, children: Vec<PlanOperator>) -> PlanOperator {
     PlanOperator {
         operator: name.to_string(),
-        details,
+        details: details.map(engram_cypher::clause::csv_functions_as_written),
         estimated_rows: None,
-        identifiers: scope.iter().cloned().collect(),
+        identifiers: scope.iter().filter(|v| !is_the_engines(v)).cloned().collect(),
+        levels: levels::over(&children),
         children,
         ran: None,
     }
@@ -348,7 +371,8 @@ fn chain(shown: &[(&'static str, String, Option<f64>)]) -> String {
 }
 
 fn argument(scope: &BTreeSet<String>) -> PlanOperator {
-    op("Argument", (!scope.is_empty()).then(|| join(scope.iter())), scope, Vec::new())
+    let shown = || scope.iter().filter(|v| !is_the_engines(v));
+    op("Argument", shown().next().is_some().then(|| join(shown())), scope, Vec::new())
 }
 
 fn join<'a>(names: impl Iterator<Item = &'a String>) -> String {
@@ -465,6 +489,55 @@ fn path_text(p: &PathPattern) -> String {
     }
 }
 
+/// `shortestPath(..)` written as an expression, as the statement writes it: without the name
+/// the parser gave its path ([`Expr::as_shortest_path`]).
+pub(crate) fn shortest_path_text(p: &PathPattern) -> String {
+    path_text(&PathPattern { var: None, ..p.clone() })
+}
+
+/// A path of a MATCH of repeated paths, as Cypher writes it.
+fn repeated_path_text(p: &PathMatch) -> String {
+    let mut s = node_text(&p.start);
+    for (step, node) in &p.steps {
+        match step {
+            PathStep::Hop(r) => s.push_str(&rel_text(r)),
+            PathStep::Group(g) => {
+                s.push_str(" (");
+                s.push_str(&node_text(&g.start));
+                for (r, n) in &g.hops {
+                    s.push_str(&rel_text(r));
+                    s.push_str(&node_text(n));
+                }
+                if let Some(w) = &g.where_ {
+                    s.push_str(" WHERE ");
+                    s.push_str(&text(w));
+                }
+                match g.max {
+                    Some(max) if max == g.min => s.push_str(&format!("){{{max}}} ")),
+                    Some(max) => s.push_str(&format!("){{{},{max}}} ", g.min)),
+                    None => s.push_str(&format!("){{{},}} ", g.min)),
+                }
+            }
+        }
+        s.push_str(&node_text(node));
+    }
+    if let Some(w) = &p.where_ {
+        s = format!("({s} WHERE {})", text(w));
+    }
+    if let Some(v) = &p.var {
+        s = format!("{v} = {s}");
+    }
+    let mode = match p.mode {
+        PathMode::Trail => String::new(),
+        other => format!("{} ", other.word()),
+    };
+    match &p.selector {
+        Some(PathSelector::Paths(k)) => format!("SHORTEST {} {mode}{s}", text(k)),
+        Some(PathSelector::Lengths(k)) => format!("SHORTEST {} {mode}GROUPS {s}", text(k)),
+        None => format!("{mode}{s}"),
+    }
+}
+
 fn pattern_text(p: &Pattern) -> String {
     p.paths.iter().map(path_text).collect::<Vec<_>>().join(", ")
 }
@@ -486,6 +559,9 @@ struct Walk<'g> {
     /// graph's, read here through none, so its anchors name no index and no
     /// count.
     foreign: std::cell::Cell<bool>,
+    /// The statement writes: its starts are found by the matcher a writing
+    /// statement takes.
+    writes: bool,
 }
 
 impl Walk<'_> {
@@ -502,6 +578,7 @@ impl Walk<'_> {
                 let mut plan: Option<PlanOperator> = None;
                 let mut columns = Vec::new();
                 for (i, arm) in arms.iter().enumerate() {
+                    levels::borne(plan.as_ref())?;
                     let foreign = self.foreign.get();
                     let (arm_plan, arm_columns) = self.single(arm, input.clone(), scope)?;
                     self.foreign.set(foreign);
@@ -539,6 +616,8 @@ impl Walk<'_> {
             cur = Some(self.clause(clause, cur, &mut scope, &mut columns)?);
         }
         let mut plan = cur.unwrap_or_else(|| argument(&scope));
+        // Whatever holds this query puts more over it.
+        levels::borne(Some(&plan))?;
         // A recogniser that may answer the query by its shape (`may_claim`,
         // the cascade's own tests, in its order): named as "may", since one
         // whose shape matches can still decline on the data, and the next
@@ -546,7 +625,14 @@ impl Walk<'_> {
         if !self.foreign.get() {
             if let Some(claimed) = crate::interp::may_claim(self.graph, sq)? {
                 let what = claimed.strip_prefix(CLAIMED).unwrap_or(claimed);
-                let note = format!("may be answered by {what}, decided at execution");
+                let first = if claimed == crate::interp::CLAIMED_PIPELINE && crate::pipeline::may_make_a_list_first(self.graph, sq)? {
+                    ", the list of its first clause made first".to_string()
+                } else if claimed == crate::interp::CLAIMED_PIPELINE {
+                    crate::pipeline::told_of_its_first_rows(self.graph, sq, self.params)?
+                } else {
+                    String::new()
+                };
+                let note = format!("may be answered by {what}{first}, decided at execution");
                 plan.details = Some(match plan.details.take() {
                     Some(d) => format!("{d}; {note}"),
                     None => note,
@@ -563,11 +649,13 @@ impl Walk<'_> {
         scope: &mut BTreeSet<String>,
         columns: &mut Vec<String>,
     ) -> Result<PlanOperator, RunError> {
+        crate::cancel::check()?;
+        levels::borne(cur.as_ref())?;
         let input = |cur: Option<PlanOperator>, scope: &BTreeSet<String>| cur.unwrap_or_else(|| argument(scope));
         Ok(match clause {
             Clause::Match { optional, pattern, where_ } => {
                 let mut inner = scope.clone();
-                let start = if *optional { None } else { cur.clone() };
+                let (start, beside) = if *optional { (None, cur) } else { (cur, None) };
                 let mut sub = start;
                 for path in &pattern.paths {
                     sub = Some(self.path(path, where_.as_ref(), sub, &mut inner)?);
@@ -584,13 +672,27 @@ impl Walk<'_> {
                 *scope = inner;
                 if *optional {
                     let opt = op("Optional", None, scope, vec![sub]);
-                    match cur {
+                    match beside {
                         Some(c) => op("Apply", None, scope, vec![c, opt]),
                         None => opt,
                     }
                 } else {
                     sub
                 }
+            }
+            Clause::MatchPaths(m) => self.match_paths(m, cur, scope)?,
+            // The clause with each name as it was written, `$(kind)`: a plan
+            // is of the statement, and names no value of a parameter.
+            Clause::Named(n) => {
+                let mut shown = engram_cypher::NamedClause { clause: n.clause.clone(), places: Vec::new(), called: None };
+                for p in &n.places {
+                    let as_written = match p.which {
+                        engram_cypher::Which::All => format!("$({})", text(&p.name)),
+                        engram_cypher::Which::Any => format!("$any({})", text(&p.name)),
+                    };
+                    shown.put_in(p, &[as_written]).map_err(|e| RunError::Semantic(e.to_string()))?;
+                }
+                return self.clause(&shown.clause, cur, scope, columns);
             }
             Clause::Unwind { expr, alias } => {
                 scope.insert(alias.clone());
@@ -611,6 +713,7 @@ impl Walk<'_> {
                 op("Create", Some(pattern_text(pattern)), scope, vec![input(cur, scope)])
             }
             Clause::Merge { path, on_create, on_match } => {
+                let sought = self.merge_sought(path, scope)?;
                 bind_path(path, scope);
                 let mut details = path_text(path);
                 if !on_create.is_empty() {
@@ -621,11 +724,13 @@ impl Walk<'_> {
                     details.push_str(" ON MATCH SET ");
                     details.push_str(&set_items_text(on_match));
                 }
+                details.push_str(&sought);
                 op("Merge", Some(details), scope, vec![input(cur, scope)])
             }
             Clause::Set { items } => {
                 let mut plan = input(cur, scope);
                 for item in items {
+                    levels::borne(Some(&plan))?;
                     let name = match item {
                         SetItem::Prop { .. } => "SetProperty",
                         SetItem::Replace { .. } | SetItem::Merge { .. } => "SetPropertiesFromMap",
@@ -638,6 +743,7 @@ impl Walk<'_> {
             Clause::Remove { items } => {
                 let mut plan = input(cur, scope);
                 for item in items {
+                    levels::borne(Some(&plan))?;
                     let (name, details) = match item {
                         RemoveItem::Prop { base, key } => ("RemoveProperty", format!("{}.{key}", text(base))),
                         RemoveItem::Labels { var, labels } => ("RemoveLabels", format!("{var}:{}", labels.join(":"))),
@@ -664,6 +770,7 @@ impl Walk<'_> {
                 let body = body.unwrap_or_else(|| argument(&inner));
                 op("Foreach", Some(format!("{var} IN {}", text(source))), scope, vec![lhs, body])
             }
+            Clause::Finish => op("EmptyResult", None, scope, vec![input(cur, scope)]),
             Clause::Use { namespace } => {
                 self.foreign.set(*namespace != self.graph.namespace().0);
                 let plan = input(cur, scope);
@@ -675,7 +782,7 @@ impl Walk<'_> {
                     ..plan
                 }
             }
-            Clause::CallSubquery { query, in_transactions, imports, .. } => {
+            Clause::CallSubquery { query, batches, imports, optional } => {
                 let lhs = input(cur, scope);
                 let imported: BTreeSet<String> = if imports.is_empty() {
                     scope.clone()
@@ -686,15 +793,33 @@ impl Walk<'_> {
                 let (body, returned) = self.query(query, Some(argument(&imported)), &imported)?;
                 self.foreign.set(foreign);
                 scope.extend(returned);
+                let body = if *optional { op("Optional", None, scope, vec![body]) } else { body };
+                scope.extend(batches.as_ref().and_then(|b| b.status.clone()));
                 op(
-                    if *in_transactions { "TransactionApply" } else { "Apply" },
-                    in_transactions.then(|| "IN TRANSACTIONS".to_string()),
+                    if batches.is_some() { "TransactionApply" } else { "Apply" },
+                    // Nothing of `CONCURRENT`: the batches run one after another.
+                    batches.as_ref().map(|b| {
+                        let on_error = match b.on_error {
+                            OnError::Fail => "",
+                            OnError::Continue => " ON ERROR CONTINUE",
+                            OnError::Break => " ON ERROR BREAK",
+                        };
+                        let then = match (b.retries, b.on_error) {
+                            (false, _) => on_error,
+                            (true, OnError::Fail) => " ON ERROR RETRY",
+                            (true, OnError::Continue) => " ON ERROR RETRY THEN CONTINUE",
+                            (true, OnError::Break) => " ON ERROR RETRY THEN BREAK",
+                        };
+                        format!("IN TRANSACTIONS{then}")
+                    }),
                     scope,
                     vec![lhs, body],
                 )
             }
             Clause::Search(s) => {
-                let lhs = cur;
+                // An optional search starts from what is in scope, beside the
+                // plan so far, as an optional match does.
+                let (start, beside) = if s.optional { (None, cur) } else { (cur, None) };
                 let mut inner = scope.clone();
                 inner.extend(s.binds().cloned());
                 let name = match s.kind {
@@ -710,14 +835,14 @@ impl Walk<'_> {
                 if let Some(score) = &s.score {
                     details.push_str(&format!(" SCORE AS {score}"));
                 }
-                let mut search = op(name, Some(details), &inner, vec![lhs.clone().unwrap_or_else(|| argument(scope))]);
+                let mut search = op(name, Some(details), &inner, vec![start.unwrap_or_else(|| argument(scope))]);
                 if let Some(post) = &s.post {
                     search = op("Filter", Some(text(post)), &inner, vec![search]);
                 }
                 *scope = inner;
                 if s.optional {
                     let opt = op("Optional", None, scope, vec![search]);
-                    match lhs {
+                    match beside {
                         Some(c) => op("Apply", None, scope, vec![c, opt]),
                         None => opt,
                     }
@@ -733,12 +858,18 @@ impl Walk<'_> {
                 if !yields.is_empty() {
                     let ys: Vec<String> = yields
                         .iter()
+                        .filter(|(_, alias)| !alias.as_deref().is_some_and(is_the_engines))
                         .map(|(y, a)| match a {
                             Some(a) => format!("{y} AS {a}"),
                             None => y.clone(),
                         })
                         .collect();
                     details.push_str(&format!(" YIELD {}", ys.join(", ")));
+                }
+                if name == "engram.vector.search" {
+                    if let Some(said) = crate::search_effort::said(args.get(3), self.params) {
+                        details.push_str(&format!("; {said}"));
+                    }
                 }
                 let mut plan = op("ProcedureCall", Some(details), scope, vec![input(cur, scope)]);
                 if let Some(w) = where_ {
@@ -749,6 +880,64 @@ impl Walk<'_> {
         })
     }
 
+    /// A MATCH of repeated paths: each path's start as a `MATCH`'s is found, then the
+    /// walk, then the clause's WHERE, which is asked of what a selector chose.
+    fn match_paths(
+        &self,
+        m: &MatchPaths,
+        cur: Option<PlanOperator>,
+        scope: &mut BTreeSet<String>,
+    ) -> Result<PlanOperator, RunError> {
+        // An optional one starts from what is in scope, beside the plan so far.
+        let (mut sub, beside) = if m.optional { (None, cur) } else { (cur, None) };
+        let mut inner = scope.clone();
+        let begins = crate::interp::begins_at(m, scope, self.params);
+        for (p, (start, by, turned)) in m.paths.iter().zip(begins) {
+            let found = self.path(&start, by.as_ref(), sub, &mut inner)?;
+            inner.extend(p.own_names().chain(p.groups().flat_map(PathGroup::names)).cloned());
+            let name = match (&p.selector, p.mode) {
+                (Some(_), _) => "StatefulShortestPath",
+                (None, PathMode::Trail) => "Repeat(Trail)",
+                (None, PathMode::Acyclic) => "Repeat(Acyclic)",
+                (None, PathMode::Walk) => "Repeat(Walk)",
+            };
+            let from = if turned { ", walked from its last node" } else { "" };
+            sub = Some(op(name, Some(format!("{}{from}", repeated_path_text(p))), &inner, vec![found]));
+        }
+        let mut sub = sub.unwrap_or_else(|| argument(&inner));
+        if let Some(w) = &m.where_ {
+            sub = op("Filter", Some(text(w)), &inner, vec![sub]);
+        }
+        *scope = inner;
+        if !m.optional {
+            return Ok(sub);
+        }
+        let opt = op("Optional", None, scope, vec![sub]);
+        Ok(match beside {
+            Some(c) => op("Apply", None, scope, vec![c, opt]),
+            None => opt,
+        })
+    }
+
+    /// How a MERGE of one node by a map of several keys finds it, for its
+    /// details (ledger L-2755): the attempts a `MATCH` of the same node is
+    /// described by. Nothing for any other MERGE.
+    fn merge_sought(&self, p: &PathPattern, scope: &BTreeSet<String>) -> Result<String, RunError> {
+        let several = matches!(&p.start.props, Some(Expr::Map(entries)) if entries.len() > 1);
+        let bound: Vec<String> = scope.iter().cloned().collect();
+        if self.foreign.get() || !several || !p.hops.is_empty() || p.start.var.as_ref().is_some_and(|v| bound.contains(v)) {
+            return Ok(String::new());
+        }
+        let mut attempts =
+            crate::interp::anchor_attempts(self.graph, p, None, &bound, &crate::interp::Row::new(), self.params)?;
+        crate::interp::with_the_narrowest_of_its_map(self.graph, p, self.params, &mut attempts)?;
+        if !attempts.iter().any(|a| matches!(a, Attempt::NarrowestOf { .. })) {
+            return Ok(String::new());
+        }
+        let shown = self.shown(p.start.var.as_deref().unwrap_or_default(), &node_text(&p.start), &attempts);
+        Ok(if shown.is_empty() { String::new() } else { format!("; its node found by {}", chain(&shown)) })
+    }
+
     /// One path of a `MATCH`: found from its start, then each hop expanded.
     fn path(
         &self,
@@ -757,6 +946,7 @@ impl Walk<'_> {
         input: Option<PlanOperator>,
         scope: &mut BTreeSet<String>,
     ) -> Result<PlanOperator, RunError> {
+        levels::borne(input.as_ref())?;
         let start_bound = p.start.var.as_ref().is_some_and(|v| scope.contains(v));
         let mut plan = if start_bound {
             input.unwrap_or_else(|| argument(scope))
@@ -777,6 +967,7 @@ impl Walk<'_> {
         }
         let mut from = p.start.var.clone().unwrap_or_default();
         for (r, n) in &p.hops {
+            levels::borne(Some(&plan))?;
             let into = n.var.as_ref().is_some_and(|v| scope.contains(v));
             scope.extend(r.var.iter().cloned());
             scope.extend(n.var.iter().cloned());
@@ -816,7 +1007,12 @@ impl Walk<'_> {
                 None => Attempt::AllNodes,
             }]
         } else {
-            crate::interp::anchor_attempts(self.graph, p, where_, bound, &crate::interp::Row::new(), self.params)?
+            let mut attempts =
+                crate::interp::anchor_attempts(self.graph, p, where_, bound, &crate::interp::Row::new(), self.params)?;
+            if self.writes {
+                crate::interp::with_the_narrowest_of_its_map(self.graph, p, self.params, &mut attempts)?;
+            }
+            attempts
         };
         Ok(self.render_attempts(p, scope, &attempts))
     }
@@ -888,6 +1084,17 @@ impl Walk<'_> {
                         None,
                     ));
                 }
+                Attempt::FarEnd { end, label, types } if sees(label, &[]) && crate::access::sees_schema(true, types, &[]) => {
+                    let of = if types.is_empty() { String::new() } else { format!(" of [:{}]", types.join("|")) };
+                    shown.push((
+                        "NodeByLabelScan",
+                        format!(
+                            "the hop's far end {end}:{label}, those the WHERE holds it to, and their own relationships{of}, \
+                             where they cost less than the walk after it, decided by reading them at execution"
+                        ),
+                        None,
+                    ));
+                }
                 Attempt::Rels { types } if !foreign && crate::access::sees_schema(true, types, &[]) => {
                     shown.push(("RelationshipTypeScan", format!("[:{}]", types.join("|")), None));
                 }
@@ -928,6 +1135,28 @@ impl Walk<'_> {
                     };
                     shown.push(("NodeIndexSeek", format!("the index engram keeps for {on}, its key undeclared, {how}"), None));
                 }
+                // The keys the session may see, in the map's order: PROFILE names
+                // the one a row was sought by, by its place there.
+                Attempt::NarrowestOf { label, keys } => {
+                    let on: Vec<String> = keys
+                        .iter()
+                        .filter(|(key, _)| sees(label, std::slice::from_ref(key)))
+                        .map(|(key, built)| {
+                            format!("{var}:{label}({key}), {}", if *built { "built" } else { "built once its reads have paid for it" })
+                        })
+                        .collect();
+                    if !on.is_empty() {
+                        shown.push((
+                            "NodeIndexSeek",
+                            format!(
+                                "the index engram keeps for the key that names the fewest, chosen at run time a row at a \
+                                 time, of the undeclared {}; past the 512-node floor",
+                                on.join("; ")
+                            ),
+                            None,
+                        ));
+                    }
+                }
                 Attempt::LabelScan { label } => {
                     let estimate = counts.then(|| self.graph.count_label_nodes(label) as f64);
                     shown.push(("NodeByLabelScan", format!("{var}:{label}"), estimate));
@@ -942,6 +1171,7 @@ impl Walk<'_> {
                 | Attempt::UndeclaredSeek { .. }
                 | Attempt::NoMember { .. }
                 | Attempt::Trigram { .. }
+                | Attempt::FarEnd { .. }
                 | Attempt::Rels { .. } => {}
             }
         }
@@ -969,6 +1199,7 @@ impl Walk<'_> {
                     .unwrap_or_else(|| crate::interp::column_name(&it.expr, i))
             })
             .collect();
+        let is_a_with = columns.is_none();
         let before = scope.clone();
         let mut after: BTreeSet<String> = if proj.star { before.clone() } else { BTreeSet::new() };
         after.extend(names.iter().cloned());
@@ -976,7 +1207,7 @@ impl Walk<'_> {
             *columns = if proj.star {
                 // `RETURN *` names the variables in scope, sorted, then the
                 // items written after it.
-                let mut c: Vec<String> = before.iter().filter(|v| !names.contains(v)).cloned().collect();
+                let mut c: Vec<String> = before.iter().filter(|v| !names.contains(v) && !is_the_engines(v)).cloned().collect();
                 c.extend(names.iter().cloned());
                 c
             } else {
@@ -987,7 +1218,12 @@ impl Walk<'_> {
             .items
             .iter()
             .zip(&names)
+            .filter(|(_, name)| !is_the_engines(name))
             .map(|(it, name)| {
+                // One nobody wrote is said to be that.
+                if let Some(kept) = it.hands_on().filter(|_| is_a_with) {
+                    return format!("[{kept}, kept from around the body]");
+                }
                 let t = text(&it.expr);
                 if &t == name { t } else { format!("{t} AS {name}") }
             })
@@ -1102,6 +1338,7 @@ mod tests {
             graph: g,
             params: &params,
             foreign: std::cell::Cell::new(false),
+            writes: false,
         };
         let op = with_access(scope.map(Arc::new), || walk.render_attempts(&start(label), &BTreeSet::new(), attempts));
         (op.operator, op.details.unwrap_or_default(), op.estimated_rows)
@@ -1195,6 +1432,11 @@ mod tests {
                 key: "k".into(),
             },
             Attempt::ExistsEnd { probe: Vec::new() },
+            Attempt::FarEnd {
+                end: "c".into(),
+                label: "L".into(),
+                types: vec!["T".into()],
+            },
             Attempt::Rels { types: vec!["T".into()] },
             Attempt::LabelScan { label: "L".into() },
             Attempt::AllNodes,

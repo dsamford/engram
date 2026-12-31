@@ -43,14 +43,18 @@
 //! `abi/error-codes.txt` to the library's error codes, append-only. A test
 //! then compares the header with what the built library actually exports.
 //!
-//! # No stack is measured here
+//! # What the caller's stack bears
 //!
 //! A statement runs on one of the database's own worker threads, with a
-//! stack the engine chose. The caller's thread marshals bytes and waits. So
-//! this crate asks nothing of the host's stack, queries no platform for it,
-//! and has no platform dependency at all — and what does run on the host's
-//! thread (encoding a row, reading a value, freeing a result) is written
-//! with loops, not recursion, and bounded where a bound is needed.
+//! stack the engine chose. The caller's thread marshals bytes and waits. This
+//! crate asks no platform how large the host's stack is, and has no platform
+//! dependency at all: the header says what a thread needs, and a test holds
+//! every call to that figure on a thread of that size.
+//!
+//! Writing a row in the full encoding, reading a value and freeing a result
+//! are loops. Reading a parameter and writing a row in the compatible encoding
+//! recurse, a level for each list or map, to `ENGRAM_MAX_DEPTH`. Opening and
+//! closing a database run on the caller's thread too.
 
 #![deny(unsafe_op_in_unsafe_fn, improper_ctypes_definitions)]
 #![deny(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]

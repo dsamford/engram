@@ -318,14 +318,14 @@ fn a_write_meeting_a_stand_in_is_refused_by_name_and_counted() {
     let before = met();
     let made = g.create_node(&["X".to_string()], &BTreeMap::from([("v".to_string(), presence_stand_in())]));
     match made {
-        Err(GraphError::BadPropertyValue(m)) => assert!(m.contains("presence stand-in"), "the refusal: {m}"),
+        Err(GraphError::NotStorable(m)) => assert!(m.contains("presence stand-in"), "the refusal: {m}"),
         other => panic!("a node made with a stand-in: {other:?}"),
     }
     assert!(met() > before, "the refused make was not counted");
     let id = g.create_node(&["X".to_string()], &BTreeMap::new()).expect("a node");
     let before = met();
     match g.set_prop(true, id, "v", &presence_stand_in()) {
-        Err(GraphError::BadPropertyValue(m)) => assert!(m.contains("presence stand-in"), "the refusal: {m}"),
+        Err(GraphError::NotStorable(m)) => assert!(m.contains("presence stand-in"), "the refusal: {m}"),
         other => panic!("a property set to a stand-in: {other:?}"),
     }
     assert!(met() > before, "the refused set was not counted");

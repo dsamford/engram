@@ -28,21 +28,30 @@ matching row applies.
 | `Graph(Unavailable)`, or `Graph(Store(…))` with `AtRest(Unavailable)` or `ReadRefused(Unavailable)` | `Neo.TransientError.General.DatabaseUnavailable` |
 | `Graph(Store(OutsideView))` | `Neo.DatabaseError.Statement.ExecutionFailed` |
 | `Graph(ColumnsChanged)` when the statement's writes were already published | `Neo.ClientError.Statement.ExecutionFailed` |
-| `Graph(TxnConflict)`, `Graph(LogRewritten)`, `Graph(ColumnsChanged)` | `Neo.TransientError.Transaction.Outdated` |
+| `Graph(TxnConflict)`, `Graph(LogRewritten)`, `Graph(ColumnsChanged)`, `Graph(TooManyWait)` | `Neo.TransientError.Transaction.Outdated` |
 | `Graph(SnapshotViewsHeld)` | `Neo.TransientError.Transaction.MaximumTransactionLimitReached` |
 | `Graph(TransactionType)` | `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` |
-| `Graph(SchemaRefused)` | the `Neo.ClientError.Schema` code its `SchemaRefusal` holds |
+| `Graph(SchemaRefused)` | the code its `SchemaRefusal` holds |
 | `Graph(ConstraintViolation)` | `Neo.ClientError.Schema.ConstraintCreationFailed` for a schema statement, else `Neo.ClientError.Schema.ConstraintValidationFailed` |
+| `Graph(StillConnected)` | `Neo.ClientError.Schema.ConstraintValidationFailed` |
+| `Graph(NotStorable)` | `Neo.ClientError.Statement.TypeError` |
+| `Graph(Missing)` of a node or relationship | `Neo.ClientError.Statement.EntityNotFound` |
 | any other `Graph` | `Neo.ClientError.Statement.ExecutionFailed` |
 | `Eval(Unavailable)` | `Neo.TransientError.General.ProviderUnavailable` |
+| `Eval(DivisionByZero)`, and `Eval(Overflow)` of integer arithmetic | `Neo.ClientError.Statement.ArithmeticError` |
+| `Eval(Type)` | `Neo.ClientError.Statement.TypeError` |
+| `Eval(DeletedEntity)` | `Neo.ClientError.Statement.EntityNotFound` |
+| `Eval(UnknownFunction)`, `NoFunction` | `Neo.ClientError.Statement.SyntaxError` |
+| `Eval(Regex)` | `Neo.ClientError.Statement.SemanticError` |
+| `Eval(Function)` of an APOC function | `Neo.ClientError.Procedure.ProcedureCallFailed` |
 | any other `Eval` | `Neo.ClientError.Statement.ArgumentError` |
+| `NoProcedure` | `Neo.ClientError.Procedure.ProcedureNotFound` |
 | `Unsupported` | `Neo.ClientError.Statement.NotSupported` |
 | `Semantic` | `Neo.ClientError.Statement.SemanticError` |
 | `Forbidden` | `Neo.ClientError.Security.Forbidden` |
 | `HintRefused` | `Neo.ClientError.Schema.IndexNotFound`, or `Neo.ClientError.Statement.SyntaxError` when the variable does not have the label |
 | `Cancelled` | the code of [why it was stopped](./errors-conditions.md#stopped-statements) |
-| `MemoryPressure`, `StatementMemory`, `StoppedForMemory` | `Neo.TransientError.General.MemoryPoolOutOfMemoryError` |
-| `StoppedTooOften` | `Neo.ClientError.Statement.ExecutionFailed` |
+| `MemoryPressure`, `StatementMemory`, `StoppedForMemory`, `StoppedTooOften` | `Neo.TransientError.General.MemoryPoolOutOfMemoryError` |
 | `Saturated` | `Neo.DatabaseError.Statement.ExecutionFailed`. An internal marker that should never reach a client |
 
 `Forbidden`, `Cancelled` and `StatementMemory` inside a `GraphError` or an `EvalError` become the `RunError` of
@@ -55,7 +64,7 @@ At `COMMIT`:
 | a key that could not be produced | `Neo.TransientError.General.DatabaseUnavailable` |
 | `TxnConflict` | `Neo.TransientError.Transaction.Outdated` |
 | `ConstraintViolation` | `Neo.ClientError.Schema.ConstraintValidationFailed`, or `Neo.DatabaseError.Schema.ConstraintCreationFailed` when the transaction ran schema statements |
-| `SchemaRefused`, in a transaction that ran schema statements | its own `Neo.ClientError.Schema` code |
+| `SchemaRefused`, in a transaction that ran schema statements | its own code |
 | `Store` | `Neo.DatabaseError.Transaction.TransactionCommitFailed` |
 | anything else | `Neo.ClientError.Transaction.TransactionCommitFailed` |
 
@@ -63,8 +72,8 @@ At `COMMIT`:
 
 | type | variants |
 |---|---|
-| `RunError` | `Eval`, `Graph`, `Unsupported`, `Semantic`, `Forbidden`, `Cancelled`, `MemoryPressure{retry_after_ms}`, `StatementMemory{held_mb}`, `StoppedForMemory{held_mb}`, `StoppedTooOften`, `HintRefused`, `Saturated` |
-| `GraphError` | `Corrupt`, `BadPropertyValue`, `Store`, `Missing`, `StillConnected`, `SchemaConflict`, `SchemaRefused`, `ConstraintViolation`, `Txn`, `TransactionType`, `TxnConflict`, `Unavailable`, `Unsettled`, `Forbidden`, `Cancelled`, `StatementMemory{held_mb}`, `SnapshotViewsHeld`, `LogRewritten`, `ColumnsChanged` |
+| `RunError` | `Eval`, `Graph`, `Unsupported`, `NoProcedure`, `NoFunction`, `Semantic`, `Forbidden`, `Cancelled`, `MemoryPressure{retry_after_ms}`, `StatementMemory{held_mb}`, `StoppedForMemory{held_mb}`, `StoppedTooOften`, `HintRefused`, `Saturated` |
+| `GraphError` | `Corrupt`, `BadPropertyValue`, `NotStorable`, `Store`, `Missing`, `StillConnected`, `SchemaConflict`, `SchemaRefused`, `ConstraintViolation`, `Txn`, `TransactionType`, `TxnConflict`, `Unavailable`, `Unsettled`, `Forbidden`, `Cancelled`, `StatementMemory{held_mb}`, `SnapshotViewsHeld`, `LogRewritten`, `ColumnsChanged`, `TooManyWait` |
 
 - `StillConnected` is behind `node N still has relationships — use DETACH DELETE`.
 - `Unavailable` is a key that could not be produced now and might be later. A key that no retry can produce is

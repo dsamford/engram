@@ -696,6 +696,35 @@ impl Graph {
         }
         sel
     }
+
+    /// [`Graph::pattern_selectivity`] by the sketches held and fresh alone: none
+    /// is built, and no column is read, to learn what a road would cost.
+    pub(crate) fn selectivity_by_fresh_sketches(&self, labels: &[String], props: &Expr) -> Option<f64> {
+        if !self.planner_statistics.get() {
+            return None;
+        }
+        let Expr::Map(entries) = props else {
+            return None;
+        };
+        let label = labels.iter().min_by_key(|l| self.committed_label_count(l))?;
+        let lt = self.token_peek("lbl:", &self.labels, label)?;
+        let held = self.stats_cache.load();
+        let mut share = None;
+        for (key, e) in entries {
+            let Some(pt) = self.token_peek("prop:", &self.props, key).filter(|pt| !self.is_encrypted_token(*pt)) else {
+                continue;
+            };
+            let Some(s) = held.get(&(lt, pt)).filter(|s| !self.stats_stale(s, label, lt, pt)) else {
+                continue;
+            };
+            let f = match literal(e) {
+                Some(v) => s.equality(&v),
+                None => s.equality_unknown(),
+            };
+            share = Some(share.unwrap_or(1.0) * f);
+        }
+        share
+    }
 }
 
 /// The stride sample of a column's held values, in id order, kept as the

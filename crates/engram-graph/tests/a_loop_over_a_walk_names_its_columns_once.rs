@@ -103,7 +103,7 @@ fn named_once_a_walk(road: &str, ran: &str, c: &Counters, most: u64) {
 // A label test or an arithmetic one keeps each predicate out of the seeks and
 // the column-at-a-time evaluator, so that the walk's loop judges its members.
 
-const FILTER: &str = "MATCH (n:Item) WHERE any(x IN $some WHERE toString(n.k) <> x) AND coalesce(n.score, 99) > 9 \
+const FILTER: &str = "MATCH (n:Item) WHERE any(x IN $some WHERE toString(n.k) <> x) AND (n:Hot OR coalesce(n.score, 99) > 9) \
                       RETURN n.name AS name ORDER BY name";
 const AGGREGATE: &str = "MATCH (n:Item) WHERE n:Hot OR coalesce(n.score, 99) > 9 \
                          RETURN count(n.score) AS c, sum(coalesce(n.score, 100)) AS s";
@@ -202,7 +202,7 @@ fn wide_estate() -> Graph {
         g.create_node(&["Reel".to_string(), "Kept".to_string()], &props).expect("a reel");
     }
     g.shared_store().seal();
-    g.set_prop_column_budget(4 << 20);
+    g.set_prop_column_budget(8 << 20);
     g
 }
 

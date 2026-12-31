@@ -52,8 +52,8 @@ fn kept() -> (Graph, Vec<u64>, usize) {
 /// ALIGNED COPIES BESIDE THEM ARE CHARGED, AS EACH COLUMN IS CHARGED. The
 /// text column's values hold their strings' bytes past their slots; the
 /// integer column's hold none. A copy of the text column aligned to the
-/// label's members, kept beside it, is charged 32 bytes a value slot and 8
-/// a member id, each for its length and its room of 256 (ledger L-2626), and
+/// label's members, kept beside it, is charged what a value slot takes and 8
+/// bytes a member id, each for its length and its room of 256 (ledger L-2626), and
 /// its values' heap, and adds that to the columns' bytes and to nothing else.
 #[test]
 fn the_report_names_the_columns_values_heap_and_their_aligned_copies_as_each_is_charged() {
@@ -65,7 +65,7 @@ fn the_report_names_the_columns_values_heap_and_their_aligned_copies_as_each_is_
     assert_eq!(r.prop_column_aligned_bytes, 0, "an aligned copy was counted before any was made");
 
     let a = g.prop_column_aligned("A", "p", &ids).expect("aligned");
-    let copy = (a.len() + 256) * 32 + a.iter().map(value_heap_bytes).sum::<usize>() + (ids.len() + 256) * 8;
+    let copy = (a.len() + 256) * std::mem::size_of::<Value>() + a.iter().map(value_heap_bytes).sum::<usize>() + (ids.len() + 256) * 8;
     let after = g.memory_report();
     assert_eq!(after.prop_column_aligned_bytes, copy, "the aligned copy kept is not charged as the cache charges it");
     assert_eq!(after.prop_column_value_bytes, heap, "an aligned copy changed what the columns' values hold");

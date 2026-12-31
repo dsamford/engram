@@ -81,7 +81,7 @@ pub fn reading_shape() -> u64 {
 
 /// Every named kind of key, by its label: a closed set. A block whose first
 /// key carries any other byte is counted under `other`.
-pub const KINDS: [(Kind, &str); 33] = [
+pub const KINDS: [(Kind, &str); 35] = [
     (Kind::NODE, "node"),
     (Kind::EDGE, "edge"),
     (Kind::PROPERTY, "property"),
@@ -110,6 +110,8 @@ pub const KINDS: [(Kind, &str); 33] = [
     (Kind::NAMESPACE_DECL, "namespace_decl"),
     (Kind::LOG_BEACON, "log_beacon"),
     (Kind::LEGAL_HOLD, "legal_hold"),
+    (Kind::DATABASE, "database"),
+    (Kind::LATER_GRANT, "later_grant"),
     (Kind::PROTECTED_PROPERTY, "protected_property"),
     (Kind::PROTECTED_INDEX_ENTRY, "protected_index_entry"),
     (Kind::REALM_KEY, "realm_key"),

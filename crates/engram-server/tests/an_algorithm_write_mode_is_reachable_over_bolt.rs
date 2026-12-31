@@ -88,6 +88,8 @@ fn every_write_mode_lands_its_property_over_bolt() {
         ("labelpropagation", "p_lpa"),
         ("louvain", "p_lou"),
         ("trianglecount", "p_tri"),
+        ("articlerank", "p_art"),
+        ("eigenvector", "p_eig"),
     ] {
         let stmt = format!(
             "CALL engram.algo.{alg}.write({{nodeLabels:['N'], relationshipTypes:['R'], \

@@ -36,6 +36,7 @@ This page covers the public API of the `engram` crate, type by type. New to the 
 | `row_budget(Option<usize>)` | the most rows a statement may build | sized from the machine's memory. `None` or 0 is no bound, a weakened default |
 | `on_fatal(OnFatal)` | what a failed disk does: `Poison` or `Abort` | `Poison` |
 | `log_sink(Arc<dyn LogSink>)` | where log lines go | standard error |
+| `embed_provider(spec)`, `provider(Provider)`, `embedder_fn(name, space, f)`, `embedder(name, Arc<dyn Embedder>)`, `embed_builtin(dir)`, `embed_builtin_own(dir, length)` | [what `ai.text.embed` asks](#turning-text-into-vectors) | nothing |
 | `handoff_spin(u32)` | how often a thread looks for a reply before it sleeps | 4,000 |
 | `set(name, value)` | any engine setting, by name | |
 | `from_env()` | settings from `ENGRAM_<SETTING>` variables | not read |
@@ -94,6 +95,7 @@ A larger result is refused. 0 removes the bound and is a weakened default.
 | `authenticates()`, `storage()` | how it was opened |
 | `health()` | `Ready`, `Closing`, `Poisoned` or `Closed`. Never waits |
 | `admin()` | [upkeep and reports](#looking-after-it) |
+| `backup(directory)` | [backs up](#back-up-a-running-database) a paged database while it runs |
 | `serve(addr, options)`, `serve_on(listener, options)` | [a Bolt listener](./serving.md) |
 | `close()`, `close_within(grace)` | a `CloseReport` |
 
@@ -126,6 +128,7 @@ kept until the process ends.
 ```rust,ignore
 let mut a = db.session()?;                  // the default graph
 let mut b = db.session_on(1, 7)?;           // realm 1, namespace 7
+a.run("USE harbor MATCH (n) RETURN count(n)", ())?;   // another database of its namespace
 let mut c = db.authenticate(
     Credentials::Basic { principal: "alice", password: "…" },
     None,                                   // or Some((realm, namespace))
@@ -142,9 +145,46 @@ for a local account, or `Bearer { token }`, for a token from a configured identi
 | `run_with(text, params, &RunOptions::read_only())` | the same, refusing a write |
 | `begin()`, `begin_with(&TxOptions)` | opens a [transaction](#transactions) |
 | `graph()` | [typed operations](#typed-graph-operations) |
+| `stopper()` | a `Stopper`, which [stops](#limit-or-stop-a-statement) what the session runs, from any thread |
 | `last_bookmark()` | the point the last statement or transaction reached |
 | `principal()`, `graph_coordinate()`, `id()` | who and where the session is, and its id in audit records |
 | `in_transaction()` | whether a transaction is open |
+
+### Limit or stop a statement
+
+```rust,ignore
+use std::time::Duration;
+use engram::{RunOptions, TxOptions};
+
+// Ended after ten seconds. Nothing of it is kept.
+session.run_with("MATCH (n) RETURN count(n)", (), &RunOptions::within(Duration::from_secs(10)))?;
+
+// The same for a whole transaction, and for a typed operation outside one.
+let tx = session.begin_with(&TxOptions::within(Duration::from_secs(60)))?;
+tx.rollback()?;
+let stats = session.graph().within(Duration::from_secs(10))?.algorithm("louvain", "stats", ())?;
+```
+
+Each shortens the database's own `statement_timeout`, 30 minutes unless set, and never lengthens it. A statement may run
+about a tenth of a second past it.
+
+To stop a statement from another thread, take a `Stopper` first:
+
+```rust,ignore
+let stopper = session.stopper();
+let run = std::thread::spawn(move || session.run("MATCH (a), (b), (c) RETURN count(*)", ()).map(drop));
+
+// On this thread. `stop` is false while nothing runs yet, so ask until it is true.
+while !run.is_finished() && !stopper.stop() {
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
+```
+
+- A stopped statement fails with `StatementStopped` (2014), and one past its time with `StatementTimedOut` (2012). The
+  session goes on. A transaction it ran in is rolled back.
+- `true` means that the statement was told. If it was done by then, it answers as usual.
+- `stop` ends whatever the session is running. One that comes late can meet the next statement.
+- **Batches of `CALL { … } IN TRANSACTIONS` that were committed stay.** The message says how many.
 
 ### Relaying other people's logins
 
@@ -238,7 +278,7 @@ Nothing is lost that Bolt would lose: a path stays a path, and a zoned datetime 
 
 | method | what it does |
 |---|---|
-| `run(text, params)` | runs a statement. It sees the transaction's own writes |
+| `run(text, params)` | runs a statement. It sees the transaction's own writes, but for a [vector search](../using/cypher-support-search.md#in-a-transaction) |
 | `graph()` | typed operations inside it |
 | `commit()` | publishes everything and returns the bookmark, once durable |
 | `rollback()` | discards everything. So does dropping it |
@@ -274,6 +314,43 @@ then.commit()?;
 [Library error codes](../reference/library-errors.md) lists them all. `ErrorCode` may gain codes, so end a
 `match` with `_`.
 
+## Turning text into vectors
+
+`ai.text.embed` in a statement can ask one of three things. You name it when you open the database, and nothing else can: no
+environment variable, no setting, no default. [Turn text into vectors](../using/text-to-vectors.md) has a whole program.
+
+| what | how | the text |
+|---|---|---|
+| a function of yours | `embedder_fn` or `embedder` | goes to your function |
+| an embedding service | `embed_provider` or `provider` | goes to the host in `url`, over TLS verified against `ca` |
+| the [built-in embedder](../using/operations-built-in-embedder.md) | `embed_builtin` | stays in the process |
+
+```rust,ignore
+let options = Options::in_memory().embedder_fn("mine", "my-model@1", |texts| {
+    // One vector for each text, all of one length.
+    Ok(texts.iter().map(|text| my_model(text)).collect())
+})?;
+let db = Database::open(options)?;
+db.session()?.run("MATCH (n:Note) SET n.meaning = ai.text.embed(n.text, 'mine')", ())?;
+```
+
+`"mine"` is the name a statement uses, and `"my-model@1"` the space of its vectors.
+
+For a service, `embed_provider` takes the same text as the server's
+[`--embed-provider`](../reference/cli.md#embedding-providers). To give the key from memory and not from a file, use
+`Provider::with_key(spec, ProviderKey::bearer(key))`.
+
+What your function must know:
+
+- It runs on threads of the database, up to 64 at once. If your model takes one caller at a time, use a lock.
+- It cannot be ended from outside. A statement that runs out of time stops waiting, and the call's answer is thrown away. A
+  close waits for calls that still run.
+- It may not call the database. Such a call is refused as busy.
+- The reason it gives for a failure reaches whoever ran the statement.
+- Vectors have 1 to 4,096 coordinates.
+
+Within one statement each different text is asked for once, as long as the answers fit in 64 MiB.
+
 ## Typed graph operations
 
 `session.graph()` and `tx.graph()` return an `engram::graph::Graph`.
@@ -283,7 +360,7 @@ then.commit()?;
 | nodes | `create_node`, `create_nodes`, `node`, `set_node_properties`, `replace_node_properties`, `add_labels`, `remove_labels`, `delete_node` |
 | find nodes | `nodes_with_label`, `find_nodes`, `find_nodes_in_range`, `count_nodes` |
 | relationships | `create_relationship`, `relationship`, `set_relationship_properties`, `delete_relationship`, `neighbors`, `count_relationships` |
-| search | `vector_search`, `fulltext_search` |
+| search | `vector_search`, `vector_search_within` (among nodes that pass a filter), `vector_search_relationships`, `fulltext_search` |
 | procedures | `call`, `algorithm` |
 | schema | `create_index`, `create_unique_constraint`, `drop_index`, `drop_constraint`, `indexes`, `constraints`, `labels`, `relationship_types`, `property_keys` |
 
@@ -297,6 +374,9 @@ g.create_index("person_name", "Person", &["name"])?;
 let found = g.find_nodes("Person", "name", "Ada")?;                       // column "n"
 let ranked = g.algorithm("pageRank", "stream", [("nodeLabels", vec!["Person"])])?;
 ```
+
+`algorithm` takes the name, the mode and the [configuration](../reference/procedures-algorithms.md#configuration) of any graph
+algorithm, and returns its columns. `keep: true` needs a paged database.
 
 Each call is one statement, with names quoted and values passed as parameters, so it is authorized, limited and
 audited like any statement. For many nodes, `create_nodes` is one statement. A name may contain any character
@@ -350,21 +430,47 @@ let db = Database::open(Options::in_memory().log_sink(Arc::new(ToMyLogger)))?;
 The sink belongs to the process, so all databases share one. Statements appear with their literals masked, unless
 `trace_statement_text` under `[diagnostics]` asks for the text.
 
+### Back up a running database
+
+```rust,ignore
+let taken = db.backup("backups/monday")?;                     // a paged database, into an absent or empty directory
+tools::verify_backup("backups/monday".as_ref())?;
+```
+
+- It returns when the backup is whole. Other sessions go on, and what they commit after the cut is not in it.
+- `backup_reserve_mb` stays free on the volume beside the copy. Unless set, it is 5% of the volume or 20 GiB, whichever is
+  larger, so **set it on a small disk**.
+- One runs at a time. A second is refused with `Busy`.
+- On a database that authenticates its sessions it is refused. There a backup is a right: run `BACKUP STORE TO '<directory>'`
+  in a session that has it.
+- A `durable` database is backed up by `tools::backup`, while it runs too.
+- **No backup holds a key.** Copy the keystore after each backup.
+
 ## Offline tools
 
-`engram::tools` works on a directory that no database has open. It does what the server's subcommands do.
+`engram::tools` does what the server's subcommands do. `backup` works while the database runs. The others need a directory
+that no database has open.
 
 | function | what it does |
 |---|---|
 | `backup(data_dir, out)`, `verify_backup(backup)` | copy a durable database's log to a file, and check it |
 | `restore(backup, data_dir, as_of)` | restore into an empty directory, all of it or up to a commit timestamp |
+| `restore_paged(backup, dir, wal_dir, as_of, security, unproved)` | the same for a paged database's backup |
+| `backup_with(…, security)`, `verify_backup_with(…, security)`, `restore_with(…, security, unproved)` | the same for a database encrypted at rest |
 | `export(data_dir, out, label, properties, as_of, format)` | write a label's nodes to Parquet or Arrow |
 | `import(data_dir, input, label, plaintext)` | load such a file as nodes |
 | `export_with(…, security)`, `import_with(…, security)` | the same for an encrypted directory, with the keys the configuration names |
 | `audit(arguments)`, `keystore(arguments)` | the server's `audit` and `keystore` commands. Return the exit code |
 | `hash_password(password)` | the verifier a local account's configuration needs |
 
-- `backup` is for `durable` databases. For a paged one, see [Operations](../using/operations.md).
+- `backup` is for `durable` databases. For a paged one, see [above](#back-up-a-running-database).
+- **Without keys, an encrypted backup is checked but not proved.** The report's `authenticated` says which it was.
+- **An unencrypted backup is refused where the database keeps its data encrypted**, because nothing proves who wrote it. If you
+  know the backup, pass `Unproved::Accepted`.
+- **The keys must be as new as the backup.** Older ones are refused, and the message names the generation that is missing.
+- A restore checks everything first and then puts it in place at once. If it fails, the directory is as it was.
+- The first open of a restored database gives every tenant a fresh key. An encrypted property takes no new value until
+  [`ROTATE COLUMN KEY`](../using/encryption-column-keys.md). Do not open the original again with the same keystore.
 - `import` into a directory without data is refused unless `plaintext` is true, because a later open with
   encryption on would find values it did not seal.
 - `export` and `import` refuse a directory encrypted at rest. The `_with` forms open it with its keys, given the

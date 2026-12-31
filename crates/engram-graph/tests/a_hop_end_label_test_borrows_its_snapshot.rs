@@ -52,6 +52,7 @@ fn get(c: &BTreeMap<String, u64>, k: &str) -> u64 {
 }
 
 const BORROWED: &str = "graph.membership tested through a borrowed snapshot";
+const HELD: &str = "interp.matcher held a hop end to the membership its walk began with";
 const CURRENT: &str = "graph.membership snapshots current";
 const STILL_CURRENT: &str = "graph.membership snapshots still current";
 const BARE: &str = "interp.matcher bound a hop end bare";
@@ -107,15 +108,17 @@ fn every_hop_end_label_test_is_borrowed() {
     let (got, c) = traced(&g, JOIN);
     assert_eq!(got, want, "the borrowed label test changed the answer");
     let borrowed = get(&c, BORROWED);
+    // An end after its walk's first is held to the view that one borrowed.
+    let tested = borrowed + get(&c, HELD);
     assert!(
-        get(&c, BARE) > 1_000 && borrowed >= get(&c, BARE),
+        get(&c, BARE) > 1_000 && borrowed > 0 && tested >= get(&c, BARE),
         "every bare-bound end should have been tested through a borrowed snapshot: {c:?}"
     );
     // Hits the OWNED path still served — per clause, not per end.
     let owned = (get(&c, CURRENT) + get(&c, STILL_CURRENT)).saturating_sub(borrowed);
     assert!(
-        owned * 20 < borrowed,
-        "{owned} owned membership views against {borrowed} borrowed: an owned view per end is back: {c:?}"
+        owned * 20 < tested,
+        "{owned} owned membership views against {tested} borrowed: an owned view per end is back: {c:?}"
     );
 }
 

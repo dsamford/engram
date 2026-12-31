@@ -132,7 +132,7 @@ impl std::fmt::Display for EvalError {
             EvalError::Overflow(op) => write!(f, "integer overflow in {op}"),
             EvalError::DivisionByZero => write!(f, "division by zero"),
             EvalError::Regex { pattern, detail } => {
-                write!(f, "=~ `{pattern}`: {detail}")
+                write!(f, "Invalid Regex: `{pattern}`: {detail}")
             }
             EvalError::GraphDependent(what) => write!(f, "{what} requires a graph context"),
             EvalError::Function { name, detail } => write!(f, "{name}(): {detail}"),
@@ -289,6 +289,24 @@ const AGGREGATES: &[&str] = &[
     "percentiledisc",
 ];
 
+/// The list a node was last looked for in, held weakly as a [`ScalarSet`]
+/// holds its own, and the ids of its nodes.
+type NodeSetMemo = Option<(std::sync::Weak<Vec<Value>>, std::collections::BTreeSet<u64>)>;
+
+std::thread_local! {
+    /// What [`in_node_set`] keeps of the last list it looked in.
+    static NODE_SET: std::cell::RefCell<NodeSetMemo> = const { std::cell::RefCell::new(None) };
+    /// What [`in_scalar_set`] keeps of the lists it looks in.
+    static SCALAR_SETS: std::cell::RefCell<Vec<ScalarSet>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Lets go of what this thread keeps of the lists `IN` was asked over: the
+/// engine asks it as a statement ends.
+pub fn let_go_of_list_memos() {
+    drop(NODE_SET.try_with(|m| m.borrow_mut().take()));
+    drop(SCALAR_SETS.try_with(|m| std::mem::take(&mut *m.borrow_mut())));
+}
+
 /// Membership of a NODE in an all-node list, by id, or `None` when the list is
 /// not all nodes and the caller must fall back to the scan.
 ///
@@ -300,14 +318,9 @@ fn in_node_set(items: &std::sync::Arc<Vec<Value>>, needle: u64) -> Option<bool> 
     if items.is_empty() {
         return None;
     }
-    /// The list last tested, and the node ids it holds.
-    type NodeSetMemo = Option<(std::sync::Arc<Vec<Value>>, std::collections::BTreeSet<u64>)>;
-    thread_local! {
-        static MEMO: std::cell::RefCell<NodeSetMemo> = const { std::cell::RefCell::new(None) };
-    }
-    MEMO.with(|m| {
+    NODE_SET.with(|m| {
         let mut m = m.borrow_mut();
-        if !matches!(&*m, Some((held, _)) if std::sync::Arc::ptr_eq(held, items)) {
+        if !matches!(&*m, Some((held, _)) if std::ptr::eq(held.as_ptr(), std::sync::Arc::as_ptr(items))) {
             let mut set = std::collections::BTreeSet::new();
             for it in items.iter() {
                 match it {
@@ -319,7 +332,7 @@ fn in_node_set(items: &std::sync::Arc<Vec<Value>>, needle: u64) -> Option<bool> 
                 }
             }
             counted!("cypher.IN hoisted a node list to a set");
-            *m = Some((items.clone(), set));
+            *m = Some((std::sync::Arc::downgrade(items), set));
         }
         let (_, set) = m.as_ref().expect("just populated");
         Some(set.contains(&needle))
@@ -432,19 +445,16 @@ fn scalar_str(items: &[Value], i: u32) -> &str {
 }
 
 /// `needle IN items` for a scalar needle and a held list of at least
-/// [`IN_SCALAR_SET_FROM`] items, by a lookup in the list's sorted values
+/// `IN_SCALAR_SET_FROM` items, by a lookup in the list's sorted values
 /// (ledger L-2308): any item equal is true, else a null in the list is null,
 /// else false, as the scan answers. `None`: the caller scans.
-fn in_scalar_set(items: &std::sync::Arc<Vec<Value>>, needle: &Value) -> Option<Value> {
+pub fn in_scalar_set(items: &std::sync::Arc<Vec<Value>>, needle: &Value) -> Option<Value> {
     if items.len() < IN_SCALAR_SET_FROM
         || !matches!(needle, Value::Str(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_))
     {
         return None;
     }
-    thread_local! {
-        static MEMO: std::cell::RefCell<Vec<ScalarSet>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    MEMO.with(|m| {
+    SCALAR_SETS.with(|m| {
         let mut m = m.borrow_mut();
         let at = match m.iter().position(|s| std::ptr::eq(s.list.as_ptr(), std::sync::Arc::as_ptr(items))) {
             Some(at) => at,
@@ -484,6 +494,10 @@ std::thread_local! {
     /// thread, and how many values it is told at next ([`set_list_meter`]):
     /// [`LIST_METER_FROM`] more than it was last told (ledger L-2622).
     static LIST_TOLD: std::cell::Cell<(bool, usize)> = const { std::cell::Cell::new((false, LIST_METER_FROM)) };
+    /// The bytes the evaluation running on this thread copied into the maps
+    /// and lists it holds, and how many of them the copy meter was told
+    /// ([`set_copy_meter`]).
+    static COPIED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// The advance of the built-in being built on this thread, told before
     /// its charge and stepped down by its builder as it fills ([`Building`]).
     static BUILDING: std::cell::RefCell<Option<Advance>> = const { std::cell::RefCell::new(None) };
@@ -509,6 +523,25 @@ const LIST_METER_FROM: usize = 4_096;
 /// call keeps the first.
 pub fn set_list_meter(meter: ListMeter) {
     let _ = LIST_METER.set(meter);
+}
+
+/// What the bytes an evaluation copies into the maps and lists it holds are
+/// told to: the running statement's memory meter, which may refuse them, and
+/// 0 once the evaluation ends (ledger L-2762). A count of bytes and of
+/// nothing else: no copy counts towards an evaluation's list values or a
+/// statement's rows.
+pub type CopyMeter = fn(usize) -> Result<(), EvalError>;
+
+/// The copy meter, set once by the engine that meters its statements.
+static COPY_METER: std::sync::OnceLock<CopyMeter> = std::sync::OnceLock::new();
+
+/// The bytes that pass between two tellings of the copy meter.
+const COPY_METER_EVERY: usize = 256 * 1024;
+
+/// Tell `meter` what every evaluation from now copies into maps and lists
+/// ([`CopyMeter`]). Set once for the process; a second call keeps the first.
+pub fn set_copy_meter(meter: CopyMeter) {
+    let _ = COPY_METER.set(meter);
 }
 
 /// What the engine is told of the lists an evaluation builds beside the
@@ -744,6 +777,9 @@ impl Evaluation {
         LIST_SPENT.with(|s| {
             let (depth, spent) = s.get();
             s.set((depth + 1, if depth == 0 { 0 } else { spent }));
+            if depth == 0 {
+                COPIED.with(|c| c.set((0, 0)));
+            }
         });
         Evaluation
     }
@@ -761,6 +797,14 @@ impl Drop for Evaluation {
         if outermost {
             let (told, _) = LIST_TOLD.with(|t| t.replace((false, LIST_METER_FROM)));
             if let (true, Some(meter)) = (told, LIST_METER.get()) {
+                let _ = meter(0);
+            }
+            let copies_told = COPIED.with(|c| {
+                let (bytes, told) = c.get();
+                c.set((bytes, 0));
+                told
+            });
+            if let (true, Some(meter)) = (copies_told > 0, COPY_METER.get()) {
                 let _ = meter(0);
             }
         }
@@ -830,6 +874,274 @@ fn retained(v: &Value) -> usize {
         Value::Str(s) => s.len() / STRING_BYTES_PER_VALUE,
         _ => 0,
     }
+}
+
+/// The bytes a copy of `v` takes on the heap: none for a list, which a copy
+/// shares; a map's entries, a node's labels and an entity's properties at
+/// every depth, which it does not; and its strings where `strings`, for a
+/// string an operator or a call built is charged as it is built. With
+/// `lists`, the entries of the lists nobody else holds too, which `v` has of
+/// its own though a copy would share them; never a list's places, which are
+/// charged as values.
+fn copy_bytes(v: &Value, strings: bool, lists: bool) -> usize {
+    let entries = |m: &BTreeMap<String, Value>| {
+        m.iter().fold(0usize, |n, (k, v)| {
+            n.saturating_add(std::mem::size_of::<(String, Value)>())
+                .saturating_add(k.len())
+                .saturating_add(copy_bytes(v, strings, lists))
+        })
+    };
+    match v {
+        Value::Map(m) => entries(m),
+        Value::Node { labels, props, .. } => labels
+            .iter()
+            .fold(entries(props), |n, l| n.saturating_add(std::mem::size_of::<String>()).saturating_add(l.len())),
+        Value::Rel { rel_type, props, .. } => entries(props).saturating_add(rel_type.len()),
+        Value::Peer { value, .. } => std::mem::size_of::<Value>().saturating_add(copy_bytes(value, strings, lists)),
+        Value::Str(s) if strings => s.len(),
+        Value::List(items) if lists && std::sync::Arc::strong_count(items) == 1 => {
+            items.iter().fold(0usize, |n, v| n.saturating_add(copy_bytes(v, strings, lists)))
+        }
+        _ => 0,
+    }
+}
+
+/// The bytes the running evaluation holds charged as copies.
+fn copies() -> usize {
+    COPIED.with(|c| c.get().0)
+}
+
+/// The running evaluation's copies are `bytes` in all, told to the copy meter
+/// once they are [`COPY_METER_EVERY`] from what it was last told, either way.
+fn hold_copies(bytes: usize) -> Result<(), EvalError> {
+    let Some(meter) = COPY_METER.get() else {
+        return Ok(());
+    };
+    let due = COPIED.with(|c| {
+        let (_, told) = c.get();
+        let due = bytes.abs_diff(told) >= COPY_METER_EVERY;
+        c.set((bytes, if due { bytes } else { told }));
+        due
+    });
+    if due { meter(bytes) } else { Ok(()) }
+}
+
+/// Charge the copy of `v` about to be made, or handed over.
+fn charge_copy(v: &Value, strings: bool) -> Result<(), EvalError> {
+    if COPY_METER.get().is_none() {
+        return Ok(());
+    }
+    match copy_bytes(v, strings, false) {
+        0 => Ok(()),
+        n => hold_copies(copies().saturating_add(n)),
+    }
+}
+
+/// Charge the copies of `items` about to be made into a list, beside the
+/// places they take in it.
+fn charge_copies(items: &[Value]) -> Result<(), EvalError> {
+    if COPY_METER.get().is_none() {
+        return Ok(());
+    }
+    match items.iter().fold(0usize, |n, v| n.saturating_add(copy_bytes(v, true, false))) {
+        0 => Ok(()),
+        n => hold_copies(copies().saturating_add(n)),
+    }
+}
+
+/// Of what was copied since `mark`, `v` is what is kept: the rest is given
+/// back.
+fn keep_copies(mark: usize, v: &Value) -> Result<(), EvalError> {
+    let since = copies().saturating_sub(mark);
+    if since == 0 {
+        return Ok(());
+    }
+    hold_copies(mark.saturating_add(since.min(copy_bytes(v, true, true))))
+}
+
+/// The account of a list gathered from the rows of a query run inside the
+/// evaluation of an expression: each value charged to the running evaluation
+/// as it is taken from its row, by what it holds — a node by its properties
+/// too — and charged until the evaluation ends, whose caller holds the list
+/// from there ([`take_evaluation_made`]).
+///
+/// The query ran its own expressions inside this evaluation, which charged
+/// what they built and never gave it back: each settling here puts the account
+/// at what it was before the query, and what was gathered.
+pub struct Gathered {
+    /// What gathers it, for a refusal.
+    what: &'static str,
+    spent: usize,
+    copied: usize,
+    values: usize,
+    bytes: usize,
+}
+
+impl Gathered {
+    /// Nothing gathered yet by `what`. Made before its query or walk runs.
+    #[must_use]
+    pub fn by(what: &'static str) -> Gathered {
+        Gathered { what, spent: list_spent(), copied: copies(), values: 0, bytes: 0 }
+    }
+
+    /// `v` is one more value of the list: refused past the row budget or the
+    /// statement's share of memory.
+    pub fn keep(&mut self, v: &Value) -> Result<(), EvalError> {
+        self.values = self.values.saturating_add(1).saturating_add(places(v));
+        self.bytes = self.bytes.saturating_add(copy_bytes(v, true, true));
+        self.settle()
+    }
+
+    /// The account at what is gathered and no more: after a run that gave no
+    /// row as well.
+    pub fn settle(&self) -> Result<(), EvalError> {
+        settle_list(self.spent, self.values, || self.what.to_string())?;
+        hold_copies(self.copied.saturating_add(self.bytes))
+    }
+}
+
+/// The places of every list `v` holds that nobody else holds.
+fn places(v: &Value) -> usize {
+    fn all<'v>(items: impl Iterator<Item = &'v Value>) -> usize {
+        items.map(places).fold(0, usize::saturating_add)
+    }
+    match v {
+        Value::List(items) if std::sync::Arc::strong_count(items) == 1 => {
+            items.len().saturating_add(all(items.iter()))
+        }
+        Value::Map(m) => all(m.values()),
+        Value::Node { props, .. } | Value::Rel { props, .. } => all(props.values()),
+        _ => 0,
+    }
+}
+
+/// `e`, a part of a list, a map or a map projection, evaluated, and what
+/// putting it there copies charged in bytes to the statement's memory meter:
+/// a variable's or a parameter's value before the copy is made, any other's
+/// as it is handed over.
+fn part(e: &Expr, scope: &Scope<'_>, hooks: Option<&dyn GraphHooks>) -> Result<Value, EvalError> {
+    let held = match e {
+        Expr::Var(v) => scope.var(v),
+        Expr::Param(p) => scope.params.get(p),
+        // Each part of its own charged as it is made, or nothing to copy.
+        Expr::Map(_)
+        | Expr::List(_)
+        | Expr::MapProjection { .. }
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_) => return eval_inner(e, scope, hooks),
+        _ => None,
+    };
+    if let Some(held) = held {
+        charge_copy(held, true)?;
+        return eval_inner(e, scope, hooks);
+    }
+    let v = eval_inner(e, scope, hooks)?;
+    charge_copy(&v, matches!(e, Expr::Prop(..) | Expr::Index(..) | Expr::Case { .. }))?;
+    Ok(v)
+}
+
+/// A list literal. Of its own, not an arm of [`eval_inner`]: the evaluator's
+/// frame, a level's worth of stack, holds none of what it needs.
+#[inline(never)]
+fn list_literal(items: &[Expr], scope: &Scope<'_>, hooks: Option<&dyn GraphHooks>) -> Result<Value, EvalError> {
+    charge_list(items.len(), || "a list literal".to_string())?;
+    shallow(
+        Value::List(
+            items
+                .iter()
+                .map(|e| part(e, scope, hooks))
+                .collect::<Result<Vec<_>, _>>()?
+                .into(),
+        ),
+        "a list literal",
+    )
+}
+
+/// A map literal. Of its own, not an arm of [`eval_inner`]: the evaluator's
+/// frame, a level's worth of stack, holds none of what it needs.
+#[inline(never)]
+fn map_literal(entries: &[(String, Expr)], scope: &Scope<'_>, hooks: Option<&dyn GraphHooks>) -> Result<Value, EvalError> {
+    let mut m = BTreeMap::new();
+    for (k, e) in entries {
+        charge_entry(k)?;
+        m.insert(k.clone(), part(e, scope, hooks)?);
+    }
+    shallow(Value::Map(m), "a map literal")
+}
+
+/// A map projection. Of its own, not an arm of [`eval_inner`]: the evaluator's
+/// frame, a level's worth of stack, holds none of what it needs.
+#[inline(never)]
+fn map_projection(of: &Expr, items: &[crate::ast::MapProjectionItem], scope: &Scope<'_>, hooks: Option<&dyn GraphHooks>) -> Result<Value, EvalError> {
+    use crate::ast::MapProjectionItem as Item;
+    let base = eval_inner(of, scope, hooks)?;
+    let props: BTreeMap<String, Value> = match &base {
+        Value::Null => return Ok(Value::Null),
+        Value::Node { props, .. } | Value::Rel { props, .. } => props.clone(),
+        Value::Map(m) => m.clone(),
+        other if crate::made_up::props(other).is_some() => crate::made_up::props(other).cloned().unwrap_or_default(),
+        other => {
+            return Err(EvalError::Type {
+                what: "a map projection".to_string(),
+                got: other.type_name().to_string(),
+            });
+        }
+    };
+    let mut out = BTreeMap::new();
+    for item in items {
+        match item {
+            Item::AllProperties => {
+                for (k, v) in &props {
+                    charge_entry(k)?;
+                    charge_copy(v, true)?;
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            Item::Property(k) => {
+                charge_entry(k)?;
+                charge_copy(props.get(k).unwrap_or(&Value::Null), true)?;
+                out.insert(k.clone(), props.get(k).cloned().unwrap_or(Value::Null));
+            }
+            Item::Entry(k, e) => {
+                charge_entry(k)?;
+                out.insert(k.clone(), part(e, scope, hooks)?);
+            }
+            Item::Variable(v) => {
+                let val = scope.var(v).ok_or_else(|| EvalError::UnknownVar(v.clone()))?;
+                charge_entry(v)?;
+                charge_copy(val, true)?;
+                out.insert(v.clone(), val.clone());
+            }
+        }
+    }
+    shallow(Value::Map(out), "a map projection")
+}
+
+/// Charge an entry of a map named `k`: its place, and its name.
+fn charge_entry(k: &str) -> Result<(), EvalError> {
+    if COPY_METER.get().is_none() {
+        return Ok(());
+    }
+    hold_copies(copies().saturating_add(std::mem::size_of::<(String, Value)>()).saturating_add(k.len()))
+}
+
+/// The bytes the last evaluation on this thread made and its value still held
+/// as it ended, its lists' places and what it copied, taken: 0 the next time,
+/// until another is made. A caller that keeps the value holds that many from
+/// there on. 0 inside an evaluation too, which stays charged for what a part
+/// of it made until it ends itself.
+pub fn take_evaluation_made() -> usize {
+    LIST_SPENT.with(|s| match s.get() {
+        (0, spent) => {
+            s.set((0, 0));
+            let (copied, _) = COPIED.with(|c| c.replace((0, 0)));
+            spent.saturating_mul(std::mem::size_of::<Value>()).saturating_add(copied)
+        }
+        _ => 0,
+    })
 }
 
 /// Charge a string of `bytes` about to be built.
@@ -986,6 +1298,14 @@ pub trait GraphHooks {
         body: &crate::stmt::SubqueryBody,
         scope: &Scope<'_>,
     ) -> Result<Value, EvalError>;
+    /// Evaluate `COLLECT { … }`, or a `COUNT { … }` over a `UNION`, under
+    /// `scope`. A list is charged to the running evaluation as it is gathered,
+    /// by the implementor ([`Gathered`]).
+    fn rows(
+        &self,
+        body: &crate::stmt::RowsBody,
+        scope: &Scope<'_>,
+    ) -> Result<Value, EvalError>;
     /// Evaluate `COUNT { body }` under `scope`.
     fn count(
         &self,
@@ -1003,6 +1323,12 @@ pub trait GraphHooks {
     /// The node with the given id (backs `startNode`/`endNode`, which must yield
     /// the whole node so a chained `.prop` works, not a bare id).
     fn node_by_id(&self, id: u64) -> Result<Value, EvalError>;
+    /// The node `db.schema.visualization()` made up under the id `id`
+    /// ([`crate::made_up`]): what `startNode` and `endNode` of a relationship
+    /// it made up answer. Without a graph there is none, so the default refuses.
+    fn made_up_node(&self, _id: u64) -> Result<Value, EvalError> {
+        Err(EvalError::GraphDependent("an end of a relationship db.schema.visualization() made up"))
+    }
     /// Whether entity `id` (a node when `is_rel` is false, else a relationship)
     /// was DELETEd earlier in the running statement — a subsequent property/label
     /// read on it must raise [`EvalError::DeletedEntity`]. Node and relationship
@@ -1022,11 +1348,27 @@ pub trait GraphHooks {
     ) -> Result<Vec<Value>, EvalError> {
         Err(EvalError::GraphDependent("ai.text.embed"))
     }
+    /// Whether the vectors `a` and `b` may be compared by the function `name`:
+    /// refused where the graph knows that two models made them. Without a graph
+    /// nothing is known of either.
+    fn may_compare(
+        &self,
+        _name: &str,
+        _a: &std::sync::Arc<crate::VectorValue>,
+        _b: &std::sync::Arc<crate::VectorValue>,
+    ) -> Result<(), EvalError> {
+        Ok(())
+    }
     /// The element id of node `id` where its graph gave it an imported
     /// identity (ledger L-2348), which `elementId()` answers in place of
     /// `n:<id>`. Defaults to `None`: no graph, no imported identities.
     fn node_element_id(&self, _id: u64) -> Result<Option<String>, EvalError> {
         Ok(None)
+    }
+    /// The element id of relationship `id` where its graph writes another
+    /// than `r:<id>`: one whose ids name the graph. Defaults to `None`.
+    fn rel_element_id(&self, _id: u64) -> Option<String> {
+        None
     }
     /// Evaluate `EXISTS { body }` under `scope` where it is operand `at` of
     /// the AND chain [`eval_where_with`] evaluates (counted from 0, left to
@@ -1078,6 +1420,7 @@ fn evaluate(
     counted!("cypher.expressions evaluated");
     let _evaluation = Evaluation::enter();
     let mark = list_spent();
+    let copied = copies();
     let v = if where_ {
         eval_where_inner(expr, scope, hooks)?
     } else {
@@ -1088,6 +1431,7 @@ fn evaluate(
     if list_spent() > mark {
         settle_list(mark, retained(&v), || "an expression".to_string())?;
     }
+    keep_copies(copied, &v)?;
     Ok(v)
 }
 
@@ -1152,26 +1496,8 @@ fn eval_inner(
             .var(v)
             .cloned()
             .ok_or_else(|| EvalError::UnknownVar(v.clone())),
-        Expr::List(items) => {
-            charge_list(items.len(), || "a list literal".to_string())?;
-            shallow(
-                Value::List(
-                    items
-                        .iter()
-                        .map(|e| eval_inner(e, scope, hooks))
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into(),
-                ),
-                "a list literal",
-            )
-        }
-        Expr::Map(entries) => {
-            let mut m = BTreeMap::new();
-            for (k, e) in entries {
-                m.insert(k.clone(), eval_inner(e, scope, hooks)?);
-            }
-            shallow(Value::Map(m), "a map literal")
-        }
+        Expr::List(items) => list_literal(items, scope, hooks),
+        Expr::Map(entries) => map_literal(entries, scope, hooks),
         Expr::Prop(of, key) => {
             // A property of a variable or a parameter is read WHERE THE VALUE
             // LIES. Evaluating `of` returned it owned, so `n.id` cloned the
@@ -1206,6 +1532,9 @@ fn eval_inner(
                 // Dynamic property access: `n['prop']` on a node/relationship.
                 (Value::Node { props, .. } | Value::Rel { props, .. }, Value::Str(k)) => {
                     Ok(props.get(k).cloned().unwrap_or(Value::Null))
+                }
+                (Value::Peer { .. }, Value::Str(k)) if crate::made_up::props(&of).is_some() => {
+                    Ok(crate::made_up::props(&of).and_then(|props| props.get(k)).cloned().unwrap_or(Value::Null))
                 }
                 _ => Err(EvalError::Type {
                     what: "indexing".to_string(),
@@ -1243,7 +1572,8 @@ fn eval_inner(
         // left side has not already decided the connective — `false AND
         // EXISTS {…}` is false and `true OR EXISTS {…}` is true without
         // running the body, the SelectOrSemiApply Neo4j plans for the same
-        // shape. Only such an operand is skipped: a scalar one still
+        // shape. Only such an operand is skipped, and one that calls
+        // `ai.text.embed`, which sends a text away: a scalar one still
         // evaluates, and what its error then does is `connective`'s. The
         // planner orders the cheap operands first (`subqueries_last`), so
         // the body is on the right whenever it can be. The viewer-visibility
@@ -1457,6 +1787,12 @@ fn eval_inner(
             for a in args {
                 vals.push(eval_inner(a, scope, hooks)?);
             }
+            // Two vectors of two models have no likeness: `GraphHooks::may_compare`.
+            if let (Some(h), [Value::Vector(a), Value::Vector(b)]) = (hooks, vals.as_slice()) {
+                if matches!(name.as_str(), "vector.similarity.cosine" | "vector.similarity.euclidean") {
+                    h.may_compare(name, a, b)?;
+                }
+            }
             // `ai.text.embed(text, provider, {space})` calls the embedding
             // provider the graph has installed — see `GraphHooks::embed`.
             if name == "ai.text.embed" {
@@ -1470,26 +1806,17 @@ fn eval_inner(
                     Value::Null => return Ok(Value::Null),
                     Value::Str(s) => s.clone(),
                     other => {
-                        return Err(EvalError::Function {
-                            name: name.clone(),
-                            detail: format!("the text must be a string, got {}", other.type_name()),
-                        });
+                        return Err(wrong_argument(name, "text must be a string", other.type_name()));
                     }
                 };
                 let Value::Str(provider) = &vals[1] else {
-                    return Err(EvalError::Function {
-                        name: name.clone(),
-                        detail: "the provider must be a string".into(),
-                    });
+                    return Err(wrong_argument(name, "provider must be a string", vals[1].type_name()));
                 };
                 let config = match vals.get(2) {
                     None | Some(Value::Null) => BTreeMap::new(),
                     Some(Value::Map(m)) => m.clone(),
                     Some(other) => {
-                        return Err(EvalError::Function {
-                            name: name.clone(),
-                            detail: format!("the configuration must be a map, got {}", other.type_name()),
-                        });
+                        return Err(wrong_argument(name, "configuration must be a map", other.type_name()));
                     }
                 };
                 let Some(h) = hooks else {
@@ -1497,6 +1824,12 @@ fn eval_inner(
                 };
                 let mut out = h.embed(&[text], provider, &config)?;
                 return Ok(out.pop().unwrap_or(Value::Null));
+            }
+            // Of a relationship no graph has, the node made up beside it.
+            if matches!(name.as_str(), "startnode" | "endnode") {
+                if let Some(end) = crate::made_up::end_of(name, vals.first(), hooks)? {
+                    return Ok(end);
+                }
             }
             // startNode/endNode yield the whole node (so `.prop` chains work),
             // which needs the graph — resolve via hooks when present.
@@ -1531,6 +1864,11 @@ fn eval_inner(
                 if let (Some(h), [Value::Node { id, .. }]) = (hooks, vals.as_slice()) {
                     if let Some(imported) = h.node_element_id(*id)? {
                         return Ok(Value::Str(imported));
+                    }
+                }
+                if let (Some(h), [Value::Rel { id, .. }]) = (hooks, vals.as_slice()) {
+                    if let Some(own) = h.rel_element_id(*id) {
+                        return Ok(Value::Str(own));
                     }
                 }
             }
@@ -1667,22 +2005,28 @@ fn eval_inner(
                             continue;
                         }
                         let mark = list_spent();
+                        let copied = copies();
                         let v = match map {
                             Some(m) => {
                                 inner.bind(var, item.clone());
                                 eval_inner(m, &inner, hooks)?
                             }
-                            None => item.clone(),
+                            None => {
+                                charge_copy(item, true)?;
+                                item.clone()
+                            }
                         };
                         if bounded {
                             settle_list(mark, 1 + retained(&v), || "a list comprehension".to_string())?;
                         }
+                        keep_copies(copied, &v)?;
                         grow_list(&mut out, 1)?;
                         out.push(v);
                         continue;
                     }
                 }
                 let mark = list_spent();
+                let copied = copies();
                 inner.bind(var, item.clone());
                 if let Some(f) = filter {
                     if truth_of(&eval_inner(f, &inner, hooks)?, "comprehension WHERE")?
@@ -1691,16 +2035,21 @@ fn eval_inner(
                         if bounded {
                             settle_list(mark, 0, || "a list comprehension".to_string())?;
                         }
+                        hold_copies(copied)?;
                         continue;
                     }
                 }
                 let v = match map {
                     Some(m) => eval_inner(m, &inner, hooks)?,
-                    None => item.clone(),
+                    None => {
+                        charge_copy(item, true)?;
+                        item.clone()
+                    }
                 };
                 if bounded {
                     settle_list(mark, 1 + retained(&v), || "a list comprehension".to_string())?;
                 }
+                keep_copies(copied, &v)?;
                 grow_list(&mut out, 1)?;
                 out.push(v);
             }
@@ -1734,6 +2083,7 @@ fn eval_inner(
                         paths: vec![(**path).clone()],
                     },
                     where_: None,
+                    bare: true,
                 },
                 scope,
             ),
@@ -1828,45 +2178,7 @@ fn eval_inner(
                 }
             })
         }
-        Expr::MapProjection { of, items } => {
-            use crate::ast::MapProjectionItem as Item;
-            let base = eval_inner(of, scope, hooks)?;
-            let props: BTreeMap<String, Value> = match &base {
-                Value::Null => return Ok(Value::Null),
-                Value::Node { props, .. } | Value::Rel { props, .. } => props.clone(),
-                Value::Map(m) => m.clone(),
-                other => {
-                    return Err(EvalError::Type {
-                        what: "a map projection".to_string(),
-                        got: other.type_name().to_string(),
-                    });
-                }
-            };
-            let mut out = BTreeMap::new();
-            for item in items {
-                match item {
-                    Item::AllProperties => {
-                        for (k, v) in &props {
-                            out.insert(k.clone(), v.clone());
-                        }
-                    }
-                    Item::Property(k) => {
-                        out.insert(k.clone(), props.get(k).cloned().unwrap_or(Value::Null));
-                    }
-                    Item::Entry(k, e) => {
-                        out.insert(k.clone(), eval_inner(e, scope, hooks)?);
-                    }
-                    Item::Variable(v) => {
-                        let val = scope
-                            .var(v)
-                            .cloned()
-                            .ok_or_else(|| EvalError::UnknownVar(v.clone()))?;
-                        out.insert(v.clone(), val);
-                    }
-                }
-            }
-            shallow(Value::Map(out), "a map projection")
-        }
+        Expr::MapProjection { of, items } => map_projection(of, items, scope, hooks),
         Expr::ExistsSub(body) => match hooks {
             Some(h) => h.exists(body, scope),
             None => Err(EvalError::GraphDependent("EXISTS {}")),
@@ -1875,17 +2187,14 @@ fn eval_inner(
             Some(h) => h.count(body, scope),
             None => Err(EvalError::GraphDependent("COUNT {}")),
         },
+        Expr::RowsSub(body) => match hooks {
+            Some(h) => shallow(h.rows(body, scope)?, "COLLECT {}"),
+            None => Err(EvalError::GraphDependent("COLLECT {}")),
+        },
         Expr::PatternComp { path, filter, map } => match hooks {
-            Some(h) => {
-                // Each match's map is an evaluation of its own, settled at
-                // what it returns; the list the matches make is what stays.
-                let mark = list_spent();
-                let out = h.pattern_comp(path, filter.as_deref(), map, scope)?;
-                if list_allowance().is_some() {
-                    settle_list(mark, retained(&out), || "a pattern comprehension".to_string())?;
-                }
-                shallow(out, "a pattern comprehension")
-            }
+            // The list is charged as it is gathered, and there: settled here by
+            // what it holds alone, one its memo keeps as well counted nothing.
+            Some(h) => shallow(h.pattern_comp(path, filter.as_deref(), map, scope)?, "a pattern comprehension"),
             None => Err(EvalError::GraphDependent("a pattern comprehension")),
         },
         Expr::Reduce {
@@ -1910,11 +2219,19 @@ fn eval_inner(
             // replaces the last, so the account settles at what it holds.
             let bounded = list_allowance().is_some();
             let mark = list_spent();
+            // So the copies, once they are twice what it held at the last
+            // look: sized at each step, a long fold would be walked once a step.
+            let copied = copies();
             let mut accum = eval_inner(init, scope, hooks)?;
+            let mut look_at = copied.saturating_add(COPY_METER_EVERY);
             for (i, item) in source.iter().enumerate() {
                 crate::cancel::checkpoint(i)?;
                 if bounded {
                     settle_list(mark, retained(&accum), || "a reduce".to_string())?;
+                }
+                if copies() >= look_at {
+                    keep_copies(copied, &accum)?;
+                    look_at = copies().saturating_add(copies() - copied).saturating_add(COPY_METER_EVERY);
                 }
                 inner.bind(acc, accum);
                 inner.bind(var, item.clone());
@@ -1923,8 +2240,34 @@ fn eval_inner(
             if bounded {
                 settle_list(mark, retained(&accum), || "a reduce".to_string())?;
             }
+            keep_copies(copied, &accum)?;
             Ok(accum)
         }
+    }
+}
+
+/// The error of a function given a value of a KIND it does not take: `takes`
+/// says which it does, `got` what it was given, and never the value.
+///
+/// THE RULE for every function: a value of the wrong kind is
+/// [`EvalError::Type`], by this or [`wrong_argument`]; one of the right kind
+/// that will not do (a negative length, a step of 0, a form nobody knows) and a
+/// wrong number of arguments are [`EvalError::Function`], as is a field of a map
+/// or an item of a list that will not do. APOC's functions have the second for
+/// every failure: whatever fails one is a failed call.
+fn wrong_kind(name: &str, takes: &str, got: impl Into<String>) -> EvalError {
+    EvalError::Type {
+        what: format!("{name}(), which {takes}"),
+        got: got.into(),
+    }
+}
+
+/// [`wrong_kind`] of an argument with a name of its own: `must` says what it has
+/// to be.
+fn wrong_argument(name: &str, must: &str, got: impl Into<String>) -> EvalError {
+    EvalError::Type {
+        what: format!("{name}(), whose {must}"),
+        got: got.into(),
     }
 }
 
@@ -2008,6 +2351,7 @@ fn slice(of: Value, from: Option<Value>, to: Option<Value>) -> Result<Value, Eva
     let len = hi - lo;
     let _building = Building::tell(len);
     charge_list(len, || format!("a slice of {len} values"))?;
+    charge_copies(&items[lo..hi])?;
     Ok(Value::List(items[lo..hi].to_vec().into()))
 }
 
@@ -2082,7 +2426,9 @@ fn bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
     if matches!(l, Value::Null) || matches!(r, Value::Null) {
         return Ok(Value::Null);
     }
-    if is_temporal(&l) || is_temporal(&r) {
+    // What a text begins with, ends with or contains is null of what is no text, a time among it.
+    let is_of_texts = matches!(op, StartsWith | EndsWith | Contains);
+    if !is_of_texts && (is_temporal(&l) || is_temporal(&r)) {
         return temporal_bin(op, l, r);
     }
     match op {
@@ -2123,10 +2469,13 @@ fn bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
                 // appends in place. A copy is charged whole: it is a new list.
                 charge_list(grown(&a, b.len()), || "a list concatenation".to_string())?;
                 if let Some(own) = std::sync::Arc::get_mut(&mut a) {
+                    charge_copies(&b)?;
                     grow_list(own, b.len())?;
                     own.extend(b.iter().cloned());
                 } else {
                     // Shared: a new list of exactly both (ledger L-2622).
+                    charge_copies(&a)?;
+                    charge_copies(&b)?;
                     let mut both = list_with_exactly(a.len().saturating_add(b.len()))?;
                     both.extend(a.iter().cloned());
                     both.extend(b.iter().cloned());
@@ -2144,6 +2493,7 @@ fn bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
                     grow_list(own, 1)?;
                     own.push(b);
                 } else {
+                    charge_copies(&a)?;
                     let mut both = list_with_exactly(a.len().saturating_add(1))?;
                     both.extend(a.iter().cloned());
                     both.push(b);
@@ -2163,6 +2513,7 @@ fn bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
                     grow_list(own, 1)?;
                     own.insert(0, b);
                 } else {
+                    charge_copies(&a)?;
                     let mut both = list_with_exactly(a.len().saturating_add(1))?;
                     both.push(b);
                     both.extend(a.iter().cloned());
@@ -2259,12 +2610,45 @@ fn str_op(
 
 // ─── The function registry ──────────────────────────────────────────────────
 
+/// A state for one thread's `rand()`: eight bytes of the operating system's
+/// random source, as [`random_uuid`] reads it, once in the thread's life.
+fn fresh_rand_state() -> u64 {
+    let mut b = [0u8; 8];
+    rand_state_from(getrandom::getrandom(&mut b).ok().map(|()| u64::from_le_bytes(b)))
+}
+
+/// `drawn`, or a numbered state where the source failed or gave zero, which
+/// xorshift would keep for ever. The numbers are this process's own count of
+/// such states, each spread over 64 bits by splitmix64's finaliser. That is
+/// one to one and no number is handed out twice, so no two threads can be
+/// given the same one; but the first is the same at each start of a process
+/// whose source fails.
+fn rand_state_from(drawn: Option<u64>) -> u64 {
+    static NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(state) = drawn.filter(|s| *s != 0) {
+        return state;
+    }
+    loop {
+        let n = NUMBERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut z = 0x2545_F491_4F6C_DD1D_u64.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        // One number in 2^64 gives zero: the next is taken.
+        if z != 0 {
+            return z;
+        }
+    }
+}
+
 thread_local! {
-    /// Per-thread xorshift state for `rand()`. Cypher's `rand()` is a genuine
-    /// non-deterministic source; a fixed seed just makes a fresh thread's first
-    /// draw reproducible. No benchmark / determinism query calls it, so the
-    /// two-process digest is unaffected.
-    static RAND_STATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0x2545_F491_4F6C_DD1D) };
+    /// Per-thread xorshift state for `rand()`, seeded once: a draw makes no
+    /// system call. Every thread began from one fixed seed, so the workers of
+    /// a parallel statement drew the same numbers as each other, and a
+    /// statement run on new threads the same as the one before it (ledger
+    /// L-2760). No benchmark / determinism query calls it, so the two-process
+    /// digest is unaffected.
+    static RAND_STATE: std::cell::Cell<u64> = std::cell::Cell::new(fresh_rand_state());
 }
 
 /// A uniform pseudo-random `f64` in `[0, 1)`.
@@ -2282,8 +2666,7 @@ fn next_rand() -> f64 {
 /// A version 4 UUID, lower-case and hyphenated, as Neo4j's `randomUUID()`
 /// gives one (`java.util.UUID.randomUUID`, from a `SecureRandom`): 122 bits
 /// read from the operating system's random source on every call. Not from
-/// `rand()`'s generator, whose fixed seed would repeat the same values after
-/// every restart: an id minted with it must not be guessable from another, and
+/// `rand()`'s generator, whose next values can be told from a few it gave: an id minted with it must not be guessable from another, and
 /// the value a guarded write stamps to take a node's write lock must be new on
 /// every attempt. No state, so the determinism digest is unaffected.
 fn random_uuid() -> Result<String, getrandom::Error> {
@@ -2675,8 +3058,10 @@ fn borrow_zone(
         other.days
     };
     let local_secs = date * 86_400 + (target.tod / 1_000_000_000) as i64;
-    if let Some(off) = resolve_zone(z, local_secs, zones) {
-        target.offset = i64::from(off);
+    if let Some((instant, _)) = wall_in_zone(z, local_secs, None, zones) {
+        // What is between the wall clock as it is written and its instant: for
+        // one the zone skips, the offset before.
+        target.offset = local_secs - instant;
         target.has_offset = true;
     }
 }
@@ -3308,13 +3693,15 @@ type BuildCharge = (usize, fn(&str, usize) -> String);
 ///
 /// - `range(start, end[, step])`: its length, from its bounds, read as `range()` reads them ([`integer_argument`]).
 ///   Unbounded from three integers.
-/// - `split(s, sep)`: its pieces, counted without building one. Up to one a character of `s`.
+/// - `split(s, sep)`, `sep` one separator or a list of them: its pieces, counted without building one. Up to one a
+///   character of `s`.
 /// - `replace(s, from, to)`: its result's bytes, from the matches counted without building it. Up to `s`'s length
 ///   times `to`'s.
 /// - `engram.matrix.toList(m)`: its rows and their values. A matrix holds four bytes a value, a list a value.
 /// - `toFloatList(v)` and `toIntegerList(v)` of a VECTOR: its values, for the same reason.
 /// - `apoc.convert.fromJsonList(s)` and `fromJsonMap(s)`: the values of every array the text spells, at every depth,
 ///   counted without parsing it. Two bytes of text a value.
+/// - The other `apoc.*` functions that build a list or a map: what [`crate::apoc::builds`] says, at the most.
 ///
 /// Only when the arguments are ones the call builds from: a malformed call is refused for what is wrong with it,
 /// and a size is never judged for a list no call would build (the review of rev 276). Every other built-in returns
@@ -3342,7 +3729,13 @@ fn charge_before_building(name: &str, vals: &[Value]) -> Option<BuildCharge> {
             (usize::try_from(len).unwrap_or(usize::MAX), |_, n| format!("range() of {n} values"))
         }
         ("split", [Value::Str(s), Value::Str(sep)]) => {
-            (s.split(sep.as_str()).count(), |_, n| format!("split() of {n} values"))
+            (crate::split_text::pieces(s, sep).count(), |_, n| format!("split() of {n} values"))
+        }
+        // At any of a list, counted by the look that builds them. One that is
+        // stopped here is stopped again as it builds, and says so.
+        ("split", [Value::Str(s), Value::List(at)]) if !s.is_empty() => {
+            let at = separators_of(name, at).ok().flatten()?;
+            (crate::split_text::count_between_any(s, &at)?, |_, n| format!("split() of {n} values"))
         }
         ("replace", [Value::Str(s), Value::Str(from), Value::Str(to)]) => (
             replaced_len(s, from, to) / STRING_BYTES_PER_VALUE,
@@ -3356,9 +3749,47 @@ fn charge_before_building(name: &str, vals: &[Value]) -> Option<BuildCharge> {
         ("apoc.convert.fromjsonlist" | "apoc.convert.fromjsonmap", [Value::Str(s)]) => {
             (json::array_values(s), |name, n| format!("{name}() of {n} values"))
         }
+        ("normalize" | crate::unicode::NORMALIZED_TEST, [Value::Str(s), form @ ..]) => (
+            crate::unicode::builds(normal_form(name, form).ok()?, s.len()) / STRING_BYTES_PER_VALUE,
+            |name, n| match name {
+                "normalize" => format!("normalize() of a string of up to {n} values"),
+                _ => format!("IS NORMALIZED of a string of up to {n} values"),
+            },
+        ),
+        _ if name.starts_with("apoc.") || name == crate::apoc::graph::ONLY => (crate::apoc::builds(name, vals)?, |name, n| format!("{name}() of {n} values")),
         _ => return None,
     };
     Some((n, what))
+}
+
+/// The separators a list gives `split()`, in its order: `None` where one is null, which the answer is then. Looked
+/// at from the first on, so what comes first of a null and an item that is no string decides.
+fn separators_of<'v>(name: &str, items: &'v [Value]) -> Result<Option<Vec<&'v str>>, EvalError> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::Null => return Ok(None),
+            Value::Str(s) => out.push(s.as_str()),
+            other => return Err(wrong_argument(name, "separators must be strings", other.type_name())),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The normal form a call of `name` asks for by what stands after its text: NFC where nothing does.
+fn normal_form(name: &str, after: &[Value]) -> Result<crate::unicode::Form, EvalError> {
+    match after {
+        [] => Some(crate::unicode::Form::Nfc),
+        [Value::Str(word)] => crate::unicode::Form::of(word),
+        [other] if !matches!(other, Value::Null) => {
+            return Err(wrong_argument(name, "form must be a string", other.type_name()));
+        }
+        _ => None,
+    }
+    .ok_or_else(|| EvalError::Function {
+        name: name.to_string(),
+        detail: "takes a string and one of the forms NFC, NFD, NFKC and NFKD".into(),
+    })
 }
 
 /// The length in bytes of `s.replace(from, to)`, from the matches counted, without building it. An empty `from`
@@ -3437,6 +3868,9 @@ fn call_function_unheld(
     zones: Option<&dyn crate::temporal::ZoneProvider>,
 ) -> Result<Value, EvalError> {
     if let Some(Value::Peer { ns, value, .. }) = args.first() {
+        if let Some(own) = crate::made_up::call(name, *ns, value)? {
+            return Ok(own);
+        }
         match name {
             // Data the value carries whole.
             "keys" | "labels" | "type" | "properties" => {
@@ -3462,6 +3896,7 @@ fn call_function_unheld(
         // A long arithmetic chain, which the parser builds flat rather than
         // as a tree a level deep per operator (`Parser::fold`).
         crate::stack::FOLD_FN => fold_values(args),
+        crate::stack::CONCAT_FN => concat_values(args),
         // coalesce is the OTHER operator that looks at null.
         "coalesce" => Ok(args
             .into_iter()
@@ -3485,10 +3920,7 @@ fn call_function_unheld(
                 Value::Null => Ok(Value::Null),
                 Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
                 Value::List(l) => Ok(Value::Int(l.len() as i64)),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a string or list, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a string or list", other.type_name())),
             }
         }
         "length" => {
@@ -3498,14 +3930,12 @@ fn call_function_unheld(
                 // A PATH is a trail `[node, rel, node, …]`; its length is the
                 // number of RELATIONSHIPS it contains (LDBC IC1/IC13's
                 // `length(shortestPath(...))`), not its element count (`size`).
-                // A bare list is accepted too (a rel-free list has length 0).
-                Value::List(l) | Value::Path(l) => Ok(Value::Int(
+                // A list is no path, not one of relationships either: every road
+                // that finds a path binds a `Value::Path`.
+                Value::Path(l) => Ok(Value::Int(
                     l.iter().filter(|v| matches!(v, Value::Rel { .. })).count() as i64,
                 )),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a path, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a path", other.type_name())),
             }
         }
         "nodes" | "relationships" => {
@@ -3514,7 +3944,7 @@ fn call_function_unheld(
                 Value::Null => Ok(Value::Null),
                 // A PATH is a trail `[node, rel, node, …]`; `nodes` returns its
                 // nodes in order, `relationships` its relationships.
-                Value::List(l) | Value::Path(l) => {
+                Value::Path(l) => {
                     let want_node = name == "nodes";
                     Ok(Value::List(
                         l.iter()
@@ -3528,10 +3958,7 @@ fn call_function_unheld(
                             .into(),
                     ))
                 }
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a path, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a path", other.type_name())),
             }
         }
         "head" | "last" => {
@@ -3542,10 +3969,7 @@ fn call_function_unheld(
                     ("head", Some(v), _) | ("last", _, Some(v)) => v.clone(),
                     _ => Value::Null,
                 }),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a list, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a list", other.type_name())),
             }
         }
         "reverse" => {
@@ -3557,10 +3981,7 @@ fn call_function_unheld(
                     Ok(Value::List(l))
                 }
                 Value::Str(s) => Ok(Value::Str(s.chars().rev().collect())),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a list or string, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a list or string", other.type_name())),
             }
         }
         "abs" => {
@@ -3572,31 +3993,47 @@ fn call_function_unheld(
                     .map(Value::Int)
                     .ok_or(EvalError::Overflow("abs")),
                 Value::Float(f) => Ok(Value::Float(f.abs())),
-                ref other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a number, got {}", other.type_name()),
-                }),
+                ref other => Err(wrong_kind(name, "takes a number", other.type_name())),
             }
         }
         // ── math: unary, → float ──────────────────────────────────────────
+        "round" if args.len() > 1 => round_to(&args),
+        "isnan" => {
+            arity(name, &args, 1)?;
+            match &args[0] {
+                Value::Null => Ok(Value::Null),
+                Value::Int(_) => Ok(Value::Bool(false)),
+                Value::Float(f) => Ok(Value::Bool(f.is_nan())),
+                other => Err(wrong_kind(name, "takes a number", other.type_name())),
+            }
+        }
         "ceil" | "floor" | "round" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
-        | "cot" | "exp" | "log" | "log10" | "degrees" | "radians" | "haversin" => {
+        | "sinh" | "cosh" | "tanh" | "coth" | "cot" | "exp" | "log" | "log10" | "degrees" | "radians" | "haversin" => {
             arity(name, &args, 1)?;
             let x = match &args[0] {
                 Value::Null => return Ok(Value::Null),
                 Value::Int(i) => *i as f64,
                 Value::Float(f) => *f,
                 other => {
-                    return Err(EvalError::Function {
-                        name: name.to_string(),
-                        detail: format!("takes a number, got {}", other.type_name()),
-                    });
+                    return Err(wrong_kind(name, "takes a number", other.type_name()));
                 }
             };
             let y = match name {
                 "ceil" => x.ceil(),
                 "floor" => x.floor(),
-                "round" => x.round(), // ties away from zero — Neo4j HALF_UP
+                // A tie goes up, `round(-1.5)` to -1.0 and `round(1.5)` to 2.0, as
+                // Neo4j's goes where no mode is named. Every number from 2^52
+                // on is whole, and is its own floor. `+ 0.0` leaves no -0.0.
+                "round" => {
+                    let down = x.floor();
+                    (if x - down >= 0.5 { down + 1.0 } else { down }) + 0.0
+                }
+                "sinh" => x.sinh(),
+                "cosh" => x.cosh(),
+                "tanh" => x.tanh(),
+                // NaN at 0, as Neo4j's.
+                "coth" if x == 0.0 => f64::NAN,
+                "coth" => 1.0 / x.tanh(),
                 "sqrt" => x.sqrt(),
                 "sin" => x.sin(),
                 "cos" => x.cos(),
@@ -3627,10 +4064,7 @@ fn call_function_unheld(
                 } else {
                     0
                 })),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a number, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a number", other.type_name())),
             }
         }
         "atan2" => {
@@ -3644,10 +4078,7 @@ fn call_function_unheld(
                 (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
                 (a, b) => match (num(a), num(b)) {
                     (Some(y), Some(x)) => Ok(Value::Float(y.atan2(x))),
-                    _ => Err(EvalError::Function {
-                        name: name.to_string(),
-                        detail: "takes two numbers".to_string(),
-                    }),
+                    _ => Err(wrong_kind(name, "takes two numbers", format!("{}, {}", a.type_name(), b.type_name()))),
                 },
             }
         }
@@ -3679,6 +4110,10 @@ fn call_function_unheld(
             };
             match (&args[0], &args[1]) {
                 (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                (other, _) if !matches!(other, Value::Str(_)) => Err(EvalError::Type {
+                    what: format!("{name}(), which takes (string, non-negative integer)"),
+                    got: other.type_name().to_string(),
+                }),
                 // The length as Neo4j's run time takes it (`integer_argument`, ledger L-2365): a Float truncated, and
                 // held to no range but its sign, so `left(s, 1e300)` is the whole string.
                 (Value::Str(s), n) => match integer_argument(n) {
@@ -3692,7 +4127,8 @@ fn call_function_unheld(
                         };
                         Ok(Value::Str(out))
                     }
-                    _ => Err(refused()),
+                    Some(_) => Err(refused()),
+                    None => Err(wrong_kind(name, "takes (string, non-negative integer)", n.type_name())),
                 },
                 _ => Err(refused()),
             }
@@ -3708,9 +4144,9 @@ fn call_function_unheld(
                 Value::Null => return Ok(Value::Null),
                 Value::Str(s) => s,
                 other => {
-                    return Err(EvalError::Function {
-                        name: name.to_string(),
-                        detail: format!("takes a string, got {}", other.type_name()),
+                    return Err(EvalError::Type {
+                        what: format!("{name}(), which takes a string"),
+                        got: other.type_name().to_string(),
                     });
                 }
             };
@@ -3731,10 +4167,13 @@ fn call_function_unheld(
                         ),
                     }),
                     Some(i) if i >= 0 => Ok(Some(usize::try_from(i).unwrap_or(usize::MAX))),
-                    _ => Err(EvalError::Function {
+                    Some(_) => Err(EvalError::Function {
                         name: name.to_string(),
                         detail: format!("{what} must be a non-negative integer"),
                     }),
+                    None => {
+                        Err(wrong_argument(name, &format!("{what} must be a non-negative integer"), v.type_name()))
+                    }
                 }
             };
             let Some(start) = position(&args[1], "start")? else {
@@ -3751,6 +4190,62 @@ fn call_function_unheld(
             };
             Ok(Value::Str(chars[start..end].iter().collect()))
         }
+        "char_length" | "character_length" => {
+            arity(name, &args, 1)?;
+            match &args[0] {
+                Value::Null => Ok(Value::Null),
+                Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
+                other => Err(wrong_kind(name, "takes a string", other.type_name())),
+            }
+        }
+        // Of a set of characters, given as a string, any of which is trimmed.
+        "btrim" | "ltrim" | "rtrim" if args.len() == 2 => match (&args[0], &args[1]) {
+            (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+            (Value::Str(s), Value::Str(set)) => {
+                let one_of = |c: char| set.contains(c);
+                Ok(Value::Str(
+                    match name {
+                        "ltrim" => s.trim_start_matches(one_of),
+                        "rtrim" => s.trim_end_matches(one_of),
+                        _ => s.trim_matches(one_of),
+                    }
+                    .to_string(),
+                ))
+            }
+            (a, b) => {
+                Err(wrong_kind(name, "takes two strings", format!("{} and {}", a.type_name(), b.type_name())))
+            }
+        },
+        // `trim(LEADING 'x' FROM s)`: exactly one character.
+        crate::stack::TRIM_FN => {
+            arity(name, &args, 3)?;
+            let refused = |detail: String| {
+                Err(EvalError::Function {
+                    name: "trim".to_string(),
+                    detail,
+                })
+            };
+            match (&args[0], &args[1], &args[2]) {
+                (_, Value::Null, _) | (_, _, Value::Null) => Ok(Value::Null),
+                (Value::Str(side), Value::Str(c), Value::Str(s)) => {
+                    let mut chars = c.chars();
+                    let (Some(c), None) = (chars.next(), chars.next()) else {
+                        return refused("takes one character to trim".to_string());
+                    };
+                    Ok(Value::Str(
+                        match side.as_str() {
+                            "LEADING" => s.trim_start_matches(c),
+                            "TRAILING" => s.trim_end_matches(c),
+                            _ => s.trim_matches(c),
+                        }
+                        .to_string(),
+                    ))
+                }
+                (_, c, s) => {
+                    Err(wrong_kind("trim", "takes strings", format!("{} and {}", c.type_name(), s.type_name())))
+                }
+            }
+        }
         "ltrim" | "rtrim" => {
             arity(name, &args, 1)?;
             match &args[0] {
@@ -3763,10 +4258,7 @@ fn call_function_unheld(
                     }
                     .to_string(),
                 )),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a string, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a string", other.type_name())),
             }
         }
         "replace" => {
@@ -3774,10 +4266,11 @@ fn call_function_unheld(
             match (&args[0], &args[1], &args[2]) {
                 (Value::Null, _, _) | (_, Value::Null, _) | (_, _, Value::Null) => Ok(Value::Null),
                 (Value::Str(s), Value::Str(from), Value::Str(to)) => Ok(Value::Str(replaced(s, from, to)?)),
-                _ => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: "takes three strings".to_string(),
-                }),
+                (a, b, c) => Err(wrong_kind(
+                    name,
+                    "takes three strings",
+                    format!("{}, {}, {}", a.type_name(), b.type_name(), c.type_name()),
+                )),
             }
         }
         // ── scalar conversions + list ─────────────────────────────────────
@@ -3787,19 +4280,15 @@ fn call_function_unheld(
             match &args[0] {
                 Value::Null => Ok(Value::Null),
                 Value::Bool(b) => Ok(Value::Bool(*b)),
+                // 0 is false and every other whole number true. A float is not taken.
+                Value::Int(i) => Ok(Value::Bool(*i != 0)),
                 Value::Str(s) => Ok(match s.trim().to_lowercase().as_str() {
                     "true" => Value::Bool(true),
                     "false" => Value::Bool(false),
                     _ => Value::Null,
                 }),
-                other if or_null => {
-                    let _ = other;
-                    Ok(Value::Null)
-                }
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a boolean or string, got {}", other.type_name()),
-                }),
+                _ if or_null => Ok(Value::Null),
+                other => Err(wrong_kind(name, "takes a boolean, string or integer", other.type_name())),
             }
         }
         "tointegerornull" => {
@@ -3844,6 +4333,7 @@ fn call_function_unheld(
                 | Value::DateTime { .. }
                 | Value::LocalDateTime { .. }
                 | Value::Duration { .. }) => Value::Str(crate::temporal_text(t)),
+                Value::Point(p) => Value::Str(p.render()),
                 _ => Value::Null,
             })
         }
@@ -3854,10 +4344,7 @@ fn call_function_unheld(
                 Value::List(xs) => Ok(Value::List(
                     xs.iter().skip(1).cloned().collect::<Vec<_>>().into(),
                 )),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a list, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a list", other.type_name())),
             }
         }
         // Neo4j's name for the argument's type (ledger L-2220).
@@ -3888,10 +4375,7 @@ fn call_function_unheld(
                 Value::List(xs) => Ok(Value::Bool(xs.is_empty())),
                 Value::Str(s) => Ok(Value::Bool(s.is_empty())),
                 Value::Map(m) => Ok(Value::Bool(m.is_empty())),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a list, string or map, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a list, string or map", other.type_name())),
             }
         }
         "datetime.fromepoch" => {
@@ -3954,10 +4438,7 @@ fn call_function_unheld(
             let unit = match &args[0] {
                 Value::Str(s) => s.to_lowercase(),
                 other => {
-                    return Err(EvalError::Function {
-                        name: name.to_string(),
-                        detail: format!("unit must be a string, got {}", other.type_name()),
-                    });
+                    return Err(wrong_argument(name, "unit must be a string", other.type_name()));
                 }
             };
             let Some((mut y, mut mo, mut d)) = local_date_of(&args[1]) else {
@@ -4042,10 +4523,7 @@ fn call_function_unheld(
             let unit = match &args[0] {
                 Value::Str(s) => s.to_lowercase(),
                 other => {
-                    return Err(EvalError::Function {
-                        name: name.to_string(),
-                        detail: format!("unit must be a string, got {}", other.type_name()),
-                    });
+                    return Err(wrong_argument(name, "unit must be a string", other.type_name()));
                 }
             };
             let Some(mut p) = local_datetime_parts(&args[1]) else {
@@ -4058,12 +4536,22 @@ fn call_function_unheld(
                 name: name.to_string(),
                 detail,
             })?;
+            let fraction = i64::from(p.nanos);
             let local = dt_local_seconds(&p);
             let truncated = if name == "datetime.truncate" {
+                // The zone is asked again: a summer's day is in its year, whose
+                // first is a winter's. The value's own offset stays where the
+                // wall clock has it still, so truncating moves no value forward
+                // or back by the hour a zone has twice.
+                let (epoch_seconds, offset_seconds) = p
+                    .zone
+                    .as_deref()
+                    .and_then(|z| zone_at_wall(z, local, Some(p.offset)))
+                    .unwrap_or((local - i64::from(p.offset), p.offset));
                 Value::DateTime {
-                    epoch_seconds: local - p.offset as i64,
+                    epoch_seconds,
                     nanos: p.nanos,
-                    offset_seconds: p.offset,
+                    offset_seconds,
                     zone: p.zone,
                 }
             } else {
@@ -4079,6 +4567,7 @@ fn call_function_unheld(
                 Some(Value::Null) => Ok(Value::Null),
                 Some(Value::Map(m)) => {
                     let mut merged = m.clone();
+                    crate::temporal::fields::keep_the_truncated_fraction(&unit, fraction, &mut merged);
                     merged.insert("datetime".to_string(), truncated);
                     temporal_map_construct(
                         name.strip_suffix(".truncate").unwrap_or(name),
@@ -4103,10 +4592,7 @@ fn call_function_unheld(
             let unit = match &args[0] {
                 Value::Str(s) => s.to_lowercase(),
                 other => {
-                    return Err(EvalError::Function {
-                        name: name.to_string(),
-                        detail: format!("unit must be a string, got {}", other.type_name()),
-                    });
+                    return Err(wrong_argument(name, "unit must be a string", other.type_name()));
                 }
             };
             let Some((mut nanos, offset)) = time_of_day_of(&args[1]) else {
@@ -4131,6 +4617,7 @@ fn call_function_unheld(
                 Some(Value::Null) => Ok(Value::Null),
                 Some(Value::Map(m)) => {
                     let mut merged = m.clone();
+                    crate::temporal::fields::keep_the_truncated_fraction(&unit, nanos, &mut merged);
                     merged.insert("time".to_string(), truncated);
                     temporal_map_construct(
                         name.strip_suffix(".truncate").unwrap_or(name),
@@ -4148,10 +4635,8 @@ fn call_function_unheld(
                 return Ok(Value::Null);
             }
             let (Some(mut a), Some(mut b)) = (tparts(&args[0]), tparts(&args[1])) else {
-                return Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: "takes two temporal values".to_string(),
-                });
+                let got = format!("{} and {}", args[0].type_name(), args[1].type_name());
+                return Err(wrong_kind(name, "takes two temporal values", got));
             };
             // A local operand paired with a zoned one borrows its zone (DST-aware).
             borrow_zone(&mut a, &b, zones);
@@ -4210,11 +4695,9 @@ fn call_function_unheld(
                 Value::Vector(v) => Value::Str(v.render()),
                 Value::Matrix(m) => Value::Str(m.render()),
                 Value::Sparse(s) => Value::Str(s.render()),
+                Value::Point(p) => Value::Str(p.render()),
                 other => {
-                    return Err(EvalError::Function {
-                        name: name.to_string(),
-                        detail: format!("takes a scalar, got {}", other.type_name()),
-                    });
+                    return Err(wrong_kind(name, "takes a scalar", other.type_name()));
                 }
             })
         }
@@ -4276,10 +4759,7 @@ fn call_function_unheld(
                     "engram.matrix.dimension" => Value::Int(m.dim as i64),
                     _ => matrix_as_list(m),
                 }),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a MATRIX, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a MATRIX", other.type_name())),
             }
         }
         "engram.maxsim" | "engram.maxsim.normalized" => {
@@ -4369,26 +4849,30 @@ fn call_function_unheld(
             match &args[0] {
                 Value::Null => Ok(Value::Null),
                 Value::Sparse(s) => Ok(s.to_map()),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a SPARSE, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a SPARSE", other.type_name())),
             }
         }
-        "tofloatlist" | "tointegerlist" => {
+        "tofloatlist" | "tointegerlist" | "tostringlist" | "tobooleanlist" => {
             arity(name, &args, 1)?;
             let items: Vec<Value> = match &args[0] {
                 Value::Null => return Ok(Value::Null),
                 Value::List(items) => items.iter().cloned().collect(),
-                Value::Vector(v) => v.to_values(),
+                Value::Vector(v) if name.starts_with("tof") || name.starts_with("toi") => v.to_values(),
                 other => {
-                    return Err(EvalError::Function {
-                        name: name.to_string(),
-                        detail: format!("takes a LIST or a VECTOR, got {}", other.type_name()),
-                    });
+                    let takes = if name.starts_with("tof") || name.starts_with("toi") {
+                        "a LIST or a VECTOR"
+                    } else {
+                        "a LIST"
+                    };
+                    return Err(wrong_kind(name, &format!("takes {takes}"), other.type_name()));
                 }
             };
-            let one = if name == "tofloatlist" { "tofloatornull" } else { "tointegerornull" };
+            let one = match name {
+                "tofloatlist" => "tofloatornull",
+                "tointegerlist" => "tointegerornull",
+                "tostringlist" => "tostringornull",
+                _ => "tobooleanornull",
+            };
             let mut out = Vec::with_capacity(items.len());
             for x in items {
                 // One scalar from one value: nothing to charge (`call_charged`).
@@ -4414,10 +4898,7 @@ fn call_function_unheld(
                 }
                 Value::Bool(b) => Value::Int(i64::from(*b)),
                 other => {
-                    return Err(EvalError::Function {
-                        name: name.to_string(),
-                        detail: format!("takes a scalar, got {}", other.type_name()),
-                    });
+                    return Err(wrong_kind(name, "takes a scalar", other.type_name()));
                 }
             })
         }
@@ -4429,14 +4910,11 @@ fn call_function_unheld(
                 Value::Float(f) => Value::Float(*f),
                 Value::Str(s) => s.trim().parse().map(Value::Float).unwrap_or(Value::Null),
                 other => {
-                    return Err(EvalError::Function {
-                        name: name.to_string(),
-                        detail: format!("takes a number or string, got {}", other.type_name()),
-                    });
+                    return Err(wrong_kind(name, "takes a number or string", other.type_name()));
                 }
             })
         }
-        "toupper" | "tolower" | "trim" => {
+        "toupper" | "tolower" | "trim" | "btrim" => {
             arity(name, &args, 1)?;
             match &args[0] {
                 Value::Null => Ok(Value::Null),
@@ -4445,23 +4923,40 @@ fn call_function_unheld(
                     "tolower" => s.to_lowercase(),
                     _ => s.trim().to_string(),
                 })),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a string, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a string", other.type_name())),
             }
         }
         "split" => {
             arity(name, &args, 2)?;
             match (&args[0], &args[1]) {
                 (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                // An empty text is answered before what it is split at is looked at, as Neo4j does.
+                (Value::Str(s), _) if s.is_empty() => Ok(Value::List(vec![Value::Str(String::new())].into())),
+                (Value::Str(s), Value::List(at)) => {
+                    let Some(at) = separators_of(name, at)? else {
+                        return Ok(Value::Null);
+                    };
+                    // Counted and filled as at one separator, below.
+                    let Some(n) = crate::split_text::count_between_any(s, &at) else {
+                        return Err(EvalError::Cancelled);
+                    };
+                    let mut out = list_with_exactly(n)?;
+                    crate::split_text::between_any(s, &at, |piece| {
+                        out.push(Value::Str(piece.to_string()));
+                        if out.len().is_multiple_of(GROWTH_FROM) {
+                            building_left(n - out.len());
+                        }
+                        Ok(())
+                    })?;
+                    Ok(Value::List(out.into()))
+                }
                 (Value::Str(s), Value::Str(sep)) => {
                     // Its pieces, counted as they were charged, in one
                     // buffer of their count, the advance stepped down as it
                     // fills (ledger L-2622): collected, it grew as it went.
-                    let n = s.split(sep.as_str()).count();
+                    let n = crate::split_text::pieces(s, sep).count();
                     let mut out = list_with_exactly(n)?;
-                    for piece in s.split(sep.as_str()) {
+                    for piece in crate::split_text::pieces(s, sep) {
                         out.push(Value::Str(piece.to_string()));
                         if out.len().is_multiple_of(GROWTH_FROM) {
                             building_left(n - out.len());
@@ -4469,14 +4964,11 @@ fn call_function_unheld(
                     }
                     Ok(Value::List(out.into()))
                 }
-                (a, b) => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!(
-                        "takes two strings, got {}, {}",
-                        a.type_name(),
-                        b.type_name()
-                    ),
-                }),
+                (a, b) => Err(wrong_kind(
+                    name,
+                    "takes a string and what to split it at, a string or a list of strings",
+                    format!("{}, {}", a.type_name(), b.type_name()),
+                )),
             }
         }
         "range" => {
@@ -4490,17 +4982,14 @@ fn call_function_unheld(
             // range, so a step that truncates to 0 is refused as a 0 is.
             let as_int = integer_argument;
             let (Some(start), Some(end)) = (as_int(&args[0]), as_int(&args[1])) else {
-                return Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: "bounds must be integers".to_string(),
-                });
+                let got = format!("{}, {}", args[0].type_name(), args[1].type_name());
+                return Err(wrong_argument(name, "bounds must be integers", got));
             };
             let step = match args.get(2) {
                 None => 1,
-                Some(v) => as_int(v).ok_or_else(|| EvalError::Function {
-                    name: name.to_string(),
-                    detail: "step must be an integer".to_string(),
-                })?,
+                Some(v) => {
+                    as_int(v).ok_or_else(|| wrong_argument(name, "step must be an integer", v.type_name()))?
+                }
             };
             if step == 0 {
                 return Err(EvalError::Function {
@@ -4548,10 +5037,7 @@ fn call_function_unheld(
                 Value::Map(m) | Value::Node { props: m, .. } | Value::Rel { props: m, .. } => Ok(
                     Value::List(m.keys().map(|k| Value::Str(k.clone())).collect::<Vec<_>>().into()),
                 ),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a map, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a map", other.type_name())),
             }
         }
         "labels" => {
@@ -4561,10 +5047,7 @@ fn call_function_unheld(
                 Value::Node { labels, .. } => Ok(Value::List(
                     labels.iter().map(|l| Value::Str(l.clone())).collect::<Vec<_>>().into(),
                 )),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a node, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a node", other.type_name())),
             }
         }
         "type" => {
@@ -4572,10 +5055,7 @@ fn call_function_unheld(
             match &args[0] {
                 Value::Null => Ok(Value::Null),
                 Value::Rel { rel_type, .. } => Ok(Value::Str(rel_type.clone())),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a relationship, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a relationship", other.type_name())),
             }
         }
         "id" => {
@@ -4585,10 +5065,7 @@ fn call_function_unheld(
                 Value::Node { id, .. } | Value::Rel { id, .. } => i64::try_from(*id)
                     .map(Value::Int)
                     .map_err(|_| EvalError::Overflow("id")),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a node or relationship, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a node or relationship", other.type_name())),
             }
         }
         "elementid" => {
@@ -4599,10 +5076,7 @@ fn call_function_unheld(
                 Value::Null => Ok(Value::Null),
                 Value::Node { id, .. } => Ok(Value::Str(format!("n:{id}"))),
                 Value::Rel { id, .. } => Ok(Value::Str(format!("r:{id}"))),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a node or relationship, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a node or relationship", other.type_name())),
             }
         }
         "properties" => {
@@ -4613,13 +5087,7 @@ fn call_function_unheld(
                     Ok(Value::Map(props.clone()))
                 }
                 Value::Map(m) => Ok(Value::Map(m.clone())),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!(
-                        "takes a node, relationship or map, got {}",
-                        other.type_name()
-                    ),
-                }),
+                other => Err(wrong_kind(name, "takes a node, relationship or map", other.type_name())),
             }
         }
         "startnode" | "endnode" => {
@@ -4634,10 +5102,7 @@ fn call_function_unheld(
                         .map(Value::Int)
                         .map_err(|_| EvalError::Overflow("node id"))
                 }
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a relationship, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a relationship", other.type_name())),
             }
         }
         "exists" => {
@@ -4679,6 +5144,30 @@ fn call_function_unheld(
                 let square: f64 = a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum();
                 1.0 / (1.0 + square)
             }))
+        }
+        "point" => {
+            arity(name, &args, 1)?;
+            let refused = |detail: String| EvalError::Function { name: name.to_string(), detail };
+            match &args[0] {
+                Value::Null => Ok(Value::Null),
+                Value::Map(m) => match crate::PointValue::from_map(m) {
+                    Ok(p) => Ok(p.map_or(Value::Null, Value::Point)),
+                    Err(e) => Err(refused(e.to_string())),
+                },
+                other => Err(wrong_kind(name, "takes a map", other.type_name())),
+            }
+        }
+        "point.distance" | "point.withinbbox" => {
+            let wants = if name == "point.distance" { 2 } else { 3 };
+            arity(name, &args, wants)?;
+            let point = |a: &Value| if let Value::Point(p) = a { Some(*p) } else { None };
+            let points: Vec<crate::PointValue> = args.iter().filter_map(point).collect();
+            match points.as_slice() {
+                [a, b] if wants == 2 => Ok(a.distance(b).map_or(Value::Null, Value::Float)),
+                [p, low, high] => Ok(p.within(low, high).map_or(Value::Null, Value::Bool)),
+                // One of them is no point: null, whatever else it is, as in Neo4j.
+                _ => Ok(Value::Null),
+            }
         }
         // Neo4j's `vector(value, dimension, coordinateType)` (2025.10): a
         // VECTOR value. The length must equal the dimension and every
@@ -4829,14 +5318,11 @@ fn call_function_unheld(
                             .into(),
                     ))
                 }
-                (a, b) => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!(
-                        "takes two INTEGERs or two LIST<INTEGER>, got {} and {}",
-                        a.type_name(),
-                        b.type_name()
-                    ),
-                }),
+                (a, b) => Err(wrong_kind(
+                    name,
+                    "takes two INTEGERs or two LIST<INTEGER>",
+                    format!("{} and {}", a.type_name(), b.type_name()),
+                )),
             }
         }
         "engram.bits.popcount" => {
@@ -4851,13 +5337,28 @@ fn call_function_unheld(
                         .map(|w| i64::from(w.count_ones()))
                         .sum(),
                 )),
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!(
-                        "takes an INTEGER or a LIST<INTEGER>, got {}",
-                        other.type_name()
-                    ),
-                }),
+                other => Err(wrong_kind(name, "takes an INTEGER or a LIST<INTEGER>", other.type_name())),
+            }
+        }
+
+        "normalize" => {
+            let Some((text, after)) = args.split_first() else {
+                return Err(EvalError::Function { name: name.to_string(), detail: "takes 1 or 2 argument(s), got 0".into() });
+            };
+            let form = normal_form(name, after)?;
+            match text {
+                Value::Null => Ok(Value::Null),
+                Value::Str(s) => Ok(Value::Str(crate::unicode::normalized(form, s)?)),
+                other => Err(wrong_kind(name, "takes a string", other.type_name())),
+            }
+        }
+        // `x IS NORMALIZED`: of what is no text it is unknown, as of a null.
+        crate::unicode::NORMALIZED_TEST => {
+            arity(name, &args, 2)?;
+            let form = normal_form(name, &args[1..])?;
+            match &args[0] {
+                Value::Str(s) => Ok(Value::Bool(crate::unicode::is_normalized(form, s)?)),
+                _ => Ok(Value::Null),
             }
         }
 
@@ -5052,6 +5553,11 @@ fn call_function_unheld(
                             + getf("milliseconds")? / 1e3
                             + getf("microseconds")? / 1e6
                             + getf("nanoseconds")? / 1e9;
+                        // Past these `as i64` stops at i64's end, which for
+                        // seconds is a duration, and another one.
+                        if ![months_total, days_total, time_secs].iter().all(|x| x.abs() < 9.2e18) {
+                            return Err(EvalError::Overflow("duration"));
+                        }
                         let months = months_total.trunc() as i64;
                         let days_i = days_total.trunc() as i64;
                         let cascade = (months_total - months as f64) * 2_629_746.0
@@ -5078,28 +5584,33 @@ fn call_function_unheld(
                             }),
                         }
                     };
-                    let months = get("years")? * 12 + get("quarters")? * 3 + get("months")?;
-                    let days = get("weeks")? * 7 + get("days")?;
-                    let seconds = get("hours")? * 3600 + get("minutes")? * 60 + get("seconds")?;
-                    let total_nanos = get("milliseconds")? * 1_000_000
-                        + get("microseconds")? * 1_000
-                        + get("nanoseconds")?;
+                    // In i128, which no map of i64s passes; what a duration
+                    // cannot hold is refused below, and by the bounds.
+                    let sum = |parts: &[(&str, i128)]| -> Result<i128, EvalError> {
+                        parts.iter().try_fold(0i128, |total, (k, each)| Ok(total + i128::from(get(k)?) * each))
+                    };
+                    let months = sum(&[("years", 12), ("quarters", 3), ("months", 1)])?;
+                    let days = sum(&[("weeks", 7), ("days", 1)])?;
+                    let seconds = sum(&[("hours", 3600), ("minutes", 60), ("seconds", 1)])?;
+                    let total_nanos =
+                        sum(&[("milliseconds", 1_000_000), ("microseconds", 1_000), ("nanoseconds", 1)])?;
                     let seconds = seconds + total_nanos.div_euclid(1_000_000_000);
-                    let nanos = total_nanos.rem_euclid(1_000_000_000) as i32;
-                    Ok(Value::Duration {
-                        months,
-                        days,
-                        seconds,
-                        nanos,
-                    })
+                    whole_duration(
+                        i64::try_from(months).ok(),
+                        i64::try_from(days).ok(),
+                        i64::try_from(seconds).ok(),
+                        total_nanos.rem_euclid(1_000_000_000) as i64,
+                    )
                 }
-                other => Err(EvalError::Function {
-                    name: name.to_string(),
-                    detail: format!("takes a string or map, got {}", other.type_name()),
-                }),
+                other => Err(wrong_kind(name, "takes a string or map", other.type_name())),
             }
         }
         _ => {
+            if (name.starts_with("apoc.") || name == crate::apoc::graph::ONLY)
+                && let Some(answer) = crate::apoc::call(name, &args, crate::apoc::date::Around { now_ms, zones })
+            {
+                return answer.map_err(|e| crate::apoc::failed(name, e));
+            }
             sometimes!("cypher.unknown function refused", true);
             Err(EvalError::UnknownFunction(name.to_string()))
         }
@@ -5270,6 +5781,7 @@ fn member_type_of(v: &Value) -> MemberType {
         Value::LocalDateTime { .. } => Kind(8, "LOCAL DATETIME"),
         Value::DateTime { .. } => Kind(9, "ZONED DATETIME"),
         Value::Duration { .. } => Kind(10, "DURATION"),
+        Value::Point(_) => Kind(11, "POINT"),
         Value::Node { .. } => Kind(12, "NODE"),
         Value::Rel { .. } => Kind(13, "RELATIONSHIP"),
         Value::Vector(_) => Kind(14, "VECTOR"),
@@ -5307,6 +5819,119 @@ fn json_refused(name: &str, e: json::JsonError) -> EvalError {
     }
 }
 
+/// `round(value, precision[, mode])`: `value` to `precision` decimal places,
+/// judged on its decimal digits as it is printed (1.55 is a tie at one place),
+/// and not on its binary value. A tie goes as `mode` says, and as `HALF_UP`,
+/// away from zero, with none; but with no mode and no places it goes up, as
+/// `round(value)`'s does. A null in any place answers null.
+fn round_to(args: &[Value]) -> Result<Value, EvalError> {
+    // A number of another kind is a type error; a place or a mode that is none an argument's.
+    let refused = |detail: String| {
+        Err(EvalError::Function {
+            name: "round".to_string(),
+            detail,
+        })
+    };
+    if args.len() > 3 {
+        return refused(format!("takes 1 to 3 arguments, got {}", args.len()));
+    }
+    if args.iter().any(|a| matches!(a, Value::Null)) {
+        return Ok(Value::Null);
+    }
+    let x = match &args[0] {
+        Value::Int(i) => *i as f64,
+        Value::Float(f) => *f,
+        other => return Err(wrong_kind("round", "takes a number", other.type_name())),
+    };
+    let Some(places) = integer_argument(&args[1]) else {
+        return Err(wrong_argument("round", "precision must be a whole number", args[1].type_name()));
+    };
+    let Ok(places) = usize::try_from(places) else {
+        return refused("takes a number of places that is not negative".to_string());
+    };
+    let mode = match args.get(2) {
+        None if places == 0 && x < 0.0 => "HALF_DOWN",
+        None => "HALF_UP",
+        Some(Value::Str(m)) => m.as_str(),
+        Some(other) => return Err(wrong_argument("round", "mode must be a string", other.type_name())),
+    };
+    let modes = ["UP", "DOWN", "CEILING", "FLOOR", "HALF_UP", "HALF_DOWN", "HALF_EVEN"];
+    let Some(mode) = modes.into_iter().find(|m| mode.eq_ignore_ascii_case(m)) else {
+        return refused(format!("takes a mode of {}", modes.join(", ")));
+    };
+    if !x.is_finite() {
+        return Ok(Value::Float(x));
+    }
+    // The shortest digits that read back as `x`, with no exponent.
+    let text = format!("{}", x.abs());
+    let (whole, parts) = text.split_once('.').unwrap_or((&text, ""));
+    if parts.len() <= places {
+        return Ok(Value::Float(x));
+    }
+    let (kept, rest) = parts.as_bytes().split_at(places);
+    let over = rest.iter().any(|d| *d != b'0');
+    let (tie, past) = (
+        rest[0] == b'5' && rest[1..].iter().all(|d| *d == b'0'),
+        rest[0] > b'5' || (rest[0] == b'5' && rest[1..].iter().any(|d| *d != b'0')),
+    );
+    let mut digits: Vec<u8> = whole.bytes().chain(kept.iter().copied()).collect();
+    let odd = digits.last().is_some_and(|d| (d - b'0') % 2 == 1);
+    let up = match mode {
+        "UP" => over,
+        "DOWN" => false,
+        "CEILING" => over && x > 0.0,
+        "FLOOR" => over && x < 0.0,
+        "HALF_UP" => tie || past,
+        "HALF_DOWN" => past,
+        _ => past || (tie && odd),
+    };
+    if up {
+        let mut at = digits.len();
+        loop {
+            if at == 0 {
+                digits.insert(0, b'1');
+                break;
+            }
+            at -= 1;
+            if digits[at] == b'9' {
+                digits[at] = b'0';
+            } else {
+                digits[at] += 1;
+                break;
+            }
+        }
+    }
+    let point = digits.len() - places;
+    let mut number = String::from_utf8(digits).expect("decimal digits");
+    number.insert(point, '.');
+    number.push('0');
+    let y: f64 = number.parse().expect("a decimal number");
+    // No negative zero, which a decimal has none of.
+    Ok(Value::Float(if x < 0.0 && y != 0.0 { -y } else { y }))
+}
+
+/// `a || b || …`, left to right: two strings, or two lists, joined as `+` joins
+/// them. A null on either side is null. Anything else is refused, as Neo4j
+/// refuses it: `||` turns no number into text and adds no element to a list,
+/// which `+` does.
+fn concat_values(args: Vec<Value>) -> Result<Value, EvalError> {
+    let mut parts = args.into_iter();
+    let mut acc = parts.next().unwrap_or(Value::Null);
+    for next in parts {
+        acc = match (acc, next) {
+            (Value::Null, _) | (_, Value::Null) => Value::Null,
+            (l @ Value::Str(_), r @ Value::Str(_)) | (l @ Value::List(_), r @ Value::List(_)) => bin(BinOp::Add, l, r)?,
+            (l, r) => {
+                return Err(EvalError::Type {
+                    what: "||".to_string(),
+                    got: format!("{} and {}", l.type_name(), r.type_name()),
+                });
+            }
+        };
+    }
+    Ok(acc)
+}
+
 /// Evaluate a long arithmetic chain left to right — the chain the parser
 /// folded into one call (`Parser::fold`, read back by [`Expr::as_fold`]).
 ///
@@ -5340,6 +5965,8 @@ fn fold_chain(
 
 /// What is left of an `AND` / `OR` chain once the operands read so far have
 /// DECIDED it, and `e` — which holds a subquery somewhere — is what remains.
+/// A call of `ai.text.embed` is skipped as a subquery is, and is meant with it
+/// below ([`Expr::asks_the_graph`]): no text leaves for a row already decided.
 ///
 /// The operands of `e` that hold a subquery are skipped: that is the point
 /// (fix 53), and their value could no longer matter. Every OTHER operand is
@@ -5368,7 +5995,7 @@ fn settle_decided(
     let (l, r) = match e {
         Expr::And(l, r) if and => (l, r),
         Expr::Or(l, r) if !and => (l, r),
-        // The operand that holds the subquery: skipped. Counted per operand,
+        // The operand that holds the subquery, or asks for an embedding: skipped. Counted per operand,
         // which is what a node of the left-deep tree skips.
         _ => {
             if let Some(p) = places {
@@ -5379,7 +6006,7 @@ fn settle_decided(
         }
     };
     for side in [l, r] {
-        if side.has_subquery() {
+        if side.asks_the_graph() {
             settle_decided(side, and, scope, hooks, places)?;
         } else {
             // Evaluated, as every scalar operand is, and the chain is
@@ -5409,7 +6036,8 @@ fn settle_decided(
 /// its conjuncts; the evaluator raised for the row the guard rejects.
 ///
 /// What is EVALUATED is as it was: both operands, left then right, a
-/// subquery operand skipped once the left has decided ([`settle_decided`]).
+/// subquery operand, or one that calls `ai.text.embed`, skipped once the left
+/// has decided ([`settle_decided`]).
 /// What changes is what an error does:
 ///
 /// - an error of an operand's VALUE ([`hidden_by_a_deciding_operand`]) is
@@ -5440,7 +6068,7 @@ fn connective(
         Err(e) if !hidden_by_a_deciding_operand(&e) => return Err(e),
         left => left,
     };
-    if left == Ok(decides) && r.has_subquery() {
+    if left == Ok(decides) && r.asks_the_graph() {
         settle_decided(r, and, scope, hooks, places)?;
         return Ok(decides);
     }
@@ -5678,10 +6306,21 @@ fn is_temporal(v: &Value) -> bool {
     )
 }
 
+/// [`temporal_bin_unheld`], its answer held to a temporal's bounds as every
+/// built-in's is (`temporal::check`): refused past them, where it was handed
+/// out, or had wrapped (ledger L-2784).
+fn temporal_bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
+    let out = temporal_bin_unheld(op, l, r)?;
+    match crate::temporal::check(&out) {
+        Ok(()) => Ok(out),
+        Err(_) => Err(EvalError::Overflow("temporal arithmetic")),
+    }
+}
+
 /// Temporal arithmetic: instant ± duration, duration ± duration,
 /// duration × integer. Calendar components apply in LOCAL time (a month
 /// added across a DST-free fixed offset is still a calendar month).
-fn temporal_bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
+fn temporal_bin_unheld(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
     use Value::*;
     let type_err = |l: &Value, r: &Value| EvalError::Type {
         what: format!("{op:?}"),
@@ -5702,12 +6341,12 @@ fn temporal_bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
                     seconds: sb,
                     nanos: nb,
                 },
-            ) => Ok(norm_duration(
-                ma + mb,
-                da + db,
-                sa + sb,
+            ) => whole_duration(
+                ma.checked_add(mb),
+                da.checked_add(db),
+                sa.checked_add(sb),
                 i64::from(na) + i64::from(nb),
-            )),
+            ),
             (d @ Duration { .. }, t) if is_temporal(&t) => temporal_bin(BinOp::Add, t, d),
             (
                 t,
@@ -5734,12 +6373,12 @@ fn temporal_bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
                     seconds: sb,
                     nanos: nb,
                 },
-            ) => Ok(norm_duration(
-                ma - mb,
-                da - db,
-                sa - sb,
+            ) => whole_duration(
+                ma.checked_sub(mb),
+                da.checked_sub(db),
+                sa.checked_sub(sb),
                 i64::from(na) - i64::from(nb),
-            )),
+            ),
             (
                 t,
                 Duration {
@@ -5748,7 +6387,12 @@ fn temporal_bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
                     seconds,
                     nanos,
                 },
-            ) if is_temporal(&t) => shift_temporal(t, -months, -days, -seconds, -i64::from(nanos)),
+            ) if is_temporal(&t) => match (months.checked_neg(), days.checked_neg(), seconds.checked_neg()) {
+                (Some(months), Some(days), Some(seconds)) => {
+                    shift_temporal(t, months, days, seconds, -i64::from(nanos))
+                }
+                _ => Err(EvalError::Overflow("temporal arithmetic")),
+            },
             (l, r) => Err(type_err(&l, &r)),
         },
         BinOp::Mul => match (l, r) {
@@ -5769,12 +6413,17 @@ fn temporal_bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
                     seconds,
                     nanos,
                 },
-            ) => Ok(norm_duration(
-                months * k,
-                days * k,
-                seconds * k,
-                i64::from(nanos) * k,
-            )),
+            ) => {
+                // The nanoseconds of a second, times any integer, pass i64.
+                let spread = i128::from(nanos) * i128::from(k);
+                let carried = i64::try_from(spread.div_euclid(1_000_000_000)).ok();
+                whole_duration(
+                    months.checked_mul(k),
+                    days.checked_mul(k),
+                    seconds.checked_mul(k).zip(carried).and_then(|(s, c)| s.checked_add(c)),
+                    spread.rem_euclid(1_000_000_000) as i64,
+                )
+            }
             // A FRACTIONAL factor cascades (as construction does): keep the
             // integer months/days, spill the fractions through the average
             // Gregorian month / 86 400 s into days + seconds.
@@ -5795,7 +6444,7 @@ fn temporal_bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
                     seconds,
                     nanos,
                 },
-            ) => Ok(scale_duration(months, days, seconds, nanos, f)),
+            ) => scale_duration(months, days, seconds, nanos, |x| x * f),
             (l, r) => Err(type_err(&l, &r)),
         },
         BinOp::Div => match (l, r) {
@@ -5807,7 +6456,7 @@ fn temporal_bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
                     nanos,
                 },
                 Int(k),
-            ) if k != 0 => Ok(scale_duration(months, days, seconds, nanos, 1.0 / k as f64)),
+            ) if k != 0 => scale_duration(months, days, seconds, nanos, |x| x / k as f64),
             (
                 Duration {
                     months,
@@ -5816,7 +6465,7 @@ fn temporal_bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
                     nanos,
                 },
                 Float(f),
-            ) => Ok(scale_duration(months, days, seconds, nanos, 1.0 / f)),
+            ) => scale_duration(months, days, seconds, nanos, |x| x / f),
             (l, r) => Err(type_err(&l, &r)),
         },
         _ => Err(type_err(&l, &r)),
@@ -5826,10 +6475,26 @@ fn temporal_bin(op: BinOp, l: Value, r: Value) -> Result<Value, EvalError> {
 /// Scale a duration by a real factor, cascading fractional months (the AVERAGE
 /// Gregorian month, 2 629 746 s) and fractional days (86 400 s) down into days
 /// and seconds — the same rule `duration({…})` uses for fractional components.
-fn scale_duration(months: i64, days: i64, seconds: i64, nanos: i32, factor: f64) -> Value {
-    let months_f = months as f64 * factor;
-    let days_f = days as f64 * factor;
-    let secs_f = (seconds as f64 + f64::from(nanos) / 1e9) * factor;
+///
+/// `scale` is applied to each component as it is, so that a division divides:
+/// times `1.0 / 49.0`, forty-nine months were 0.9999999999999999 of one, and
+/// the month spilled into 30 days and ten hours. A result no component can
+/// hold is refused, a division by 0.0 among them.
+fn scale_duration(
+    months: i64,
+    days: i64,
+    seconds: i64,
+    nanos: i32,
+    scale: impl Fn(f64) -> f64,
+) -> Result<Value, EvalError> {
+    let months_f = scale(months as f64);
+    let days_f = scale(days as f64);
+    let secs_f = scale(seconds as f64 + f64::from(nanos) / 1e9);
+    // Short of i64's end by more than the fractions can carry on top.
+    let held = |x: f64| x.abs() < 9.2e18;
+    if !(held(months_f) && held(days_f) && held(secs_f)) {
+        return Err(EvalError::Overflow("duration"));
+    }
     let m = months_f.trunc() as i64;
     let d = days_f.trunc() as i64;
     let cascade = (months_f - m as f64) * 2_629_746.0 + (days_f - d as f64) * 86_400.0;
@@ -5837,7 +6502,81 @@ fn scale_duration(months: i64, days: i64, seconds: i64, nanos: i32, factor: f64)
     let total = secs_f + (cascade - cd as f64 * 86_400.0);
     let s = total.trunc() as i64;
     let n = ((total - s as f64) * 1e9).round() as i64;
-    norm_duration(m, d + cd, s, n)
+    Ok(norm_duration(m, d + cd, s, n))
+}
+
+/// The duration of whole components, each `None` where it passed i64: refused,
+/// as an integer's overflow is, and never wrapped.
+fn whole_duration(
+    months: Option<i64>,
+    days: Option<i64>,
+    seconds: Option<i64>,
+    nanos: i64,
+) -> Result<Value, EvalError> {
+    let seconds = seconds.and_then(|s| s.checked_add(nanos.div_euclid(1_000_000_000)));
+    match (months, days, seconds) {
+        (Some(months), Some(days), Some(seconds)) => {
+            Ok(norm_duration(months, days, seconds, nanos.rem_euclid(1_000_000_000)))
+        }
+        _ => Err(EvalError::Overflow("duration")),
+    }
+}
+
+/// Durations added up one after another, for `sum()` and `avg()`: each part by
+/// itself, refused where one passes i64.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DurationTotal {
+    months: i64,
+    days: i64,
+    seconds: i64,
+    nanos: i32,
+    n: u64,
+}
+
+impl DurationTotal {
+    /// Adds `v`. `Ok(false)`, and nothing added, where it is no duration.
+    pub fn add(&mut self, v: &Value) -> Result<bool, EvalError> {
+        if !matches!(v, Value::Duration { .. }) {
+            return Ok(false);
+        }
+        let total = temporal_bin(BinOp::Add, self.sum(), v.clone())?;
+        if let Value::Duration {
+            months,
+            days,
+            seconds,
+            nanos,
+        } = total
+        {
+            *self = DurationTotal {
+                months,
+                days,
+                seconds,
+                nanos,
+                n: self.n + 1,
+            };
+        }
+        Ok(true)
+    }
+
+    /// What they come to: no time at all for none.
+    pub fn sum(&self) -> Value {
+        Value::Duration {
+            months: self.months,
+            days: self.days,
+            seconds: self.seconds,
+            nanos: self.nanos,
+        }
+    }
+
+    /// Their sum divided by how many there are, as `/` divides one: null for
+    /// none.
+    pub fn mean(&self) -> Result<Value, EvalError> {
+        match self.n {
+            0 => Ok(Value::Null),
+            1 => Ok(self.sum()),
+            n => scale_duration(self.months, self.days, self.seconds, self.nanos, |x| x / n as f64),
+        }
+    }
 }
 
 fn norm_duration(months: i64, days: i64, seconds: i64, nanos: i64) -> Value {
@@ -5851,7 +6590,9 @@ fn norm_duration(months: i64, days: i64, seconds: i64, nanos: i64) -> Value {
     }
 }
 
-/// Shift an instant/date/time by duration components.
+/// Shift an instant/date/time by a duration's components, each within the
+/// bounds a duration has: no sum of months or of days below comes near i64's
+/// end, and those of seconds and nanoseconds are taken in i128 or by the day.
 fn shift_temporal(
     t: Value,
     months: i64,
@@ -5886,14 +6627,17 @@ fn shift_temporal(
             Ok(Value::Date(shifted))
         }
         Value::LocalTime(n) => {
-            let total = (n + seconds * 1_000_000_000 + nanos).rem_euclid(86_400_000_000_000);
+            // A clock goes round by the day: whole days of the seconds move
+            // it nowhere, and as nanoseconds they would pass i64 after 292
+            // years.
+            let total = (n + seconds.rem_euclid(86_400) * 1_000_000_000 + nanos).rem_euclid(86_400_000_000_000);
             Ok(Value::LocalTime(total))
         }
         Value::Time {
             nanos: n,
             offset_seconds,
         } => {
-            let total = (n + seconds * 1_000_000_000 + nanos).rem_euclid(86_400_000_000_000);
+            let total = (n + seconds.rem_euclid(86_400) * 1_000_000_000 + nanos).rem_euclid(86_400_000_000_000);
             Ok(Value::Time {
                 nanos: total,
                 offset_seconds,
@@ -5912,7 +6656,7 @@ fn shift_temporal(
                 seconds,
                 nanos,
                 &add_months,
-            );
+            )?;
             Ok(Value::LocalDateTime {
                 epoch_seconds: s2,
                 nanos: n2,
@@ -5924,6 +6668,9 @@ fn shift_temporal(
             offset_seconds,
             zone,
         } => {
+            if let Some(zone) = zone {
+                return shift_in_zone(epoch_seconds, n, offset_seconds, zone, (months, days, seconds, nanos), &add_months);
+            }
             let (s2, n2) = shift_wall(
                 epoch_seconds,
                 n,
@@ -5933,12 +6680,12 @@ fn shift_temporal(
                 seconds,
                 nanos,
                 &add_months,
-            );
+            )?;
             Ok(Value::DateTime {
                 epoch_seconds: s2,
                 nanos: n2,
                 offset_seconds,
-                zone,
+                zone: None,
             })
         }
         other => Err(EvalError::Type {
@@ -5946,6 +6693,45 @@ fn shift_temporal(
             got: other.type_name().to_string(),
         }),
     }
+}
+
+/// A datetime in a named zone, shifted: the months on its wall clock, then the
+/// days on the one that gives, each then read in the zone again; the seconds
+/// and nanoseconds on the instant. The order and the two time-lines are
+/// Neo4j's (`DurationValue.addTo` over `ZonedDateTime.plus`).
+fn shift_in_zone(
+    instant: i64,
+    sub_nanos: u32,
+    offset: i32,
+    zone: String,
+    (months, days, seconds, nanos): (i64, i64, i64, i64),
+    add_months: &dyn Fn(i64, i64) -> i64,
+) -> Result<Value, EvalError> {
+    let over = || EvalError::Overflow("temporal arithmetic");
+    let (mut instant, mut offset) = (instant, offset);
+    for (months, days) in [(months, 0), (0, days)] {
+        if months == 0 && days == 0 {
+            continue;
+        }
+        let local = i128::from(instant) + i128::from(offset);
+        let day = i64::try_from(local.div_euclid(86_400)).map_err(|_| over())?;
+        let wall = (i128::from(add_months(day, months)) + i128::from(days)) * 86_400 + local.rem_euclid(86_400);
+        let wall = i64::try_from(wall).map_err(|_| over())?;
+        // A zone the bundled table does not hold keeps the offset it came with.
+        (instant, offset) = match zone_at_wall(&zone, wall, Some(offset)) {
+            Some(at) => at,
+            None => (wall.checked_sub(i64::from(offset)).ok_or_else(over)?, offset),
+        };
+    }
+    let of_nanos = i64::from(sub_nanos) + nanos;
+    let shifted = i128::from(instant) + i128::from(seconds) + i128::from(of_nanos.div_euclid(1_000_000_000));
+    let epoch_seconds = i64::try_from(shifted).map_err(|_| over())?;
+    Ok(Value::DateTime {
+        epoch_seconds,
+        nanos: of_nanos.rem_euclid(1_000_000_000) as u32,
+        offset_seconds: zone_offset_at_instant(&zone, epoch_seconds).unwrap_or(offset),
+        zone: Some(zone),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5958,22 +6744,27 @@ fn shift_wall(
     seconds: i64,
     nanos: i64,
     add_months: &dyn Fn(i64, i64) -> i64,
-) -> (i64, u32) {
+) -> Result<(i64, u32), EvalError> {
     // Calendar components in LOCAL wall time; clock components as raw span.
     let local = epoch_seconds + i64::from(offset);
     let day0 = local.div_euclid(86_400);
     let tod = local.rem_euclid(86_400);
     let day1 = add_months(day0, months) + days;
     let mut total_nanos = i64::from(sub_nanos) + nanos;
-    let mut local2 = day1 * 86_400 + tod + seconds + total_nanos.div_euclid(1_000_000_000);
+    let shifted = i128::from(day1) * 86_400
+        + i128::from(tod)
+        + i128::from(seconds)
+        + i128::from(total_nanos.div_euclid(1_000_000_000))
+        - i128::from(offset);
     total_nanos = total_nanos.rem_euclid(1_000_000_000);
-    local2 -= i64::from(offset);
-    (local2, total_nanos as u32)
+    match i64::try_from(shifted) {
+        Ok(shifted) => Ok((shifted, total_nanos as u32)),
+        Err(_) => Err(EvalError::Overflow("temporal arithmetic")),
+    }
 }
 
-/// A temporal value's component, via property access (`d.year`).
 /// `value.key` — a map's entry, a node's or relationship's property, a
-/// temporal's component.
+/// temporal's component, a point's coordinate or system.
 fn prop_of(v: &Value, key: &str, hooks: Option<&dyn GraphHooks>) -> Result<Value, EvalError> {
     match v {
         Value::Null => Ok(Value::Null),
@@ -5995,6 +6786,7 @@ fn prop_of(v: &Value, key: &str, hooks: Option<&dyn GraphHooks>) -> Result<Value
         | Value::DateTime { .. }
         | Value::LocalDateTime { .. }
         | Value::Duration { .. } => temporal_component(v, key),
+        Value::Point(p) => Ok(p.component(key)),
         other => Err(EvalError::Type {
             what: format!("property access `.{key}`"),
             got: other.type_name().to_string(),
@@ -6162,17 +6954,12 @@ fn epoch_millis(epoch_seconds: i64, nanos: u32) -> Result<Value, EvalError> {
         })
 }
 
-fn iso_week_number(days: i64) -> i64 {
-    let thursday = days - (days + 3).rem_euclid(7) + 3;
-    let (ty, _, _) = crate::temporal::civil_from_days(thursday);
-    (thursday - iso_weekyear_start(ty, 1, 4)) / 7 + 1
-}
-
 /// Build a temporal from a component map: an optional base temporal
 /// (`date`/`time`/`datetime`) supplies defaults, then the finest explicitly
 /// present date-selector group (quarter, else month/day, else week, else
 /// ordinal) and the time components override it. This is the openCypher
-/// "create/select from a map" grammar (Temporal1 / Temporal3).
+/// "create/select from a map" grammar (Temporal1 / Temporal3). Each field is
+/// held to what a calendar and a clock have (`temporal::fields`).
 fn temporal_map_construct(
     name: &str,
     m: &BTreeMap<String, Value>,
@@ -6197,7 +6984,6 @@ fn temporal_map_construct(
             ))),
         }
     };
-    let has = |k: &str| matches!(m.get(k), Some(v) if !matches!(v, Value::Null));
 
     // A `date`/`datetime` base supplies date components; a `time`/`datetime`
     // base supplies the time-of-day and offset. The DATE always comes from the
@@ -6222,64 +7008,31 @@ fn temporal_map_construct(
     );
 
     // ---- DATE ----
-    let (by, bmo, bd) = base_dmy.unwrap_or((1970, 1, 1));
-    let year = geti("year")?.unwrap_or(by);
-    let days = if has("quarter") || has("dayOfQuarter") {
-        let base_q = (bmo as i64 - 1) / 3 + 1;
-        let base_q_start = days_from_civil(by, (((bmo as i64 - 1) / 3) * 3 + 1) as u32, 1);
-        let base_doq = base_days.map(|d| d - base_q_start + 1).unwrap_or(1);
-        let quarter = geti("quarter")?.unwrap_or(base_q);
-        let doq = geti("dayOfQuarter")?.unwrap_or(base_doq);
-        days_from_civil(year, ((quarter - 1) * 3 + 1) as u32, 1) + (doq - 1)
-    } else if has("month") || has("day") {
-        let month = geti("month")?.unwrap_or(bmo as i64);
-        let day = geti("day")?.unwrap_or(bd as i64);
-        days_from_civil(year, month as u32, day as u32)
-    } else if has("week") || has("dayOfWeek") {
-        // A week-date's default year is the base's ISO WEEK-year, not its calendar
-        // year: `date({date: date('1816-12-31'), week: 2})` sits in week-year 1817
-        // (1816-12-31 is a Tuesday of ISO week 1 of 1817), so it resolves to
-        // 1817-01-07, not into calendar 1816.
-        let base_weekyear = base_days
-            .map(|d| {
-                let thursday = d - (d + 3).rem_euclid(7) + 3;
-                crate::temporal::civil_from_days(thursday).0
-            })
-            .unwrap_or(by);
-        let year = geti("year")?.unwrap_or(base_weekyear);
-        let base_week = base_days.map(iso_week_number).unwrap_or(1);
-        let base_dow = base_days.map(|d| (d + 3).rem_euclid(7) + 1).unwrap_or(1);
-        let week = geti("week")?.unwrap_or(base_week);
-        let dow = geti("dayOfWeek")?.unwrap_or(base_dow);
-        iso_weekyear_start(year, 1, 4) + (week - 1) * 7 + (dow - 1)
-    } else if has("ordinalDay") {
-        let base_ord = base_days
-            .map(|d| d - days_from_civil(by, 1, 1) + 1)
-            .unwrap_or(1);
-        let ord = geti("ordinalDay")?.unwrap_or(base_ord);
-        days_from_civil(year, 1, 1) + (ord - 1)
-    } else {
-        days_from_civil(year, bmo, bd)
-    };
+    let days = crate::temporal::fields::DateFields {
+        year: geti("year")?,
+        quarter: geti("quarter")?,
+        day_of_quarter: geti("dayOfQuarter")?,
+        month: geti("month")?,
+        day: geti("day")?,
+        week: geti("week")?,
+        day_of_week: geti("dayOfWeek")?,
+        ordinal_day: geti("ordinalDay")?,
+    }
+    .date_over(base_days)
+    .map_err(func_err)?;
 
     // ---- TIME ----
     let (btod, boff) = base_tod.unwrap_or((0, 0));
-    let bh = btod / 3_600_000_000_000;
-    let bmi = (btod / 60_000_000_000) % 60;
-    let bs = (btod / 1_000_000_000) % 60;
-    let bsub = btod % 1_000_000_000;
-    let hour = geti("hour")?.unwrap_or(bh);
-    let minute = geti("minute")?.unwrap_or(bmi);
-    let second = geti("second")?.unwrap_or(bs);
-    // Each sub-second field overrides only its OWN component and keeps the rest
-    // from the base: `truncate('millisecond', …, {nanosecond: 2})` sets the ns
-    // digit on the already-truncated 645 ms → .645000002, not .000000002. (In
-    // pure construction the base is zero, so a lone `nanosecond: N` is N ns.)
-    let sub = geti("millisecond")?.unwrap_or(bsub / 1_000_000) * 1_000_000
-        + geti("microsecond")?.unwrap_or(bsub / 1_000 % 1_000) * 1_000
-        + geti("nanosecond")?.unwrap_or(bsub % 1_000);
-    let tod_nanos =
-        hour * 3_600_000_000_000 + minute * 60_000_000_000 + second * 1_000_000_000 + sub;
+    let tod_nanos = crate::temporal::fields::TimeFields {
+        hour: geti("hour")?,
+        minute: geti("minute")?,
+        second: geti("second")?,
+        millisecond: geti("millisecond")?,
+        microsecond: geti("microsecond")?,
+        nanosecond: geti("nanosecond")?,
+    }
+    .time_over(btod)
+    .map_err(func_err)?;
 
     // ---- OFFSET / ZONE ----
     // The named zone follows the SAME base that supplies the time-of-day and
@@ -6294,16 +7047,20 @@ fn temporal_map_construct(
     let local_secs = days * 86_400 + tod_nanos.div_euclid(1_000_000_000);
     let sub_nanos = tod_nanos.rem_euclid(1_000_000_000);
     // A named-zone base is re-resolved at the CONSTRUCTED date (DST depends on it);
-    // a fixed-offset base keeps its stored offset.
-    let boff = match &base_zone {
-        Some(z) => resolve_zone(z, local_secs, zones).unwrap_or(boff),
-        None => boff,
-    };
-    let (offset_seconds, zone, days, tod_nanos) = match m.get("timezone") {
-        None => (boff, base_zone, days, tod_nanos),
+    // a fixed-offset base keeps its stored offset. The base's own offset is
+    // preferred, so a value built from another one is the same instant, in the
+    // hour its zone has twice too.
+    let (instant, boff) = base_zone
+        .as_deref()
+        .and_then(|z| wall_in_zone(z, local_secs, Some(boff), zones))
+        .unwrap_or((local_secs - i64::from(boff), boff));
+    let (instant, offset_seconds, zone, days, tod_nanos) = match m.get("timezone") {
+        None => (instant, boff, base_zone, days, tod_nanos),
         Some(Value::Str(z)) => {
-            let (target_off, target_name) = match parse_zone(z) {
-                Some((Some(o), _, "")) => (o, None),
+            // The instant is the base's when an offset-bearing one is converted.
+            let kept = |o: i32| if convert && base_has_offset { instant } else { local_secs - i64::from(o) };
+            let (instant, target_off, target_name) = match parse_zone(z) {
+                Some((Some(o), _, "")) => (kept(o), o, None),
                 // Written as an offset and refused as one: out of range, not
                 // a zone to look up (which would answer that it needs tzdata).
                 None if z.starts_with(['+', '-']) => {
@@ -6312,26 +7069,29 @@ fn temporal_map_construct(
                     )));
                 }
                 _ => {
-                    // Resolve at the UTC instant when converting an offset-bearing
-                    // base (we hold the instant); at the wall clock otherwise.
-                    let at = if convert && base_has_offset {
-                        local_secs - boff as i64
+                    // By the instant when converting an offset-bearing base
+                    // (we hold it); at the wall clock otherwise. An instant
+                    // read as a wall clock is out by the offset, which near a
+                    // change of clocks is another offset, and hours of them.
+                    let (at, o) = if convert && base_has_offset {
+                        zone_at_instant(z, instant, zones).map(|o| (instant, o))
                     } else {
-                        local_secs
-                    };
-                    let o = resolve_zone(z, at, zones).ok_or_else(|| {
+                        wall_in_zone(z, local_secs, base_has_offset.then_some(boff), zones)
+                    }
+                    .ok_or_else(|| {
                         func_err(format!(
                             "zone `{z}` needs tzdata to resolve; give an explicit offset or install a ZoneProvider"
                         ))
                     })?;
-                    (o, Some(z.clone()))
+                    (at, o, Some(z.clone()))
                 }
             };
             if convert && base_has_offset {
                 // CONVERT preserving the instant: shift the wall clock by the offset
                 // difference, carrying the date across midnight.
-                let shifted = local_secs - boff as i64 + target_off as i64;
+                let shifted = instant + i64::from(target_off);
                 (
+                    instant,
                     target_off,
                     target_name,
                     shifted.div_euclid(86_400),
@@ -6339,7 +7099,7 @@ fn temporal_map_construct(
                 )
             } else {
                 // REINTERPRET: keep the wall clock, adopt the override's offset/zone.
-                (target_off, target_name, days, tod_nanos)
+                (instant, target_off, target_name, days, tod_nanos)
             }
         }
         Some(other) => {
@@ -6359,7 +7119,7 @@ fn temporal_map_construct(
             nanos,
         },
         "datetime" => Value::DateTime {
-            epoch_seconds: local_seconds - i64::from(offset_seconds),
+            epoch_seconds: instant,
             nanos,
             offset_seconds,
             zone,
@@ -6478,16 +7238,17 @@ fn temporal_construct(
                 }
                 // A NAMED zone without an offset would need tzdata to
                 // resolve — refused by name, never guessed.
-                let offset_seconds = match (offset, &zone) {
-                    (Some(o), _) => o,
-                    (None, None) => 0,
-                    (None, Some(z)) => resolve_zone(z, local_seconds, zones)
+                // One beside an offset keeps the offset it was written with.
+                let (epoch_seconds, offset_seconds) = match (offset, &zone) {
+                    (Some(o), _) => (local_seconds - i64::from(o), o),
+                    (None, None) => (local_seconds, 0),
+                    (None, Some(z)) => wall_in_zone(z, local_seconds, None, zones)
                         .ok_or_else(|| func_err(format!(
                             "zone `{z}` needs tzdata to resolve; give an explicit offset or install a ZoneProvider"
                         )))?,
                 };
                 Ok(Value::DateTime {
-                    epoch_seconds: local_seconds - i64::from(offset_seconds),
+                    epoch_seconds,
                     nanos,
                     offset_seconds,
                     zone,
@@ -6533,10 +7294,7 @@ fn temporal_construct(
             m.insert(key.to_string(), v);
             temporal_map_construct(name, &m, zones, true)
         }
-        other => Err(func_err(format!(
-            "takes a string or map, got {}",
-            other.type_name()
-        ))),
+        other => Err(wrong_kind(name, "takes a string or map", other.type_name())),
     }
 }
 
@@ -6622,14 +7380,7 @@ fn datetime_from_epoch(
                 // (ledger L-2271): `'America/New York'` is `America/New_York`
                 // here, as it is in text and in the other maps.
                 let z = zone_spelling(z).unwrap_or(z);
-                // At the instant: the bundled table, then a provider (which
-                // is asked by wall clock, so in two steps).
-                let at_instant = zone_offset_at_instant(z, epoch_seconds).or_else(|| {
-                    let provider = zones?;
-                    let near = provider.resolve(z, epoch_seconds)?;
-                    provider.resolve(z, epoch_seconds.saturating_add(i64::from(near)))
-                });
-                match at_instant {
+                match zone_at_instant(z, epoch_seconds, zones) {
                     Some(offset) => (offset, Some(z.to_string())),
                     None => {
                         return Err(func_err(format!(
@@ -6649,37 +7400,25 @@ fn datetime_from_epoch(
     })
 }
 
-/// The zone resolution chain: the built-in fixed table first, then the
-/// injected provider. The fixed table going FIRST means an embedder cannot
-/// accidentally redefine UTC.
-/// The UTC offset of a NAMED IANA zone at a LOCAL wall-clock time, from the
-/// bundled tz database. `find_local_time_type` takes a UTC instant, so the
-/// local time is resolved in two steps: a first lookup treating it as UTC gives
-/// an approximate offset, then the true instant (`local − offset`) gives the
-/// offset that actually applies. Off a transition boundary this is exact.
-fn tzdb_resolve(zone: &str, local_seconds: i64) -> Option<i32> {
-    let tz = tzdb::tz_by_name(zone)?;
-    let approx = tz.find_local_time_type(local_seconds).ok()?.ut_offset();
-    let utc = local_seconds - i64::from(approx);
-    Some(tz.find_local_time_type(utc).ok()?.ut_offset())
-}
-
-fn resolve_zone(
+/// THE ZONE RESOLUTION CHAIN of a wall clock, its instant and its offset:
+/// `zone_at_wall`, whose fixed spellings go FIRST, so that no embedder can
+/// redefine UTC by accident; then the built-in approximation, and an injected
+/// provider, for a name the database somehow lacks.
+pub(crate) fn wall_in_zone(
     zone: &str,
     local_seconds: i64,
+    preferred: Option<i32>,
     zones: Option<&dyn crate::temporal::ZoneProvider>,
-) -> Option<i32> {
+) -> Option<(i64, i32)> {
     use crate::temporal::ZoneProvider as _;
-    // In the table's spelling, where the table holds the id (ledger L-2271).
-    let zone = zone_spelling(zone).unwrap_or(zone);
-    // Fixed spellings first (never let anything redefine UTC), then the full
-    // bundled IANA database, then the built-in approximation and any injected
-    // provider as fallbacks for a name the database somehow lacks.
-    crate::temporal::FixedZones
-        .resolve(zone, local_seconds)
-        .or_else(|| tzdb_resolve(zone, local_seconds))
-        .or_else(|| crate::temporal::IanaZones.resolve(zone, local_seconds))
-        .or_else(|| zones.and_then(|p| p.resolve(zone, local_seconds)))
+    zone_at_wall(zone, local_seconds, preferred).or_else(|| {
+        // In the table's spelling, where the table holds the id (ledger L-2271).
+        let zone = zone_spelling(zone).unwrap_or(zone);
+        let offset = crate::temporal::IanaZones
+            .resolve(zone, local_seconds)
+            .or_else(|| zones.and_then(|p| p.resolve(zone, local_seconds)))?;
+        Some((local_seconds.checked_sub(i64::from(offset))?, offset))
+    })
 }
 
 /// THE TABLE'S SPELLING OF A ZONE'S ID (ledger L-2271), or `None` for an id
@@ -6722,11 +7461,15 @@ pub fn zone_spelling(id: &str) -> Option<&'static str> {
     exact.get(id).copied().or_else(|| folded.get(&id.to_ascii_lowercase().replace(' ', "_")).copied())
 }
 
+/// The version of the bundled tz database, `2026b`. A named zone's offset at
+/// an instant is this version's, and a range index's file, which keeps it,
+/// says the version and is built again under another.
+pub const ZONE_TABLE_VERSION: &str = tzdb::VERSION;
+
 /// THE UTC OFFSET OF A NAMED ZONE AT AN INSTANT, in UTC epoch seconds
 /// (ledger L-2271): the fixed spellings, then the bundled tz database, asked
-/// for the instant directly. Not `resolve_zone`, which is given a wall
-/// clock and finds its instant in two steps that are inexact inside a
-/// transition's hour. `None` for an id neither knows. The lookup reads a
+/// for the instant directly: an instant has one offset, where a wall clock
+/// (`zone_at_wall`) may have two or none. `None` for an id neither knows. The lookup reads a
 /// table compiled into the binary: an id is never a path, and no injected
 /// provider is asked, so the Bolt decoder (which has no graph to ask) and a
 /// value read from the store resolve alike.
@@ -6738,13 +7481,77 @@ pub fn zone_offset_at_instant(zone: &str, utc_seconds: i64) -> Option<i32> {
     Some(tzdb::tz_by_name(zone)?.find_local_time_type(utc_seconds).ok()?.ut_offset())
 }
 
+/// [`zone_offset_at_instant`], and where the table does not hold the zone an
+/// embedder's provider, which is asked by wall clock, so in two steps.
+pub(crate) fn zone_at_instant(zone: &str, utc_seconds: i64, zones: Option<&dyn crate::temporal::ZoneProvider>) -> Option<i32> {
+    let zone = zone_spelling(zone).unwrap_or(zone);
+    zone_offset_at_instant(zone, utc_seconds).or_else(|| {
+        let provider = zones?;
+        let near = provider.resolve(zone, utc_seconds)?;
+        provider.resolve(zone, utc_seconds.saturating_add(i64::from(near)))
+    })
+}
+
+/// THE INSTANT AND THE OFFSET OF A WALL CLOCK IN A NAMED ZONE, from the fixed
+/// spellings and the bundled table: `None` for a zone neither knows. By the
+/// rule of `java.time.ZonedDateTime.ofLocal`, which Neo4j's datetimes are:
+///
+/// - a wall clock the zone has TWICE is at `preferred`, the offset it had
+///   before, where that is one of the two; else at the earlier instant;
+/// - one it SKIPS is later by what was skipped: the instant is as if the
+///   clock had not changed, read at the offset after.
+///
+/// The offsets a day before and a day after are the two there can be: an
+/// offset is under 18 hours, and no zone changes twice in two days but in a
+/// few entries of a century ago, where the answer is still an instant at the
+/// zone's own offset.
+fn zone_at_wall(zone: &str, local: i64, preferred: Option<i32>) -> Option<(i64, i32)> {
+    const DAY: i64 = 86_400;
+    let zone = zone_spelling(zone)?;
+    let before = zone_offset_at_instant(zone, local.saturating_sub(DAY))?;
+    let after = zone_offset_at_instant(zone, local.saturating_add(DAY))?;
+    let at = |offset: i32| {
+        let instant = local.checked_sub(i64::from(offset))?;
+        (zone_offset_at_instant(zone, instant)? == offset).then_some((instant, offset))
+    };
+    let first = before.max(after);
+    if let Some(found) = preferred.and_then(at).or_else(|| at(first)).or_else(|| at(before.min(after))) {
+        return Some(found);
+    }
+    let instant = local.checked_sub(i64::from(before))?;
+    Some((instant, zone_offset_at_instant(zone, instant)?))
+}
+
 /// The element id of an entity read from namespace `ns`: `n:<ns>:<id>` or
 /// `r:<ns>:<id>`, so a driver never mistakes it for the local entity of the
-/// same id, whose element id is `n:<id>`.
+/// same id, whose element id is `n:<id>`. One in no graph has a negative id
+/// and names no namespace ([`crate::made_up`]).
 pub fn peer_element_id(ns: u32, value: &Value) -> String {
+    if let Some(own) = crate::made_up::element_id(ns, value) {
+        return own;
+    }
     match value {
         Value::Rel { id, .. } => format!("r:{ns}:{id}"),
         Value::Node { id, .. } => format!("n:{ns}:{id}"),
         _ => format!("?:{ns}"),
+    }
+}
+
+#[cfg(test)]
+mod rand_state_tests {
+    use super::{fresh_rand_state, rand_state_from};
+
+    /// Two states of one process differ, whichever source gave them. The
+    /// chance that two of the hundred drawn ones are alike is under 3 in 10^16.
+    #[test]
+    fn fresh_states_differ_and_none_is_zero() {
+        let drawn: std::collections::BTreeSet<u64> = (0..100).map(|_| fresh_rand_state()).collect();
+        assert_eq!(drawn.len(), 100, "two fresh states were alike");
+        // the source failing, and giving the one state xorshift cannot leave
+        let numbered: std::collections::BTreeSet<u64> =
+            (0..1_000).map(|i| rand_state_from(if i % 2 == 0 { None } else { Some(0) })).collect();
+        assert_eq!(numbered.len(), 1_000, "two numbered states were alike");
+        assert!(!drawn.contains(&0) && !numbered.contains(&0));
+        assert_eq!(rand_state_from(Some(7)), 7, "what the source gives is the state");
     }
 }

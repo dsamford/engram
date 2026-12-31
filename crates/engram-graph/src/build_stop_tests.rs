@@ -77,7 +77,7 @@ impl Kind {
                     .0
                     .is_some()
             }
-            Kind::Term => g.ensure_term_index("docs", &["D".to_string()], &["t".to_string()]).is_some(),
+            Kind::Term => g.ensure_term_index("docs", &["D".to_string()], &["t".to_string()], Default::default()).is_some(),
             Kind::Trigram => g.ensure_trigram_index_scoped("t", "D").is_some(),
         }
     }

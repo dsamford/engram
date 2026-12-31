@@ -219,3 +219,40 @@ package = "engram-graph"
 test = "a_gathering_past_its_room_is_given_up_never_refused"
 fn = "a_measure_a_write_outgrew_ends_in_batches_never_in_a_refusal_and_is_measured_again"
 expect = "the measure did not let the next run walk whole"
+
+[[canary]]
+name = "d3-a-gathers-charge-ends-with-its-reading"
+gate = "D3"
+what = "a gather gives its charge back once it has read its last value, while its columns wait to be joined, kept or folded: a whole column of a label stands in the process on nobody's meter, and the pool has room for the next"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                    held.push(of_part);
+'''
+new = '''
+                    held.push(stmt_memory::GatherHeld::new());
+                    drop(of_part);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_gathers_columns_stay_charged_until_they_are_handed_over"
+expect = "a gather's columns stood on nobody's meter"
+
+[[canary]]
+name = "d3-a-walks-gather-is-given-back-before-its-columns-are-kept"
+gate = "D3"
+what = "a walk drops its gather's charge as the columns come, though it charges them itself only once they are kept"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        gathering = Some(of_it);
+'''
+new = '''
+        gathering = Some(of_it).filter(|_| false);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_column_read_and_not_yet_kept_is_on_its_statements_meter"
+expect = "a column read and not yet kept stood on no meter"

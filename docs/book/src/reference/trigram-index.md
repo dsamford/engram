@@ -10,7 +10,14 @@ CREATE (:File {name: 'parser.rs', content: 'pub fn parse_line(text: &str) {}'}),
 MATCH (f:File) WHERE f.content CONTAINS 'parse_line' RETURN f.name;
 ```
 
-Your queries do not change. The planner uses the index when it helps.
+The search text must stand in the statement, as here.
+
+> **Before you declare one:**
+>
+> - **A parameter does not use the index**, with any of the four searches, such as `f.content CONTAINS $q`. Pass text that users type as a parameter all the same, or use a
+>   full-text index: never write it into the statement.
+> - **Each new node of the label costs a build.** The next search that uses the index builds it again from the whole label. On 200,000 nodes that took 3 s, and the
+>   same search without the index 0.1 s. So declare one only on labels that rarely gain nodes.
 
 | predicate | without the index | with it |
 |---|---|---|
@@ -47,7 +54,8 @@ words. This makes `->foo`, `foo(bar` and `::baz` searchable. Each value is also 
 - The condition requires no trigram: `=~ '.*'`, a `CONTAINS` of fewer than three characters, or an alternation
   with an open branch such as `(foo|.*)`.
 - Scanning the label would be cheaper than reading the candidates.
-- The search text comes from another row: `f.content CONTAINS other.name`.
+- The search text is a parameter, `f.content CONTAINS $q`, or a value from an earlier clause, `f.content CONTAINS other.name`.
+- The property stands inside a function: `toLower(f.content) CONTAINS 'parse'`.
 - The property has no trigram index, or is encrypted.
 - **Any indexed node holds a value that is not a string.** One such value turns the index off for the property,
   because it could not account for that node.
@@ -62,7 +70,7 @@ words. This makes `->foo`, `foo(bar` and `::baz` searchable. Each value is also 
 - **Reads after writes.** Changes collect beside the index. Once they pass 4,096 entries, the next read that
   uses the index merges them, and is slower for it. An entry is one trigram, so a few dozen rewrites of
   ordinary text are enough to cause a merge.
-- **Labels.** When a node gains or loses the label, the next read builds the index again.
+- **Labels.** When a node gains or loses the label, and so with every new node, the next read builds the index again.
 - **Restarts.** The index is not saved. A declared one is built at the server's start, before it accepts
   connections, unless warming is off. Otherwise the first query that needs it builds it. Either way it reads
   the whole label.

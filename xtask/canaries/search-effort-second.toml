@@ -1,0 +1,17 @@
+[[canary]]
+name = "d3-search-effort-one-that-went-takes-a-place"
+gate = "D3"
+what = "an exact search answers fewer than there are where a node it found was deleted beside it"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            // One that went since it was scored is no hit: the next is.
+'''
+new = '''
+            ranked.truncate(k);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_vector_search_looks_as_hard_as_it_is_asked_to"
+fn = "an_exact_search_answers_as_many_as_there_are_though_one_goes_beside_it"
+expect = "a node that went took a place in the answer"

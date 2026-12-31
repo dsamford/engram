@@ -69,7 +69,7 @@ supervisor.
 | `accepting()` | whether it still accepts connections |
 | `weakened()` | see above |
 | `connections()` | each connection's id and peer address |
-| `close_connection(id)` | disconnects one. `false` if this listener has no such connection |
+| `close_connection(id)` | disconnects one. `false` if this listener has no such connection. Nothing the client sent that had not started is run after it returns. A statement already running is stopped, unless it finishes first |
 | `shutdown(within)` | stops it |
 | `wait()` | blocks until it stops accepting |
 

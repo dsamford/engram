@@ -1,0 +1,19 @@
+# linenumber() and file() of LOAD CSV. The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-with-forgets-the-record-its-row-came-from"
+gate = "D3"
+what = "linenumber() after a WITH finds nothing of the record the row was read from"
+file = "crates/engram-cypher/src/clause/csv_place.rs"
+old = '''
+                    proj.items.extend(carries.iter().map(carried));
+'''
+new = '''
+                    proj.items.extend(carries.iter().take(0).map(carried));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "load_csv_makes_a_row_of_each_record"
+fn = "a_row_tells_its_record_and_its_file"
+expect = "WITH row WHERE"

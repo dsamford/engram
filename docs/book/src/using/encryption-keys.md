@@ -230,6 +230,11 @@ server has booted over it.
 Back up the keystore file and `keystore.table` beside it, separately from the data,
 and the unlock material apart from both.
 
+**Make a new copy after every new key.** A copy opens what was written under the keys it holds, and nothing that was
+written under a later one. Each tenant's key is replaced every 90 days unless you change `rotate_every_days`, so an
+older copy cannot open what was written since. `ROTATE KEYS`, `ROTATE COLUMN KEY`, the first write to a new tenant or
+graph, a graph's first encrypted property and the first start after a restore make new keys too.
+
 > **Leave `keystore.table.ledger` out when you put a copy of the keys to use**, even if your backup tool took the whole keys
 > directory. Over a data directory copied by hand, a server started on a full copy does not know it is a copy, and goes on
 > using the original's keys. See
@@ -256,8 +261,28 @@ generated keystore.
 | as the live keystore or live table itself | refused. A file is not its own backup |
 
 With `[keys]` configured, every boot reports it when no backup has been proven within
-30 days (`verify_backup_within_days`, `0` for never). A server without `[keys]` does
-not remind you.
+30 days, or when keys were made since the last proven copy (`verify_backup_within_days`, `0` for never). A server without
+`[keys]` does not remind you.
+
+**The server says when your copy is out of date.** As a key is made, the log says that no older copy opens what is written
+under it. The metric `engram_keys_newer_than_verified_copy` counts the keys no verified copy holds: alert on it above 0. It
+sees only copies you have verified.
+
+### Verify an encrypted copy without unpacking it on the server
+
+Give `-` in place of the path, and send a tar archive on standard input:
+
+```bash
+gpg -d copy.tar.gpg | kubectl exec -i POD -c engram -- /engram-server --paged-dir DIR --verify-keystore-backup -
+```
+
+- Name the data directory as the server does, with `--paged-dir` or `--data-dir`, or give its `--config`.
+- The archive is a plain tar with `keystore` and `keystore.table`, in any folder, at most 256 MiB each. Make one with
+  `tar -c -C DATA.keys keystore keystore.table | gpg -c -o copy.tar.gpg`. Keep a copy of `unlock` too, somewhere else: without
+  it this copy opens nothing.
+- It is held in memory only, never written to a disk, and wiped after use.
+- An `unlock` file in it is passed over. The check uses the server's own, so it proves the keys and not your copy of the unlock
+  file.
 
 **A backup of the keys keeps deleted tenants readable.** It holds every key as it was
 when the backup was taken, including keys destroyed since. Expire key backups on the

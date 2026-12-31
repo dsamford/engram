@@ -37,6 +37,17 @@ Database. The Unicode, Inc. license agreement for data files and software
 applies to those tables.
 
 --------------------------------------------------------------------------------
+unicode-normalization — MIT OR Apache-2.0, with data under Unicode-3.0
+--------------------------------------------------------------------------------
+https://github.com/unicode-rs/unicode-normalization
+
+Its tables, and the test data in
+`crates/engram-cypher/tests/data/normalization-17.0.0.txt`, are derived from
+the Unicode Character Database, Copyright (c) 1991-2025 Unicode, Inc., under
+the license agreement named above. `tinyvec` (Zlib OR Apache-2.0 OR MIT)
+comes with it.
+
+--------------------------------------------------------------------------------
 arrayref — BSD-2-Clause
 --------------------------------------------------------------------------------
 https://github.com/droundy/arrayref

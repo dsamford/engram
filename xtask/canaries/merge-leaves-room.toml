@@ -1,0 +1,116 @@
+# What a paged merge leaves a scheduled backup on the volume both write to. Under
+# a gate of ServerSeam's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-merge-leaves-room-a-round-begins-beside-the-merge-that-came-first"
+gate = "D3"
+what = "a backup begins in the middle of a merge, whose inputs then stay on the disk beside its output and the copy"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+        let mut state = self.lock();
+        if state.merges > 0 {
+'''
+new = '''
+        let mut state = self.lock();
+        if state.merges > 1 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::the_merge_first"
+expect = "a round begins beside the merge that came first"
+
+[[canary]]
+name = "d3-merge-leaves-room-a-backup-that-runs-is-not-seen"
+gate = "D3"
+what = "a merge writes the store again beside the backup that copies it, and the volume fills"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+            return Some(Beside { why: Why::Running, bytes });
+'''
+new = '''
+            return Some(Beside { why: Why::Running, bytes: bytes / 100 });
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::the_backup_first"
+expect = "a merge takes the room of a backup that runs"
+
+[[canary]]
+name = "d3-merge-leaves-room-one-that-begins-leaves-no-mark"
+gate = "D3"
+what = "a round due at the moment a merge begins does not see it"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+        state.merges += 1;
+        drop(state);
+'''
+new = '''
+        state.merges += 0;
+        drop(state);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::both_at_once"
+expect = "a merge that began is not seen by the round due with it"
+
+[[canary]]
+name = "d3-merge-leaves-room-a-round-that-is-due-is-not-seen"
+gate = "D3"
+what = "a merge begun minutes before a backup takes the room it asks for"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+        soon.then_some(Beside { why: Why::Due, bytes: next.reserve })
+'''
+new = '''
+        soon.then_some(Beside { why: Why::Due, bytes: next.reserve / 1000 })
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::a_round_due_within_the_hour_is_left_its_reserve"
+expect = "a merge takes the reserve of a round that is due"
+
+[[canary]]
+name = "d3-merge-leaves-room-a-purge-is-put-off"
+gate = "D3"
+what = "what was dropped stays in the files for the sake of a backup"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+        let urgent = if asks.purge {
+'''
+new = '''
+        let urgent = if asks.purge && asks.segments == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::an_urgent_merge_goes_ahead"
+expect = "a purge is put off for a backup"
+
+[[canary]]
+name = "d3-merge-leaves-room-one-is-put-off-for-ever"
+gate = "D3"
+what = "a round refused hour after hour keeps every merge waiting, and the segments grow"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+        let waited = self.put_off.is_some_and(|(since, _)| asks.steady_ms.saturating_sub(since) >= PUT_OFF_MOST_MS);
+'''
+new = '''
+        let waited = self.put_off.is_some_and(|(since, _)| asks.steady_ms.saturating_sub(since) >= PUT_OFF_MOST_MS * 1000);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::neither_waits_for_the_other_without_an_end"
+expect = "a merge is put off for as long as rounds are refused"

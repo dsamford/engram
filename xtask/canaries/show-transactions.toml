@@ -1,0 +1,208 @@
+# `SHOW TRANSACTIONS` and `TERMINATE TRANSACTIONS`: who is told of what, and who
+# stops what. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g3-a-listing-tells-of-anothers-transaction"
+gate = "G3"
+what = "a session without any right is told of every identity's transactions"
+file = "crates/engram-bolt/src/server/transactions.rs"
+old = '''
+                } else if *operates {
+'''
+new = '''
+                } else if *operates || !realms.contains(&realm) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_session_lists_and_stops_the_transactions_of_its_circle"
+fn = "a_session_is_told_of_its_own_identity_and_of_what_its_rights_reach"
+expect = "is told of other transactions than its circle's"
+
+[[canary]]
+name = "g3-an-administrators-share-without-tls"
+gate = "G3"
+what = "an administrator sees others' transactions over a connection no administrative statement is taken on"
+file = "crates/engram-bolt/src/server/transactions.rs"
+old = '''
+        let administers = (self.auth.tls || (self.auth.loopback && self.auth.loopback_administers))
+'''
+new = '''
+        let administers = (self.auth.tls || !(self.auth.loopback && self.auth.loopback_administers))
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "an_administrative_statement"
+fn = "an_administrative_statement_needs_tls_and_its_refusal_is_on_the_record"
+expect = "is told of other transactions than its own"
+
+[[canary]]
+name = "g3-the-operator-is-shown-a-tenants-statement"
+gate = "G3"
+what = "who runs the server is told the text of a tenant's statement"
+file = "crates/engram-bolt/src/server/transactions.rs"
+old = '''
+        Shown::WithoutText => None,
+    }
+'''
+new = '''
+        Shown::WithoutText => Some(says.text.to_string()),
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_session_lists_and_stops_the_transactions_of_its_circle"
+fn = "a_running_statement_is_shown_and_stopped_by_who_may"
+expect = "the operator is shown a tenant's statement"
+
+[[canary]]
+name = "g3-a-literal-is-told-beside-an-encrypted-property"
+gate = "G3"
+what = "a realm's administrator is told a statement's literals on a graph that encrypts a property"
+file = "crates/engram-bolt/src/server/transactions.rs"
+old = '''
+is_some_and(|g| !g.encrypts_any());
+'''
+new = '''
+is_some_and(|g| !g.encrypts_any() || !says.text.is_empty());
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_session_lists_and_stops_the_transactions_of_its_circle"
+fn = "where_a_graph_encrypts_a_property_another_is_told_a_statement_with_marks_for_its_literals"
+expect = "the statement's shape is not told"
+
+[[canary]]
+name = "g5-anothers-transaction-is-stopped-off-the-record"
+gate = "G5"
+what = "another identity's transaction is stopped though the trail took no record of it"
+file = "crates/engram-bolt/src/server/transactions.rs"
+old = '''
+            if !self.audit_charged(t.realm, true, false, act) {
+'''
+new = '''
+            if !self.audit_charged(t.realm, true, false, act) && asked.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_session_lists_and_stops_the_transactions_of_its_circle"
+fn = "a_running_statement_is_shown_and_stopped_by_who_may"
+expect = "stopped off the record"
+
+[[canary]]
+name = "d3-a-terminated-transaction-goes-on"
+gate = "D3"
+what = "a transaction terminated between two statements takes the next"
+file = "crates/engram-bolt/src/statements/listing.rs"
+old = '''
+            open.terminated = true;
+'''
+new = '''
+            open.terminated = open.closing;
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_session_lists_and_stops_the_transactions_of_its_circle"
+fn = "an_idle_transaction_that_is_terminated_runs_and_publishes_nothing_more"
+expect = "a terminated transaction is listed as"
+
+[[canary]]
+name = "d3-a-new-session-waits-for-a-worker-with-nothing-to-answer"
+gate = "D3"
+what = "a session whose LOGON the lane answered waits for an engine worker before anything it sends is answered"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                                        if server.has_unread() {
+'''
+new = '''
+                                        if server.has_unread() || !glued {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "transactions_are_listed_and_stopped_while_every_worker_is_busy"
+fn = "what_runs_is_listed_and_stopped_with_every_worker_held"
+expect = "no answer: it waited for a worker the reads hold"
+
+[[canary]]
+name = "g5-a-terminate-that-is-refused-has-stopped"
+gate = "G5"
+what = "a TERMINATE whose YIELD names a column there is not stops the transaction, and is refused after"
+file = "crates/engram-bolt/src/server/transactions.rs"
+old = '''
+                self.tail_over(tail, &columns, Vec::new(), params)?;
+'''
+new = '''
+                let _ = self.tail_over(tail, &columns, Vec::new(), params);
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_session_lists_and_stops_the_transactions_of_its_circle"
+fn = "a_terminate_that_cannot_be_answered_stops_nothing"
+expect = "a statement that was refused stopped a transaction"
+
+[[canary]]
+name = "g3-ids-count-the-transactions"
+gate = "G3"
+what = "an id is the connection's number and its count"
+file = "crates/engram-bolt/src/statements/listing.rs"
+old = '''
+    u64::from_le_bytes(word) >> 1
+'''
+new = '''
+    (u64::from_le_bytes(word) >> 63) + connection * 16 + n
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_session_lists_and_stops_the_transactions_of_its_circle"
+fn = "an_id_says_nothing_of_how_many_there_are"
+expect = "ids stand beside each other"
+
+[[canary]]
+name = "g4-who-asks-what-runs-waits-for-a-worker"
+gate = "G4"
+what = "SHOW TRANSACTIONS waits behind the statements it would list"
+file = "crates/engram-bolt/src/statements.rs"
+old = '''
+            self.last_run = LaneClass::Setup;
+            return LaneClass::Setup;
+'''
+new = '''
+            self.last_run = LaneClass::Heavy;
+            return LaneClass::Heavy;
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_session_lists_and_stops_the_transactions_of_its_circle"
+fn = "who_asks_what_runs_needs_no_worker"
+expect = "waits for a worker"
+
+[[canary]]
+name = "g4-a-listing-that-may-run-long-takes-the-setup-worker"
+gate = "G4"
+what = "a tail that calls a function holds the worker kept for new connections"
+file = "crates/engram-cypher/src/clause/transactions.rs"
+old = '''
+        TokenKind::Ident(_)
+        | TokenKind::Str(_)
+'''
+new = '''
+        TokenKind::Ident(_)
+        | TokenKind::LParen
+        | TokenKind::RParen
+        | TokenKind::Str(_)
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_statement_on_transactions_is_read_word_by_word"
+fn = "only_one_that_ends_as_soon_as_it_has_looked_is_answered_beside_the_workers"
+expect = "may run long and is answered beside the workers"

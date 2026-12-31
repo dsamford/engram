@@ -214,34 +214,48 @@ pub(crate) const COMPOSITE_LOOKUP_BYTES_PER_ENTRY: u64 = std::mem::size_of::<(&[
 
 const MIB: u64 = 1024 * 1024;
 
+/// The most entries a composite over `components` makes: one a node of the
+/// first; and for one of strings alone (`every` false), which each of them has
+/// to have, no more than the shortest.
+pub(crate) fn composite_rows(components: &[Arc<engram_store::RangeIndex>], every: bool) -> usize {
+    let mut rows = components.iter().map(|c| c.len_at_most());
+    if every { rows.next() } else { rows.min() }.unwrap_or(0)
+}
+
+/// The most bytes a composite's part takes that is no string: a byte for its
+/// kind and sixteen of a digest. A datetime in a named zone has the zone's name
+/// beside, which its own index holds on the heap.
+const PART_BYTES: u64 = 17;
+
 /// The peak bytes a composite index's derivation over `components` (in
-/// declaration order, the last driving the join) holds: a lookup of each
-/// leading component at that component's OWN size — a pair of references for
-/// each of its entries, sorted in place — and, for each entry of the last, a
-/// tuple's entry twice (its run, and the chunk it is copied into), its body
-/// held in it (ledger L-2392), and a key of every component's string and its
-/// two-byte terminator,
-/// each sized from what that component's keys hold on the heap.
+/// declaration order, the first driving the join) holds: a lookup of each
+/// component after it at that component's OWN size — a pair of references for
+/// each of its entries, sorted in place — and, for each entry it makes
+/// ([`composite_rows`]), a tuple's entry twice (its run, and the chunk it is
+/// copied into), its body held in it (ledger L-2392), and a key of every
+/// component's part, each sized from what that component's keys hold on the heap.
 ///
 /// The lookups were reserved at the LAST component's rows, 16 bytes a
 /// component: a composite over `(k, j)` with `k` on every member of a large
 /// label and `j` on ten of them reserved about two kilobytes, and held a
 /// lookup of every member's `k`.
-pub(crate) fn composite_build_bytes(components: &[Arc<engram_store::RangeIndex>]) -> u64 {
-    let Some((last, leading)) = components.split_last() else {
-        return 0;
-    };
-    let lookups = leading
+pub(crate) fn composite_build_bytes(components: &[Arc<engram_store::RangeIndex>], every: bool) -> u64 {
+    let lookups = components
+        .get(1..)
+        .unwrap_or_default()
         .iter()
         .map(|c| (c.len_at_most() as u64).saturating_mul(COMPOSITE_LOOKUP_BYTES_PER_ENTRY))
         .fold(0u64, u64::saturating_add);
     let key = components
         .iter()
-        .map(|c| key_heap_bytes(c).saturating_add(2))
+        .map(|c| match key_heap_bytes(c) {
+            0 => PART_BYTES,
+            heap => heap.saturating_add(2),
+        })
         .fold(0u64, u64::saturating_add)
         .next_multiple_of(8);
     let per_row = (2 * ENTRY_BYTES).saturating_add(key);
-    lookups.saturating_add((last.len_at_most() as u64).saturating_mul(per_row))
+    lookups.saturating_add((composite_rows(components, every) as u64).saturating_mul(per_row))
 }
 
 /// The mean bytes a key of `idx` holds on the heap: what it holds an entry
@@ -984,6 +998,9 @@ pub(crate) struct ShareAccount {
     /// with the line it was judged by (`true` for the graph's share): named
     /// once for the graph and its views together ([`ShareAccount::first_named`]).
     named: std::sync::Mutex<std::collections::BTreeSet<(IndexSlot, bool)>>,
+    /// What the graph is judged by as its realm's budgets are shared, and what
+    /// it may hold beside its share. The graph's own: its views ask none of it.
+    pub(crate) judged: crate::shares::Judged,
 }
 
 /// A range or composite index's slot, by its cache key: what a decline's
@@ -1008,6 +1025,7 @@ impl ShareAccount {
             graph_held: AtomicU64::new(0),
             views_held: AtomicU64::new(0),
             named: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            judged: crate::shares::Judged::default(),
         })
     }
 
@@ -1306,6 +1324,39 @@ pub(crate) fn reserve(bytes: u64, credit: u64) -> Result<Reservation, Shortfall>
         _graph: None,
         measured: 0,
         statement: crate::stmt_memory::BuildShare::of_current(bytes),
+    })
+}
+
+/// Room under the memory ceiling, held for something made beside the graphs
+/// until it stands ([`hold_room`]).
+pub struct Room {
+    /// Gives the room back as it goes.
+    _held: Reservation,
+}
+
+impl Room {
+    /// What it was held for stands and takes `bytes`: counted beside the
+    /// governor's last sample, which does not show it.
+    pub fn taken_up_by(self, bytes: u64) {
+        note_published(bytes);
+    }
+}
+
+/// Room for `bytes` under `pct` of the memory ceiling, held as a build's is, or
+/// none. What is short is asked of the block cache, once. None past the low-water
+/// mark, where the memory reclaim is at work. Without a ceiling there is always
+/// room.
+#[must_use]
+pub fn hold_room(bytes: u64, pct: u64) -> Option<Room> {
+    if past_the_build_line() {
+        return None;
+    }
+    with_build_line(pct, || match reserve(bytes, 0) {
+        Ok(room) => Some(Room { _held: room }),
+        Err(short) => {
+            let gave = room_from_block_cache(short.by.saturating_add(1 << 20));
+            reserve(bytes, gave).ok().map(|room| Room { _held: room })
+        }
     })
 }
 

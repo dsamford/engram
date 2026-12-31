@@ -9,9 +9,22 @@
 //! let half wait by a count of its own, the second's one a graph: together,
 //! or with two tenants, that was all of them. Both ask here now ([`place`]),
 //! and a statement refused a place goes on by itself: it gathers, or reads
-//! its label. A server with neither ([`crate::Graph::set_gathers_in_turn`],
-//! [`crate::Graph::set_index_build_on_thread`]), the default, sets no bound:
-//! nothing asks for a place.
+//! its label.
+//!
+//! THE STANDBY WORKERS COUNT. One is called while every worker's turn runs and a
+//! session waits, so a worker that sleeps is stood in for: half of the workers
+//! and the standby workers together may wait ([`serve_with_standby`]). While
+//! memory is short none is called to add a statement ([`memory_is_short`]), and
+//! half of the workers alone may begin to wait. Those that wait already go on,
+//! and the server calls a standby worker for a sleeping one then too, up to the
+//! half of its workers that is to stay awake.
+//!
+//! EVERY SERVER HAS THE BOUND, whatever it was asked for. Two kinds of wait
+//! there is no flag for, and a client brings about either: a commit older than
+//! the store's window waits for its turn to walk ([`crate::walk_turns`]), and a
+//! batch of a CALL waits to be tried again ([`crate::batch_retry`]). Refused a
+//! place, each ends with the conflict, which is run again. No bound where there
+//! is no server: no worker is kept from anybody then.
 //!
 //! COUNTED BUT NOT REFUSED ([`counted_on_a_worker`]): a worker that waits for
 //! another's build at a slot's guard (`derived::SingleFlight`), of a declared
@@ -28,7 +41,10 @@ use crate::counters::{STATEMENTS_MAY_WAIT, STATEMENTS_WAITING, STATEMENTS_WAITIN
 
 pub(crate) struct Waits {
     waiting: AtomicUsize,
+    /// Half of the workers: the most that may wait while memory is short.
     most: AtomicUsize,
+    /// Half of the workers and the standby workers together.
+    with_standby: AtomicUsize,
 }
 
 impl Waits {
@@ -36,14 +52,27 @@ impl Waits {
         Waits {
             waiting: AtomicUsize::new(0),
             most: AtomicUsize::new(usize::MAX),
+            with_standby: AtomicUsize::new(usize::MAX),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn serve(&self, workers: usize) {
+        self.serve_with_standby(workers, 0);
+    }
+
+    pub(crate) fn serve_with_standby(&self, workers: usize, standby: usize) {
+        let most = workers.saturating_add(standby) / 2;
         self.most.store(workers / 2, Relaxed);
+        self.with_standby.store(most, Relaxed);
         if self.is_the_servers() {
-            STATEMENTS_MAY_WAIT.store((workers / 2) as u64, Relaxed);
+            STATEMENTS_MAY_WAIT.store(most as u64, Relaxed);
         }
+    }
+
+    /// The most that may wait at once, memory being `short` or not.
+    pub(crate) fn most_while(&self, short: bool) -> usize {
+        if short { self.most.load(Relaxed) } else { self.with_standby.load(Relaxed) }
     }
 
     /// The process's count, which the gauges tell; not a test's own.
@@ -90,9 +119,30 @@ fn here() -> &'static Waits {
 }
 
 /// The process serves statements on `workers` workers: no more than half of
-/// them wait on another's work at once. No bound where this is never called.
+/// them wait on another's work at once, none where there is one, and a quarter
+/// of them walk for a commit.
 pub fn serve_with(workers: usize) {
-    SERVERS.serve(workers);
+    serve_with_standby(workers, 0);
+}
+
+/// [`serve_with`], with `standby` workers called while every one of the others
+/// has a turn that runs and a session waits: half of all of them may wait, and
+/// a quarter of `workers` walk for a commit, which reads and does not sleep.
+/// Told by every server as it starts.
+pub fn serve_with_standby(workers: usize, standby: usize) {
+    SERVERS.serve_with_standby(workers, standby);
+    crate::walk_turns::serve(workers);
+}
+
+/// Whether memory is short: the reclaim at work, admission narrowed, or the
+/// ceiling reached. A server calls no standby worker then to add a statement to
+/// those that run.
+#[must_use]
+pub fn memory_is_short() -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    crate::build_budget::RECLAIM_ACTIVE.load(Acquire)
+        || crate::interp::MEMORY_NARROWED.load(Acquire)
+        || crate::interp::MEMORY_CEILING_REACHED.load(Acquire)
 }
 
 /// A statement's place among those waiting, given back as it drops.
@@ -109,7 +159,7 @@ impl Drop for Place {
 
 /// The most that may wait at once.
 pub(crate) fn most() -> usize {
-    here().most.load(Relaxed)
+    here().most_while(memory_is_short())
 }
 
 /// A place to wait in, unless as many wait already as may.

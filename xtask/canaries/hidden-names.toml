@@ -1,0 +1,19 @@
+# No statement names what the engine names (ledger L-2764).
+
+[[canary]]
+name = "d3-l2764-a-hidden-name-can-be-written"
+gate = "D3"
+what = "a statement may give a variable a name of the engine's own"
+file = "crates/engram-cypher/src/parser.rs"
+old = '''
+            matches!(&t.kind, TokenKind::Ident(name) if marked_as_the_engines(name)) && !self.stored_names.contains(i)
+'''
+new = '''
+            matches!(&t.kind, TokenKind::Ident(name) if marked_as_the_engines(name)) && self.stored_names.contains(i)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "no_statement_names_what_the_engine_names"
+fn = "a_variable_or_an_alias_that_holds_a_nul_is_a_syntax_error"
+expect = "was read"

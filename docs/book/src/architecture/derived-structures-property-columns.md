@@ -10,12 +10,13 @@ it?" matters, it is just the sorted ids.
 
 ## The budget
 
-The cache has a byte budget, 512 MiB by default (`--prop-column-budget-mb`). Past it, the column that was used
-longest ago is let go. One column of a label of 700,000 members is 40 to 75 MB.
+The cache has a byte budget, by default a sixteenth of the memory, at most 1 GiB (`--prop-column-budget-mb`). Past it, the column that was used
+longest ago is let go. A value takes 80
+bytes, and text more: a column of numbers over 700,000 members is 56 MB.
 
 **Is the budget large enough?** Compare two counters. If `engram_property_columns_let_go_for_room_total`
 climbs beside `engram_property_columns_kept_total`, the columns your queries read do not fit. Raise the
-budget.
+budget: the [tuning guide](../reference/tuning.md#analytical-queries-read-the-same-properties-again) says how far.
 
 On a server the budget belongs to the process and is divided between tenants:
 
@@ -59,11 +60,13 @@ after one wait.
 
 ## Merging commits into a column
 
-> This section describes `--prop-column-restamp`, which is **off by default**. It is correct only if every
-> path that can change a column accounts for itself. Without it, no commit is carried: a column goes out of use
+> This is the default. `--no-prop-column-restamp` turns it off: then no commit is carried, and a column goes out of use
 > as [the table above](#when-a-column-is-current) says.
+>
+> The server keeps cached columns past a commit that didn't touch them. A write it can't account for retires every column.
+> [What the tests cover](#what-the-tests-cover) names the ways of writing that were tried.
 
-With the setting on, a commit carries columns past itself instead of retiring them.
+A commit carries columns past itself instead of retiring them.
 
 | The commit | The column |
 |---|---|
@@ -141,7 +144,10 @@ kept with the changed nodes pending, and its next use reads only those again.
 
 ### When a column is still retired
 
-- More than an eighth of the label's members have notes waiting. Reading the label is then cheaper.
+- Too many of the label's members have notes waiting. The bound depends on what a note carries:
+  - **half** of the members, at most 262,144, where each note carries the new value and the cache's budget has room;
+  - an **eighth** of the members where the fold must read the nodes. Reading the label is then as cheap. On a label so
+    large that an eighth is more than 262,144, the eighth is the bound for both.
 - One commit changed more than 65,536 nodes of the label or the property.
 - The graph was written outside a transaction since the column was read.
 
@@ -164,6 +170,26 @@ default every such statement does this for itself, so several can read one label
   and small ones pass.
 
 A statement that waited says so on its [slow-statement line](../reference/observability-tracing.md#slow-statements).
+
+## What the tests cover
+
+A test asks the same questions before and after a write and an unrelated commit, and compares the answers with those of a server
+that caches no columns. It does so for:
+
+- `SET`, `REMOVE`, `= {…}` and `+= {…}`, `CREATE`, `MERGE`, `FOREACH`, `DELETE` and `DETACH DELETE`, and labels added and removed;
+- writes to relationships alone;
+- transactions, rollbacks and refused statements;
+- `CALL { } IN TRANSACTIONS`, `LOAD CSV` and `--bulk-ingest`;
+- a uniqueness constraint and an index that are made, written under and dropped;
+- a follower's replay, also one delivered twice;
+- a second database, written beside the home, dropped and made again;
+- a property that is encrypted and decrypted again, and one whose key is turned. An encrypted property has no cached column, so
+  while the key turns it is its neighbour's column that is checked.
+
+Another test writes at random while columns are read.
+
+**Not covered:** an algorithm that writes its result, constraints other than uniqueness, full-text and vector indexes, and the
+destruction of a property's key. `engram-server import` and `restore` run without a server, so no cached column exists then.
 
 ## In the source
 

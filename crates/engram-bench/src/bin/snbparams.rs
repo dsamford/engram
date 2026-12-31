@@ -548,7 +548,7 @@ fn cell_text(c: &Cell) -> Option<String> {
 /// epoch-millisecond corpus.
 ///
 /// `date(m.creationDate)` is a type error when `creationDate` is an integer --
-/// "date(): takes a string or map, got integer" -- and a discovery that dies
+/// "date(), which takes a string or map: got integer" -- and a discovery that dies
 /// there yields no parameter at all. Integer division by 86,400,000 buckets by
 /// day just as well, and the value it returns is the day's first millisecond,
 /// which is exactly what binds against an integer column.
@@ -602,7 +602,7 @@ fn adapt(d: Discovery, epoch_ms: bool) -> Discovery {
         return d;
     }
     // On such a corpus `creationDate` is a plain integer, so `date(...)` is a
-    // type error -- "date(): takes a string or map, got integer" -- and
+    // type error -- "date(), which takes a string or map: got integer" -- and
     // `.epochMillis` is a property read on a number. A discovery that dies
     // there yields no parameter at all, so the arithmetic is done directly on
     // the integers instead. The VALUES are then epoch milliseconds, which is

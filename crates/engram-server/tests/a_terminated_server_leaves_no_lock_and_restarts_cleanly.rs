@@ -28,6 +28,9 @@ use engram_cypher::Value;
 use engram_store::dirlock::LOCK_FILE;
 use engram_test_tls::pki;
 
+#[path = "../../engram-graph/tests/support/older_range_file.rs"]
+mod older_range_file;
+
 struct Root(PathBuf);
 
 impl Root {
@@ -273,6 +276,165 @@ fn a_terminated_server_leaves_no_lock_and_restarts_cleanly() {
     let said = second.transcript();
     assert!(status.success(), "the restarted server did not stop cleanly: {status}\n{said}");
     assert!(!lock.exists(), "the restarted server's stop left its LOCK:\n{said}");
+}
+
+/// AN INDEX THAT HOLDS A VALUE WITH NO ORDER IS LOADED FROM ITS FILE by the
+/// next start, a process that has made no graph as it opens the directory: the
+/// file says by which zone table its keys were made, and a server that opened
+/// before it had one refused the file and built the index again at every start.
+#[test]
+fn a_restarted_server_loads_an_index_that_holds_a_boolean() {
+    let r = Root::new("flagged");
+    std::fs::write(r.p("conf/engram.toml"), config_text(&r)).expect("write the configuration");
+    let args: Vec<std::ffi::OsString> = vec!["--paged-dir".into(), r.p("paged").into()];
+
+    let mut first = Running::start_with(&r, &args);
+    let addr = first.ready(&r);
+    let mut c = engram_test_tls::connect(addr).expect("connect");
+    for q in [
+        "CREATE INDEX crate_k FOR (n:Crate) ON (n.k)",
+        // More than are read with no index sought.
+        "UNWIND range(1, 1000) AS i CREATE (:Crate {k: CASE WHEN i = 7 THEN true ELSE i END})",
+        "MATCH (n:Crate {k: 8}) RETURN n.k",
+        "CALL engram.checkpoint()",
+    ] {
+        c.run(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    }
+    drop(c);
+    let status = first.terminate();
+    let said = first.transcript();
+    assert!(status.success(), "the server did not stop cleanly on its signal: {status}\n{said}");
+    drop(first);
+
+    let mut second = Running::start_with(&r, &args);
+    let addr = second.ready(&r);
+    let mut c = engram_test_tls::connect(addr).expect("connect to the restarted server");
+    let held = [("true", 1), ("8", 1), ("7", 0), ("false", 0)];
+    for (k, rows) in held {
+        assert_eq!(count(&mut c, &format!("MATCH (n:Crate {{k: {k}}}) RETURN count(n)")), rows, "k = {k}");
+    }
+    drop(c);
+    let said = second.transcript();
+    assert!(said.contains("range-index sidecars at the open: 1 of 1 loaded"), "the index's file was not loaded:\n{said}");
+}
+
+/// THE START AFTER AN UPGRADE: a file of version 3, which did not count what it
+/// left out, is loaded and its index serves; behind the start it is built again,
+/// said as it begins and as it ends, and the stop writes the file of today's
+/// version, so that the start after has nothing to build again.
+#[test]
+fn a_newer_server_builds_an_older_versions_index_again_in_the_background() {
+    let r = Root::new("older");
+    // In the clear, for the test to write the older file.
+    let text = format!("[encryption]\nat_rest = false\n\n{}", config_text(&r));
+    std::fs::write(r.p("conf/engram.toml"), text).expect("write the configuration");
+    let args: Vec<std::ffi::OsString> = vec!["--paged-dir".into(), r.p("paged").into()];
+    let stop = |mut server: Running| {
+        let status = server.terminate();
+        let said = server.transcript();
+        assert!(status.success(), "the server did not stop cleanly on its signal: {status}\n{said}");
+    };
+
+    let mut first = Running::start_with(&r, &args);
+    let addr = first.ready(&r);
+    let mut c = engram_test_tls::connect(addr).expect("connect");
+    for q in [
+        "CREATE INDEX crate_k FOR (n:Crate) ON (n.k)",
+        "UNWIND range(1, 1000) AS i CREATE (:Crate {k: CASE WHEN i = 7 THEN true ELSE i END})",
+        "MATCH (n:Crate {k: 8}) RETURN n.k",
+        "CALL engram.checkpoint()",
+    ] {
+        c.run(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    }
+    drop(c);
+    stop(first);
+    let file = std::fs::read_dir(r.p("paged"))
+        .expect("the paged directory")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "idx"))
+        .expect("the premise: the stop wrote the index's file");
+    older_range_file::as_version_3(&file);
+
+    const BEGUN: &str = "1 index(es) from an older version are built again in the background";
+    const ENDED: &str = "1 index(es) from an older version were built again in the background";
+    let mut second = Running::start_with(&r, &args);
+    let addr = second.ready(&r);
+    let mut c = engram_test_tls::connect(addr).expect("connect to the newer server");
+    let holds = |c: &mut Client| {
+        for (k, rows) in [("true", 1), ("8", 1), ("7", 0)] {
+            assert_eq!(count(c, &format!("MATCH (n:Crate {{k: {k}}}) RETURN count(n)")), rows, "k = {k}");
+        }
+    };
+    holds(&mut c);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !second.transcript().contains(ENDED) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let said = second.transcript();
+    assert!(said.contains("range-index sidecars at the open: 1 of 1 loaded"), "the premise: the older file serves:\n{said}");
+    assert!(said.contains(BEGUN) && said.contains(ENDED), "the older index was not built again:\n{said}");
+    holds(&mut c);
+    drop(c);
+    stop(second);
+    assert_eq!(older_range_file::version_and_left_out(&file), ('5', 0), "the stop left the older file");
+
+    let mut third = Running::start_with(&r, &args);
+    let addr = third.ready(&r);
+    let mut c = engram_test_tls::connect(addr).expect("connect to the restarted server");
+    holds(&mut c);
+    drop(c);
+    std::thread::sleep(Duration::from_secs(1));
+    let said = third.transcript();
+    assert!(said.contains("range-index sidecars at the open: 1 of 1 loaded"), "the new file is not loaded:\n{said}");
+    assert!(!said.contains("from an older version"), "it is built again at every start:\n{said}");
+}
+
+/// A FILE A START REFUSES IS WRITTEN AGAIN BY ITS STOP, on a store nobody
+/// writes to: its head names the graph's segments as they stand, which says
+/// nothing of what is in it. A file of version 3 with a key in a named zone
+/// doesn't say by which zone table it was made, and no start takes it.
+#[test]
+fn a_file_a_start_refused_is_written_again_at_its_stop() {
+    let r = Root::new("refused");
+    let text = format!("[encryption]\nat_rest = false\n\n{}", config_text(&r));
+    std::fs::write(r.p("conf/engram.toml"), text).expect("write the configuration");
+    let args: Vec<std::ffi::OsString> = vec!["--paged-dir".into(), r.p("paged").into()];
+    let find = "MATCH (n:Crate) WHERE n.at = datetime('2030-01-01T00:07:00[Europe/Paris]') RETURN count(n)";
+    // One server from its start to its stop: what it said.
+    let turn = |statements: &[&str]| {
+        let mut server = Running::start_with(&r, &args);
+        let addr = server.ready(&r);
+        let mut c = engram_test_tls::connect(addr).expect("connect");
+        for q in statements {
+            c.run(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        }
+        assert_eq!(count(&mut c, find), 1, "{}", server.transcript());
+        drop(c);
+        let status = server.terminate();
+        let said = server.transcript();
+        assert!(status.success(), "the server did not stop cleanly on its signal: {status}\n{said}");
+        said
+    };
+    turn(&[
+        "CREATE INDEX crate_at FOR (n:Crate) ON (n.at)",
+        "UNWIND range(1, 1000) AS i \
+         CREATE (:Crate {at: datetime('2030-01-01T00:00:00[Europe/Paris]') + duration({minutes: i})})",
+        "CALL engram.checkpoint()",
+    ]);
+    let file = std::fs::read_dir(r.p("paged"))
+        .expect("the paged directory")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "idx"))
+        .expect("the premise: the stop wrote the index's file");
+    older_range_file::as_version_3(&file);
+
+    let said = turn(&[]);
+    assert!(said.contains("range-index sidecars at the open: 0 of 1 loaded"), "the premise: the file is refused:\n{said}");
+    assert_eq!(older_range_file::version_and_left_out(&file), ('5', 0), "the stop left the file its start refused:\n{said}");
+    let said = turn(&[]);
+    assert!(said.contains("range-index sidecars at the open: 1 of 1 loaded"), "the next start refuses it again:\n{said}");
 }
 
 /// The same for a paged store whose log is kept apart (`--wal-dir`): the log

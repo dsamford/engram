@@ -150,6 +150,11 @@ impl BookmarkKeys for RingBookmarks {
 /// disk before it is refused: the bound a held reply waits for its own.
 const ADMIN_RECORD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// A session's connection as its records name it: none for a record made on none.
+fn on_record(connection: u64) -> Option<u64> {
+    (connection != engram_bolt::NO_CONNECTION).then_some(connection)
+}
+
 /// The audit trail, as a session's sink.
 pub(crate) struct TrailSink(pub(crate) Option<crate::audit::AuditHandle>);
 
@@ -202,7 +207,7 @@ impl AuditSink for TrailSink {
             charge,
             realm,
             actor.map(|p| (pseudonymised(p), p.issuer(), p.subject())),
-            Some(connection),
+            on_record(connection),
             event,
         )
         .map_err(|_| AuditRefused)
@@ -1285,6 +1290,14 @@ mod tests {
         ) -> Result<engram_graph::QueryResult, engram_bolt::AdminRefusal> {
             Err(engram_bolt::AdminRefusal::forbidden("no administration here"))
         }
+    }
+
+    /// A record made on no connection names none, and the first connection, number
+    /// 0, is one like the others.
+    #[test]
+    fn a_record_made_on_no_connection_names_none() {
+        assert_eq!(on_record(engram_bolt::NO_CONNECTION), None);
+        assert_eq!((on_record(0), on_record(7)), (Some(0), Some(7)));
     }
 
     /// Each statement's boundary is lent the policy where the catalogue

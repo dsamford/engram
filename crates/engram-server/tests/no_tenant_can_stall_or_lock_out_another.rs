@@ -40,10 +40,15 @@
 //!    shared address may, while realm 2 logs on from an address of its own,
 //!    by password and by certificate.
 //!
-//! The gate runs twice. [`no_tenant_can_stall_or_lock_out_another`] runs a
-//! worker for each CPU, and at least four: each realm's share of them leaves
-//! the other realms workers of their own, so none of realm 2's waits is
-//! longer than a short statement's.
+//! The gate runs four times. [`no_tenant_can_stall_or_lock_out_another_as_served`]
+//! runs the workers and the standby workers a server has by default: what is
+//! served. The others each judge one of the means by themselves.
+//! [`no_tenant_can_stall_or_lock_out_another`] runs a
+//! worker for each CPU, at least four and at most eight, and no standby
+//! worker: each realm's share of them leaves the other realms workers of
+//! their own, so none of realm 2's waits is longer than a short statement's.
+//! [`no_tenant_can_stall_or_lock_out_another_while_standby_workers_stand_in`]
+//! runs two and the standby workers.
 //! [`no_tenant_can_stall_or_lock_out_another_while_realms_outnumber_the_workers`]
 //! runs two, as a two-CPU host does: fewer than the realms, so no share can
 //! leave every realm a worker, and the realms take turns. There the
@@ -202,9 +207,8 @@ const AT_EASE: Bounds = Bounds {
 struct Regime {
     /// The engine workers.
     workers: usize,
-    /// The standby workers (ledger L-2189 step 2): the default where the
-    /// shares are at work, none where the realms outnumber a fixed pool and
-    /// take turns.
+    /// The standby workers (ledger L-2189 step 2): none where the shares or
+    /// the turns are judged, the default in the run that is theirs.
     standby_workers: Option<usize>,
     /// `[limits] statement_timeout_seconds`, where the run sets it.
     statement_timeout_secs: Option<u64>,
@@ -214,14 +218,35 @@ struct Regime {
 }
 
 impl Regime {
-    /// A worker for each CPU, and at least four: with fewer than the four
-    /// realms here, no share leaves every realm a worker while three of them
-    /// run statements that do not end. Each realm's share leaves the others
-    /// workers of their own, so realm 2 is held to the bounds it meets at
-    /// ease; nothing ends the neighbours' statements.
+    /// A worker for each CPU, at least four and at most eight: with fewer than
+    /// the four realms here, no share leaves every realm a worker while three
+    /// of them run statements that do not end; with more than the statements
+    /// the three run, they hold every worker under no share at all, and the
+    /// gate would say nothing of the shares. Each realm's share leaves the
+    /// others workers of their own, so realm 2 is held to the bounds it meets
+    /// at ease; nothing ends the neighbours' statements.
+    ///
+    /// NO STANDBY WORKERS: one called for realm 2's turn answers it whatever
+    /// the shares do. They have a run of their own
+    /// ([`Regime::turns_with_standby`]).
     fn shares() -> Regime {
         Regime {
-            workers: ServerConfig::default().workers.max(4),
+            workers: ServerConfig::default().workers.clamp(4, 8),
+            standby_workers: Some(0),
+            statement_timeout_secs: None,
+            busy: AT_EASE,
+        }
+    }
+
+    /// The workers and the standby workers a server has by default, whatever
+    /// the host: a worker for each CPU and as many standing by. Realm 2 is
+    /// held to its bounds at ease. Which of the means keeps it there is not
+    /// told by this run, and it is no proof of a share: on a wide host the
+    /// neighbours' statements do not fill the workers, and phase (i) says how
+    /// many they can hold. The shares are judged by [`Regime::shares`].
+    fn as_served() -> Regime {
+        Regime {
+            workers: ServerConfig::default().workers,
             standby_workers: None,
             statement_timeout_secs: None,
             busy: AT_EASE,
@@ -1355,7 +1380,7 @@ fn forged_tokens(env: &Env) -> Vec<String> {
 
 // ─── The gate ───────────────────────────────────────────────────────────────
 
-/// The two runs of the gate take turns: each is bounded in time, and one
+/// The runs of the gate take turns: each is bounded in time, and one
 /// running beside the other would be measured under the other's load.
 static ONE_RUN_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1363,6 +1388,16 @@ static ONE_RUN_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn no_tenant_can_stall_or_lock_out_another() {
     let _alone = ONE_RUN_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     gate(Regime::shares());
+}
+
+/// WHAT IS SERVED: the gate on the workers and the standby workers a server
+/// has by default, with realm 2's bounds as they are at ease. It holds the
+/// whole, and no single means: the shares are judged in the run above, the
+/// turns and the standby workers in the two below (`Regime::as_served`).
+#[test]
+fn no_tenant_can_stall_or_lock_out_another_as_served() {
+    let _alone = ONE_RUN_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    gate(Regime::as_served());
 }
 
 /// The gate on two workers, fewer than its four realms, as a two-CPU host
@@ -1450,6 +1485,14 @@ fn gate(regime: Regime) {
             noisy.push((realm, sock));
         }
     }
+    // On a wide host they are fewer than the workers, and some stand idle whatever the
+    // shares are.
+    eprintln!(
+        "{phase}: {} statements that do not end, on {} workers: they can hold at most {} of them",
+        noisy.len(),
+        env.regime.workers,
+        noisy.len().min(env.regime.workers)
+    );
     let stop = AtomicBool::new(false);
     let outcomes: Vec<(&str, Result<u64, String>)> = std::thread::scope(|scope| {
         let _stop = SetOnDrop(&stop);

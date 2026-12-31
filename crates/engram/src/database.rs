@@ -72,7 +72,23 @@ pub enum Health {
     Closed,
 }
 
-pub(crate) struct Inner {
+/// How long the close of a database let go of inside its own embedding function
+/// waits before it asks again what still runs: it goes on until nothing does.
+const CLOSE_ROUND: Duration = if cfg!(test) { Duration::from_millis(100) } else { DEFAULT_CLOSE_GRACE };
+
+/// An open database, until its last handle goes: taken out then, so that the
+/// close can be another thread's.
+pub(crate) struct Inner(Option<Open>);
+
+impl std::ops::Deref for Inner {
+    type Target = Open;
+
+    fn deref(&self) -> &Open {
+        self.0.as_ref().expect("a database is there until its last handle goes")
+    }
+}
+
+pub(crate) struct Open {
     pub(crate) host: Host,
     /// The data directory's lock, and the log directory's when a paged
     /// store keeps its log apart (`wal_dir`). Released LAST, and only by a
@@ -92,6 +108,56 @@ pub(crate) struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        let Some(open) = self.0.take() else {
+            return;
+        };
+        if !open.called_from_its_embedder() {
+            open.let_go();
+            return;
+        }
+        // The last handle went inside the database's own embedding function,
+        // and a close waits for that function to return: on a thread of its own.
+        // A process that ends meanwhile ends it as it ends any thread, and
+        // leaves what a process that was ended leaves: what was acknowledged is
+        // in the log, and the next open takes the directory over.
+        let open = Arc::new(Mutex::new(Some(open)));
+        let there = Arc::clone(&open);
+        let taken = |from: &Mutex<Option<Open>>| from.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let closes = move || {
+            if let Some(open) = taken(&there) {
+                open.close_till_nothing_runs();
+            }
+        };
+        if std::thread::Builder::new().name("engram-close".into()).spawn(closes).is_err() {
+            if let Some(open) = taken(&open) {
+                open.let_go();
+            }
+        }
+    }
+}
+
+impl Open {
+    /// Whether the calling thread runs an embedding function of this database.
+    fn called_from_its_embedder(&self) -> bool {
+        engram_server::own_embedder::called_from_an_embedder_of(self.host.control())
+    }
+
+    /// Close what nobody holds any more, for as long as that takes: nobody waits
+    /// for it, and while a function has not returned the directory is not free.
+    fn close_till_nothing_runs(&self) {
+        loop {
+            let closed = close_inner(self, CLOSE_ROUND);
+            #[cfg(test)]
+            tests::ROUNDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !matches!(&closed, Err(e) if e.code() == ErrorCode::CloseIncomplete) {
+                break;
+            }
+        }
+        self.keep_what_is_locked();
+    }
+
+    /// Close what nobody holds any more.
+    fn let_go(&self) {
         // The last handle went without a close: closed here, so a database
         // that goes out of scope does not leave its threads running and its
         // directory locked for the life of the process.
@@ -104,7 +170,14 @@ impl Drop for Inner {
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
         let grace = if waited { Duration::ZERO } else { DEFAULT_CLOSE_GRACE };
+        // Nor does one let go of by its own embedding function wait for it,
+        // where no thread could be started that does.
+        let grace = if self.called_from_its_embedder() { Duration::ZERO } else { grace };
         let _ = close_inner(self, grace);
+        self.keep_what_is_locked();
+    }
+
+    fn keep_what_is_locked(&self) {
         // A close that could not finish left the lock where it was, for a
         // later close to release. There is no later: it is kept for the life
         // of the process, because whatever is still running may still write.
@@ -114,7 +187,7 @@ impl Drop for Inner {
     }
 }
 
-fn close_inner(inner: &Inner, grace: Duration) -> Result<CloseReport, Error> {
+fn close_inner(inner: &Open, grace: Duration) -> Result<CloseReport, Error> {
     let mut slot = inner.closed.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(done) = slot.as_ref() {
         // A close that left something running is not final: asked again, it
@@ -245,6 +318,7 @@ impl Database {
             asked,
             log_sink,
             row_budget_set,
+            embedders_said,
         } = options;
         if let Some(sink) = log_sink {
             engram_observe::log::set_sink(Some(sink));
@@ -459,6 +533,7 @@ impl Database {
                     }
                 }
                 let wal = engram_log::place_wal(d, wal_dir).map_err(open_failed)?;
+                engram_graph::Graph::give_the_store_its_keys();
                 let (store, cache) = Store::open_paged_dir_with_wal_with(
                     d,
                     *cache_bytes,
@@ -513,6 +588,9 @@ impl Database {
             cfg.row_budget = Some(budget);
             report.notices.push(format!("row budget: {why}"));
         }
+        for (name, said) in &embedders_said {
+            report.notices.push(format!("embedding provider `{name}` {said}"));
+        }
         let security_on = sec.is_some();
         cfg.security = sec.map(Arc::new);
         let effective = engram_server::levers::effective(&cfg);
@@ -555,7 +633,7 @@ impl Database {
         report.weakened = host.weakened().to_vec();
 
         Ok(Database {
-            inner: Arc::new(Inner {
+            inner: Arc::new(Inner(Some(Open {
                 host,
                 lock: Mutex::new(locks),
                 max_message_bytes,
@@ -565,7 +643,7 @@ impl Database {
                 effective,
                 asked,
                 closed: Mutex::new(None),
-            }),
+            }))),
         })
     }
 
@@ -725,6 +803,57 @@ impl Database {
         ))
     }
 
+    /// Back this paged database up to `to`, a directory that is absent or
+    /// empty, while it runs: what `BACKUP STORE TO` does, and
+    /// [`tools::restore_paged`](crate::tools::restore_paged) restores. Returns
+    /// once the backup is whole. Statements go on meanwhile; what commits after
+    /// the cut isn't in it.
+    ///
+    /// It reads the store no faster than `background_write_mb_per_sec` lets a
+    /// compaction write, and is begun only where the volume of `to` has room for
+    /// the copy and `backup_reserve_mb` beside it: unless set, the larger of a
+    /// twentieth of that volume and 20 GiB. `to` lies neither in the database's
+    /// directory nor in its log's own, and holds neither. One backup runs at a time.
+    ///
+    /// It holds no key. Copy the keystore AFTER it: a key rotated while it ran,
+    /// or since the last copy, is one that part of it opens with.
+    ///
+    /// A close ends a backup that runs ([`ErrorCode::Closed`]), and one that did
+    /// not come to its end holds a file `INCOMPLETE`: no restore takes it.
+    ///
+    /// On a database that authenticates its sessions this is refused
+    /// ([`ErrorCode::NotOffered`]): there a backup is a right, and on the record
+    /// as whoever asked, so it is asked for in a session, by `BACKUP STORE TO`.
+    /// A durable database, whose log is all of it, is backed up by
+    /// [`tools::backup`](crate::tools::backup), while it runs too.
+    pub fn backup(&self, to: impl AsRef<std::path::Path>) -> Result<crate::tools::BackupReport, Error> {
+        use engram_server::admin::NotBackedUp;
+        let to = to.as_ref();
+        let named = to.to_str().ok_or_else(|| {
+            Error::new(ErrorCode::InvalidArgument, format!("the directory {} is not named in UTF-8", to.display()))
+        })?;
+        match self.inner.host.backup(named) {
+            Ok(m) => Ok(crate::tools::BackupReport::of_paged(m)),
+            Err(NotBackedUp::Authenticates) => Err(Error::new(
+                ErrorCode::NotOffered,
+                "this database authenticates its sessions, so a backup of it is a right: ask for it in a session \
+                 of who holds it, by `BACKUP STORE TO '<directory>'`",
+            )),
+            Err(NotBackedUp::NotPaged) => Err(Error::new(
+                ErrorCode::NotOffered,
+                "only a paged database is backed up so: a durable one is backed up by `tools::backup`, or \
+                 `engram_backup` in C, and one in memory has nothing to back up",
+            )),
+            Err(NotBackedUp::Refused(why)) => Err(why.into()),
+            Err(NotBackedUp::Running(other)) => Err(Error::new(
+                ErrorCode::Busy,
+                format!("a backup of this database to {other} is running: one at a time"),
+            )),
+            Err(NotBackedUp::NotBegun(why)) => Err(Error::new(ErrorCode::Io, why)),
+            Err(NotBackedUp::Failed(why)) => Err(crate::tools::not_backed_up(to, why)),
+        }
+    }
+
     /// Close the database, waiting up to [`DEFAULT_CLOSE_GRACE`] for the
     /// statements that are running.
     pub fn close(&self) -> Result<CloseReport, Error> {
@@ -747,7 +876,80 @@ impl Database {
     ///
     /// Sessions still open find their database closed. Calling it again
     /// answers what the first call did.
+    ///
+    /// Refused ([`ErrorCode::Busy`]) from inside an embedding function of
+    /// this database ([`crate::embed`]), which the close would wait for. A
+    /// call of such a function that has not returned is something that did
+    /// not stop: the close is incomplete until it has.
     pub fn close_within(&self, grace: Duration) -> Result<CloseReport, Error> {
+        if self.inner.called_from_its_embedder() {
+            return Err(crate::embed::called_back());
+        }
         close_inner(&self.inner, grace)
+    }
+
+    /// Whether the calling thread runs an embedding function of this
+    /// database. For the C ABI, which ends a handle by its close and must
+    /// refuse before it does.
+    #[doc(hidden)]
+    pub fn called_from_its_embedder(&self) -> bool {
+        self.inner.called_from_its_embedder()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use super::*;
+
+    /// How often a close that nobody waits for has looked.
+    pub(super) static ROUNDS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The function lets go of the last handle and returns only when the close
+    /// has given up waiting for it twice.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // A wall clock: the close is another thread's.
+    fn a_close_nobody_waits_for_goes_on_until_the_function_has_returned() {
+        let dir = std::env::temp_dir().join(format!("engram-lib-close-goes-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let last: Arc<Mutex<Option<Database>>> = Arc::default();
+        let own = {
+            let last = Arc::clone(&last);
+            move |texts: &[String]| {
+                let db = last.lock().expect("the handle").take();
+                drop(db);
+                let began = Instant::now();
+                while ROUNDS.load(Ordering::SeqCst) < 2 && began.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(vec![vec![1.0]; texts.len()])
+            }
+        };
+        let options = Options::durable(&dir).workers(2).embedder_fn("last", "s@1", own).expect("a name");
+        let db = Database::open(options).expect("a database opens");
+        let mut s = db.session().expect("a session");
+        *last.lock().expect("the handle") = Some(db);
+        // Ended by the close, which the function outlasts.
+        let _ = s.run("RETURN ai.text.embed('a', 'last')", ()).map(drop);
+        drop(s);
+
+        let began = Instant::now();
+        loop {
+            match Database::open(Options::durable(&dir).workers(2)) {
+                Ok(db) => {
+                    db.close().expect("closed");
+                    break;
+                }
+                Err(e) => assert!(
+                    began.elapsed() < Duration::from_secs(40),
+                    "a close that gave up once keeps the directory for the process's life: {e}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ROUNDS.load(Ordering::SeqCst) > 2, "the fixture: the function returned before the close gave up on it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

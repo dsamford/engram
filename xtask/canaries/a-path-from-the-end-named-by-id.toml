@@ -10,13 +10,13 @@ gate = "D3"
 what = "a path walked from the end its WHERE names is given out as it was walked"
 file = "crates/engram-graph/src/interp.rs"
 old = '''
-            let mut in_written_order = |mut r: Row| {
-                restore_reversed_bindings(&mut r, path);
-                sink(r)
-            };
+        let mut in_written_order = |mut r: Row| {
+            restore_reversed_bindings(&mut r, path);
+            sink(r)
+        };
 '''
 new = '''
-            let mut in_written_order = |r: Row| sink(r);
+        let mut in_written_order = |r: Row| sink(r);
 '''
 
 [[canary.must_fail]]

@@ -33,6 +33,7 @@ flowchart TD
 
 | Detail page | What it answers |
 |---|---|
+| [How queries avoid work](./query-path-less-work.md) | What Engram does by itself to read less, with a query for each |
 | [Rewrites](./query-path-rewrites.md) | What is changed before a path is chosen, and why the answer stays the same |
 | [Columnar execution](./query-path-columnar.md) | What each recogniser claims, and how the batch pipeline works |
 | [The general path](./query-path-general.md) | Streaming, the clause loop, paths bound in the middle, `EXISTS`, splitting across threads |

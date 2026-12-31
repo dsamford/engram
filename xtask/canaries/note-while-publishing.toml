@@ -1,0 +1,58 @@
+# A whole label's column gathered as a commit of its graph publishes: the
+# gather's note is filed beside that commit, which notes on it what it changed.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-gather-beside-a-publishing-commit-files-no-note"
+gate = "D3"
+what = "a gather begun as a commit publishes files no note, and its column is thrown away once the whole label is read"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                    None if round == SETTLE_SPINS => {
+"""
+new = """
+                    None if round > SETTLE_SPINS => {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "note_while_publishing_tests::a_gather_begun_as_a_commit_publishes_is_kept_in_step_with_it"
+expect = "a gather begun as a commit published was not kept"
+
+[[canary]]
+name = "d3-a-gather-its-commit-knew-nothing-of-stays-in-step"
+gate = "D3"
+what = "a commit that made its plan before a gather filed its note, and wrote the gather's column, leaves the gather in step without what it changed"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+            let carried = carried && fold;
+"""
+new = """
+            let carried = carried || fold;
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "note_while_publishing_tests::a_gather_whose_commit_had_made_its_plan_is_kept_only_where_it_wrote_nothing_of_it"
+expect = "a gather whose commit knew nothing of it was taken for one in step"
+
+[[canary]]
+name = "d3-a-gather-takes-every-later-step-for-a-later-commit"
+gate = "D3"
+what = "a gather begun beside a publishing commit takes every note after it for newer than what it read, so a commit stamped earlier that steps last sets a value back"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                        Some((stamp, self.commit_point()))
+"""
+new = """
+                        Some((stamp, 0))
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "note_while_publishing_tests::a_commit_stamped_below_what_the_gather_read_does_not_set_its_value_back"
+expect = "a column was set back to what an earlier commit wrote"

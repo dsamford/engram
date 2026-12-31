@@ -1,0 +1,322 @@
+# A point as a value: what is one, and that equal points are the same bits.
+
+[[canary]]
+name = "d3-a-point-keeps-the-zero-below-zero"
+gate = "D3"
+what = "a coordinate -0.0 is held as it came, so two points that are equal have two keys: two groups, two rows of a DISTINCT, two markers of a uniqueness constraint"
+file = "crates/engram-cypher/src/point.rs"
+old = '''
+            *to = from + 0.0;
+'''
+new = '''
+            *to = *from;
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "point::tests::equal_points_are_the_same_bits"
+expect = "two equal points have two keys"
+
+[[canary]]
+name = "d3-a-clients-point-may-be-nowhere"
+gate = "D3"
+what = "a coordinate that is NaN is taken, so a client can send a point that equals nothing, itself included, and has no distance"
+file = "crates/engram-cypher/src/point.rs"
+old = '''
+        if let Some(i) = coordinates.iter().position(|c| !c.is_finite()) {
+'''
+new = '''
+        if let Some(i) = coordinates.iter().position(|c| c.is_infinite()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_point_goes_out_and_comes_back_and_what_is_none_is_refused"
+fn = "what_makes_no_point_is_refused_by_its_name"
+expect = "a client's point was taken"
+
+[[canary]]
+name = "d3-a-longitude-stays-past-the-meridian"
+gate = "D3"
+what = "a longitude past 180 is held as it came, so one place is two points, and a box or a distance across the meridian misses it"
+file = "crates/engram-cypher/src/point.rs"
+old = '''
+            if !(-180.0..=180.0).contains(&x) {
+'''
+new = '''
+            if x > f64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "point::tests::a_longitude_is_brought_back_across_the_180th_meridian"
+expect = "a longitude of 181"
+
+[[canary]]
+name = "d3-points-of-two-systems-are-one"
+gate = "D3"
+what = "a point's key leaves out its system, so a place on the Earth and one on a plane with the same numbers are one group and break one uniqueness constraint"
+file = "crates/engram-cypher/src/point.rs"
+old = '''
+        out.extend_from_slice(&self.srid.id().to_be_bytes());
+'''
+new = '''
+        out.extend_from_slice(&(self.srid.dimensions() as u32).to_be_bytes());
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "point::tests::equal_points_are_the_same_bits"
+expect = "one key for two points"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_in_a_statement_is_a_value_like_another"
+fn = "equal_points_are_one_group_and_the_order_of_all_is_total"
+expect = "two equal points are two, or two others one"
+
+[[canary]]
+name = "d3-points-of-two-systems-have-a-distance"
+gate = "D3"
+what = "point.distance() measures between a place on the Earth and one on a plane, or one in space and one on a plane, as if their numbers were of one kind"
+file = "crates/engram-cypher/src/point.rs"
+old = '''
+        if self.srid != other.srid {
+'''
+new = '''
+        if self.srid != other.srid && self.srid == Srid::CartesianIn3d {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "point::tests::a_distance_is_the_straight_line_or_the_great_circle"
+expect = "points of two systems have a distance"
+
+[[canary]]
+name = "d3-a-distance-is-another-in-its-last-digit"
+gate = "D3"
+what = "a distance is the exact length, rounded, and not the root of the sum of the squares that Neo4j takes, so of one pair of points in six the last digit is another, and at a radius written to it a row is there or not"
+file = "crates/engram-cypher/src/point.rs"
+old = '''
+    ways.iter().map(|way| way * way).sum::<f64>().sqrt()
+'''
+new = '''
+    let most = ways.iter().fold(f64::MIN_POSITIVE, |most: f64, way| most.max(way.abs()));
+    most * ways.iter().map(|way| (way / most) * (way / most)).sum::<f64>().sqrt()
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "point::tests::a_distance_is_neo4js_to_the_last_digit"
+expect = "how far point("
+
+[[canary]]
+name = "d3-a-box-has-no-borders"
+gate = "D3"
+what = "a point on the lower border of a box is not in it"
+file = "crates/engram-cypher/src/point.rs"
+old = '''
+        let between = |c: f64, from: f64, to: f64| (from..=to).contains(&c);
+'''
+new = '''
+        let between = |c: f64, from: f64, to: f64| from < c && c < to;
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "point::tests::a_box_has_its_borders_and_crosses_the_180th_meridian"
+expect = "in the box from"
+
+[[canary]]
+name = "d3-a-box-does-not-cross-the-meridian"
+gate = "D3"
+what = "a box from 170 east to 170 west holds nothing, as if its western border had to be the lesser number"
+file = "crates/engram-cypher/src/point.rs"
+old = '''
+        let across = earth && low.x > high.x;
+'''
+new = '''
+        let across = earth && low.x > high.x + 360.0;
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "point::tests::a_box_has_its_borders_and_crosses_the_180th_meridian"
+expect = "in the box from"
+
+[[canary]]
+name = "d3-a-null-is-not-asked-for-first"
+gate = "D3"
+what = "point() refuses a map that lacks a coordinate and holds a null, so a statement over rows some of which have no place is refused where it would answer null"
+file = "crates/engram-cypher/src/point.rs"
+old = '''
+        if m.values().any(|v| matches!(v, Value::Null)) {
+'''
+new = '''
+        if m.len() > 1 && m.values().any(|v| matches!(v, Value::Null)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "point::tests::a_map_makes_the_point_of_its_system"
+expect = "a map with a null in it is no null"
+
+[[canary]]
+name = "d3-a-mark-of-a-newer-version-is-passed-over"
+gate = "D3"
+what = "a list with a mark behind it that this version does not know is answered as a list, so what a newer version stored is another value here, and is written back as one"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        Some((mark, _)) => Err(NoValue::Newer(*mark)),
+'''
+new = '''
+        Some((mark, _)) if *mark == 0xFF => Err(NoValue::Newer(*mark)),
+        Some(_) => Ok(Value::List(items.into())),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stored_point_tests::a_mark_that_makes_no_point_is_an_error_that_names_it"
+expect = "read as a value"
+
+[[canary]]
+name = "d3-a-damaged-point-is-a-point"
+gate = "D3"
+what = "numbers no point is made of, a longitude past 180 or a zero below zero, are read as the point nearest to them, so two stored values that differ are one, and one of them has no marker of its own"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    (mark == point_mark(&point) && held.eq(coordinates.iter().map(|c| c.to_bits()))).then_some(point)
+'''
+new = '''
+    (mark == point_mark(&point) && held.count() == coordinates.len()).then_some(point)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stored_point_tests::a_mark_that_makes_no_point_is_an_error_that_names_it"
+expect = "read as a value"
+
+[[canary]]
+name = "d3-a-point-is-stored-without-its-mark"
+gate = "D3"
+what = "a point is stored as the list of its numbers and no more, so what is read back is a list"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    payload.push(point_mark(p));
+    payload.extend_from_slice(&p.srid().id().to_le_bytes());
+'''
+new = '''
+    let _ = (point_mark(p), p.srid());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_is_stored_and_read_back_by_every_road"
+fn = "what_was_written_is_what_is_read_in_memory_and_after_a_restart"
+expect = "in memory"
+
+[[canary]]
+name = "d3-an-envelope-is-opened-however-deep"
+gate = "D3"
+what = "stored bytes that nest a list within a list are read deeper than one is ever written, and with no bound at all to the end of the stack and of the process"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+    decode_within(tagged, ENVELOPES_DEEP)
+'''
+new = '''
+    decode_within(tagged, ENVELOPES_DEEP + 100)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "stored_point_tests::an_envelope_nested_without_end_is_no_value"
+expect = "a list deeper than one may be written is read"
+
+[[canary]]
+name = "d3-the-change-feed-drops-what-it-cannot-read"
+gate = "D3"
+what = "a change of a node that holds a value this version cannot read is left out of the change feed without a word, so whoever follows it lacks the change"
+file = "crates/engram-graph/src/cdc.rs"
+old = '''
+            unreadable.insert(name.to_string(), tagged.to_vec());
+            Ok(())
+'''
+new = '''
+            unreadable.insert(name.to_string(), tagged.to_vec());
+            Err(GraphError::Corrupt(name.to_string()))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "cdc::unreadable_tests::a_change_with_a_value_a_newer_version_wrote_is_given_and_names_it"
+expect = "is lost"
+
+[[canary]]
+name = "d3-a-value-that-cannot-be-read-is-no-conflict"
+gate = "D3"
+what = "a commit that asked for a value is let through beside a changed row whose value this version cannot read, as if it were known to be another"
+file = "crates/engram-graph/src/precision.rs"
+old = '''
+        Err(_) => Held::Unreadable,
+'''
+new = '''
+        Err(_) if false => Held::Unreadable,
+        Err(_) => Held::Hidden,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "precision::tests::a_value_that_cannot_be_read_is_taken_for_the_one_asked"
+expect = "a value that cannot be read"
+
+[[canary]]
+name = "d3-a-point-has-no-marker"
+gate = "D3"
+what = "a uniqueness constraint over a point is held by a walk of the population alone, as over a vector, so two sessions that write one point at once both commit"
+file = "crates/engram-graph/src/constraint_key.rs"
+old = '''
+            out.push(0x0F);
+            p.key_into(out);
+'''
+new = '''
+            let _ = p;
+            return None;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_is_stored_and_read_back_by_every_road"
+fn = "two_sessions_that_write_one_point_leave_one_of_it"
+expect = "a point is there twice under a uniqueness constraint"
+
+[[canary]]
+name = "d3-an-index-answers-for-the-points-it-left-out"
+gate = "D3"
+what = "a range index is asked for a point and answers that there is none, one that is declared and one a statement makes for itself"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            Value::Bool(_) | Value::Duration { .. } | Value::Point(_) | Value::List(_) => {
+'''
+new = '''
+            Value::Point(_) => Vec::new(),
+            Value::Bool(_) | Value::Duration { .. } | Value::List(_) => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_is_stored_and_read_back_by_every_road"
+fn = "an_index_over_points_loses_none_of_them"
+expect = "built: not the places at that point"

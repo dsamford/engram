@@ -194,7 +194,26 @@ fn sidecar(keys: &AtRest, entries: &[i64]) -> Vec<u8> {
     Store::write_index_sidecar(dir.path(), REALM, NS, SIDECAR_TOKEN, &index, &SIDECAR_PARTS, Some(keys), &bulk)
         .expect("write a sidecar");
     let file = std::fs::read(dir.path().join(decoders::sidecar_name(REALM, NS, SIDECAR_TOKEN))).expect("read it");
-    file.strip_prefix(b"ENGRIDWQ".as_slice()).expect("a sealed sidecar").to_vec()
+    file.strip_prefix(b"ENGRIDYQ".as_slice()).expect("a sealed sidecar").to_vec()
+}
+
+/// `sidecar`, one [`sidecar`] wrote of integers, with its index as the file of
+/// an earlier `version` holds it, sealed under the same keys, name, set and
+/// parts: what a store an earlier build wrote has. That file says nothing of a
+/// zone table, for which today's has a byte 0 here.
+fn sidecar_of_version(keys: &AtRest, sidecar: &[u8], version: u8) -> Vec<u8> {
+    let head = 8 + 4 + 16 * SIDECAR_PARTS.len();
+    let set = u64::from_le_bytes(sidecar[..8].try_into().expect("the set"));
+    let bound = decoders::sealed_sidecar_binding(&decoders::sidecar_name(REALM, NS, SIDECAR_TOKEN), set, &SIDECAR_PARTS);
+    let image = keys.open_sidecar(REALM, NS, &bound, &sidecar[head..]).expect("it opens").expect("its keys stand");
+    assert_eq!((&image[..8], image[24]), (&b"ENGRIDX5"[..], 0));
+    let mut earlier = [&b"ENGRIDX"[..], &[version], &image[8..24], &image[25..image.len() - 32]].concat();
+    let hash = blake3::hash(&earlier);
+    earlier.extend_from_slice(hash.as_bytes());
+    let index = RangeIndex::from_bytes(&earlier, IndexDef::new(1, PropertyId(2))).expect("an earlier version's index is read");
+    assert_eq!(index.len(), RangeIndex::from_bytes(&image, IndexDef::new(1, PropertyId(2))).expect("today's").len());
+    let sealed = keys.seal_sidecar(REALM, NS, &bound, &earlier).expect("it is sealed");
+    [&sidecar[..head], &sealed].concat()
 }
 
 /// `bytes` behind a first byte of `mode`.
@@ -224,6 +243,16 @@ fn seeds() -> Vec<Seed> {
         seed("sealed_sidecar_open", "a-range-index", sidecar(&keys, &[1, 2, 3])),
         seed("sealed_sidecar_open", "an-empty-range-index", sidecar(&keys, &[])),
     ];
+    let written = |name: &str| out.iter().find(|s| s.name == name).expect("a sidecar's seed").bytes.clone();
+    let (some, none) = (written("a-range-index"), written("an-empty-range-index"));
+    for (name, of, version) in [
+        ("a-range-index-v3", &some, b'3'),
+        ("an-empty-range-index-v3", &none, b'3'),
+        ("a-range-index-v4", &some, b'4'),
+        ("an-empty-range-index-v4", &none, b'4'),
+    ] {
+        out.push(seed("sealed_sidecar_open", name, sidecar_of_version(&keys, of, version)));
+    }
     for (name, record) in records() {
         out.push(seed("record_decode", name, moded(0b0101_0101, &record.encode())));
     }

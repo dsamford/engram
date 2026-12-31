@@ -1,0 +1,215 @@
+# A result of `mutate` that was asked to stay, under a gate of GraphLayer's.
+
+[[canary]]
+name = "d3-a-kept-result-is-named-across-an-encrypt"
+gate = "D3"
+what = "a kept result is given its name without asking whether a property it was computed from was encrypted while it ran, so its file outlives the ENCRYPT that was to take it"
+file = "crates/engram-graph/src/algo/kept.rs"
+old = '''
+        if goes || cache.files.closed || cache.forgotten_since(&header.from, statement_gen()) {
+'''
+new = '''
+        if goes || cache.files.closed || (cache.forgotten_since(&header.from, statement_gen()) && false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_kept_result_goes_with_what_it_was_computed_from"
+fn = "an_encrypt_at_any_step_leaves_no_file"
+expect = "the file outlived what it was computed from"
+
+[[canary]]
+name = "d3-a-dropped-graph-keeps-a-result"
+gate = "D3"
+what = "a graph that was dropped, and that a session still holds, writes a result of its data beside the segments after the drop has cleared them"
+file = "crates/engram-graph/src/algo/kept.rs"
+old = '''
+        self.closed = true;
+'''
+new = '''
+        self.closed = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_kept_result_goes_with_what_it_was_computed_from"
+fn = "a_dropped_namespace_and_a_shredded_realm_leave_no_file"
+expect = "a dropped graph keeps a result"
+
+[[canary]]
+name = "d3-the-sweep-takes-every-kept-result"
+gate = "D3"
+what = "a start takes every kept result for the sidecar of an index that is gone, and deletes it"
+file = "crates/engram-graph/src/retrieval_sidecar.rs"
+old = '''
+            && !(name.starts_with(&results) && name.ends_with(".egrx"));
+'''
+new = '''
+            && !(name.starts_with(&results) && name.ends_with(".egrx") && false);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_result_that_was_kept_is_there_after_a_restart"
+fn = "every_kind_of_result_comes_back_as_it_was"
+expect = "a start's sweep took a result that was kept"
+
+[[canary]]
+name = "d3-a-start-does-not-ask-what-is-encrypted-now"
+gate = "D3"
+what = "a kept result found at a start is served though what it was computed from has been encrypted since it was written"
+file = "crates/engram-graph/src/algo/kept.rs"
+old = '''
+                    if self.may_hold_what_is_encrypted(&header.from) {
+'''
+new = '''
+                    if self.may_hold_what_is_encrypted(&header.from) && false {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_kept_result_goes_with_what_it_was_computed_from"
+fn = "a_start_asks_what_is_encrypted_now"
+expect = "a start left a result of what is encrypted"
+
+[[canary]]
+name = "d3-an-opening-deletes-a-result-it-could-not-read"
+gate = "D3"
+what = "a kept result whose file can't be read once, as a graph with an encrypted property opens, is deleted for good though nothing was newly encrypted"
+file = "crates/engram-graph/src/algo/kept.rs"
+old = '''
+        if all_known || cache.files.opening {
+'''
+new = '''
+        if all_known || (cache.files.opening && false) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_kept_result_goes_with_what_it_was_computed_from"
+fn = "a_file_an_opening_could_not_read_is_there_for_the_next"
+expect = "an opening deleted a file it could not read"
+
+[[canary]]
+name = "d3-a-result-on-disk-alone-is-anybodys-to-replace"
+gate = "D3"
+what = "what a result that lies on disk alone was computed from is not asked, so a session that may not read it replaces it for everybody"
+file = "crates/engram-graph/src/algo/cache.rs"
+old = '''
+            None => self.files.get(key).map(|f| &f.header.from),
+'''
+new = '''
+            None => self.files.get(key).map(|f| &f.header.from).filter(|_| false),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_kept_result_goes_with_what_it_was_computed_from"
+fn = "a_session_that_is_not_served_it_hears_of_it_nowhere_and_changes_nothing"
+expect = "after `CALL engram.algo.result.list()"
+
+[[canary]]
+name = "d3-a-result-is-kept-from-rows-that-could-be-decrypted"
+gate = "D3"
+what = "a result computed from rows of a statement that could open an encrypted property is written to a file that outlives the property's own key"
+file = "crates/engram-graph/src/algo/kept.rs"
+old = '''
+        if !self.may_hold_what_is_encrypted(from) {
+'''
+new = '''
+        if !self.may_hold_what_is_encrypted(from) || true {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_kept_result_goes_with_what_it_was_computed_from"
+fn = "rows_that_could_be_decrypted_are_not_kept"
+expect = "a result of rows that could be decrypted was kept"
+
+[[canary]]
+name = "d3-an-overwritten-result-comes-back-with-a-restart"
+gate = "D3"
+what = "a `mutate` that was not asked to stay leaves the file of the result it replaces, and the restart serves what was overwritten"
+file = "crates/engram-graph/src/algo/proc.rs"
+old = '''
+                        self.let_go_of_kept(&mut cache, &key)?;
+                        cache.publish('''
+new = '''
+                        cache.publish('''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_result_that_was_kept_is_there_after_a_restart"
+fn = "what_takes_a_results_place_takes_its_file"
+expect = "came back with the restart"
+
+[[canary]]
+name = "d3-one-identity-keeps-any-number-of-results"
+gate = "D3"
+what = "what one identity keeps of a graph is not bounded, so one session takes the room of every other's"
+file = "crates/engram-graph/src/algo/kept.rs"
+old = '''
+        if own < KEPT_FOR_ONE {
+'''
+new = '''
+        if own < KEPT_FOR_ONE || true {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_result_that_was_kept_is_there_after_a_restart"
+fn = "what_is_kept_is_bounded_for_each_identity_and_for_the_graph"
+expect = "one identity kept a sixty-fifth result"
+
+[[canary]]
+name = "d3-the-reclaim-takes-a-result-no-file-gives-again"
+gate = "D3"
+what = "the memory reclaim lets go of an algorithm's result that has no file, which only running the algorithm again gives back"
+file = "crates/engram-graph/src/algo/cache.rs"
+old = '''
+            .filter(|(k, c)| self.files.holds(k) && std::sync::Arc::strong_count(&c.result) == 1)
+'''
+new = '''
+            .filter(|(k, c)| (self.files.holds(k) || true) && std::sync::Arc::strong_count(&c.result) == 1)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_result_that_was_kept_is_there_after_a_restart"
+fn = "the_reclaim_takes_a_kept_result_and_leaves_one_that_would_be_lost"
+expect = "the reclaim took a result only its algorithm gives again"
+
+[[canary]]
+name = "d3-a-graph-that-goes-keeps-a-result"
+gate = "D3"
+what = "a graph whose drop has begun, and whose caches have not been dropped yet, gives a result's file its name"
+file = "crates/engram-graph/src/algo/kept.rs"
+old = '''
+        let goes = !self.may_keep_build_over(std::iter::empty());
+'''
+new = '''
+        let goes = !self.may_keep_build_over(std::iter::empty()) && false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_kept_result_goes_with_what_it_was_computed_from"
+fn = "a_graph_that_goes_keeps_nothing"
+expect = "a graph that goes keeps a result"
+
+[[canary]]
+name = "d3-a-refused-mutate-deletes-the-file-under-its-key"
+gate = "D3"
+what = "a `mutate` refused for its size has already deleted the file of the result it was to replace, and the restart loses a result that was asked to stay"
+file = "crates/engram-graph/src/algo/proc.rs"
+old = '''
+                        super::cache::ResultCache::takes(&result, self.algo_cache_bytes())?;
+'''
+new = '''
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_result_that_was_kept_is_there_after_a_restart"
+fn = "a_mutate_that_is_refused_leaves_the_file"
+expect = "a refused `mutate` deleted the file"

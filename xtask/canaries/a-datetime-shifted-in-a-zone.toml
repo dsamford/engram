@@ -1,0 +1,58 @@
+# A duration added to a datetime in a named zone,
+# or a truncation, leaves it at the zone's own offset, on its wall clock for a date unit and on the instant for a time unit.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-date-unit-keeps-the-old-offset"
+gate = "D3"
+what = "months or days added to a datetime in a named zone are added to its instant, and move its wall clock across a change"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+        (instant, offset) = match zone_at_wall(&zone, wall, Some(offset)) {
+'''
+new = '''
+        (instant, offset) = match None {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_datetime_in_a_zone_is_shifted_on_its_wall_clock"
+fn = "a_date_unit_keeps_the_wall_clock"
+expect = "is 2026-07-15T13:00:00+02:00[Europe/Paris]"
+
+[[canary]]
+name = "d3-a-time-unit-keeps-the-old-offset"
+gate = "D3"
+what = "hours added to a datetime in a named zone keep the offset it had before a change of clocks"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+        offset_seconds: zone_offset_at_instant(&zone, epoch_seconds).unwrap_or(offset),
+'''
+new = '''
+        offset_seconds: offset,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_datetime_in_a_zone_is_shifted_on_its_wall_clock"
+fn = "a_time_unit_keeps_the_time_that_passed"
+expect = "not 2026-03-29T13:00:00+02:00[Europe/Paris]"
+
+[[canary]]
+name = "d3-a-truncated-datetime-keeps-the-old-offset"
+gate = "D3"
+what = "a datetime truncated to a day across a change of clocks keeps the offset of the day it had"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+                    .and_then(|z| zone_at_wall(z, local, Some(p.offset)))
+'''
+new = '''
+                    .and_then(|_| None)
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_datetime_in_a_zone_is_shifted_on_its_wall_clock"
+fn = "a_datetime_is_truncated_on_its_wall_clock"
+expect = "is 2026-01-01T00:00:00+02:00[Europe/Paris]"

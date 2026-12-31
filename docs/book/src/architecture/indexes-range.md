@@ -1,7 +1,8 @@
 # Range and composite indexes
 
-A range index keeps the values of one property, sorted, with the node that holds each. It answers equality,
-`IN`, ranges, prefixes and ordering. A composite index does the same for several string properties together.
+A range index keeps the values of one property, sorted, with the node that holds each. It answers equality and `IN` for
+every kind of value but vectors, ranges for numbers, strings, dates and times, and prefixes for strings. It also gives the
+first page of an `ORDER BY`. A composite index answers equality on its first two properties or more.
 This page explains how they are built, updated and folded. It is a detail page of [Indexes](./indexes.md).
 [Seeks](./indexes-seeks.md) says when a query uses one.
 
@@ -127,9 +128,9 @@ into one key per node. That needs no read of the store.
 MATCH (p:Person {last: 'Berg', first: 'Kari'}) RETURN p;
 ```
 
-- **Strings only.** A node with a missing or non-string value in one of the properties is left out, and a
-  lookup with a non-string value uses the single indexes instead.
-- **Exact lookups only.** It answers `=` on every one of its properties.
+- **Every node that has the first property is in it**, whatever kind its values are, also one that lacks the others.
+  `--composites-of-strings-alone` keeps only nodes whose values are all strings, and then every property must be given.
+- **It answers `=` on its first two properties or more**, and the first page of an `ORDER BY` over the next.
 - **The widest one wins.** When several declared composites fit a lookup, the one with the most properties is
   used, and ties are broken the same way every time. If that one cannot be built, the next narrower one is
   used, and the remaining properties are checked on each candidate.

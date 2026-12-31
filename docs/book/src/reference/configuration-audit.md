@@ -45,7 +45,7 @@ flowchart LR
 | `beacons` | path | see [Where the files go](#where-the-files-go) | | the beacon file. Put it on a different filesystem from `dir`, best on storage that can only be appended to. On the chain's filesystem it is a **weakened default**, refused under `"production"` |
 | `beacon_every` | records | `100` | `0` is taken as `1` | how many records may become durable before a beacon is published. The trail's pass that reaches this many publishes one, however many records it holds |
 | `beacon_interval_secs` | seconds | `60` | 1 to 3600 | how long a chain that has advanced may go without a beacon. After a kill, a crash or a power loss, this much of the chain's end can be cut unseen. Above `300` is a **weakened default**, refused under `"production"` |
-| `retention_days` | days | `365` | | how long records are kept [at least](./configuration-audit-records.md#retention-is-a-minimum). `0` is a **weakened default**, refused under `"production"`: the next rotation drops every record no class's own retention keeps, and can drop one before an export has sent it |
+| `retention_days` | days | `365` | | how long records are kept [at least](./configuration-audit-records.md#retention-is-a-minimum). `0` is a **weakened default**, refused under `"production"`: the next rotation drops every record that no class's own retention keeps and every export has been sent |
 | `retention` | table | `{}` | days per class: `session`, `auth`, `ddl`, `denial`, `key`, `config`, `privileged`, `data_access` | a class's own retention, in place of `retention_days`. `0` for a class is a **weakened default**, refused under `"production"` |
 | `rotation_interval_secs` | seconds | `3600` | 1 to 86400 | how often the trail drops records past their retention. A rotation due while records wait is put off by at most one interval, then made anyway and counted in `engram_audit_rotations_forced_total` |
 | `full_policy` | string | `"fail_closed"` | `"fail_closed"`, `"fail_open"` | what happens when the trail cannot take a record in time: refuse what cannot be recorded, or serve it and count it. `"fail_open"` is a **weakened default**, refused under `"production"` |
@@ -53,6 +53,7 @@ flowchart LR
 | `subjects_per_tenant` | identities | `10000` | 1 to 1,000,000 | how many identities each tenant's realm holds in the subject table. See [Sizing the subject table](#sizing-the-subject-table) |
 | `export_subjects` | string | `"resolved"` | `"resolved"`, `"pseudonymous"` | whether exports name subjects, or carry only their pseudonyms |
 | `export_outage_secs` | seconds | `300` | 1 to 86400 | how long an export target may fail to deliver before the trail [records the outage](#an-outage-is-on-the-chain) |
+| `export_unsent_max_mb` | MiB | 1/64 of the memory the process may use, from 64 to 1024 | 1 to 1,048,576 | how much of the chain may [wait for an export](#what-waits-for-an-export) past its retention |
 
 A value outside its range refuses the boot, naming the key.
 
@@ -133,41 +134,42 @@ carries, when that is not the address's host.
 Export is downstream of the chain and never authoritative. A collector's outage
 never blocks a record or a reply.
 
-- **JSON Lines** resume from a durable cursor after a restart.
+- **Each target has a saved position**, its cursor, and goes on from it after a restart
+  or an outage. A JSON Lines file is forced to disk before its position is saved.
 - **A cursor belongs to a target's place** among the `[[audit.export]]` tables. Add a
   new target after the others: put first, it takes over the first one's cursor. A
   target at a new place is sent every record the chain still holds.
-- **Syslog** keeps a bounded backlog of 100,000 lines, sent again when the
-  collector reconnects. Syslog over TCP has no acknowledgement, so a connection
-  counts as delivering once it has stayed up for two seconds, and lines sent on
-  one closed sooner are sent again. A collector can therefore receive a line
-  twice, and tell by its `seq`.
-- **Syslog can lose lines**: see [the next section](#a-syslog-collector-can-miss-records).
+- **Syslog has no acknowledgement**, so nothing proves that the collector received a
+  line. A line counts as handed over once its connection has stayed up for two
+  seconds after it. After a lost connection or a restart, every later line is sent
+  again. A collector can therefore receive a line twice, and tell by its `seq`.
 - A connect, a TLS handshake or a write that waits ten seconds fails. A collector
   that takes the connection and never reads looks like one that delivers, until
   the connection's buffers fill and a write waits ten seconds.
 
-### A syslog collector can miss records
+### What waits for an export
 
-This is a known fault, and a fix is in work. At any retention, records can fail to
-reach a syslog collector that
+**A record is kept until every target has been sent it**, even past its retention. A
+target that was away goes on from its own saved position, after an outage and after a
+restart.
 
-- is away while the server restarts: lines still waiting then are not sent after it;
-- takes lines more slowly than the trail writes them: past 100,000 waiting lines some
-  are dropped, and counted in `engram_audit_export_dropped_total`.
+What waits past its retention has a bound: `export_unsent_max_mb`, and never more than
+a quarter of the free space on the chain's volume. Records within their retention do not
+count toward it.
 
-They are not sent again. The server's own chain still holds them for as long as their
-[retention](./configuration-audit-records.md#retention-is-a-minimum), and the collector
-can tell by a jump in `seq`.
+| at | what happens |
+|---|---|
+| three quarters of the bound | the server's log says so, then once an hour |
+| the bound | the next rotation drops the oldest. The log says which target missed them, and an `export_lost` record on the chain names them |
+| the bound, under a [legal hold](../using/administration-legal-holds.md) | nothing the hold keeps is dropped. The chain grows until the target takes the records or the hold is released |
 
-**Until then, export to a file**, alone or beside syslog, and let your log shipper read
-it. A file target resumes from its own saved position after an outage or a restart. It
-misses a record only if it is out for longer than that record is kept, or if the machine
-loses power, which can take the last lines written.
+An `export_lost` record carries `export_target`, the first lost `seq` in `from`, and the
+first one kept in `below`. Watch `engram_audit_export_lost_total`, and compare
+`engram_audit_export_unsent_bytes` with `engram_audit_export_unsent_max_bytes`.
 
-**To get missed records back**, add a `jsonl` target *after* the others, at a place in the
-list that has never been used, and restart. It is sent every record the chain still
-holds.
+**How much is enough?** An ordinary record takes about 150 bytes in the file, and
+somewhat more in memory. At one record a second that is about 12 MiB a day, so 64 MiB
+holds about five days, and 1 GiB about eighty.
 
 ### An outage is on the chain
 
@@ -180,8 +182,7 @@ once, as an `export_outage` record filed under the system realm:
 | `out_ms` | how long it has been out |
 | `recovered` | `false` at the outage, `true` in a second record when the target delivers again |
 
-A JSON Lines target receives both once it is back. A syslog collector receives
-the first only if it is still in the backlog, and the chain holds it either way.
+A target receives both once it is back.
 Outages are counted in `engram_audit_export_outages_total`, and
 `engram_audit_exports_out` is the number of targets out now. Syslog sends an
 outage's start, a record reporting a loss, and every refusal at warning severity.

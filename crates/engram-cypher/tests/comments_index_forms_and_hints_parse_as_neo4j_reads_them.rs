@@ -162,9 +162,28 @@ fn a_text_index_is_declared_as_the_trigram_index_it_is() {
 }
 
 #[test]
-fn a_point_or_lookup_index_or_a_relationship_text_index_is_read_whole_to_be_refused_by_name() {
+fn a_point_index_over_nodes_is_declared_with_a_name_or_without_and_its_options() {
+    for (src, want_name, once, options) in [
+        ("CREATE POINT INDEX place_at IF NOT EXISTS FOR (p:Place) ON (p.location)", Some("place_at"), true, false),
+        ("CREATE POINT INDEX FOR (p:Place) ON (p.location) OPTIONS {indexConfig: {`spatial.wgs-84.min`: [-180, -90]}}", None, false, true),
+    ] {
+        match schema(src) {
+            SchemaCmd::CreatePointIndex { name, if_not_exists, label, prop, options: given } => {
+                assert_eq!((name.as_deref(), if_not_exists, given.is_some()), (want_name, once, options), "{src}");
+                assert_eq!((label.as_str(), prop.as_str()), ("Place", "location"), "{src}");
+            }
+            other => panic!("`{src}`: {other:?}"),
+        }
+    }
+    for src in ["CREATE POINT INDEX FOR (p:Place) ON (p.x, p.y)", "CREATE POINT INDEX FOR (p:Place:Town) ON (p.at)", "CREATE POINT INDEX FOR (p:Place)"] {
+        assert!(parse_any(src).is_err(), "`{src}`");
+    }
+}
+
+#[test]
+fn a_relationship_point_index_a_lookup_or_a_relationship_text_index_is_read_whole_to_be_refused_by_name() {
     for (src, want_kind, want_rels) in [
-        ("CREATE POINT INDEX place_at IF NOT EXISTS FOR (p:Place) ON (p.location)", "POINT", false),
+        ("CREATE POINT INDEX lies_at IF NOT EXISTS FOR ()-[r:LIES]-() ON (r.at)", "POINT", true),
         ("CREATE LOOKUP INDEX node_label_lookup IF NOT EXISTS FOR (n) ON EACH labels(n)", "LOOKUP", false),
         ("CREATE LOOKUP INDEX rel_type_lookup FOR ()-[r]-() ON EACH type(r)", "LOOKUP", true),
         ("CREATE TEXT INDEX said FOR ()-[r:SAID]-() ON (r.text)", "TEXT", true),

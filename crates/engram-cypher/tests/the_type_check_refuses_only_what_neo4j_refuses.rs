@@ -29,15 +29,8 @@ fn verdicts() -> Vec<Verdict<'static>> {
         .collect()
 }
 
-/// The forms Neo4j compiles that engram's parser refuses, as ledger L-2368 records them: trim()'s `LEADING`,
-/// `TRAILING` or `BOTH ... FROM` grammar, an underscore in a number (`1_000`, `0x_1F`), and the one Integer whose
-/// magnitude has no positive i64 (`-9223372036854775808`).
-fn a_known_parse_gap(statement: &str) -> bool {
-    ["trim(LEADING ", "trim(TRAILING ", "trim(BOTH ", "1_000", "0x_1F", "-9223372036854775808"].iter().any(|f| statement.contains(f))
-}
-
-/// Every statement Neo4j compiles, engram parses, but for the forms L-2368 records: each parse refusal of one is
-/// listed, by its first words, so a gap is read, not hidden, and one of another form fails.
+/// Every statement Neo4j compiles, engram parses: each parse refusal of one is listed, by its first words, so a gap is
+/// read, not hidden.
 #[test]
 fn which_statements_neo4j_compiles_engram_parses() {
     let all = verdicts();
@@ -66,8 +59,7 @@ fn which_statements_neo4j_compiles_engram_parses() {
     for l in refused_neo4j_compiles.iter().take(60) {
         eprintln!("  PARSE GAP  {}", &l[..l.len().min(220)]);
     }
-    let unknown: Vec<&String> = refused_neo4j_compiles.iter().filter(|l| !a_known_parse_gap(l)).collect();
-    assert!(unknown.is_empty(), "a parse gap L-2368 does not record: {unknown:#?}");
+    assert!(refused_neo4j_compiles.is_empty(), "parse gaps: {refused_neo4j_compiles:#?}");
 }
 
 /// A binding's kind, as the fixture names it, as the engram value a driver's would decode to; `None` for a kind

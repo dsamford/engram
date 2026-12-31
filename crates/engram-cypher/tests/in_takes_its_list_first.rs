@@ -30,7 +30,7 @@ const NULL: Result<Value, EvalError> = Ok(Value::Null);
 const DIV: Result<Value, EvalError> = Err(EvalError::DivisionByZero);
 
 fn refused_by_size(r: &Result<Value, EvalError>) -> bool {
-    matches!(r, Err(EvalError::Function { name, .. }) if name == "size")
+    matches!(r, Err(EvalError::Type { what, .. }) if what.starts_with("size()"))
 }
 
 /// A NULL OR AN EMPTY LIST DECIDES ALONE: the left side, which would raise,

@@ -174,7 +174,7 @@ not a crash.
 | any call with an `error_out` | `engram_error_free` | any number of threads at once |
 
 "One call at a time" means any thread may use the handle, but a second call that arrives while the first is
-running is refused at once with `ENGRAM_ERR_BUSY`. It never waits.
+running is refused at once with `ENGRAM_ERR_BUSY`. It never waits. The one exception is `engram_session_stop`.
 
 `engram_library_live_handles` counts what you have not freed.
 
@@ -209,7 +209,10 @@ A pointer the library hands you points into its own memory:
   then only be freed.
 - Two things end the process: the option `on_fatal = abort`, and running out of memory inside the engine. An
   allocation of a size that you supply, such as a chunk, is refused with `ENGRAM_ERR_INVALID_ARGUMENT` instead.
-- Your threads need no particular stack size, because statements run on the database's own.
+- **Give your thread at least 512 KiB of stack.** Statements run on the database's own threads. Yours carries the bytes in and
+  out, and what it makes of them on the way takes stack: most of all a parameter nested as deep as one may be, 62 lists or maps
+  in one another. Measured: at most 384 KiB, on x86-64 Linux, in an unoptimised build. A stack that runs out ends the process,
+  and the library cannot catch it. musl gives a thread 128 KiB where nobody says otherwise.
 
 ## Common tasks
 
@@ -249,6 +252,33 @@ If a statement in it fails, the transaction is already rolled back. The session 
 with `ENGRAM_ERR_TRANSACTION_STATE` until you call `engram_session_rollback`. If the commit fails and
 `engram_error_retryable` says 1, run the whole transaction again. `transactions.c` shows both.
 
+### Limit or stop a statement
+
+```c
+engram_session_set_timeout(session, 10000, &error);   /* ten seconds for each call from here on. 0 takes it away */
+
+/* On another thread. `done` is a flag of yours, set when the call is back. */
+int32_t stopped = 0;
+while (!done && !stopped) engram_session_stop(session, &stopped, &error);
+```
+
+A stopped statement answers `ENGRAM_ERR_STATEMENT_STOPPED` (2014), and one past its time `ENGRAM_ERR_STATEMENT_TIMED_OUT`
+(2012). The session goes on. The [Rust page](./rust-api.md#limit-or-stop-a-statement) has the rules.
+
+### Turn text into vectors
+
+Name what `ai.text.embed` asks before you open the database:
+
+| what | how |
+|---|---|
+| a function of yours | `engram_options_set_embedder`. [`embedder.c`](https://github.com/dsamford/engram/blob/main/crates/engram-capi/examples/c/embedder.c) is a whole program |
+| an embedding service | the option `embed_provider`, or `engram_options_add_embed_provider` to give the key from memory |
+| the [built-in embedder](../using/operations-built-in-embedder.md) | the option `embed_builtin` |
+
+Your function writes one vector of `dimension` floats for each text and returns `ENGRAM_OK`, or `ENGRAM_EMBED_UNAVAILABLE` or
+`ENGRAM_EMBED_REFUSED` with a reason. The memory it is given is the library's, until it returns. Free what `user` points at only
+after a close that answered `ENGRAM_OK` or `ENGRAM_ERR_POISONED`.
+
 ### Close
 
 `engram_database_close` waits up to `grace_ms` for running statements. Check what it returns:
@@ -278,8 +308,7 @@ removes it returns, the old one will not run again. If a new one cannot be insta
 | missing | note |
 |---|---|
 | language bindings | a Python `ctypes` test drives the library, so a binding can be written |
-| callbacks other than the log | an authenticator or key custodian cannot be supplied from C |
-| update counters | what a statement changed is in the Rust library's `Summary::counters` only |
+| callbacks other than the log and an embedder | an authenticator or key custodian cannot be supplied from C |
 | anything the Rust library lacks | see [What is not there yet](./overview.md#what-is-not-there-yet) |
 
 ## `unsafe` in the source

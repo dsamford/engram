@@ -1280,6 +1280,14 @@ impl<T> Slot<T> {
         self.publish_snapshot(Arc::new(Snapshot { at, value }))
     }
 
+    /// [`Slot::publish`], where `prefers(new, published)` ranks the two:
+    /// `Greater`, and the new one wins at an equal stamp too; `Less`, and it
+    /// loses at any. So what a reader carried from an index since replaced by a
+    /// better one is not published over that, however new it is.
+    pub(crate) fn publish_preferring(&self, at: u64, value: Arc<T>, prefers: &dyn Fn(&T, &T) -> std::cmp::Ordering) -> bool {
+        self.publish_snapshot_ranked(Arc::new(Snapshot { at, value }), true, prefers)
+    }
+
     /// [`Slot::publish`] of a snapshot the caller keeps a handle to — so the
     /// worker that built it can SERVE it whether or not the publish won. A
     /// publish loses to an equal stamp too (a fenced publish can land exactly
@@ -1305,7 +1313,7 @@ impl<T> Slot<T> {
 
     /// [`Slot::publish_snapshot`], into an empty slot only when `into_empty`.
     fn publish_snapshot_into(&self, snap: Arc<Snapshot<T>>, into_empty: bool) -> bool {
-        self.publish_snapshot_ranked(snap, into_empty, &|_, _| false)
+        self.publish_snapshot_ranked(snap, into_empty, &|_, _| std::cmp::Ordering::Equal)
     }
 
     /// [`Slot::publish_snapshot`], where a snapshot at the SAME stamp as the
@@ -1315,7 +1323,7 @@ impl<T> Slot<T> {
     /// the cut's stamp by a writer in flight is not thrown away. Every other
     /// rule is `publish_snapshot`'s.
     pub(crate) fn publish_snapshot_outranking(&self, snap: Arc<Snapshot<T>>, outranks: &dyn Fn(&T, &T) -> bool) -> bool {
-        self.publish_snapshot_ranked(snap, true, outranks)
+        self.publish_snapshot_ranked(snap, true, &|new, published| outranks(new, published).cmp(&false))
     }
 
     /// [`Slot::publish_snapshot_over`], with
@@ -1325,13 +1333,27 @@ impl<T> Slot<T> {
         snap: Arc<Snapshot<T>>,
         outranks: &dyn Fn(&T, &T) -> bool,
     ) -> bool {
-        self.publish_snapshot_ranked(snap, false, outranks)
+        self.publish_snapshot_ranked(snap, false, &|new, published| outranks(new, published).cmp(&false))
     }
 
     /// The publish every other one is: a newer snapshot wins, an older one
-    /// loses, and at an equal stamp the published one stays unless
-    /// `outranks(new, published)`.
-    fn publish_snapshot_ranked(&self, snap: Arc<Snapshot<T>>, into_empty: bool, outranks: &dyn Fn(&T, &T) -> bool) -> bool {
+    /// loses, and at an equal stamp the published one stays, but as
+    /// `prefers(new, published)` ranks them ([`Slot::publish_preferring`]).
+    fn publish_snapshot_ranked(
+        &self,
+        snap: Arc<Snapshot<T>>,
+        into_empty: bool,
+        prefers: &dyn Fn(&T, &T) -> std::cmp::Ordering,
+    ) -> bool {
+        // Whether the snapshot loses to the one published.
+        let loses = |c: &Snapshot<T>| {
+            c.at > snap.at
+                || match prefers(snap.value.as_ref(), c.value.as_ref()) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Equal => c.at == snap.at,
+                    std::cmp::Ordering::Greater => false,
+                }
+        };
         // Built while the thread's key view refused a read (remediation plan
         // NEW-1), the snapshot holds what it was not shown as absent: it
         // serves its own statement's failure, and is never published for the
@@ -1344,7 +1366,7 @@ impl<T> Slot<T> {
         }
         let (mut won, mut empty) = (false, false);
         self.inner.rcu(|cur| match cur {
-            Some(c) if c.at > snap.at || (c.at == snap.at && !outranks(snap.value.as_ref(), c.value.as_ref())) => {
+            Some(c) if loses(c.as_ref()) => {
                 (won, empty) = (false, false);
                 cur.clone()
             }

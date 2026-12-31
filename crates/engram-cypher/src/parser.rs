@@ -10,8 +10,11 @@
 use engram_observe::{counted, sometimes};
 
 use crate::ast::{BinOp, Expr};
-use crate::stack::{CHAIN_SPINE_MAX, FOLD_FN, STACK_PER_EXPR_LEVEL, fold_operator, join_chain};
-use crate::token::{LexError, Token, TokenKind, tokenize};
+use crate::stmt::{Gives, RowsBody};
+use crate::stack::{CHAIN_SPINE_MAX, CONCAT_FN, FOLD_FN, TRIM_FN, STACK_PER_EXPR_LEVEL, fold_operator, join_chain};
+use crate::token::{LexError, TokenKind, Tokens};
+
+mod words;
 
 /// Why a parse refused. Always positioned, always names what was expected —
 /// "expected X, found Y at byte N" is the whole contract.
@@ -45,6 +48,32 @@ pub enum ParseError {
         /// Byte offset of the properties.
         at: usize,
     },
+    /// What stands before the statement after `CYPHER` names a version, an
+    /// option or a value there is none of ([`crate::tokens_of_statement`]).
+    Option {
+        /// What is wrong with it, in Neo4j's words.
+        says: String,
+        /// Its byte offset.
+        at: usize,
+    },
+    /// A constraint asks a property for a type no constraint takes
+    /// (`REQUIRE n.x IS :: ANY`), in Neo4j's words, and what is wrong with it.
+    InvalidPropertyType {
+        /// Whether it is a relationship's property.
+        on_relationships: bool,
+        /// The type, by its canonical names.
+        of_type: String,
+        /// Why no constraint takes it: a sentence.
+        why: String,
+        /// Byte offset of the type.
+        at: usize,
+    },
+    /// The names from around the statement's bodies are to be handed on by more `WITH`s than one statement may have made
+    /// for it ([`crate::clause::NAMES_HANDED_ON_MOST`]).
+    HandedOnTooOften {
+        /// How often they may be.
+        most: usize,
+    },
 }
 
 /// What [`ParseError::MergeParameterMap`] says: Neo4j's words.
@@ -65,7 +94,21 @@ impl std::fmt::Display for ParseError {
             ParseError::DuplicateMapKey { key, at } => {
                 write!(f, "duplicate map key `{key}` at byte {at}")
             }
+            ParseError::Option { says, at } => write!(f, "{says} (at byte {at})"),
             ParseError::MergeParameterMap { at } => write!(f, "{MERGE_PARAMETER_MAP} at byte {at}"),
+            ParseError::HandedOnTooOften { most } => write!(
+                f,
+                "a CALL's names are handed on through too many WITHs: {most} times at the most in one statement, each name \
+                 by each WITH (use fewer names from outside in the body, or fewer WITHs)"
+            ),
+            ParseError::InvalidPropertyType { on_relationships, of_type, why, at } => {
+                let entity = if *on_relationships { "relationship" } else { "node" };
+                write!(
+                    f,
+                    "Failed to create {entity} property type constraint: Invalid property type `{of_type}`. {why} \
+                     (at byte {at})"
+                )
+            }
         }
     }
 }
@@ -117,9 +160,20 @@ pub(crate) const MAX_EXPR_DEPTH: u32 = 64;
 /// unoptimised) with a factor of two of headroom.
 pub const MIN_PARSER_STACK_BYTES: usize = 4 * 1024 * 1024;
 
+/// What one statement's parse may copy of what it has parsed, whatever its
+/// length (see [`Parser::copy_of`]).
+const COPIED_BYTES_FLOOR: usize = 64 * 1024;
+
+/// And what it may copy besides for each byte of its text. An operand of two
+/// bytes (`a,`) parses to a node of some hundred bytes with its name, in a
+/// vector up to twice as long as it holds, so a byte of text is a hundred or so
+/// bytes of tree at the most, and a statement that copies every operand it has
+/// once, tried as a pattern first, stays under this.
+const COPIED_BYTES_PER_TEXT_BYTE: usize = 256;
+
 pub(crate) struct Parser<'a> {
     pub(crate) src: &'a str,
-    pub(crate) tokens: Vec<Token>,
+    pub(crate) tokens: Tokens,
     pub(crate) at: usize,
     /// Whether a BARE relationship pattern (`(a)-[:R]->(b)`) is a legal value in
     /// the position currently being parsed. It is a predicate, so it is allowed
@@ -131,6 +185,9 @@ pub(crate) struct Parser<'a> {
     pub(crate) allow_bare_pattern: bool,
     /// Expression nesting currently open. See [`MAX_EXPR_DEPTH`].
     pub(crate) depth: u32,
+    /// How many queries that run inside another are open around the place
+    /// being read ([`Parser::nested`]).
+    pub(crate) inner: u32,
     /// The stack, in bytes, that EVALUATING the tallest expression parsed
     /// since this was last set aside is estimated to need — a maximum, because
     /// one expression is evaluated at a time. See [`crate::stack`].
@@ -156,6 +213,32 @@ pub(crate) struct Parser<'a> {
     /// see [`Parser::trial_path`], which is the only thing that reads or
     /// writes it.
     trials: std::collections::BTreeMap<usize, Trial>,
+    /// The tokens, by place, whose name holds a character of the engine's own
+    /// names and was read as a stored one's
+    /// ([`Parser::no_name_of_the_engines`]).
+    stored_names: std::collections::BTreeSet<usize>,
+    /// The bytes of parsed operands copied so far: [`Parser::copy_of`]'s.
+    copied: usize,
+    /// Where a CALL in a form only a STANDALONE call may have was read, until
+    /// its query is seen to hold nothing else (`Parser::standalone_calls_stand_alone`).
+    pub(crate) standalone: Option<&'static str>,
+    /// The conditions read inside the patterns parsed so far that no WHERE
+    /// holds yet: a label expression other than names that are all required,
+    /// and a pattern's own WHERE. Whoever parses a pattern takes those pushed
+    /// since it began, and conjoins them with the WHERE it reads.
+    pub(crate) lifted: Vec<Expr>,
+    /// The names chosen by expressions in the clause being read, and where in
+    /// it each goes (`crate::stmt::named`).
+    pub(crate) open_names: Vec<crate::stmt::NamePlace>,
+    /// Where the element about to be read stands in its clause, for a name in
+    /// it: set right before each, and taken by it. `None` where a name may
+    /// not be chosen: a pattern inside an expression, or one that repeats a
+    /// part of itself.
+    pub(crate) name_at: Option<crate::stmt::NameAt>,
+    /// Whether a `|` after a label ends the expression being read: in the
+    /// WHERE of a comprehension, whose `|` opens what it answers. Not inside
+    /// brackets of any kind there, which every nested expression is.
+    bar_ends: bool,
     /// The planner hints that name an index, in the order read
     /// ([`crate::parse_any_hinted`]): the statement runs without them, and a
     /// server asks whether each names an index its graph holds.
@@ -165,6 +248,19 @@ pub(crate) struct Parser<'a> {
     /// own. Each index hint is recorded with it, so a server looks the hint
     /// up in the graph its arm runs on, never the session's own.
     pub(crate) use_namespace: Option<u32>,
+    /// What the query being read is the body of, and what one opened next
+    /// would be: which variables a LET finds given already.
+    pub(crate) body: crate::clause::Body,
+    pub(crate) next_body: crate::clause::Body,
+    /// What `linenumber()` and `file()` stand for here
+    /// (`crate::clause::csv_place`), how many LOAD CSVs were read, and what
+    /// was asked of their records.
+    pub(crate) csv_place: crate::clause::CsvPlace,
+    pub(crate) csv_read: u32,
+    pub(crate) csv_asked: std::collections::BTreeSet<String>,
+    /// The variables the LETs inside expressions gave, and where, until the
+    /// clause around each is read (`Parser::lets_inside`).
+    pub(crate) inner_lets: Vec<(String, usize)>,
     /// How many times a path was actually parsed speculatively, as opposed to
     /// answered from `trials`: what the tests of [`Parser::trial_path`] count.
     #[cfg(test)]
@@ -182,7 +278,9 @@ enum Trial {
     /// A path with at least one relationship, and the parser as it stood
     /// when it had read it.
     Path {
-        path: crate::stmt::PathPattern,
+        path: Box<crate::stmt::PathPattern>,
+        /// The conditions lifted out of it.
+        lifted: Vec<Expr>,
         /// The cursor after the path.
         at: usize,
         /// The two stack estimates after the path, from an account that was
@@ -217,25 +315,55 @@ impl crate::types::Words for TypeTokens<'_, '_> {
     }
 }
 
+/// Whether `name` holds a character the engine's own names begin with.
+fn marked_as_the_engines(name: &str) -> bool {
+    name.contains(['\0', '\u{1}'])
+}
+
 impl<'a> Parser<'a> {
+    /// A parser of the statement `src`, past the `CYPHER` and the options
+    /// before it.
+    pub(crate) fn of_statement(src: &'a str) -> Result<Parser<'a>, ParseError> {
+        crate::options::end(src)?;
+        Ok(Parser::over(src, Tokens::of_statement(src)?))
+    }
+
     pub(crate) fn new(src: &'a str) -> Result<Parser<'a>, ParseError> {
-        Ok(Parser {
+        Ok(Parser::over(src, Tokens::of(src)?))
+    }
+
+    fn over(src: &'a str, tokens: Tokens) -> Parser<'a> {
+        Parser {
             src,
-            tokens: tokenize(src)?,
+            tokens,
             at: 0,
             allow_bare_pattern: true,
             depth: 0,
+            inner: 0,
             tall: 0,
             held: 0,
             pending: None,
             trials: std::collections::BTreeMap::new(),
+            stored_names: std::collections::BTreeSet::new(),
+            copied: 0,
+            standalone: None,
+            lifted: Vec::new(),
+            open_names: Vec::new(),
+            name_at: None,
+            bar_ends: false,
             hints: Vec::new(),
             use_namespace: None,
+            body: crate::clause::Body::Whole,
+            next_body: crate::clause::Body::Whole,
+            csv_place: crate::clause::CsvPlace::None,
+            csv_read: 0,
+            csv_asked: std::collections::BTreeSet::new(),
+            inner_lets: Vec::new(),
             #[cfg(test)]
             paths_tried: 0,
             #[cfg(test)]
             atoms: 0,
-        })
+        }
     }
 
     /// Parse a path at the cursor SPECULATIVELY, and remember what was found
@@ -287,11 +415,13 @@ impl<'a> Parser<'a> {
             Some(Trial::NotAPath) => return None,
             Some(Trial::Path {
                 path,
+                lifted,
                 at,
                 held,
                 tall,
             }) => {
-                let path = path.clone();
+                let path = crate::stmt::PathPattern::clone(path);
+                self.lifted.extend(lifted.iter().cloned());
                 (self.at, self.held, self.tall) = (*at, *held, *tall);
                 return Some(path);
             }
@@ -301,13 +431,18 @@ impl<'a> Parser<'a> {
         {
             self.paths_tried += 1;
         }
+        let before = self.lifted.len();
         let found = match self.path_pattern() {
             Ok(path) if !path.hops.is_empty() => Some(path),
-            _ => None,
+            _ => {
+                self.lifted.truncate(before);
+                None
+            }
         };
         let outcome = match &found {
             Some(path) => Trial::Path {
-                path: path.clone(),
+                path: Box::new(path.clone()),
+                lifted: self.lifted[before..].to_vec(),
                 at: self.at,
                 held: self.held,
                 tall: self.tall,
@@ -410,7 +545,7 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn expect_eof(&self) -> Result<(), ParseError> {
         if matches!(self.peek(), TokenKind::Eof) {
-            Ok(())
+            self.no_name_of_the_engines()
         } else {
             self.refuse("end of input")
         }
@@ -423,6 +558,9 @@ impl<'a> Parser<'a> {
         let at = self.pos();
         match self.peek().clone() {
             TokenKind::Ident(s) => {
+                if marked_as_the_engines(&s) {
+                    self.stored_names.insert(self.at);
+                }
                 self.bump();
                 Ok(s)
             }
@@ -431,6 +569,45 @@ impl<'a> Parser<'a> {
                 Ok(self.src[at..at + k.len()].to_string())
             }
             _ => self.refuse(expected),
+        }
+    }
+
+    /// The name of a variable or an alias, read as [`Parser::name_token`]
+    /// reads one. EVERY variable the parser takes comes through here.
+    pub(crate) fn variable_token(&mut self, expected: &str) -> Result<String, ParseError> {
+        let at = self.at;
+        let name = self.name_token(expected)?;
+        self.names_a_variable(at);
+        Ok(name)
+    }
+
+    /// The name token at `at` turned out to be a variable's.
+    fn names_a_variable(&mut self, at: usize) {
+        self.stored_names.remove(&at);
+    }
+
+    /// No name of the statement is one the engine gives (ledger L-2764). The
+    /// engine names what a statement leaves without a name, each such name
+    /// beginning with U+0000 or U+0001. So a quoted name that holds one of
+    /// them is refused, unless it was read as what a graph may have stored
+    /// under it: a label, a type, a property key, an index's name
+    /// ([`Parser::name_token`]), which is read however it is spelled.
+    ///
+    /// ASKED ONCE, OF THE TOKENS, AS THE STATEMENT ENDS. A place that takes a
+    /// variable and says nothing of it is refused here, and not let through; a
+    /// path tried and rolled back leaves only what the same token is in the
+    /// reading that stood.
+    fn no_name_of_the_engines(&self) -> Result<(), ParseError> {
+        let refused = self.tokens.onward(0).enumerate().find(|(i, t)| {
+            matches!(&t.kind, TokenKind::Ident(name) if marked_as_the_engines(name)) && !self.stored_names.contains(i)
+        });
+        match refused {
+            Some((_, t)) => Err(ParseError::Unexpected {
+                expected: "a variable name without the characters U+0000 and U+0001".into(),
+                found: "a name that holds one".into(),
+                at: t.at,
+            }),
+            None => Ok(()),
         }
     }
 
@@ -451,7 +628,42 @@ impl<'a> Parser<'a> {
     /// client killed the whole server, and every other session on it, with one
     /// string. The query text arrives from the wire with no length limit.
     pub(crate) fn expr(&mut self) -> Result<Expr, ParseError> {
-        self.deeper(Self::or_expr)
+        let bar_ends = std::mem::replace(&mut self.bar_ends, false);
+        let r = self.deeper(Self::or_expr);
+        self.bar_ends = bar_ends;
+        r
+    }
+
+    /// The WHERE of a comprehension: a predicate ([`Parser::predicate_expr`])
+    /// that a `|` ends, after a label too. `[x IN xs WHERE x:A | x.name]` is a
+    /// filter and what it answers, never the labels `A|x`; `(x:A|B)` in its
+    /// own parentheses is the two.
+    fn comprehension_filter(&mut self) -> Result<Expr, ParseError> {
+        let bare = std::mem::replace(&mut self.allow_bare_pattern, true);
+        let bar_ends = std::mem::replace(&mut self.bar_ends, true);
+        let r = self.deeper(Self::or_expr);
+        self.allow_bare_pattern = bare;
+        self.bar_ends = bar_ends;
+        r
+    }
+
+    /// A copy of a parsed operand, for a form that is written by using one
+    /// twice: the ONE place the parser copies an expression.
+    ///
+    /// The bytes copied are counted over the whole statement and held to a
+    /// bound in proportion to its text, before the copy is made. The nesting
+    /// and stack limits hold a tree's height, and say nothing of its size.
+    pub(crate) fn copy_of(&mut self, e: &Expr) -> Result<Expr, ParseError> {
+        let bytes = crate::cache::expr_bytes(e).saturating_add(std::mem::size_of::<Expr>());
+        let bound = COPIED_BYTES_FLOOR.saturating_add(self.src.len().saturating_mul(COPIED_BYTES_PER_TEXT_BYTE));
+        self.copied = self.copied.saturating_add(bytes);
+        if self.copied > bound {
+            return self.refuse(&format!(
+                "a statement whose repeated operands stay under {bound} bytes (chained comparisons and nullIf() \
+                 nested in one another)"
+            ));
+        }
+        Ok(e.clone())
     }
 
     /// Run one grammar rule one level deeper, refusing past [`MAX_EXPR_DEPTH`].
@@ -659,10 +871,12 @@ impl<'a> Parser<'a> {
                 let mut lhs = first;
                 let mut lhs_tall = first_tall;
                 let mut conjuncts = Vec::with_capacity(legs.len());
-                for (op, rhs, tall) in legs {
-                    let leg = Expr::Bin(op, Box::new(lhs), Box::new(rhs.clone()));
+                let last = legs.len() - 1;
+                for (i, (op, rhs, tall)) in legs.into_iter().enumerate() {
+                    // The next leg's left side; the last leg has none after it.
+                    let next = if i == last { Expr::Null } else { self.copy_of(&rhs)? };
+                    let leg = Expr::Bin(op, Box::new(std::mem::replace(&mut lhs, next)), Box::new(rhs));
                     conjuncts.push((leg, lhs_tall.max(tall).saturating_add(STACK_PER_EXPR_LEVEL)));
-                    lhs = rhs;
                     lhs_tall = tall;
                 }
                 // The conjunction of the legs is an `AND` chain like any
@@ -700,8 +914,12 @@ impl<'a> Parser<'a> {
                 e = self.string_op(BinOp::Regex, e)?;
             } else if self.eat_kw("IS") {
                 let negated = self.eat_kw("NOT");
-                if self.at_type_colons() {
+                if self.eat_type_word() {
                     e = self.type_predicate(e, negated)?;
+                    continue;
+                }
+                if let Some(form) = self.eat_normal_form() {
+                    e = self.normalized_test(e, form, negated)?;
                     continue;
                 }
                 if !self.eat_kw("NULL") {
@@ -713,6 +931,7 @@ impl<'a> Parser<'a> {
                     negated,
                 };
             } else if self.at_type_colons() {
+                self.eat_type_word();
                 e = self.type_predicate(e, false)?;
             } else {
                 return Ok(e);
@@ -722,25 +941,73 @@ impl<'a> Parser<'a> {
 
     /// Whether `::` comes next: a type predicate's (ledger L-2359). A label
     /// predicate's single colon is taken by [`Parser::postfix`] before here.
-    fn at_type_colons(&self) -> bool {
+    pub(crate) fn at_type_colons(&self) -> bool {
         matches!(self.peek(), TokenKind::Colon) && matches!(self.peek_at(1), TokenKind::Colon)
     }
 
-    /// `e :: T`, `e IS :: T` or `e IS NOT :: T` at its `::` (ledger L-2359):
-    /// the internal call [`crate::types::TYPE_PREDICATE`] on the value and the
+    /// Take the `::` or the word `TYPED` that opens a type, if one is next.
+    pub(crate) fn eat_type_word(&mut self) -> bool {
+        if self.at_type_colons() {
+            self.bump();
+            self.bump();
+            return true;
+        }
+        if matches!(self.peek(), TokenKind::Ident(w) if w.eq_ignore_ascii_case("TYPED")) {
+            self.bump();
+            return true;
+        }
+        false
+    }
+
+    /// `e :: T`, `e IS :: T`, `e IS TYPED T` or one of them with `NOT`, past
+    /// the word that opens its type (ledger L-2359): the internal call [`crate::types::TYPE_PREDICATE`] on the value and the
     /// type's canonical text, under NOT for `IS NOT ::`.
     fn type_predicate(&mut self, e: Expr, negated: bool) -> Result<Expr, ParseError> {
-        self.bump();
-        self.bump();
-        let spec = match crate::types::parse_type(&mut TypeTokens { p: self }) {
-            Ok(spec) => spec,
-            Err(expected) => return self.refuse(&expected),
-        };
+        let spec = self.type_spec()?;
         self.link(0)?;
         let call = Expr::Call {
             name: crate::types::TYPE_PREDICATE.to_string(),
             distinct: false,
             args: vec![e, Expr::Str(spec.canonical())],
+            star: false,
+        };
+        Ok(if negated { Expr::Not(Box::new(call)) } else { call })
+    }
+
+    /// The type at the cursor, past the word that opens it.
+    pub(crate) fn type_spec(&mut self) -> Result<crate::types::TypeSpec, ParseError> {
+        match crate::types::parse_type(&mut TypeTokens { p: self }) {
+            Ok(spec) => Ok(spec),
+            Err(expected) => self.refuse(&expected),
+        }
+    }
+
+    /// Take `[NFC | NFD | NFKC | NFKD] NORMALIZED`, if it comes next: the
+    /// form's name, NFC where none is written.
+    fn eat_normal_form(&mut self) -> Option<&'static str> {
+        let word = |t: &TokenKind, w: &str| matches!(t, TokenKind::Ident(x) if x.eq_ignore_ascii_case(w));
+        if word(self.peek(), "NORMALIZED") {
+            self.bump();
+            return Some("NFC");
+        }
+        let form = ["NFC", "NFD", "NFKC", "NFKD"].into_iter().find(|f| word(self.peek(), f))?;
+        if !word(self.peek_at(1), "NORMALIZED") {
+            return None;
+        }
+        self.bump();
+        self.bump();
+        Some(form)
+    }
+
+    /// `e IS [NOT] [form] NORMALIZED`, past its words: the internal call
+    /// [`crate::unicode::NORMALIZED_TEST`] on the value and the form's name,
+    /// under NOT for `IS NOT`.
+    fn normalized_test(&mut self, e: Expr, form: &str, negated: bool) -> Result<Expr, ParseError> {
+        self.link(0)?;
+        let call = Expr::Call {
+            name: crate::unicode::NORMALIZED_TEST.to_string(),
+            distinct: false,
+            args: vec![e, Expr::Str(form.to_string())],
             star: false,
         };
         Ok(if negated { Expr::Not(Box::new(call)) } else { call })
@@ -756,10 +1023,35 @@ impl<'a> Parser<'a> {
     }
 
     fn additive(&mut self) -> Result<Expr, ParseError> {
-        self.arithmetic(Self::multiplicative, |t| match t {
+        let plus_or_minus = |t: &TokenKind| match t {
             TokenKind::Plus => Some(BinOp::Add),
             TokenKind::Minus => Some(BinOp::Sub),
             _ => None,
+        };
+        let mut e = self.arithmetic(Self::multiplicative, plus_or_minus)?;
+        // `||` binds as `+` and `-` do, left to right.
+        while matches!(self.peek(), TokenKind::Concat) {
+            e = self.concatenation(e)?;
+            e = self.arithmetic_from(e, Self::multiplicative, plus_or_minus)?;
+        }
+        Ok(e)
+    }
+
+    /// `first || b || …`, its first `||` next: a call of [`CONCAT_FN`] over the
+    /// operands, one level over the tallest of them however many there are.
+    fn concatenation(&mut self, first: Expr) -> Result<Expr, ParseError> {
+        let mut args = vec![first];
+        let mut tallest = std::mem::take(&mut self.tall);
+        while self.eat(&TokenKind::Concat) {
+            args.push(self.multiplicative()?);
+            tallest = tallest.max(std::mem::take(&mut self.tall));
+        }
+        self.link(tallest)?;
+        Ok(Expr::Call {
+            name: CONCAT_FN.to_string(),
+            distinct: false,
+            args,
+            star: false,
         })
     }
 
@@ -788,6 +1080,17 @@ impl<'a> Parser<'a> {
         operator: fn(&TokenKind) -> Option<BinOp>,
     ) -> Result<Expr, ParseError> {
         let first = operand(self)?;
+        self.arithmetic_from(first, operand, operator)
+    }
+
+    /// [`Parser::arithmetic`] past its first operand, whose estimate is in
+    /// `tall`.
+    fn arithmetic_from(
+        &mut self,
+        first: Expr,
+        operand: fn(&mut Self) -> Result<Expr, ParseError>,
+        operator: fn(&TokenKind) -> Option<BinOp>,
+    ) -> Result<Expr, ParseError> {
         let Some(mut op) = operator(self.peek()) else {
             return Ok(first);
         };
@@ -897,6 +1200,9 @@ impl<'a> Parser<'a> {
 
     fn unary(&mut self) -> Result<Expr, ParseError> {
         if self.eat(&TokenKind::Minus) {
+            if self.eat(&TokenKind::LeastInt) {
+                return Ok(Expr::Int(i64::MIN));
+            }
             // Self-recursive rung: ONE BYTE per level, the cheapest stack
             // attack in the grammar. See `deeper`.
             return Ok(Expr::Neg(Box::new(self.deeper(Self::unary)?)));
@@ -921,12 +1227,29 @@ impl<'a> Parser<'a> {
         loop {
             // `n:Label` — the label predicate, tightest-binding postfix.
             if matches!(self.peek(), TokenKind::Colon)
-                && matches!(self.peek_at(1), TokenKind::Ident(_) | TokenKind::Keyword(_))
+                && matches!(
+                    self.peek_at(1),
+                    TokenKind::Ident(_)
+                        | TokenKind::Keyword(_)
+                        | TokenKind::Bang
+                        | TokenKind::Percent
+                        | TokenKind::LParen
+                )
             {
-                let mut labels = Vec::new();
-                while self.eat(&TokenKind::Colon) {
-                    labels.push(self.name_token("a label")?);
-                }
+                let labels = match self.label_expression(!self.bar_ends, false)?.names() {
+                    Ok(names) => names,
+                    Err(expression) => {
+                        let subject = e;
+                        let left = std::mem::take(&mut self.tall);
+                        e = self.label_test(&subject, &expression, false)?;
+                        self.tall = self
+                            .tall
+                            .saturating_add(left)
+                            .saturating_add(expression.levels().saturating_mul(STACK_PER_EXPR_LEVEL));
+                        self.within_stack()?;
+                        continue;
+                    }
+                };
                 // One node, but the columnar scan tests a label at a time and
                 // conjoins the tests (`Expr::join`): a level of `AND` per
                 // doubling of the labels, which the statement did not write.
@@ -1061,6 +1384,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(Expr::Int(v))
             }
+            // Its `-` takes away from what stands before it: `0 - 9223372036854775808`.
+            TokenKind::LeastInt => Err(ParseError::Lex(LexError::BadNumber {
+                at: self.pos(),
+                text: i64::MIN.unsigned_abs().to_string(),
+            })),
             TokenKind::Float(v) => {
                 self.bump();
                 Ok(Expr::Float(v))
@@ -1088,7 +1416,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword("CASE") => self.case_expr(),
             TokenKind::Keyword("ALL")
                 if matches!(self.peek_at(1), TokenKind::LParen)
-                    && matches!(self.peek_at(2), TokenKind::Ident(_))
+                    && self.a_variable_is_at(2)
                     && matches!(self.peek_at(3), TokenKind::Keyword("IN")) =>
             {
                 self.list_predicate(crate::ast::ListPredicateKind::All)
@@ -1116,19 +1444,34 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword("EXISTS") if matches!(self.peek_at(1), TokenKind::LBrace) => {
                 self.bump();
                 self.bump();
-                let body = self.nested(Self::subquery_body)?;
+                let (bodies, _) = self.nested(Self::subquery_bodies)?;
                 self.expect(&TokenKind::RBrace, "`}` closing EXISTS")?;
                 // The predicate itself is a level above the query it runs.
                 self.link(0)?;
-                Ok(Expr::ExistsSub(Box::new(body)))
+                // A union has a row where one of its arms has, repeated rows
+                // or not: an EXISTS of each.
+                let tall = std::mem::take(&mut self.tall);
+                let arms = bodies.into_iter().map(|b| (Expr::ExistsSub(Box::new(b)), tall)).collect();
+                self.join(arms, Expr::Or)
             }
             TokenKind::Keyword("COUNT") if matches!(self.peek_at(1), TokenKind::LBrace) => {
                 self.bump();
                 self.bump();
-                let body = self.nested(Self::subquery_body)?;
+                let (bodies, all) = self.nested(Self::subquery_bodies)?;
                 self.expect(&TokenKind::RBrace, "`}` closing COUNT")?;
                 self.link(0)?;
-                Ok(Expr::CountSub(Box::new(body)))
+                // A UNION counts each row once, whichever side it is from:
+                // the arms' rows are told apart together.
+                if bodies.len() > 1 && !all {
+                    let query = self.gathered(bodies, all)?;
+                    return Ok(Expr::RowsSub(Box::new(RowsBody { gives: Gives::Count, query })));
+                }
+                // UNION ALL has the rows of every arm: the sum of their counts.
+                let tall = std::mem::take(&mut self.tall);
+                let mut counts = bodies.into_iter().map(|b| Expr::CountSub(Box::new(b)));
+                let first = counts.next().expect("a COUNT has a body");
+                let legs: Vec<(BinOp, Expr, u32)> = counts.map(|c| (BinOp::Add, c, tall)).collect();
+                self.fold(first, tall, legs)
             }
             // SOFT keywords fall back to plain variables when their
             // structural form does not follow — the corpus aliases
@@ -1146,9 +1489,10 @@ impl<'a> Parser<'a> {
                 if let Some((name, len)) = self.call_name_ahead() {
                     return self.call_named(name, len);
                 }
-                let name = self.name_token("a variable")?;
+                let name = self.variable_token("a variable")?;
                 Ok(Expr::Var(name))
             }
+            TokenKind::Keyword("SHORTESTPATH" | "ALLSHORTESTPATHS") => self.shortest_path_expression(),
             TokenKind::LParen => {
                 // A bare pattern is a PREDICATE (`WHERE (a)-[:R]->()`). Try a
                 // path parse; a RELATIONSHIP commits it, anything else
@@ -1206,11 +1550,19 @@ impl<'a> Parser<'a> {
                 };
                 if let Some(kind) = lp {
                     if matches!(self.peek_at(1), TokenKind::LParen)
-                        && matches!(self.peek_at(2), TokenKind::Ident(_))
+                        && self.a_variable_is_at(2)
                         && matches!(self.peek_at(3), TokenKind::Keyword("IN"))
                     {
                         return self.list_predicate(kind);
                     }
+                }
+                if self.begins_collect() {
+                    self.bump();
+                    self.bump();
+                    let query = self.nested(Self::collect_body)?;
+                    self.expect(&TokenKind::RBrace, "`}` closing COLLECT")?;
+                    self.link(0)?;
+                    return Ok(Expr::RowsSub(Box::new(RowsBody { gives: Gives::List, query })));
                 }
                 // A (dotted) function name? Scanned without consuming unless
                 // it lands on a call; a later segment may be a reserved word
@@ -1218,7 +1570,12 @@ impl<'a> Parser<'a> {
                 if let Some((call, len)) = self.call_name_ahead() {
                     return self.call_named(call, len);
                 }
-                self.bump();
+                let name = self.variable_token("a variable")?;
+                Ok(Expr::Var(name))
+            }
+            // A sort's words and `END` name a variable too, and no function.
+            TokenKind::Keyword(_) if self.a_variable_is_at(0) && !matches!(self.peek_at(1), TokenKind::LParen) => {
+                let name = self.variable_token("a variable")?;
                 Ok(Expr::Var(name))
             }
             _ => self.refuse("an expression"),
@@ -1234,11 +1591,42 @@ impl<'a> Parser<'a> {
         trial: crate::stack::Mark,
         path: crate::stmt::PathPattern,
     ) -> Result<Expr, ParseError> {
+        let lifted = self.lifted.split_off(trial.lifted);
         self.hold_matched_path(&path)?;
-        self.conjoined(crate::stack::conjoined_terms([&path]), 0)?;
+        self.conjoined(crate::stack::conjoined_terms([&path]) + lifted.len(), 0)?;
         self.close_nested(trial)?;
         self.link(0)?;
-        Ok(Expr::PatternPredicate(Box::new(path)))
+        // A pattern with conditions of its own is the EXISTS that holds them.
+        Ok(match Expr::join(lifted, Expr::And) {
+            None => Expr::PatternPredicate(Box::new(path)),
+            where_ => Expr::ExistsSub(Box::new(crate::stmt::SubqueryBody::Pattern {
+                pattern: crate::stmt::Pattern { paths: vec![path] },
+                where_,
+                bare: true,
+            })),
+        })
+    }
+
+    /// The sum of `COUNT { path }` for each of `paths`, made by the parser and
+    /// charged to the statement's stack as ones that were written.
+    fn counts_of(&mut self, paths: Vec<crate::stmt::PathPattern>) -> Result<Expr, ParseError> {
+        let mut counts = Vec::with_capacity(paths.len());
+        for path in paths {
+            let trial = self.mark();
+            self.hold_matched_path(&path)?;
+            self.conjoined(crate::stack::conjoined_terms([&path]), 0)?;
+            self.close_nested(trial)?;
+            counts.push(Expr::CountSub(Box::new(crate::stmt::SubqueryBody::Pattern {
+                pattern: crate::stmt::Pattern { paths: vec![path] },
+                where_: None,
+                bare: false,
+            })));
+        }
+        // As many levels of `+` as a balanced tree of them has, and the count's own.
+        let sums = counts.len().next_power_of_two().trailing_zeros();
+        self.tall = self.tall.saturating_add(sums.saturating_mul(STACK_PER_EXPR_LEVEL));
+        self.link(0)?;
+        Ok(Expr::join(counts, |a, b| Expr::Bin(BinOp::Add, a, b)).expect("a degree has a part"))
     }
 
     /// Arguments after the name; the caller has consumed up to (not
@@ -1253,6 +1641,23 @@ impl<'a> Parser<'a> {
                 args: vec![],
                 star: true,
             });
+        }
+        // Neo4j's other names for a function are read as the function, before
+        // anything asks which it is: an aggregate under either name is one.
+        let name = match other_name_of(&name) {
+            Some(known) => known.to_string(),
+            None => name,
+        };
+        if matches!(self.peek(), TokenKind::RParen) {
+            if let Some(of_the_record) = self.of_the_csv_record(&name)? {
+                self.bump();
+                return Ok(of_the_record);
+            }
+        }
+        if name == "trim" {
+            if let Some(call) = self.trim_from()? {
+                return Ok(call);
+            }
         }
         let distinct = self.eat_kw("DISTINCT");
         let mut args = Vec::new();
@@ -1288,6 +1693,26 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        if name.starts_with("apoc.") {
+            match crate::apoc::graph::read(&name, &mut args) {
+                Ok(None) => {}
+                Ok(Some(crate::apoc::graph::Read::As(e))) => {
+                    self.link(0)?;
+                    return Ok(e);
+                }
+                Ok(Some(crate::apoc::graph::Read::Counts(paths))) => return self.counts_of(paths),
+                Err(takes) => return self.refuse(takes),
+            }
+        }
+        // `normalize(text, NFKC)`: the form is a bare keyword too, and by the
+        // same rule no variable.
+        if name == "normalize" && args.len() == 2 {
+            if let Expr::Var(v) = &args[1] {
+                if crate::unicode::Form::of(v).is_some() {
+                    args[1] = Expr::Str(v.to_ascii_uppercase());
+                }
+            }
+        }
         // `vector(value, dimension, INTEGER)` — the coordinate TYPE is a bare
         // keyword too, by the same rule.
         if name == "vector" && args.len() == 3 {
@@ -1319,9 +1744,10 @@ impl<'a> Parser<'a> {
             let b = args.pop().expect("two arguments");
             let a = args.pop().expect("two arguments");
             self.link(0)?;
+            let compared = self.copy_of(&a)?;
             return Ok(Expr::Case {
                 subject: None,
-                arms: vec![(Expr::Bin(BinOp::Eq, Box::new(a.clone()), Box::new(b)), Expr::Null)],
+                arms: vec![(Expr::Bin(BinOp::Eq, Box::new(compared), Box::new(b)), Expr::Null)],
                 otherwise: Some(Box::new(a)),
             });
         }
@@ -1333,12 +1759,96 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `trim([LEADING | TRAILING | BOTH] [character] FROM text)` past its `(`,
+    /// or `None`, with nothing taken, where this is the plain `trim(text)`.
+    /// The words are names everywhere else, and here where no text follows
+    /// them: `trim(both)` trims a variable.
+    fn trim_from(&mut self) -> Result<Option<Expr>, ParseError> {
+        let is = |t: &TokenKind, word: &str| matches!(t, TokenKind::Ident(w) if w.eq_ignore_ascii_case(word));
+        let side = ["LEADING", "TRAILING", "BOTH"].into_iter().find(|w| is(self.peek(), w)).filter(|_| {
+            // What may follow a side: `FROM`, or the start of an expression
+            // that a variable of that name could not be followed by.
+            matches!(
+                self.peek_at(1),
+                TokenKind::Ident(_) | TokenKind::Str(_) | TokenKind::Param(_) | TokenKind::Keyword("NULL" | "CASE")
+            )
+        });
+        if side.is_none() && !self.a_from_is_ahead() {
+            return Ok(None);
+        }
+        if side.is_some() {
+            self.bump();
+        }
+        let side = side.unwrap_or("BOTH");
+        let character = if is(self.peek(), "FROM") { None } else { Some(self.expr()?) };
+        if !is(self.peek(), "FROM") {
+            return self.refuse("FROM before the text to trim");
+        }
+        self.bump();
+        let text = self.expr()?;
+        self.expect(&TokenKind::RParen, "`)` closing arguments")?;
+        let (name, args) = match character {
+            Some(c) => (TRIM_FN, vec![Expr::Str(side.to_string()), c, text]),
+            None => match side {
+                "LEADING" => ("ltrim", vec![text]),
+                "TRAILING" => ("rtrim", vec![text]),
+                _ => ("btrim", vec![text]),
+            },
+        };
+        Ok(Some(Expr::Call {
+            name: name.to_string(),
+            distinct: false,
+            args,
+            star: false,
+        }))
+    }
+
+    /// Whether a `FROM` stands in the argument list the cursor is in, outside
+    /// any bracket inside it: `trim('x' FROM s)`. A variable of that name is
+    /// one where an operand is, so it counts only after an operand's end.
+    fn a_from_is_ahead(&self) -> bool {
+        let mut depth = 0usize;
+        let mut before: Option<&TokenKind> = None;
+        for t in self.tokens.onward(self.at) {
+            match &t.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => return false,
+                },
+                TokenKind::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("FROM") => {
+                    if matches!(
+                        before,
+                        Some(
+                            TokenKind::Str(_)
+                                | TokenKind::Ident(_)
+                                | TokenKind::Param(_)
+                                | TokenKind::RParen
+                                | TokenKind::RBracket
+                                | TokenKind::Keyword("NULL" | "END")
+                        )
+                    ) {
+                        return true;
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            before = Some(&t.kind);
+        }
+        false
+    }
+
     fn case_expr(&mut self) -> Result<Expr, ParseError> {
         self.bump(); // CASE
         let subject = if matches!(self.peek(), TokenKind::Keyword("WHEN")) {
             None
         } else {
             Some(Box::new(self.expr()?))
+        };
+        let subject = match subject {
+            Some(subject) if self.case_is_extended() => return self.extended_case(*subject),
+            subject => subject,
         };
         let mut arms = Vec::new();
         while self.eat_kw("WHEN") {
@@ -1366,6 +1876,179 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Whether the simple CASE whose first WHEN is next has an arm Neo4j's
+    /// EXTENDED form alone allows: one that opens with an operator, or lists
+    /// several tests. Looked for over this CASE's own tokens, so one without
+    /// is built as it always was.
+    fn case_is_extended(&self) -> bool {
+        let mut depth = 0usize;
+        let mut in_when = false;
+        for (i, t) in self.tokens.onward(self.at).enumerate() {
+            let next = self.peek_at(i + 1);
+            match &t.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => return false,
+                },
+                TokenKind::Keyword("CASE") => depth += 1,
+                TokenKind::Keyword("END") => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => return false,
+                },
+                TokenKind::Keyword("WHEN") if depth == 0 => {
+                    if Self::opens_a_case_test(next) {
+                        return true;
+                    }
+                    in_when = true;
+                }
+                TokenKind::Keyword("THEN") if depth == 0 => in_when = false,
+                TokenKind::Comma if depth == 0 && in_when => return true,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether `t` after a WHEN opens a test of the subject and not a value.
+    fn opens_a_case_test(t: &TokenKind) -> bool {
+        matches!(
+            t,
+            TokenKind::Eq
+                | TokenKind::Neq
+                | TokenKind::Lt
+                | TokenKind::Le
+                | TokenKind::Gt
+                | TokenKind::Ge
+                | TokenKind::RegexMatch
+                | TokenKind::Keyword("IS" | "STARTS" | "ENDS")
+        )
+    }
+
+    /// Neo4j's extended simple CASE, past its subject: `WHEN` takes one test
+    /// or several between commas, each a value, or an operator and its value
+    /// (`= <> < <= > >= STARTS WITH, ENDS WITH, =~`), or `IS [NOT] NULL` or
+    /// `IS [NOT] TYPED T`. An arm is taken where one of its tests is true.
+    ///
+    /// It is written as the searched CASE it stands for, the subject in each
+    /// test: `CASE x WHEN > 3, IS NULL THEN …` is `CASE WHEN x > 3 OR x IS NULL
+    /// THEN …`, so whatever reads an expression, the rules on encrypted columns
+    /// included, reads the comparisons themselves. A subject that draws
+    /// (`rand()`) is drawn once: it is bound by a comprehension over a list of
+    /// it alone.
+    fn extended_case(&mut self, subject: Expr) -> Result<Expr, ParseError> {
+        let bound = subject.draws();
+        // The bound form's variable stands around the arms, so it must be a
+        // name no arm reads: one no statement may write.
+        let name = "\u{0}case".to_string();
+        let (tested, source) = if bound {
+            (Expr::Var(name.clone()), Some(subject))
+        } else {
+            (subject, None)
+        };
+        let mut arms = Vec::new();
+        while self.eat_kw("WHEN") {
+            let mut tests = Vec::new();
+            loop {
+                let of = self.copy_of(&tested)?;
+                tests.push(self.case_test(of)?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            // As many levels of OR as a balanced tree of the tests has.
+            let ors = tests.len().next_power_of_two().trailing_zeros();
+            self.tall = self.tall.saturating_add(ors.saturating_mul(STACK_PER_EXPR_LEVEL));
+            self.within_stack()?;
+            let when = Expr::join(tests, Expr::Or).expect("at least one test");
+            if !self.eat_kw("THEN") {
+                return self.refuse("THEN after WHEN");
+            }
+            arms.push((when, self.expr()?));
+        }
+        let otherwise = if self.eat_kw("ELSE") {
+            Some(Box::new(self.expr()?))
+        } else {
+            None
+        };
+        if !self.eat_kw("END") {
+            return self.refuse("END closing CASE");
+        }
+        // Each test is a level over the subject, which was counted under the
+        // CASE alone.
+        self.link(0)?;
+        let case = Expr::Case {
+            subject: None,
+            arms,
+            otherwise,
+        };
+        let Some(subject) = source else {
+            return Ok(case);
+        };
+        // `[s IN [subject] | CASE …][0]`: two levels more.
+        self.link(0)?;
+        self.link(0)?;
+        Ok(Expr::Index(
+            Box::new(Expr::ListComp {
+                var: name,
+                source: Box::new(Expr::List(vec![subject])),
+                filter: None,
+                map: Some(Box::new(case)),
+            }),
+            Box::new(Expr::Int(0)),
+        ))
+    }
+
+    /// One test of an extended CASE on its subject `of`.
+    fn case_test(&mut self, of: Expr) -> Result<Expr, ParseError> {
+        let op = match self.peek() {
+            TokenKind::Neq => BinOp::Neq,
+            TokenKind::Lt => BinOp::Lt,
+            TokenKind::Le => BinOp::Le,
+            TokenKind::Gt => BinOp::Gt,
+            TokenKind::Ge => BinOp::Ge,
+            TokenKind::RegexMatch => BinOp::Regex,
+            TokenKind::Keyword("STARTS") => BinOp::StartsWith,
+            TokenKind::Keyword("ENDS") => BinOp::EndsWith,
+            TokenKind::Keyword("IS") => return self.case_is_test(of),
+            // `= v`, and a value alone, which is compared by `=`.
+            TokenKind::Eq => BinOp::Eq,
+            _ => {
+                let value = self.expr()?;
+                return Ok(Expr::Bin(BinOp::Eq, Box::new(of), Box::new(value)));
+            }
+        };
+        self.bump();
+        if matches!(op, BinOp::StartsWith | BinOp::EndsWith) && !self.eat_kw("WITH") {
+            return self.refuse("WITH after STARTS or ENDS");
+        }
+        // The operand of a comparison, as `x > …` reads one: `WHEN > 3 AND y`
+        // is refused, for the test ends at the 3.
+        let value = self.deeper(Self::string_list_null)?;
+        Ok(Expr::Bin(op, Box::new(of), Box::new(value)))
+    }
+
+    /// `IS [NOT] NULL`, `IS [NOT] TYPED T` or `IS [NOT] [form] NORMALIZED` in an extended CASE. Neo4j does
+    /// not take the `::` form there, and neither does this.
+    fn case_is_test(&mut self, of: Expr) -> Result<Expr, ParseError> {
+        self.bump(); // IS
+        let negated = self.eat_kw("NOT");
+        if self.eat_kw("NULL") {
+            return Ok(Expr::IsNull {
+                of: Box::new(of),
+                negated,
+            });
+        }
+        if let Some(form) = self.eat_normal_form() {
+            return self.normalized_test(of, form, negated);
+        }
+        if self.at_type_colons() || !self.eat_type_word() {
+            return self.refuse("NULL, TYPED or NORMALIZED after IS in a CASE");
+        }
+        self.type_predicate(of, negated)
+    }
+
     /// The rest of a pattern comprehension whose path a trial parse has read:
     /// `[WHERE p] | e ]`.
     ///
@@ -1378,8 +2061,10 @@ impl<'a> Parser<'a> {
         trial: crate::stack::Mark,
         path: crate::stmt::PathPattern,
     ) -> Result<Expr, ParseError> {
+        let lifted = self.lifted.split_off(trial.lifted);
+        let conditions = lifted.len();
         let filter = if self.eat_kw("WHERE") {
-            Some(Box::new(self.predicate_expr()?))
+            Some(Box::new(self.comprehension_filter()?))
         } else {
             None
         };
@@ -1387,9 +2072,10 @@ impl<'a> Parser<'a> {
         let map = Box::new(self.expr()?);
         self.expect(&TokenKind::RBracket, "`]` closing a pattern comprehension")?;
         self.hold_matched_path(&path)?;
-        self.conjoined(crate::stack::conjoined_terms([&path]), 0)?;
+        self.conjoined(crate::stack::conjoined_terms([&path]) + conditions, 0)?;
         self.close_nested(trial)?;
         self.link(0)?;
+        let filter = Expr::join(lifted.into_iter().chain(filter.map(|f| *f)), Expr::And).map(Box::new);
         Ok(Expr::PatternComp {
             path: Box::new(path),
             filter,
@@ -1412,11 +2098,9 @@ impl<'a> Parser<'a> {
             self.rewind(trial);
         }
         // A pattern comprehension that BINDS the path: `[p = (n)-[:T]->() | e]`.
-        if let (TokenKind::Ident(pv), TokenKind::Eq) =
-            (self.peek().clone(), self.peek_at(1).clone())
-        {
+        if self.a_variable_is_at(0) && matches!(self.peek_at(1), TokenKind::Eq) {
             let trial = self.mark();
-            self.bump(); // p
+            let pv = self.variable_token("a path variable")?;
             self.bump(); // =
             if let Some(mut path) = self.trial_path() {
                 if matches!(self.peek(), TokenKind::Pipe | TokenKind::Keyword("WHERE")) {
@@ -1427,14 +2111,12 @@ impl<'a> Parser<'a> {
             self.rewind(trial);
         }
         // `[x IN xs …]` — two-token lookahead decides.
-        if let (TokenKind::Ident(var), TokenKind::Keyword("IN")) =
-            (self.peek().clone(), self.peek_at(1).clone())
-        {
-            self.bump();
-            self.bump();
+        if self.a_variable_is_at(0) && matches!(self.peek_at(1), TokenKind::Keyword("IN")) {
+            let var = self.variable_token("the bound variable")?;
+            self.bump(); // IN
             let source = self.expr()?;
             let filter = if self.eat_kw("WHERE") {
-                Some(Box::new(self.predicate_expr()?))
+                Some(Box::new(self.comprehension_filter()?))
             } else {
                 None
             };
@@ -1488,11 +2170,11 @@ impl<'a> Parser<'a> {
     fn reduce_expr(&mut self) -> Result<Expr, ParseError> {
         self.bump(); // reduce
         self.expect(&TokenKind::LParen, "`(` after reduce")?;
-        let acc = self.name_token("the accumulator variable")?;
+        let acc = self.variable_token("the accumulator variable")?;
         self.expect(&TokenKind::Eq, "`=` after the accumulator")?;
         let init = self.expr()?;
         self.expect(&TokenKind::Comma, "`,` after the initial value")?;
-        let var = self.name_token("the bound variable")?;
+        let var = self.variable_token("the bound variable")?;
         if !self.eat_kw("IN") {
             return self.refuse("IN after the bound variable");
         }
@@ -1513,7 +2195,7 @@ impl<'a> Parser<'a> {
     fn list_predicate(&mut self, kind: crate::ast::ListPredicateKind) -> Result<Expr, ParseError> {
         self.bump(); // the quantifier word
         self.expect(&TokenKind::LParen, "`(`")?;
-        let var = self.name_token("the bound variable")?;
+        let var = self.variable_token("the bound variable")?;
         if !self.eat_kw("IN") {
             return self.refuse("IN after the bound variable");
         }
@@ -1545,10 +2227,13 @@ impl<'a> Parser<'a> {
                         items.push(Item::Property(self.name_token("a property name")?));
                     }
                 } else {
+                    // A key where a colon follows it, else a variable.
+                    let at = self.at;
                     let name = self.name_token("a projection item")?;
                     if self.eat(&TokenKind::Colon) {
                         items.push(Item::Entry(name, self.expr()?));
                     } else {
+                        self.names_a_variable(at);
                         items.push(Item::Variable(name));
                     }
                 }
@@ -1563,6 +2248,28 @@ impl<'a> Parser<'a> {
             items,
         })
     }
+}
+
+/// The function Neo4j's `name` is another name of, in lower case: GQL's names,
+/// and those Cypher 25 has added beside its own.
+pub(crate) fn other_name_of(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "upper" => "toupper",
+        "lower" => "tolower",
+        "ceiling" => "ceil",
+        "ln" => "log",
+        "path_length" => "length",
+        "collect_list" => "collect",
+        "percentile_cont" => "percentilecont",
+        "percentile_disc" => "percentiledisc",
+        "stdev_samp" => "stdev",
+        "stdev_pop" => "stdevp",
+        // Two of APOC's that are another function under its own name. As that function each is drawn, or read off
+        // the statement's clock, by the rules that hold for it.
+        "apoc.create.uuid" => "randomuuid",
+        "apoc.date.currenttimestamp" => "timestamp",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -1602,6 +2309,54 @@ mod trial_parses {
             .expect("spawn")
             .join()
             .expect("the parser must answer, not overflow the stack")
+    }
+
+    /// A LONG STATEMENT IS READ IN TIME WITH ITS LENGTH. An unnamed pattern
+    /// with a condition is given a hidden name, and so is a drawn CASE's
+    /// subject. Each looked through the whole statement for one like it, so
+    /// four times the text was sixteen times the looks.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // a test sizing its own stack
+    fn a_statement_four_times_as_long_takes_four_times_the_looks() {
+        /// The looks at a token that reading `one`, written `n` times over,
+        /// takes. Whether the stack budget lets it through is not asked.
+        fn looks((open, one, close): (&'static str, &'static str, &'static str), n: usize) -> u64 {
+            std::thread::Builder::new()
+                .stack_size(MIN_PARSER_STACK_BYTES)
+                .spawn(move || {
+                    let src = format!("{open}{}{close}", vec![one; n].join(", "));
+                    let mut p = Parser::new(&src).expect("lexes");
+                    let _ = p.query().and_then(|_| p.expect_eof());
+                    assert_eq!(p.at + 1, p.tokens.len(), "{one}: not read to its end");
+                    p.tokens.looked()
+                })
+                .expect("spawn")
+                .join()
+                .expect("the parser must answer, not overflow the stack")
+        }
+        for shape in [
+            ("RETURN [", "[(:!A)-->() | 1]", "] AS x"),
+            ("RETURN [", "[()-[:!R]->() | 1]", "] AS x"),
+            ("RETURN [", "[()-[:!R]->{1,3}() | 1]", "] AS x"),
+            ("RETURN [", "CASE rand() WHEN > 1 THEN 1 END", "] AS x"),
+            ("RETURN [", "trim('x' FROM 'y')", "] AS x"),
+            ("RETURN [", "[(:A|B&!C WHERE true)-->(:%) | 1]", "] AS x"),
+            ("RETURN [", "[(a)-[r:!R WHERE r.x = 1]->(b WHERE b:A|B) | 1]", "] AS x"),
+            ("MATCH (n) RETURN [", "n:A|!B", "] AS x"),
+            ("MATCH (n) RETURN [", "CASE n.x WHEN IS NULL, 1, > 2 THEN 1 WHEN STARTS WITH 'a' THEN 2 END", "] AS x"),
+            ("MATCH (n) RETURN [", "n {.x, y: [(n)-->(:!A) | 1], z: n.a || 'b'}", "] AS x"),
+            ("MATCH (n) RETURN [", "n.x IS TYPED LIST<INTEGER | STRING>", "] AS x"),
+            ("RETURN [", "EXISTS { MATCH (:!A) RETURN 1 AS x UNION MATCH (:!B) RETURN 1 AS x OFFSET 1 }", "] AS x"),
+            (
+                "RETURN [",
+                "COUNT { MATCH (:!A) CALL { MATCH (:!B) CALL { MATCH (:!C) RETURN 1 AS z } RETURN 1 AS y } RETURN 1 AS x }",
+                "] AS x",
+            ),
+            ("RETURN [", "COUNT { CALL db.labels() YIELD label RETURN label }", "] AS x"),
+        ] {
+            let (short, long) = (looks(shape, 500), looks(shape, 2_000));
+            assert!(long <= 5 * short, "{shape:?}: {short} looks, and {long} at four times the length");
+        }
     }
 
     /// THE CANARY. Before a trial was remembered, each level of these shapes

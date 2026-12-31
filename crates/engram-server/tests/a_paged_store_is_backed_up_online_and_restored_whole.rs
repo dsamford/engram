@@ -250,6 +250,12 @@ fn a_segment_keeps_its_name_young_or_not_through_the_backup_and_the_restore() {
     assert_eq!(answers(&restored(&target), KEYS, u64::MAX), answers(&p.store, KEYS, head_ts));
 }
 
+/// `r` is refused, in words that hold `says`.
+fn refused<T>(r: Result<T, BackupError>, says: &str, what: &str) {
+    let said = r.err().unwrap_or_else(|| panic!("{what}: not refused")).to_string();
+    assert!(said.contains(says), "{what}: refused for something else: {said}");
+}
+
 #[test]
 fn a_backup_stopped_part_way_or_changed_after_is_refused() {
     let _one = serial();
@@ -264,10 +270,11 @@ fn a_backup_stopped_part_way_or_changed_after_is_refused() {
     let dest = root.0.join("backup");
     let manifest = backup_paged(&p.store, &dest, &p.opts()).expect("backup");
     verify_paged_backup(&dest, None).expect("a backup as written verifies");
+    let untouched = std::fs::read(dest.join(MANIFEST)).expect("the manifest");
 
     // Stopped part way: the marker stays.
     std::fs::write(dest.join(INCOMPLETE), b"x").expect("marker");
-    assert!(verify_paged_backup(&dest, None).is_err(), "a backup marked incomplete is refused");
+    refused(verify_paged_backup(&dest, None), "stopped before it finished", "a backup marked incomplete");
     std::fs::remove_file(dest.join(INCOMPLETE)).expect("unmark");
 
     // A flipped byte in a segment's first block.
@@ -275,7 +282,11 @@ fn a_backup_stopped_part_way_or_changed_after_is_refused() {
     let mut bytes = std::fs::read(&seg).expect("read");
     bytes[10] ^= 0x01;
     std::fs::write(&seg, &bytes).expect("write");
-    assert!(verify_paged_backup(&dest, None).is_err(), "a changed segment is refused");
+    let changed = verify_paged_backup(&dest, None).expect_err("a changed segment is refused");
+    assert!(
+        matches!(&changed, BackupError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData),
+        "refused, and not for its block's hash: {changed:?}"
+    );
     bytes[10] ^= 0x01;
     std::fs::write(&seg, &bytes).expect("write back");
     verify_paged_backup(&dest, None).expect("restored as it was, it verifies");
@@ -287,14 +298,20 @@ fn a_backup_stopped_part_way_or_changed_after_is_refused() {
     // so the cut is taken from its last written byte.
     let written = whole.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
     std::fs::write(&wal, &whole[..written - 40]).expect("cut");
-    assert!(verify_paged_backup(&dest, None).is_err(), "a log cut short is refused against its manifest");
+    refused(verify_paged_backup(&dest, None), "the log is not the one its manifest names", "a log cut short");
     std::fs::write(&wal, &whole).expect("write back");
 
     // The manifest rewritten to match a log cut short.
     let mut m: PagedManifest = serde_json::from_slice(&std::fs::read(dest.join(MANIFEST)).expect("read")).expect("parse");
+    // One record fewer than up to the head it names: cut short by its own figures.
     m.wal_entries -= 1;
     std::fs::write(dest.join(MANIFEST), serde_json::to_vec(&m).expect("json")).expect("write");
-    assert!(verify_paged_backup(&dest, None).is_err(), "a manifest that is not the log's is refused");
+    refused(verify_paged_backup(&dest, None), "its log can be taken only up to record", "a manifest that says it lacks a record");
+    // And its head with it, so that its figures agree: held against the log.
+    m.head_seq -= 1;
+    std::fs::write(dest.join(MANIFEST), serde_json::to_vec(&m).expect("json")).expect("write");
+    refused(verify_paged_backup(&dest, None), "the log is not the one its manifest names", "a manifest that is not the log's");
+    m.head_seq += 1;
     m.wal_entries += 1;
 
     // A manifest naming a segment outside the backup's `segments/`, as a path:
@@ -303,10 +320,14 @@ fn a_backup_stopped_part_way_or_changed_after_is_refused() {
     std::fs::copy(dest.join(SEGMENTS).join(&m.segments[0].name), &outside).expect("copy");
     m.segments[0].name = "../../outside.seg".to_string();
     std::fs::write(dest.join(MANIFEST), serde_json::to_vec(&m).expect("json")).expect("write");
-    assert!(verify_paged_backup(&dest, None).is_err(), "a segment named by a path is refused");
+    refused(verify_paged_backup(&dest, None), "which is not a segment file's name", "a segment named by a path");
     let target = root.0.join("restored");
-    assert!(restore_paged(&dest, &target, None, None).is_err(), "and not restored");
+    refused(restore_paged(&dest, &target, None, None), "which is not a segment file's name", "and not restored");
     assert!(!target.exists());
+    // THE CONTROL: each thing put back, it verifies and is restored.
+    std::fs::write(dest.join(MANIFEST), &untouched).expect("the manifest as it was written");
+    verify_paged_backup(&dest, None).expect("as it was, it verifies");
+    restore_paged(&dest, &target, None, None).expect("as it was, it is restored");
 }
 
 #[test]
@@ -322,14 +343,15 @@ fn a_backup_into_the_store_or_without_room_is_refused_before_anything_is_written
     );
     assert!(!inside.exists(), "nothing was written there");
     let beside = p.wal.parent().expect("wal dir").join("backup");
-    assert!(backup_paged(&p.store, &beside, &p.opts()).is_err(), "a destination beside the store's log");
+    refused(backup_paged(&p.store, &beside, &p.opts()), "the store itself", "a destination beside the store's log");
     engram_store::set_volume_free_space_for_test(Some(|_| Ok(1)));
     let dest = root.0.join("backup");
     let short = backup_paged(&p.store, &dest, &p.opts());
     engram_store::set_volume_free_space_for_test(None);
-    assert!(short.is_err(), "a volume without room for the hold");
+    refused(short, "MB free, under the", "a volume without room for the hold");
     assert!(!dest.exists(), "nothing was written");
     assert_eq!(p.store.backup_holds(), 0);
+    backup_paged(&p.store, &dest, &p.opts()).expect("THE CONTROL: the same place, with room for it");
 }
 
 #[test]
@@ -356,10 +378,7 @@ fn a_restore_cut_inside_the_log_answers_as_the_store_did_and_one_below_a_segment
     let newest = manifest.segments.iter().map(|s| s.newest_commit).max().expect("segments");
     assert!(newest <= after_segments);
     let below = root.0.join("below");
-    assert!(
-        restore_paged(&dest, &below, None, Some(newest - 1)).is_err(),
-        "a cut below a segment's newest commit is refused"
-    );
+    refused(restore_paged(&dest, &below, None, Some(newest - 1)), "a segment cannot be cut", "a cut below a segment's newest commit");
     assert!(!below.exists(), "and leaves nothing");
 }
 
@@ -416,15 +435,15 @@ fn a_sealed_store_is_backed_up_and_restored_only_with_its_keys() {
         "a sealed backup is refused without its keys"
     );
     verify_paged_backup(&dest, Some(&ar)).expect("it verifies under its keys");
-    assert!(verify_paged_backup(&dest, Some(&keys())).is_err(), "under other keys it is refused");
+    refused(verify_paged_backup(&dest, Some(&keys())), "does not verify under the keys given", "under other keys");
     let mut m: PagedManifest = serde_json::from_slice(&std::fs::read(dest.join(MANIFEST)).expect("read")).expect("parse");
     let mac = m.mac.take();
     std::fs::write(dest.join(MANIFEST), serde_json::to_vec(&m).expect("json")).expect("write");
-    assert!(verify_paged_backup(&dest, Some(&ar)).is_err(), "a sealed backup's manifest without its MAC is refused");
+    refused(verify_paged_backup(&dest, Some(&ar)), "without its MAC", "a sealed backup's manifest without its MAC");
     m.mac = mac;
     std::fs::write(dest.join(MANIFEST), serde_json::to_vec(&m).expect("json")).expect("write back");
     let target = root.0.join("restored");
-    assert!(restore_paged(&dest, &target, None, None).is_err(), "no restore without the keys");
+    assert!(matches!(restore_paged(&dest, &target, None, None), Err(BackupError::SealedNeedsKeys)), "no restore without the keys");
     assert!(!target.exists());
     restore_paged(&dest, &target, Some(Arc::clone(&ar)), None).expect("restore under its keys");
     assert!(target.join(engram_server::at_rest::MARKER).exists(), "the restored directory is marked encrypted at rest");
@@ -484,11 +503,10 @@ fn a_store_whose_log_is_apart_restores_with_its_log_where_the_server_reads_it() 
     assert!(!target.with_extension("restoring").exists(), "or beside the target");
     let wal = engram_log::place_wal(&target, Some(&logs)).expect("the server's placement, given both flags, takes it");
     assert_eq!(wal, logs.join(engram_log::WAL_FILE));
-    assert!(engram_log::place_wal(&target, None).is_err(), "a server given only --paged-dir is refused");
-    assert!(
-        engram_log::place_wal(&target, Some(&root.0.join("elsewhere"))).is_err(),
-        "and one given another log directory"
-    );
+    let placed = |logs: Option<&Path>| engram_log::place_wal(&target, logs).expect_err("the log is elsewhere").to_string();
+    assert!(placed(None).contains("open it with that log directory"), "a server given only --paged-dir is refused");
+    let elsewhere = placed(Some(&root.0.join("elsewhere")));
+    assert!(elsewhere.contains("open it with the log directory its"), "and one given another log directory: {elsewhere}");
     let (r, _) = Store::open_paged_dir_with_wal(&target, 8 << 20, &wal).expect("the restored pair opens");
     for &ts in stamps.iter().chain([head_ts].iter()) {
         assert_eq!(answers(&r, KEYS, ts), answers(&p.store, KEYS, ts), "the restore answers as the store did at {ts}");
@@ -542,7 +560,7 @@ fn a_restore_into_a_log_directory_that_holds_a_log_is_refused_by_name() {
     assert_eq!(std::fs::read_dir(&claimed).expect("read").count(), 1, "nothing is written beside its marker");
 
     // A log directory inside the target.
-    assert!(restore_paged_to(&dest, &target, Some(&target.join("wal")), None, None).is_err());
+    refused(restore_paged_to(&dest, &target, Some(&target.join("wal")), None, None), "inside the restored directory", "inside the target");
     assert!(!target.exists());
 
     // One whose marker names the target itself, its log gone: a store's data
@@ -566,8 +584,9 @@ fn a_backup_the_server_stops_is_left_incomplete_and_lets_go_of_its_cut() {
     let stop = std::sync::atomic::AtomicBool::new(true);
     let dest = root.0.join("backup");
     let opts = PagedBackupOptions { stop: Some(&stop), ..p.opts() };
-    assert!(backup_paged(&p.store, &dest, &opts).is_err(), "a stop ends the copy");
+    refused(backup_paged(&p.store, &dest, &opts), "the server is stopping", "a stop ends the copy");
     assert_eq!(p.store.backup_holds(), 0, "and lets go of the cut");
     assert!(dest.join(INCOMPLETE).exists(), "the backup stays marked incomplete");
-    assert!(verify_paged_backup(&dest, None).is_err(), "and is never taken for one");
+    refused(verify_paged_backup(&dest, None), "stopped before it finished", "and is never taken for one");
+    backup_paged(&p.store, &root.0.join("whole"), &p.opts()).expect("THE CONTROL: nobody stops it");
 }

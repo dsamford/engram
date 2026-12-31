@@ -1,0 +1,39 @@
+# `OPTIONAL CALL`. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-optional-call-drops-its-row"
+gate = "D3"
+what = "a row an OPTIONAL CALL gave none for goes, as after a CALL"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if optional && sub.rows.is_empty() {
+'''
+new = '''
+        if optional && sub.rows.is_empty() && sub.columns.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_optional_call_keeps_the_row_its_body_gave_none_for"
+fn = "a_body_that_writes_or_returns_nothing_is_as_without_the_word"
+expect = "count(x)"
+
+[[canary]]
+name = "d3-an-optional-call-drops-its-row-as-it-streams"
+gate = "D3"
+what = "a row an OPTIONAL CALL gave none for goes where the statement streams"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if *optional && sub.rows.is_empty() {
+                let mut row = row;
+'''
+new = '''
+            if *optional && sub.rows.is_empty() && sub.columns.is_empty() {
+                let mut row = row;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_optional_call_keeps_the_row_its_body_gave_none_for"
+fn = "a_row_with_none_stays_with_nulls"
+expect = "OPTIONAL CALL"

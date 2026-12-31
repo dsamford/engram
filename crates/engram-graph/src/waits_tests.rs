@@ -40,6 +40,21 @@ fn until(done: impl Fn() -> bool) -> bool {
     true
 }
 
+/// Half of the workers and the standby workers together may wait, and half of
+/// the workers alone while memory is short: no standby worker is called then to
+/// add a statement.
+#[test]
+fn the_standby_workers_count_among_those_that_may_wait_but_not_while_memory_is_short() {
+    let waits = Waits::new();
+    assert_eq!((waits.most_while(false), waits.most_while(true)), (usize::MAX, usize::MAX), "no server, no bound");
+    waits.serve_with_standby(6, 26);
+    assert_eq!((waits.most_while(false), waits.most_while(true)), (16, 3));
+    waits.serve_with_standby(1, 1);
+    assert_eq!((waits.most_while(false), waits.most_while(true)), (1, 0));
+    waits.serve(4);
+    assert_eq!((waits.most_while(false), waits.most_while(true)), (2, 2), "without standby workers, as it is");
+}
+
 /// FOUR WORKERS, TWO GRAPHS. One gathers a column of the first, held; one
 /// waits for that gather, and one for an index of the second that its thread
 /// has not come to build. That is half of them: a fourth statement, which

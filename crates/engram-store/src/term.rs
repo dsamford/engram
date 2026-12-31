@@ -35,7 +35,9 @@
 //! a non-string property. Agreeing with the definition is not a floor, so a
 //! non-string field contributes nothing, is counted, and changes nothing else.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::binary_heap::PeekMut;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 use engram_key::KeyPrefix;
@@ -43,8 +45,13 @@ use engram_key::value::Tag;
 use engram_observe::{counted, sometimes};
 
 use crate::Store;
+use crate::fulltext::analyzers::Analyzer;
 use crate::record::{PropertyId, get_property};
-use crate::text;
+
+mod asked;
+mod question;
+pub use asked::{Asking, Facts, Texts, Unanswered, Weights};
+pub use question::{Pace, QueryPlan, Question};
 
 /// A document's store key, SHARED between all of its term entries.
 ///
@@ -147,10 +154,111 @@ impl Corpus {
     }
 }
 
+/// One posting: its field and term, its document, and how often the
+/// document's field has the term.
+type Entry = (FieldTerm, BodyKey, u32);
+
+/// The entries of `term` in `field`, `entries` being sorted.
+fn run_of<'a>(entries: &'a [Entry], field: FieldId, term: &str) -> &'a [Entry] {
+    let lo = entries.partition_point(|(key, _, _)| (key.field, key.term.as_str()) < (field, term));
+    let entries = &entries[lo..];
+    let hi = entries.partition_point(|(key, _, _)| (key.field, key.term.as_str()) <= (field, term));
+    &entries[..hi]
+}
+
+/// The live postings of one word in one field, walked document by document,
+/// ascending and each document once.
+#[derive(Clone)]
+struct Postings<'a> {
+    index: &'a TermIndex,
+    base: &'a [Entry],
+    added: &'a [Entry],
+    field: usize,
+    /// The word's number in its question.
+    word: usize,
+    /// How often the field of the document it stands at has the word.
+    tf: u32,
+}
+
+impl<'a> Postings<'a> {
+    /// The next document, or `None` past the last. The entries passed are
+    /// added to `walked`.
+    fn advance(&mut self, walked: &mut usize) -> Option<&'a [u8]> {
+        while let Some((_, body, _)) = self.base.first() {
+            if !self.index.base_is_stale(body) {
+                break;
+            }
+            self.base = &self.base[1..];
+            *walked += 1;
+        }
+        let entry: &'a Entry = match (self.base.first(), self.added.first()) {
+            (Some(b), Some(a)) => {
+                if a.1 < b.1 {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(e), None) | (None, Some(e)) => e,
+            (None, None) => return None,
+        };
+        let body: &'a [u8] = &entry.1;
+        for run in [&mut self.base, &mut self.added] {
+            while run.first().is_some_and(|e| &e.1[..] == body) {
+                *run = &run[1..];
+                *walked += 1;
+            }
+        }
+        self.tf = entry.2;
+        Some(body)
+    }
+}
+
+/// A hit being ranked, ordered best first: the higher score, and between
+/// equal scores the lesser body.
+struct Ranked<'a> {
+    score: f64,
+    body: &'a [u8],
+}
+
+impl Ord for Ranked<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.score.total_cmp(&self.score).then_with(|| self.body.cmp(other.body))
+    }
+}
+
+impl PartialOrd for Ranked<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Ranked<'_> {}
+
+/// What a search holds for a word a field has: its postings' place, in a list
+/// that doubles as it grows, its document's in the order they are walked in,
+/// and its place among a document's words.
+const LIST_BYTES: u64 = (2 * std::mem::size_of::<Postings<'static>>()
+    + std::mem::size_of::<Reverse<(&'static [u8], usize)>>()
+    + 2 * std::mem::size_of::<(usize, u32)>()) as u64;
+
+/// What a search holds for a hit it keeps, beside its body's bytes: its place
+/// among the best, in a list that doubles as it grows, and the hit handed
+/// over, with its body's allocation.
+const HIT_BYTES: u64 = (2 * std::mem::size_of::<Ranked<'static>>() + std::mem::size_of::<Hit>() + 16) as u64;
+
 /// The derived term index.
 #[derive(Debug, Clone)]
 pub struct TermIndex {
     fields: Arc<Vec<PropertyId>>,
+    /// By which every document it holds was read, and every one it takes in is.
+    analyzer: Analyzer,
     /// Sorted `(key, body, tf)` — the immutable BASE, shared behind an `Arc` so
     /// carrying the index over a write shares it rather than copying it.
     entries: Arc<Vec<(FieldTerm, BodyKey, u32)>>,
@@ -200,10 +308,16 @@ pub struct FieldContent {
 }
 
 impl FieldContent {
-    /// Analyse `text` into content.
+    /// Analyse `text` into content, by the analyzer an index has where none is named.
     #[must_use]
     pub fn of(text: &str) -> FieldContent {
-        let (freqs, len) = text::term_freqs(text);
+        FieldContent::by(Analyzer::default(), text)
+    }
+
+    /// `text` as `analyzer` takes it apart: the one of the index it is for.
+    #[must_use]
+    pub fn by(analyzer: Analyzer, text: &str) -> FieldContent {
+        let (freqs, len) = analyzer.term_freqs(text);
         FieldContent { freqs, len }
     }
 }
@@ -220,7 +334,8 @@ pub struct Hit {
 /// One document's content at snapshot `ts`, as a [`DocChange`] that REPLACES
 /// whatever an index holds for it: every field analysed exactly as
 /// [`TermIndex::build_over`] analyses it (a string is analysed; anything else
-/// is empty), or `gone` when the record is not visible at `ts`.
+/// is empty), or `gone` when the record is not visible at `ts`. `analyzer` is
+/// the index's own ([`TermIndex::analyzer`]).
 ///
 /// This is what lets a caller carry an index forward from a change log that
 /// names only WHICH documents changed: read each one as the build would, and
@@ -230,6 +345,7 @@ pub fn document_at(
     store: &Store,
     group: &KeyPrefix,
     fields: &[PropertyId],
+    analyzer: Analyzer,
     body: &[u8],
     ts: u64,
 ) -> DocChange {
@@ -246,7 +362,7 @@ pub fn document_at(
         .map(|(f, prop)| {
             let content = get_property(&record, *prop)
                 .and_then(|tagged| string_of_tagged(&tagged))
-                .map(|t| FieldContent::of(&t));
+                .map(|t| FieldContent::by(analyzer, &t));
             (f as FieldId, content)
         })
         .collect();
@@ -258,8 +374,21 @@ pub fn document_at(
 }
 
 impl TermIndex {
-    /// Build over the given entity bodies at snapshot `ts`.
+    /// Build over the given entity bodies at snapshot `ts`, by the analyzer
+    /// an index has where none is named.
     pub fn build_over(
+        store: &Store,
+        group: &KeyPrefix,
+        fields: Vec<PropertyId>,
+        ts: u64,
+        bodies: impl IntoIterator<Item = Vec<u8>>,
+    ) -> TermIndex {
+        TermIndex::build_by(Analyzer::default(), store, group, fields, ts, bodies)
+    }
+
+    /// [`TermIndex::build_over`], every text read by `analyzer`.
+    pub fn build_by(
+        analyzer: Analyzer,
         store: &Store,
         group: &KeyPrefix,
         fields: Vec<PropertyId>,
@@ -292,7 +421,7 @@ impl TermIndex {
                     continue;
                 };
                 let key: BodyKey = Arc::from(body.as_slice());
-                let (freqs, dl) = text::term_freqs(&t);
+                let (freqs, dl) = analyzer.term_freqs(&t);
                 if dl == 0 {
                     continue;
                 }
@@ -320,6 +449,7 @@ impl TermIndex {
         counted!("store.term index built");
         TermIndex {
             fields: Arc::new(fields),
+            analyzer,
             entries: Arc::new(entries),
             added: Vec::new(),
             removed: Arc::new(BTreeSet::new()),
@@ -341,6 +471,12 @@ impl TermIndex {
     #[must_use]
     pub fn fields(&self) -> &[PropertyId] {
         &self.fields
+    }
+
+    /// The analyzer its documents are read by.
+    #[must_use]
+    pub fn analyzer(&self) -> Analyzer {
+        self.analyzer
     }
 
     /// The corpus totals.
@@ -381,10 +517,18 @@ impl TermIndex {
             .checked_div(samples)
             .unwrap_or_else(|| self.added.first().map_or(0, |(key, _, _)| key.term.len()));
         let posting = std::mem::size_of::<(FieldTerm, BodyKey, u32)>() + term;
+        (base + self.added.len()).saturating_mul(posting).saturating_add(self.docs_bytes())
+    }
+
+    /// The documents' part of [`TermIndex::approx_bytes`]: what every
+    /// [`TermIndex::with_changes`] copies, the postings of the base being
+    /// shared with the index it starts from. O(1).
+    #[must_use]
+    pub fn docs_bytes(&self) -> usize {
         let doc = std::mem::size_of::<DocLen>()
             + self.docs.first().map_or(0, |d| d.body.len())
             + self.fields.len() * std::mem::size_of::<u32>();
-        (base + self.added.len()).saturating_mul(posting).saturating_add(self.docs.len().saturating_mul(doc))
+        self.docs.len().saturating_mul(doc)
     }
 
     /// How many postings [`TermIndex::approx_bytes`] reads to size a term.
@@ -405,24 +549,16 @@ impl TermIndex {
                 .is_ok()
     }
 
-    /// Every live `(body, tf)` for one key, ascending by body.
-    fn posting(&self, k: &FieldTerm) -> Vec<(Vec<u8>, u32)> {
-        let lo = self.entries.partition_point(|(key, _, _)| key < k);
-        let hi = self.entries.partition_point(|(key, _, _)| key <= k);
-        let mut out: Vec<(Vec<u8>, u32)> = Vec::with_capacity(hi - lo);
-        for (_, body, tf) in &self.entries[lo..hi] {
-            if !self.base_is_stale(body) {
-                out.push((body.to_vec(), *tf));
-            }
+    /// The live postings of `term` in `field`, to be walked.
+    fn postings(&self, field: FieldId, term: &str) -> Postings<'_> {
+        Postings {
+            index: self,
+            base: run_of(&self.entries, field, term),
+            added: run_of(&self.added, field, term),
+            field: field as usize,
+            word: 0,
+            tf: 0,
         }
-        for (key, body, tf) in &self.added {
-            if key == k {
-                out.push((body.to_vec(), *tf));
-            }
-        }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out.dedup_by(|a, b| a.0 == b.0);
-        out
     }
 
     /// How many documents carry `k` — the document frequency.
@@ -432,7 +568,12 @@ impl TermIndex {
     /// nothing about the result looks unusual. The walk is the price of that.
     #[must_use]
     pub fn doc_freq(&self, k: &FieldTerm) -> u64 {
-        self.posting(k).len() as u64
+        let mut postings = self.postings(k.field, &k.term);
+        let (mut df, mut walked) = (0, 0);
+        while postings.advance(&mut walked).is_some() {
+            df += 1;
+        }
+        df
     }
 
     /// One document's field lengths, if it is in the population.
@@ -455,70 +596,141 @@ impl TermIndex {
     }
 
     /// As [`TermIndex::query`], keeping only the best `k` when `k` is given:
-    /// the SAME first `k` hits in the same order, selected in linear time and
-    /// sorted among themselves, instead of sorting every match to keep a few.
+    /// the SAME first `k` hits in the same order. For a caller nothing stops
+    /// and nothing meters; a statement's search is [`TermIndex::query_held`].
     #[must_use]
     pub fn query_top(&self, query: &str, k: Option<usize>) -> Vec<Hit> {
-        let tokens = text::analyse(query);
-        if tokens.is_empty() {
-            return Vec::new();
+        let mut unheard = |_: u64| Ok::<(), std::convert::Infallible>(());
+        match self.query_held(query, k, &mut Pace::new(&mut unheard)) {
+            Ok(hits) => hits,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`TermIndex::query_top`], telling `pace` what it holds as it goes and
+    /// ended by it.
+    ///
+    /// # Errors
+    /// What `pace`'s caller answered with.
+    pub fn query_held<E>(&self, query: &str, k: Option<usize>, pace: &mut Pace<'_, E>) -> Result<Vec<Hit>, E> {
+        self.query_by(self.analyzer, query, k, pace)
+    }
+
+    /// [`TermIndex::query_held`] of a question whose own text is read by
+    /// `analyzer`: the index's words are what its own made them.
+    ///
+    /// The postings of every word and field are walked side by side, one
+    /// document after another. So it holds a place for each word a field has,
+    /// and the hits it keeps — `k` of them, where `k` is given — and nothing
+    /// for a document it has passed.
+    ///
+    /// # Errors
+    /// What `pace`'s caller answered with.
+    pub fn query_by<E>(
+        &self,
+        analyzer: Analyzer,
+        query: &str,
+        k: Option<usize>,
+        pace: &mut Pace<'_, E>,
+    ) -> Result<Vec<Hit>, E> {
+        let question = Question::of(query, analyzer, pace)?;
+        if question.is_empty() {
+            return Ok(Vec::new());
         }
         let nf = self.fields.len();
-        let plan = QueryPlan::new(nf, tokens, &self.corpus, &mut |f, t| {
-            self.doc_freq(&FieldTerm {
-                field: f,
-                term: t.to_string(),
-            })
-        });
+        let mut plan = QueryPlan::new(nf, question, &self.corpus, pace)?;
+        let mut walked = 0usize;
 
-        // Gather every document any query token touches, with its per-field
-        // term frequencies. A BTreeMap and not a HashMap: iteration order
-        // reaches the result through the sort's tie-break, so it must not vary.
-        let mut acc: BTreeMap<Vec<u8>, Vec<Vec<u32>>> = BTreeMap::new();
-        for f in 0..nf {
-            for (i, token) in plan.tokens.iter().enumerate() {
-                let k = FieldTerm {
-                    field: f as FieldId,
-                    term: token.clone(),
-                };
-                for (body, tf) in self.posting(&k) {
-                    let e = acc
-                        .entry(body)
-                        .or_insert_with(|| vec![vec![0u32; plan.tokens.len()]; nf]);
-                    e[f][i] = tf;
+        // Fields in declaration order, then words by number: the order the
+        // sum takes them in, which a document's postings are met in below.
+        let mut lists: Vec<Postings<'_>> = Vec::new();
+        for field in 0..nf {
+            for word in 0..plan.question().words().len() {
+                pace.steps(1)?;
+                let mut postings = self.postings(field as FieldId, &plan.question().words()[word]);
+                postings.word = word;
+                let mut counted = postings.clone();
+                let mut df = 0u64;
+                while counted.advance(&mut walked).is_some() {
+                    df += 1;
+                    pace.steps(std::mem::take(&mut walked))?;
+                }
+                // Those of removed documents, past the last that stands.
+                pace.steps(std::mem::take(&mut walked))?;
+                if df > 0 {
+                    plan.weigh(field, word, df);
+                    pace.holds(LIST_BYTES)?;
+                    lists.push(postings);
                 }
             }
         }
 
-        let mut out: Vec<Hit> = Vec::with_capacity(acc.len());
-        for (body, tfs) in acc {
-            let Some(dl) = self.doc_len(&body) else {
+        // The document each list stands at, the least first.
+        let mut heads: BinaryHeap<Reverse<(&[u8], usize)>> = BinaryHeap::with_capacity(lists.len());
+        for (i, list) in lists.iter_mut().enumerate() {
+            if let Some(body) = list.advance(&mut walked) {
+                heads.push(Reverse((body, i)));
+            }
+            pace.steps(std::mem::take(&mut walked))?;
+        }
+        let mut found: Vec<Vec<(usize, u32)>> = vec![Vec::new(); nf];
+        let mut order: Vec<(usize, f64)> = Vec::new();
+        // The worst of the hits kept is at the top.
+        let mut best: BinaryHeap<Ranked<'_>> = BinaryHeap::new();
+        let mut passed_over = false;
+        while let Some(&Reverse((body, _))) = heads.peek() {
+            for row in &mut found {
+                row.clear();
+            }
+            while let Some(mut head) = heads.peek_mut() {
+                let Reverse((at, i)) = *head;
+                if at != body {
+                    break;
+                }
+                let list = &mut lists[i];
+                found[list.field].push((list.word, list.tf));
+                match list.advance(&mut walked) {
+                    Some(next) => *head = Reverse((next, i)),
+                    None => {
+                        PeekMut::pop(head);
+                    }
+                }
+                pace.steps(std::mem::take(&mut walked) + 1)?;
+            }
+            let Some(dl) = self.doc_len(body) else {
                 continue;
             };
-            let score = plan.score(&tfs, dl);
-            if score > 0.0 {
-                out.push(Hit { body, score });
+            pace.steps(plan.repeats())?;
+            let score = plan.score(&found, dl, &mut order);
+            if score <= 0.0 {
+                continue;
+            }
+            let hit = Ranked { score, body };
+            if k.is_some_and(|k| best.len() >= k) {
+                passed_over = true;
+                if let Some(mut worst) = best.peek_mut() {
+                    if hit < *worst {
+                        *worst = hit;
+                    }
+                }
+            } else {
+                pace.holds(HIT_BYTES + body.len() as u64)?;
+                best.push(hit);
             }
         }
-        let best_first = |a: &Hit, b: &Hit| b.score.total_cmp(&a.score).then_with(|| a.body.cmp(&b.body));
-        match k {
-            Some(k) if k < out.len() => {
-                // Every score is finite and positive and bodies are distinct,
-                // so the order is total and the selected k are exactly the
-                // first k of the full sort.
-                if k == 0 {
-                    out.clear();
-                } else {
-                    out.select_nth_unstable_by(k - 1, best_first);
-                    out.truncate(k);
-                    out.sort_by(best_first);
-                }
-                counted!("store.term index top-k queries");
-            }
-            _ => out.sort_by(best_first),
+        pace.tell()?;
+        if passed_over {
+            counted!("store.term index top-k queries");
         }
         counted!("store.term index queries");
-        out
+        Ok(best
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| Hit {
+                body: hit.body.to_vec(),
+                score: hit.score,
+            })
+            .collect())
     }
 
     /// Carry the index forward over a set of changes, or decline.
@@ -549,6 +761,10 @@ impl TermIndex {
         next.added.retain(|(_, body, _)| !changed.contains(&body[..]));
 
         let mut docs: Vec<DocLen> = (*next.docs).clone();
+        // Those that leave and those that join, in the order of their bodies as
+        // `changes` is: laid over the table in one walk each, after the loop,
+        // since one for each document is the product of the two numbers.
+        let (mut leaving, mut joining): (Vec<&Vec<u8>>, Vec<DocLen>) = (Vec::new(), Vec::new());
         for (body, change) in changes {
             let old = docs
                 .binary_search_by(|d| d.body[..].cmp(body))
@@ -564,7 +780,7 @@ impl TermIndex {
                         }
                     }
                     next.corpus.docs -= 1;
-                    docs.retain(|d| &d.body != body);
+                    leaving.push(body);
                 }
                 continue;
             }
@@ -613,14 +829,20 @@ impl TermIndex {
             }
             match docs.binary_search_by(|d| d.body[..].cmp(body)) {
                 Ok(i) => docs[i].len = len,
-                Err(i) => docs.insert(
-                    i,
-                    DocLen {
-                        body: body.clone(),
-                        len,
-                    },
-                ),
+                Err(_) => joining.push(DocLen {
+                    body: body.clone(),
+                    len,
+                }),
             }
+        }
+        if !leaving.is_empty() {
+            counted!("store.term index documents walked for those gone");
+            docs.retain(|d| leaving.binary_search(&&d.body).is_err());
+        }
+        if !joining.is_empty() {
+            // Two runs in order: one merge.
+            docs.append(&mut joining);
+            docs.sort_by(|a, b| a.body.cmp(&b.body));
         }
         next.docs = Arc::new(docs);
 
@@ -719,81 +941,11 @@ pub fn tf_factor(tf: u32, dl: u32, avgdl: f64, k1: f64, b: f64) -> f64 {
     tf * (k1 + 1.0) / (tf + k1 * norm)
 }
 
-/// A query, planned once.
-///
-/// The tokens are kept IN ORDER AND WITH MULTIPLICITY, so `'rust rust'` scores
-/// twice — as both the term-frequency path it replaces and a Lucene boolean
-/// query do.
-pub struct QueryPlan {
-    /// The analysed query tokens.
-    pub tokens: Vec<String>,
-    /// `[field][token position]`.
-    idf: Vec<Vec<f64>>,
-    /// `[field]`.
-    avgdl: Vec<f64>,
-    k1: f64,
-    b: f64,
-}
-
-impl QueryPlan {
-    /// Plan `tokens` against a corpus and a document-frequency lookup.
-    ///
-    /// The lookup is a callback so that the index arm and the fallback scan
-    /// build the plan from the SAME function with different sources — which is
-    /// what lets a differential test compare their scores bit for bit.
-    pub fn new(
-        fields: usize,
-        tokens: Vec<String>,
-        corpus: &Corpus,
-        df_of: &mut dyn FnMut(FieldId, &str) -> u64,
-    ) -> QueryPlan {
-        let mut idfs = Vec::with_capacity(fields);
-        let mut avgdl = Vec::with_capacity(fields);
-        for f in 0..fields {
-            let fid = f as FieldId;
-            avgdl.push(corpus.avgdl(fid));
-            idfs.push(
-                tokens
-                    .iter()
-                    .map(|t| idf(corpus.docs, df_of(fid, t)))
-                    .collect(),
-            );
-        }
-        QueryPlan {
-            tokens,
-            idf: idfs,
-            avgdl,
-            k1: K1,
-            b: B,
-        }
-    }
-
-    /// **THE ONE SUMMATION.** `tfs[field][token]`, `dl[field]`.
-    ///
-    /// Fields in declaration order, then tokens in query position. Both arms
-    /// call this, so both execute the identical sequence of `f64` additions and
-    /// a differential test can compare exactly rather than with an epsilon —
-    /// an epsilon large enough to absorb a reordering is large enough to stop
-    /// catching a real scoring change.
-    #[must_use]
-    pub fn score(&self, tfs: &[Vec<u32>], dl: &[u32]) -> f64 {
-        let mut acc = 0.0;
-        for f in 0..self.avgdl.len() {
-            for i in 0..self.tokens.len() {
-                let tf = tfs.get(f).and_then(|r| r.get(i)).copied().unwrap_or(0);
-                if tf == 0 {
-                    continue;
-                }
-                let d = dl.get(f).copied().unwrap_or(0);
-                acc += self.idf[f][i] * tf_factor(tf, d, self.avgdl[f], self.k1, self.b);
-            }
-        }
-        acc
-    }
-}
-
-/// Decode a tagged property value as a string, if it is one.
-fn string_of_tagged(tagged: &[u8]) -> Option<String> {
+/// Decode a tagged property value as a string, if it is one: the text an
+/// index reads of a property. Whoever chooses a build's documents by whether
+/// they have a word reads the text by this too, or the two disagree.
+#[must_use]
+pub fn string_of_tagged(tagged: &[u8]) -> Option<String> {
     let tag = Tag::from_byte(*tagged.first()?);
     if tag != Tag::STRING {
         return None;

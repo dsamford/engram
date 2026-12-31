@@ -1,0 +1,96 @@
+# What a program running an algorithm in process may count on: a stop from
+# another thread ends the run and no later statement, and a time given ends it.
+# Under a gate of ServerSeam's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-stop-from-another-thread-finds-no-run"
+gate = "D3"
+what = "a program that stops what a session runs, from another thread, stops nothing, and the run goes on for as long as it likes"
+file = "crates/engram-server/src/host.rs"
+old = '''
+statements.stop_on(self.id, engram_bolt::StopReason::Terminated)'''
+new = '''
+statements.stop_on(self.id + 1, engram_bolt::StopReason::Terminated)'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_algorithm_in_process_is_bounded_stopped_and_kept"
+fn = "another_thread_stops_a_run_and_no_later_statement"
+expect = "the run was never there to stop"
+
+[[canary]]
+name = "d3-a-stop-waits-its-turn-on-the-session"
+gate = "D3"
+what = "a C program that stops what a session runs, from another thread, is told the session is busy, since it is running what should be stopped"
+file = "crates/engram-capi/src/safe/session.rs"
+old = '''
+    Ok(entry.object().session_stopper()?.stop())
+'''
+new = '''
+    entry.object().session()?.with(|_| Ok(()))?;
+    Ok(entry.object().session_stopper()?.stop())
+'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+test = "an_algorithm_answers_through_c_in_each_mode"
+fn = "another_thread_stops_a_run_that_holds_its_session"
+expect = "a stop is refused for nothing"
+
+[[canary]]
+name = "d3-a-stopped-statement-says-its-session-has-ended"
+gate = "D3"
+what = "a program whose statement was stopped is told that its session has ended, and throws a good session away"
+file = "crates/engram/src/error.rs"
+old = '''
+        "Neo.ClientError.Transaction.Terminated",
+        ErrorCode::StatementStopped,
+'''
+new = '''
+        "Neo.ClientError.Transaction.Terminated",
+        ErrorCode::SessionClosed,
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_algorithm_in_process_is_bounded_stopped_and_kept"
+fn = "another_thread_stops_a_run_and_no_later_statement"
+expect = "another error than a stop's"
+
+[[canary]]
+name = "d3-a-stop-with-nothing-running-stops-the-next"
+gate = "D3"
+what = "a program that stops a session which runs nothing has its next statement stopped"
+file = "crates/engram-bolt/src/statements.rs"
+old = '''
+        handle.is_some_and(|h| h.stop(why))
+'''
+new = '''
+        handle.is_some_and(|h| h.stop(why)) || self.reset(connection) > 0
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_algorithm_in_process_is_bounded_stopped_and_kept"
+fn = "another_thread_stops_a_run_and_no_later_statement"
+expect = "MATCH (n:N) WHERE n.rank"
+
+[[canary]]
+name = "d3-a-time-given-to-a-statement-is-not-told"
+gate = "D3"
+what = "the time a program gives a statement or a typed operation is not told to the engine, and it runs to the database's own limit"
+file = "crates/engram/src/session.rs"
+old = '''
+        told_timeout(&mut extras, options.timeout);
+'''
+new = '''
+        told_timeout(&mut extras, options.timeout.filter(|_| options.read_only));
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_algorithm_in_process_is_bounded_stopped_and_kept"
+fn = "a_time_given_ends_an_endless_run_and_the_session_goes_on"
+expect = "was ended late"

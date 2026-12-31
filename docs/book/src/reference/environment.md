@@ -40,8 +40,8 @@ A width of 2 or more installs a thread pool and arms four things: the shared slo
 the graph-algorithm lane, and the parallel count fold unless `ENGRAM_NO_PARALLEL_FOLD` is set. Below 2, every
 statement runs on one thread, and `ENGRAM_PARALLEL_SLOTS` and `--no-algo-parallel` do nothing.
 
-At width 1 the analytical battery measures 1.3x-5.8x slower on eight of nine LSQB queries. The ninth goes the
-other way: q1 is 2.1x *slower* with parallelism on.
+In an earlier measurement, width 1 was 1.3x-5.8x slower on eight of nine LSQB queries. The ninth went the
+other way: q1 was 2.1x *slower* with parallelism on.
 
 The slot budget defaults to the width, so one analytical statement gets the full parallel fold, and a second
 one finds the pool empty and runs serially rather than contending for the same cores. Setting it to

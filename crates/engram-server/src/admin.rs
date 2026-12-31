@@ -125,16 +125,22 @@ use std::sync::{Arc, Mutex};
 
 mod columns;
 pub use columns::catalog_for;
+mod database_columns;
+mod file_roles;
+mod later_rights;
+mod databases;
+pub use databases::Open as OpenDatabases;
 
 use arc_swap::ArcSwap;
 use engram_audit::{AuditEvent, DdlTarget, Party, SchemaName, StatementDigest};
 use engram_authz::{
-    AUTHZ_NS, Action, AdminRight, AttrPredicate, BuiltinRole, CATALOGUE_KINDS, CatalogueRow, Effect, Grant,
+    AUTHZ_NS, Action, AdminRight, AttrPredicate, BuiltinRole, CATALOGUE_KINDS, CatalogueError, CatalogueRow, Effect, Grant,
     PendingRequest, PolicyError, PolicySnapshot, RequestOp, Resource, RoleKey,
 };
 use engram_bolt::{AdminContext, AdminExecutor, AdminRefusal};
 use engram_cypher::{AdminCmd, AdminResource, AdminUser, Value};
 use engram_graph::QueryResult;
+use engram_graph::going::What;
 use engram_key::{KeyPrefix, Kind, Namespace, Partition, Realm};
 use engram_observe::{Canary, Gate, Registration, Subsystem, counted, sometimes};
 use engram_store::{
@@ -213,6 +219,303 @@ pub struct BackupSource {
     /// close joins it, and a stop ends the copy at its next run of blocks,
     /// the backup left marked incomplete.
     pub control: Arc<crate::control::Control>,
+    /// What a backup asked for leaves free on its target's volume beside its
+    /// copy ([`crate::ServerConfig::backup_reserve_mb`], in bytes), where it was
+    /// set.
+    pub reserve_bytes: Option<u64>,
+}
+
+/// What a backup leaves free on its target's volume beside its copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reserve {
+    /// So many bytes, as the operator or the program set it.
+    Kept(u64),
+    /// Nothing was set, and the backup runs without anybody there: the larger of
+    /// a twentieth of the volume and [`BACKUP_RESERVE_FLOOR_BYTES`].
+    Share,
+    /// Nothing was set, and somebody asked for this backup now: room for the
+    /// backup itself is enough.
+    Unasked,
+}
+
+/// Why a backup to `to` of a store whose segments and log take `segments` and
+/// `log` bytes is not begun on a volume with `free` bytes free, `reserve` of them
+/// to be kept, or `None` where it has room (ledger L-2377). With a reserve the
+/// copy counts a tenth of the segments more, for what is sealed while it runs.
+/// The target may be on the write-ahead log's volume, and a log that cannot grow
+/// stops the server.
+fn no_room(free: u64, segments: u64, log: u64, reserve: Option<u64>, to: &str) -> Option<String> {
+    let held = segments.saturating_add(log);
+    let Some(reserve) = reserve else {
+        return (free < held).then(|| {
+            format!(
+                "the backup directory's volume has {} MB free, under the {} MB of the store's segments and its log: \
+                 the backup to '{to}' was not begun",
+                free >> 20,
+                held >> 20
+            )
+        });
+    };
+    let copy = held.saturating_add(segments / 10);
+    (free < copy.saturating_add(reserve)).then(|| {
+        format!(
+            "the backup directory's volume has {} MB free, under the {} MB the copy takes (the store's \
+             segments, {} MB, its log, {} MB, and a tenth of the segments more) and the {} MB reserve kept \
+             free beside it (--backup-reserve-mb, the setting `backup_reserve_mb`): the backup to '{to}' was not begun",
+            free >> 20,
+            copy >> 20,
+            segments >> 20,
+            log >> 20,
+            reserve >> 20
+        )
+    })
+}
+
+/// Whether the volume `on` is on has room for a copy of the store at
+/// `paged_dir` and `reserve` beside it, or why a backup to `to` is not begun
+/// ([`no_room`]).
+fn room_for_a_backup(
+    on: &std::path::Path,
+    paged_dir: &std::path::Path,
+    reserve: Reserve,
+    to: &str,
+) -> Result<(), String> {
+    room_but_for(on, paged_dir, reserve, to, &|| 0)
+}
+
+/// [`room_for_a_backup`], which says so where the backup would have room but
+/// for what the oldest backups hold: `standing` says how many bytes those are
+/// that go once it has finished, and is asked only when it is short.
+fn room_but_for(
+    on: &std::path::Path,
+    paged_dir: &std::path::Path,
+    reserve: Reserve,
+    to: &str,
+    standing: &dyn Fn() -> u64,
+) -> Result<(), String> {
+    let kept = match reserve {
+        Reserve::Kept(bytes) => Some(bytes),
+        Reserve::Unasked => None,
+        Reserve::Share => match fs4::total_space(on) {
+            Ok(total) => Some((total / 20).max(BACKUP_RESERVE_FLOOR_BYTES)),
+            Err(e) => {
+                return Err(format!(
+                    "the backup directory's volume size could not be read ({e}), which the reserve kept free \
+                     on it is judged by: the backup to '{to}' was not begun"
+                ));
+            }
+        },
+    };
+    let free = match backups_free_space(on) {
+        Ok(free) => free,
+        // Nothing is to be kept, and the copy itself says when it finds no room.
+        Err(_) if reserve == Reserve::Unasked => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "the backup directory's free space could not be read ({e}): the backup to '{to}' was not begun"
+            ));
+        }
+    };
+    let segments = crate::paged_backup::store_bytes(paged_dir);
+    let log = engram_log::wal_path(paged_dir)
+        .ok()
+        .and_then(|wal| std::fs::metadata(wal).ok())
+        .map_or(0, |m| m.len());
+    let Some(why) = no_room(free, segments, log, kept, to) else {
+        return Ok(());
+    };
+    let back = standing();
+    if back > 0 && no_room(free.saturating_add(back), segments, log, kept, to).is_none() {
+        return Err(format!(
+            "{why}; only the oldest backup still there is in its way, which stays until a newer one has finished: \
+             without its {} MB the volume would have {} MB free",
+            back >> 20,
+            free.saturating_add(back) >> 20
+        ));
+    }
+    Err(why)
+}
+
+/// The bytes a backup of the store at `paged_dir` is reckoned to take, as
+/// [`no_room`] reckons them: its segments and a tenth more, and its log.
+fn copy_of_the_store(paged_dir: &std::path::Path) -> u64 {
+    let segments = crate::paged_backup::store_bytes(paged_dir);
+    let log = engram_log::wal_path(paged_dir)
+        .ok()
+        .and_then(|wal| std::fs::metadata(wal).ok())
+        .map_or(0, |m| m.len());
+    segments.saturating_add(segments / 10).saturating_add(log)
+}
+
+/// What a backup into `dir` leaves free on the volume of the store at
+/// `paged_dir`, `set` or else the share, or `None` where `dir` lies on another.
+/// Judged from the nearest directory that is there, as a backup makes its own.
+fn reserve_beside_the_store(dir: &std::path::Path, set: Option<u64>, paged_dir: &std::path::Path) -> Option<u64> {
+    let on = dir.ancestors().find(|p| p.is_dir())?;
+    if !on_one_volume(on, paged_dir) {
+        return None;
+    }
+    Some(set.unwrap_or_else(|| {
+        fs4::total_space(on).map_or(BACKUP_RESERVE_FLOOR_BYTES, |total| (total / 20).max(BACKUP_RESERVE_FLOOR_BYTES))
+    }))
+}
+
+/// A backup to `to` is asked for by hand: until what this gives is dropped, a
+/// paged merge leaves it its room, as it does a round that runs. `None` where
+/// it goes to another volume than the store's.
+fn asked_by_hand(source: &BackupSource, to: &str) -> Option<crate::backup_rounds::AskedByHand> {
+    let target = std::path::absolute(to).unwrap_or_else(|_| std::path::PathBuf::from(to));
+    let reserve = reserve_beside_the_store(&target, source.reserve_bytes, &source.paged_dir)?;
+    let room = copy_of_the_store(&source.paged_dir).saturating_add(reserve);
+    Some(source.control.rounds().asked_by_hand(room))
+}
+
+/// Whether two directories lie on one volume; so where that cannot be told.
+fn on_one_volume(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    let volume = |p: &std::path::Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).ok().map(|m| m.dev())
+    };
+    #[cfg(not(unix))]
+    let volume = |p: &std::path::Path| {
+        let whole = std::fs::canonicalize(p).ok()?;
+        whole.components().next().map(|c| c.as_os_str().to_owned())
+    };
+    match (volume(a), volume(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// What the volume of `on` has free for a backup. A test says it for its own
+/// thread, since it cannot fill a volume.
+fn backups_free_space(on: &std::path::Path) -> std::io::Result<u64> {
+    #[cfg(test)]
+    if let Some(free) = a_schedules_rounds::FREE.with(std::cell::Cell::get) {
+        return Ok(free);
+    }
+    fs4::available_space(on)
+}
+
+/// [`room_for_a_backup`] for a target named by whoever asks, which may not be
+/// there yet: asked of the nearest directory above it that is. `unset`: what
+/// holds where no reserve was set.
+fn room_at(source: &BackupSource, to: &str, unset: Reserve) -> Result<(), String> {
+    let target = std::path::absolute(to).unwrap_or_else(|_| std::path::PathBuf::from(to));
+    let on = target.ancestors().find(|p| p.is_dir()).unwrap_or(&target);
+    room_for_a_backup(on, &source.paged_dir, source.reserve_bytes.map_or(unset, Reserve::Kept), to)
+}
+
+/// The backups a program takes of its own database, one at a time
+/// ([`crate::host::Host::backup`]): of one whose sessions do not authenticate,
+/// which has no [`Administration`] to back it up by statement. By the same body
+/// and on the same terms; where the configuration keeps an audit trail, on it.
+pub(crate) struct OwnBackups {
+    store: Store,
+    trail: Option<crate::audit::AuditHandle>,
+    source: BackupSource,
+    backups: Arc<Mutex<BackupState>>,
+}
+
+/// Why a program's backup was not taken.
+#[derive(Debug)]
+pub enum NotBackedUp {
+    /// The database authenticates its sessions: `BACKUP STORE` is a right.
+    Authenticates,
+    /// It keeps no paged store.
+    NotPaged,
+    /// The database is closing, or poisoned.
+    Refused(crate::host::Refused),
+    /// One is running, to this directory.
+    Running(String),
+    /// Too little room on the target's volume, or the audit trail refused its
+    /// start: what was said.
+    NotBegun(String),
+    /// It failed. A directory it had begun is marked incomplete.
+    Failed(crate::backup::BackupError),
+}
+
+impl OwnBackups {
+    pub(crate) fn new(store: Store, trail: Option<crate::audit::AuditHandle>, source: BackupSource) -> OwnBackups {
+        OwnBackups { store, trail, source, backups: Arc::default() }
+    }
+
+    /// Back the store up to `to`, and wait for its end. On a thread of the
+    /// database's control, so that a close ends the copy at its next run of
+    /// blocks and joins it.
+    pub(crate) fn run(&self, to: &str) -> Result<crate::paged_backup::PagedManifest, NotBackedUp> {
+        let by_hand = asked_by_hand(&self.source, to);
+        room_at(&self.source, to, Reserve::Share).map_err(NotBackedUp::NotBegun)?;
+        let run = begin_in(&self.backups, self.store.at_rest().is_some(), to, crate::unix_ms(), false, |event| {
+            match &self.trail {
+                Some(t) => crate::unmade::before_the_act(|| {
+                    t.durable(SYSTEM_REALM, None, None, event, std::time::Duration::from_secs(30))
+                })
+                    .map(|_| ())
+                    .map_err(|_| AdminRefusal::audit_unavailable()),
+                None => Ok(()),
+            }
+        })
+        .map_err(|e| match e {
+            NotBegun::Running(other) => NotBackedUp::Running(other.to),
+            NotBegun::Refused(e) => NotBackedUp::NotBegun(e.message),
+        })?;
+        let job = BackupJob {
+            store: self.store.clone(),
+            trail: self.trail.clone(),
+            backups: Arc::clone(&self.backups),
+            clock: crate::unix_ms,
+            source: self.source.clone(),
+            run,
+            by_hand,
+        };
+        let (tell, told) = std::sync::mpsc::channel();
+        let spawned = self.source.control.spawn("engram-backup", move || {
+            let _ = tell.send(run_backup(job));
+        });
+        let ended = match spawned {
+            Ok(()) => told.recv().map_err(|_| std::io::Error::other("the backup's thread ended without a word")),
+            Err(e) => Err(e),
+        };
+        match ended {
+            Ok(done) => done.map_err(NotBackedUp::Failed),
+            Err(e) => {
+                self.backups.lock().unwrap_or_else(|e| e.into_inner()).running = None;
+                Err(NotBackedUp::Failed(crate::backup::BackupError::Io(e)))
+            }
+        }
+    }
+}
+
+/// Take the one place a backup runs in ([`Administration::begin_backup`]).
+fn begin_in(
+    backups: &Mutex<BackupState>,
+    sealed: bool,
+    to: &str,
+    started_ms: u64,
+    scheduled: bool,
+    record: impl FnOnce(AuditEvent) -> Result<(), AdminRefusal>,
+) -> Result<BackupRun, NotBegun> {
+    let mut state = backups.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(run) = &state.running {
+        return Err(NotBegun::Running(run.clone()));
+    }
+    let what = match (scheduled, sealed) {
+        (false, true) => "backup started",
+        (false, false) => "backup started, in the clear",
+        (true, true) => "scheduled backup started",
+        (true, false) => "scheduled backup started, in the clear",
+    };
+    record(AuditEvent::privileged_on(what, SchemaName(to.to_string()))).map_err(NotBegun::Refused)?;
+    let run = BackupRun {
+        to: to.to_string(),
+        started_ms,
+        sealed,
+        scheduled,
+    };
+    state.running = Some(run.clone());
+    Ok(run)
 }
 
 /// The backup running, and the last one and how it ended.
@@ -237,6 +540,26 @@ struct BackupDone {
     segments: usize,
     bytes: u64,
     records: u64,
+    /// The sequence of the first of those records, and the head the backup was
+    /// cut at: it holds each record from the one up to the other.
+    first_seq: u64,
+    head_seq: u64,
+}
+
+impl BackupDone {
+    /// The log's line of the end of `run`.
+    fn line(&self, run: &BackupRun) -> String {
+        format!(
+            "backup to '{}' finished: {} segment(s), {} MB, {} log record(s) from sequence {} up to the head at {}{}",
+            run.to,
+            self.segments,
+            self.bytes >> 20,
+            self.records,
+            self.first_seq,
+            self.head_seq,
+            if run.sealed { "" } else { ", in the clear" }
+        )
+    }
 }
 
 /// The backup schedule a server keeps (ledger L-2377, `--backup-dir`): a
@@ -246,7 +569,7 @@ struct BackupDone {
 pub struct BackupSchedule {
     /// Where each scheduled backup is made, as `engram-<UTC moment>`
     /// (`engram-20261130T044000Z`): absolute, and neither inside the store's
-    /// directory nor beside its log (`crate::backup_schedule_admitted`).
+    /// directory nor inside its log's own (`crate::backup_schedule_admitted`).
     pub dir: std::path::PathBuf,
     /// From one round to the next.
     pub every: std::time::Duration,
@@ -284,6 +607,12 @@ enum ScheduledRound {
     /// The round's backup failed, or was never begun, for this reason: no
     /// backup was deleted but the partial copy the round itself made.
     Failed(String),
+    /// The backups' volume has no room for it, or its room cannot be read:
+    /// nothing was begun.
+    NoRoom(String),
+    /// A paged merge ran for as long as a round waits for one: nothing was
+    /// begun.
+    MergeRan(String),
 }
 
 /// What a backup's run holds of the server: the parts of [`Administration`]
@@ -297,6 +626,9 @@ struct BackupJob {
     clock: fn() -> u64,
     source: BackupSource,
     run: BackupRun,
+    /// What paged merges see of a backup asked for by hand; a round's is held
+    /// by the schedule.
+    by_hand: Option<crate::backup_rounds::AskedByHand>,
 }
 
 /// Run the backup `job` holds from its cut to its end, on the calling
@@ -306,7 +638,7 @@ struct BackupJob {
 /// (ledger L-2377): the thread a `BACKUP STORE` starts runs it, and so does
 /// the schedule's, so a backup behaves alike whichever began it. A stop ends
 /// the copy at its next run of blocks, the backup left marked incomplete.
-fn run_backup(job: BackupJob) -> Result<BackupDone, String> {
+fn run_backup(job: BackupJob) -> Result<crate::paged_backup::PagedManifest, crate::backup::BackupError> {
     let BackupJob {
         store,
         trail,
@@ -314,11 +646,12 @@ fn run_backup(job: BackupJob) -> Result<BackupDone, String> {
         clock,
         source,
         run,
+        by_hand,
     } = job;
     let dest = std::path::PathBuf::from(&run.to);
     let stop = source.control.stop_flag();
-    let result = engram_log::wal_path(&source.paged_dir)
-        .map_err(|e| format!("the store's log cannot be found: {e}"))
+    let taken = engram_log::wal_path(&source.paged_dir)
+        .map_err(|e| std::io::Error::other(format!("the store's log cannot be found: {e}")).into())
         .and_then(|wal| {
             let opts = crate::paged_backup::PagedBackupOptions {
                 paged_dir: &source.paged_dir,
@@ -328,13 +661,18 @@ fn run_backup(job: BackupJob) -> Result<BackupDone, String> {
                 after_cut: None,
                 stop: Some(&stop),
             };
-            crate::paged_backup::backup_paged(&store, &dest, &opts).map_err(|e| e.to_string())
-        })
-        .map(|m| BackupDone {
+            crate::paged_backup::backup_paged(&store, &dest, &opts)
+        });
+    let result = match &taken {
+        Ok(m) => Ok(BackupDone {
             segments: m.segments.len(),
             bytes: m.segments.iter().map(|s| s.bytes).fold(0u64, u64::saturating_add),
             records: m.wal_entries,
-        });
+            first_seq: m.wal_first_seq,
+            head_seq: m.head_seq,
+        }),
+        Err(e) => Err(e.to_string()),
+    };
     let (finished, failed) = if run.scheduled {
         ("scheduled backup finished", "scheduled backup failed")
     } else {
@@ -359,24 +697,23 @@ fn run_backup(job: BackupJob) -> Result<BackupDone, String> {
         Ok(d) => {
             crate::counters::BACKUP_LAST_SUCCESS_SECONDS
                 .store(run.started_ms / 1000, std::sync::atomic::Ordering::Relaxed);
-            engram_observe::log_line!(
-                "[engram-server] backup to '{}' finished: {} segment(s), {} MB, {} log record(s){}",
-                run.to,
-                d.segments,
-                d.bytes >> 20,
-                d.records,
-                if run.sealed { "" } else { ", in the clear" }
-            );
+            engram_observe::log_line!("[engram-server] {}", d.line(&run));
         }
         Err(e) => {
-            crate::counters::BACKUPS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A round's is counted once for the round, as it ends
+            // ([`Administration::settle_a_round`]).
+            if !run.scheduled {
+                crate::counters::BACKUPS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             engram_observe::log_warn!("[engram-server] backup to '{}' FAILED: {e}", run.to);
         }
     }
+    // Before it is said to have ended.
+    drop(by_hand);
     let mut state = backups.lock().unwrap_or_else(|e| e.into_inner());
     state.running = None;
-    state.last = Some((run, clock(), result.clone()));
-    result
+    state.last = Some((run, clock(), result));
+    taken
 }
 
 /// The name of the directory a scheduled backup begun at `ms` is made in:
@@ -455,6 +792,27 @@ fn newest_complete_backup(dir: &std::path::Path) -> Option<u64> {
 /// the future, and an alert on its age would never fire. `None` with none.
 fn seeded_last_success(newest: Option<u64>, now_ms: u64) -> Option<u64> {
     newest.map(|at| at.min(now_ms) / 1000)
+}
+
+/// The bytes a round's backup gives back in `dir` once it has finished: those
+/// of the oldest complete backups, past the newest `keep` with it among them.
+fn given_back_by_a_round(dir: &std::path::Path, keep: u32) -> u64 {
+    let complete: Vec<ScheduledBackup> = scheduled_backups(dir).into_iter().filter(|b| b.complete).collect();
+    let keep = usize::try_from(keep.max(1)).unwrap_or(usize::MAX);
+    let going = complete.len().saturating_add(1).saturating_sub(keep);
+    let files = |d: &std::path::Path| -> u64 {
+        std::fs::read_dir(d).map_or(0, |rd| {
+            rd.filter_map(Result::ok)
+                .filter_map(|e| e.metadata().ok())
+                .filter(std::fs::Metadata::is_file)
+                .fold(0u64, |a, m| a.saturating_add(m.len()))
+        })
+    };
+    complete
+        .iter()
+        .take(going)
+        .map(|b| files(&b.path).saturating_add(files(&b.path.join(crate::paged_backup::SEGMENTS))))
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Prune a backup schedule's directory, `dir`, once a round's backup
@@ -683,6 +1041,9 @@ pub struct Administration {
     requests: Mutex<BTreeMap<String, PendingRequest>>,
     options: AdminOptions,
     evict: Box<dyn Fn(Gone) + Send + Sync>,
+    /// What ends the statements and transactions on what is dropped: set
+    /// once the resolver is, or not at all where nothing is served.
+    ends: std::sync::OnceLock<Arc<crate::ends::Ends>>,
     /// The server's graphs, reached through its resolver — set once the
     /// resolver exists, which is after this. Column statements install a
     /// graph's encrypted properties on it and rewrite its values.
@@ -751,6 +1112,10 @@ pub struct Administration {
     /// disk and then fail while the sweep runs. `Err` says why the key table
     /// could not list them.
     made_before_start: Result<BTreeSet<engram_crypto::KeyId>, String>,
+    /// The grants the start found void, until they are on the record.
+    void_rights: later_rights::Waiting,
+    /// What the file's roles make void of the catalogue.
+    file_roles: file_roles::FileRoles,
 }
 
 /// A hook a test arms at a named point of a statement
@@ -804,6 +1169,9 @@ pub enum Gone {
     Realm(Realm),
     /// A namespace dropped (`DROP NAMESPACE`): its graph alone.
     Namespace(Realm, Namespace),
+    /// A database dropped: its graph alone, and its rows queued with no purge
+    /// of their own.
+    Database(Realm, Namespace),
 }
 
 /// What a boot learned from the catalogue.
@@ -842,11 +1210,17 @@ impl Administration {
         let mut notices = Vec::new();
         let mut requests = BTreeMap::new();
         let mut holds = BTreeMap::new();
-        let rows = settle(&store, &registry.load(), &cap, &mut notices)?;
+        let (rows, mut void) = settle(&store, &registry.load(), &cap, &mut notices)?;
+        let file_roles = file_roles::FileRoles::of(&base, &rows);
         // Each binding a release before role names were scoped to realms
         // wrote, and the binding it is: rewritten below, naming its realm.
         let mut upgraded = Vec::new();
         for row in rows {
+            // Before the later rights' rule, which takes a grant away whose
+            // role is not there: this one stays, and counts for nothing.
+            if file_roles.takes(&base, &row) {
+                continue;
+            }
             if let CatalogueRow::Request(r) = &row {
                 requests.insert(r.id.clone(), r.clone());
                 continue;
@@ -860,7 +1234,7 @@ impl Administration {
             // the one its name resolves to now; a name that two realms hold
             // since does not say which, and the binding is not applied.
             if let CatalogueRow::LegacyBinding { issuer, subject, role } = &row {
-                match snap.resolve_role(role).and_then(|(realm, _)| {
+                match file_roles.one_is_meant(role).and_then(|()| snap.resolve_role(role)).and_then(|(realm, _)| {
                     snap.bind_in(issuer, subject, realm, role)?;
                     Ok(realm)
                 }) {
@@ -891,6 +1265,9 @@ impl Administration {
                 }
                 continue;
             }
+            if !void.lets(&snap, &row) {
+                continue;
+            }
             if let Err(e) = snap.apply(&row) {
                 counted!("admin.catalogue rows skipped at boot");
                 notices.push(format!("a catalogue row was not applied: {e}"));
@@ -916,7 +1293,7 @@ impl Administration {
                     value: StoredValue::Plain(new.encode()),
                 });
             }
-            in_catalogue(&store, || system_commit(&store, &registry.load(), &cap, AUTHZ_NS, writes))
+            in_catalogue(&store, || void.commit(&store, &registry.load(), &cap, writes))
                 .map_err(OverlayError::Store)
                 .and_then(|written| written)
                 .map_err(|e| format!("the security catalogue's bindings could not be rewritten: {e}"))?;
@@ -990,6 +1367,8 @@ impl Administration {
             notices.extend(said);
             unmoved = left;
         }
+        void.with_the_dead(&mut snap, &base);
+        notices.extend(void.said());
         // Before anything of this process can make a column key: what the
         // boot's sweep may destroy is what an earlier process left (L-1795).
         let made_before_start = match (store.at_rest(), options.directory.as_deref()) {
@@ -1045,6 +1424,7 @@ impl Administration {
                 realm.0, realm.0, realm.0
             )
         }));
+        weakened.extend(file_roles.said());
         Ok(Loaded {
             admin: Arc::new(Administration {
                 store,
@@ -1055,6 +1435,7 @@ impl Administration {
                 requests: Mutex::new(requests),
                 options,
                 evict,
+                ends: std::sync::OnceLock::new(),
                 graphs: std::sync::OnceLock::new(),
                 lock: Mutex::new(()),
                 approving: RealmHolds::default(),
@@ -1070,6 +1451,8 @@ impl Administration {
                 erasures_unconfirmed: Mutex::new(BTreeSet::new()),
                 column_keys_unmoved: std::sync::atomic::AtomicUsize::new(unmoved),
                 made_before_start,
+                void_rights: later_rights::Waiting::new(void),
+                file_roles,
             }),
             notices,
             weakened,
@@ -1080,6 +1463,27 @@ impl Administration {
     /// ignored.
     pub fn set_graphs(&self, resolver: Arc<engram_bolt::GraphResolver>) {
         let _ = self.graphs.set(resolver);
+    }
+
+    /// Hand administration what ends the statements on a graph it drops.
+    /// Once; later calls are ignored.
+    pub(crate) fn set_ends(&self, ends: Arc<crate::ends::Ends>) {
+        let _ = self.ends.set(ends);
+    }
+
+    /// Let go of the texts of the statements the graph was sent, whose
+    /// literals may be values of a property encrypted now.
+    fn let_go_of_texts(&self, realm: Realm, ns: Namespace) {
+        if let Some(ends) = self.ends.get() {
+            ends.let_go_of_texts(realm, ns);
+        }
+    }
+
+    /// End what stands on `what`, whose keys are destroyed.
+    fn end_what_stands_on(&self, what: What) {
+        if let Some(ends) = self.ends.get() {
+            ends.end(what);
+        }
     }
 
     /// Hand administration the audit trail, which a legal hold is placed in
@@ -1191,7 +1595,7 @@ impl Administration {
     /// dropped, a realm shredded ([`crate::Served::retire`]).
     fn commit(&self, writes: Vec<SystemWrite>, next: PolicySnapshot) -> Result<(), AdminRefusal> {
         if !writes.is_empty() {
-            in_catalogue(&self.store, || system_commit(&self.store, &self.registry.load(), &self.cap, AUTHZ_NS, writes))
+            in_catalogue(&self.store, || self.void_rights.commit(&self.store, &self.registry.load(), &self.cap, writes))
                 .map_err(OverlayError::Store)
                 .and_then(|written| written)
                 .map_err(|e| failed_over(SYSTEM_REALM, "the security catalogue could not be written", &e))
@@ -1255,7 +1659,7 @@ fn catalogue_view(store: &Store) -> Arc<engram_store::KeyView> {
 /// Run `f`, work on the catalogue, under [`catalogue_view`]. `Err`: the view
 /// refused something, so what `f` answered was built across a read answered
 /// as absent, or its keys could not be had.
-fn in_catalogue<R>(store: &Store, f: impl FnOnce() -> R) -> Result<R, engram_store::StoreError> {
+pub(crate) fn in_catalogue<R>(store: &Store, f: impl FnOnce() -> R) -> Result<R, engram_store::StoreError> {
     // Inside work whose own view refused something — a graph's
     // administration that met a read it was refused — nothing of it is
     // recorded: a fresh view of its own would not know.
@@ -1277,13 +1681,13 @@ fn in_catalogue<R>(store: &Store, f: impl FnOnce() -> R) -> Result<R, engram_sto
 
 /// A catalogue's rows of one kind, each as it is stored: its key's body and
 /// its value.
-type StoredRows = Vec<(Vec<u8>, Vec<u8>)>;
+pub(crate) type StoredRows = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Every row of kind `kind` the catalogue holds, as each is stored, read
 /// under [`catalogue_view`]: once the boot completes the store refuses a read
 /// with no view, and a statement's own view holds no row of the catalogue. A
 /// read the view refused is refused here, never answered as no rows.
-fn stored_catalogue_rows(store: &Store, kind: Kind) -> Result<StoredRows, AdminRefusal> {
+pub(crate) fn stored_catalogue_rows(store: &Store, kind: Kind) -> Result<StoredRows, AdminRefusal> {
     let prefix = KeyPrefix {
         realm: SYSTEM_REALM,
         namespace: AUTHZ_NS,
@@ -1350,7 +1754,7 @@ fn settle(
     registry: &NamespaceRegistry,
     cap: &SystemWriteCap,
     notices: &mut Vec<String>,
-) -> Result<Vec<CatalogueRow>, String> {
+) -> Result<(Vec<CatalogueRow>, later_rights::Void), String> {
     in_catalogue(store, || settle_in_view(store, registry, cap, notices))
         .map_err(|e| format!("the security catalogue: {e}"))?
 }
@@ -1361,8 +1765,10 @@ fn settle_in_view(
     registry: &NamespaceRegistry,
     cap: &SystemWriteCap,
     notices: &mut Vec<String>,
-) -> Result<Vec<CatalogueRow>, String> {
+) -> Result<(Vec<CatalogueRow>, later_rights::Void), String> {
     let mut found = Vec::new();
+    // What is passed over: its key and its value.
+    let mut to_come = Vec::new();
     for kind in CATALOGUE_KINDS {
         let prefix = KeyPrefix {
             realm: SYSTEM_REALM,
@@ -1371,14 +1777,28 @@ fn settle_in_view(
             partition: PARTITION,
         };
         for (body, value) in store.scan(&prefix) {
-            let row = CatalogueRow::decode(kind, &value).map_err(|e| format!("the security catalogue: {e}"))?;
+            if kind == Kind::LATER_GRANT && body == later_rights::MARK {
+                continue;
+            }
+            let row = match CatalogueRow::decode(kind, &value) {
+                Ok(row) => row,
+                // Of a version to come: it stays, for that one, and gives
+                // nobody anything here.
+                Err(e @ CatalogueError::UnknownRight(..)) => {
+                    notices.push(format!("the security catalogue holds {e}: it is passed over"));
+                    to_come.push((body, value));
+                    continue;
+                }
+                Err(e) => return Err(format!("the security catalogue: {e}")),
+            };
             found.push((kind, body, row));
         }
     }
+    let void = later_rights::Void::of(store, &found);
     // Asked only of a catalogue that holds something: the stable key is
     // created on first use, and an empty catalogue needs none.
     let hasher = match store.at_rest() {
-        Some(ar) if !found.is_empty() => Some(
+        Some(ar) if !(found.is_empty() && to_come.is_empty()) => Some(
             ar.name_hasher(SYSTEM_REALM, AUTHZ_NS)
                 .map_err(|e| format!("the security catalogue's key: {e}"))?,
         ),
@@ -1528,6 +1948,19 @@ fn settle_in_view(
         }
         settled.push(((rank, key), row));
     }
+    // A right to come moves with the rest, or the version that knows it finds
+    // it under another key in a settled catalogue, and refuses it.
+    if sealed && !was_settled {
+        for (body, value) in to_come {
+            let Some(id) = engram_authz::passed_over_identity(&value).filter(|id| body == unkeyed_key(id)) else {
+                continue;
+            };
+            let kind = Kind::LATER_GRANT;
+            deletes.push(SystemWrite::Delete { kind, partition: PARTITION, body });
+            puts.push(SystemWrite::Put { kind, partition: PARTITION, body: key_of(&id), value: StoredValue::Plain(value) });
+            counted!("admin.catalogue rows moved under their key at boot");
+        }
+    }
     if before_opt_in > 0 && after_opt_in > 0 {
         counted!("admin.catalogues found keyed apart by an earlier build");
         notices.push(format!(
@@ -1554,7 +1987,7 @@ fn settle_in_view(
     if !puts.is_empty() || !deletes.is_empty() {
         let moved = puts.len() > usize::from(record) || !deletes.is_empty();
         deletes.append(&mut puts);
-        system_commit(store, registry, cap, AUTHZ_NS, deletes)
+        void.commit(store, registry, cap, deletes)
             .map_err(|e| format!("the security catalogue's rows could not be settled under their keys: {e}"))?;
         if moved {
             sometimes!("admin.a boot settled catalogue rows under the key a statement computes", true);
@@ -1565,7 +1998,7 @@ fn settle_in_view(
     }
     // In the order every later boot's scan meets them.
     settled.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(settled.into_iter().map(|(_, row)| row).collect())
+    Ok((settled.into_iter().map(|(_, row)| row).collect(), void))
 }
 
 /// Settle the catalogue of a directory that seals at rest and boots with
@@ -1953,9 +2386,9 @@ thread_local! {
     static UNMADE: std::cell::Cell<Unmade> = const { std::cell::Cell::new(Unmade { changes: 0, failed: false }) };
 }
 
-/// The record that a statement's change, on the record before its catalogue
-/// commit, was not made: the commit failed (L-2035).
-const CHANGE_NOT_MADE: &str = "change not made";
+// The record that a statement's change, on the record before its catalogue
+// commit, was not made: the commit failed (L-2035).
+use crate::unmade::CHANGE_NOT_MADE;
 
 /// The approval running on this thread puts its own outcome on the record:
 /// its operation ran, or failed past the step it cannot take back, so what
@@ -1974,11 +2407,28 @@ fn is_change(event: &AuditEvent) -> bool {
     }
 }
 
+/// Whether `event` is the record of a change still to be made: a change's, and
+/// not that of an approval whose operation ran.
+pub(crate) fn is_ahead(event: &AuditEvent) -> bool {
+    match event {
+        AuditEvent::Privileged { op, .. } if op.starts_with("approved, ") => false,
+        AuditEvent::Key { .. } => true,
+        _ => is_change(event),
+    }
+}
+
 /// Record `event`, durable before this returns (remediation plan M29): the
-/// record a change follows.
+/// record a change follows. Where the trail does not confirm it, the change is
+/// refused, and the trail says so behind a record that stands all the same
+/// ([`crate::unmade`]).
 fn record(cx: &mut AdminContext<'_>, event: AuditEvent) -> Result<(), AdminRefusal> {
     let change = is_change(&event);
-    cx.record(event).map_err(|_| AdminRefusal::audit_unavailable())?;
+    let recorded = if is_ahead(&event) {
+        crate::unmade::before_the_act(|| cx.record(event))
+    } else {
+        cx.record(event)
+    };
+    recorded.map_err(|_| AdminRefusal::audit_unavailable())?;
     if change {
         UNMADE.with(|u| {
             let was = u.get();
@@ -2015,6 +2465,17 @@ fn ddl(cx: &mut AdminContext<'_>, command: &'static str) -> Result<(), AdminRefu
 fn ddl_on(cx: &mut AdminContext<'_>, command: &'static str, target: DdlTarget) -> Result<(), AdminRefusal> {
     let digest = StatementDigest(cx.caller.statement);
     record(cx, AuditEvent::ddl_on(command, digest, target))
+}
+
+/// What a legal hold's statement is told where the audit trail did not confirm
+/// it. IT STAYS: to keep too much is the safe side.
+pub(crate) fn hold_not_confirmed(realm: Realm) -> String {
+    format!(
+        "the legal hold on realm {} STANDS: the security catalogue keeps it, and the audit trail keeps to it if it took \
+         it. But the trail did not confirm it, and if it did not take it, a rotation may drop the realm's records past \
+         their retention until it does. Run the statement again; from the next start the server holds the realm",
+        realm.0
+    )
 }
 
 /// Record a listing, which the reply waits for, as a read's does: no
@@ -2379,6 +2840,13 @@ fn resource_of(r: &AdminResource) -> Resource {
         // a REVOKE and a SHOW PRIVILEGES written in the grant's own spelling
         // find the grant it made.
         AdminResource::Procedure(p) => Resource::Procedure(p.to_lowercase()),
+        // The statement's executor puts the database's own graph in its place
+        // first (`in_its_database`). One it did not reach is of a number no
+        // graph has: it gives nothing, and never the home's in its place.
+        AdminResource::InDatabase { of, .. } => match of.as_ref() {
+            AdminResource::InDatabase { .. } => Resource::Procedure(String::new()),
+            of => resource_of(&databases::under(of, Namespace(u32::MAX))),
+        },
     }
 }
 
@@ -2435,8 +2903,13 @@ pub fn describe_condition(terms: &[AttrPredicate]) -> String {
 
 fn command_word(cmd: &AdminCmd) -> &'static str {
     match cmd {
+        AdminCmd::OnDatabase { of, .. } => command_word(of),
         AdminCmd::CreateNamespace { .. } => "CREATE NAMESPACE",
         AdminCmd::ShowNamespaces => "SHOW NAMESPACES",
+        AdminCmd::Database(engram_cypher::admin::databases::DatabaseCmd::Create { .. }) => "CREATE DATABASE",
+        AdminCmd::Database(engram_cypher::admin::databases::DatabaseCmd::Drop { .. }) => "DROP DATABASE",
+        AdminCmd::Database(engram_cypher::admin::databases::DatabaseCmd::Change { to, .. }) => databases::change_word(*to),
+        AdminCmd::Database(engram_cypher::admin::databases::DatabaseCmd::Show(_)) => "SHOW DATABASES",
         AdminCmd::BackupStore { .. } => "BACKUP STORE",
         AdminCmd::ShowBackup => "SHOW BACKUP",
         AdminCmd::DropNamespace { .. } => "DROP NAMESPACE",
@@ -2615,7 +3088,15 @@ pub fn format_rfc3339(ms: u64) -> String {
 /// known once it is found.
 fn named_realm(cmd: &AdminCmd) -> Option<Realm> {
     let named = match cmd {
+        AdminCmd::OnDatabase { of, .. } => return named_realm(of),
         AdminCmd::CreateNamespace { owner, .. } => owner.map(Realm),
+        AdminCmd::Database(
+            engram_cypher::admin::databases::DatabaseCmd::Create { graph, .. }
+            | engram_cypher::admin::databases::DatabaseCmd::Drop { graph, .. }
+            | engram_cypher::admin::databases::DatabaseCmd::Change { graph, .. },
+        ) => {
+            graph.map(|(r, _)| Realm(r))
+        }
         AdminCmd::CreateRole { realm, .. }
         | AdminCmd::DropRole { realm, .. }
         | AdminCmd::GrantRole { realm, .. }
@@ -2639,6 +3120,7 @@ fn named_realm(cmd: &AdminCmd) -> Option<Realm> {
         | AdminCmd::ReleaseLegalHold { realm } => Some(Realm(*realm)),
         AdminCmd::ShowEncrypted { graph } => graph.map(|(r, _)| Realm(r)),
         AdminCmd::ShowNamespaces
+        | AdminCmd::Database(engram_cypher::admin::databases::DatabaseCmd::Show(_))
         | AdminCmd::BackupStore { .. }
         | AdminCmd::ShowBackup
         | AdminCmd::ShowRoles
@@ -2664,7 +3146,14 @@ impl AdminExecutor for Administration {
         // (remediation plan M29), and the record stood alone on the trail as
         // a change made. One record follows it.
         let before = UNMADE.with(|u| u.replace(Unmade::default()));
-        let r = self.execute_statement(cx, cmd);
+        let r = self.execute_statement(cx, cmd).map_err(|mut e| {
+            // Whoever named the database is told of it in words it can use.
+            if matches!(cmd, AdminCmd::OnDatabase { .. }) {
+                e.message = self.in_words(&e.message);
+            }
+            e
+        });
+        let r = crate::ends::Ends::answered(self.ends.get().map(|e| &**e), r);
         let unmade = UNMADE.with(|u| u.replace(before));
         match r {
             Err(mut e) if unmade.failed => {
@@ -2685,7 +3174,15 @@ impl Administration {
             cx.caller.realm = r;
         }
         let word = command_word(cmd);
+        let of_its_database = match self.columns_of_a_database(cx, word, cmd)? {
+            Some(cmd) => Some(cmd),
+            None => self.in_its_database(cx, cmd)?,
+        };
+        let cmd = of_its_database.as_ref().unwrap_or(cmd);
         match cmd {
+            AdminCmd::Database(on_databases) => self.database_statement(cx, word, on_databases),
+            // Its database's graph is in its place by now.
+            AdminCmd::OnDatabase { .. } => Err(invalid("a database is named after the graph of a column statement")),
             AdminCmd::CreateNamespace { ns, owner } => self.create_namespace(cx, word, *ns, *owner),
             AdminCmd::ShowNamespaces => self.show_namespaces(cx, word),
             AdminCmd::BackupStore { to } => self.backup_store(cx, word, to),
@@ -2859,13 +3356,21 @@ impl Administration {
             return Ok(done());
         }
         next.declare_role(name, realm).map_err(invalid)?;
+        self.file_roles.may_be_made(name, realm)?;
+        // What an earlier role of the name was given is not for this one.
+        let key = (realm, name.to_string());
+        let (left, denies) = self.left_to(&mut next, &key)?;
         ddl_on(cx, word, DdlTarget::role(name, realm))?;
+        self.record_left(cx, &key, &left)?;
         let row = CatalogueRow::Role {
             name: name.into(),
             realm,
         };
-        self.commit(vec![self.put(&row)?], next)?;
-        Ok(done())
+        let mut writes = left.iter().map(|row| self.delete(row)).collect::<Result<Vec<_>, _>>()?;
+        writes.push(self.put(&row)?);
+        self.commit(writes, next)?;
+        self.file_roles.made(name, realm);
+        Ok(file_roles::made_anew(&key, &left, denies))
     }
 
     /// The declared role a statement names by `name` — realm `realm`'s,
@@ -2919,6 +3424,9 @@ impl Administration {
         realm: Option<Realm>,
     ) -> Result<QueryResult, AdminRefusal> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dropped) = self.drop_void_role(cx, word, name, realm)? {
+            return Ok(dropped);
+        }
         let current = self.live.load_full();
         let key = self.named_role(cx, word, &current, name, realm, "drop")?;
         if BuiltinRole::parse(name).is_some() {
@@ -2959,11 +3467,13 @@ impl Administration {
                 })?);
             }
         }
-        writes.push(self.delete(&CatalogueRow::Role {
+        let row = CatalogueRow::Role {
             name: name.into(),
             realm: key.0,
-        })?);
+        };
+        writes.push(self.delete(&row)?);
         self.commit(writes, next)?;
+        self.file_roles.forget(&[row]);
         Ok(done())
     }
 
@@ -3000,7 +3510,12 @@ impl Administration {
             }
             None => match self.named_role(cx, word, &current, role, realm, "bind")? {
                 Some(key) => key,
-                None => return Err(invalid(PolicyError::UnknownRole(role.into()))),
+                None => {
+                    // One the session administers may be there, and void.
+                    let void = self.void_role(cx, role, realm)?;
+                    let why = void.and_then(|(of, name)| self.file_roles.out_of_reach(&name, of));
+                    return Err(why.map_or_else(|| invalid(PolicyError::UnknownRole(role.into())), invalid));
+                }
             },
         };
         // Filed under the realm whose role it is (remediation plan M32).
@@ -3038,6 +3553,7 @@ impl Administration {
             realm: key.0,
         };
         let mut next = PolicySnapshot::clone(&current);
+        let mut void = Vec::new();
         if grant {
             // Before a repeat is answered as done, as `bind_in` refuses the
             // binding: a realm shredded is named by no binding again.
@@ -3047,6 +3563,7 @@ impl Administration {
             if next.is_bound_in(&issuer, &user.subject, &key) {
                 return Ok(done());
             }
+            self.file_roles.may_be_given(&row)?;
             next.bind_in(&issuer, &user.subject, key.0, role).map_err(invalid)?;
         } else {
             if self.base.is_bound_in(&issuer, &user.subject, &key) {
@@ -3055,7 +3572,8 @@ impl Administration {
                     user.subject
                 )));
             }
-            if !next.unbind_in(&issuer, &user.subject, key.0, role) {
+            void = self.file_roles.bindings_of(&key, &issuer, &user.subject);
+            if !next.unbind_in(&issuer, &user.subject, key.0, role) && void.is_empty() {
                 return Err(invalid(format!("{issuer}/{} is not bound to {role:?}", user.subject)));
             }
         }
@@ -3069,8 +3587,14 @@ impl Administration {
             cx.admits(cx.caller.realm, &issuer, &user.subject).map_err(invalid)?;
         }
         ddl_on(cx, word, DdlTarget::role(role, key.0).grantee(Party::subject(&issuer, &user.subject)))?;
-        let write = if grant { self.put(&row)? } else { self.delete(&row)? };
-        self.commit(vec![write], next)?;
+        let mut writes = vec![if grant { self.put(&row)? } else { self.delete(&row)? }];
+        for other in &void {
+            if self.row_key(other)? != self.row_key(&row)? {
+                writes.push(self.delete(other)?);
+            }
+        }
+        self.commit(writes, next)?;
+        self.file_roles.forget(&void);
         Ok(done())
     }
 
@@ -3143,6 +3667,9 @@ impl Administration {
         if current.grants().iter().any(|x| same_grant(x, &g)) {
             return Ok(done());
         }
+        if !deny_it {
+            self.file_roles.may_be_given(&row)?;
+        }
         let mut next = PolicySnapshot::clone(&current);
         // Its condition and expiry too, which are as much the grant as its
         // resource: without them a conditioned or time-boxed grant would read
@@ -3204,15 +3731,10 @@ impl Administration {
                     ));
                 }
                 if snap.role_in(Some(r), role).is_none() {
-                    return Err(deny(
-                        cx,
-                        word,
-                        describe(resource),
-                        format!(
-                            "tenant data is granted only to a role of that tenant: CREATE ROLE {role} FOR REALM {}",
-                            r.0
-                        ),
-                    ));
+                    let why = self.file_roles.out_of_reach(role, Some(r)).unwrap_or_else(|| {
+                        format!("tenant data is granted only to a role of that tenant: CREATE ROLE {role} FOR REALM {}", r.0)
+                    });
+                    return Err(deny(cx, word, describe(resource), why));
                 }
             }
             None => {
@@ -3248,7 +3770,8 @@ impl Administration {
             )));
         }
         let mut next = PolicySnapshot::clone(&current);
-        let removed = next.revoke_matching(role, effect, action, &resource);
+        let mut removed = next.revoke_matching(role, effect, action, &resource);
+        removed.extend(self.file_roles.grants_of(role, effect, action, &resource));
         if removed.is_empty() {
             return Err(invalid(format!(
                 "nothing grants {} on {} to {role:?}",
@@ -3263,11 +3786,10 @@ impl Administration {
             SchemaName(describe(&resource)),
         );
         ddl_on(cx, word, target)?;
-        let writes = removed
-            .into_iter()
-            .map(|g| self.delete(&CatalogueRow::Grant(g)))
-            .collect::<Result<Vec<_>, _>>()?;
+        let gone: Vec<CatalogueRow> = removed.into_iter().map(CatalogueRow::Grant).collect();
+        let writes = gone.iter().map(|row| self.delete(row)).collect::<Result<Vec<_>, _>>()?;
         self.commit(writes, next)?;
+        self.file_roles.forget(&gone);
         Ok(done())
     }
 
@@ -3398,7 +3920,7 @@ impl Administration {
                     Effect::Deny => "DENIED",
                 }),
                 text(g.action().word()),
-                text(describe(g.resource())),
+                text(self.described(cx, g.resource())),
                 g.valid_until_ms().map_or(Value::Null, |u| text(format_rfc3339(u))),
                 text(g.provenance()),
                 Value::List(subjects.into()),
@@ -3413,6 +3935,7 @@ impl Administration {
                 Value::List(conferred.into()),
             ]);
         }
+        rows.extend(self.void_privileges(cx, visible.as_deref(), on.as_ref(), role, user));
         Ok(table(
             &[
                 "role",
@@ -3484,6 +4007,11 @@ impl Administration {
                 "realm {} is shredded, and no namespace is declared for it again",
                 realm.0
             )));
+        }
+        // A database's number is no namespace's to be declared under, and is
+        // refused in the words of one declared already.
+        if self.registry.databases().hides(realm, namespace) {
+            return Err(invalid(format!("namespace {ns} is already declared")));
         }
         let next = self.registry.load().extended(namespace, role).map_err(|e| match e {
             OverlayError::AlreadyDeclared(n) => invalid(format!("namespace {n} is already declared")),
@@ -3762,7 +4290,7 @@ impl Administration {
             // alone records them.
             ddl_on(cx, word, DdlTarget::realm(realm))?;
             record(cx, AuditEvent::key("destroy", realm, 0))?;
-            let n = self.shred(realm)?;
+            let n = self.shred_with_its_databases(cx, realm, || self.shred(realm))?;
             return Ok(table(
                 &["realm", "keys_destroyed"],
                 vec![vec![Value::Int(i64::from(realm.0)), Value::Int(n as i64)]],
@@ -3792,6 +4320,11 @@ impl Administration {
                 realm.0
             )));
         }
+        // A database whose row gives it no name to be dropped by is dropped
+        // by its number, which the server's log told the operator.
+        if self.registry.databases().is_closed(realm, ns) {
+            return self.drop_closed_database(cx, word, realm, ns);
+        }
         let Some(ar) = self.store.at_rest() else {
             return Err(invalid(
                 "this server does not encrypt at rest, so a namespace holds no key of its own to destroy",
@@ -3800,6 +4333,11 @@ impl Administration {
         let live = self.live.load();
         if live.is_shredded(realm) {
             return Err(invalid(PolicyError::Shredded(realm)));
+        }
+        // A database is dropped by its name: its number is answered as one
+        // that nothing is under, before anything is said of it.
+        if self.registry.databases().hides(realm, ns) {
+            return Err(invalid(format!("{graph} is not served by this server and holds no key")));
         }
         if live.is_dropped(realm, ns) || ar.ring().is_namespace_dropped(realm, ns).unwrap_or(false) {
             return Err(invalid(format!("{graph} was dropped already")));
@@ -3815,7 +4353,7 @@ impl Administration {
         if !self.options.dual_control {
             ddl_on(cx, word, DdlTarget::graph(realm, ns))?;
             record(cx, AuditEvent::namespace_key("drop namespace", realm, ns, 0))?;
-            let n = self.shred_namespace(realm, ns, cx.caller.now_ms)?;
+            let n = self.drop_with_its_databases(cx, realm, ns)?;
             return Ok(table(
                 &["realm", "namespace", "keys_destroyed"],
                 vec![vec![Value::Int(i64::from(realm.0)), Value::Int(i64::from(ns.0)), Value::Int(n as i64)]],
@@ -3875,9 +4413,14 @@ impl Administration {
             })
             .unwrap_or_default();
         let also: Vec<engram_crypto::KeyId> = generations.iter().map(|g| columns::column_key(realm, ns, *g)).collect();
+        // Marked before the first key goes: from here nothing begins on the
+        // graph, and a statement running on it publishes and answers nothing,
+        // whenever it hears its stop.
+        let going = engram_graph::going::begins(&self.store, What::Graph(realm, ns));
         let outcome = ar.drop_namespace(realm, ns, &also);
         if let Err(e) = &outcome {
             if !ar.ring().is_namespace_dropped(realm, ns).unwrap_or(false) {
+                going.is_called_off();
                 return Err(failed_over(realm, format!("the drop of namespace {} of realm {}", ns.0, realm.0), e));
             }
         }
@@ -3930,7 +4473,9 @@ impl Administration {
             let forgotten = if rows.is_empty() { Ok(true) } else { self.forget_dropped_columns(realm, ns, &rows) };
             (late.len(), destroyed, forgotten)
         };
-        (self.evict)(Gone::Namespace(realm, ns));
+        let database = self.registry.databases().hides(realm, ns);
+        (self.evict)(if database { Gone::Database(realm, ns) } else { Gone::Namespace(realm, ns) });
+        self.end_what_stands_on(What::Graph(realm, ns));
         counted!("admin.namespaces dropped");
         let n = outcome.and(destroyed).map(|()| 1 + also.len() + late).map_err(|e| {
             failed_saying(realm, &e, |e| {
@@ -4122,7 +4667,9 @@ impl Administration {
         let req = pending()?;
         // Filed under the realm the request acts in (remediation plan M32).
         cx.caller.realm = req.op.realm();
-        if !req.op.rights().into_iter().any(|r| cx.caller.policy.has_right(r)) {
+        if !req.op.rights().into_iter().any(|r| cx.caller.policy.has_right(r))
+            && !self.may_approve_a_database_drop(cx, &req.op)
+        {
             return Err(deny(cx, word, format!("request {id}"), format!("this session may not approve {}", req.op.recorded())));
         }
         if let Err(e) = req.check_approver(cx.caller.principal, cx.caller.now_ms) {
@@ -4176,12 +4723,20 @@ impl Administration {
             RequestOp::DestroyKeys(realm) => {
                 record(cx, AuditEvent::privileged_on("approve DESTROY KEYS", target.clone()))?;
                 record(cx, AuditEvent::key("destroy", *realm, 0))?;
-                self.shred(*realm).map_err(|e| self.settled_if_past(cx, &req, was_past, e))?;
+                self.shred_with_its_databases(cx, *realm, || self.shred(*realm))
+                    .map_err(|e| self.settled_if_past(cx, &req, was_past, e))?;
+            }
+            RequestOp::DropNamespace { realm, ns } if self.registry.databases().hides(*realm, *ns) => {
+                self.may_drop_approved(*realm, *ns, cx.caller.now_ms)?;
+                record(cx, AuditEvent::privileged_on("approve DROP DATABASE", target.clone()))?;
+                record(cx, AuditEvent::namespace_key("drop database", *realm, *ns, 0))?;
+                self.drop_approved(*realm, *ns, cx.caller.now_ms)
+                    .map_err(|e| self.settled_if_past(cx, &req, was_past, e))?;
             }
             RequestOp::DropNamespace { realm, ns } => {
                 record(cx, AuditEvent::privileged_on("approve DROP NAMESPACE", target.clone()))?;
                 record(cx, AuditEvent::namespace_key("drop namespace", *realm, *ns, 0))?;
-                self.shred_namespace(*realm, *ns, cx.caller.now_ms)
+                self.drop_with_its_databases(cx, *realm, *ns)
                     .map_err(|e| self.settled_if_past(cx, &req, was_past, e))?;
             }
             RequestOp::DropRealm(realm) => {
@@ -4193,7 +4748,7 @@ impl Administration {
                 // Not settled by a failure past its shred: approved again, it
                 // deletes what this approval left and destroys nothing twice
                 // (`execute_drop_realm`), so it stays pending to be finished.
-                self.execute_drop_realm(*realm, Some(id))?;
+                self.shred_with_its_databases(cx, *realm, || self.execute_drop_realm(*realm, Some(id)))?;
             }
             RequestOp::UnbindKeys(realm) => {
                 // Refused before anything is recorded as approved.
@@ -5228,9 +5783,13 @@ impl Administration {
             .store
             .at_rest()
             .ok_or_else(|| invalid("this server does not encrypt at rest"))?;
+        // Marked before the first key goes, as a namespace's drop marks its
+        // graph.
+        let going = engram_graph::going::begins(&self.store, What::Realm(realm));
         let outcome = ar.shred(realm);
         if let Err(e) = &outcome {
             if !ar.ring().is_shredded(realm).unwrap_or(false) {
+                going.is_called_off();
                 return Err(failed_over(realm, "the shred", e));
             }
         }
@@ -5244,6 +5803,7 @@ impl Administration {
             self.live.store(Arc::new(next));
         }
         (self.evict)(Gone::Realm(realm));
+        self.end_what_stands_on(What::Realm(realm));
         sometimes!("admin.a realm was shredded", true);
         counted!("admin.realms shredded");
         outcome.map_err(|e| {
@@ -5302,7 +5862,8 @@ impl Administration {
             if !shredded {
                 record(cx, AuditEvent::key("destroy", realm, 0))?;
             }
-            let (keys, freed) = self.execute_drop_realm(realm, None)?;
+            let (keys, freed) =
+                self.shred_with_its_databases(cx, realm, || self.execute_drop_realm(realm, None))?;
             return Ok(table(
                 &["realm", "keys_destroyed", "namespaces_freed"],
                 vec![vec![Value::Int(i64::from(realm.0)), Value::Int(keys as i64), Value::Int(freed as i64)]],
@@ -5514,15 +6075,7 @@ impl Administration {
             counted!("admin.legal holds placed");
         }
         trail.legal_hold(realm, true, crate::audit::trail_wait(HOLD_WAIT)).map_err(|_| {
-            AdminRefusal::new(
-                engram_bolt::AUDIT_UNAVAILABLE,
-                format!(
-                    "the legal hold on realm {} is kept in the security catalogue, but the audit trail did not \
-                     confirm it: until the trail takes it, a rotation may drop the realm's records past their \
-                     retention. Run the statement again; from the next start the server holds the realm",
-                    realm.0
-                ),
-            )
+            AdminRefusal::new(engram_bolt::AUDIT_UNAVAILABLE, hold_not_confirmed(realm))
         })?;
         Ok(hold_status(realm, "held"))
     }
@@ -5624,9 +6177,17 @@ impl Administration {
             return Err(AdminRefusal::new(
                 "Neo.ClientError.Statement.SemanticError",
                 "BACKUP STORE backs up a paged store, and this server keeps none: a --data-dir is backed up with \
-                 `engram-server backup --data-dir DIR --out FILE`",
+                 `engram-server backup --data-dir DIR --out FILE`, and a durable directory of a program that \
+                 embeds the database with `tools::backup`, or `engram_backup` in C",
             ));
         };
+        // From here until the backup has ended, or was refused, a paged merge
+        // leaves it its room.
+        let by_hand = asked_by_hand(&source, to);
+        // A reserve where the operator set one; else room for the backup itself.
+        if let Err(why) = room_at(&source, to, Reserve::Unasked) {
+            return Err(AdminRefusal::new("Neo.ClientError.Statement.ExecutionFailed", format!("BACKUP STORE: {why}")));
+        }
         let run = match self.begin_backup(to, cx.caller.now_ms, false, |event| record(cx, event)) {
             Ok(run) => run,
             Err(NotBegun::Running(run)) => {
@@ -5643,7 +6204,7 @@ impl Administration {
         };
         let sealed = run.sealed;
         let control = Arc::clone(&source.control);
-        let job = self.backup_job(source, run);
+        let job = self.backup_job(source, run, by_hand);
         // How the backup ended is in `SHOW BACKUP`, on the trail and in the
         // log, which the run itself sees to: nothing waits for its answer.
         let spawned = control.spawn("engram-backup", move || {
@@ -5686,6 +6247,8 @@ impl Administration {
                 done.map_or(Value::Null, |d| Value::Int(d.bytes as i64)),
                 done.map_or(Value::Null, |d| Value::Int(d.records as i64)),
                 error.map_or(Value::Null, |e| text(e.to_string())),
+                done.map_or(Value::Null, |d| Value::Int(d.first_seq as i64)),
+                done.map_or(Value::Null, |d| Value::Int(d.head_seq as i64)),
             ]
         };
         let rows = match (&state.running, &state.last) {
@@ -5695,10 +6258,24 @@ impl Administration {
             (None, None) => Vec::new(),
         };
         Ok(QueryResult {
-            columns: ["destination", "state", "started", "ended", "sealed", "segments", "bytes", "records", "error"]
-                .iter()
-                .map(|c| (*c).to_string())
-                .collect(),
+            // The two sequences stand last: who reads a row by its places finds the
+            // others where they were.
+            columns: [
+                "destination",
+                "state",
+                "started",
+                "ended",
+                "sealed",
+                "segments",
+                "bytes",
+                "records",
+                "error",
+                "first_seq",
+                "head_seq",
+            ]
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect(),
             rows,
         })
     }
@@ -5718,32 +6295,18 @@ impl Administration {
         scheduled: bool,
         record: impl FnOnce(AuditEvent) -> Result<(), AdminRefusal>,
     ) -> Result<BackupRun, NotBegun> {
-        let sealed = self.store.at_rest().is_some();
-        let mut state = self.backups.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(run) = &state.running {
-            return Err(NotBegun::Running(run.clone()));
-        }
-        let what = match (scheduled, sealed) {
-            (false, true) => "backup started",
-            (false, false) => "backup started, in the clear",
-            (true, true) => "scheduled backup started",
-            (true, false) => "scheduled backup started, in the clear",
-        };
-        record(AuditEvent::privileged_on(what, SchemaName(to.to_string()))).map_err(NotBegun::Refused)?;
-        let run = BackupRun {
-            to: to.to_string(),
-            started_ms,
-            sealed,
-            scheduled,
-        };
-        state.running = Some(run.clone());
-        Ok(run)
+        begin_in(&self.backups, self.store.at_rest().is_some(), to, started_ms, scheduled, record)
     }
 
     /// What the backup `run`, begun ([`Administration::begin_backup`]), runs
     /// with: the store, the trail as it is now, the state `SHOW BACKUP`
     /// reads, the server's clock and `source`.
-    fn backup_job(&self, source: BackupSource, run: BackupRun) -> BackupJob {
+    fn backup_job(
+        &self,
+        source: BackupSource,
+        run: BackupRun,
+        by_hand: Option<crate::backup_rounds::AskedByHand>,
+    ) -> BackupJob {
         BackupJob {
             store: self.store.clone(),
             trail: self.trail.get().cloned(),
@@ -5751,6 +6314,7 @@ impl Administration {
             clock: self.options.clock,
             source,
             run,
+            by_hand,
         }
     }
 
@@ -5768,17 +6332,12 @@ impl Administration {
     /// partial copy it made itself, and no backup. Its records are the
     /// system's, as a statement's end is: `scheduled backup started`, then
     /// `scheduled backup finished` or `scheduled backup failed`. A round that
-    /// fails is counted (`engram_backup_failures_total`), whether it failed
-    /// before its backup began or in it. The schedule's thread runs it once a
+    /// fails, before its backup began or in it, is counted once it has ended
+    /// ([`Administration::settle_a_round`]). The schedule's thread runs it once a
     /// period ([`Administration::start_backup_schedule`]); a test runs it in
     /// the period's place.
     fn scheduled_backup_round(&self, schedule: &BackupSchedule) -> ScheduledRound {
-        // A round that fails before its backup begins is counted here; one
-        // that fails in it, by the backup's own body.
-        let not_begun = |why: String| {
-            crate::counters::BACKUPS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            ScheduledRound::Failed(why)
-        };
+        let not_begun = ScheduledRound::Failed;
         let Some(source) = self.options.backup.clone() else {
             return not_begun("this server keeps no paged store to back up".into());
         };
@@ -5795,51 +6354,19 @@ impl Administration {
                 "the backup directory could not be made ({e}): the backup to '{to}' was not begun"
             ));
         }
-        // ROOM on the backup's own volume, before anything is begun: the
-        // copy takes the store's segments and its log, and a tenth of the
-        // segments more for what is sealed while it runs; and the reserve
-        // stays free beside it. The directory may be on the write-ahead
-        // log's volume, and a log that cannot grow stops the server; a
-        // schedule that ran out of room would fill the disk round after round
-        // (a loaded server's store disk filled once, 2026-11-04, and took the
-        // service down for hours). Refused below that, and nothing written.
-        let segments = crate::paged_backup::store_bytes(&source.paged_dir);
-        let log = engram_log::wal_path(&source.paged_dir)
-            .ok()
-            .and_then(|wal| std::fs::metadata(wal).ok())
-            .map_or(0, |m| m.len());
-        let copy = segments.saturating_add(log).saturating_add(segments / 10);
-        let reserve = match schedule.reserve_bytes {
-            Some(bytes) => bytes,
-            None => match fs4::total_space(&schedule.dir) {
-                Ok(total) => (total / 20).max(BACKUP_RESERVE_FLOOR_BYTES),
-                Err(e) => {
-                    return not_begun(format!(
-                        "the backup directory's volume size could not be read ({e}), which the reserve kept free \
-                         on it is judged by: the backup to '{to}' was not begun"
-                    ));
-                }
-            },
-        };
-        match fs4::available_space(&schedule.dir) {
-            Ok(free) if free < copy.saturating_add(reserve) => {
-                return not_begun(format!(
-                    "the backup directory's volume has {} MB free, under the {} MB the copy takes (the store's \
-                     segments, {} MB, its log, {} MB, and a tenth of the segments more) and the {} MB reserve kept \
-                     free beside it (--backup-reserve-mb): the backup to '{to}' was not begun",
-                    free >> 20,
-                    copy >> 20,
-                    segments >> 20,
-                    log >> 20,
-                    reserve >> 20
-                ));
-            }
-            Ok(_) => {}
-            Err(e) => {
-                return not_begun(format!(
-                    "the backup directory's free space could not be read ({e}): the backup to '{to}' was not begun"
-                ));
-            }
+        // ROOM on the backup's own volume, before anything is begun: a
+        // schedule that ran out of room would fill the disk round after round.
+        // Refused below that, and nothing written.
+        // The oldest backup's room is not counted: it stays until a newer one
+        // has finished, and the refusal says so where only it is in the way.
+        if let Err(why) = room_but_for(
+            &schedule.dir,
+            &source.paged_dir,
+            schedule.reserve_bytes.map_or(Reserve::Share, Reserve::Kept),
+            &to,
+            &|| given_back_by_a_round(&schedule.dir, schedule.keep),
+        ) {
+            return ScheduledRound::NoRoom(why);
         }
         let trail = self.trail.get().cloned();
         let control = Arc::clone(&source.control);
@@ -5847,15 +6374,11 @@ impl Administration {
             // The system's record, filed as the end's is. A stop cuts its
             // wait short and refuses it, and no backup is begun off the
             // record: the round ends there.
-            Some(t) => t
-                .durable_unless(
-                    SYSTEM_REALM,
-                    None,
-                    None,
-                    event,
-                    std::time::Duration::from_secs(30),
-                    &|| control.stopping(),
-                )
+            Some(t) => crate::unmade::before_the_act(|| {
+                t.durable_unless(SYSTEM_REALM, None, None, event, std::time::Duration::from_secs(30), &|| {
+                    control.stopping()
+                })
+            })
                 .map(|_| ())
                 .map_err(|_| AdminRefusal::audit_unavailable()),
             None => Ok(()),
@@ -5877,7 +6400,7 @@ impl Administration {
                 ));
             }
         };
-        match run_backup(self.backup_job(source, run)) {
+        match run_backup(self.backup_job(source, run, None)) {
             Ok(_) => {
                 // Spared: the round's own backup, which a clock set back
                 // names below the backups already there, so that keeping
@@ -5915,8 +6438,86 @@ impl Administration {
                         ),
                     }
                 }
-                ScheduledRound::Failed(e)
+                ScheduledRound::Failed(e.to_string())
             }
+        }
+    }
+
+    /// The round `schedule` has due, once no paged merge runs: `wait` sleeps,
+    /// and says whether the server stops.
+    fn due_backup_round(
+        &self,
+        schedule: &BackupSchedule,
+        rounds: &crate::backup_rounds::Rounds,
+        wait: &mut dyn FnMut(std::time::Duration) -> bool,
+    ) -> ScheduledRound {
+        use crate::backup_rounds::{MERGE_WAIT_MOST, Waited, wait_out_the_merge};
+        let paged_dir = self.options.backup.as_ref().map(|b| b.paged_dir.clone());
+        let copy = || paged_dir.as_deref().map_or(0, copy_of_the_store);
+        match wait_out_the_merge(&mut || rounds.round_begins(copy()), wait) {
+            Waited::Begins(_round, waited) => {
+                if !waited.is_zero() {
+                    engram_observe::log_line!(
+                        "[engram-server] the backup schedule's round waited {} s for a paged merge to end",
+                        waited.as_secs()
+                    );
+                }
+                self.scheduled_backup_round(schedule)
+            }
+            Waited::InVain => ScheduledRound::MergeRan(format!(
+                "a paged merge has run for the {} minutes a round waits for one, so no backup was begun",
+                MERGE_WAIT_MOST.as_secs() / 60
+            )),
+            Waited::Stopped => ScheduledRound::Skipped,
+        }
+    }
+
+    /// A round has ended, at `now_ms`: `calendar` is told, and the counters.
+    /// A round that has not backed the store up when its first try ends is one
+    /// failure (`engram_backup_failures_total`); its later tries are counted
+    /// apart (`engram_backup_rounds_tried_again_total`). Gives why it did not
+    /// run, and what was said of it.
+    fn settle_a_round<'r>(
+        calendar: &mut crate::backup_rounds::Calendar,
+        now_ms: u64,
+        round: &'r ScheduledRound,
+    ) -> (crate::backup_rounds::NotRun, Option<&'r str>) {
+        use crate::backup_rounds::NotRun;
+        let (not_run, why) = match round {
+            ScheduledRound::Finished | ScheduledRound::Skipped => (NotRun::No, None),
+            ScheduledRound::Failed(why) => (NotRun::Failed, Some(why.as_str())),
+            ScheduledRound::NoRoom(why) => (NotRun::Room, Some(why.as_str())),
+            ScheduledRound::MergeRan(why) => (NotRun::Merge, Some(why.as_str())),
+        };
+        let tally = calendar.after(now_ms, *round == ScheduledRound::Finished, not_run);
+        if tally.failed {
+            crate::counters::BACKUPS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if tally.tried_again {
+            crate::counters::BACKUP_ROUNDS_TRIED_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        (not_run, why)
+    }
+
+    /// A round of `schedule` has ended, at `now_ms`: `calendar` is told, the
+    /// gauges say when the next is due and why this one did not run, and one
+    /// that did not is said.
+    fn after_a_backup_round(
+        schedule: &BackupSchedule,
+        calendar: &mut crate::backup_rounds::Calendar,
+        now_ms: u64,
+        round: &ScheduledRound,
+    ) {
+        let (not_run, why) = Self::settle_a_round(calendar, now_ms, round);
+        crate::counters::BACKUP_NOT_RUN.store(not_run as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::counters::BACKUP_NEXT_DUE_SECONDS.store(calendar.due_ms() / 1000, std::sync::atomic::Ordering::Relaxed);
+        if let Some(why) = why {
+            engram_observe::log_warn!(
+                "[engram-server] the backup schedule's round failed: {why}; the next is tried in {} s, and no backup \
+                 in '{}' is deleted until a round's backup finishes",
+                calendar.wait(now_ms).as_secs(),
+                schedule.dir.display()
+            );
         }
     }
 
@@ -5928,7 +6529,9 @@ impl Administration {
     /// the directory holds, by its name — at once when it holds none, or when
     /// that one is a period old already — and each round after a period
     /// after the one before: a server restarted more often than its period
-    /// still backs up once a period. As it starts it sets the gauge of the
+    /// still backs up once a period. One refused for want of room, or for a
+    /// paged merge that did not end, is tried again before that
+    /// (`backup_rounds`). As it starts it sets the gauge of the
     /// last backup that finished to that newest one, never later than the
     /// server's clock, so a restart does not read as a store never backed up.
     /// Refused for a server that keeps no paged store, and when the thread
@@ -5950,7 +6553,7 @@ impl Administration {
         // Never more than a period: a newest backup named ahead of the
         // clock, which a clock set back leaves, holds the schedule up no
         // longer than one.
-        let mut wait = newest.map_or(std::time::Duration::ZERO, |at| {
+        let first = newest.map_or(std::time::Duration::ZERO, |at| {
             std::time::Duration::from_millis(at.saturating_add(every_ms).saturating_sub(now)).min(schedule.every)
         });
         engram_observe::log_line!(
@@ -5959,22 +6562,25 @@ impl Administration {
             schedule.every.as_secs(),
             schedule.dir.display(),
             schedule.keep,
-            wait.as_secs()
+            first.as_secs()
         );
+        let mut calendar = crate::backup_rounds::Calendar::starting(now, first, schedule.every);
+        crate::counters::BACKUP_NEXT_DUE_SECONDS.store(calendar.due_ms() / 1000, std::sync::atomic::Ordering::Relaxed);
+        let paged_dir = source.paged_dir.clone();
+        // A paged merge reads when the next round is due before it begins.
+        control.rounds().next_round(calendar.due_ms(), reserve_beside_the_store(&schedule.dir, schedule.reserve_bytes, &paged_dir));
         let admin = Arc::clone(self);
         let stop = Arc::clone(&control);
         control.spawn("engram-backup-schedule", move || {
             // The control's own wait, which a stop ends at once: a period
             // is a day by default, and a sleep would hold a close for it.
+            let mut wait = first;
             while !stop.wait(wait) {
-                if let ScheduledRound::Failed(why) = admin.scheduled_backup_round(&schedule) {
-                    engram_observe::log_warn!(
-                        "[engram-server] the backup schedule's round failed: {why}; no backup in '{}' is deleted \
-                         until a round's backup finishes",
-                        schedule.dir.display()
-                    );
-                }
-                wait = schedule.every;
+                let round = admin.due_backup_round(&schedule, stop.rounds(), &mut |d| stop.wait(d));
+                let now = (admin.options.clock)();
+                Self::after_a_backup_round(&schedule, &mut calendar, now, &round);
+                stop.rounds().next_round(calendar.due_ms(), reserve_beside_the_store(&schedule.dir, schedule.reserve_bytes, &paged_dir));
+                wait = calendar.wait(now);
             }
         })
     }
@@ -6326,7 +6932,7 @@ impl Administration {
             .map(|r| {
                 vec![
                     text(r.id.clone()),
-                    text(r.op.describe()),
+                    text(self.asked_for(&r.op)),
                     text(format!("{}/{}", r.requester.0, r.requester.1)),
                     text(format_rfc3339(r.created_ms)),
                     text(format_rfc3339(r.expires_ms)),
@@ -6407,7 +7013,10 @@ impl Subsystem for AdminSeam {
             .counter("admin.statements")
             .counter("admin.catalogue changes published")
             .counter("admin.catalogue rows skipped at boot")
+            // Counted in admin/later_rights.rs.
+            .counter("admin.void grants of later rights taken away")
             .counter("admin.stored grants not enforced")
+            .counter("admin.stored roles void beside one of the file")
             .counter("admin.catalogue rows under another key refused in a settled catalogue")
             .counter("admin.catalogue rows superseded by their sealed successor at boot")
             .counter("admin.catalogue rows moved under their key at boot")
@@ -6464,6 +7073,14 @@ impl Subsystem for AdminSeam {
                 .and_canary(Canary::new("d3-a-namespace-is-dropped-off-the-record"))
                 .and_canary(Canary::new("d3-a-drop-keeps-its-stopped-reseals-row")),
             )
+            .gate(
+                Gate::new(
+                    "a graph is marked as going before the first of its keys is destroyed, and the drop's answer says \
+                     what still holds it",
+                    Canary::new("d3-a-graph-is-marked-after-its-keys-went"),
+                )
+                .and_canary(Canary::new("d3-a-drops-answer-leaves-out-the-backups")),
+            )
             .gate(Gate::new(
                 "what a key custodian answered is kept from an administrative statement's client, named by a reference",
                 Canary::new("d3-a-custodians-answer-reaches-the-administrator"),
@@ -6475,6 +7092,14 @@ impl Subsystem for AdminSeam {
                     Canary::new("d3-a-key-being-resealed-is-rotated"),
                 )
                 .and_canary(Canary::new("d3-a-reseal-runs-over-a-pending-property")),
+            )
+            .gate(
+                Gate::new(
+                    "an ENCRYPT lets go of the statements its graph was sent, and a server's longest pin is the one \
+                     its file names",
+                    Canary::new("d3-an-encrypt-leaves-its-graphs-texts"),
+                )
+                .and_canary(Canary::new("d3-the-longest-pin-is-not-the-files")),
             )
             .gate(Gate::new(
                 "a change of the key table's custodian reads the data directory's witness of the table and writes \
@@ -6572,7 +7197,7 @@ mod tests {
     // ─── The keys rows are stored under (H12) ───────────────────────────────
 
     /// An in-memory store that seals at rest, as an opted-in directory does.
-    fn sealed_store() -> Store {
+    pub(super) fn sealed_store() -> Store {
         use engram_crypto::{KeyRing, KeyRingConfig, LocalCustodian, MemoryKeyTable, SystemKeyRng};
         let rng = Arc::new(SystemKeyRng::new());
         let ring = Arc::new(KeyRing::new(
@@ -6586,10 +7211,20 @@ mod tests {
 
     /// A fresh registry serving the catalogue, and its one capability — a
     /// boot's.
-    fn catalogue() -> (Arc<crate::Served>, SystemWriteCap) {
+    pub(super) fn catalogue() -> (Arc<crate::Served>, SystemWriteCap) {
         let mut reg = NamespaceRegistry::new();
         reg.declare(AUTHZ_NS, NamespaceRole::System).expect("declare");
         let cap = reg.mint_system_write().expect("the one capability");
+        (Arc::new(crate::Served::new(reg)), cap)
+    }
+
+    /// [`catalogue`]'s, with namespace 1 of realm 7 declared, as a server
+    /// that serves it does at its boot: a home databases can be made of.
+    fn catalogue_of_a_tenant() -> (Arc<crate::Served>, SystemWriteCap) {
+        let mut reg = NamespaceRegistry::new();
+        reg.declare(AUTHZ_NS, NamespaceRole::System).expect("declare");
+        let cap = reg.mint_system_write().expect("the one capability");
+        reg.declare(Namespace(1), NamespaceRole::TenantOverlay(Realm(7))).expect("declare");
         (Arc::new(crate::Served::new(reg)), cap)
     }
 
@@ -6601,7 +7236,7 @@ mod tests {
     }
 
     /// The catalogue over `store`, opened with a minute's request window.
-    fn open(store: &Store) -> Result<Loaded, String> {
+    pub(super) fn open(store: &Store) -> Result<Loaded, String> {
         let (reg, cap) = catalogue();
         Administration::open(
             store.clone(),
@@ -6650,7 +7285,7 @@ mod tests {
     }
 
     /// The keys stored under `kind`.
-    fn keys(store: &Store, kind: engram_key::Kind) -> Vec<Vec<u8>> {
+    pub(super) fn keys(store: &Store, kind: engram_key::Kind) -> Vec<Vec<u8>> {
         let prefix = KeyPrefix {
             realm: SYSTEM_REALM,
             namespace: AUTHZ_NS,
@@ -9342,12 +9977,12 @@ mod tests {
     // ─── Dual control (L5) ──────────────────────────────────────────────────
 
     /// A local principal holding `roles`.
-    fn principal(subject: &str, roles: &[&str]) -> engram_authz::Principal {
+    pub(super) fn principal(subject: &str, roles: &[&str]) -> engram_authz::Principal {
         principal_of(subject, &[], roles)
     }
 
     /// A local principal of `realms` holding `roles`.
-    fn principal_of(subject: &str, realms: &[u32], roles: &[&str]) -> engram_authz::Principal {
+    pub(super) fn principal_of(subject: &str, realms: &[u32], roles: &[&str]) -> engram_authz::Principal {
         engram_authz::Principal::new(engram_authz::PrincipalParts {
             subject: subject.into(),
             issuer: "local".into(),
@@ -9359,12 +9994,16 @@ mod tests {
     }
 
     /// `cmd`, run by `p` against `admin`, with nothing audited.
-    fn as_principal(admin: &Administration, p: &engram_authz::Principal, cmd: &AdminCmd) -> Result<QueryResult, AdminRefusal> {
+    pub(super) fn as_principal(
+        admin: &Administration,
+        p: &engram_authz::Principal,
+        cmd: &AdminCmd,
+    ) -> Result<QueryResult, AdminRefusal> {
         audited_as(admin, p, cmd, &engram_bolt::NoAudit)
     }
 
     /// `cmd`, run by `p` against `admin`, recorded through `audit`.
-    fn audited_as(
+    pub(super) fn audited_as(
         admin: &Administration,
         p: &engram_authz::Principal,
         cmd: &AdminCmd,
@@ -9738,7 +10377,7 @@ mod tests {
 
     /// A real audit trail in a directory of its own, for a legal hold's tests:
     /// the directory, and the trail.
-    fn holding_trail(tag: &str) -> (std::path::PathBuf, crate::audit::AuditHandle) {
+    pub(super) fn holding_trail(tag: &str) -> (std::path::PathBuf, crate::audit::AuditHandle) {
         holding_trail_with(tag, "")
     }
 
@@ -11744,6 +12383,182 @@ mod tests {
         assert_eq!(served.realms().get(), 1, "a realm whose every namespace is dropped is still counted");
     }
 
+    /// A database is under a number of its realm, and no statement on
+    /// namespaces takes that number: it is not declared as a namespace, not
+    /// listed as one, and not dropped as one, whatever key is under it. What
+    /// is said of it is what is said of a number declared, and of one that
+    /// nothing is under.
+    #[test]
+    fn a_databases_number_is_no_namespace_to_a_statement() {
+        use crate::databases::{FIRST_NUMBER, NewDatabase};
+        const NUMBER: u32 = FIRST_NUMBER + 5;
+        let store = sealed_store();
+        store.at_rest().expect("sealed").ring().provision(Realm(7), 1_000).expect("the realm's key");
+        let (served, cap) = catalogue();
+        let new = NewDatabase {
+            realm: Realm(7),
+            home: Namespace(1),
+            name: "harbor",
+            now_ms: 1_000,
+        };
+        let made = served
+            .databases()
+            .make(&store, &served.load(), &cap, new, &mut |b| {
+                b.fill(0);
+                if let [_, _, _, last] = b {
+                    *last = 5;
+                }
+                Ok(())
+            })
+            .expect("a database");
+        assert_eq!(made.number, Namespace(NUMBER), "the control: the number drawn");
+        // A row of its own, so it has a key a drop would find.
+        engram_graph::Graph::new(store.clone(), Realm(7), Namespace(NUMBER))
+            .create_node(&["Hidden".to_string()], &BTreeMap::new())
+            .expect("a node");
+        assert_eq!(
+            store.at_rest().expect("sealed").ring().namespace_keyed(Realm(7), Namespace(NUMBER)),
+            Ok(true),
+            "the control: the database has a key"
+        );
+        let admin = Administration::open(
+            store,
+            served,
+            cap,
+            PolicySnapshot::new(),
+            AdminOptions {
+                dual_control: false,
+                clock: tests_boot,
+                ..AdminOptions::default()
+            },
+            Box::new(|_| {}),
+        )
+        .expect("open")
+        .admin;
+        let sam = principal("sam", &["server_admin"]);
+        let kate = principal("kate", &["key_admin"]);
+        let told = |p: &engram_authz::Principal, cmd: AdminCmd| as_principal(&admin, p, &cmd).err().map(|r| r.message);
+        assert_eq!(
+            told(&sam, AdminCmd::CreateNamespace { ns: NUMBER, owner: Some(7) }),
+            Some(format!("namespace {NUMBER} is already declared")),
+            "a database's number was declared as a namespace"
+        );
+        let shown = as_principal(&admin, &sam, &AdminCmd::ShowNamespaces).expect("listed");
+        assert!(
+            !shown.rows.iter().any(|r| r.contains(&Value::Int(i64::from(NUMBER)))),
+            "a database is listed as a namespace"
+        );
+        let dropped = |ns: u32| {
+            told(&kate, AdminCmd::DropNamespace { ns, realm: 7 }).map(|m| m.replace(&ns.to_string(), "#"))
+        };
+        let by_number = dropped(NUMBER);
+        assert!(by_number.is_some(), "a database was dropped by its number");
+        assert_eq!(by_number, dropped(NUMBER + 1), "a statement is told that a number is a database's");
+    }
+
+    /// A database made while its home is being dropped goes with it: one made
+    /// once the others were dropped, and before the home was, is dropped by
+    /// the same statement, and one asked for after finds no home.
+    #[test]
+    fn a_database_made_while_its_home_is_dropped_goes_with_it() {
+        let store = sealed_store();
+        store.at_rest().expect("sealed").ring().provision(Realm(7), 1_000).expect("the realm's key");
+        let (served, cap) = catalogue_of_a_tenant();
+        let admin = Administration::open(
+            store.clone(),
+            Arc::clone(&served),
+            cap,
+            PolicySnapshot::new(),
+            AdminOptions {
+                dual_control: false,
+                clock: tests_boot,
+                ..AdminOptions::default()
+            },
+            Box::new(|_| {}),
+        )
+        .expect("open")
+        .admin;
+        let create = |name: &str| {
+            AdminCmd::Database(engram_cypher::admin::databases::DatabaseCmd::Create {
+                name: name.to_string(),
+                or_replace: false,
+                if_not_exists: false,
+                graph: Some((7, 1)),
+            })
+        };
+        let tad = principal_of("tad", &[7], &["tenant_admin:7"]);
+        as_principal(&admin, &tad, &create("harbor")).unwrap_or_else(|r| panic!("harbor: {}", r.message));
+        let made: Arc<Mutex<Option<Namespace>>> = Arc::default();
+        {
+            let (by, list, p, cmd, told) = (Arc::clone(&admin), Arc::clone(&served), tad.clone(), create("quarry"), Arc::clone(&made));
+            admin.arm_for_test("drop a home: its databases gone, itself not yet", move || {
+                assert!(list.databases().find(Realm(7), Namespace(1), "harbor").is_none(), "the control: the first look is over");
+                as_principal(&by, &p, &cmd).unwrap_or_else(|r| panic!("quarry: {}", r.message));
+                *told.lock().unwrap_or_else(|e| e.into_inner()) =
+                    list.databases().find(Realm(7), Namespace(1), "quarry").map(|d| d.number);
+            });
+        }
+        let kate = principal("kate", &["key_admin"]);
+        as_principal(&admin, &kate, &AdminCmd::DropNamespace { ns: 1, realm: 7 }).unwrap_or_else(|r| panic!("the drop: {}", r.message));
+        let quarry = made.lock().unwrap_or_else(|e| e.into_inner()).take().expect("the fixture: a database was made meanwhile");
+        assert!(
+            served.databases().find(Realm(7), Namespace(1), "quarry").is_none(),
+            "a database made while its home was dropped is listed after it"
+        );
+        let ring = store.at_rest().expect("sealed").ring();
+        assert!(ring.is_namespace_dropped(Realm(7), quarry).expect("asks"), "a database made while its home was dropped keeps its key");
+        let told = as_principal(&admin, &tad, &create("meadow")).expect_err("a dropped home was given a database");
+        assert!(told.message.contains("is no tenant's namespace this server serves"), "{}", told.message);
+    }
+
+    /// A `CREATE OR REPLACE` that is refused once the old database is dropped
+    /// says so: here its home goes between the two.
+    #[test]
+    fn a_replacement_refused_after_the_drop_says_what_is_gone() {
+        let store = sealed_store();
+        store.at_rest().expect("sealed").ring().provision(Realm(7), 1_000).expect("the realm's key");
+        let (served, cap) = catalogue_of_a_tenant();
+        let admin = Administration::open(
+            store,
+            Arc::clone(&served),
+            cap,
+            PolicySnapshot::new(),
+            AdminOptions {
+                dual_control: false,
+                clock: tests_boot,
+                ..AdminOptions::default()
+            },
+            Box::new(|_| {}),
+        )
+        .expect("open")
+        .admin;
+        let create = |or_replace: bool| {
+            AdminCmd::Database(engram_cypher::admin::databases::DatabaseCmd::Create {
+                name: "harbor".to_string(),
+                or_replace,
+                if_not_exists: false,
+                graph: Some((7, 1)),
+            })
+        };
+        let tad = principal_of("tad", &[7], &["tenant_admin:7"]);
+        as_principal(&admin, &tad, &create(false)).unwrap_or_else(|r| panic!("harbor: {}", r.message));
+        let by = Arc::clone(&admin);
+        admin.arm_for_test("replace: the old one dropped, the new one not made", move || {
+            let kate = principal("kate", &["key_admin"]);
+            as_principal(&by, &kate, &AdminCmd::DropNamespace { ns: 1, realm: 7 }).unwrap_or_else(|r| panic!("the home: {}", r.message));
+        });
+        let told = as_principal(&admin, &tad, &create(true)).expect_err("a dropped home was given a database");
+        assert!(served.databases().find(Realm(7), Namespace(1), "harbor").is_none(), "the control: the old one is dropped");
+        assert!(
+            told.message.starts_with("The database there was is dropped, and the new one was not made: run CREATE DATABASE. "),
+            "a refused replacement does not say that the old database is gone: {}",
+            told.message
+        );
+        // Refused with nothing dropped, it says nothing of a drop.
+        let told = as_principal(&admin, &tad, &create(true)).expect_err("a dropped home was given a database");
+        assert!(!told.message.contains("is dropped, and the new one"), "{}", told.message);
+    }
+
     /// A statement naming a shredded realm is refused by name, whatever it
     /// would have changed. An exact repeat of what the realm holds already —
     /// a grant, a deny, a role's binding, a role made `IF NOT EXISTS` — was
@@ -12279,6 +13094,12 @@ mod tests {
     /// whether the boot started that thread or not.
     #[test]
     fn a_boot_that_could_not_move_a_column_key_starts_the_thread_that_moves_it() {
+        // The boot sets the process's morsel budget, which the pool's tests
+        // assert on.
+        let _serial = crate::bounded_parallel_pool::serialise();
+        // A boot under the ceiling of a test of the reclaim starts a reclaim of
+        // its own.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         let (store, _table, _theirs, _old, _new) = an_unmoved_column_key_whose_key_manager_is_down();
         let security = crate::config::SecurityConfig::parse("[auth]\nadmin_step_up = false\n\n[[namespace]]\nrealm = 7\nnamespace = 1\n")
             .expect("the configuration parses");
@@ -14089,6 +14910,8 @@ mod tests {
     /// for a job with no record, as its first batch is rewritten.
     #[test]
     fn a_job_a_stop_ends_is_said_as_the_databases_stop_not_a_cancelled_statement() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         use engram_authz::ColumnPhase;
         // Small enough for one batch when the stop comes inside the record;
         // more than one batch when it comes inside the first.
@@ -14349,7 +15172,7 @@ mod tests {
     // ─── Column key rotation that reseals (NEW-7) ───────────────────────────
 
     /// `src`, an administrative statement, as the parser reads it.
-    fn statement(src: &str) -> AdminCmd {
+    pub(super) fn statement(src: &str) -> AdminCmd {
         match engram_cypher::parse_any(src) {
             Ok(engram_cypher::Stmt::Admin(cmd)) => cmd,
             other => panic!("{src}: {other:?}"),
@@ -14358,12 +15181,12 @@ mod tests {
 
     const RESEAL: &str = "ROTATE COLUMN KEY hr ON GRAPH 7/1 RESEAL";
 
-    fn tad() -> engram_authz::Principal {
+    pub(super) fn tad() -> engram_authz::Principal {
         principal_of("tad", &[7], &["tenant_admin:7"])
     }
 
     /// `src` run by the tenant's administrator, which must succeed.
-    fn by_tad(admin: &Administration, src: &str) -> QueryResult {
+    pub(super) fn by_tad(admin: &Administration, src: &str) -> QueryResult {
         as_principal(admin, &tad(), &statement(src)).unwrap_or_else(|r| panic!("{src}: {}", r.message))
     }
 
@@ -16115,6 +16938,73 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// An `ENCRYPT` lets go of the statements its graph was sent, whose
+    /// literals may be values of the property, from every worker's cache, and
+    /// of no other graph's; what is sent from then on is kept as before.
+    #[test]
+    fn an_encrypt_lets_go_of_the_texts_its_graph_was_sent() {
+        let store = sealed_store();
+        let (admin, _graph) = serving(&store, 3);
+        let caches: Vec<Arc<engram_cypher::StatementCache>> =
+            (0..2).map(|_| Arc::new(engram_cypher::StatementCache::new(8, 4_096))).collect();
+        admin.set_ends(Arc::new(crate::ends::Ends::new(store.clone(), caches.clone().into())));
+        by_tad(&admin, "CREATE COLUMN KEY hr ON GRAPH 7/1");
+        for cache in &caches {
+            for ns in [1, 2] {
+                cache.parse((7, ns), "MATCH (p:P {salary: 'salarymarker-1'}) RETURN p.name").expect("parses");
+            }
+        }
+        let kept = |ns: u32| -> Vec<usize> { caches.iter().map(|c| c.stats_for((7, ns)).entries).collect() };
+        assert_eq!((kept(1), kept(2)), (vec![1, 1], vec![1, 1]), "the premise: each worker keeps each text");
+        by_tad(&admin, "ALTER PROPERTY salary ON GRAPH 7/1 ENCRYPT WITH KEY hr");
+        assert_eq!((kept(1), kept(2)), (vec![0, 0], vec![1, 1]), "a text sent before an ENCRYPT is kept after it");
+        caches[0].parse((7, 1), "RETURN 1").expect("parses");
+        assert_eq!(kept(1), vec![1, 0], "a text sent after an ENCRYPT is not kept");
+    }
+
+    /// A drop marks its graph before the first key goes: the store asks its
+    /// clock for the time it records the destruction at, and by then every
+    /// handle on the graph says that it goes.
+    #[test]
+    fn a_graph_is_marked_before_its_keys_go() {
+        use engram_crypto::{KeyRing, KeyRingConfig, LocalCustodian, MemoryKeyTable, SystemKeyRng};
+        for whole_realm in [false, true] {
+            let rng = Arc::new(SystemKeyRng::new());
+            let ring = Arc::new(KeyRing::new(
+                Arc::new(LocalCustodian::new(vec![(1, [7u8; 32])], rng.clone())),
+                Arc::new(MemoryKeyTable::new()),
+                rng,
+                KeyRingConfig::default(),
+            ));
+            // The mark once the drop is about to run, and what it said each
+            // time the clock was read from there.
+            let watched: Arc<Mutex<Option<Arc<engram_graph::going::Mark>>>> = Arc::default();
+            let said: Arc<Mutex<Vec<bool>>> = Arc::default();
+            let (watching, saying) = (Arc::clone(&watched), Arc::clone(&said));
+            let clock = move || {
+                if let Some(mark) = watching.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    saying.lock().unwrap_or_else(|e| e.into_inner()).push(mark.goes());
+                }
+                1_000
+            };
+            let store = Store::with_at_rest(engram_store::AtRest::new(ring, Arc::new(clock)));
+            let (admin, graph) = serving(&store, 1);
+            assert!(!graph.mark().goes(), "the premise: a graph nobody drops is not marked");
+            *watched.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(graph.mark()));
+            if whole_realm {
+                admin.shred(Realm(7)).unwrap_or_else(|r| panic!("the shred: {}", r.message));
+            } else {
+                admin.shred_namespace(Realm(7), Namespace(1), 1_500).unwrap_or_else(|r| panic!("the drop: {}", r.message));
+            }
+            let said = said.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                said.first(),
+                Some(&true),
+                "a graph was not marked as its keys were destroyed (the whole realm: {whole_realm}): {said:?}"
+            );
+        }
+    }
+
     /// `DECRYPT FORCE` stopped part of the way — its rewrite failed after the
     /// catalogue stopped encrypting the property — is finished by the next
     /// start: no value is left sealed with no catalogue row to open it, or
@@ -17690,6 +18580,7 @@ mod tests {
                     paged_dir: dir.clone(),
                     read_bytes_per_sec: 40 << 10,
                     control: crate::control::Control::new(),
+                    reserve_bytes: Some(0),
                 }),
                 ..AdminOptions::default()
             },
@@ -17738,7 +18629,25 @@ mod tests {
         };
         assert_eq!(ended.rows[0][1], Value::Str("finished".into()), "{:?}", ended.rows);
         assert!(matches!(ended.rows[0][5], Value::Int(n) if n >= 1), "segments: {:?}", ended.rows[0]);
-        crate::paged_backup::verify_paged_backup(std::path::Path::new(&dest), None).expect("the backup verifies");
+        let m = crate::paged_backup::verify_paged_backup(std::path::Path::new(&dest), None)
+            .expect("the backup verifies")
+            .manifest;
+        assert_eq!(ended.columns[8..], ["error", "first_seq", "head_seq"], "what was there keeps its place");
+        assert_eq!(
+            ended.rows[0][7..],
+            [
+                Value::Int(m.wal_entries as i64),
+                Value::Null,
+                Value::Int(m.wal_first_seq as i64),
+                Value::Int(m.head_seq as i64),
+            ],
+            "the records, no error, and where the log starts and ends"
+        );
+        let state = admin.backups.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((run, _, Ok(done))) = &state.last else { panic!("it finished") };
+        let said = format!("record(s) from sequence {} up to the head at {}, in the clear", m.wal_first_seq, m.head_seq);
+        assert!(done.line(run).ends_with(&said), "the log's line of its end: {}", done.line(run));
+        drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -17815,6 +18724,7 @@ mod tests {
                     paged_dir: dir.clone(),
                     read_bytes_per_sec: 0,
                     control: crate::control::Control::new(),
+                    reserve_bytes: Some(0),
                 }),
                 ..AdminOptions::default()
             },
@@ -17924,6 +18834,8 @@ mod tests {
         let failures = crate::counters::BACKUPS_FAILED.load(SeqCst);
         let failed = admin.scheduled_backup_round(&schedule);
         assert!(matches!(failed, ScheduledRound::Failed(_)), "the backup's place was taken: {failed:?}");
+        let first_try = |at: u64| crate::backup_rounds::Calendar::starting(at, std::time::Duration::ZERO, schedule.every);
+        Administration::settle_a_round(&mut first_try(now()), now(), &failed);
         assert!(crate::counters::BACKUPS_FAILED.load(SeqCst) > failures, "the failure is counted");
         let mut and_taken = want.clone();
         and_taken.insert(taken);
@@ -17939,9 +18851,10 @@ mod tests {
         let failures = crate::counters::BACKUPS_FAILED.load(SeqCst);
         let refused = admin.scheduled_backup_round(&no_room);
         assert!(
-            matches!(&refused, ScheduledRound::Failed(why) if why.contains("reserve") && why.contains("not begun")),
+            matches!(&refused, ScheduledRound::NoRoom(why) if why.contains("reserve") && why.contains("not begun")),
             "{refused:?}"
         );
+        Administration::settle_a_round(&mut first_try(now()), now(), &refused);
         assert!(crate::counters::BACKUPS_FAILED.load(SeqCst) > failures, "a round refused for room is counted");
         assert_eq!(listed(&backups), and_taken, "a round refused for room writes nothing");
 
@@ -17979,6 +18892,7 @@ mod tests {
                     paged_dir: dir.clone(),
                     read_bytes_per_sec: 0,
                     control: Arc::clone(&stopping),
+                    reserve_bytes: Some(0),
                 }),
                 ..AdminOptions::default()
             },
@@ -18733,5 +19647,273 @@ mod tests {
         );
         assert!(destroyed(&store, old) && destroyed(&store, shut[1]), "the old and the shut generations are destroyed");
         read_as(&graph, &[], &[], "CREATE (:P {name: 'late', salary: 'salarymarker-late'})").expect("the column seals again");
+    }
+}
+
+#[cfg(test)]
+mod a_backups_room {
+    use super::no_room;
+
+    const GIB: u64 = 1 << 30;
+
+    /// Without a reserve a backup needs its own size and no more; with one, that
+    /// and a tenth of the segments beside it.
+    #[test]
+    fn a_backup_nothing_was_set_for_needs_room_for_itself_alone() {
+        let (segments, log) = (100 * GIB, GIB);
+        assert_eq!(no_room(101 * GIB, segments, log, None, "d"), None, "a server that backs up today is refused");
+        assert!(no_room(101 * GIB - 1, segments, log, None, "d").is_some_and(|why| why.contains("was not begun")));
+        let why = no_room(111 * GIB, segments, log, Some(GIB), "d").expect("no room for the reserve");
+        assert!(why.contains("backup_reserve_mb"), "it does not name the setting: {why}");
+        assert_eq!(no_room(112 * GIB, segments, log, Some(GIB), "d"), None);
+    }
+}
+
+/// A schedule's rounds on a volume whose room the test says, on a clock of
+/// its own.
+#[cfg(test)]
+mod a_schedules_rounds {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::backup_rounds::Calendar;
+
+    thread_local! {
+        /// What the backups' volume has free, on this test's thread.
+        pub(super) static FREE: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    const T0: u64 = 1_798_761_600_000;
+    const HOUR: u64 = 3_600_000;
+
+    struct Served {
+        root: std::path::PathBuf,
+        store_dir: std::path::PathBuf,
+        admin: Arc<Administration>,
+        control: Arc<crate::control::Control>,
+        schedule: BackupSchedule,
+    }
+
+    /// A paged store of one segment, and a schedule that keeps `keep` backups
+    /// and no reserve.
+    fn served(tag: &str, keep: u32, clock: fn() -> u64) -> Served {
+        served_at(tag, keep, clock, 0)
+    }
+
+    /// [`served`], its backups reading so many bytes a second.
+    fn served_at(tag: &str, keep: u32, clock: fn() -> u64, read_bytes_per_sec: u64) -> Served {
+        let root = std::env::temp_dir().join(format!("engram-rounds-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store_dir = root.join("store");
+        std::fs::create_dir_all(&store_dir).expect("dir");
+        let wal = engram_log::wal_path(&store_dir).expect("wal path");
+        let (store, cache) = Store::open_paged_dir_with_wal(&store_dir, 8 << 20, &wal).expect("open");
+        let px = engram_key::KeyPrefix {
+            realm: Realm(1),
+            namespace: Namespace(1),
+            kind: engram_key::Kind::NODE,
+            partition: engram_key::Partition(1),
+        };
+        for i in 0..2_000u64 {
+            store
+                .put(&px, &i.to_be_bytes(), engram_store::StoredValue::Plain(vec![(i % 251) as u8; 64]))
+                .expect("put");
+        }
+        store.seal();
+        let (_, below) = store.spill_sealed_into_reporting(&store_dir, &cache).expect("spill");
+        if let Some(below) = below {
+            store.checkpoint_wal(below).expect("checkpoint");
+        }
+        let control = crate::control::Control::new();
+        let (reg, cap) = tests::catalogue();
+        let admin = Administration::open(
+            store,
+            reg,
+            cap,
+            PolicySnapshot::new(),
+            AdminOptions {
+                request_window_ms: 60_000,
+                clock,
+                backup: Some(BackupSource {
+                    paged_dir: store_dir.clone(),
+                    read_bytes_per_sec,
+                    control: Arc::clone(&control),
+                    reserve_bytes: Some(0),
+                }),
+                ..AdminOptions::default()
+            },
+            Box::new(|_| {}),
+        )
+        .expect("open")
+        .admin;
+        let schedule = BackupSchedule {
+            dir: root.join("backups"),
+            every: Duration::from_secs(24 * 3600),
+            keep,
+            reserve_bytes: Some(0),
+        };
+        Served { root, store_dir, admin, control, schedule }
+    }
+
+    impl Served {
+        /// The bytes a round asks of the volume.
+        fn asked(&self) -> u64 {
+            let segments = crate::paged_backup::store_bytes(&self.store_dir);
+            let wal = engram_log::wal_path(&self.store_dir).expect("wal path");
+            segments + segments / 10 + std::fs::metadata(wal).expect("the log").len()
+        }
+
+        fn backups(&self) -> usize {
+            scheduled_backups(&self.schedule.dir).len()
+        }
+    }
+
+    /// A round short of room by what the oldest backup holds says so, with the
+    /// figures, and deletes nothing. One that stays short without it, and one
+    /// whose schedule would keep it, do not say so.
+    #[test]
+    fn a_round_only_the_oldest_backup_is_in_the_way_of_says_so() {
+        static NOW: AtomicU64 = AtomicU64::new(T0);
+        let mut s = served("oldest", 1, || NOW.load(SeqCst));
+        assert_eq!(s.admin.scheduled_backup_round(&s.schedule), ScheduledRound::Finished);
+        let refused = |s: &Served, free: u64| {
+            NOW.fetch_add(HOUR, SeqCst);
+            FREE.with(|f| f.set(Some(free)));
+            let round = s.admin.scheduled_backup_round(&s.schedule);
+            FREE.with(|f| f.set(None));
+            assert_eq!(s.backups(), 1, "a round without room wrote or deleted a backup");
+            match round {
+                ScheduledRound::NoRoom(why) => why,
+                other => panic!("a round without room was not refused for it: {other:?}"),
+            }
+        };
+        let says = "only the oldest backup still there is in its way";
+        let short = refused(&s, s.asked() - 1);
+        assert!(short.contains(says), "a round only the oldest backup is in the way of does not say so: {short}");
+        let held = given_back_by_a_round(&s.schedule.dir, 1);
+        assert!(held > 0 && short.contains(&format!("without its {} MB", held >> 20)), "{short}");
+        assert!(!refused(&s, 0).contains(says) || held >= s.asked(), "it blames the oldest where that is not enough");
+        s.schedule.keep = 2;
+        let short = refused(&s, s.asked() - 1);
+        assert!(!short.contains(says), "it blames a backup the next one does not take the place of: {short}");
+        let _ = std::fs::remove_dir_all(&s.root);
+    }
+
+    /// What a round did is on the gauges: when the next is due, and why it did
+    /// not run. The round due waits for a merge, and one that does not end is
+    /// a reason of its own.
+    #[test]
+    fn the_gauges_say_when_the_next_is_due_and_why_the_last_did_not_run() {
+        static NOW: AtomicU64 = AtomicU64::new(T0);
+        let s = served("gauges", 2, || NOW.load(SeqCst));
+        let rounds = Arc::clone(s.control.rounds());
+        let mut calendar = Calendar::starting(T0, Duration::ZERO, s.schedule.every);
+        let says = |reason: &str, due_ms: u64| {
+            let text = crate::metrics::render(None);
+            for r in crate::backup_rounds::NOT_RUN {
+                let line = format!("engram_backup_last_round_not_run{{reason=\"{r}\"}} {}\n", u8::from(r == reason));
+                assert!(text.contains(&line), "the gauges do not say that the round did not run for {reason}: {line}");
+            }
+            let line = format!("engram_backup_next_due_timestamp_seconds {}\n", due_ms / 1000);
+            assert!(text.contains(&line), "the gauge does not say when the next round is due: {line}");
+        };
+        let mut never = |_: Duration| false;
+
+        let failures = crate::counters::BACKUPS_FAILED.load(SeqCst);
+        let merge = rounds.merge_begins();
+        let round = s.admin.due_backup_round(&s.schedule, &rounds, &mut never);
+        assert!(matches!(round, ScheduledRound::MergeRan(_)), "a round begins beside a merge: {round:?}");
+        assert_eq!(s.backups(), 0);
+        Administration::after_a_backup_round(&s.schedule, &mut calendar, T0, &round);
+        assert!(crate::counters::BACKUPS_FAILED.load(SeqCst) > failures, "a round that waited in vain is not counted");
+        let again = crate::counters::BACKUP_ROUNDS_TRIED_AGAIN.load(SeqCst);
+        says("merge", T0 + HOUR / 12);
+        drop(merge);
+
+        FREE.with(|f| f.set(Some(0)));
+        let round = s.admin.due_backup_round(&s.schedule, &rounds, &mut never);
+        FREE.with(|f| f.set(None));
+        Administration::after_a_backup_round(&s.schedule, &mut calendar, T0 + HOUR / 12, &round);
+        says("room", T0 + HOUR / 4);
+
+        let failed = ScheduledRound::Failed("made up".into());
+        Administration::after_a_backup_round(&s.schedule, &mut calendar, T0 + HOUR / 4, &failed);
+        says("failed", T0 + 24 * HOUR);
+        assert_eq!(
+            crate::counters::BACKUP_ROUNDS_TRIED_AGAIN.load(SeqCst),
+            again + 2,
+            "the later tries of a round are not in a figure of their own"
+        );
+
+        let round = s.admin.due_backup_round(&s.schedule, &rounds, &mut never);
+        assert_eq!(round, ScheduledRound::Finished);
+        Administration::after_a_backup_round(&s.schedule, &mut calendar, T0 + 2 * HOUR, &round);
+        says("none", T0 + 26 * HOUR);
+        let _ = std::fs::remove_dir_all(&s.root);
+    }
+
+    /// What a merge would leave free when the statement's start was put on the
+    /// record.
+    struct AtItsStart(Arc<crate::backup_rounds::Rounds>, Mutex<Vec<bool>>);
+
+    impl engram_bolt::AuditSink for AtItsStart {
+        fn record(
+            &self,
+            _: u64,
+            _: Realm,
+            _: Option<&engram_authz::Principal>,
+            event: AuditEvent,
+        ) -> Result<Option<engram_bolt::AuditTicket>, engram_bolt::AuditRefused> {
+            if matches!(&event, AuditEvent::Privileged { op, .. } if op.starts_with("backup started")) {
+                self.1.lock().unwrap_or_else(|e| e.into_inner()).push(self.0.beside(T0).is_some());
+            }
+            Ok(None)
+        }
+    }
+
+    /// A `BACKUP STORE` is seen by merges from its start, while it runs with
+    /// its statement long answered, and no more once it has ended: finished,
+    /// failed, or refused before it began.
+    #[test]
+    fn merges_see_a_backup_store_from_its_start_to_its_end() {
+        // Slow enough that it still runs once its statement was answered: the
+        // segment is some 100 KB.
+        let s = served_at("by-hand", 2, || T0, 40 << 10);
+        let rounds = Arc::clone(s.control.rounds());
+        let srv = tests::principal("srv", &["server_admin"]);
+        let to = |name: &str| AdminCmd::BackupStore { to: s.root.join(name).display().to_string() };
+        let ended = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let state = s.admin.backups.lock().unwrap_or_else(|e| e.into_inner());
+                if state.running.is_none() {
+                    return state.last.as_ref().map(|(_, _, how)| how.is_ok());
+                }
+                drop(state);
+                assert!(std::time::Instant::now() < deadline, "the backup does not end");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert_eq!(rounds.beside(T0), None, "no backup was asked for");
+
+        let sink = AtItsStart(Arc::clone(&rounds), Mutex::default());
+        tests::audited_as(&s.admin, &srv, &to("first"), &sink).unwrap_or_else(|r| panic!("{}", r.message));
+        assert!(rounds.beside(T0).is_some(), "a merge does not see the backup a statement asked for");
+        let at_its_start = sink.1.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(!at_its_start.is_empty() && at_its_start.iter().all(|seen| *seen), "it is not seen from its start");
+        tests::as_principal(&s.admin, &srv, &to("second")).expect_err("one at a time");
+        assert!(rounds.beside(T0).is_some(), "the one that was refused took the running one's room with it");
+        assert_eq!(ended(), Some(true));
+        assert_eq!(rounds.beside(T0), None, "a backup that has ended still holds merges");
+
+        // One whose place is taken begins and fails.
+        std::fs::create_dir_all(s.root.join("taken")).expect("dir");
+        std::fs::write(s.root.join("taken").join("in-the-way"), b"x").expect("write");
+        tests::as_principal(&s.admin, &srv, &to("taken")).unwrap_or_else(|r| panic!("{}", r.message));
+        assert_eq!(ended(), Some(false));
+        assert_eq!(rounds.beside(T0), None, "a backup that failed still holds merges");
+        let _ = std::fs::remove_dir_all(&s.root);
     }
 }

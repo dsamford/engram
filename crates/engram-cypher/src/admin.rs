@@ -18,6 +18,8 @@
 use crate::parser::{ParseError, Parser};
 use crate::token::TokenKind;
 
+pub mod databases;
+
 /// What a grant is ON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminResource {
@@ -61,6 +63,14 @@ pub enum AdminResource {
     },
     /// One procedure.
     Procedure(String),
+    /// The same of a database of the graph it names: `GRAPH realm/namespace
+    /// DATABASE name`, with what follows a graph after it.
+    InDatabase {
+        /// The database's name, as written.
+        name: String,
+        /// What it is of the graph, or the graph.
+        of: Box<AdminResource>,
+    },
 }
 
 /// An identity a statement names: a subject, and the issuer that vouches for
@@ -108,6 +118,20 @@ pub enum AdminCmd {
     },
     /// `SHOW NAMESPACES`: every coordinate the server serves.
     ShowNamespaces,
+    /// `SHOW ENCRYPTED PROPERTIES ON GRAPH r/n DATABASE name`, or another
+    /// column statement whose graph a database's name follows: the statement
+    /// on that database, and not on the home the graph is.
+    OnDatabase {
+        /// The database's name, as written.
+        name: String,
+        /// The statement.
+        of: Box<AdminCmd>,
+    },
+    /// `CREATE DATABASE name`, `DROP DATABASE name`, `START DATABASE name`,
+    /// `STOP DATABASE name`, `ALTER DATABASE name SET ACCESS READ ONLY` and
+    /// `SHOW DATABASES`: the databases of a namespace beside its home, each
+    /// found by its name.
+    Database(databases::DatabaseCmd),
     /// `BACKUP STORE TO '<directory>'`: an online backup of the server's
     /// paged store into a directory (ledger L-2180), taken in the background.
     BackupStore {
@@ -373,8 +397,20 @@ pub enum AdminCmd {
     },
 }
 
+/// Whether `t` is the word `w`, whatever its case: a name or a keyword.
+fn word_is(t: &TokenKind, w: &str) -> bool {
+    match t {
+        TokenKind::Ident(s) => s.eq_ignore_ascii_case(w),
+        TokenKind::Keyword(k) => k.eq_ignore_ascii_case(w),
+        _ => false,
+    }
+}
+
 /// Whether the statement at `p`'s cursor is an administrative one.
 pub(crate) fn starts_admin(p: &Parser<'_>) -> bool {
+    if databases::starts(p) {
+        return true;
+    }
     let word = |t: &TokenKind, w: &str| matches!(t, TokenKind::Ident(s) if s.eq_ignore_ascii_case(w));
     let first = p.peek();
     let second = p.peek_at(1);
@@ -404,7 +440,7 @@ pub(crate) fn starts_admin(p: &Parser<'_>) -> bool {
 /// `parse_any` refuses is one the grammar does not take, not a query it
 /// never claimed — how the book's statements are held to the grammar.
 pub fn is_administrative(src: &str) -> bool {
-    Parser::new(src).is_ok_and(|p| starts_admin(&p))
+    Parser::of_statement(src).is_ok_and(|p| starts_admin(&p))
 }
 
 impl Parser<'_> {
@@ -466,14 +502,14 @@ impl Parser<'_> {
     }
 
     fn admin_action(&mut self) -> Result<String, ParseError> {
-        const ACTIONS: [&str; 11] =
-            ["READ", "WRITE", "DELETE", "SCHEMA", "TRAVERSE", "EXECUTE", "ADMIN", "DECRYPT", "SEARCH", "TRACE", "EXPORT"];
+        const ACTIONS: [&str; 12] =
+            ["READ", "WRITE", "DELETE", "SCHEMA", "TRAVERSE", "EXECUTE", "ADMIN", "DECRYPT", "SEARCH", "TRACE", "EXPORT", "IMPORT"];
         for a in ACTIONS {
             if self.eat_word(a) {
                 return Ok(a.to_string());
             }
         }
-        self.refuse("an action: READ, WRITE, DELETE, SCHEMA, TRAVERSE, EXECUTE, ADMIN, DECRYPT, SEARCH, TRACE or EXPORT")
+        self.refuse("an action: READ, WRITE, DELETE, SCHEMA, TRAVERSE, EXECUTE, ADMIN, DECRYPT, SEARCH, TRACE, EXPORT or IMPORT")
     }
 
     /// A dotted procedure name: `engram.algo.pagerank`.
@@ -502,19 +538,20 @@ impl Parser<'_> {
         let realm = self.admin_u32("the graph's realm")?;
         self.expect(&TokenKind::Slash, "`/` between the graph's realm and namespace")?;
         let ns = self.admin_u32("the graph's namespace")?;
+        let database = self.in_database()?;
         if self.eat_word("NODES") {
             let label = self.name_token("a label")?;
-            return Ok(AdminResource::Label { realm, ns, label });
+            return Ok(AdminResource::Label { realm, ns, label }.of_database(database));
         }
         if self.eat_word("RELATIONSHIPS") {
             let reltype = self.name_token("a relationship type")?;
-            return Ok(AdminResource::RelType { realm, ns, reltype });
+            return Ok(AdminResource::RelType { realm, ns, reltype }.of_database(database));
         }
         if self.eat_word("PROPERTIES") {
             let property = self.name_token("a property")?;
-            return Ok(AdminResource::Property { realm, ns, property });
+            return Ok(AdminResource::Property { realm, ns, property }.of_database(database));
         }
-        Ok(AdminResource::Graph { realm, ns })
+        Ok(AdminResource::Graph { realm, ns }.of_database(database))
     }
 
     /// `WHERE attr.k = 'v' [AND attr.k IN ['a', …]]…` after a grant's role:
@@ -565,11 +602,12 @@ impl Parser<'_> {
     }
 
     /// After `CREATE`/`ROTATE`/`DROP`: `COLUMN KEY name ON GRAPH r/n`.
-    fn column_key(&mut self) -> Result<(String, u32, u32), ParseError> {
+    fn column_key(&mut self) -> Result<(String, u32, u32, Option<String>), ParseError> {
         self.expect_word("KEY")?;
         let name = self.name_token("a column key name")?;
         let (realm, ns) = self.on_graph()?;
-        Ok((name, realm, ns))
+        let database = self.in_database()?;
+        Ok((name, realm, ns, database))
     }
 
     /// `ALTER PROPERTY …` and `ALTER LABEL …`, after `ALTER`.
@@ -594,6 +632,7 @@ impl Parser<'_> {
         self.expect_word("PROPERTY")?;
         let property = self.name_token("a property")?;
         let (realm, ns) = self.on_graph()?;
+        let database = self.in_database()?;
         if self.eat_word("ENCRYPT") {
             if !self.eat_word("WITH") {
                 return self.refuse("WITH KEY name");
@@ -611,20 +650,23 @@ impl Parser<'_> {
             } else {
                 false
             };
-            return Ok(AdminCmd::EncryptProperty { property, realm, ns, key, searchable });
+            return Ok(AdminCmd::EncryptProperty { property, realm, ns, key, searchable }.of_database(database));
         }
         if self.eat_word("DECRYPT") {
             let force = self.eat_word("FORCE");
-            return Ok(AdminCmd::DecryptProperty { property, realm, ns, force });
+            return Ok(AdminCmd::DecryptProperty { property, realm, ns, force }.of_database(database));
         }
         let on = !self.eat_word("NO");
         self.expect_word("AUDIT")?;
         self.expect_word("READS")?;
-        Ok(AdminCmd::AuditReads { property, realm, ns, on })
+        Ok(AdminCmd::AuditReads { property, realm, ns, on }.of_database(database))
     }
 
     /// An administrative statement. `starts_admin` said the cursor is on one.
     pub(crate) fn admin_cmd(&mut self) -> Result<AdminCmd, ParseError> {
+        if databases::starts(self) {
+            return self.database_cmd();
+        }
         if self.eat_word("ALTER") || self.eat_kw("ALTER") {
             return self.alter();
         }
@@ -644,8 +686,8 @@ impl Parser<'_> {
                 return Ok(AdminCmd::CreateNamespace { ns, owner: Some(owner) });
             }
             if self.eat_word("COLUMN") {
-                let (name, realm, ns) = self.column_key()?;
-                return Ok(AdminCmd::CreateColumnKey { name, realm, ns });
+                let (name, realm, ns, database) = self.column_key()?;
+                return Ok(AdminCmd::CreateColumnKey { name, realm, ns }.of_database(database));
             }
             self.expect_word("ROLE")?;
             let name = self.name_token("a role name")?;
@@ -679,13 +721,13 @@ impl Parser<'_> {
                 return Ok(AdminCmd::DropRealm { realm: self.admin_u32("a realm number")? });
             }
             if self.eat_word("COLUMN") {
-                let (name, realm, ns) = self.column_key()?;
+                let (name, realm, ns, database) = self.column_key()?;
                 if !self.eat_word("CASCADE") {
                     return self.refuse(
                         "CASCADE: dropping a column key destroys every value encrypted under it, and the statement must say so",
                     );
                 }
-                return Ok(AdminCmd::DropColumnKey { name, realm, ns });
+                return Ok(AdminCmd::DropColumnKey { name, realm, ns }.of_database(database));
             }
             self.expect_word("ROLE")?;
             let name = self.name_token("a role name")?;
@@ -724,7 +766,8 @@ impl Parser<'_> {
                 } else {
                     None
                 };
-                return Ok(AdminCmd::ShowEncrypted { graph });
+                let database = if graph.is_some() { self.in_database()? } else { None };
+                return Ok(AdminCmd::ShowEncrypted { graph }.of_database(database));
             }
             self.expect_word("PRIVILEGES")?;
             let (mut on, mut role, mut user) = (None, None, None);
@@ -832,9 +875,9 @@ impl Parser<'_> {
         }
         let rotate = self.eat_word("ROTATE");
         if rotate && self.eat_word("COLUMN") {
-            let (name, realm, ns) = self.column_key()?;
+            let (name, realm, ns, database) = self.column_key()?;
             let reseal = self.eat_word("RESEAL");
-            return Ok(AdminCmd::RotateColumnKey { name, realm, ns, reseal });
+            return Ok(AdminCmd::RotateColumnKey { name, realm, ns, reseal }.of_database(database));
         }
         let destroy = !rotate && self.eat_word("DESTROY");
         if rotate || destroy {

@@ -1127,6 +1127,7 @@ fn load(args: &[String]) -> Result<(), Fail> {
         decls.len()
     );
     let (declared, segments) = {
+        engram_graph::Graph::give_the_store_its_keys();
         let (store, cache) = Store::open_paged_dir_with_wal_with(&dir, cache_mb << 20, &wal, None)
             .map_err(|e| format!("the paged directory {}: {e}", dir.display()))?;
         let g = Graph::new(store.clone(), Realm(1), Namespace(1));

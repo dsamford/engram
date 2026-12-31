@@ -217,36 +217,35 @@ fn a_procedure_called_with_the_wrong_arity_is_refused_before_it_runs() {
 }
 
 #[test]
-fn an_unknown_procedure_still_says_unsupported_not_unknown() {
-    // Drivers switch on the error VARIANT to decide whether to fall back, so
-    // this must keep producing `Unsupported` and not become some new class the
-    // callers have never seen. The catalogue moved the decision, not the
-    // diagnostic.
+fn an_unknown_procedure_is_told_as_one_nobody_has() {
+    // Drivers switch on the code to decide whether to fall back, so it is a
+    // kind of its own, `Neo.ClientError.Procedure.ProcedureNotFound`, and no
+    // other refusal's.
     let g = g();
     let q = parse_statement("CALL db.nosuchthing()").expect("parses");
     match run_query(&g, &q, BTreeMap::new()) {
-        Err(engram_graph::interp::RunError::Unsupported(m)) => {
+        Err(engram_graph::interp::RunError::NoProcedure(m)) => {
             assert!(m.contains("db.nosuchthing"), "must name it, got: {m}");
         }
-        Err(other) => panic!("expected Unsupported, got {other:?}"),
+        Err(other) => panic!("expected NoProcedure, got {other:?}"),
         Ok(_) => panic!("an unknown procedure must not answer"),
     }
 }
 
 #[test]
 fn an_unknown_procedure_keeps_its_error_variant_even_when_it_is_not_last() {
-    // DRIVERS SWITCH ON THE VARIANT. `Unsupported` becomes
-    // `Neo.ClientError.Statement.NotSupported`, which tells a client to fall
+    // DRIVERS SWITCH ON THE VARIANT. `NoProcedure` becomes
+    // `Neo.ClientError.Procedure.ProcedureNotFound`, which tells a client to fall
     // back; a semantic error does not. Checking the clause position before the
     // name reported the wrong one of the statement's two problems and changed
     // the status code — an audit caught it.
     let g = g();
     let q = parse_statement("CALL db.nosuchthing() RETURN 1 AS one").expect("parses");
     match run_query(&g, &q, BTreeMap::new()) {
-        Err(engram_graph::interp::RunError::Unsupported(m)) => {
+        Err(engram_graph::interp::RunError::NoProcedure(m)) => {
             assert!(m.contains("db.nosuchthing"), "must name it, got: {m}");
         }
-        Err(other) => panic!("expected Unsupported for an unknown name, got {other:?}"),
+        Err(other) => panic!("expected NoProcedure for an unknown name, got {other:?}"),
         Ok(_) => panic!("an unknown procedure must not answer"),
     }
     // And a KNOWN procedure in the same position still reports the YIELD rule.

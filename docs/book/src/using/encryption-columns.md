@@ -244,6 +244,10 @@ If the trail cannot take the record, the statement returns none of its rows:
 | only read | `Neo.TransientError.General.AuditUnavailable`, which drivers retry |
 | wrote outside an explicit transaction, or under `--bulk-ingest` | `Neo.ClientError.Statement.ExecutionFailed`, saying the audit trail was unavailable **and that its writes took effect**. No driver runs it again |
 
+A statement that sends an audited property to an embedding provider is on the record. **The record is written after the
+statement has run**, so an interrupted statement can have sent text without one. Where the trail refuses the record, the answer is
+withheld, but the text has been sent. Configure only a provider you trust with that text, and keep its own log.
+
 Taking reads off the record is not the tenant's to do. A security administrator asks,
 and a second one approves:
 

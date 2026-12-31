@@ -117,6 +117,8 @@ pub struct Options {
     pub(crate) asked: Vec<(String, String)>,
     pub(crate) log_sink: Option<Arc<dyn crate::LogSink>>,
     pub(crate) row_budget_set: bool,
+    /// What the open says of each embedder, by its name.
+    pub(crate) embedders_said: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for Options {
@@ -150,6 +152,7 @@ impl Options {
             asked: Vec::new(),
             log_sink: None,
             row_budget_set: false,
+            embedders_said: Vec::new(),
         }
     }
 
@@ -246,6 +249,112 @@ impl Options {
             rows.map_or("none".to_string(), |r| r.to_string()),
         ));
         self
+    }
+
+    /// Give the database a function of the program's own that turns text into
+    /// vectors: what `ai.text.embed(text, name)` and `ai.text.embedBatch`
+    /// call, on every graph of the database, opened now or later, whether a
+    /// statement comes from this process or over Bolt. See [`crate::embed`]
+    /// for how it is called and what a failure of it does.
+    ///
+    /// A name given twice keeps the last. Refused
+    /// ([`ErrorCode::BadOptionValue`](crate::ErrorCode::BadOptionValue)) for a
+    /// name that is empty, longer than
+    /// [`MAX_EMBEDDER_NAME_BYTES`](crate::embed::MAX_EMBEDDER_NAME_BYTES), or
+    /// holds a character that no log line may carry; and for `builtin`, which
+    /// is [`Options::embed_builtin`]'s.
+    pub fn embedder(mut self, name: &str, embedder: Arc<dyn crate::Embedder>) -> Result<Options, Error> {
+        crate::embed::name_is_one(name)?;
+        self.no_embedder_named(name);
+        self.cfg.own_embedders.push((name.to_string(), embedder));
+        self.embedders_said
+            .push((name.to_string(), "turns text into vectors by a function of the program".to_string()));
+        Ok(self)
+    }
+
+    /// Nothing turns text into vectors by `name`: of one name the last given
+    /// is kept, whichever kind it is.
+    fn no_embedder_named(&mut self, name: &str) {
+        self.cfg.embedders.retain(|(had, _)| had != name);
+        self.cfg.own_embedders.retain(|(had, _)| had != name);
+        self.embedders_said.retain(|(had, _)| had != name);
+    }
+
+    /// Have `ai.text.embed` and `ai.text.embedBatch` ask an embedding service
+    /// outside the process, on every graph of the database: `spec` is what the
+    /// server takes as `--embed-provider`, see [`crate::embed`]. Every text a
+    /// statement asks a vector for is sent to the host it names.
+    ///
+    /// Given several times it adds a service each time; of one name the last is
+    /// kept. Its files are read now, and one that cannot be used is refused now
+    /// ([`ErrorCode::BadOptionValue`](crate::ErrorCode::BadOptionValue)).
+    /// Nothing but this call and [`Options::provider`] names one: no setting,
+    /// and nothing [`Options::from_env`] reads.
+    pub fn embed_provider(self, spec: &str) -> Result<Options, Error> {
+        Ok(self.provider(crate::embed::Provider::new(spec)?))
+    }
+
+    /// [`Options::embed_provider`] of a service described before: with a
+    /// credential handed over by the program, say.
+    pub fn provider(mut self, provider: crate::embed::Provider) -> Options {
+        self.no_embedder_named(&provider.name);
+        let said = format!("asks {} for the vectors of its texts, which are sent there", provider.host);
+        self.embedders_said.push((provider.name.clone(), said));
+        self.cfg.files_of_flags.extend(provider.files);
+        self.cfg.embedders.push((provider.name, provider.asks));
+        self
+    }
+
+    /// Have `ai.text.embed(text, 'builtin')` answered in this process, by a small
+    /// model whose files lie in `dir`: one this build knows, by its files'
+    /// SHA-256 (`engram-server embed-model show` lists them). For occasional use:
+    /// one text at a time, on the thread of the statement that asks. Nothing is
+    /// fetched, and no text leaves the process.
+    ///
+    /// The files are read and checked now, and what cannot be used is refused now
+    /// ([`ErrorCode::BadOptionValue`](crate::ErrorCode::BadOptionValue)). Off
+    /// unless this is called: no setting, and nothing [`Options::from_env`]
+    /// reads.
+    pub fn embed_builtin(self, dir: impl AsRef<std::path::Path>) -> Result<Options, Error> {
+        self.built_in(dir.as_ref(), false, None)
+    }
+
+    /// [`Options::embed_builtin`] with a model of your own, of an architecture
+    /// that can be computed here. Its vectors have as many numbers as it says, or
+    /// `length` where it says that they may be cut to so many. The space they are
+    /// in is named by the files' sums.
+    pub fn embed_builtin_own(self, dir: impl AsRef<std::path::Path>, length: Option<usize>) -> Result<Options, Error> {
+        self.built_in(dir.as_ref(), true, length)
+    }
+
+    fn built_in(mut self, dir: &std::path::Path, own: bool, length: Option<usize>) -> Result<Options, Error> {
+        use engram_server::built_in;
+        let b = built_in::BuiltIn::open(dir, own, length).map_err(|e| Error::new(crate::ErrorCode::BadOptionValue, e))?;
+        self.no_embedder_named(built_in::NAME);
+        self.embedders_said.push((built_in::NAME.to_string(), b.said()));
+        self.cfg.files_of_flags.extend(built_in::files(dir));
+        self.cfg.embedders.push((built_in::NAME.to_string(), b));
+        Ok(self)
+    }
+
+    /// [`Options::embedder`] of a closure: it takes the texts and answers one
+    /// vector for each, in their order. `space` names what its vectors are
+    /// comparable with, a model and its version say, as in `minilm@1`; a
+    /// statement that asks for another space is refused.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), engram::Error> {
+    /// let options = engram::Options::in_memory().embedder_fn("letters", "letters@1", |texts| {
+    ///     Ok(texts.iter().map(|t| vec![t.len() as f32, 1.0]).collect())
+    /// })?;
+    /// let db = engram::Database::open(options)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn embedder_fn<F>(self, name: &str, space: &str, f: F) -> Result<Options, Error>
+    where
+        F: Fn(&[String]) -> Result<Vec<Vec<f32>>, crate::EmbedError> + Send + Sync + 'static,
+    {
+        self.embedder(name, crate::embed::of_function(space, f))
     }
 
     /// Set any setting by its name: see `engram_server::levers` for the

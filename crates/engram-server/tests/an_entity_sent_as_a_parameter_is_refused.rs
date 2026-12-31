@@ -6,8 +6,10 @@
 //! refuses every such structure, and any structure it has no value for,
 //! wherever it sits in the parameters or an extras map — or as one — with
 //! `Neo.ClientError.Statement.TypeError`; the session survives the refusal,
-//! and a HELLO or LOGON refused ends the connection. Plain values, containers
-//! and the whole temporal set still pass, and an entity is still named the
+//! and a HELLO or LOGON refused ends the connection. Plain values, containers,
+//! points and the whole temporal set still pass; a point of a coordinate system
+//! nobody has is an argument error, as `point()` of one is, and the session
+//! survives that too. An entity is still named the
 //! way a driver names one: by its element id, as a string. The socket is a
 //! TLS session, as a deployment's is.
 
@@ -19,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engram_bolt::{Decoder, Pack, encode_value};
-use engram_cypher::Value;
+use engram_cypher::{PointValue, Srid, Value};
 use engram_key::{Namespace, Realm};
 use engram_server::config::SecurityConfig;
 use engram_server::{ServerConfig, run_server_with_config};
@@ -377,16 +379,26 @@ fn an_entity_sent_as_a_parameter_is_refused() {
     let (code, _) = refused(&mut pat, "RETURN $p", &[("p", deep)], "a node three containers down");
     assert_eq!(code, TYPE_ERROR);
     // A structure the server has no value for is refused the same way, not
-    // taken as the connection's end: a point, and a tag nobody defined.
-    for (what, v) in [
-        ("a point", vec![0xB3, 0x58, 0x01, 0xC1, 0, 0, 0, 0, 0, 0, 0, 0, 0xC1, 0, 0, 0, 0, 0, 0, 0, 0]),
-        ("an unknown structure", vec![0xB1, 0x5A, 0x01]),
+    // taken as the connection's end: a tag nobody defined. And a point whose
+    // coordinate system there is not, 1, by what is wrong with its value.
+    let nowhere = vec![0xB3, 0x58, 0x01, 0xC1, 0, 0, 0, 0, 0, 0, 0, 0, 0xC1, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (what, v, wants, says) in [
+        ("an unknown structure", vec![0xB1, 0x5A, 0x01], TYPE_ERROR, "cannot be passed as a parameter"),
+        ("a point nowhere", nowhere, "Neo.ClientError.Statement.ArgumentError", "`srid` is none of"),
     ] {
-        for (where_, v) in [("bare", v.clone()), ("in a list", in_list(&v))] {
+        for (where_, v) in [("bare", v.clone()), ("in a list", in_list(&v)), ("in a map", in_map(&v))] {
             let (code, message) = refused(&mut pat, "RETURN $p", &[("p", v)], &format!("{what}, {where_}"));
-            assert_eq!(code, TYPE_ERROR, "{what}, {where_}: {message}");
-            assert!(message.contains("cannot be passed as a parameter"), "{what}, {where_}: {message}");
+            assert_eq!(code, wants, "{what}, {where_}: {message}");
+            assert!(message.contains(says), "{what}, {where_}: {message}");
         }
+    }
+    // A point there is a system for is a value, of two coordinates and of
+    // three, on the session that was refused the others.
+    for (srid, at) in [(7203, &[1.5, -2.0][..]), (4326, &[12.5, 55.5][..]), (9157, &[1.0, 2.0, 3.0][..])] {
+        let system = Srid::from_id(srid).expect("a system there is");
+        let point = Value::Point(PointValue::new(system, at).expect("a point"));
+        let rows = ok(&mut pat, "RETURN $p, $l[0]", &[("p", enc(&point)), ("l", in_list(&enc(&point)))]);
+        assert_eq!(rows, vec![vec![point.clone(), point]], "a point of {srid}");
     }
 
     // An extras map is client input too: BEGIN's is refused, and the

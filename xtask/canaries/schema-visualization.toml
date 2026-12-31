@@ -1,0 +1,233 @@
+# `db.schema.visualization()`: nodes and relationships that are in no graph. Each
+# change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-made-up-node-is-told-as-a-stored-one"
+gate = "D3"
+what = "a made-up node's id is told as a number no signed one holds, or as one a graph may mint"
+file = "crates/engram-cypher/src/made_up.rs"
+old = '''
+    (ns == Some(NAMESPACE)).then_some(id as i64).filter(|id| *id < 0)
+'''
+new = '''
+    (ns == Some(NAMESPACE)).then_some(id as i64).filter(|id| *id > 0)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "it_is_told_by_a_negative_id_and_read_as_any_node_is"
+expect = "a made-up entity is not told by a negative id"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_made_up_node_has_a_negative_id_on_the_wire"
+fn = "a_made_up_node_and_relationship_are_told_by_negative_ids"
+expect = "a made-up entity is not told a client"
+
+[[canary]]
+name = "d3-a-made-up-node-is-a-node-of-the-graph"
+gate = "D3"
+what = "what the procedure makes up is a node of the graph the statement runs on, by its id, and a write goes to it"
+file = "crates/engram-cypher/src/made_up.rs"
+old = '''
+    Value::Peer { realm: REALM, ns: NAMESPACE, value: Box::new(value) }
+'''
+new = '''
+    value
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "what_it_answers_is_never_walked_from_or_written"
+expect = "a made-up entity was taken for a stored one"
+
+[[canary]]
+name = "d3-a-schemas-picture-shows-a-hidden-label"
+gate = "D3"
+what = "a session that some labels are hidden from is shown every label in use"
+file = "crates/engram-graph/src/schema_visualization.rs"
+old = '''
+        if self.scope.as_ref().is_none_or(|s| s.labels.is_all()) {
+'''
+new = '''
+        if self.scope.as_ref().is_none_or(|s| s.labels.is_all() || s.labels.only.is_none()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "a_session_is_shown_nothing_it_cannot_see"
+expect = "a hidden label is told of"
+
+[[canary]]
+name = "d3-a-schemas-picture-shows-a-hidden-type"
+gate = "D3"
+what = "a session is shown a relationship type it cannot see"
+file = "crates/engram-graph/src/schema_visualization.rs"
+old = '''
+                if self.scope.as_ref().is_some_and(|s| !s.types.sees(std::slice::from_ref(&rel.rel_type))) {
+'''
+new = '''
+                if self.scope.as_ref().is_some_and(|s| !s.types.sees(std::slice::from_ref(&rel.rel_type)) && rel.rel_type.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "a_session_is_shown_nothing_it_cannot_see"
+expect = "a hidden type is told of"
+
+[[canary]]
+name = "d3-a-schemas-picture-shows-a-relationship-of-a-hidden-end"
+gate = "D3"
+what = "a session is shown the labels, and a relationship, of a node it cannot see"
+file = "crates/engram-graph/src/schema_visualization.rs"
+old = '''
+            Some(Value::Node { labels, .. }) if self.scope.as_ref().is_none_or(|s| s.labels.sees(&labels)) => {
+'''
+new = '''
+            Some(Value::Node { labels, .. }) if self.scope.as_ref().is_none_or(|s| s.labels.sees(&labels) || !labels.is_empty()) => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "a_session_is_shown_nothing_it_cannot_see"
+expect = "a relationship with a hidden end is told of"
+
+[[canary]]
+name = "d3-a-schemas-picture-shows-a-hidden-rule"
+gate = "D3"
+what = "a session is told of a constraint over a property it may not read"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+        listed.retain(|c| crate::access::sees_constraint(&c.def) && !prepared.contains(&c.name));
+'''
+new = '''
+        listed.retain(|c| (crate::access::sees_constraint(&c.def) || !c.name.is_empty()) && !prepared.contains(&c.name));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "a_session_is_shown_nothing_it_cannot_see"
+expect = "a rule over a denied property is told of"
+
+[[canary]]
+name = "d3-an-end-of-a-made-up-relationship-names-a-hidden-label"
+gate = "D3"
+what = "startNode() of a made-up relationship names a label the session may not see"
+file = "crates/engram-graph/src/schema_visualization.rs"
+old = '''
+.find(|l| made_up::id(&[NODE, l], 0) == id && !hidden(l));
+'''
+new = '''
+.find(|l| made_up::id(&[NODE, l], 0) == id && !(hidden(l) && l.is_empty()));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "schema_visualization::tests::an_end_names_no_label_the_session_may_not_see"
+expect = "an end names a hidden label"
+
+[[canary]]
+name = "d3-a-schemas-picture-of-labels-is-held-to-no-commit"
+gate = "D3"
+what = "a transaction writes on the labels it was shown while another brings one into use"
+file = "crates/engram-graph/src/schema_visualization.rs"
+old = '''
+        graph.note_every_label_read();
+'''
+new = '''
+        if graph.label_names_in_store().is_empty() {
+            graph.note_every_label_read();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "what_it_did_not_find_is_not_made_behind_a_transactions_back"
+expect = "a label came into use behind the back"
+
+[[canary]]
+name = "d3-a-schemas-picture-of-types-is-held-to-no-commit"
+gate = "D3"
+what = "a transaction writes on the types it was shown while another makes a relationship"
+file = "crates/engram-graph/src/schema_visualization.rs"
+old = '''
+            graph.note_hop_type_read(&[]);
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "what_it_did_not_find_is_not_made_behind_a_transactions_back"
+expect = "a relationship was made behind the back"
+
+[[canary]]
+name = "d3-a-label-given-to-a-node-is-no-part-of-a-schemas-picture"
+gate = "D3"
+what = "a transaction writes on the labels it was shown while another gives a node that was there a label nothing had"
+file = "crates/engram-graph/src/schema_visualization.rs"
+old = '''
+        graph.note_every_label_read();
+'''
+new = '''
+        let known = graph.label_names_in_store();
+        for label in &known {
+            graph.note_label_count_read(Some(label));
+        }
+        if known.is_empty() {
+            graph.note_every_label_read();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "a_label_it_did_not_find_is_not_given_behind_a_transactions_back"
+expect = "a node was given a label behind the back"
+
+[[canary]]
+name = "d3-a-schemas-picture-of-labels-is-held-to-every-write"
+gate = "D3"
+what = "a transaction that was shown the labels is refused where another set a property of a node and changed no label"
+file = "crates/engram-graph/src/schema_visualization.rs"
+old = '''
+        graph.note_every_label_read();
+'''
+new = '''
+        graph.note_label_count_read(None);
+        if graph.label_names_in_store().is_empty() {
+            graph.note_every_label_read();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "a_property_set_meanwhile_refuses_nothing_that_read_the_labels"
+expect = "a commit that changed no label refused what read the labels alone"
+
+[[canary]]
+name = "d3-each-end-of-a-made-up-relationship-reads-the-catalogue"
+gate = "D3"
+what = "startNode() of each relationship of a schema's picture reads every declared index and constraint again"
+file = "crates/engram-graph/src/schema_visualization.rs"
+old = '''
+    if let Some(shown) = crate::interp::node_of_the_picture(id) {
+'''
+new = '''
+    if let Some(shown) = crate::interp::node_of_the_picture(id).filter(|_| id == 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_picture_of_a_schema_is_of_nothing_stored"
+fn = "the_ends_of_its_relationships_are_the_nodes_it_was_shown_with"
+expect = "an end was made again from the catalogue"

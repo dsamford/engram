@@ -79,13 +79,16 @@ The store answers these questions from a **commit window**: the last 65,536 comm
 
 When the snapshot is older than the window, or the window is switched off:
 
-- reads, writes and range reads are answered by looking each key up in the tail and the segments. A read then
-  conflicts on any change to its row, because there is no record of what changed;
-- the predicate check is **skipped**, and counted.
+- reads, writes and range reads are answered by looking each key up in the tail and the segments. What the
+  transaction read is compared with the newest version of the row;
+- the predicate check walks the namespace's node records for what changed since the snapshot. This happens
+  before the latch, and is counted by `engram_store_commits_that_walked_total`.
 
-The predicate check is also skipped, and counted, when more than 4,096 changed rows would have to be read
-(`PRECISION_MAX_DELTA`). In both cases the transaction is still checked against the rows it read and wrote. It
-loses only the protection against phantoms found by predicate.
+**Under the latch, a commit tests at most 4,096 changed node records** (`PRECISION_MAX_DELTA`), because every
+other writer waits. With more, it tests them before it takes the latch, in up to four rounds, each over what was
+committed since the last (`PRECISION_ROUNDS_MAX`). A walk counts as one of the rounds. What it
+recorded is checked, or the commit is refused: if there is still more to test after the last round, the client
+gets an error it may retry.
 
 A delete inside a depended-on range is checked with a read of the row at the time the range was read. These
 reads run under the latch, so they are bounded: after about 1 millisecond, or 1,553 reads in one commit, the

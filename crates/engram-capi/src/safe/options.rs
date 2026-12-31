@@ -23,6 +23,7 @@
 use engram::{Error, ErrorCode, OnFatal, Options, Security};
 
 use super::handles::{self, Kind};
+use super::{consts, embed};
 use super::objects::{Latch, Object};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,10 @@ enum SecurityMode {
     Toml,
 }
 
+/// The name the built-in embedder answers to: a service may be given it, and
+/// the last given is kept.
+const BUILTIN: &str = "builtin";
+
 /// The keys this crate answers itself. Every other key is a setting of the
 /// library's.
 const OWN_KEYS: &[&str] = &[
@@ -53,6 +58,10 @@ const OWN_KEYS: &[&str] = &[
     "default_graph.namespace",
     "on_fatal",
     "handoff_spin",
+    "embed_provider",
+    "embed_builtin",
+    "embed_builtin_own",
+    "embed_builtin_length",
 ];
 
 /// Options, as they have been set so far.
@@ -73,6 +82,12 @@ pub(crate) struct OptionsState {
     /// The library's settings, in the order they were set. Applied in that
     /// order at the open, so a setting given twice keeps the last.
     settings: Vec<(String, String)>,
+    /// The host's embedding functions, and the services it named.
+    embedders: embed::Named,
+    /// The folder of the built-in embedder's model, and whether it is the
+    /// host's own.
+    built_in: Option<(String, bool)>,
+    built_in_length: Option<usize>,
 }
 
 fn bad_value(key: &str, value: &str, takes: &str) -> Error {
@@ -100,7 +115,18 @@ impl OptionsState {
             on_fatal: OnFatal::Poison,
             handoff_spin: None,
             settings: Vec::new(),
+            embedders: embed::Named::default(),
+            built_in: None,
+            built_in_length: None,
         }
+    }
+
+    /// Have `service` asked by its name, and nothing else by it.
+    fn ask(&mut self, service: engram::embed::Provider) {
+        if service.name() == BUILTIN {
+            self.built_in = None;
+        }
+        self.embedders.ask(service);
     }
 
     /// Set `key` to `value`, or refuse — by name, here, before anything is
@@ -157,6 +183,16 @@ impl OptionsState {
                     value,
                     "a whole number of looks before a waiting thread parks; 0 parks at once",
                 )?);
+            }
+            "embed_provider" => self.ask(embed::service(value, consts::ENGRAM_EMBED_KEY_NONE, "")?),
+            // Read and checked as a database is opened by these options, once
+            // the length is known too.
+            "embed_builtin" | "embed_builtin_own" => {
+                self.embedders.set(BUILTIN, None);
+                self.built_in = Some((value.to_string(), key == "embed_builtin_own"));
+            }
+            "embed_builtin_length" => {
+                self.built_in_length = Some(number(key, value, "how many numbers a vector is cut to")?);
             }
             setting => {
                 // The library's own table decides, on options made only to
@@ -240,7 +276,16 @@ impl OptionsState {
         for (name, value) in &self.settings {
             options = options.set(name, value)?;
         }
-        Ok(options)
+        let options = self.embedders.over(options)?;
+        match (&self.built_in, self.built_in_length) {
+            (Some((dir, true)), length) => options.embed_builtin_own(dir, length),
+            (Some((dir, false)), None) => options.embed_builtin(dir),
+            (None, None) => Ok(options),
+            (_, Some(_)) => Err(Error::new(
+                ErrorCode::BadOptionValue,
+                "`embed_builtin_length` cuts the vectors of a model named by `embed_builtin_own`, and none is",
+            )),
+        }
     }
 
     /// The security configuration these options name — or the reason they
@@ -294,6 +339,33 @@ pub(crate) fn new() -> Result<u64, Error> {
 pub(crate) fn set(options: u64, key: &str, value: &str) -> Result<(), Error> {
     let entry = handles::get(options, &[Kind::Options])?;
     entry.object().options()?.with(|state| state.set(key, value))
+}
+
+/// Name an embedding service, its credential handed over as `key_kind` says.
+pub(crate) fn add_embed_provider(options: u64, spec: &str, key_kind: i32, key: &str) -> Result<(), Error> {
+    let service = embed::service(spec, key_kind, key)?;
+    let entry = handles::get(options, &[Kind::Options])?;
+    entry.object().options()?.with(|state| {
+        state.ask(service);
+        Ok(())
+    })
+}
+
+/// Give `name` an embedding function of the host's, or take it away. The name
+/// is held to what the library takes here, not at the open.
+pub(crate) fn set_embedder(
+    options: u64,
+    name: &str,
+    embedder: Option<std::sync::Arc<dyn engram::Embedder>>,
+) -> Result<(), Error> {
+    if let Some(e) = &embedder {
+        Options::in_memory().embedder(name, std::sync::Arc::clone(e))?;
+    }
+    let entry = handles::get(options, &[Kind::Options])?;
+    entry.object().options()?.with(|state| {
+        state.embedders.set(name, embedder);
+        Ok(())
+    })
 }
 
 /// The library's options these are.

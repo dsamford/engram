@@ -1,0 +1,56 @@
+# What stands before a statement after CYPHER. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-statements-options-hide-its-first-word"
+gate = "D3"
+what = "a statement's shape is taken with the CYPHER before it, so the name of a database it makes is not masked"
+file = "crates/engram-bolt/src/session.rs"
+old = '''
+    let text = engram_cypher::tokens_of_statement(query)?;
+'''
+new = '''
+    let text = engram_cypher::tokenize(query)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statements_options_say_nothing_in_its_digest"
+fn = "a_statement_has_one_digest_with_and_without_them"
+expect = "failed: `CYPHER"
+
+[[canary]]
+name = "d3-an-option-nobody-knows-is-passed-over"
+gate = "D3"
+what = "a value an option does not take is read as if it were one, so a misspelt runtime runs without a word"
+file = "crates/engram-cypher/src/options.rs"
+old = '''
+        if chosen != "default" && !values.contains(&chosen.as_str()) {
+'''
+new = '''
+        if chosen.is_empty() && !values.contains(&chosen.as_str()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "cypher_and_its_options_stand_before_a_statement_and_change_nothing"
+fn = "what_neo4j_does_not_know_is_refused_in_its_words"
+expect = "runtime=quick"
+
+[[canary]]
+name = "d3-a-mistyped-option-shows-a-databases-name"
+gate = "D3"
+what = "a statement whose options are refused is masked neither for them nor as the slip it is too, so the name of a database in it stands in the log"
+file = "crates/engram-bolt/src/session.rs"
+old = '''
+    if engram_cypher::options_are_refused(query) {
+'''
+new = '''
+    let slip = slip && !engram_cypher::options_are_refused(query);
+    if query.is_empty() && engram_cypher::options_are_refused(query) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statements_options_say_nothing_in_its_digest"
+fn = "a_statement_with_refused_options_holds_no_word_of_its_own"
+expect = "is written down as"

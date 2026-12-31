@@ -1,0 +1,21 @@
+[package]
+name = "engram-embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Text into vectors inside the process: a small embedding model computed in plain Rust, on the caller's thread."
+
+# It is handed bytes and answers numbers: no file, no network, no clock, no
+# thread, no `unsafe`. What it needs is in the tree already.
+[dependencies]
+# The classes of characters a text is split by.
+regex-syntax.workspace = true
+# The word list, read straight into its own types.
+serde.workspace = true
+serde_json.workspace = true
+# The normal form the English model's texts are brought to.
+unicode-normalization.workspace = true
+
+[lints]
+workspace = true

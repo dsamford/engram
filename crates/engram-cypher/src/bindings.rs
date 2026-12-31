@@ -33,6 +33,15 @@ impl VarMap {
         }
     }
 
+    /// This row again, with room for `more` names beside its own and for no other: a row that
+    /// grows by a name takes room for several, which nobody uses and no meter is told of.
+    #[must_use]
+    pub fn with_room_for(&self, more: usize) -> VarMap {
+        let mut entries = Vec::with_capacity(self.entries.len() + more);
+        entries.extend_from_slice(&self.entries);
+        VarMap { entries }
+    }
+
     fn position(&self, name: &str) -> Result<usize, usize> {
         self.entries.binary_search_by(|(k, _)| k.as_str().cmp(name))
     }

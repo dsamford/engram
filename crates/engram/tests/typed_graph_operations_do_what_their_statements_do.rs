@@ -118,7 +118,7 @@ fn relationships_are_created_followed_and_deleted() -> Result<(), Error> {
 
     // A node that still has relationships is refused without detach.
     let e = g.delete_node(ada, false).expect_err("still connected");
-    assert_eq!(e.code(), ErrorCode::ExecutionFailed);
+    assert_eq!(e.code(), ErrorCode::ConstraintViolation);
     assert!(g.delete_relationship(wrote)?);
     assert!(!g.delete_relationship(wrote)?);
     assert!(g.delete_node(ada, true)?, "detach takes the rest with it");
@@ -129,6 +129,32 @@ fn relationships_are_created_followed_and_deleted() -> Result<(), Error> {
         .create_relationship(note, "MIGRATES_TO", 9_999_999, ())
         .expect_err("no such node");
     assert_eq!(e.code(), ErrorCode::ExecutionFailed);
+    db.close()?;
+    Ok(())
+}
+
+/// What a statement is refused for, as a program tells it by the code.
+#[test]
+fn a_refused_statement_has_the_code_of_its_cause() -> Result<(), Error> {
+    let db = db();
+    let mut s = db.session()?;
+    s.run("CREATE (:Crate {name: 'a'})-[:ON]->(:Pallet)", ())?;
+    for (q, code) in [
+        ("MATCH (c:Crate) DELETE c", ErrorCode::ConstraintViolation),
+        ("MATCH (c:Crate) SET c.name = {a: 1}", ErrorCode::Type),
+        ("MATCH (c:Crate) RETURN abs(c.name)", ErrorCode::Type),
+        ("MATCH (c:Crate) RETURN 1 / size(split(c.name, 'a')[0])", ErrorCode::Argument),
+        ("MATCH (c:Crate) RETURN c.name =~ '('", ErrorCode::Semantic),
+        ("RETURN nobodysFunction(1)", ErrorCode::Syntax),
+        ("CALL nobodys.procedure()", ErrorCode::NotSupported),
+        ("DROP INDEX nobodys_index", ErrorCode::ExecutionFailed),
+        ("DROP CONSTRAINT nobodys_rule", ErrorCode::ExecutionFailed),
+    ] {
+        let e = s.run(q, ()).expect_err(q);
+        assert_eq!(e.code(), code, "`{q}`: {e}");
+        assert!(!e.code().is_retryable(), "`{q}` is to be run again");
+    }
+    drop(s);
     db.close()?;
     Ok(())
 }

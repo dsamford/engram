@@ -13,7 +13,7 @@
 //! columns or its arm on the way through a session, would still pass it.
 //! Here each one is called from a session and its answer is checked: against
 //! what the fixture's arithmetic gives, or against the same answer reached
-//! another way through the same session. The algorithms' grid — twelve
+//! another way through the same session. The algorithms' grid — fourteen
 //! algorithms in four modes, which the book names as a grid — is called name
 //! by name. The procedures only a server reaches (a checkpoint, a file
 //! export, an embedding provider's batch, an algorithm's published results
@@ -62,7 +62,7 @@ fn floats_param(xs: &[f64]) -> Param {
 }
 
 /// The catalogue's grid, each by the name the book and the catalogue give it.
-const GRID: [&str; 48] = [
+const GRID: [&str; 56] = [
     "engram.algo.pageRank.stream",
     "engram.algo.pageRank.stats",
     "engram.algo.pageRank.mutate",
@@ -111,6 +111,14 @@ const GRID: [&str; 48] = [
     "engram.algo.louvain.stats",
     "engram.algo.louvain.mutate",
     "engram.algo.louvain.write",
+    "engram.algo.articleRank.stream",
+    "engram.algo.articleRank.stats",
+    "engram.algo.articleRank.mutate",
+    "engram.algo.articleRank.write",
+    "engram.algo.eigenvector.stream",
+    "engram.algo.eigenvector.stats",
+    "engram.algo.eigenvector.mutate",
+    "engram.algo.eigenvector.write",
 ];
 
 /// How many nodes the grid's graph holds.
@@ -196,11 +204,49 @@ fn the_introspection_procedures_answer_from_the_graph() {
     let components = answer(&mut s, "CALL dbms.components() YIELD name, versions RETURN name, versions", ());
     assert_eq!(components.len(), 1, "one component row");
     assert_eq!(components[0][0].as_str(), Some("Engram"));
+    let info = answer(&mut s, "CALL db.info() YIELD name RETURN name", ());
+    assert_eq!(strs(&info, 0), ["neo4j"], "a namespace's own graph is its home database");
     assert_eq!(components[0][1].view().as_list().map(|l| l.len()), Some(1), "one version string");
     for text in ["CALL db.awaitIndexes()", "CALL db.awaitIndexes(5)"] {
         let r = s.run(text, ()).unwrap_or_else(|e| panic!("`{text}`: {e}")).into_result_set();
         assert_eq!(r.columns(), ["ok".to_string()], "{text}");
         assert_eq!(r.single().and_then(|v| v.as_bool()), Some(true), "{text}");
+    }
+    answer(&mut s, "CREATE INDEX names FOR (p:Person) ON (p.name)", ());
+    let r = s.run("CALL db.awaitIndex('names', 5)", ()).expect("the index is there").into_result_set();
+    assert!(r.columns().is_empty(), "it yields nothing");
+    assert_eq!(r.into_rows().count(), 0);
+    db.close().expect("the database closes");
+}
+
+/// APOC's procedures that write: each makes or finds what its Cypher would, and answers it, asked by `YIELD` or not.
+#[test]
+fn apocs_procedures_that_write_answer_what_they_made() {
+    let db = db();
+    let mut s = db.session().expect("a session");
+    for name in ["Ada", "Grace"] {
+        let params = [("name", Param::from(name))];
+        let r = s.run("CALL apoc.create.node(['Person'], {name: $name})", params).expect("creates").into_result_set();
+        assert_eq!(r.columns(), ["node".to_string()], "a call that ends its statement answers its column");
+        assert_eq!(r.into_rows().count(), 1);
+    }
+    let ends = "MATCH (a:Person {name: 'Ada'}), (b:Person {name: 'Grace'}) ";
+    for (call, want) in [
+        ("CALL apoc.create.relationship(a, 'KNOWS', {w: 1}, b) YIELD rel RETURN type(rel), rel.w", 1),
+        // Found, so its third map is set on it and its second is not.
+        ("CALL apoc.merge.relationship(a, 'KNOWS', {w: 1}, {n: 2}, b, {n: 3}) YIELD rel RETURN type(rel), rel.n", 3),
+    ] {
+        let rows = answer(&mut s, &format!("{ends}{call}"), ());
+        assert_eq!((strs(&rows, 0), ints(&rows, 1)), (vec!["KNOWS".to_string()], vec![want]), "{call}");
+    }
+    for (call, want) in [
+        ("MATCH (p:Person) WITH collect(p) AS ps CALL apoc.create.addLabels(ps, ['Pioneer']) YIELD node RETURN count(node)", 2),
+        ("CALL apoc.merge.node(['Pioneer'], {name: 'Ada'}, {n: 4}, {n: 5}) YIELD node RETURN node.n", 5),
+        ("CALL apoc.merge.node(['Pioneer'], {name: 'Mary'}, {n: 4}, {n: 5}) YIELD node RETURN node.n", 4),
+        ("MATCH (p:Pioneer) RETURN count(p)", 3),
+        ("MATCH ()-[r:KNOWS]->() RETURN count(r)", 1),
+    ] {
+        assert_eq!(ints(&answer(&mut s, call, ()), 0), [want], "{call}");
     }
     db.close().expect("the database closes");
 }

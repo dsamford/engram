@@ -1,0 +1,94 @@
+# What a slow statement read from the disk, and what it read as no adjacency
+# table served it, is on its line (ledger L-2782).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2782-a-blocks-read-is-not-counted"
+gate = "D3"
+what = "a block read from its file is told to nobody but the process's count, so no statement's line can name the disk"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+    add_disk_reads(DiskReads { blocks: 1, micros });
+'''
+new = '''
+    add_disk_reads(DiskReads { blocks: 0, micros });
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_thread_knows_what_it_read_from_the_files"
+fn = "a_blocks_read_is_counted_and_timed_on_the_thread_that_made_it"
+expect = "a block read from its file is not counted"
+
+[[canary]]
+name = "d3-l2782-a-slow-line-leaves-the-disk-out"
+gate = "D3"
+what = "a statement that waited for the disk has a slow line that gives its time as execute alone"
+file = "crates/engram-server/src/statement_times.rs"
+old = '''
+    if s.disk.micros >= 1_000 {
+'''
+new = '''
+    if s.disk.micros >= 1_000 && s.disk.blocks == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "statement_times::tests::a_slow_line_says_what_was_read_from_the_disk"
+expect = "the disk is not on the line"
+
+[[canary]]
+name = "d3-l2782-what-a-helper-read-is-lost-with-it"
+gate = "D3"
+what = "a statement split over helper threads tells the blocks its own thread read and none of theirs"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    if read.blocks > 0 {
+'''
+new = '''
+    if read.blocks == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "bounded_parallel_pool::what_a_statements_helpers_read_from_the_files_is_told_on_its_own_thread"
+expect = "what the helpers read was not told"
+
+[[canary]]
+name = "d3-l2782-a-population-is-told-as-a-table"
+gate = "D3"
+what = "a read of every relationship of a type, the graph's whole out side with no table held, is told as the build of a table"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let _spent = spent::spending(SpentOn::RelPopulation);
+'''
+new = '''
+        let _spent = spent::spending(SpentOn::Adjacency);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_hop_reads_with_no_table_is_told"
+fn = "a_population_and_the_rows_no_table_serves_are_told_apart"
+expect = "the relationships of the type were read and not told"
+
+[[canary]]
+name = "d3-l2782-rows-read-with-no-table-are-told-as-a-table"
+gate = "D3"
+what = "rows read from the store because no table served them are told as the build of a table"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+.then(|| spent::spending(SpentOn::AdjacencyWalk));
+'''
+new = '''
+.then(|| spent::spending(SpentOn::Adjacency));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_hop_reads_with_no_table_is_told"
+fn = "a_population_and_the_rows_no_table_serves_are_told_apart"
+expect = "rows were read with no table and not told"

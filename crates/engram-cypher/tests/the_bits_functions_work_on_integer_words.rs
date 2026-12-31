@@ -172,7 +172,7 @@ fn a_non_integer_is_refused_never_truncated_or_skipped() {
     ] {
         let e = err(src);
         assert!(
-            matches!(e, EvalError::Function { .. }) && e.to_string().contains("INTEGER"),
+            matches!(e, EvalError::Type { .. }) && e.to_string().contains("INTEGER"),
             "{src}: {e}"
         );
     }

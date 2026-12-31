@@ -330,7 +330,7 @@ fn a_zero_vector_written_after_the_first_query_is_not_scored() {
 // ── SHOW INDEXES ────────────────────────────────────────────────────────────
 
 fn options_of(g: &Graph, name: &str) -> BTreeMap<String, Value> {
-    let res = run(g, "SHOW INDEXES");
+    let res = run(g, "SHOW INDEXES YIELD name, options");
     let at = res.columns.iter().position(|c| c == "options").expect("an options column");
     let row = res
         .rows

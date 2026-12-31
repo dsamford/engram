@@ -1,0 +1,164 @@
+# Property type constraints (`property_types`): the row an older version keeps
+# the rule by, the look over what stands, the look at a commit, what a refusal
+# says, and one type for one property.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-type-rules-row-leaves-its-type-out"
+gate = "D3"
+what = "a type rule is stored without its type, as a plain required property: the next read of it holds every node to having the property, and none to its type"
+file = "crates/engram-graph/src/property_types.rs"
+old = '''
+    props.extend(def.of_type.as_ref().map(|t| format!("{OPENS}{}{CLOSES}", t.text())));
+'''
+new = '''
+    props.extend(def.of_type.as_ref().filter(|_| def.label.is_empty()).map(|t| format!("{OPENS}{}{CLOSES}", t.text())));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "property_types::tests::a_type_rule_is_stored_as_a_row_an_older_version_keeps_it_by"
+expect = "was dropped while it was being built"
+
+[[canary]]
+name = "d3-a-relationships-type-is-not-asked"
+gate = "D3"
+what = "a type rule over relationships is declared and listed, and holds none"
+file = "crates/engram-graph/src/property_types.rs"
+old = '''
+        .is_some_and(|t| def.props.iter().any(|p| props.get(p).is_some_and(|v| !meets(t, v))))
+'''
+new = '''
+        .is_some_and(|t| !def.on_relationships && def.props.iter().any(|p| props.get(p).is_some_and(|v| !meets(t, v))))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_property_is_held_to_the_type_its_constraint_asks"
+fn = "every_kind_of_value_meets_its_own_type_alone_in_each_of_the_places_it_is_written"
+expect = "a value of another type stood: BOOLEAN: `CREATE (:End)-[:GREW {v:"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_property_is_held_to_the_type_its_constraint_asks"
+fn = "random_transactions_stand_exactly_where_their_end_keeps_every_type"
+expect = "a broken type was let through"
+
+[[canary]]
+name = "d3-a-commit-asks-no-type"
+gate = "D3"
+what = "a write that leaves a value of the wrong type is noted for its commit, and the commit does not ask about it"
+file = "crates/engram-graph/src/owed_at_commit.rs"
+old = '''
+        ConstraintKind::NotNull | ConstraintKind::NodeKey | ConstraintKind::Typed => true,
+        ConstraintKind::Unique => false,
+'''
+new = '''
+        ConstraintKind::NotNull | ConstraintKind::NodeKey => true,
+        ConstraintKind::Unique | ConstraintKind::Typed => false,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_property_is_held_to_the_type_its_constraint_asks"
+fn = "a_transaction_is_judged_by_the_type_it_leaves"
+expect = "a statement that leaves a value of another type stood: `CREATE (n:Kelp {v: 3}) SET n.v = 'three'`"
+
+[[canary]]
+name = "d3-a-type-rule-is-made-over-data-that-breaks-it"
+gate = "D3"
+what = "the build of a type rule asks nothing of what stands, and the rule is declared over values it does not allow"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+        if crate::property_types::broken_by(&c.def, props) {
+'''
+new = '''
+        if !c.building && crate::property_types::broken_by(&c.def, props) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_property_is_held_to_the_type_its_constraint_asks"
+fn = "a_constraint_is_not_made_over_a_value_of_another_type"
+expect = "a type rule was declared over data that breaks it"
+
+[[canary]]
+name = "d3-a-list-is-held-to-its-type-as-written"
+gate = "D3"
+what = "a node made with a list of integers and floats is held to a type by the list as it is written, not by the list of floats that is stored"
+file = "crates/engram-graph/src/property_types.rs"
+old = '''
+    t.admits(v) || (stored_as_floats(v) && t.admits(&Value::List(Arc::new(vec![Value::Float(0.0)]))))
+'''
+new = '''
+    t.admits(v) || (stored_as_floats(v) && t.admits(v) && t.admits(&Value::List(Arc::new(vec![Value::Float(0.0)]))))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_property_is_held_to_the_type_its_constraint_asks"
+fn = "a_list_of_integers_and_floats_is_the_list_of_floats_it_is_stored_as"
+expect = "a list stored as floats was refused as it was made, bulk false"
+
+[[canary]]
+name = "d3-one-property-is-asked-for-two-types"
+gate = "D3"
+what = "a second type rule on one property, for another type, is declared beside the first, and no value meets both"
+file = "crates/engram-graph/src/property_types.rs"
+old = '''
+        && a.of_type != b.of_type
+'''
+new = '''
+        && a.of_type != b.of_type
+        && a.label.is_empty()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_property_is_held_to_the_type_its_constraint_asks"
+fn = "one_property_is_asked_for_one_type"
+expect = "two types were asked of one property"
+
+[[canary]]
+name = "g2-a-type-rules-refusal-names-what-the-listing-leaves-out"
+gate = "G2"
+what = "a write refused for the type of a value names the label, the property and the type to a session SHOW CONSTRAINTS leaves the constraint out for"
+file = "crates/engram-graph/src/property_types.rs"
+old = '''
+        Some(t) if crate::access::sees_constraint(def) => {
+'''
+new = '''
+        Some(t) if crate::access::sees_constraint(def) || !def.label.is_empty() => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_property_is_held_to_the_type_its_constraint_asks"
+fn = "a_refusal_says_no_more_than_the_listing"
+expect = "a statement on its own under Some("
+
+[[canary]]
+name = "g2-a-commit-names-a-type-its-writer-was-not-shown"
+gate = "G2"
+what = "a commit's refusal of a value's type is worded under the commit's own scope, which is none and sees everything"
+file = "crates/engram-graph/src/owed_at_commit.rs"
+old = '''
+            return access::with_access(blind.cloned().flatten(), || wrong_type(def));
+'''
+new = '''
+            return access::with_access(blind.cloned().flatten().filter(|_| self.noted.is_empty()), || wrong_type(def));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_property_is_held_to_the_type_its_constraint_asks"
+fn = "a_refusal_says_no_more_than_the_listing"
+expect = "a statement on its own under Some("
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_commit_a_constraint_refuses_tells_a_session_only_what_it_is_shown"
+expect = "rows, a statement on its own, was told otherwise than it is shown"

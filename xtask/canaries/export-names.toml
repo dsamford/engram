@@ -1,0 +1,37 @@
+# Exports of one server: whose folder, and what is told.
+
+[[canary]]
+name = "d3-exports-of-all-tenants-share-a-folder"
+gate = "D3"
+what = "every tenant's exports go to one folder, so a name that is taken tells of another tenant's file"
+file = "crates/engram-server/src/export_places.rs"
+old = '''
+    for part in [realm.0.to_string(), graph.to_string()] {
+'''
+new = '''
+    for part in [realm.0.min(1).to_string(), graph.to_string()] {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_export_tells_of_no_other_tenants_file"
+fn = "a_name_one_tenant_has_used_is_free_to_another"
+expect = "a tenant is told that another has an export of the name"
+
+[[canary]]
+name = "d3-exports-a-refusal-names-the-servers-path"
+gate = "D3"
+what = "an export refused for a name that is taken tells its tenant where the server keeps them"
+file = "crates/engram-server/src/export_places.rs"
+old = '''
+        return format!("this graph has an export `{name}` already, and none is written over: give another name");
+'''
+new = '''
+        return format!("this graph has an export `{}` already", path.display());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_export_tells_of_no_other_tenants_file"
+fn = "a_name_one_tenant_has_used_is_free_to_another"
+expect = "a refused export tells of the server's disk"

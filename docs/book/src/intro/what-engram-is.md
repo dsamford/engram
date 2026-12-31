@@ -18,17 +18,17 @@ serves every session. There is no cluster.
 | a graph larger than memory, from one process | a system an outside party has security-tested |
 | many clients updating the same records | the best available speed on heavy analytical joins |
 | the same engine as a server and inside a program | official support |
-| vector, full-text and graph queries in one statement | spatial types and indexes |
+| vector, full-text and graph queries in one statement | point indexes over relationships |
 
 ## What it is good at
 
 - **Graph traversal.** Multi-hop patterns, variable-length paths and aggregations over neighbourhoods are what the
   engine is built and measured on. Against Neo4j 5.26 Community and PostgreSQL 17, it was the fastest of the three on
-  all nine LSQB pattern-counting queries at SF3, typically 57 and 7 times faster. PostgreSQL stays ahead on a set of heavy
+  all nine LSQB pattern-counting queries at SF3, typically 53 and 7 times faster. PostgreSQL stays ahead on a set of heavy
   analytical joins, and both stay ahead on FinBench's transfer-path queries.
-- **Contended writes.** When 64 clients write to one record at SF3, Engram completes 8,749 updates a second. On plain inserts
+- **Contended writes.** When 64 clients write to one record at SF3, Engram completes 6,372 updates a second. On plain inserts
   PostgreSQL and Neo4j are ahead.
-- **Standard Cypher.** 3,769 of 3,773 evaluated openCypher TCK scenarios pass. See
+- **Standard Cypher.** 3,772 of 3,776 evaluated openCypher TCK scenarios pass. See
   [Cypher support](../using/cypher-support.md).
 - **Graphs larger than memory.** [Paged mode](../architecture/paged-mode.md) reads sealed files block by block through
   a bounded cache, so memory follows what you use and not what you store.
@@ -43,8 +43,8 @@ serves every session. There is no cluster.
 - **Reproducible testing.** The engine's logic reads no clock and starts no thread. The simulator supplies both, so one
   seed replays one run exactly.
 
-[Three engines at SF3 and SF10](../measurements/three-engines-sf3-sf10.md) has the tables behind the figures above, and
-says what they do not cover.
+[Three engines at SF1, SF3 and SF10](../measurements/three-engines-sf3-sf10.md) has the tables behind the figures above, and
+says what they do not cover. They are from a build two days older than 0.3.2.
 
 ## What it is not
 

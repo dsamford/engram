@@ -1,0 +1,256 @@
+# A page read in an index's order is the one ORDER BY gives, of any kind and from either end.
+
+[[canary]]
+name = "d3-a-page-has-its-kinds-as-the-index-files-them"
+gate = "D3"
+what = "a page over a property of several kinds is read in the order the index files the kinds in and not in ORDER BY's, so dates stand where booleans belong"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+    all.sort_by(|a, b| order_cmp(&a.0, &b.0));
+'''
+new = '''
+    all.sort_by_key(|(_, stand)| matches!(stand, Stand::Stop));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_the_order_of_any_index"
+fn = "a_page_of_every_kind_is_the_sorts"
+expect = "the page is not what ORDER BY gives"
+
+[[canary]]
+name = "d3-a-labels-page-forgets-the-nodes-that-lack-the-key"
+gate = "D3"
+what = "a page of a whole label, greatest first, is read from an index that has no entry for the nodes that lack the property, which come first"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+        held.is_none_or(|held| graph.count_label_nodes(&fit.label) != held as u64)
+'''
+new = '''
+        held.is_none_or(|held| graph.count_label_nodes(&fit.label) < held as u64)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_the_order_of_any_index"
+fn = "a_page_of_every_kind_is_the_sorts"
+expect = "the page is not what ORDER BY gives"
+
+[[canary]]
+name = "d3-a-page-ends-among-the-zeroes"
+gate = "D3"
+what = "a page ends in the middle of the nodes that hold 0 and -0.0, which ORDER BY tells apart and an index over several properties does not, so it keeps the wrong ones"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+            queue.extend(group.into_iter().enumerate().map(|(i, (id, key))| (id, key, !whole || i == last)));
+'''
+new = '''
+            queue.extend(group.into_iter().enumerate().map(|(i, (id, key))| (id, key, !whole || i <= last)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_the_order_of_any_index"
+fn = "a_page_of_every_kind_is_the_sorts"
+expect = "the page is not what ORDER BY gives"
+
+[[canary]]
+name = "d3-a-bound-on-another-key-is-counted-to-a-fixed-end"
+gate = "D3"
+what = "a bound that names nearly every node of a large label is counted to 65,536 and taken for few, and a page of thousands is sorted out of the whole label"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+        named = named.saturating_add(own.range_count_capped(&lo, &hi, few));
+'''
+new = '''
+        named = named.saturating_add(own.range_count_capped(&lo, &hi, few.min(LOOKED_THROUGH)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::index_page::tests::a_bound_is_counted_as_far_as_it_decides"
+expect = "a bound that names nearly every node is taken for few"
+
+[[canary]]
+name = "d3-a-bound-on-another-key-is-counted-past-what-decides"
+gate = "D3"
+what = "beside pending writes sixty-five thousand entries of another key's index are walked before a page of ten"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+        named = named.saturating_add(own.range_count_capped(&lo, &hi, few));
+'''
+new = '''
+        named = named.saturating_add(own.range_count_capped(&lo, &hi, few.max(LOOKED_THROUGH)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::index_page::tests::a_bound_is_counted_as_far_as_it_decides"
+expect = "entries were walked for a page of ten"
+
+[[canary]]
+name = "d3-an-index-hidden-from-a-session-chooses-its-road"
+gate = "D3"
+what = "a session that may not know of an index is answered by another road where it is declared, and tells by the time that it is"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+            && d.props.iter().any(|p| p == prop)
+            && crate::access::sees_schema(false, std::slice::from_ref(&d.label), &d.props)
+'''
+new = '''
+            && d.props.iter().any(|p| p == prop)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_the_order_of_any_index"
+fn = "an_index_hidden_from_a_session_chooses_no_road_for_it"
+expect = "an index hidden from the session chose its road"
+
+[[canary]]
+name = "d3-a-page-of-a-beginning-is-read-from-the-first-text"
+gate = "D3"
+what = "a page of the texts that begin alike is looked for from the first text there is, thousands of records before it"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+                    if at > *lo {
+                        *lo = at;
+                    }
+'''
+new = '''
+                    let _ = at;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_the_order_of_any_index"
+fn = "a_page_of_the_texts_that_begin_alike_begins_with_them"
+expect = "a page of a beginning reads more than its rows"
+
+[[canary]]
+name = "d3-a-page-is-looked-for-along-a-label-whose-nodes-a-list-names"
+gate = "D3"
+what = "three nodes named by a list of a declared key's values are looked for along the whole label in another key's order"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+        if graph.label_index_at_hand(label, p).is_none_or(|own| names_few(&own, ask.need, ranges.into_iter().flatten())) {
+'''
+new = '''
+        if ranges.is_empty() && graph.label_index_at_hand(label, p).is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_the_order_of_any_index"
+fn = "a_page_is_not_looked_for_where_another_key_names_few"
+expect = "which of two keys the nodes are found by"
+
+[[canary]]
+name = "d3-a-page-is-looked-for-along-a-label-where-a-bound-names-few"
+gate = "D3"
+what = "a bound on another declared key names twenty nodes of a million, and the page looks for them along the label"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+            && graph.label_index_at_hand(label, p).is_some_and(|own| names_few(&own, ask.need, reach(*op, &key)))
+'''
+new = '''
+            && graph.label_index_at_hand(label, p).is_some_and(|own| own.is_empty() && names_few(&own, ask.need, reach(*op, &key)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_the_order_of_any_index"
+fn = "a_page_is_not_looked_for_where_another_key_names_few"
+expect = "which of two keys the nodes are found by"
+
+[[canary]]
+name = "d3-a-page-counts-other-labels-nodes-for-its-own"
+gate = "D3"
+what = "an index over every label's nodes has as many entries as the label has nodes, and a page greatest first leaves out the label's nodes that lack the property"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+    let lacks = if !counted_on || !graph.label_scoped_indexes.get() {
+'''
+new = '''
+    let lacks = if !counted_on {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_the_order_of_any_index"
+fn = "an_index_over_every_labels_nodes_tells_nothing_of_one_label"
+expect = "the page is not what ORDER BY gives"
+
+[[canary]]
+name = "d3-a-page-orders-the-zeroes-by-the-next-key"
+gate = "D3"
+what = "the nodes that hold 0 and -0.0 are gathered by the next key as well, so a page takes -0.0 for the greater where its next key is"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+                return (nth, true);
+'''
+new = '''
+                return (ordered.max(nth), true);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_the_order_of_any_index"
+fn = "the_two_zeroes_stand_apart_and_are_ordered_by_the_next_key"
+expect = "the page is not what ORDER BY gives"
+
+[[canary]]
+name = "d3-a-composite-has-two-great-whole-numbers-under-one-key"
+gate = "D3"
+what = "an index over several properties files a whole number past 2^53 under the double nearest to it, and a count by its neighbour, which asks no row, counts it too"
+file = "crates/engram-graph/src/composite_key.rs"
+old = '''
+    let away = i.map_or(0, |i| i128::from(i) - near as i128);
+'''
+new = '''
+    let away = i.map_or(0, |i| (i128::from(i) - near as i128).min(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composite_holds_every_kind_and_a_missing_value"
+fn = "numbers_at_the_ends_of_a_double_are_counted_as_the_rows_are"
+expect = "the composite answers otherwise than the label"
+
+[[canary]]
+name = "d3-a-page-looks-through-its-keys-and-hears-no-stop"
+gate = "D3"
+what = "a page by two keys looks through sixty thousand entries of its index before it is read, and a stopped statement runs on until it is through"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+const LOOKED_BETWEEN_STOPS: usize = 1_024;
+'''
+new = '''
+const LOOKED_BETWEEN_STOPS: usize = 65_536;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_the_order_of_any_index"
+fn = "the_look_through_the_other_keys_asks_for_its_stop"
+expect = "two thousand looked through"
+
+[[canary]]
+name = "d3-a-view-reads-pages-its-graph-was-told-not-to"
+gate = "D3"
+what = "a server started with --no-index-order-page reads pages from an index all the same in every transaction whose graph has moved on, which is read on a view"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        view.index_order_page.set(self.index_order_page.get());
+'''
+new = '''
+        view.index_order_page.set(self.index_order_page.get() || view.view_ts().is_some());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "explain_names_the_page_where_it_may_be_read"
+expect = "a view reads by what its graph turned off"

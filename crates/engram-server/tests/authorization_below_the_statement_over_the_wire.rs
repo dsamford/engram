@@ -245,14 +245,15 @@ fn refused(sock: &mut Stream, q: &str) -> (String, String) {
 
 const FORBIDDEN: &str = "Neo.ClientError.Security.Forbidden";
 
-fn wait_for_export(d: &Dirs, needle: &str) -> String {
+/// Waits for one record of the audit trail that holds every one of `needles`.
+fn wait_for_line(d: &Dirs, needles: &[&str]) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let text = d.export();
-        if text.contains(needle) {
-            return text;
+        if text.lines().any(|l| needles.iter().all(|n| l.contains(n))) {
+            return;
         }
-        assert!(Instant::now() < deadline, "no {needle} in the audit export:\n{text}");
+        assert!(Instant::now() < deadline, "no record with {needles:?} in the audit export:\n{text}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -295,17 +296,8 @@ fn authorization_below_the_statement_holds_over_the_wire() {
     let (code, m) = refused(&mut sam, "MATCH (n:Person) WHERE n.salary > 15 RETURN n.name");
     assert_eq!(code, FORBIDDEN);
     assert!(m.contains("salary"), "{m}");
-    // Pat's refused write is on the record already, so the wait is for the
-    // refused read itself.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let text = wait_for_export(&d, "\"event\":\"denied\"");
-        if text.lines().any(|l| l.contains("\"event\":\"denied\"") && l.contains("READ")) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "no refused read in the audit export:\n{text}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // Pat's refused write is recorded before it, so this one is waited for by both.
+    wait_for_line(&d, &["\"event\":\"denied\"", "\"action\":\"READ\""]);
     // Everything else sam reads as before.
     assert_eq!(ok(&mut sam, "MATCH (n) RETURN count(n)"), vec![vec![Value::Int(4)]]);
 

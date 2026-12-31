@@ -117,27 +117,39 @@ fn a_constant_alongside_a_real_key_does_not_collapse_the_real_one() {
 
 #[test]
 fn a_name_REBOUND_after_the_aggregation_is_no_longer_constant() {
-    // `xs` is constant after the collect, then UNWIND rebinds it per row. If
-    // the analysis still called it constant, these groups would merge.
+    // `gs` is constant after the collect, and each of these gives the name anew, another value for each row. If the
+    // analysis still called it constant, these groups would merge.
     let g = graph();
-    let r = run(
-        &g,
-        "MATCH (a:P) WITH collect(a.g) AS gs \
-         UNWIND gs AS gs \
-         WITH gs, count(*) AS n RETURN gs, n ORDER BY gs",
-    );
-    let got: Vec<(i64, i64)> = r
-        .rows
-        .iter()
-        .filter_map(|row| match (row.first(), row.get(1)) {
-            (Some(Value::Int(a)), Some(Value::Int(b))) => Some((*a, *b)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        got,
-        vec![(1, 2), (2, 2)],
-        "UNWIND rebinds `gs`, so it groups normally: {:?}",
-        r.rows
-    );
+    for (how, src, want) in [
+        (
+            "a WITH gives it again",
+            "MATCH (a:P) WITH collect(a.g) AS gs UNWIND gs AS g WITH g AS gs WITH gs, count(*) AS n RETURN gs, n ORDER BY gs",
+            vec![(1, 2), (2, 2)],
+        ),
+        (
+            "an UNWIND, once a WITH has let go of it",
+            "MATCH (a:P) WITH collect(a.g) AS gs UNWIND gs AS g WITH g UNWIND [g] AS gs WITH gs, count(*) AS n RETURN gs, n ORDER BY gs",
+            vec![(1, 2), (2, 2)],
+        ),
+        (
+            "a MATCH, once a WITH has let go of it",
+            "MATCH (a:P) WITH collect(DISTINCT a.g) AS gs UNWIND gs AS g WITH g MATCH (gs:P {g: g}) WITH gs, count(*) AS n RETURN gs.v AS v, n ORDER BY v",
+            vec![(10, 1), (11, 1), (20, 1), (21, 1)],
+        ),
+    ] {
+        let r = run(&g, src);
+        let got: Vec<(i64, i64)> = r
+            .rows
+            .iter()
+            .filter_map(|row| match (row.first(), row.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Some((*a, *b)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, want, "{how}, so it groups normally: {:?}", r.rows);
+    }
+    // An UNWIND takes no name that is still in use.
+    let q = parse_statement("MATCH (a:P) WITH collect(a.g) AS gs UNWIND gs AS gs WITH gs, count(*) AS n RETURN gs, n").expect("parses");
+    let e = run_query(&g, &q, BTreeMap::new()).map(|r| r.rows).expect_err("the name is in use").to_string();
+    assert!(e.contains("Variable `gs` already declared"), "{e}");
 }

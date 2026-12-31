@@ -5,8 +5,9 @@
 //! `CALL engram.export.file(label, file, options)` writes a label's nodes to
 //! a file on the server — or, with `{relationships: true}`, the relationships
 //! of the type the first argument names. It is written only into the export
-//! directory the configuration names (`[export] dir`), by the plain file
-//! name the call gives — no path, no `..`, never over a file already there —
+//! directory the configuration names (`[export] dir`), in the folder of its
+//! own graph there (`dir/REALM/NAMESPACE`), by the
+//! plain file name the call gives — no path, no `..`, never over a file already there —
 //! and never into the data directory: the directory is refused at boot if it
 //! is the data directory or inside it. With no `[export] dir` the call is
 //! refused by name, and an export is streamed to the client instead
@@ -103,6 +104,7 @@ use engram_store::AtRest;
 
 use crate::command_line::{Takes, arguments_taken};
 use crate::config::{KeySettings, Profile, SecurityConfig};
+use crate::export_places::{name_of, not_created, not_written};
 
 /// The first bytes of a sealed export file.
 pub const SEALED_MAGIC: &[u8; 8] = b"ENGREXP1";
@@ -131,7 +133,7 @@ const PART_LEN: usize = 64 * 1024;
 const PREAMBLE_LEN: usize = 8 + 4 + 4 + 4 + 16;
 
 /// The longest name an export file may be given.
-const MAX_NAME: usize = 200;
+const MAX_NAME: usize = engram_graph::export::FILE_NAME_MAX;
 
 /// The server's export directory, as the engine's file exports are written
 /// into it.
@@ -140,6 +142,8 @@ pub struct ServerExports {
     data_dir: Option<PathBuf>,
     at_rest: Option<Arc<AtRest>>,
     production: bool,
+    /// The list, for the folder of a database.
+    databases: Option<Arc<crate::databases::Databases>>,
 }
 
 /// The sink for this server's file exports: `None` without an `[export]
@@ -147,6 +151,15 @@ pub struct ServerExports {
 /// data directory or inside it, or when it was there already and lets anyone
 /// but its owner in.
 pub fn sink_for(sec: Option<&SecurityConfig>, at_rest: Option<Arc<AtRest>>) -> Result<Option<Arc<dyn ExportSink>>, String> {
+    sink_of(sec, at_rest, None)
+}
+
+/// [`sink_for`], where `databases` says which graph is a database's.
+pub(crate) fn sink_of(
+    sec: Option<&SecurityConfig>,
+    at_rest: Option<Arc<AtRest>>,
+    databases: Option<Arc<crate::databases::Databases>>,
+) -> Result<Option<Arc<dyn ExportSink>>, String> {
     let Some(sec) = sec else {
         return Ok(None);
     };
@@ -175,6 +188,7 @@ pub fn sink_for(sec: Option<&SecurityConfig>, at_rest: Option<Arc<AtRest>>) -> R
         data_dir: sec.data_dir.clone(),
         at_rest,
         production: sec.profile == Profile::Production,
+        databases,
     })))
 }
 
@@ -201,7 +215,7 @@ fn refuse_open_to_others(dir: &Path, instead: &str) -> Result<(), String> {
 /// Whether `path` is `dir` or below it, as both resolve on disk — a `path`
 /// that does not exist yet by the nearest of its ancestors that does, with
 /// the rest of it after.
-fn inside(path: &Path, dir: &Path) -> bool {
+pub(crate) fn inside(path: &Path, dir: &Path) -> bool {
     let Ok(dir) = std::fs::canonicalize(dir) else {
         return false;
     };
@@ -224,26 +238,13 @@ fn inside(path: &Path, dir: &Path) -> bool {
     }
 }
 
-/// The names Windows gives to devices, in any directory and with any
-/// extension: a file "named" one opens the device.
-const DEVICE_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1",
-    "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
-
 impl ServerExports {
-    /// Where the file `name` goes: in the export directory, by that name
-    /// alone. A name that is a path, a hidden or special name, or one too
-    /// long, is refused.
-    fn place(&self, name: &str) -> Result<PathBuf, String> {
-        let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
-        let plain = !name.is_empty()
-            && name.len() <= MAX_NAME
-            && !name.starts_with('.')
-            && !name.ends_with('.')
-            && !DEVICE_NAMES.contains(&stem.as_str())
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-        if !plain {
+    /// Where `file` goes: in its graph's folder of the export directory, by
+    /// its name alone. A name that is a path, a hidden or special name, or
+    /// one too long, is refused.
+    fn place(&self, file: &ExportFile<'_>) -> Result<PathBuf, String> {
+        let name = file.name;
+        if !engram_graph::export::is_plain_file_name(name) {
             return Err(format!(
                 "`{}` is not an export file name: a name of letters, digits, `.`, `-` and `_`, not starting or \
                  ending with `.`, not a device's name, of at most {MAX_NAME} characters — the file goes into the \
@@ -251,7 +252,17 @@ impl ServerExports {
                 name.escape_debug()
             ));
         }
-        Ok(self.dir.join(name))
+        // As the directory is now, not as it was at boot: one opened to
+        // others since would hand them this export, and every one before it.
+        let closed = |dir: &Path| refuse_open_to_others(dir, "and export again");
+        closed(&self.dir).map_err(|why| {
+            engram_observe::log_error!("[engram-server] an export was refused: {why}");
+            "the server's [export] dir is open to others, and takes no export until it is closed: the server's log \
+             says to whom, and how to close it"
+                .to_string()
+        })?;
+        let graph = self.databases.as_ref().map_or_else(|| file.ns.0.to_string(), |d| d.folder(file.realm, file.ns));
+        Ok(crate::export_places::folder_of(&self.dir, (file.realm, graph.as_str()), name, closed)?.join(name))
     }
 }
 
@@ -281,10 +292,7 @@ fn identity_column<'a>(mut names: impl Iterator<Item = &'a String>, of: ExportOf
 
 impl ExportSink for ServerExports {
     fn create(&self, file: &ExportFile<'_>) -> Result<Box<dyn ExportWriter>, String> {
-        let path = self.place(file.name)?;
-        // As the directory is now, not as it was at boot: one opened to
-        // others since would hand them this export, and every one before it.
-        refuse_open_to_others(&self.dir, "and export again")?;
+        let path = self.place(file)?;
         // Before the file is made: a property the call names is known now.
         if file.format == ExportFormat::Parquet {
             if let Some(name) = identity_column(file.properties.iter(), file.of) {
@@ -413,15 +421,15 @@ impl SealedWriter {
         // wrapped (ledger L-2402).
         let len = u32::try_from(bytes.len()).map_err(|_| {
             format!(
-                "writing {}: a record of {} bytes is past what an export's frame holds (4 GiB)",
-                self.path.display(),
+                "writing the export `{}`: a record of {} bytes is past what an export's frame holds (4 GiB)",
+                name_of(&self.path),
                 bytes.len()
             )
         })?;
         self.out
             .write_all(&len.to_be_bytes())
             .and_then(|()| self.out.write_all(bytes))
-            .map_err(|e| format!("writing {}: {e}", self.path.display()))
+            .map_err(|e| not_written(&self.path, &e))
     }
 
     /// The next record after the header, of `kind`.
@@ -449,7 +457,7 @@ impl SealedWriter {
             .and_then(|()| engram_log::sync_parent_dir(&path));
         // Not durable, so removed, as `unfinished` goes.
         if let Err(e) = done {
-            return Err(format!("writing {}: {e}", path.display()));
+            return Err(not_written(&path, &e));
         }
         self.unfinished.keep();
         Ok(ExportWritten {
@@ -482,7 +490,7 @@ fn create_sealed_export(exports: &ServerExports, path: &Path, file: &ExportFile<
     let id = sealer.key_id();
     let f = owner_only_new(&mut std::fs::OpenOptions::new())
         .open(path)
-        .map_err(|e| format!("creating {}: {e}", path.display()))?;
+        .map_err(|e| not_created(path, &e))?;
     let mut w = SealedWriter {
         out: std::io::BufWriter::new(f),
         path: path.to_path_buf(),
@@ -504,7 +512,7 @@ fn create_sealed_export(exports: &ServerExports, path: &Path, file: &ExportFile<
     let started = w
         .out
         .write_all(&preamble)
-        .map_err(|e| format!("writing {}: {e}", path.display()))
+        .map_err(|e| not_written(path, &e))
         .and_then(|()| w.put(HEADER, 0, header_json(file, true).as_bytes()));
     if let Err(e) = started {
         Box::new(w).abandon();
@@ -571,11 +579,11 @@ impl ParquetBytes {
         }
     }
 
-    /// The file's path, as an error names it.
-    fn path(&self) -> String {
+    /// The file's path.
+    fn path(&self) -> PathBuf {
         match self {
-            ParquetBytes::Sealed { to, .. } => to.path.display().to_string(),
-            ParquetBytes::Clear(w) => w.path.display().to_string(),
+            ParquetBytes::Sealed { to, .. } => to.path.clone(),
+            ParquetBytes::Clear(w) => w.path.clone(),
         }
     }
 }
@@ -801,7 +809,7 @@ impl ExportWriter for ParquetExport {
         // goes with it: the file is closed and removed.
         let bytes = bytes.map_err(|e| format!("writing the Parquet file: {e}"))?;
         let path = bytes.path();
-        match bytes.close().map_err(|e| format!("writing {path}: {e}"))? {
+        match bytes.close().map_err(|e| not_written(&path, &e))? {
             ParquetTo::Sealed(w) => w.end(rows),
             ParquetTo::Clear(w) => w.close(),
         }
@@ -828,10 +836,7 @@ fn refuse_cleartext_unless_released(exports: &ServerExports, path: &Path, file: 
     }
     if let Some(data) = exports.data_dir.as_deref() {
         if path.parent().is_some_and(|p| inside(p, data)) {
-            return Err(format!(
-                "a cleartext export is never written into the data directory {}",
-                data.display()
-            ));
+            return Err("a cleartext export is never written into the data directory".into());
         }
     }
     let named_but_withheld: Vec<&String> = file
@@ -862,7 +867,7 @@ impl CleartextWriter {
         self.out
             .write_all(json)
             .and_then(|()| self.out.write_all(b"\n"))
-            .map_err(|e| format!("writing {}: {e}", self.path.display()))
+            .map_err(|e| not_written(&self.path, &e))
     }
 
     /// Make the file and its name durable — or remove it, when that fails.
@@ -877,7 +882,7 @@ impl CleartextWriter {
             .and_then(|()| engram_log::sync_parent_dir(&path));
         // Not durable, so removed, as `unfinished` goes.
         if let Err(e) = done {
-            return Err(format!("writing {}: {e}", path.display()));
+            return Err(not_written(&path, &e));
         }
         self.unfinished.keep();
         Ok(ExportWritten {
@@ -913,7 +918,7 @@ fn create_cleartext_export(exports: &ServerExports, path: &Path, file: &ExportFi
     }
     let f = owner_only_new(&mut std::fs::OpenOptions::new())
         .open(path)
-        .map_err(|e| format!("creating {}: {e}", path.display()))?;
+        .map_err(|e| not_created(path, &e))?;
     let mut w = CleartextWriter {
         out: std::io::BufWriter::new(f),
         path: path.to_path_buf(),
@@ -1263,7 +1268,7 @@ fn open_on_the_record(
     }
     let file = out.map(|o| create_opened_output(o, sec, keys)).transpose()?;
     if let Some(mut t) = trail {
-        if let Err(e) = t.record(opened_event(path, &opened, out)) {
+        if let Err(e) = t.record_before(opened_event(path, &opened, out)) {
             if let (Some(f), Some(o)) = (file, out) {
                 drop(f);
                 let _ = std::fs::remove_file(o);

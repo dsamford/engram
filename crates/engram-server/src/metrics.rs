@@ -63,23 +63,26 @@ fn metrics() -> Vec<Metric> {
         counter!("engram_store_txn_conflicts_total", "Transaction commits aborted by validation.", engram_store::TXN_CONFLICTS),
         counter!("engram_store_phantom_conflicts_total", "Commits aborted by the predicate (phantom) validator.", engram_store::PHANTOM_CONFLICTS),
         counter!("engram_store_precision_passes_total", "Commits holding predicates whose predicate pass ran over the delta and found no phantom.", engram_store::PRECISION_PASSES),
-        counter!("engram_store_precision_skipped_over_the_cap_total", "Commits holding predicates whose predicate pass was skipped: the rows it would read passed the cap, so they committed on read-set validation alone.", engram_store::PRECISION_SKIPPED_OVER_THE_CAP),
-        counter!("engram_store_precision_skipped_no_window_total", "Commits holding predicates whose predicate pass was skipped for want of a commit window to read the delta from.", engram_store::PRECISION_SKIPPED_NO_WINDOW),
-        counter!("engram_store_precision_skipped_predicates_total", "The predicates the skipped commits held, summed: what went untested.", engram_store::PRECISION_SKIPPED_PREDICATES),
-        gauge!("engram_store_precision_delta_max", "The most rows one commit holding predicates had for its predicate pass to read, skipped or not; the cap is 4,096.", engram_store::PRECISION_DELTA_MAX),
+        counter!("engram_store_precision_tested_before_the_latch_total", "Commits holding predicates beside more node records than the commit latch may test, 4,096, which tested them in rounds before it.", engram_store::PRECISION_TESTED_BEFORE_THE_LATCH),
+        counter!("engram_store_precision_refused_after_rounds_total", "Commits holding predicates refused as a conflict a driver retries because after their last round before the commit latch there was still more to test than it may.", engram_store::PRECISION_REFUSED_AFTER_ROUNDS),
+        counter!("engram_store_commits_that_walked_total", "Commits holding predicates whose transaction was older than the commit window, which walked their namespace's node records for what was changed since.", engram_store::COMMITS_THAT_WALKED),
+        counter!("engram_store_records_walked_by_commits_total", "The node records those commits' walks looked at, changed or not.", engram_store::RECORDS_WALKED_BY_COMMITS),
+        gauge!("engram_store_precision_delta_max", "The most rows one commit holding predicates had for its predicate pass to read, before the latch or under it; the latch takes 4,096.", engram_store::PRECISION_DELTA_MAX),
         counter!("engram_precision_start_site_could_not_say_total", "Starts sought by a literal or parameter map that a transaction recording its reads evaluated at a site that could not say whether it has a WHERE: starts that registered no predicate, which a phantom may enter. The aim is zero.", i::PRECISION_START_SITE_COULD_NOT_SAY),
+        counter!("engram_precision_body_starts_registered_total", "Starts sought by a literal or parameter map inside a CALL, COUNT, EXISTS or COLLECT body that a transaction which can write registered for its commit, each once a transaction.", i::PRECISION_BODY_STARTS_REGISTERED),
         counter!("engram_unminted_name_phantoms_total", "Commits aborted because a node or relationship committed meanwhile matched what a read named with no token yet: a label, property or relationship type minted since.", g::UNMINTED_NAME_PHANTOMS),
         counter!("engram_unminted_name_refusals_total", "Commits aborted as a precaution by a namespace's first mint, after they read a name with no token.", g::UNMINTED_NAME_REFUSALS),
         counter!("engram_commits_refused_target_newer_than_snapshot_total", "Commits refused because a write in them found its target committed after the transaction began, which it could not see: a node a DELETE matched. Nothing was published; the client may run the transaction again.", g::COMMITS_REFUSED_TARGET_NEWER_THAN_SNAPSHOT),
         counter!("engram_reads_run_again_for_an_entity_gone_total", "Times a read was run again because a node or relationship it had matched was deleted by another's commit before it read it: up to eight a read.", g::READS_RUN_AGAIN),
         counter!("engram_reads_past_their_runs_total", "Reads answered as a conflict a driver retries because an entity they had matched was gone at each of their runs, or at the first where they call a procedure.", g::READS_PAST_THEIR_RUNS),
         counter!("engram_statements_conflicted_on_an_entity_gone_total", "Statements of a transaction that can write ended as a conflict because another's commit had deleted a node or relationship they matched: the server's autocommit or a driver runs them again.", g::STATEMENTS_CONFLICTED_ON_AN_ENTITY_GONE),
-        counter!("engram_label_wide_restrictions_past_the_cap_total", "Writing clauses whose rows, walked or answered from the clause's one scan of its start's label, gave more values than the transaction's cap of 10,000 predicates leaves room for, and which registered one predicate of the label whole instead: under precision locking that transaction's commit is refused by any node of the label another transaction makes or changes meanwhile, matching a row or not.", g::LABEL_WIDE_RESTRICTIONS_PAST_THE_CAP),
+        counter!("engram_label_wide_restrictions_past_the_cap_total", "Writing clauses whose rows, walked or answered from the clause's one scan of its start's label, gave more values than the transaction has room to register, and rows of a MERGE or a MATCH for which it had none, which registered one predicate of the label whole instead: under precision locking that transaction's commit is refused by any node of the label another transaction makes or changes meanwhile, matching a row or not.", g::LABEL_WIDE_RESTRICTIONS_PAST_THE_CAP),
         counter!("engram_store_put_put_exempted_total", "Write-write conflicts exempted as not real.", engram_store::PUT_PUT_EXEMPTED),
         counter!("engram_gathers_across_a_seal_total", "Runs of point reads over a label's records, one a worker, that a seal of the write tail landed in, each once. The rows it moved are read from the segment they moved into; where this climbs, that happens and is handled.", engram_store::GATHERS_ACROSS_A_SEAL),
         counter!("engram_store_reads_admitted_by_precision_total", "Reads a commit validated from the version each read and by what it read, which validation of the whole record from the snapshot would have refused: nothing was committed to the key after the version read, or what was changed nothing the read demanded.", engram_store::READS_ADMITTED_BY_PRECISION),
         counter!("engram_store_range_reads_refused_past_the_point_read_cap_total", "Commits refused because the rows another deleted under their range reads passed the point reads one commit's validation may make of them under the commit latch: each refused as a delete it could not judge, reading no further. The client may run the transaction again.", engram_store::RANGE_READS_REFUSED_PAST_THE_POINT_READ_CAP),
         counter!("engram_store_range_reads_refused_past_the_latch_budget_total", "Commits refused because the point reads of rows another deleted under their range reads took the millisecond one commit's validation may hold the commit latch for them, before they reached the count's cap: reads that cost more than measured, as on a cold disk. Each refused as a delete it could not judge, reading no further. The client may run the transaction again.", engram_store::RANGE_READS_REFUSED_PAST_THE_LATCH_BUDGET),
+        counter!("engram_store_reads_refused_past_the_latch_budget_total", "Commits refused because comparing the versions they had read, past the commit window, with the newest took all one commit may spend under the commit latch.", engram_store::READS_REFUSED_PAST_THE_LATCH_BUDGET),
         counter!("engram_store_index_builds_total", "Range-index full builds.", engram_store::INDEX_BUILDS),
         counter!("engram_store_index_catchups_total", "Range-index catch-ups.", engram_store::INDEX_CATCHUPS),
         counter!("engram_store_index_folds_total", "Range-index overlay folds.", engram_store::INDEX_FOLDS),
@@ -124,6 +127,7 @@ fn metrics() -> Vec<Metric> {
         counter!("engram_store_column_windows_total", "Windows column reads read a paged segment's range in, a window of blocks at a time.", engram_store::COLUMN_WINDOWS),
         gauge!("engram_store_column_window_rows_max", "The most rows of paged segments one window of a column read held.", engram_store::COLUMN_WINDOW_ROWS_MAX),
         counter!("engram_store_validate_fallback_keys_total", "Keys validated by the fallback path.", engram_store::VALIDATE_FALLBACK_KEYS),
+        gauge!("engram_store_validate_fallback_keys_max", "The most keys the fallback path validated in one hold of the commit latch.", engram_store::VALIDATE_FALLBACK_KEYS_MAX),
         counter!("engram_store_validate_fell_back_total", "Validations that fell back from the commit window.", engram_store::VALIDATE_FELL_BACK),
         counter!("engram_store_validate_from_window_total", "Validations answered from the commit window.", engram_store::VALIDATE_FROM_WINDOW),
         counter!("engram_store_window_entries_scanned_total", "Commit-window entries scanned by validation.", engram_store::WINDOW_ENTRIES_SCANNED),
@@ -152,6 +156,9 @@ fn metrics() -> Vec<Metric> {
         counter!("engram_server_spills_beside_a_compaction_total", "Spills that started while a background paged compaction ran.", crate::counters::SPILLS_BESIDE_A_COMPACTION),
         counter!("engram_server_compactions_declined_for_room_total", "Full paged compactions declined before they started because the store's volume had no room for the store's size again and a margin.", crate::counters::COMPACTIONS_DECLINED_FOR_ROOM),
         gauge!("engram_server_history_purge_held_ms", "How long the history purge owed now has been held back by a reader's pin below its cut, in milliseconds; 0 while none is held.", crate::counters::HISTORY_PURGE_HELD_MS),
+        gauge!("engram_server_history_purge_owed_ms", "How long a history purge has been owed, since it was first seen owed or the last one finished, in milliseconds, noted once a second; 0 while none is owed. One that hangs, fails or is held back lets it grow.", crate::counters::HISTORY_PURGE_OWED_MS),
+        counter!("engram_server_history_purges_failed_total", "Tries of a history purge that ran and did not finish it, or that ended without a word, each logged and tried again. One declined for room or held back before it began is not among them.", crate::counters::HISTORY_PURGES_FAILED),
+        counter!("engram_server_history_purges_asked_again_total", "History purges asked again because the last try ended without saying how, as by a panic, and nobody was about to try them: after a minute, and after twice as long at each, an hour at most.", crate::counters::HISTORY_PURGES_ASKED_AGAIN),
         gauge!("engram_server_oldest_snapshot_pin_age_ms", "How long ago the store's clock passed its oldest pinned point, in milliseconds, noted once a second: how long versions have gathered behind the oldest pin, whatever holds it. 0 while nothing pinned is behind the clock.", crate::counters::OLDEST_SNAPSHOT_PIN_AGE_MS),
         counter!("engram_server_history_purges_declined_for_room_total", "Of the full paged compactions declined for room, those a history purge asked for: what the purge was asked to take stays in the segment files until it runs.", crate::counters::HISTORY_PURGES_DECLINED_FOR_ROOM),
         counter!("engram_server_history_purges_total", "History purges finished: the tail sealed and spilled, the log checkpointed past it and every segment rewritten (a resident store: every segment compacted, and a data directory's log rewritten to what the compaction kept).", crate::counters::HISTORY_PURGES),
@@ -180,7 +187,9 @@ fn metrics() -> Vec<Metric> {
         gauge!("engram_server_audit_release_lag_max_microseconds", "The longest a release thread holding batches took to look at their records after the trail rang that it had answered some, in microseconds: a slow release thread, where the trail's own counts show a slow trail. A batch that comes to an idle thread records none.", crate::counters::AUDIT_RELEASE_LAG_MAX_MICROS),
         counter!("engram_server_keys_rotated_total", "Tenant keys rotated on their schedule.", crate::counters::KEYS_ROTATED),
         gauge!("engram_backup_last_success_timestamp_seconds", "When the last backup of the paged store that finished began, in Unix seconds: a BACKUP STORE's or the schedule's. 0 until one has finished, but that a schedule sets it at its start to the newest complete backup its directory holds, never later than the clock.", crate::counters::BACKUP_LAST_SUCCESS_SECONDS),
-        counter!("engram_backup_failures_total", "Backups of the paged store that failed: a BACKUP STORE's once begun, and a scheduled round's, begun or refused before it began (no room for its copy and its reserve).", crate::counters::BACKUPS_FAILED),
+        counter!("engram_backup_failures_total", "Backups of the paged store that failed: a BACKUP STORE's once begun, and each scheduled round that was due and had not backed the store up when its first try ended, begun or refused before it began. Its later tries are not counted here.", crate::counters::BACKUPS_FAILED),
+        counter!("engram_backup_rounds_tried_again_total", "The later tries of scheduled rounds that were refused for want of room or for a paged merge that did not end, however each of them ended.", crate::counters::BACKUP_ROUNDS_TRIED_AGAIN),
+        gauge!("engram_backup_next_due_timestamp_seconds", "When the backup schedule's next round is due, in Unix seconds: the next regular one, or an earlier try of one refused for want of room or for a paged merge that did not end. 0 with no schedule. In the past while a round runs or waits for a merge.", crate::counters::BACKUP_NEXT_DUE_SECONDS),
         counter!("engram_server_statements_stopped_by_watchdog_total", "Running statements the watchdog stopped: past a timeout, their session's credential expired or was revoked, or a reloaded revocation list named their connection's client certificate.", crate::counters::STATEMENTS_STOPPED_BY_WATCHDOG),
         counter!("engram_server_statements_stopped_by_reset_total", "Running statements a client's RESET stopped.", crate::counters::STATEMENTS_STOPPED_BY_RESET),
         counter!("engram_server_statements_stopped_by_disconnect_total", "Running statements stopped because their client went away.", crate::counters::STATEMENTS_STOPPED_BY_DISCONNECT),
@@ -200,17 +209,22 @@ fn metrics() -> Vec<Metric> {
         gauge!("engram_server_standby_workers_on_duty", "Standby workers on duty now: called and not yet stood down, serving a turn or idle.", crate::counters::STANDBY_ON_DUTY),
         counter!("engram_server_turns_served_by_a_standby_total", "Turns a standby worker served.", crate::counters::TURNS_SERVED_BY_A_STANDBY),
         gauge!("engram_server_graphs_resident", "Graphs the server holds open now, one per coordinate.", crate::counters::GRAPHS_RESIDENT),
+        gauge!("engram_server_databases", "Databases the server has beside its namespaces' homes, stopped ones among them.", crate::counters::DATABASES),
+        gauge!("engram_server_databases_closed", "Databases whose row in the list cannot be read or contradicts another: nothing opens them, and the log names each at a start.", crate::counters::DATABASES_CLOSED),
+        gauge!("engram_server_databases_awaiting_purge", "Dropped databases whose rows can still be read in the files, until a purge that takes them is done: on a store that is not encrypted at rest.", crate::counters::DATABASES_AWAITING_PURGE),
         counter!("engram_server_graphs_opened_total", "Graphs opened: a coordinate's first, and each one opened again after it was dropped.", crate::counters::GRAPHS_OPENED),
         counter!("engram_server_graphs_dropped_total", "Idle graphs dropped because more were open than resident_graphs allows.", crate::counters::GRAPHS_DROPPED),
         gauge!("engram_server_realm_shares_held", "Realms holding a share of the query-parallelism budget now: the realms with a graph open.", crate::counters::REALM_SHARES_HELD),
         counter!("engram_server_parallel_grants_capped_at_a_realms_share_total", "Parallel runs given fewer workers than they asked for because their realm already held its share of the query-parallelism width while another realm had a graph open.", crate::counters::PARALLEL_GRANTS_CAPPED_AT_A_REALMS_SHARE),
         counter!("engram_server_parallel_grants_short_of_their_realms_own_slots_total", "Parallel runs given fewer workers than they asked for because their realm's own other statements held the slots, where no share was below the whole query-parallelism width.", crate::counters::PARALLEL_GRANTS_SHORT_OF_THEIR_REALMS_OWN_SLOTS),
+        counter!("engram_server_parallel_runs_begun_alone_total", "Parallel runs begun with no helper, by their statement's thread alone: of the query-parallelism slots none was free, or one, which is that thread's own. A short grant is counted here only where it was that short, and whoever held the slots.", crate::counters::PARALLEL_RUNS_BEGUN_ALONE),
+        counter!("engram_server_parallel_runs_joined_later_total", "Parallel runs that were given fewer slots than they asked for as they began, and more of them later, between two of their parts.", crate::counters::PARALLEL_RUNS_JOINED_LATER),
         counter!("engram_server_graphs_resumed_total", "Graphs opened again after being dropped, from the commits they were dropped at.", crate::counters::GRAPHS_RESUMED),
         counter!("engram_server_graph_opening_waits_total", "Graph resolutions (a session's HELLO or LOGON, a USE NAMESPACE read, an administration command, the start's pass) that waited for another to make their graph ready to serve: its opening, which may wait on its tenant's key manager, was under way.", crate::counters::GRAPH_OPENING_WAITS),
         counter!("engram_audit_records_total", "Audit records made durable.", crate::audit::counters::RECORDS),
         counter!("engram_audit_lazy_dropped_total", "Lazy audit events dropped because the channel was full.", crate::audit::counters::LAZY_DROPPED),
         counter!("engram_audit_durable_refused_total", "Durable audit events not recorded before their deadline.", crate::audit::counters::DURABLE_REFUSED),
-        counter!("engram_audit_export_dropped_total", "Syslog lines dropped from a full backlog, or still owed thirty seconds after their trail stopped.", crate::audit::counters::EXPORT_DROPPED),
+        counter!("engram_audit_export_dropped_total", "Syslog lines still owed thirty seconds after their trail stopped, the collector down: the next start sends them again from the chain.", crate::audit::counters::EXPORT_DROPPED),
         counter!("engram_audit_share_refused_total", "Audit records refused because their own share of the channel was full.", crate::audit::counters::SHARE_REFUSED),
         counter!("engram_audit_share_refused_unauthenticated_total", "Of those, records of the share unauthenticated peers take: refused at the share, a source group's part or a peer's.", crate::audit::counters::SHARE_REFUSED_UNAUTHENTICATED),
         counter!("engram_audit_share_refused_realm_total", "Of those, records of a tenant's realm's share.", crate::audit::counters::SHARE_REFUSED_REALM),
@@ -281,6 +295,9 @@ fn metrics() -> Vec<Metric> {
         ),
         counter!("engram_audit_export_outages_total", "Audit export outages that lasted past export_outage_secs, each counted once as it passed.", crate::audit::counters::EXPORT_OUTAGES),
         gauge!("engram_audit_exports_out", "Audit export targets out past export_outage_secs now.", crate::audit::counters::EXPORTS_OUT),
+        counter!("engram_audit_export_lost_total", "Audit records rotated away that an export target was not sent, counted once for each target: what waited for it past its retention came to its bound.", crate::audit::counters::EXPORT_LOST),
+        gauge!("engram_audit_export_unsent_bytes", "Bytes of the audit chain kept past their retention for an export target that was not sent them, as the last rotation left them. Past the bound only under a legal hold.", crate::audit::counters::EXPORT_UNSENT_BYTES),
+        gauge!("engram_audit_export_unsent_max_bytes", "The bound on engram_audit_export_unsent_bytes, past which the oldest go; 0 until an exported trail first rotates.", crate::audit::counters::EXPORT_UNSENT_MAX_BYTES),
         counter!(
             "engram_worker_wakes_by_spin_total",
             "Turns a worker took from the dispatch queue while spinning after serving an in-process session.",
@@ -368,6 +385,10 @@ fn metrics() -> Vec<Metric> {
         gauge!("engram_memory_published_since_sample_bytes", "Bytes of indexes published since the governor's last sample, which a derived build is judged with.", i::MEMORY_PUBLISHED_SINCE_SAMPLE),
         gauge!("engram_memory_cache_target_mb", "The block cache's target: its budget, or less while memory pressure has lowered it, MiB.", crate::counters::MEMORY_CACHE_TARGET_MB),
         // The memory line's figures (ledger L-2555).
+        gauge!("engram_memory_kept_for_speed_bytes", "Bytes held for speed alone: the block cache's resident bytes, the adjacency tables' allocated ones, the property columns' with the relationship values' and the kept projections' of graph algorithms, at the last statistics report.", crate::counters::MEMORY_KEPT_FOR_SPEED_BYTES),
+        gauge!("engram_memory_kept_for_speed_highest_bytes", "The most engram_memory_kept_for_speed_bytes has been at a statistics report since the server started. A peak between two reports is not in it.", crate::counters::MEMORY_KEPT_FOR_SPEED_HIGHEST_BYTES),
+        gauge!("engram_memory_property_column_budget_bytes", "Bytes the property columns may hold, every graph's together. The relationship property values kept may hold as much again.", crate::counters::MEMORY_COLUMN_BUDGET_BYTES),
+        gauge!("engram_memory_adjacency_table_most_bytes", "Bytes one adjacency table may hold: a table past it is declined and its types are walked. What the tables hold together no figure bounds: engram_memory_adjacency_bytes says it.", crate::counters::MEMORY_ADJACENCY_TABLE_MOST_BYTES),
         gauge!("engram_memory_block_cache_resident_bytes", "Bytes the block cache holds resident, the memory line's `cache` figure, at the last statistics report.", crate::counters::MEMORY_LINE_CACHE_RESIDENT_BYTES),
         gauge!("engram_memory_adjacency_bytes", "Bytes the adjacency tables hold, the memory line's `adjacency` figure, at the last statistics report.", crate::counters::MEMORY_LINE_ADJACENCY_BYTES),
         gauge!("engram_memory_adjacency_allocated_bytes", "Bytes the adjacency tables have allocated, of which `engram_memory_adjacency_bytes` is what they hold, at the last statistics report.", crate::counters::MEMORY_LINE_ADJACENCY_ALLOCATED_BYTES),
@@ -376,6 +397,7 @@ fn metrics() -> Vec<Metric> {
         gauge!("engram_memory_range_index_bytes", "Bytes the range indexes hold, with the change feed's index of the log, at the last statistics report.", crate::counters::MEMORY_LINE_RANGE_INDEX_BYTES),
         gauge!("engram_memory_property_columns", "Property columns cached, at the last statistics report.", crate::counters::MEMORY_LINE_PROPERTY_COLUMNS),
         gauge!("engram_memory_property_column_bytes", "Bytes the property columns are charged: their slots, their values' heap, the commits' notes not yet folded in and the aligned copies beside them, at the last statistics report.", crate::counters::MEMORY_LINE_PROPERTY_COLUMN_BYTES),
+        gauge!("engram_memory_relationship_property_bytes", "Of the property columns' bytes, what the relationship property values kept between statements are charged, at the last statistics report. They are held to the columns' budget beside the columns, not within it, and any commit of their graph lets go of them.", crate::counters::MEMORY_LINE_RELATIONSHIP_PROPERTY_BYTES),
         gauge!("engram_memory_property_column_value_bytes", "Of the property columns' bytes, what their values hold on the heap past their slots: strings', lists' and maps' bytes, and the payloads of vectors and matrices, at the last statistics report.", crate::counters::MEMORY_LINE_PROPERTY_COLUMN_VALUE_BYTES),
         gauge!("engram_memory_property_column_aligned_bytes", "Of the property columns' bytes, what the copies aligned to a label's members kept beside them are charged, at the last statistics report.", crate::counters::MEMORY_LINE_PROPERTY_COLUMN_ALIGNED_BYTES),
         gauge!("engram_memory_property_columns_unserved", "Property columns no running statement has read within the last hour, counted in the memory reclaim's wakes of 100 ms, or ever, at the last statistics report. High in the first hour after a start: a column the warm built counts until a statement reads it.", crate::counters::MEMORY_LINE_PROPERTY_COLUMNS_UNSERVED),
@@ -392,6 +414,7 @@ fn metrics() -> Vec<Metric> {
         counter!("engram_memory_reclaim_line_borrowers_short_steps_total", "The memory reclaim's steps at its reclaim line at which the statements past their share of the statement pool held less than all that was past the reclaim's target together, never less what earlier steps had yet to show fall: none was refused before the block cache's room, the unread structures, the imported identities and the index copies no seek holds gave way, and they were refused only for what those left.", crate::counters::MEMORY_LINE_BORROWERS_SHORT_STEPS),
         counter!("engram_memory_reclaim_steps_total", "Memory reclaim steps taken while memory was at or past the ceiling's low-water mark.", crate::counters::MEMORY_RECLAIM_STEPS),
         counter!("engram_memory_reclaimed_cache_bytes_total", "Bytes the memory reclaim evicted from the block cache by lowering its target.", crate::counters::MEMORY_RECLAIMED_CACHE_BYTES),
+        counter!("engram_memory_reclaimed_statement_cache_bytes_total", "Bytes of parsed statements, which the workers keep so that one sent again is not parsed again, the memory reclaim let go of.", crate::counters::MEMORY_RECLAIMED_STATEMENT_CACHE_BYTES),
         counter!("engram_memory_reclaimed_undeclared_index_bytes_total", "Bytes of undeclared indexes, of each graph's change-feed index of its log by key, and of index copies loaded from sidecars, every tenant's whether or not its graph is open, the memory reclaim let go of.", crate::counters::MEMORY_RECLAIMED_UNDECLARED_INDEX_BYTES),
         counter!("engram_memory_reclaimed_column_bytes_total", "Bytes of cached property columns the memory reclaim let go of.", crate::counters::MEMORY_RECLAIMED_COLUMN_BYTES),
         counter!("engram_memory_reclaimed_adjacency_bytes_total", "Bytes of adjacency tables, relationship populations and per-node adjacency snapshots the memory reclaim let go of.", crate::counters::MEMORY_RECLAIMED_ADJACENCY_BYTES),
@@ -413,6 +436,8 @@ fn metrics() -> Vec<Metric> {
         counter!("engram_maintenance_passes_waited_for_memory_total", "Derived-refresh wakes that ran no pass because memory was past 95% of the ceiling and rising.", crate::counters::MAINTENANCE_PASSES_WAITED_FOR_MEMORY),
         counter!("engram_memory_press_entries_total", "Times memory went past 95% of the ceiling, rising: builds in flight stopped and background work that builds waited.", crate::counters::MEMORY_PRESS_ENTRIES),
         gauge!("engram_memory_statement_bytes", "Bytes the statements running hold by their meters, process-wide.", engram_graph::stmt_memory::STATEMENT_BYTES),
+        gauge!("engram_memory_gathers_held_bytes", "Bytes the gathers of columns that statements run have read and not yet handed over. On their statements' meters too, so among engram_memory_statement_bytes.", engram_graph::stmt_memory::GATHERS_HELD_BYTES),
+        gauge!("engram_memory_gathers_held_highest_bytes", "The most engram_memory_gathers_held_bytes has stood at since the server started.", engram_graph::stmt_memory::GATHERS_HELD_HIGHEST_BYTES),
         gauge!("engram_memory_result_bytes", "Bytes the results held for their clients hold, process-wide.", engram_graph::stmt_memory::RESULT_BYTES),
         gauge!("engram_memory_transaction_bytes", "Bytes the explicit transactions open hold between their statements, process-wide: their buffered writes and read sets.", engram_graph::stmt_memory::TRANSACTION_BYTES),
         gauge!("engram_memory_statement_pool_bytes", "Bytes the server allows statements, held results and open transactions together at its last sample; 0 bounds nothing.", engram_graph::stmt_memory::STATEMENT_POOL),
@@ -444,7 +469,7 @@ fn metrics() -> Vec<Metric> {
         counter!("engram_memory_stop_bytes_total", "Bytes the holders stopped for memory held when they were stopped.", engram_graph::stmt_memory::MEMORY_STOP_BYTES),
         counter!("engram_memory_results_dropped_total", "Results held for their clients dropped to relieve the server's memory.", engram_graph::stmt_memory::RESULTS_DROPPED),
         counter!("engram_memory_txns_failed_total", "Explicit transactions idle between their statements rolled back to relieve the server's memory.", engram_graph::stmt_memory::TXNS_FAILED_FOR_MEMORY),
-        counter!("engram_memory_storm_refusals_total", "Statements refused at their start because their kind was stopped for memory three times in a minute in their realm.", engram_graph::stmt_memory::STORM_REFUSALS),
+        counter!("engram_memory_storm_refusals_total", "Statements refused at their start, each told to wait ten seconds, because their kind was stopped for memory three times in a minute in their realm.", engram_graph::stmt_memory::STORM_REFUSALS),
         counter!("engram_memory_statement_advance_corrections_total", "Statements that ended with an advance one of their builders left told, taken off as they ended: what it was charged for before it was made and never said it had made. Every builder takes back what it told, so this reads 0; the image's smoke holds it to 0, and any other figure is a leak.", engram_graph::stmt_memory::ADVANCE_CORRECTIONS),
         counter!("engram_memory_statement_advance_corrected_bytes_total", "The bytes of the advances engram_memory_statement_advance_corrections_total counts: 0, as that is.", engram_graph::stmt_memory::ADVANCE_CORRECTED_BYTES),
         gauge!("engram_identity_cache_bytes", "Bytes the imported-identity resolver cache holds, process-wide: 64 an entry and its identity's length.", engram_graph::IDENTITY_CACHE_BYTES),
@@ -472,6 +497,8 @@ fn metrics() -> Vec<Metric> {
         counter!("engram_seeks_scanned_for_a_let_go_index_total", "Of the seeks answered by a scan for an index, those of one the memory reclaim let go of and nothing has built again.", g::SEEKS_SCANNED_FOR_A_LET_GO_INDEX),
         counter!("engram_seeks_served_by_a_narrower_composite_total", "Seeks a narrower declared composite index served, on a prefix of their keys, because the widest one their keys cover could not be served.", g::SEEKS_SERVED_BY_A_NARROWER_COMPOSITE),
         counter!("engram_constant_boolean_operands_folded_total", "WHERE conjuncts read as their other operand, a constant boolean one (x OR false, x AND true, and their mirrors) folded away before an index was chosen.", g::CONSTANT_BOOLEAN_OPERANDS_FOLDED),
+        counter!("engram_lists_made_first_total", "Statements whose first clause collects a list the rest reads only by IN, answered by making the list first and running the rest in columns over it.", g::LISTS_MADE_FIRST),
+        counter!("engram_lists_made_first_for_nothing_total", "Lists so made whose rest then declined the columnar road as it ran, so that the general plan made the list again.", g::LISTS_MADE_FIRST_FOR_NOTHING),
         counter!("engram_hops_from_a_sought_node_total", "Hops in a transaction that can write driven from the nodes a seek named, where the node bound at the hop's other end held more relationships of the hop's types than the seek named nodes: each named node's relationships to it were read, instead of every relationship it holds.", g::HOPS_FROM_A_SOUGHT_NODE),
         counter!("engram_hops_kept_to_the_bound_node_total", "Hops whose seek was asked and that walked the bound node's relationships: the seek named no fewer nodes than the bound node holds relationships on the hop's side, or named the bound node itself.", g::HOPS_KEPT_TO_THE_BOUND_NODE),
         counter!("engram_presence_stand_ins_met_total", "Presence stand-ins met in a statement's answer and taken out, or met by a write and refused: a node bound from its label's columns holds one for a property its stage only tests for presence. Must read 0; one counted is a place that let it out.", g::PRESENCE_STAND_INS_MET),
@@ -498,16 +525,19 @@ fn metrics() -> Vec<Metric> {
         counter!("engram_commits_stepped_out_of_stamp_order_total", "Steps of a graph's commit sequence taken at a stamp below one that had stepped already, on any path a commit publishes by: a commit begun once another's rows were visible can step first. A diagnostic of steps, not an exact count of commits: two steps taken at once may be seen in either order.", g::COMMITS_STEPPED_OUT_OF_STAMP_ORDER),
         counter!("engram_commits_published_beside_another_total", "Times a graph's write began publishing while another of its writes was publishing: writes whose steps can come in either order. A diagnostic, not a count of commits: a transaction counts at its commit, a direct write at its outermost fence whether or not it then writes, and a direct write that publishes in parts once a part.", g::COMMITS_PUBLISHED_BESIDE_ANOTHER),
         counter!("engram_property_column_notes_older_than_the_held_note_total", "Notes a landed fold of a cached property column passed over because a note of the same node before them in the column's list carries a later commit's stamp: the earlier commit stepped last, and the column takes the later commit's value, as the node's record does.", g::PROP_COLUMN_NOTES_OLDER_THAN_THE_HELD_NOTE),
-        counter!("engram_property_column_notes_read_again_past_the_folded_stamp_total", "Nodes a landed fold of a cached property column read again rather than take the value their note carried, because the note is stamped before a note the column had already folded. It stays at 0 while every commit publishes from before its stamp is allocated until its step; a rise says that order was lost somewhere.", g::PROP_COLUMN_NOTES_READ_AGAIN_PAST_THE_FOLDED_STAMP),
+        counter!("engram_property_column_notes_read_again_past_the_folded_stamp_total", "Nodes a landed fold of a cached property column read again rather than take the value their note carried, because the note is stamped before a note the column had already folded. It moves where a column was gathered beside a commit still publishing, a few nodes a time; a steady rise says that commits step out of their order somewhere.", g::PROP_COLUMN_NOTES_READ_AGAIN_PAST_THE_FOLDED_STAMP),
         counter!("engram_property_column_reads_waited_for_a_commit_total", "Waits of reads of a cached property column that found one of their graph's commits publishing, each a bounded few microseconds, where they walked the label; a read waits once in each of its rounds.", g::PROP_COLUMN_READS_WAITED_FOR_A_COMMIT),
+        counter!("engram_property_column_reads_held_for_a_commit_total", "Reads of a label's nodes whose columns the cache holds that waited for a commit of their graph to end before they read the nodes' records: up to a millisecond for every 250 nodes, and up to two seconds from 16,384 nodes on.", g::PROP_COLUMN_READS_HELD_FOR_A_COMMIT),
+        counter!("engram_property_column_reads_held_in_vain_total", "Of the reads that waited for a commit to end beside columns the cache holds, those whose wait ran out with a commit still publishing, which then read the nodes' records.", g::PROP_COLUMN_READS_HELD_IN_VAIN),
         counter!("engram_property_column_reads_went_round_again_total", "Rounds a read of a held property column made again, a wait for a commit publishing and the folds after it, where it found a commit still publishing or a delta noted since its folds and walked the label.", g::PROP_COLUMN_READS_WENT_ROUND_AGAIN),
         counter!("engram_property_column_choices_walked_past_a_publishing_commit_total", "Aggregates' choices to read cached columns that found every column they asked held and a commit of their graph still publishing once their last round was over, so the aggregate walked its label whole; not counted among the reads that walked with a column held.", g::PROP_COLUMN_CHOICES_WALKED_PAST_A_PUBLISHING_COMMIT),
         counter!("engram_property_column_reads_walked_with_a_column_held_total", "Reads of a cached property column that found it held and not to be served, a commit's delta noted on it since its fold or a commit still publishing once the wait was over, and walked the label; the column is kept for the read after. Where it climbs beside engram_property_columns_kept_total, reads land between commits' steps often enough that serving a column behind its fold would pay.", g::PROP_COLUMN_READS_WALKED_WITH_A_COLUMN_HELD),
-        counter!("engram_property_columns_retired_past_the_fold_bound_total", "Cached property columns retired because what the commits since their read changed passed an eighth of their label, or a commit's changes were not carried to them; counted in engram_property_columns_retired_total too.", g::PROP_COLUMNS_RETIRED_PAST_THE_FOLD_BOUND),
+        counter!("engram_predicates_judged_one_at_a_time_total", "Nodes and relationships a statement's own conditions were asked of one at a time over a walk's columns, by a projection or a start's filter: every condition of each, where a batch is asked the later ones only of what the first left. Where it climbs by a label's size a statement, the statement is slow for it.", g::JUDGED_ONE_AT_A_TIME),
+        counter!("engram_property_columns_retired_past_the_fold_bound_total", "Cached property columns retired because what the commits since their read changed passed what a column takes (half its label, an eighth of it to be read again), or a commit's changes were not carried to them; counted in engram_property_columns_retired_total too.", g::PROP_COLUMNS_RETIRED_PAST_THE_FOLD_BOUND),
         counter!("engram_property_columns_retired_past_the_fold_ids_total", "Of the columns retired past the fold bound, those a commit retired that changed more of their label or property than a commit's plan carries (65,536 nodes).", g::PROP_COLUMNS_RETIRED_PAST_THE_FOLD_IDS),
         counter!("engram_property_columns_retired_kept_after_the_plan_total", "Of the columns retired past the fold bound, those a commit retired that were kept after its plan was taken, so the plan carried no changes for them.", g::PROP_COLUMNS_RETIRED_KEPT_AFTER_THE_PLAN),
         counter!("engram_property_columns_retired_without_the_label_epoch_total", "Of the columns retired past the fold bound, those a commit retired whose label's epoch its plan did not read.", g::PROP_COLUMNS_RETIRED_WITHOUT_THE_LABEL_EPOCH),
-        counter!("engram_property_columns_retired_past_the_pending_bound_total", "Of the columns retired past the fold bound, those whose pending nodes, with a commit's, passed an eighth of their label.", g::PROP_COLUMNS_RETIRED_PAST_THE_PENDING_BOUND),
+        counter!("engram_property_columns_retired_past_the_pending_bound_total", "Of the columns retired past the fold bound, those whose pending notes, with a commit's, passed half of their label (at most 262,144, or an eighth of a label where that is more), or an eighth of it where the note does not carry the value written or the column cache's budget has no room for more.", g::PROP_COLUMNS_RETIRED_PAST_THE_PENDING_BOUND),
         counter!("engram_property_columns_let_go_for_room_total", "Cached property columns let go of to make room for another under the cache's byte budget, least recently used first; each is read again from its label by the next statement that wants it. Where it climbs beside engram_property_columns_kept_total, the columns the workload reads do not fit --prop-column-budget-mb.", g::PROP_COLUMNS_LET_GO_FOR_ROOM),
         counter!("engram_property_columns_kept_in_step_total", "Property columns a walk assembled while commits of their graph landed, kept in step with those commits, what each changed noted on the column for its next serve to read again, where the column was kept a step behind them and the next read walked the label again.", g::PROP_COLUMNS_KEPT_IN_STEP),
         counter!("engram_property_column_reads_walked_past_a_publishing_commit_total", "Of the reads that walked with a column held, those that found a commit of their graph still publishing once their last round's wait and folds were over.", g::PROP_COLUMN_READS_WALKED_PAST_A_PUBLISHING_COMMIT),
@@ -620,9 +650,9 @@ fn metrics() -> Vec<Metric> {
         counter!("engram_undeclared_index_builds_thrown_away_total", "Of the builds of undeclared range indexes begun, those ended part way, all they had read given up: with the statement that ran them, by the server's stop, or for memory.", g::UNDECLARED_INDEX_BUILDS_THROWN_AWAY),
         counter!("engram_undeclared_index_builds_handed_over_total", "Of the builds of undeclared range indexes begun, the small ones a statement ran itself and was stopped in, asked of the build thread then. Always 0 without --index-build-thread, the default: a build stopped with its statement is thrown away then.", g::UNDECLARED_INDEX_BUILDS_HANDED_OVER),
         counter!("engram_undeclared_indexes_not_waited_for_total", "Statements that read their label rather than wait for an undeclared index asked of the build thread, as half the engine workers waited already. Always 0 without --index-build-thread, the default: a statement builds the index itself then.", g::UNDECLARED_INDEXES_NOT_WAITED_FOR),
-        gauge!("engram_statements_waiting", "Statements that wait on another's work now, each asleep on its engine worker: for a gather of a column, for an undeclared index, or at the guard of another's build of a structure. With neither --gathers-in-turn nor --index-build-thread, the default, only the last.", g::STATEMENTS_WAITING),
+        gauge!("engram_statements_waiting", "Statements that wait on another's work now, each asleep on its engine worker: for a gather of a column, for an undeclared index, at the guard of another's build of a structure, for a commit's turn to read the store, or for a batch of a CALL ON ERROR RETRY to be tried again. The first two only with --gathers-in-turn and --index-build-thread.", g::STATEMENTS_WAITING),
         gauge!("engram_statements_waiting_max", "The highest engram_statements_waiting has been since the process began.", g::STATEMENTS_WAITING_MAX),
-        gauge!("engram_statements_may_wait", "The most statements that may wait for a gather or an undeclared index at once, half the engine workers; those at a build's guard are counted and never refused, so the highest can pass it. 0 with neither --gathers-in-turn nor --index-build-thread, the default: there is no bound then, not a bound of none.", g::STATEMENTS_MAY_WAIT),
+        gauge!("engram_statements_may_wait", "The most statements that may wait at once, half of the engine workers and the standby workers together; while memory is short, half of the engine workers alone, which this does not show. Those at a build's guard are counted and never refused, so the highest can pass it. 0 on a server with one worker, where none may.", g::STATEMENTS_MAY_WAIT),
         counter!("engram_warm_prop_columns_total", "Property columns built by the warm.", g::WARM_PROP_COLUMNS),
         counter!("engram_warm_label_reads_total", "Readings of a label's records the property working set's rebuild made once the server listened, each for all the columns of the label that fit together.", g::WARM_LABEL_READS),
         counter!("engram_warm_stats_total", "Count stores built by the warm.", g::WARM_STATS),
@@ -678,7 +708,8 @@ fn adoption_metrics() -> Vec<Metric> {
         counter!("engram_range_sidecars_refused_tail_total", "Persisted range-index sidecars refused because rows of their graph were in the store's write tail.", g::RANGE_SIDECARS_REFUSED_TAIL),
         counter!("engram_range_sidecars_refused_set_moved_total", "Persisted range-index sidecars refused because their graph's sealed set had moved from the one the file names, or moved while it was caught up.", g::RANGE_SIDECARS_REFUSED_SET_MOVED),
         counter!("engram_range_sidecars_refused_compacted_total", "Persisted range-index sidecars refused because a compaction merged the files they name since the store's open.", g::RANGE_SIDECARS_REFUSED_COMPACTED),
-        counter!("engram_range_sidecars_refused_unorderable_total", "Persisted range-index sidecars refused because they, or a node written since, hold a value the index cannot order.", g::RANGE_SIDECARS_REFUSED_UNORDERABLE),
+        counter!("engram_change_feed_values_unreadable_total", "Values of a property the change feed met and could not read, a newer version's or damaged: the change is given with the property's name among its unreadable.", g::CHANGE_FEED_VALUES_UNREADABLE),
+        counter!("engram_range_sidecars_refused_unorderable_total", "Persisted range-index sidecars refused because they declined to be caught up. A value the index cannot order, in it or written since, is no reason for it: this stays 0.", g::RANGE_SIDECARS_REFUSED_UNORDERABLE),
         counter!("engram_range_sidecars_refused_view_point_total", "Persisted range-index sidecars a point-in-time view refused, its point before theirs.", g::RANGE_SIDECARS_REFUSED_VIEW_POINT),
         counter!("engram_range_sidecars_no_room_total", "Persisted range-index sidecars not adopted because their catch-up had no room: the slot went on to its build.", g::RANGE_SIDECARS_NO_ROOM),
         counter!("engram_range_sidecars_adopted_older_total", "Of the persisted range-index sidecars adopted, those adopted over a sealed set their graph had left, whose segments stood, caught up over what followed them.", g::RANGE_SIDECARS_ADOPTED_OLDER),
@@ -690,6 +721,9 @@ fn adoption_metrics() -> Vec<Metric> {
         counter!("engram_range_sidecars_refused_members_unread_total", "Persisted range-index sidecars refused because the members of their label could not be read.", g::RANGE_SIDECARS_REFUSED_MEMBERS_UNREAD),
         counter!("engram_range_sidecars_let_go_unasked_total", "Range-index sidecars the store's open loaded that were let go of before any look asked for them, their index built with no refusal counted; the boot line names why.", engram_store::PERSISTED_INDEXES_LET_GO_UNASKED),
         counter!("engram_range_indexes_built_with_no_file_total", "Range indexes built and kept where the store held no sidecar of theirs when they were asked for.", g::RANGE_INDEXES_BUILT_WITH_NO_FILE),
+        gauge!("engram_indexes_to_build_again", "Range and composite indexes in use now that were taken from files of an older version and wait to be built again in the background. Until then they do not find booleans, durations, points and lists, and do not give every sorted page. It falls to 0, or to engram_indexes_given_up: those stay until the next start.", g::INDEXES_TO_BUILD_AGAIN),
+        gauge!("engram_indexes_given_up", "Of engram_indexes_to_build_again, those that are not tried again until the next start: each was built three times, and writes came faster than the build each time.", g::INDEXES_GIVEN_UP),
+        counter!("engram_indexes_built_again_total", "Range and composite indexes taken from files of an older version that were built again in the background.", g::INDEXES_BUILT_AGAIN),
         counter!("engram_server_boot_commits_before_the_warm_total", "Commits a start made to its served graph between the store's open and its warm, which refuse every partition-wide range-index sidecar by its vintage; each boot step that made one is named on a line.", crate::counters::BOOT_COMMITS_BEFORE_THE_WARM),
     ]
 }
@@ -697,6 +731,11 @@ fn adoption_metrics() -> Vec<Metric> {
 /// Escape a label value for Prometheus text.
 fn label(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+/// What `gauge` reads now.
+fn read_gauge(gauge: &std::sync::atomic::AtomicU64) -> u64 {
+    gauge.load(Ordering::Relaxed)
 }
 
 fn write_metric(out: &mut String, name: &str, help: &str, kind: Kind, samples: &[(Option<(&str, String)>, u64)]) {
@@ -760,6 +799,21 @@ pub fn render(store: Option<&Store>) -> String {
         }
         write_metric(&mut out, m.name, m.help, m.kind, &[(None, (m.read)())]);
     }
+    // Why the backup schedule's last round did not run: 1 for the reason that
+    // holds and 0 for the others.
+    let holds = usize::try_from(read_gauge(&crate::counters::BACKUP_NOT_RUN)).unwrap_or(0);
+    let not_run: Vec<(Option<(&str, String)>, u64)> = crate::backup_rounds::NOT_RUN
+        .iter()
+        .enumerate()
+        .map(|(n, reason)| (Some(("reason", (*reason).to_string())), u64::from(n == holds)))
+        .collect();
+    write_metric(
+        &mut out,
+        "engram_backup_last_round_not_run",
+        "Why the backup schedule's last round did not back the store up, 1 for the reason that holds and 0 for the others: no room for its copy and its reserve on the backups' volume (room), a paged merge that ran for the two hours a round waits (merge), a failure once begun or one that kept it from beginning (failed), or none: it did, or a backup asked for by statement was running, or none was due yet.",
+        Kind::Gauge,
+        &not_run,
+    );
     // The protocol's per-attempt and per-class arrays, as labelled series.
     let won: Vec<(Option<(&str, String)>, u64)> = engram_bolt::counters::WON_AT
         .iter()
@@ -900,6 +954,20 @@ pub fn render(store: Option<&Store>) -> String {
     };
     write_metric(
         &mut out,
+        "engram_server_compactions_put_off_for_a_backup_total",
+        "Paged compactions put off because the store's volume did not hold what they write and what a backup asks for, each once a reason: a scheduled round due within the hour (due), or a backup that runs, a round's or one asked for by hand (running).",
+        Kind::Counter,
+        &by("reason", &crate::backup_rounds::WHY, &crate::counters::COMPACTIONS_PUT_OFF_FOR_A_BACKUP),
+    );
+    write_metric(
+        &mut out,
+        "engram_server_compactions_into_the_backup_reserve_total",
+        "Paged compactions that went ahead into the room a backup asks for, by why they were urgent: a history purge (purge), four times the segments that ask for one (segments), or three hours put off (waited).",
+        Kind::Counter,
+        &by("reason", &crate::backup_rounds::URGENT, &crate::counters::COMPACTIONS_INTO_THE_BACKUP_RESERVE),
+    );
+    write_metric(
+        &mut out,
         "engram_server_audit_hold_timeouts_by_cause_total",
         "Audit records a held reply waited on that did not become durable in time, by why: still unanswered when the hold ended (late), refused by the trail (refused), or their trail gone (trail_gone).",
         Kind::Counter,
@@ -1005,7 +1073,7 @@ pub fn render(store: Option<&Store>) -> String {
     write_metric(
         &mut out,
         "engram_property_column_gathers_unnoted_total",
-        "Whole-label column gathers begun without a gather note, by why: the fold or the re-stamp off (the re-stamp is off by default) or a point-in-time read; or a commit of the graph still publishing after the gather's bounded wait. Such a gather is kept a step behind any commit that lands while it is read.",
+        "Whole-label column gathers begun without a gather note, by why: the fold or the re-stamp off (the re-stamp is off by default) or a point-in-time read. Such a gather is kept a step behind any commit that lands while it is read. One begun as a commit of the graph publishes files its note all the same.",
         Kind::Counter,
         &by_reason(&gc::PROP_COLUMN_UNNOTED_REASONS, &gc::PROP_COLUMN_GATHERS_UNNOTED),
     );
@@ -1056,6 +1124,51 @@ pub fn render(store: Option<&Store>) -> String {
         Kind::Counter,
         &by_why(&gc::PROP_COLUMN_ALIGNED_STALE_WHYS, &gc::PROP_COLUMN_ALIGNED_COPIES_STALE),
     );
+    write_metric(
+        &mut out,
+        "engram_property_column_line_ups_not_served_total",
+        "Property columns a statement asked for lined up with their label's nodes, to ask its conditions a batch at a time over the cache's columns, and was not given, by why: the cache doesn't hold the column, a commit of the graph published still once the last wait for one had reached its bound, a commit had noted a change on it since the last fold, the copies its folds made were lost to commits, a commit went past it without a note, or the cache keeps nothing. The statement walks its label's nodes. One a statement as a rule: with one column missing it asks for no other.",
+        Kind::Counter,
+        &by_why(&gc::PROP_COLUMN_LINE_UP_WHYS, &gc::PROP_COLUMN_LINE_UPS_NOT_SERVED),
+    );
+    // How long commits publish, and what of it waited for the column cache's
+    // lock; both parts and every threshold always shown.
+    let of_parts = |counts: &[std::sync::atomic::AtomicU64]| -> Vec<(Option<(&str, String)>, u64)> {
+        gc::COMMITS_PUBLISHING_PARTS
+            .iter()
+            .zip(counts)
+            .map(|(part, n)| (Some(("part", (*part).to_string())), n.load(Ordering::Relaxed)))
+            .collect()
+    };
+    write_metric(
+        &mut out,
+        "engram_commits_publishing_timed_total",
+        "Commits whose publishing was timed, by part. `whole`: from the moment a reader can see that a commit of its graph publishes until it has ended, a transaction's commit (a refused one too), a direct write once for all its rows, or a row put outside both; meanwhile no cached column or other cache of the graph is served. `column_cache_lock`: of these, a publisher's waits for the property-column cache's lock, each where it found the lock taken.",
+        Kind::Counter,
+        &of_parts(&gc::COMMITS_PUBLISHING_TIMED),
+    );
+    write_metric(
+        &mut out,
+        "engram_commits_publishing_micros_total",
+        "Microseconds commits published, by the parts of engram_commits_publishing_timed_total: `column_cache_lock` is within `whole`.",
+        Kind::Counter,
+        &of_parts(&gc::COMMITS_PUBLISHING_MICROS),
+    );
+    let publishing: Vec<TwoLabelled<'_>> = gc::COMMITS_PUBLISHING_PARTS
+        .iter()
+        .zip(&gc::COMMITS_PUBLISHING_AT_LEAST)
+        .flat_map(|(part, counts)| {
+            gc::COMMITS_PUBLISHING_AT_LEAST_US.iter().zip(counts).map(move |(us, n)| {
+                (("part", (*part).to_string()), ("ms", crate::statement_times::ms_label(*us)), n.load(Ordering::Relaxed))
+            })
+        })
+        .collect();
+    write_counter_by_two(
+        &mut out,
+        "engram_commits_publishing_slower_than_total",
+        "Commits that published for at least `ms` milliseconds, by the parts of engram_commits_publishing_timed_total: two readings' difference is a window's distribution.",
+        &publishing,
+    );
     // Of the readers, every one but the whole label's, which never declines.
     let declined: Vec<TwoLabelled<'_>> = gc::PROP_COLUMN_FOLD_READERS
         .iter()
@@ -1085,7 +1198,7 @@ pub fn render(store: Option<&Store>) -> String {
     write_metric(
         &mut out,
         "engram_column_gathers_total",
-        "Reads of the property values of a known set of ids (a seek's starts, a hop's ends, a population no cached column served), by the road each took: a gather of every property, one point read per id, split over the statement's workers; the same gather serial, in a transaction, with no executor wider than one, or under the 1,024 ids a split is worth; a gather of one property, one point read per id; or a walk of the ids' span.",
+        "Reads of the property values of a known set of ids (a seek's starts, a hop's ends, a population no cached column served), by the road each took: a gather of every property, one point read per id, split over the statement's workers (split), or split and read to the end by the statement's own thread, no worker having come free (split_alone); the same gather serial, in a transaction, with no executor wider than one, or under the 1,024 ids a split is worth; a gather of one property, one point read per id; or a walk of the ids' span.",
         Kind::Counter,
         &by_road(&gc::COLUMN_GATHERS),
     );
@@ -1188,6 +1301,18 @@ pub fn render(store: Option<&Store>) -> String {
         ];
         for (name, help, v) in gauges {
             write_metric(&mut out, name, help, Kind::Gauge, &[(None, v)]);
+        }
+        if let Some(Ok((proven, newer))) = s.at_rest().map(|ar| crate::at_rest::keys_newer_than_a_copy(ar.ring())) {
+            let copy = if proven.is_some() { "verified" } else { "none known" };
+            write_metric(
+                &mut out,
+                "engram_keys_newer_than_verified_copy",
+                "Live keys made since a copy of the keystore was last verified (--verify-keystore-backup), which no \
+                 copy known of holds: what is written under them opens with none. copy=\"none known\" with every live \
+                 key where none was verified: a copy made by hand can't be seen.",
+                Kind::Gauge,
+                &[(Some(("copy", copy.to_string())), newer)],
+            );
         }
     }
     out

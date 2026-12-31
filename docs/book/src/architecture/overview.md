@@ -39,7 +39,7 @@ flowchart TB
 | `engram-store` | Stores versioned keys and values in memory and on disk | Know what a node is |
 | `engram-log` | Appends committed writes to one hash-chained log | Read a payload |
 
-[Crate map](./crate-map.md) lists all 25 crates and the rules between them.
+[Crate map](./crate-map.md) lists all 26 crates and the rules between them.
 
 ## The life of a read
 

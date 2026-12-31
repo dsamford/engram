@@ -72,7 +72,7 @@ const AT_LEAST_US: [u64; 19] = [
 
 /// A threshold of [`AT_LEAST_US`] as the `ms` label writes it: `0.1`,
 /// `0.25`, `0.5`, then whole milliseconds.
-fn ms_label(us: u64) -> String {
+pub(crate) fn ms_label(us: u64) -> String {
     if us.is_multiple_of(1_000) {
         (us / 1_000).to_string()
     } else {
@@ -399,6 +399,28 @@ pub(crate) fn hand_off(held: &mut Vec<Timed>) -> Vec<Timed> {
     times
 }
 
+/// `head`, and what of the statement's time is known by name: nothing where
+/// none is, so such a line is as it was. No colon: the statement's shape
+/// follows the line's last.
+fn what_took_its_time(mut head: engram_bolt::LineHead, s: &engram_bolt::StatementTiming) -> engram_bolt::LineHead {
+    // What of `execute` went into structures it built or waited for (ledger
+    // L-2710), each kind of a millisecond or more.
+    let mut lead = "; built or waited for ";
+    for (name, us) in engram_graph::SPENT_NAMES.iter().zip(s.spent_us) {
+        if us >= 1_000 {
+            head = head.words(lead).words(name).words(" ").number(us / 1_000).words(" ms");
+            lead = ", ";
+        }
+    }
+    // And the blocks it waited for the disk for, a millisecond or more in all
+    // (ledger L-2782): part of the times above and of `execute`, and summed
+    // over its threads, so with helpers it can be more than either.
+    if s.disk.micros >= 1_000 {
+        head = head.words("; blocks from disk ").number(s.disk.blocks).words(", ").number(s.disk.micros / 1_000).words(" ms");
+    }
+    head
+}
+
 /// The slow line for `t`, unless one went out less than a second ago, in
 /// which case it is counted and the next line says how many were passed over.
 fn slow_line(t: &Timed, durable: u64, total: u64, now: u64) {
@@ -444,17 +466,7 @@ fn slow_line(t: &Timed, durable: u64, total: u64, now: u64) {
     if passed > 0 {
         head = head.words(" (").number(passed).words(" more passed over since the last line)");
     }
-    // What of `execute` went into structures it built or waited for (ledger
-    // L-2710), each kind of a millisecond or more; nothing where there is
-    // none, so such a line is as it was. No colon: the statement's shape
-    // follows the line's last.
-    let mut lead = "; built or waited for ";
-    for (name, us) in engram_graph::SPENT_NAMES.iter().zip(s.spent_us) {
-        if us >= 1_000 {
-            head = head.words(lead).words(name).words(" ").number(us / 1_000).words(" ms");
-            lead = ", ";
-        }
-    }
+    head = what_took_its_time(head, s);
     // Named by its shape and digest, never its text; one under the threshold
     // when its handler ended kept no text to name.
     let line = match s.statement.as_deref() {
@@ -657,6 +669,7 @@ mod tests {
             shape_text: None,
             ended: "answered",
             spent_us: [0; engram_graph::SPENT_KINDS],
+            disk: engram_store::DiskReads::default(),
         }
     }
 
@@ -736,6 +749,28 @@ mod tests {
         render(&mut out);
         assert!(out.contains("engram_statement_phase_slower_than_total{kind=\"write\",phase=\"total\",ms=\"300000\"}"));
         assert!(out.contains("# TYPE engram_statements_timed_total counter"));
+    }
+
+    /// THE DISK IS ON THE LINE (ledger L-2782), after what was built: how many
+    /// blocks and how long, from a millisecond up, and nothing under it.
+    #[test]
+    fn a_slow_line_says_what_was_read_from_the_disk() {
+        use engram_bolt::LineHead;
+        let mut s = timed(false, 10, 9_000_000, 0);
+        let line = |s: &engram_bolt::StatementTiming| what_took_its_time(LineHead::new("ended"), s);
+        s.disk = engram_store::DiskReads { blocks: 40, micros: 999 };
+        assert_eq!(line(&s), LineHead::new("ended"), "less than a millisecond is told");
+        s.disk = engram_store::DiskReads { blocks: 40_000, micros: 8_000_999 };
+        assert_eq!(line(&s), LineHead::new("ended; blocks from disk 40000, 8000 ms"), "the disk is not on the line");
+        s.spent_us[engram_graph::SpentOn::RelPopulation as usize] = 5_000;
+        s.spent_us[engram_graph::SpentOn::AdjacencyWalk as usize] = 7_000;
+        assert_eq!(
+            line(&s),
+            LineHead::new(
+                "ended; built or waited for relationship population 5 ms, adjacency rows with no table 7 ms; \
+                 blocks from disk 40000, 8000 ms"
+            )
+        );
     }
 
     #[test]

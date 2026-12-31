@@ -148,6 +148,8 @@ pub struct VectorRestriction {
     pub any_of: Vec<Vec<VectorFilter>>,
     /// The only node ids that may be answered, when given.
     pub ids: Option<Vec<u64>>,
+    /// How hard the search looks. It restricts nothing.
+    pub look: crate::search_effort::Look,
 }
 
 impl VectorRestriction {
@@ -161,6 +163,7 @@ impl VectorRestriction {
                 vec![filters.to_vec()]
             },
             ids: None,
+            look: crate::search_effort::Look::default(),
         }
     }
 }
@@ -171,6 +174,7 @@ impl VectorRestriction {
 pub(crate) struct Restrict {
     pub(crate) any_of: Vec<Vec<(usize, FilterOp, Value)>>,
     pub(crate) ids: Option<BTreeSet<u64>>,
+    pub(crate) look: crate::search_effort::Look,
 }
 
 impl Restrict {
@@ -935,22 +939,41 @@ impl VectorSnapshot {
     /// The HNSW is used when the base has one and the live population is past
     /// `exact_max`; otherwise every live vector is scored. The delta is always
     /// scanned exactly: it is what the HNSW has not seen.
+    #[cfg(test)]
     pub(crate) fn candidates(&self, q: &[f32], want: usize, exact_max: usize) -> (Vec<u64>, bool) {
+        self.candidates_by(q, want, exact_max, crate::search_effort::Look::default())
+    }
+
+    /// Up to `want` candidate ids as [`VectorSnapshot::candidates_restricted`]
+    /// finds them, of every live row and looking as hard as `look` says.
+    pub(crate) fn candidates_by(
+        &self,
+        q: &[f32],
+        want: usize,
+        exact_max: usize,
+        look: crate::search_effort::Look,
+    ) -> (Vec<u64>, bool) {
+        let exact_max = if look.exact { usize::MAX } else { exact_max };
         let similarity = self.base.similarity;
         let use_ann = self.base.hnsw.is_some() && self.live() > exact_max;
         let mut scored: Vec<(f32, u64)> = Vec::new();
         match (&self.base.hnsw, use_ann) {
             (Some(h), true) => {
                 // Over-fetch by the dead count so `want` LIVE results survive.
-                for (id, sim) in h.search(q, want + self.dead.len()) {
+                let want = want + self.dead.len();
+                for (id, sim) in h.search_with_ef(q, want, look.beam(want)) {
                     if !self.dead.contains(&id) {
                         scored.push((sim as f32, id));
                     }
                 }
             }
             _ => {
+                scored.reserve_exact(self.live());
                 let pq = self.base.vectors().prepare(q);
                 for (i, id) in self.base.ids.iter().enumerate() {
+                    if stopped_at(i) {
+                        break;
+                    }
                     if !self.dead.contains(id) {
                         scored.push((self.base.approx(i, &pq), *id));
                     }
@@ -977,6 +1000,7 @@ impl VectorSnapshot {
         let restrict = Restrict {
             any_of: vec![preds.to_vec()],
             ids: None,
+            look: crate::search_effort::Look::default(),
         };
         self.candidates_restricted(q, want, exact_max, &restrict)
     }
@@ -1004,6 +1028,7 @@ impl VectorSnapshot {
         restrict: &Restrict,
     ) -> (Vec<u64>, FilteredArm, usize) {
         let similarity = self.base.similarity;
+        let exact_max = if restrict.look.exact { usize::MAX } else { exact_max };
         let passes = |id: u64, pos: Option<usize>| {
             restrict.admits(id, |col| Some(self.filter_value(id, pos, col)))
         };
@@ -1023,6 +1048,9 @@ impl VectorSnapshot {
             }
             _ => {
                 for (i, id) in self.base.ids.iter().enumerate() {
+                    if stopped_at(i) {
+                        break;
+                    }
                     if !self.dead.contains(id) && passes(*id, Some(i)) {
                         passing.push((*id, Some(i)));
                     }
@@ -1037,16 +1065,19 @@ impl VectorSnapshot {
         let n_pass = passing.len();
         let pq = self.base.vectors().prepare(q);
         let exact_over_passing = |want: usize| -> Vec<u64> {
-            let mut scored: Vec<(f32, u64)> = passing
+            let mut scored: Vec<(f32, u64)> = Vec::with_capacity(passing.len());
+            let each = passing
                 .iter()
-                .map(|(id, pos)| {
+                .enumerate()
+                .take_while(|(at, _)| !stopped_at(*at))
+                .map(|(_, (id, pos))| {
                     let score = match pos {
                         Some(p) => self.base.approx(*p, &pq),
                         None => approx(similarity, &self.delta[id], q),
                     };
                     (score, *id)
-                })
-                .collect();
+                });
+            scored.extend(each);
             best_first(&mut scored, want);
             scored.into_iter().map(|(_, id)| id).collect()
         };
@@ -1080,7 +1111,8 @@ impl VectorSnapshot {
         let in_passing: BTreeSet<u64> = passing.iter().map(|(id, _)| *id).collect();
         loop {
             let mut scored: Vec<(f32, u64)> = Vec::new();
-            for (id, sim) in h.search(q, fetch + self.dead.len()) {
+            let met = fetch + self.dead.len();
+            for (id, sim) in h.search_with_ef(q, met, restrict.look.beam(met)) {
                 if !self.dead.contains(&id) && in_passing.contains(&id) {
                     scored.push((sim as f32, id));
                 }
@@ -1105,6 +1137,12 @@ impl VectorSnapshot {
             fetch = wider;
         }
     }
+}
+
+/// Whether a pass over the vectors, at its row `at`, was told to stop: asked every
+/// 4,096 rows. What it has ranked by then is no answer, and its caller asks again.
+fn stopped_at(at: usize) -> bool {
+    at.is_multiple_of(4096) && crate::cancel::check().is_err()
 }
 
 /// Sort best first (score, then id) and keep `want`.
@@ -2412,7 +2450,9 @@ impl Graph {
     /// Retract every vector index snapshot: the fail-closed answer to a
     /// poisoned property or label log, as the range index and membership
     /// retracts are (`ChangeLog::record`). Rare, so all of them.
+    /// And of the point indexes, which read the same property logs.
     pub(crate) fn retract_vector_indexes(&self) {
+        self.retract_point_indexes();
         for slot in self.vector_cache.load().values() {
             slot.retract();
         }
@@ -2609,7 +2649,7 @@ impl Graph {
         self.rel_prop_log
             .borrow_mut()
             .entry(prop_token)
-            .or_insert_with(|| ChangeLog::new(crate::PROP_LOG_CAP));
+            .or_insert_with(|| self.new_rel_prop_log());
         let at = self.store.now_ts();
         let mut entries: Vec<(u64, VectorRow)> = Vec::new();
         let mut rows = 0usize;
@@ -3037,6 +3077,23 @@ mod tests {
             assert_eq!(FilterOp::parse(text), Some(op));
         }
         assert_eq!(FilterOp::parse("<>"), None, "Neo4j's SEARCH has no `<>`");
+    }
+
+    /// A pass over the whole index that was told to stop goes no further.
+    #[test]
+    fn an_exact_pass_hears_its_statements_stop() {
+        let rows: Vec<(u64, Vec<f32>, Value)> = (1..=12).map(|i| (i, unit(1.0, i as f32), Value::Int(1))).collect();
+        let s = VectorSnapshot::new(filtered(rows, false));
+        let (q, look) = (unit(1.0, 0.0), crate::search_effort::Look { exact: true, ef: None });
+        let restrict = Restrict {
+            any_of: vec![vec![(0, FilterOp::Eq, Value::Int(1))]],
+            ids: None,
+            look,
+        };
+        let found = || (s.candidates_by(&q, 12, 1, look).0.len(), s.candidates_restricted(&q, 12, 1, &restrict).0.len());
+        assert_eq!(found(), (12, 12));
+        let told = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        assert_eq!(engram_cypher::cancel::with_cancel(told, found), (0, 0), "an exact pass goes on after a stop");
     }
 
     #[test]

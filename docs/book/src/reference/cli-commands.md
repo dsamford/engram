@@ -17,6 +17,7 @@ trail.
 | [`keystore change-unlock`](#keystore-change-unlock) | move the keystore to new unlock material | no |
 | [`keystore change-custodian`](#keystore-change-custodian) | move the key table between the keystore and OpenBao | no |
 | [`audit verify`, `audit quarantine`](./configuration-audit-chain.md#audit-verify) | check the audit chain, or set a broken one aside | verify yes, quarantine no |
+| [`embed-model`](#embed-model) | list the models of the built-in embedder, or check a folder | yes |
 | [`--hash-password`](./configuration-auth.md#authlocal--local-accounts) | make a local account's verifier | yes |
 | [`--verify-keystore-backup`](#verify-a-keystore-backup) | prove a keystore backup | yes |
 
@@ -40,6 +41,17 @@ the `[keys]` of the `--config` you give or, with none there, in the keystore a s
 generated beside the directory (`DIR.keys/`).
 
 ## Dataset and backup commands
+
+### `embed-model`
+
+```sh
+engram-server embed-model show
+engram-server embed-model check /models/granite-small
+```
+
+`show` lists the models the [built-in embedder](../using/operations-built-in-embedder.md) knows, with the address, length
+and SHA-256 of each file. `check DIR` says whether a folder holds one of them, and `check-own DIR` whether a model of your
+own can be used. Neither uses the network. A folder that cannot be used exits 2.
 
 ### `backup`
 
@@ -71,6 +83,10 @@ backup is caught by the head. With the keys (`--config`, or `--data-dir DATA` fo
 generated beside `DATA`) it checks a sealed backup's MAC too, and without them it says the
 backup was not authenticated. A sealed backup whose manifest carries no MAC is refused.
 
+It takes a paged backup's directory too. `--figures` with one or more of those prints a line for each from its manifest
+and verifies nothing. `--accept-unproved` makes an unencrypted backup exit 0 instead of 4 when keys are given. See
+[the exit statuses](../using/backup-restore.md#keys-and-an-unencrypted-backup).
+
 ```text
 [engram-server] /backup/engram.wal is whole: 1 record(s), commit ts 0..0, head 280de3097b38…; its manifest is authenticated: its MAC verifies under the store's keys
 ```
@@ -95,6 +111,7 @@ would. A refused restore leaves the directory as it was.
 | `--from FILE` | required: the backup |
 | `--data-dir DIR` or `--paged-dir NEWDIR` | one required: where to restore. A paged backup goes to `--paged-dir` |
 | `--wal-dir DIR` | with `--paged-dir`: put the log there, for a server started with the same `--wal-dir`. A `DIR` that holds a log is refused |
+| `--accept-unproved` | take an unencrypted backup though keys are given. Without this it is refused |
 | `--as-of TS` | restore only what was committed at or before the commit timestamp `TS`, never half a transaction |
 | `--config FILE` | the keys of an encrypted backup. With no `[keys]` there, a `--data-dir` restore uses the keystore beside the **new** directory (`DIR.keys/`), so copy the original's there first, without `keystore.table.ledger`. The first start [moves every tenant to a new key generation](../using/encryption-restore.md#how-an-old-copy-is-caught). A paged backup's keys come only from `[keys]`. The restored directory is marked encrypted |
 
@@ -314,6 +331,8 @@ when verified and 1 when not.
 
 - With no `[keys]`, give `--data-dir DATA` for the keystore generated beside `DATA`.
 - The live keystore and the live key table are refused as their own backup.
+- With `-` in place of the path, it reads a plain tar archive of the two files from
+  [standard input](../using/encryption-keys.md#verify-an-encrypted-copy-without-unpacking-it-on-the-server).
 - The key tables are read and not locked, so it runs beside a server.
 - Only a complete proof is recorded beside the live keystore. That record is what
   [`verify_backup_within_days`](./configuration-keys.md#keys) looks for.

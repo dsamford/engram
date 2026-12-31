@@ -1,0 +1,151 @@
+# An index over relationships is speed: it is made by the shorter way, and the memory reclaim may let go of it, but never
+# out of a statement's hand.
+
+[[canary]]
+name = "d3-a-relationship-index-asks-every-holder-of-its-property"
+gate = "D3"
+what = "to make an index over a small type the record of every relationship that has the property is read, whatever its type, so a date all types share costs the first seek after each start a read of all of them"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+                    Some(ids) => id_of(body).is_some_and(|id| ids.binary_search(&id).is_ok()),
+                    None => {
+'''
+new = '''
+                    Some(ids) if ids.is_empty() => false,
+                    _ => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_over_relationships_is_made_by_the_shorter_way"
+fn = "an_index_over_relationships_reads_no_record_it_can_do_without"
+expect = "records were read to make an index over"
+
+[[canary]]
+name = "d3-the-reclaim-is-not-told-of-a-relationship-index"
+gate = "D3"
+what = "the reclaim does not know what the indexes over relationships hold, so columns, tables and the block cache go in their place and statements are refused for something that is only speed"
+file = "crates/engram-graph/src/reclaim.rs"
+old = '''
+            r.add(ReclaimRung::DeclaredIndexes, bytes, tier_of(bytes, stamp, false));
+        }
+'''
+new = '''
+            let _ = (bytes, stamp);
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_over_relationships_is_the_reclaims_to_let_go_of"
+fn = "an_index_over_relationships_goes_once_it_is_cold_and_comes_back_with_the_same_rows"
+expect = "the reclaim is not told of an index over relationships"
+
+[[canary]]
+name = "d3-the-reclaim-takes-a-relationship-index-a-statement-holds"
+gate = "D3"
+what = "an index over relationships that a statement has in hand is counted as one that nobody holds: letting go of it frees nothing, and the step believes it did"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+    let alone = Arc::strong_count(snap) <= 2 && Arc::strong_count(&snap.value) == 1;
+'''
+new = '''
+    let alone = Arc::strong_count(snap) >= 1 && Arc::strong_count(&snap.value) == 1;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_index_tests::an_index_over_relationships_in_hand_is_left_and_one_let_go_of_is_made_again"
+expect = "an index a statement holds is offered to the reclaim"
+
+[[canary]]
+name = "d3-a-shred-leaves-a-relationship-index"
+gate = "D3"
+what = "a shred empties every cache but that of the indexes over relationships, whose values stay in memory in the clear for as long as a session holds the graph"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        self.rel_index_cache.store(Arc::new(BTreeMap::new()));
+'''
+new = '''
+        let _ = &self.rel_index_cache;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_shred_leaves_no_index_over_relationships"
+fn = "a_shred_and_a_drop_leave_nothing_of_it"
+expect = "a shred left the index and its values in memory"
+
+[[canary]]
+name = "d3-a-relationship-index-in-the-making-outlives-a-shred"
+gate = "D3"
+what = "an index over relationships that was being made as a shred emptied the caches is put into the cache once it is made, values and all"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+        slot.publish_snapshot(Arc::clone(&made));
+'''
+new = '''
+        slot_in(&self.rel_index_cache, &(t, p), REL_INDEXES_MOST).publish_snapshot(Arc::clone(&made));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_shred_leaves_no_index_over_relationships"
+fn = "one_in_the_making_as_the_shred_comes_is_kept_by_nothing"
+expect = "an index in the making was kept past the shred"
+
+[[canary]]
+name = "d3-a-statement-makes-the-index-its-thread-is-there-for"
+gate = "D3"
+what = "a statement on a server with a build thread makes an index over millions of relationships itself, and its client waits for the whole of it"
+file = "crates/engram-graph/src/seek_builds.rs"
+old = '''
+        if mine || records <= self.index_asks.stays_up_to() {
+'''
+new = '''
+        if mine || records <= self.index_asks.stays_up_to().max(u64::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_index_tests::a_statement_leaves_a_large_index_to_the_thread_that_is_there_for_it"
+expect = "a statement made an index the build thread is there for"
+
+[[canary]]
+name = "d3-a-relationship-index-made-across-a-refused-read-is-kept"
+gate = "D3"
+what = "an index over relationships made while their key could not be had, which holds the values it was not shown as absent, is put into the cache and answers for them once the key is back"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+        slot.publish_snapshot(Arc::clone(&made));
+'''
+new = '''
+        let (realm, ns) = self.coordinate();
+        engram_store::with_key_view(engram_store::MaintenanceView::graph(realm, ns), || slot.publish_snapshot(Arc::clone(&made)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_cache_built_across_a_refused_read_is_not_served_after_the_key_returns"
+fn = "a_key_outage_as_an_index_over_relationships_or_points_is_made_keeps_nothing_of_it"
+expect = "after the outage"
+
+[[canary]]
+name = "d3-one-nodes-relationships-wait-for-the-index-of-all"
+gate = "D3"
+what = "a statement that names the node its relationships begin at makes an index over every relationship of the type before it reads that node's few"
+file = "crates/engram-graph/src/interp/rel_seek.rs"
+old = '''
+        if known_end && !graph.is_sought_by_an_index(&rel.types, prop, false)? {
+'''
+new = '''
+        if known_end && !graph.is_sought_by_an_index(&rel.types, prop, true)? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_over_relationships_is_made_by_the_shorter_way"
+fn = "a_statement_with_a_known_end_makes_no_index"
+expect = "an index over the whole type was made for one node's relationships"

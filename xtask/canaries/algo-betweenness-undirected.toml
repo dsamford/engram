@@ -1,0 +1,20 @@
+# Betweenness over an undirected projection is halved, whichever way the
+# projection was made, under a gate of GraphLayer's.
+
+[[canary]]
+name = "d3-a-projection-from-rows-forgets-it-is-undirected"
+gate = "D3"
+what = "a projection built from rows does not say it is undirected, so its betweenness counts every pair from both its ends"
+file = "crates/engram-graph/src/algo/graph.rs"
+old = '''
+            undirected: dir == Dir::Both,
+'''
+new = '''
+            undirected: false,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_undirected_projection_from_rows_halves_its_betweenness"
+fn = "a_hub_scores_one_for_each_pair_of_its_leaves"
+expect = "built from rows, each pair is counted once"

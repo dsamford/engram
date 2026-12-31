@@ -1,0 +1,67 @@
+# What goes with a home, and with a realm.
+
+[[canary]]
+name = "d3-databases-a-home-goes-alone"
+gate = "D3"
+what = "DROP NAMESPACE destroys the home and leaves its databases their keys until the next start, while the operator is told the data is gone"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        let recorded = self.record_databases_of(cx, realm, Some(home))?;
+        self.drop_databases_of(cx, realm, Some(home), &recorded)?;
+        self.test_point("drop a home: its databases gone, itself not yet");
+        let keys = self.shred_namespace(realm, home, cx.caller.now_ms);
+        // A CREATE looks whether its home stands, and lists what it made,
+        // under one hold of `lock`; the policy takes this drop under another.
+        // So whatever a CREATE made before is listed by now, and one after
+        // finds the home dropped. The keys gone and the rest stopped, the
+        // home is dropped all the same.
+        let gone = if self.live.load().is_dropped(realm, home) {
+'''
+new = '''
+        let recorded = self.record_databases_of(cx, realm, Some(home))?;
+        self.test_point("drop a home: its databases gone, itself not yet");
+        let keys = self.shred_namespace(realm, home, cx.caller.now_ms);
+        let gone = if self.live.load().is_dropped(realm, home) && recorded.len() > 1_000_000 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_home_takes_its_databases_with_it"
+fn = "nobody_goes_on_in_a_database_whose_home_is_dropped"
+expect = "a home was dropped and a database of it keeps its key"
+
+[[canary]]
+name = "d3-databases-a-shredded-realm-lists-its-databases"
+gate = "D3"
+what = "DESTROY KEYS leaves the databases of the realm listed as online until the next start"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        let gone = if self.live.load().is_shredded(realm) {
+'''
+new = '''
+        let gone = if self.live.load().is_shredded(realm) && recorded.len() > 1_000_000 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "a_shredded_realm_has_no_database"
+expect = "a shredded realm still lists its databases"
+
+[[canary]]
+name = "d3-databases-who-approves-is-not-told-how-many"
+gate = "D3"
+what = "the second person approves the drop of a home and is not told that databases go with it"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        match with.len() {
+'''
+new = '''
+        match with.len().min(0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_home_takes_its_databases_with_it"
+fn = "whoever_approves_is_told_how_many_go_with_it"
+expect = "whoever approves is not told how many go"

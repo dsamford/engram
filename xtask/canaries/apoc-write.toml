@@ -1,0 +1,55 @@
+# APOC's procedures that write. The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-apoc-merge-takes-its-names-from-a-value"
+gate = "D3"
+what = "what a merge looks for comes from a map nobody can read before it runs, so its commit is held to no property"
+file = "crates/engram-cypher/src/apoc/write.rs"
+old = '''
+            if !matches!(identity, Expr::Map(_)) {
+'''
+new = '''
+            if matches!(identity, Expr::Null) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "apocs_procedures_that_write_are_the_cypher_they_stand_for"
+fn = "what_a_call_does_not_take_is_refused_with_nothing_written"
+expect = "apoc.merge.node"
+
+[[canary]]
+name = "d3-a-call-read-as-its-clause-loses-its-name"
+gate = "D3"
+what = "a procedure that is read as a clause isn't told of among those a statement calls, so a deny of EXECUTE on it does nothing"
+file = "crates/engram-cypher/src/stmt.rs"
+old = '''
+                self.procedures.extend(n.called.map(str::to_string));
+'''
+new = '''
+                self.procedures.extend(n.called.filter(|c| c.is_empty()).map(str::to_string));
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_deny_of_execute_reaches_a_procedure_that_is_read_as_its_clause"
+expect = "was answered"
+
+[[canary]]
+name = "d3-a-session-is-told-of-a-merge-it-is-refused"
+gate = "D3"
+what = "SHOW PROCEDURES lists APOC's merges to a session that sees only some rows, which is refused every MERGE"
+file = "crates/engram-graph/src/show_catalogue.rs"
+old = '''
+        PropertyReads::AsItsClause => !(p.name.starts_with("apoc.merge.") && crate::access::rows_restricted_now()),
+'''
+new = '''
+        PropertyReads::AsItsClause => !(p.name.is_empty() && crate::access::rows_restricted_now()),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "show_functions_and_procedures_list_what_a_statement_can_call"
+fn = "a_session_held_to_a_scope_is_told_of_no_procedure_it_is_refused"
+expect = "apoc.merge"

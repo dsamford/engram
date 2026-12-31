@@ -43,7 +43,7 @@ engram-server 0.0.0.0:7687 --paged-dir /data/engram --wal-dir /wal/engram \
 
 ### The block cache
 
-`--paged-cache-mb` (4096 by default) is the block cache's budget. It, and not the size
+`--paged-cache-mb` (by default a quarter of the memory, at most 4,096) is the block cache's budget. It, and not the size
 of the data, is the floor of the server's memory use. Size it so that the derived
 structures, the reads' working memory at their busiest and the cache together stay under
 80% of `--memory-max-mb`. At or above that mark the cache is held to a lower target,
@@ -121,7 +121,7 @@ commits go on beside it.
 
 | flag | when it compacts |
 |---|---|
-| `--compact-after N` | once there are N segments |
+| `--compact-after N` | once there are N segments, also while the store is only read |
 | `--compact-every S` | at least every S seconds while there is more than one segment, whatever the write volume |
 | `--compact-fold-percent P` | decides what is merged. Under P% of the newest full compaction's output (the base), only the segments sealed since are merged, and the base's file is left as it is. Past P%, everything is folded into a new base |
 
@@ -139,7 +139,8 @@ administration. Each round:
 1. Is skipped, and logged, if a backup is already running.
 2. Checks for room: the store's segments, its log and a tenth of the segments more, with
    `--backup-reserve-mb` beside them. Without it the round is not begun and writes
-   nothing, and the log names the free space, the need and the reserve.
+   nothing, and the log names the free space, the need and the reserve. It is then
+   [tried again](../using/backup-restore.md#on-a-schedule) within the hour.
 3. Writes `DIR/engram-<UTC moment>`, for example `engram-20261130T044000Z`. It is on the
    audit trail as the system's (`scheduled backup started`, then `finished` or `failed`)
    and in `SHOW BACKUP`.
@@ -154,7 +155,7 @@ server. That is what the reserve protects. The default reserve is judged at each
 - The first round is due one period after the newest complete backup in `DIR`, and at once
   when there is none. A server restarted more often than the period still backs up once a
   period.
-- `DIR` must be absolute, and neither inside the paged directory nor beside its log. Only
+- `DIR` must be absolute, and neither inside the paged directory nor inside its log's own (`--wal-dir`). Beside them in one folder it may be. Only
   directories named as the schedule names them are ever touched.
 - A backup is readable by the server's user alone (0700 and 0600 on Unix).
 

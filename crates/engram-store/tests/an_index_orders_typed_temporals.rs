@@ -168,8 +168,12 @@ fn index(entries: Vec<(IndexKey, Vec<u8>)>, unindexable: u64) -> RangeIndex {
 /// key tags that format wrote as they are written today.
 fn under_magic(image: &[u8], magic: &[u8; 8]) -> Vec<u8> {
     let mut body = image[..image.len() - 32].to_vec();
-    assert_eq!(&body[..8], b"ENGRIDX3");
+    assert_eq!(&body[..8], b"ENGRIDX5");
     body[..8].copy_from_slice(magic);
+    // Before v5 nothing said by which zone table a key was made: a byte 0, or
+    // a 1 and the version's text, empty in this suite.
+    let said = if body[24] == 0 { 1 } else { 9 };
+    body.drain(24..24 + said);
     let h = blake3::hash(&body);
     body.extend_from_slice(h.as_bytes());
     body
@@ -199,12 +203,13 @@ fn a_sidecar_round_trips_every_key_class() {
         (IndexKey::datetime(1_300_000_000, 7, 0, Some("UTC")), 9u64.to_be_bytes().to_vec()),
         (IndexKey::datetime(1_300_000_000, 7, 3600, Some("Europe/Paris")), 10u64.to_be_bytes().to_vec()),
         (IndexKey::LocalDateTime(-1, 2), 7u64.to_be_bytes().to_vec()),
+        (IndexKey::Unordered([7; 16]), 11u64.to_be_bytes().to_vec()),
     ];
     let idx = index(entries.clone(), 0);
     let back = RangeIndex::from_bytes(&idx.to_bytes(), IndexDef::new(1, PropertyId(9)))
         .expect("an image written today loads");
     let lo = IndexKey::Int(i64::MIN);
-    let hi = IndexKey::LocalDateTime(i64::MAX, u32::MAX);
+    let hi = IndexKey::Unordered([0xFF; 16]);
     assert_eq!(back.range(&lo, &hi).bodies, idx.range(&lo, &hi).bodies);
     assert_eq!(back.range(&lo, &hi).bodies.len(), entries.len());
 }
@@ -228,13 +233,49 @@ fn a_v1_sidecar_is_trusted_only_when_it_skipped_nothing() {
     );
 }
 
+/// A VALUE WITH NO ORDER is above every other and has the next digest behind it; its file says
+/// its zone table, for a list may hold a datetime, and no earlier file holds one. What an
+/// earlier file left out may be taken away and is not asked for; what a file of today did not
+/// leave out is.
+#[test]
+fn a_value_with_no_order_is_the_last_class_and_in_no_earlier_file() {
+    let def = || IndexDef::new(1, PropertyId(9));
+    let body = |n: u64| n.to_be_bytes().to_vec();
+    let digest = |last: u8| {
+        let mut d = [0u8; 16];
+        d[15] = last;
+        IndexKey::Unordered(d)
+    };
+    assert_eq!(IndexKey::LocalDateTime(i64::MAX, u32::MAX).successor(), digest(0));
+    assert_eq!((digest(0).successor(), digest(255) < digest(255).successor()), (digest(1), true));
+    assert_eq!((digest(0).class_of_times(), IndexKey::LocalDateTime(1, 2).class_of_times().map(|(_, end)| end)), (None, Some(digest(0))));
+
+    let entries = vec![(IndexKey::Int(1), body(1)), (digest(7), body(2)), (digest(7), body(3))];
+    let held = index(entries, 0);
+    assert!(!held.holds_only_strings());
+    assert_eq!(held.range(&digest(7), &digest(8)).bodies, [body(2), body(3)]);
+    let image = held.to_bytes();
+    assert_eq!(image[24], 1, "it does not say its zone table");
+    assert_eq!(RangeIndex::from_bytes(&image, def()).expect("today's file").to_bytes(), image);
+    for magic in [b"ENGRIDX2", b"ENGRIDX3", b"ENGRIDX4"] {
+        assert!(RangeIndex::from_bytes(&under_magic(&image, magic), def()).is_none(), "a key no earlier version wrote is read");
+    }
+
+    let to = |new: IndexKey| std::collections::BTreeMap::from([(body(9), engram_store::KeyedChange { old: Some(digest(7)), new: Some(new) })]);
+    let carried = index(vec![(IndexKey::Int(1), body(1))], 1).with_keyed_changes(&to(digest(8)), 43, usize::MAX);
+    let carried = carried.expect("a value the index had left out is taken away");
+    assert_eq!((carried.len(), carried.unindexable()), (2, 1));
+    assert!(held.with_keyed_changes(&to(digest(8)), 43, usize::MAX).is_none(), "a value the index says it holds was not there, and nobody was told");
+}
+
 /// A V2 SIDECAR IS TRUSTED ONLY WHERE IT HOLDS NO TIME AND NO DATETIME
 /// (ledger L-2254). It wrote a time by its UTC time alone and every
 /// datetime by its instant alone, one under an offset or in a zone among
 /// them, and nothing in it says which: adopted, an index would hold keys the
 /// comparison does not order by, and a range read over it would miss rows.
 /// Holding either it is refused, so the store builds the index again;
-/// holding neither, every key in it is the key written today.
+/// holding neither, every key in it is the key written today. Its count of the
+/// values left out is not known, and it is written back as today's saying so.
 #[test]
 fn a_v2_sidecar_is_trusted_only_where_it_holds_no_time_and_no_datetime() {
     let def = || IndexDef::new(1, PropertyId(9));
@@ -248,7 +289,7 @@ fn a_v2_sidecar_is_trusted_only_where_it_holds_no_time_and_no_datetime() {
     ];
     let clean = as_v2(&index(others.clone(), 0).to_bytes());
     let adopted = RangeIndex::from_bytes(&clean, def()).expect("a v2 file of no time and no datetime is refused");
-    assert_eq!(adopted.to_bytes(), index(others.clone(), 0).to_bytes(), "and is written back as today's");
+    assert_eq!(adopted.to_bytes(), index(others.clone(), engram_store::LEFT_OUT_NOT_KNOWN).to_bytes(), "and is written back as today's");
     for (what, key) in [("a datetime", IndexKey::DateTime(1_300_000_000, 7)), ("a time", IndexKey::Time(5, 0))] {
         let mut entries = others.clone();
         entries.push((key, body(6)));
@@ -256,4 +297,87 @@ fn a_v2_sidecar_is_trusted_only_where_it_holds_no_time_and_no_datetime() {
         let stale = as_v2(&index(entries, 0).to_bytes());
         assert!(RangeIndex::from_bytes(&stale, def()).is_none(), "a v2 file holding {what} was adopted");
     }
+}
+
+/// THE COUNT OF THE VALUES LEFT OUT IS NEVER TOO LOW, for 0 says that there is none: a build
+/// counts what it meets, a catch-up adds what it is told of, whichever way it is carried and
+/// folded, and an index from a file of an earlier version, which did not count what was written
+/// after the build, has one at the least.
+#[test]
+fn an_index_says_that_it_holds_only_strings_where_it_does() {
+    let def = || IndexDef::new(1, PropertyId(9));
+    let body = |i: u64| i.to_be_bytes().to_vec();
+    let strings: Vec<(IndexKey, Vec<u8>)> = (0..50).map(|i| (IndexKey::Str(format!("s{i:03}").into_bytes()), body(i))).collect();
+    let whole = index(strings.clone(), 0);
+    assert!(whole.holds_only_strings());
+    assert!(!index(strings.clone(), 1).holds_only_strings(), "the build met one");
+
+    let away = std::collections::BTreeMap::from([(body(7), None)]);
+    let by_body = whole.with_changes(&away, 43).expect("carried").having_met(1);
+    let keyed = std::collections::BTreeMap::from([(
+        body(7),
+        engram_store::KeyedChange { old: Some(IndexKey::Str(b"s007".to_vec())), new: None },
+    )]);
+    let by_key = whole.with_keyed_changes(&keyed, 43, usize::MAX).expect("carried").having_met(1);
+    for (how, met) in [("by body", by_body), ("by key", by_key)] {
+        assert_eq!((met.len(), met.unindexable()), (49, 1), "{how}");
+        // Carried on, folded, cut to a label, written and read again: told once, known since.
+        let back = std::collections::BTreeMap::from([(body(7), Some(IndexKey::Str(b"back".to_vec())))]);
+        let on = met.with_changes(&back, 44).expect("carried over a value it cannot order");
+        let read = RangeIndex::from_bytes(&on.to_bytes(), def()).expect("its own file");
+        for (what, i) in [("carried", &on), ("folded", &on.folded()), ("cut", &on.restricted_to(&mut |_| true)), ("read", &read)] {
+            assert_eq!(i.len(), 50, "{how}, {what}");
+            assert!(!i.holds_only_strings(), "{how}, {what}: it says that it was given only strings");
+        }
+    }
+
+    for image in [whole.to_bytes(), under_magic(&whole.to_bytes(), b"ENGRIDX4")] {
+        let now = RangeIndex::from_bytes(&image, def()).expect("read");
+        assert!(now.holds_only_strings(), "a file of today says so");
+    }
+    for magic in [b"ENGRIDX2", b"ENGRIDX3"] {
+        let earlier = RangeIndex::from_bytes(&under_magic(&whole.to_bytes(), magic), def()).expect("an earlier file is read");
+        assert_eq!(earlier.len(), 50, "its entries are right");
+        assert!(!earlier.holds_only_strings(), "an earlier file's count was believed");
+    }
+}
+
+/// A KEY IN A NAMED ZONE IS THE ZONE TABLE'S, and a file says by which it was made: one that
+/// says another, or was written before a file said it, is refused and built again. A file with no
+/// such key is read whatever made it.
+#[test]
+fn a_file_with_a_key_in_a_named_zone_is_read_under_its_own_zone_table_alone() {
+    let def = || IndexDef::new(1, PropertyId(9));
+    let body = |n: u64| n.to_be_bytes().to_vec();
+    let bare = vec![(IndexKey::Date(3), body(1)), (IndexKey::datetime(5, 6, 3_600, None), body(2))];
+    let mut zoned = bare.clone();
+    zoned.push((IndexKey::datetime(5, 6, 3_600, Some("Europe/Paris")), body(3)));
+    // This suite is given no table, and its version is empty.
+    let (bare, zoned) = (index(bare, 0).to_bytes(), index(zoned, 0).to_bytes());
+    assert_eq!((bare[24], &zoned[24..33]), (0, &[1, 0, 0, 0, 0, 0, 0, 0, 0][..]));
+    for (what, image) in [("no zone", &bare), ("a zone", &zoned)] {
+        let read = RangeIndex::from_bytes(image, def()).unwrap_or_else(|| panic!("{what}: today's file is refused"));
+        assert_eq!(&read.to_bytes(), image, "{what}");
+    }
+    for magic in [b"ENGRIDX3", b"ENGRIDX4"] {
+        assert!(RangeIndex::from_bytes(&under_magic(&bare, magic), def()).is_some(), "an earlier file with no zone is refused");
+        assert!(
+            RangeIndex::from_bytes(&under_magic(&zoned, magic), def()).is_none(),
+            "a key made by nobody knows which zone table is taken for this one's"
+        );
+    }
+    // The same entries with another word on the table: another version, none, one for no zone.
+    let said = |image: &[u8], from: usize, say: &[u8]| {
+        let entries = &image[from..image.len() - 32];
+        let mut out = [&image[..24], say, entries].concat();
+        let h = blake3::hash(&out);
+        out.extend_from_slice(h.as_bytes());
+        RangeIndex::from_bytes(&out, def())
+    };
+    assert!(said(&zoned, 33, &zoned[24..33]).is_some(), "the control: as it was written");
+    let another = [&[1u8, 5, 0, 0, 0, 0, 0, 0, 0][..], b"2099z"].concat();
+    assert!(said(&zoned, 33, &another).is_none(), "a key made by another zone table is taken for this one's");
+    assert!(said(&zoned, 33, &[0]).is_none(), "a file that says nothing of its table is believed");
+    assert!(said(&bare, 25, &zoned[24..33]).is_none(), "a layout no writer writes is read");
+    assert!(said(&zoned, 33, &[2]).is_none(), "a layout no writer writes is read");
 }

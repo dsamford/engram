@@ -138,3 +138,42 @@ package = "engram-server"
 test = "a_merge_holding_a_null_property_is_refused_as_neo4j_refuses_it"
 fn = "a_relationship_merge_by_a_parameter_map_is_refused_as_a_syntax_error"
 expect = "a MERGE by a parameter map was answered"
+
+[[canary]]
+name = "d3-batches-stand-inside-another-query"
+gate = "D3"
+what = "CALL { .. } IN TRANSACTIONS is taken inside another subquery (ledger L-2772), where its first batch commits what the query around it wrote, and a failure after it leaves that behind"
+file = "crates/engram-cypher/src/clause.rs"
+old = '''
+        if self.inner > 0 {
+'''
+new = '''
+        if self.inner > u32::from(u16::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "batches_nested_in_a_statement_leave_nothing"
+fn = "batches_inside_a_call_after_a_write_leave_nothing"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "batches_nested_in_a_statement_leave_nothing"
+fn = "batches_inside_a_batch_leave_nothing"
+
+[[canary]]
+name = "d3-batches-stand-in-an-arm-of-a-union"
+gate = "D3"
+what = "CALL { .. } IN TRANSACTIONS is taken in an arm of a UNION (ledger L-2772), where its first batch commits what the arms before it wrote, and a failure after it leaves that behind"
+file = "crates/engram-cypher/src/clause.rs"
+old = '''
+.any(|c| matches!(c, Clause::CallSubquery { batches: Some(_), .. })) {
+'''
+new = '''
+.any(|c| matches!(c, Clause::Finish)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "batches_nested_in_a_statement_leave_nothing"
+fn = "batches_in_a_later_arm_of_a_union_leave_nothing"

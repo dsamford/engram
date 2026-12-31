@@ -1,0 +1,210 @@
+# A drop ends what stands on its graph, and nothing else.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-graph-that-goes-takes-a-commit"
+gate = "D3"
+what = "a commit that began before its graph was dropped lands behind the drop"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if wrote && self.going.goes() {
+'''
+new = '''
+        if wrote && self.going.goes() && self.view_ts().is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_graph_that_goes_keeps_and_publishes_nothing"
+fn = "it_keeps_nothing_and_takes_no_write_and_its_neighbour_does_both"
+expect = "a commit, and a pin, of the graph that goes and of its neighbour"
+
+[[canary]]
+name = "d3-a-graph-that-goes-keeps-what-is-read-of-it"
+gate = "D3"
+what = "a statement that hears its stop late leaves what it read in the dropped graph's caches"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        if self.mark().goes() {
+            counted!("columns.a structure of a graph that goes was not kept");
+            return false;
+        }
+'''
+new = '''
+        if self.mark().goes() {
+            counted!("columns.a structure of a graph that goes was not kept");
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_graph_that_goes_keeps_and_publishes_nothing"
+fn = "it_keeps_nothing_and_takes_no_write_and_its_neighbour_does_both"
+expect = "a graph that goes keeps what a statement read of it"
+
+[[canary]]
+name = "d3-a-drop-ends-what-stands-on-the-realms-other-graphs"
+gate = "D3"
+what = "a drop of one graph ends the statements and transactions on every graph of its realm"
+file = "crates/engram-graph/src/going.rs"
+old = '''
+            What::Graph(realm, namespace) => (realm, namespace) == at,
+'''
+new = '''
+            What::Graph(realm, _) => realm == at.0,
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_graph_that_goes_ends_what_stands_on_it_and_nothing_else"
+fn = "what_stands_on_a_dropped_graph_ends_and_its_neighbour_notices_nothing"
+expect = "one statement hears its stop late, and nothing else is left"
+
+[[canary]]
+name = "d3-a-transaction-on-a-dropped-graph-is-told-that-it-committed"
+gate = "D3"
+what = "a COMMIT on a dropped graph is answered as one that took effect"
+file = "crates/engram-bolt/src/server/ends.rs"
+old = '''
+        if !self.transaction_is_open() || !self.at.graph().mark().goes() {
+'''
+new = '''
+        if !self.transaction_is_open() || !self.at.graph().mark().goes() || self.streams.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_graph_that_goes_ends_what_stands_on_it_and_nothing_else"
+fn = "what_stands_on_a_dropped_graph_ends_and_its_neighbour_notices_nothing"
+expect = "a transaction on a dropped graph was committed"
+
+[[canary]]
+name = "d3-a-dropped-graph-a-session-holds-keeps-its-caches"
+gate = "D3"
+what = "a graph the server let go of and a session still holds keeps its pins and caches after the drop"
+file = "crates/engram-bolt/src/statements/ends.rs"
+old = '''
+        for graph in &graphs {
+            graph.forget_all_cached();
+        }
+'''
+new = '''
+        drop(graphs);
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_graph_that_goes_ends_what_stands_on_it_and_nothing_else"
+fn = "what_stands_on_a_dropped_graph_ends_and_its_neighbour_notices_nothing"
+expect = "the pins of a dropped graph go, and no other's"
+
+[[canary]]
+name = "d3-a-graph-is-marked-after-its-keys-went"
+gate = "D3"
+what = "a drop destroys its graph's keys, and statements go on publishing and answering until it marks the graph"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        let going = engram_graph::going::begins(&self.store, What::Graph(realm, ns));
+        let outcome = ar.drop_namespace(realm, ns, &also);
+'''
+new = '''
+        let outcome = ar.drop_namespace(realm, ns, &also);
+        let going = engram_graph::going::begins(&self.store, What::Graph(realm, ns));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_graph_is_marked_before_its_keys_go"
+expect = "a graph was not marked as its keys were destroyed"
+
+[[canary]]
+name = "d3-a-drops-answer-leaves-out-the-backups"
+gate = "D3"
+what = "a drop beside a backup is answered as one that left nothing of the graph"
+file = "crates/engram-server/src/ends.rs"
+old = '''
+        let Some(still) = still(ends.left(&dropped), ends.store.backup_holds()) else {
+'''
+new = '''
+        let Some(still) = still(ends.left(&dropped), ends.store.backup_holds().saturating_sub(1)) else {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_drop_ends_what_stands_on_its_graph"
+fn = "a_drop_says_in_its_answer_what_still_holds_the_graph"
+expect = "a drop does not say that a backup holds the graph"
+
+[[canary]]
+name = "d3-a-drop-called-off-unmarks-the-one-beside-it"
+gate = "D3"
+what = "of two drops of one graph at once the one that destroyed nothing takes back the other's mark"
+file = "crates/engram-graph/src/going.rs"
+old = '''
+            if *drops > 0 {
+'''
+new = '''
+            if *drops > 1 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "going::tests::two_drops_of_one_graph_at_once_and_the_first_is_called_off"
+expect = "a drop that destroyed nothing took back the mark of the one beside it"
+
+[[canary]]
+name = "d3-a-pull-sends-what-its-graph-went-under"
+gate = "D3"
+what = "a PULL under way as its graph is dropped sends the records it encoded"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if emit && self.reads_a_gone_graph(qid) {
+'''
+new = '''
+        if !emit && self.reads_a_gone_graph(qid) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+lib = true
+fn = "server::paging_tests::rows_whose_graph_went_while_they_were_encoded_are_not_sent"
+expect = "records encoded as their graph went were sent"
+
+[[canary]]
+name = "d3-a-gone-graphs-rows-are-taken-in-process"
+gate = "D3"
+what = "a program that embeds the server takes the rows of a dropped graph"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let (taken, why) = if stream.on.as_ref().is_some_and(|on| on.goes()) {
+'''
+new = '''
+        let (taken, why) = if at > 0 && stream.on.as_ref().is_some_and(|on| on.goes()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+lib = true
+fn = "server::paging_tests::rows_whose_graph_went_while_they_were_encoded_are_not_sent"
+expect = "rows of a graph that went were taken in-process"
+
+[[canary]]
+name = "d3-an-export-outlives-its-graph"
+gate = "D3"
+what = "a file export that hears no stop leaves a whole file of a dropped graph"
+file = "crates/engram-graph/src/export.rs"
+old = '''
+            Ok(_) if self.mark().goes() => {
+'''
+new = '''
+            Ok(n) if n == 0 && self.mark().goes() => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_file_export_of_a_graph_that_went_is_given_up"
+fn = "a_file_is_finished_only_of_a_graph_that_stands"
+expect = "the export of a graph that went is answered"

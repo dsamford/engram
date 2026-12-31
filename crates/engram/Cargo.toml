@@ -58,5 +58,14 @@ engram-graph = { workspace = true, features = ["race-hooks-for-test"] }
 name = "a_database_is_served_over_bolt_and_stops_being_served"
 required-features = ["server"]
 
+# One of its tests serves the database it asks.
+[[test]]
+name = "a_programs_own_embedder_answers_in_process"
+required-features = ["server"]
+
+[[test]]
+name = "a_text_is_embedded_stored_indexed_and_found_with_nothing_beside_the_database"
+required-features = ["server"]
+
 [lints]
 workspace = true

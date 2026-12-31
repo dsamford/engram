@@ -151,7 +151,7 @@ or the compiler.
 
 ## Dependencies
 
-- **229 third-party crates**, dev-dependencies included, are gated by `cargo deny check`: an allow-list of licences, a
+- **231 third-party crates**, dev-dependencies included, are gated by `cargo deny check`: an allow-list of licences, a
   deny-list of crates, and advisory checks. All are permissively licensed. Count them yourself: they are the `name =`
   entries in `Cargo.lock` that are not workspace members.
 - **`ring` is the only cryptographic backend**, for TLS, sealing, token signatures and certificate keys. Three pure-Rust

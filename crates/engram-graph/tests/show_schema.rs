@@ -56,28 +56,31 @@ fn show_indexes_lists_every_kind_with_its_scope() {
     assert_eq!(
         res.columns,
         [
+            "id",
             "name",
+            "state",
+            "populationPercent",
             "type",
             "entityType",
             "labelsOrTypes",
             "properties",
-            "state",
-            "populationPercent",
-            "options",
-            "owningConstraint"
+            "indexProvider",
+            "owningConstraint",
+            "lastRead",
+            "readCount"
         ]
         .map(String::from)
         .to_vec()
     );
-    // Name-ordered, one row per stored index. The trailing `options` column
-    // is asserted in `a_vector_indexs_options_are_applied_and_reported.rs`.
-    let without_options: Vec<Vec<Value>> = res
+    // Name-ordered, one row per stored index. The other columns are asserted in
+    // `what_a_listing_says_makes_an_index_makes_it_again.rs`.
+    let told: Vec<Vec<Value>> = res
         .rows
         .iter()
-        .map(|r| r[..6].to_vec())
+        .map(|r| [1, 4, 5, 6, 7, 2].map(|at| r[at].clone()).to_vec())
         .collect();
     assert_eq!(
-        without_options,
+        told,
         vec![
             vec![
                 s("ix_full"),
@@ -134,17 +137,21 @@ fn show_constraints_names_kind_and_scope() {
     assert_eq!(
         res.columns,
         [
+            "id",
             "name",
             "type",
             "entityType",
             "labelsOrTypes",
             "properties",
             "ownedIndex",
-            "propertyType",
-            "options"
+            "propertyType"
         ]
         .map(String::from)
         .to_vec()
+    );
+    let res = run(
+        &g,
+        "SHOW CONSTRAINTS YIELD name, type, entityType, labelsOrTypes, properties, ownedIndex, propertyType, options",
     );
     // A uniqueness or key constraint owns the index `SHOW INDEXES` lists
     // under its name, a range index; an existence constraint owns none.
@@ -200,10 +207,10 @@ fn show_constraints_names_kind_and_scope() {
 fn an_empty_catalogue_answers_zero_rows_not_an_error() {
     let g = graph();
     let idx = run(&g, "SHOW INDEXES");
-    assert_eq!(idx.columns.len(), 9, "the seven listing columns, `options` and `owningConstraint`");
+    assert_eq!(idx.columns.len(), 12, "the columns without a YIELD");
     assert!(idx.rows.is_empty());
     let con = run(&g, "SHOW CONSTRAINTS");
-    assert_eq!(con.columns.len(), 8, "the five listing columns, `ownedIndex`, `propertyType` and `options`");
+    assert_eq!(con.columns.len(), 8, "the columns without a YIELD");
     assert!(con.rows.is_empty());
 }
 
@@ -226,9 +233,9 @@ fn lowercase_show_answers_too() {
 #[test]
 fn an_unimplemented_subject_still_refuses_by_name() {
     let g = graph();
-    let err = try_run(&g, "SHOW PROCEDURES").expect_err("must refuse");
+    let err = try_run(&g, "SHOW ALIASES").expect_err("must refuse");
     let msg = format!("{err:?}");
-    assert!(msg.contains("PROCEDURES"), "names the subject: {msg}");
+    assert!(msg.contains("ALIASES"), "names the subject: {msg}");
 }
 
 #[test]
@@ -255,14 +262,15 @@ fn catalogue(g: &Graph) {
 fn SHOW_type_INDEXES_narrows_the_listing() {
     let g = graph();
     catalogue(&g);
-    let names = |src: &str| -> Vec<Value> { run(&g, src).rows.into_iter().map(|r| r[0].clone()).collect() };
+    let names = |src: &str| -> Vec<Value> { run(&g, src).rows.into_iter().map(|r| r[1].clone()).collect() };
     assert_eq!(names("SHOW VECTOR INDEXES"), vec![s("ix_vec")]);
     assert_eq!(names("SHOW FULLTEXT INDEXES"), vec![s("ix_full")]);
     assert_eq!(names("SHOW RANGE INDEXES").len(), 4);
     assert_eq!(names("SHOW ALL INDEXES").len(), 6);
     assert!(names("SHOW POINT INDEXES").is_empty());
     assert_eq!(names("show vector index"), vec![s("ix_vec")], "INDEX and lower case too");
-    assert_eq!(run(&g, "SHOW VECTOR INDEXES").columns.len(), 9);
+    assert_eq!(run(&g, "SHOW VECTOR INDEXES").columns.len(), 12);
+    assert_eq!(run(&g, "SHOW VECTOR INDEXES YIELD *").columns.len(), 16);
     // Neo4j's population percentage: population is synchronous here.
     let r = run(&g, "SHOW INDEXES YIELD name, state, populationPercent WHERE name = 'ix_vec' RETURN state, populationPercent");
     assert_eq!(r.rows, vec![vec![Value::Str("ONLINE".into()), Value::Float(100.0)]]);
@@ -315,11 +323,12 @@ fn a_YIELD_alone_or_a_bare_WHERE_is_the_result() {
     let r = run(&g, "SHOW INDEXES YIELD name AS n, type ORDER BY n DESC LIMIT 2");
     assert_eq!(r.columns, ["n", "type"].map(String::from).to_vec());
     assert_eq!(r.rows, vec![vec![s("ix_vec"), s("VECTOR")], vec![s("ix_rel"), s("RANGE")]]);
-    // YIELD *: every column, in the listing's order.
+    // YIELD *: every column, in the listing's order, those a bare SHOW answers first.
     let all = run(&g, "SHOW INDEXES");
     let star = run(&g, "SHOW INDEXES YIELD *");
-    assert_eq!(star.columns, all.columns);
-    assert_eq!(star.rows, all.rows);
+    assert_eq!(star.columns[..12], all.columns);
+    assert_eq!(star.columns[12..], ["trackedSince", "options", "failureMessage", "createStatement"]);
+    assert_eq!(star.rows.iter().map(|r| r[..12].to_vec()).collect::<Vec<_>>(), all.rows);
     // A bare WHERE filters the default listing.
     let r = run(&g, "SHOW INDEXES WHERE type = 'FULLTEXT'");
     assert_eq!(r.columns, all.columns);
@@ -334,9 +343,9 @@ fn a_YIELD_alone_or_a_bare_WHERE_is_the_result() {
 fn a_column_the_listing_does_not_have_is_refused_by_name() {
     let g = graph();
     catalogue(&g);
-    let err = try_run(&g, "SHOW INDEXES YIELD name, lastRead").expect_err("refused");
+    let err = try_run(&g, "SHOW INDEXES YIELD name, firstRead").expect_err("refused");
     let msg = format!("{err}");
-    assert!(msg.contains("lastRead"), "{msg}");
+    assert!(msg.contains("firstRead"), "{msg}");
 }
 
 /// A SHOW listing's tail reshapes the listing and reaches nothing of the

@@ -1,0 +1,434 @@
+# What a statement decrypted is on the record whatever it came to: `ColumnReport`,
+# from the statement's own graph and from another namespace's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-audit-reads-a-refused-runs-reads-are-dropped"
+gate = "D3"
+what = "what a statement decrypted is counted only where it is answered, not where it is refused as one to run again"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        kept.add(reader.report());
+'''
+new = '''
+        if !reader.is_outdated() {
+            kept.add(reader.report());
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_decryption_is_on_the_record_whatever_the_statement_came_to"
+fn = "a_statement_refused_as_one_to_run_again_has_its_reads_on_the_record"
+expect = "a secret was sent and its read is not on the record, stays true"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_statement_decrypted_is_counted_whatever_it_came_to"
+fn = "a_statement_its_columns_moved_under_counts_what_it_decrypted"
+expect = "a refused statement's reads are not counted"
+
+[[canary]]
+name = "d3-audit-reads-the-catalogue-afterwards-says-what-was-audited"
+gate = "D3"
+what = "a property taken out from under AUDIT READS while a statement ran leaves that statement's reads off the record"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        let audited = |(_, def): &&(String, ColumnDef)| def.audit_reads;
+'''
+new = '''
+        let audited = |(name, def): &&(String, ColumnDef)| def.audit_reads && name.is_empty();
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_decryption_is_on_the_record_whatever_the_statement_came_to"
+fn = "a_statement_refused_as_one_to_run_again_has_its_reads_on_the_record"
+expect = "a secret was sent and its read is not on the record, stays false"
+
+[[canary]]
+name = "d3-audit-reads-a-failed-read-of-another-namespace-is-dropped"
+gate = "D3"
+what = "what a statement decrypted in another namespace is counted only where its part there did not fail"
+file = "crates/engram-graph/src/federation.rs"
+old = '''
+    if !report.decrypted.is_empty() {
+'''
+new = '''
+    if !report.decrypted.is_empty() && matches!(result, Ok(Ok(_))) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_statement_decrypted_is_counted_whatever_it_came_to"
+fn = "a_statement_that_fails_in_another_namespace_counts_what_it_decrypted_there"
+expect = "what was decrypted in another namespace is not counted: `CALL { USE NAMESPACE 5 MATCH (n:Emp) RETURN date"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-of-a-lane-that-has-no-graph"
+gate = "D3"
+what = "a MATCH that projects ai.text.embed is answered from columns, where no provider is, and refused"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    e.asks_the_graph()
+'''
+new = '''
+    e.has_subquery()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "a_text_a_match_found_is_embedded_wherever_it_stands"
+expect = "an embedding was refused where it stands"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-of-a-row-already-dropped"
+gate = "D3"
+what = "an embedding beside a conjunct that is false is asked for all the same, and the text of a dropped row leaves the machine"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+    if left == Ok(decides) && r.asks_the_graph() {
+'''
+new = '''
+    if left == Ok(decides) && r.has_subquery() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_text_is_sent_for_a_row_the_where_had_decided_before_it"
+expect = "a text was sent for a row the WHERE had decided"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-at-an-earlier-hop"
+gate = "D3"
+what = "a conjunct that asks for an embedding is judged at the hop that binds its names, before the conjunct written before it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if contains_opaque(&c) || calls_nondeterministic(&c) {
+'''
+new = '''
+        if c.has_subquery() || calls_nondeterministic(&c) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_text_is_sent_for_a_row_the_where_had_decided_before_it"
+expect = "a text was sent for a row the WHERE had decided: `MATCH (a:Memo)-[:NEXT]"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-at-the-hop"
+gate = "D3"
+what = "an embedding of a relationship's text is asked for at the hop, before the conjunct on its end"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if contains_opaque(c) || c.draws() {
+'''
+new = '''
+            if c.has_subquery() || c.draws() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_text_is_sent_for_a_row_the_where_had_decided_before_it"
+expect = "a text was sent for a row the WHERE had decided: `MATCH (a:Memo {k: 1})-[r:NOTED]"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-of-every-node-of-a-label"
+gate = "D3"
+what = "a body's condition on its node alone asks for an embedding of every node of the label"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if fv.iter().all(|x| x == var) && !contains_opaque(&c) && !calls_nondeterministic(&c) {
+'''
+new = '''
+        if fv.iter().all(|x| x == var) && !c.has_subquery() && !calls_nondeterministic(&c) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_road_asks_for_an_embedding_ahead_of_its_place"
+expect = "a body's own condition sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-of-paths-no-row-comes-to"
+gate = "D3"
+what = "the set of a body's ends asks for an embedding on every path of the body, also those no row comes to"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if fv.iter().any(|v| !own.contains(&v.as_str())) || contains_opaque(w) || calls_nondeterministic(w) {
+'''
+new = '''
+        if fv.iter().any(|v| !own.contains(&v.as_str())) || w.has_subquery() || calls_nondeterministic(w) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_road_asks_for_an_embedding_ahead_of_its_place"
+expect = "a body's end sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-before-a-projection"
+gate = "D3"
+what = "a WITH's condition that asks for an embedding is moved before the projection, ahead of the condition that stays"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            expr_mentions(c, &mut read).is_some() && !read.iter().any(invents) && !c.draws() && !c.asks_a_provider()
+'''
+new = '''
+            expr_mentions(c, &mut read).is_some() && !read.iter().any(invents) && !c.draws()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_road_asks_for_an_embedding_ahead_of_its_place"
+expect = "a WHERE after its projection sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-before-a-distinct"
+gate = "D3"
+what = "a condition that asks for an embedding is asked before the DISTINCT it follows, for every row that leaves out"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if p.asks_a_provider() {
+            return None;
+'''
+new = '''
+        if p.asks_a_provider() && p.draws() {
+            return None;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_road_asks_for_an_embedding_ahead_of_its_place"
+expect = "a WHERE after a DISTINCT sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-on-the-walk"
+gate = "D3"
+what = "a quantifier that asks for an embedding is lifted into the walk, ahead of the conjuncts before it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if filter.asks_a_provider() {
+'''
+new = '''
+            if filter.asks_a_provider() && filter.draws() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_road_asks_for_an_embedding_ahead_of_its_place"
+expect = "a quantifier over a hop sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-ahead-of-a-comprehension"
+gate = "D3"
+what = "a comprehension's term that asks for an embedding is worked out once before its matches are judged"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                && !matches!(name.as_str(), "rand" | "randomuuid" | "ai.text.embed")
+'''
+new = '''
+                && !matches!(name.as_str(), "rand" | "randomuuid")
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_road_asks_for_an_embedding_ahead_of_its_place"
+expect = "a comprehension's condition sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-to-seek-a-body"
+gate = "D3"
+what = "a body's seek works its value out before the condition written ahead of it is judged of any node"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if contains_opaque(e) {
+        return false;
+    }
+    let mut reads = false;
+'''
+new = '''
+    if e.has_subquery() {
+        return false;
+    }
+    let mut reads = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_seek_and_no_turned_path_asks_for_an_embedding_first"
+expect = "a body's seek sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-to-seek-a-relationship"
+gate = "D3"
+what = "an index over a relationship is asked for a value that sends a text before the other conditions are judged"
+file = "crates/engram-graph/src/interp/rel_seek.rs"
+old = '''
+        if !reads.iter().all(|v| row.contains_key(v)) || contains_opaque(by) || by.calls_nondeterministic() {
+'''
+new = '''
+        if !reads.iter().all(|v| row.contains_key(v)) || (contains_opaque(by) && by.has_subquery()) || by.calls_nondeterministic() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_seek_and_no_turned_path_asks_for_an_embedding_first"
+expect = "a relationship's seek sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-to-seek-a-place"
+gate = "D3"
+what = "a point index is asked for a place that sends a text before the other conditions are judged"
+file = "crates/engram-graph/src/interp/point_seek.rs"
+old = '''
+            free.iter().all(|v| is_known(v)) && !contains_opaque(e) && !e.calls_nondeterministic()
+'''
+new = '''
+            free.iter().all(|v| is_known(v)) && !(contains_opaque(e) && e.has_subquery()) && !e.calls_nondeterministic()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_seek_and_no_turned_path_asks_for_an_embedding_first"
+expect = "a place's seek sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-to-turn-to-a-key"
+gate = "D3"
+what = "a path is walked from the end whose key sends a text, though nothing begins it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if expr_mentions(p, &mut read).is_none() || read.iter().any(|v| !row.contains_key(v)) || p.asks_a_provider() {
+'''
+new = '''
+        if expr_mentions(p, &mut read).is_none() || read.iter().any(|v| !row.contains_key(v)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_seek_and_no_turned_path_asks_for_an_embedding_first"
+expect = "a path turned to its key sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-to-turn-to-an-id"
+gate = "D3"
+what = "a path with a map that sends a text is walked from the end named by its id, though nothing begins it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if expr_mentions(p, &mut read).is_none() || p.asks_a_provider() {
+'''
+new = '''
+        if expr_mentions(p, &mut read).is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_seek_and_no_turned_path_asks_for_an_embedding_first"
+expect = "a path turned to its id sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-to-turn-a-repeated-path"
+gate = "D3"
+what = "a path that repeats a part is walked from the end whose key sends a text, though nothing begins it"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+            expr_mentions(e, &mut read).is_some() && read.iter().all(|v| row.contains_key(v)) && !e.asks_a_provider()
+'''
+new = '''
+            expr_mentions(e, &mut read).is_some() && read.iter().all(|v| row.contains_key(v))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "no_seek_and_no_turned_path_asks_for_an_embedding_first"
+expect = "a repeated path turned sent a text ahead of its place"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-again-for-each-row"
+gate = "D3"
+what = "a condition that names nothing is asked for each row, and a text that is the same for all is sent for each"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if !free.is_empty() || c.has_subquery() || calls_nondeterministic(&c) {
+'''
+new = '''
+            if !free.is_empty() || contains_opaque(&c) || calls_nondeterministic(&c) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "a_text_that_is_no_rows_is_asked_for_once"
+expect = "one text for the whole statement was not asked for once"
+
+[[canary]]
+name = "d3-names-are-gathered-to-tell-that-nothing-is-asked"
+gate = "D3"
+what = "whether an expression asks a provider gathers its names into a set, for each row, where it holds no subquery"
+file = "crates/engram-cypher/src/ast.rs"
+old = '''
+        self.calls_one_of(&|name| name == "ai.text.embed", &crate::stmt::subquery_asks_a_provider)
+'''
+new = '''
+        crate::stmt::subquery_asks_a_provider(self)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "telling_that_nothing_is_asked_gathers_nothing_for_a_row"
+expect = "names were gathered for a row with no subquery"
+
+[[canary]]
+name = "d3-an-embedding-is-asked-again-for-each-node"
+gate = "D3"
+what = "a map's value that names nothing is worked out for each node the map is held against, and one text is sent for each"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let told = constant_embeddings_told(graph, q, params);
+'''
+new = '''
+    let told = constant_embeddings_told(graph, q, params).filter(|(_, told)| told.is_empty());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedding_is_asked_for_wherever_a_match_projects_it"
+fn = "a_constant_text_in_a_map_is_asked_for_once"
+expect = "its one text was not asked for once"
+
+[[canary]]
+name = "d3-a-refusal-names-a-parameter-of-the-engines-own"
+gate = "D3"
+what = "an entity among the parameters is refused by the name of what the engine worked out from it, which no caller wrote"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+    for (name, v) in given.into_iter().chain(own) {
+'''
+new = '''
+    for (name, v) in own.into_iter().chain(given) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "reading_another_namespace"
+fn = "an_entity_passed_as_a_parameter_is_refused_by_a_source_that_restricts_rows"
+expect = "the refusal names the engine's own"

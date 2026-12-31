@@ -346,6 +346,45 @@ pub unsafe extern "C" fn engram_session_begin(
     )
 }
 
+/// Begin a transaction that sees at least what each of `bookmarks` names:
+/// one encoded list of strings, the bookmarks other sessions or an earlier
+/// program were handed, or no bytes at all for none.
+///
+/// Else it is `engram_session_begin`, with the same `flags`: on the graph as it
+/// is now, not as it was. A bookmark this database did not issue for the
+/// session's graph is refused with `ENGRAM_ERR_INVALID_BOOKMARK`, and no
+/// transaction is begun.
+///
+/// # Safety
+///
+/// `bookmarks` is an input of `bookmarks_len` bytes (rule 1). `error_out` may
+/// be null (rule 3).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engram_session_begin_after(
+    session: EngramSession,
+    flags: u32,
+    bookmarks: *const u8,
+    bookmarks_len: usize,
+    error_out: *mut EngramError,
+) -> i32 {
+    guard::call(
+        session,
+        // SAFETY: `error_out` is null or writable, as this function's
+        // contract in engram.h requires (rule 3).
+        unsafe { ErrorOut::new(error_out) },
+        || {
+            // SAFETY: `bookmarks` is readable for `bookmarks_len` bytes for
+            // the whole call, as this function's contract in engram.h
+            // requires (rule 1); the borrow does not leave its closure.
+            unsafe {
+                with_bytes("bookmarks", bookmarks, bookmarks_len, |bookmarks| {
+                    session::begin_after(session, flags, bookmarks)
+                })
+            }
+        },
+    )
+}
+
 /// Commit the session's transaction: publish everything it wrote, at one
 /// point, and return once that is durable.
 ///
@@ -399,6 +438,83 @@ pub unsafe extern "C" fn engram_session_rollback(session: EngramSession, error_o
         // contract in engram.h requires (rule 3).
         unsafe { ErrorOut::new(error_out) },
         || session::rollback(session),
+    )
+}
+
+/// Stop the statement, the graph algorithm or the typed operation that is
+/// running on the session, from another thread.
+///
+/// The one call on a session that may be made while another is running on it:
+/// it is never answered `ENGRAM_ERR_BUSY`, waits for nothing, and leaves a
+/// bookmark's text where it is. The call it stops comes back with
+/// `ENGRAM_ERR_STATEMENT_STOPPED` at the engine's next look: nothing it wrote
+/// was kept, but for batches a `CALL { .. } IN TRANSACTIONS` had committed,
+/// of which the message tells, and
+/// a transaction it ran in is rolled back and still owed its
+/// `engram_session_rollback`. The session goes on.
+///
+/// `stopped` receives 1 if a statement was told to stop: its own call says what
+/// became of it, and one that was done by then answers as done. It receives 0
+/// if none was running, or it had been told already. One that was sent and has
+/// not begun is not running yet: to end a call whatever moment it is at, ask
+/// again until this says 1 or the call has returned. What runs is stopped, so
+/// a stop that comes late meets the next statement if that has begun. A session
+/// that was freed is refused with `ENGRAM_ERR_INVALID_HANDLE`.
+///
+/// # Safety
+///
+/// `stopped` is a required out-parameter (rule 2). `error_out` may be null
+/// (rule 3).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engram_session_stop(
+    session: EngramSession,
+    stopped: *mut i32,
+    error_out: *mut EngramError,
+) -> i32 {
+    guard::call(
+        session,
+        // SAFETY: `error_out` is null or writable, as this function's
+        // contract in engram.h requires (rule 3).
+        unsafe { ErrorOut::new(error_out) },
+        || {
+            // SAFETY: `stopped` is writable, as this function's contract in
+            // engram.h requires (rule 2).
+            let out = unsafe { Out::new("stopped", stopped) }?;
+            out.put(flag(session::stop(session)?));
+            Ok(())
+        },
+    )
+}
+
+/// Give what is run on the session from now on a time: `milliseconds` for each
+/// statement and each typed operation, and for each transaction from its
+/// beginning on. 0 takes it away again.
+///
+/// Past it the statement is stopped with `ENGRAM_ERR_STATEMENT_TIMED_OUT`, and
+/// nothing it wrote is kept, but for batches a `CALL { .. } IN TRANSACTIONS`
+/// had committed. The engine looks ten times a second, so one may run about a
+/// tenth of a second over. It shortens the database's own `statement_timeout`
+/// and never lengthens it: with a longer one, a whole transaction has the
+/// database's. For one call, set it before and take it away after.
+///
+/// Refused with `ENGRAM_ERR_TRANSACTION_STATE` while a transaction is open:
+/// its time was set as it was begun.
+///
+/// # Safety
+///
+/// `error_out` may be null (rule 3).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engram_session_set_timeout(
+    session: EngramSession,
+    milliseconds: u64,
+    error_out: *mut EngramError,
+) -> i32 {
+    guard::call(
+        session,
+        // SAFETY: `error_out` is null or writable, as this function's
+        // contract in engram.h requires (rule 3).
+        unsafe { ErrorOut::new(error_out) },
+        || session::set_timeout(session, milliseconds),
     )
 }
 

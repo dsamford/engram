@@ -2106,3 +2106,28 @@ fn the_subject_limit_is_configurable_and_bounded() {
     assert_eq!(unset.digest(), default.digest(), "setting the default changes nothing recorded");
     assert_ne!(unset.digest(), set.digest(), "the limit is part of the recorded configuration");
 }
+
+/// `[audit] export_unsent_max_mb` bounds what of the chain may wait past its
+/// retention for an export (ledger L-2766). It is bounded itself, and a value
+/// outside that is refused naming the setting and its bounds. It is part of
+/// the recorded configuration once set, and a file that does not set it keeps
+/// its digest.
+#[test]
+fn the_bound_on_unsent_audit_records_is_configurable_and_bounded() {
+    let with = |set: &str| format!("{KEYS}\n[audit]\ndir = \"/var/lib/engram/audit\"\n{set}");
+    for bad in ["0", "1048577"] {
+        let refused = match SecurityConfig::parse(&with(&format!("export_unsent_max_mb = {bad}\n"))) {
+            Ok(_) => panic!("an export_unsent_max_mb of {bad} was taken"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            refused.contains(&format!("audit.export_unsent_max_mb = {bad}")) && refused.contains("between 1 and 1048576"),
+            "the refusal names the setting and its bounds: {refused}"
+        );
+    }
+    let unset = SecurityConfig::parse(&with("")).expect("parses");
+    assert_eq!(unset.audit.export_unsent_max_mb, None, "sized from memory unless set");
+    let set = SecurityConfig::parse(&with("export_unsent_max_mb = 512\n")).expect("parses");
+    assert_eq!(set.audit.export_unsent_max_mb, Some(512));
+    assert_ne!(unset.digest(), set.digest(), "the bound is part of the recorded configuration");
+}

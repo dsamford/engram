@@ -47,7 +47,9 @@ confidence-threshold = 0.93
 # ── Advisories ─────────────────────────────────────────────────────────────
 [advisories]
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no known hole. It comes by arrow-array and parquet alone. Look again with each of their releases." },
+]
 
 # ── Bans ───────────────────────────────────────────────────────────────────
 [bans]

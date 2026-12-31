@@ -205,7 +205,9 @@ impl Server {
     }
 
     /// Close one of this listener's connections, by the id
-    /// [`Server::connections`] lists it under. Its client is disconnected;
+    /// [`Server::connections`] lists it under. Its client is disconnected,
+    /// and nothing it sends after this returns is run. A statement it had
+    /// sent before is stopped, unless it finishes first:
     /// a write it was not told about was not acknowledged. `false` when
     /// this listener has no such connection.
     pub fn close_connection(&self, id: u64) -> bool {

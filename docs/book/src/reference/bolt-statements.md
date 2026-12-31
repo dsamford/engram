@@ -19,7 +19,7 @@ Extras are the last map of `RUN`, `BEGIN` and `ROUTE`. A null value counts as ab
 |---|---|---|
 | `mode` | all | `"r"` holds the transaction or statement to reading. A write in it is refused with `Neo.ClientError.Statement.AccessMode`: any change to data or schema, a procedure that writes or that is unknown, or an administrative statement other than a listing. `"w"` or none does not restrict |
 | `tx_timeout` | `RUN`, `BEGIN` | milliseconds. Bounds the transaction from its `BEGIN`, or one autocommit statement. It can shorten the server's statement timeout and never lengthen it. 0 sets no bound |
-| `db` | all | only `neo4j`, the session's own graph. Anything else is refused with `Neo.ClientError.Database.DatabaseNotFound` |
+| `db` | all | the [database](../using/databases.md) to run on, in any case. None, or `neo4j`, is the session's home. One that does not exist, is stopped or is not the session's to open is refused with `Neo.ClientError.Database.DatabaseNotFound`. In an open transaction it can only name the transaction's own |
 | `bookmarks` | `RUN`, `BEGIN` | with authentication on, each must be one this server issued in the session's realm. With it off, they are not checked. Those that `ROUTE` carries are never checked |
 | `imp_user` | all | refused with `Neo.ClientError.Security.Forbidden`, and recorded as a denial. Impersonation is not supported |
 | `engram.asOf` | `BEGIN` | a bookmark: a read-only transaction [at that point](./procedures-snapshots.md#a-point-in-time-transaction) |

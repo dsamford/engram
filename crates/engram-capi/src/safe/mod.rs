@@ -13,6 +13,7 @@
 
 pub(crate) mod consts;
 pub(crate) mod database;
+pub(crate) mod embed;
 pub(crate) mod errors;
 pub(crate) mod eve;
 pub(crate) mod guard;

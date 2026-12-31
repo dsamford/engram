@@ -1,0 +1,93 @@
+# A hop from a few nodes reads their relationships and nothing of the others (few_starts.rs).
+
+[[canary]]
+name = "d3-three-nodes-relationships-are-looked-for-among-all"
+gate = "D3"
+what = "the relationships of three nodes, a property of them read, are found by gathering every relationship of the graph with its ends and a column of them"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+    if from_a_few(graph, &plan, params)? {
+'''
+new = '''
+    if from_a_few(graph, &plan, params)? && plan.columns.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_few_nodes_reads_their_relationships_alone"
+fn = "a_few_nodes_relationships_are_read_and_nothing_is_built"
+expect = "every relationship was gathered for a few nodes"
+
+[[canary]]
+name = "d3-a-few-nodes-named-before-their-hop-are-not-a-few"
+gate = "D3"
+what = "three nodes found by one MATCH, whose relationships the next reads, are matched as any number is: after a thousand others were asked about, a table of every relationship is built for them"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        if let Some(plan) = its_node_in_the_hop(q).as_ref().and_then(recognise_hop) {
+'''
+new = '''
+        if let Some(plan) = its_node_in_the_hop(q).as_ref().and_then(recognise_hop).filter(|p| p.columns.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_few_nodes_reads_their_relationships_alone"
+fn = "a_few_nodes_relationships_are_read_and_nothing_is_built"
+expect = "asked after 1,100 others: a table of every relationship was built for a few nodes"
+
+[[canary]]
+name = "d3-a-table-of-all-is-built-to-price-an-order-nobody-takes"
+gate = "D3"
+what = "a count over a hop of no type is given an order no recogniser takes, and to price it a table of every relationship of the graph is built"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if pattern.paths.iter().flat_map(|p| &p.hops).any(|(rel, _)| rel.types.is_empty()) {
+'''
+new = '''
+    if pattern.paths.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_few_nodes_reads_their_relationships_alone"
+fn = "a_few_nodes_relationships_are_read_and_nothing_is_built"
+expect = "a table of every relationship was built for a few nodes"
+
+[[canary]]
+name = "d3-a-table-of-all-is-built-for-a-few-nodes"
+gate = "D3"
+what = "a hop from three nodes builds the table of every relationship of the graph, because a thousand other nodes were asked about before it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if reader && few_starts::theirs_alone() {
+'''
+new = '''
+        if reader && few_starts::theirs_alone() && tag == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_few_nodes_reads_their_relationships_alone"
+fn = "a_few_nodes_relationships_are_read_and_nothing_is_built"
+expect = "a table of every relationship was built for a few nodes"
+
+[[canary]]
+name = "d3-a-nodes-relationships-are-counted-to-the-last"
+gate = "D3"
+what = "to see whether a node has few relationships all of them are walked, millions of a hub's, and the scan comes after"
+file = "crates/engram-graph/src/few_starts.rs"
+old = '''
+                    rows <= most
+                });
+'''
+new = '''
+                    true
+                });
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_from_a_few_nodes_reads_their_relationships_alone"
+fn = "many_nodes_relationships_are_scanned_as_ever"
+expect = "counted to the last"

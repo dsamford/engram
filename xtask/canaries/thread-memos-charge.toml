@@ -1,0 +1,95 @@
+# What a statement keeps for its own speed is on its meter, is not kept where its share is wanted for its
+# rows, and never has it refused; what a graph keeps of a hop's known ends is bounded and the reclaim's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-thread-memos-a-memo-takes-the-whole-share"
+gate = "D3"
+what = "a memo may fill its statement's share to the end"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+            if m.held().saturating_add(more) > share - share / 4 {
+'''
+new = '''
+            if m.held().saturating_add(more) > share {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "memo_held::tests::a_memo_holds_no_more_than_leaves_a_quarter_of_the_share"
+expect = "a memo leaves a quarter of the share alone"
+
+[[canary]]
+name = "d3-thread-memos-a-statement-is-refused-for-its-memo"
+gate = "D3"
+what = "a sizing refuses a statement while a memo of its own holds the room it wants"
+file = "crates/engram-graph/src/stmt_memory.rs"
+old = '''
+        crate::memo_held::give_up_where(|| self.refused_by_its_share_at(self.held(), pool_held()));
+'''
+new = '''
+        crate::memo_held::give_up_where(|| self.refused_by_its_share_at(0, pool_held()));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "memo_held::tests::a_sizing_that_would_be_refused_takes_the_memos_room_first"
+expect = "a statement is not refused for what a memo of its own holds"
+
+[[canary]]
+name = "d3-thread-memos-a-give-up-forgets-what-was-too-large"
+gate = "D3"
+what = "memos given up for a statement's rows take with them what was found too large to keep, and it is built again"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                .filter(|slot| matches!(slot, MiddleSlot::Built { .. }))
+'''
+new = '''
+                .filter(|slot| !matches!(slot, MiddleSlot::Seen(..)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::run_memos::tests::what_is_given_up_is_what_is_charged_and_not_what_was_learned"
+expect = "a far half found too large is not built again"
+
+[[canary]]
+name = "d3-thread-memos-what-a-row-still-reads-is-on-no-count"
+gate = "D3"
+what = "a memo given up while a row reads it leaves the server's total with its statement's meter"
+file = "crates/engram-graph/src/memo_held.rs"
+old = '''
+        self._given_up = self.charge.pass_on();
+'''
+new = '''
+        drop(self.charge.pass_on());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::run_memos::tests::what_is_given_up_is_what_is_charged_and_not_what_was_learned"
+expect = "what a row still reads of a memo given up stands on the server's total"
+
+[[canary]]
+name = "d3-thread-memos-known-ends-without-a-bound"
+gate = "D3"
+what = "the sets of a hop's known ends are bounded by their number and not by what they hold"
+file = "crates/engram-graph/src/constant_ends.rs"
+old = '''
+        if stay.len() < ENDS_MAX && held.saturating_add(ends.bytes) <= bound {
+'''
+new = '''
+        if stay.len() < ENDS_MAX && held.saturating_add(ends.bytes) <= bound.max(u64::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "constant_ends::tests::the_kept_ends_hold_no_more_than_their_bound_and_none_that_no_longer_stands"
+expect = "the two before it made room"
+

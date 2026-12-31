@@ -2865,6 +2865,9 @@ impl Wal {
         // A failed flush can leave part of the buffered records in the file.
         // A failed EXTENSION below does not latch: the offset is put back at
         // the logical end whatever the fill did, and the records are whole.
+        // Under group commit nobody is told of it, and the next sync asks for
+        // the space again. A store whose commit pays its own sync latches the
+        // log itself, whatever failed, since it tells that commit so.
         let flushed = self.writer().and_then(|w| w.flush());
         self.latch(flushed)?;
         if self.alloc.saturating_sub(self.end) < self.step / 4 {
@@ -3432,24 +3435,42 @@ impl CommitLog {
 /// `--config engram.toml` wrote its bootstrap token and then reported the
 /// write as failed.
 pub fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        if let Some(dir) = path.parent() {
-            let dir = if dir.as_os_str().is_empty() {
-                std::path::Path::new(".")
-            } else {
-                dir
-            };
-            let d = std::fs::File::open(dir)?;
-            d.sync_all()?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir)?;
     }
     counted!("log.parent directory synced");
     Ok(())
+}
+
+/// `fsync` the directory `dir` itself: what was created, renamed or removed in
+/// it. [`sync_parent_dir`] of a path is this of the directory the path lies in,
+/// and says what it is worth on each platform. It is the one to call where
+/// several files were renamed in one directory, since `dir.join(".")` has the
+/// parent of `dir` for its parent.
+pub fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    SYNCED_DIRS.with(|s| {
+        if let Some(seen) = s.borrow_mut().as_mut() {
+            seen.push(dir.to_path_buf());
+        }
+    });
+    Ok(())
+}
+
+std::thread_local! {
+    /// The directories synced on this thread, while a test asks for them.
+    static SYNCED_DIRS: std::cell::RefCell<Option<Vec<std::path::PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What `f` answers, and the directories it had [`sync_dir`] sync on this
+/// thread, in order: for a test of what a writer makes durable.
+#[doc(hidden)]
+pub fn dirs_synced_by<R>(f: impl FnOnce() -> R) -> (R, Vec<std::path::PathBuf>) {
+    SYNCED_DIRS.with(|s| *s.borrow_mut() = Some(Vec::new()));
+    let answer = f();
+    (answer, SYNCED_DIRS.with(|s| s.borrow_mut().take()).unwrap_or_default())
 }
 
 #[cfg(test)]

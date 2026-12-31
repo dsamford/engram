@@ -100,7 +100,7 @@ old = '''
             let now = (sec.clock)();
 '''
 new = '''
-            let realm = self.graph.realm();
+            let realm = self.at.graph().realm();
             let now = (sec.clock)();
 '''
 

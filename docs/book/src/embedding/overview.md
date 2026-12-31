@@ -61,8 +61,16 @@ are missing. So these hold in both:
 | cost per statement | a hand-off to an engine thread | a network round trip as well |
 | who shares the data | your process, and drivers if you serve it | anyone with access |
 | process lifetime | yours | its own |
-| the memory ceiling | none. The row budget bounds a statement | `--memory-max-mb` |
+| the memory ceiling | none. The row budget counts a statement's rows, not its memory | `--memory-max-mb` |
 | a failed disk | the database is [poisoned](#a-failed-disk-poisons-the-database), and your program goes on | the process stops with status 3 |
+
+### What a statement may take
+
+An embedded database bounds its caches and what one graph algorithm may need. It doesn't bound what one statement
+holds: a query that gathers everything takes the memory of your program. On a server a statement has a share.
+
+To bound the time instead, give a statement [a limit, or stop it](./rust-api.md#limit-or-stop-a-statement) from another
+thread.
 
 ### What the hand-off costs
 
@@ -133,7 +141,7 @@ nothing warns you. Give each its own figures:
 | setting | controls |
 |---|---|
 | `budget_memory_mb` | the memory from which the row budget, the adjacency tables and the statement caches are sized |
-| `prop_column_budget_mb` | the property column cache, 512 MiB unless set |
+| `prop_column_budget_mb` | the property column cache. Unless set, a sixteenth of the memory, at most 1 GiB |
 | `row_budget` | the row budget alone |
 
 The adjacency tables never go below a floor of 64 M entries, 1.5 GiB at 24 bytes each
@@ -144,15 +152,17 @@ floor.
 
 | missing | what happens instead |
 |---|---|
-| a call to cancel a statement | it runs to its end, its row budget or its timeout (30 minutes by default). A close cancels it after a grace period |
 | streaming results | a result is complete before you get its first row. The row budget bounds it |
 | prepared statements | a parse is cached by its text, for each graph |
 | opening a session as someone without their credential | log in with a password or a bearer token |
-| a memory ceiling | set `budget_memory_mb` when your process may use less memory than the platform reports, as inside some Windows jobs |
+| a memory ceiling for one statement or the process | see [what a statement may take](#what-a-statement-may-take). Set `budget_memory_mb` when your process may use less memory than the platform reports, as inside some Windows jobs |
 | a release on crates.io | use a path or git dependency |
 
-The plain offline export and import refuse a directory that is encrypted at rest. Use the
+The plain offline export, import and restore refuse a directory or backup that is encrypted at rest. Use the
 [keyed forms](./rust-api.md#offline-tools).
+
+The library makes no [type check](../using/cypher-support-gaps.md#the-type-check-before-a-statement-runs) before a statement
+runs.
 
 ## In the source
 

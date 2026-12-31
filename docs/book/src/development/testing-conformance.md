@@ -11,7 +11,7 @@ cargo test --release -p engram-tck --test baseline -- --nocapture
 ```
 
 It prints passes, failures and skips for each category, then the reasons.
-**3,769 of 3,773 evaluated scenarios pass**, 99.9%.
+**3,772 of 3,776 evaluated scenarios pass**, 99.9%.
 
 The scenarios are vendored under `crates/engram-tck/features`, unchanged, with
 their own licence. Each runs on a thread of its own, with a five-second limit,

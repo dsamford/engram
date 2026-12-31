@@ -19,6 +19,7 @@ use engram_cypher::stmt::{ConstraintKind, SchemaCmd};
 use engram_cypher::{Value, json};
 use engram_observe::{counted, crash_point, sometimes};
 use engram_store::StoredValue;
+use engram_store::fulltext::analyzers::Analyzer;
 
 use crate::{Graph, GraphError};
 
@@ -182,7 +183,8 @@ pub enum IndexDef {
     },
     /// A fulltext index over labels × properties.
     Fulltext {
-        /// The labels (OR).
+        /// The labels (OR), or the relationship TYPES when
+        /// `on_relationships`.
         labels: Vec<String>,
         /// The properties.
         props: Vec<String>,
@@ -195,6 +197,18 @@ pub enum IndexDef {
         /// every index created before this field existed keeps the scoring it
         /// has always had — the same vintage rule `on_rel` uses.
         scoring: Scoring,
+        /// How its texts are taken apart into words, for as long as it stands.
+        /// One other than the default is stored as a kind of its own,
+        /// `fulltext_by` or `rel_fulltext_by`, which a build that knows none
+        /// passes over: the kind `fulltext` with a further key it would answer
+        /// by the default, and so with other documents.
+        analyzer: Analyzer,
+        /// Whether its documents are RELATIONSHIPS
+        /// (`db.index.fulltext.queryRelationships`). Stored as a kind of its
+        /// own, `rel_fulltext`, which a build that knows none passes over: the
+        /// kind `fulltext` with a further key it would read as an index over
+        /// nodes. Scored by [`Scoring::Bm25`] and by nothing else.
+        on_relationships: bool,
     },
     /// A range index (accepted and stored; the scan planner consumes the
     /// node-scoped ones).
@@ -218,6 +232,15 @@ pub enum IndexDef {
         /// The property, which must hold strings. Rows carrying a non-string
         /// value under it disable the index rather than shrinking its answer;
         /// see `engram_store::trigram`.
+        prop: String,
+    },
+    /// A point index over one label + property: the nodes by where their points
+    /// are (`point_index`), for a distance, a box and an equality.
+    Point {
+        /// The label.
+        label: String,
+        /// The property. A node that has another value than a point under it, of
+        /// whatever label, keeps the index from being asked.
         prop: String,
     },
     /// A sparse index (D8) over one label + a SPARSE property: an inverted
@@ -302,6 +325,32 @@ pub(crate) struct HintCatalogue {
     /// Every declared text (trigram) index, a node's, as `(label,
     /// property)`.
     text: std::collections::BTreeSet<(String, String)>,
+    /// Every declared point index, as `(label, property)`.
+    point: std::collections::BTreeSet<(String, String)>,
+}
+
+impl HintCatalogue {
+    /// The label and the property of each declared point index.
+    pub(crate) fn points(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.point.iter().map(|(label, prop)| (label.as_str(), prop.as_str()))
+    }
+
+    /// Whether a point index over `label`'s `prop` is declared.
+    pub(crate) fn is_point(&self, label: &str, prop: &str) -> bool {
+        self.points().any(|(of, at)| of == label && at == prop)
+    }
+
+    /// The type and the first property of each declared range index over
+    /// relationships.
+    pub(crate) fn over_relationships(&self) -> impl Iterator<Item = (&str, &str)> {
+        let from = (true, String::new(), Vec::new());
+        self.range.range(from..).filter_map(|(_, ty, props)| Some((ty.as_str(), props.first()?.as_str())))
+    }
+
+    /// Whether a range index over the relationships of type `ty` has `prop` first.
+    pub(crate) fn is_over_relationships(&self, ty: &str, prop: &str) -> bool {
+        self.over_relationships().any(|(of, first)| of == ty && first == prop)
+    }
 }
 
 /// A catalogue of declared indexes a graph keeps, read from its `idx:` rows,
@@ -461,6 +510,8 @@ pub struct ConstraintDef {
     pub props: Vec<String>,
     /// What is required.
     pub kind: ConstraintKind,
+    /// The type a [`ConstraintKind::Typed`] requires, and no other kind.
+    pub of_type: Option<engram_cypher::types::constraint::PropertyType>,
     /// Whether this constrains RELATIONSHIPS (of type `label`) rather than
     /// nodes. Enforced against the matching population — the node path never
     /// sees a rel constraint and vice versa, so neither silently no-ops.
@@ -485,7 +536,8 @@ pub(crate) struct LoadedConstraint {
 }
 
 /// Neo4j's code for a `CREATE CONSTRAINT` or `CREATE INDEX` refused because
-/// its rule, an equivalent one or its name already stands (ledger L-2376).
+/// its rule, an equivalent one or its name already stands (ledger L-2376), and
+/// for a drop of none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaRefusalCode {
     /// The same rule under the same name, without `IF NOT EXISTS`.
@@ -501,6 +553,24 @@ pub enum SchemaRefusalCode {
     ConstraintWithNameAlreadyExists,
     /// The name is an index's.
     IndexWithNameAlreadyExists,
+    /// A `DROP INDEX` of a name no index has, or none the session is shown.
+    IndexDropFailed,
+    /// A `DROP CONSTRAINT` of a name no constraint has, or none the session is
+    /// shown.
+    ConstraintDropFailed,
+    /// A wait for an index of a name none has, or none the session is shown.
+    IndexNotFound,
+    /// A wait for an index whose time was up before the index was built.
+    ProcedureTimedOut,
+}
+
+/// The refusal of a drop of `name`, which names no constraint, or no index, the
+/// session is shown: the same for one that is hidden and one there is none of.
+fn nothing_to_drop(constraint: bool, name: &str) -> GraphError {
+    GraphError::SchemaRefused(SchemaRefusal {
+        code: if constraint { SchemaRefusalCode::ConstraintDropFailed } else { SchemaRefusalCode::IndexDropFailed },
+        message: format!("`{name}` does not exist"),
+    })
 }
 
 impl SchemaRefusalCode {
@@ -516,6 +586,11 @@ impl SchemaRefusalCode {
                 "Neo.ClientError.Schema.ConstraintWithNameAlreadyExists"
             }
             SchemaRefusalCode::IndexWithNameAlreadyExists => "Neo.ClientError.Schema.IndexWithNameAlreadyExists",
+            // Neo4j's, a database error: no driver runs one again.
+            SchemaRefusalCode::IndexDropFailed => "Neo.DatabaseError.Schema.IndexDropFailed",
+            SchemaRefusalCode::ConstraintDropFailed => "Neo.DatabaseError.Schema.ConstraintDropFailed",
+            SchemaRefusalCode::IndexNotFound => "Neo.ClientError.Schema.IndexNotFound",
+            SchemaRefusalCode::ProcedureTimedOut => "Neo.ClientError.Procedure.ProcedureTimedOut",
         }
     }
 }
@@ -588,7 +663,8 @@ fn own_index_of(c: &ConstraintDef) -> IndexDef {
 fn same_index(a: &IndexDef, b: &IndexDef) -> bool {
     match (a, b) {
         (IndexDef::Range { .. }, IndexDef::Range { .. })
-        | (IndexDef::Trigram { .. }, IndexDef::Trigram { .. }) => a == b,
+        | (IndexDef::Trigram { .. }, IndexDef::Trigram { .. })
+        | (IndexDef::Point { .. }, IndexDef::Point { .. }) => a == b,
         _ => false,
     }
 }
@@ -608,13 +684,15 @@ fn schema_text(label: &str, props: &[String], on_relationships: bool) -> String 
 fn index_schema_text(def: &IndexDef) -> String {
     match def {
         IndexDef::Range { label, props, on_relationships } => schema_text(label, props, *on_relationships),
-        IndexDef::Trigram { label, prop } | IndexDef::Sparse { label, prop, .. } => {
+        IndexDef::Trigram { label, prop } | IndexDef::Point { label, prop } | IndexDef::Sparse { label, prop, .. } => {
             schema_text(label, std::slice::from_ref(prop), false)
         }
         IndexDef::Vector { labels, prop, config } => {
             schema_text(&labels.join("|"), std::slice::from_ref(prop), config.on_relationships)
         }
-        IndexDef::Fulltext { labels, props, .. } => schema_text(&labels.join("|"), props, false),
+        IndexDef::Fulltext { labels, props, on_relationships, .. } => {
+            schema_text(&labels.join("|"), props, *on_relationships)
+        }
     }
 }
 
@@ -627,6 +705,8 @@ fn constraint_type_name(kind: ConstraintKind, on_relationships: bool) -> &'stati
         (ConstraintKind::NotNull, true) => "RELATIONSHIP_PROPERTY_EXISTENCE",
         (ConstraintKind::NodeKey, false) => "NODE_KEY",
         (ConstraintKind::NodeKey, true) => "RELATIONSHIP_KEY",
+        (ConstraintKind::Typed, false) => "NODE_PROPERTY_TYPE",
+        (ConstraintKind::Typed, true) => "RELATIONSHIP_PROPERTY_TYPE",
     }
 }
 
@@ -636,7 +716,8 @@ fn index_type_name(def: &IndexDef) -> &'static str {
         IndexDef::Vector { .. } => "VECTOR",
         IndexDef::Fulltext { .. } => "FULLTEXT",
         IndexDef::Range { .. } => "RANGE",
-        IndexDef::Trigram { .. } => "TRIGRAM",
+        IndexDef::Trigram { .. } => "TEXT",
+        IndexDef::Point { .. } => "POINT",
         IndexDef::Sparse { .. } => "SPARSE",
     }
 }
@@ -647,9 +728,10 @@ fn index_type_name(def: &IndexDef) -> &'static str {
 /// lists it.
 fn constraint_text(name: &str, c: &ConstraintDef) -> String {
     format!(
-        "Constraint( name='{name}', type='{}', schema={} )",
+        "Constraint( name='{name}', type='{}', schema={}{} )",
         constraint_type_name(c.kind, c.on_relationships).replace('_', " "),
-        schema_text(&c.label, &c.props, c.on_relationships)
+        schema_text(&c.label, &c.props, c.on_relationships),
+        crate::property_types::in_message(c)
     )
 }
 
@@ -752,9 +834,11 @@ impl RuleCatalogue {
         match rule {
             NewRule::Constraint(def) => {
                 // The name is a constraint's: nothing under IF NOT EXISTS,
-                // whatever that constraint is (E7, X4).
+                // whatever that constraint is (E7, X4), where the statement
+                // wrote the name; under one made up for it, only where that
+                // constraint is this one.
                 if let Some(c) = constraint {
-                    if if_not_exists {
+                    if if_not_exists && (c == def || !crate::rule_names::is_made_up(name, rule)) {
                         return Some(Decision::NoOp);
                     }
                     if c == def {
@@ -786,9 +870,12 @@ impl RuleCatalogue {
                 None
             }
             NewRule::Index(def) => {
-                // The name is a constraint's, the one namespace (X2).
-                if constraint.is_some() {
-                    if if_not_exists {
+                // The name is a constraint's, the one namespace (X2). A made-up
+                // one is nothing only where the constraint's own index is this
+                // one.
+                if let Some(c) = constraint {
+                    let its_own = owns_an_index(c) && own_index_of(c) == *def;
+                    if if_not_exists && (its_own || !crate::rule_names::is_made_up(name, rule)) {
                         return Some(Decision::NoOp);
                     }
                     return Some(refusal(
@@ -796,9 +883,9 @@ impl RuleCatalogue {
                         format!("There already exists a constraint called '{name}'."),
                     ));
                 }
-                // The name is an index's (E8, X3).
+                // The name is an index's (E8, X3); a made-up one, as above.
                 let (d, _) = index?;
-                if if_not_exists {
+                if if_not_exists && (same_index(d, def) || !crate::rule_names::is_made_up(name, rule)) {
                     return Some(Decision::NoOp);
                 }
                 if same_index(d, def) {
@@ -831,6 +918,16 @@ impl RuleCatalogue {
                     return refusal(
                         SchemaRefusalCode::ConstraintAlreadyExists,
                         format!("Constraint already exists: {}", constraint_text(other, c)),
+                    );
+                }
+                // Another type asked of the same property: no value would meet
+                // both. Refused, IF NOT EXISTS too, as a conflicting rule is
+                // (E5).
+                let other_type = self.constraints.iter().find(|(_, c)| crate::property_types::conflict(c, def));
+                if let Some((other, c)) = other_type {
+                    return refusal(
+                        SchemaRefusalCode::ConstraintAlreadyExists,
+                        format!("Conflicting constraint already exists: {}", constraint_text(other, c)),
                     );
                 }
                 if owns_an_index(def) {
@@ -1095,9 +1192,9 @@ enum WaitEnd {
 /// [`Graph::apply_schema`] names it.
 fn constraint_name_of(cmd: &SchemaCmd) -> Option<String> {
     match cmd {
-        SchemaCmd::CreateConstraint { name, label, props, .. } => {
-            Some(name.clone().unwrap_or_else(|| format!("constraint_{label}_{}", props.join("_"))))
-        }
+        SchemaCmd::CreateConstraint { name, label, props, kind, on_relationships, .. } => Some(
+            name.clone().unwrap_or_else(|| crate::rule_names::of_constraint(*kind, *on_relationships, label, props)),
+        ),
         SchemaCmd::DropConstraint { name, .. } => Some(name.clone()),
         _ => None,
     }
@@ -1109,7 +1206,7 @@ fn index_props(def: &IndexDef) -> Vec<String> {
     match def {
         IndexDef::Vector { prop, config, .. } => std::iter::once(prop.clone()).chain(config.filter_props.iter().cloned()).collect(),
         IndexDef::Sparse { prop, config, .. } => std::iter::once(prop.clone()).chain(config.filter_props.iter().cloned()).collect(),
-        IndexDef::Trigram { prop, .. } => vec![prop.clone()],
+        IndexDef::Trigram { prop, .. } | IndexDef::Point { prop, .. } => vec![prop.clone()],
         IndexDef::Fulltext { props, .. } | IndexDef::Range { props, .. } => props.clone(),
     }
 }
@@ -1489,9 +1586,8 @@ fn constraint_row_value(def: &ConstraintDef, markers: bool, building: bool) -> V
     m.insert(
         "props".into(),
         Value::List(
-            def.props
-                .iter()
-                .cloned()
+            crate::property_types::stored_props(def)
+                .into_iter()
                 .map(Value::Str)
                 .collect::<Vec<_>>()
                 .into(),
@@ -1501,7 +1597,8 @@ fn constraint_row_value(def: &ConstraintDef, markers: bool, building: bool) -> V
         "kind".into(),
         Value::Str(match def.kind {
             ConstraintKind::Unique => "unique".into(),
-            ConstraintKind::NotNull => "notnull".into(),
+            // A type rule's is told by its second property (`property_types`).
+            ConstraintKind::NotNull | ConstraintKind::Typed => "notnull".into(),
             ConstraintKind::NodeKey => "nodekey".into(),
         }),
     );
@@ -1520,38 +1617,32 @@ fn constraint_row_value(def: &ConstraintDef, markers: bool, building: bool) -> V
 /// entity's id, which a session that may not see the entity could not
 /// otherwise learn, and an id it learns is an id it can name. That the value
 /// exists is still said — it is why the write is refused — as Neo4j says it.
-/// The constraint's label and properties are named unless the running
-/// statement may not read one of the properties ([`names_constraint`]).
+/// A session that is not shown the constraint is told [`REFUSED`] alone.
 fn already_exists(def: &ConstraintDef) -> GraphError {
     sometimes!("graph.constraint refused", true);
-    GraphError::ConstraintViolation(if names_constraint(def) {
+    GraphError::ConstraintViolation(if crate::access::sees_constraint(def) {
         format!("`{}`.(`{}`): a value already exists", def.label, def.props.join("`, `"))
     } else {
-        "a value already exists under a uniqueness constraint".into()
+        REFUSED.into()
     })
 }
 
 /// A write refused for lacking a property a `NOT NULL` or `NODE KEY`
-/// constraint requires. The constraint's label and properties are named
-/// unless the running statement may not read one of the properties
-/// ([`names_constraint`]).
-fn required_missing(def: &ConstraintDef) -> GraphError {
+/// constraint requires. A session that is not shown the constraint is told
+/// [`REFUSED`] alone.
+pub(crate) fn required_missing(def: &ConstraintDef) -> GraphError {
     sometimes!("graph.constraint refused", true);
-    GraphError::ConstraintViolation(if names_constraint(def) {
+    GraphError::ConstraintViolation(if crate::access::sees_constraint(def) {
         format!("`{}`.`{}` is required", def.label, def.props.join("`, `"))
     } else {
-        "a required property is missing under a constraint".into()
+        REFUSED.into()
     })
 }
 
-/// Whether a refusal the constraint `def` makes may name its label and
-/// properties: not when the running statement may not read one of them.
-/// `SHOW CONSTRAINTS` leaves such a constraint out for that statement's
-/// session (remediation plan M8), and a refusal naming it would tell the
-/// session what the listing does not.
-fn names_constraint(def: &ConstraintDef) -> bool {
-    crate::access::current().is_none_or(|s| !def.props.iter().any(|p| s.denied_props.contains(p)))
-}
+/// What a refused write says of a constraint `SHOW CONSTRAINTS` leaves out for
+/// the statement's session ([`crate::access::sees_constraint`]): no label, no
+/// property, and one sentence for every kind of constraint.
+pub(crate) const REFUSED: &str = "a constraint refused the write";
 
 /// Whether the planner hint `h` names an index `catalogue` or `constraints`,
 /// one graph's, holds, and `access`, the session's scope on that graph, may
@@ -1585,11 +1676,12 @@ fn hint_held(
         [prop] if !on_rel => catalogue.text.contains(&(h.label.clone(), prop.clone())),
         _ => false,
     };
+    let point = || matches!(h.props.as_slice(), [prop] if !on_rel && catalogue.is_point(&h.label, prop));
     seen && match h.kind {
-        IndexHintKind::Any => range() || text(),
+        IndexHintKind::Any => range() || text() || point(),
         IndexHintKind::Range => range(),
         IndexHintKind::Text => text(),
-        IndexHintKind::Point => false,
+        IndexHintKind::Point => point(),
     }
 }
 
@@ -1678,8 +1770,20 @@ fn def_to_value(def: &IndexDef) -> Value {
             labels,
             props,
             scoring,
+            analyzer,
+            on_relationships,
         } => {
-            m.insert("kind".into(), Value::Str("fulltext".into()));
+            let by_default = *analyzer == Analyzer::default();
+            let kind = match (*on_relationships, by_default) {
+                (false, true) => "fulltext",
+                (false, false) => "fulltext_by",
+                (true, true) => "rel_fulltext",
+                (true, false) => "rel_fulltext_by",
+            };
+            m.insert("kind".into(), Value::Str(kind.into()));
+            if !by_default {
+                m.insert("analyzer".into(), Value::Str(analyzer.name().into()));
+            }
             // WRITTEN ONLY WHEN BM25, so a row this build writes for a
             // Tf index is byte-identical to one an older build wrote.
             if *scoring == Scoring::Bm25 {
@@ -1732,6 +1836,11 @@ fn def_to_value(def: &IndexDef) -> Value {
         }
         IndexDef::Trigram { label, prop } => {
             m.insert("kind".into(), Value::Str("trigram".into()));
+            m.insert("label".into(), Value::Str(label.clone()));
+            m.insert("prop".into(), Value::Str(prop.clone()));
+        }
+        IndexDef::Point { label, prop } => {
+            m.insert("kind".into(), Value::Str("point".into()));
             m.insert("label".into(), Value::Str(label.clone()));
             m.insert("prop".into(), Value::Str(prop.clone()));
         }
@@ -1789,6 +1898,11 @@ fn value_to_def(v: &Value) -> Option<IndexDef> {
         }
         _ => None,
     };
+    // An analyzer this build does not know, from a newer one: the row is
+    // skipped, as for an unknown scoring. Another would find other documents.
+    let analyzer = |kind: &str| {
+        if kind.ends_with("_by") { Analyzer::named(&s("analyzer")?) } else { Some(Analyzer::default()) }
+    };
     match s("kind")?.as_str() {
         kind @ ("vector" | "rel_vector") => {
             let count = |k: &str| match m.get(k) {
@@ -1841,7 +1955,18 @@ fn value_to_def(v: &Value) -> Option<IndexDef> {
                 },
             })
         }
-        "fulltext" => Some(IndexDef::Fulltext {
+        // An index over relationships is scored by BM25 alone. A row that
+        // names another scoring is a newer build's, and is skipped.
+        kind @ ("rel_fulltext" | "rel_fulltext_by") => Some(IndexDef::Fulltext {
+            labels: list("labels")?,
+            props: list("props")?,
+            analyzer: analyzer(kind)?,
+            scoring: s("scoring").filter(|s| s == "bm25").map(|_| Scoring::Bm25)?,
+            on_relationships: true,
+        }),
+        kind @ ("fulltext" | "fulltext_by") => Some(IndexDef::Fulltext {
+            on_relationships: false,
+            analyzer: analyzer(kind)?,
             labels: list("labels")?,
             props: list("props")?,
             // ABSENT MEANS `Tf`. An index written before this field existed
@@ -1862,6 +1987,10 @@ fn value_to_def(v: &Value) -> Option<IndexDef> {
             on_relationships: matches!(m.get("on_rel"), Some(Value::Bool(true))),
         }),
         "trigram" => Some(IndexDef::Trigram {
+            label: s("label")?,
+            prop: s("prop")?,
+        }),
+        "point" => Some(IndexDef::Point {
             label: s("label")?,
             prop: s("prop")?,
         }),
@@ -2072,8 +2201,8 @@ pub(crate) fn vector_config(
     Ok(config)
 }
 
-/// The analyzer every fulltext index in this engine applies, as `SHOW
-/// INDEXES` names it: split on anything that is not alphanumeric, lowercase,
+/// The analyzer of a fulltext index that names none, as `SHOW INDEXES`
+/// names it: split on anything that is not alphanumeric, lowercase,
 /// nothing else (`engram_store::text`). It is close to Lucene's
 /// `standard-no-stop-words`, Neo4j's default, and not identical to it: an
 /// apostrophe or a dotted acronym splits here and stays whole there.
@@ -2082,20 +2211,18 @@ pub const FULLTEXT_ANALYZER: &str = "engram-alnum-lowercase";
 /// A fulltext index's `OPTIONS`: `{indexProvider: 'fulltext-1.0', indexConfig:
 /// {`fulltext.analyzer`: …, `fulltext.eventually_consistent`: …}}`.
 ///
-/// There is one analyzer, so an analyzer is accepted only when it asks for
-/// what this engine does: its own name, or Neo4j's default
-/// `standard-no-stop-words`, the nearest Lucene analyzer, which a statement
-/// written for Neo4j names by habit. Any other (`english`, `whitespace`, …)
-/// would stem, drop stop words or keep punctuation, and silently getting this
-/// one instead would change which documents match — so it is refused.
+/// Answers with the analyzer they name, one of
+/// [`engram_store::fulltext::analyzers::NAMES`], or the default. A name that is
+/// none of them is refused: another analyzer finds other documents.
 /// `eventually_consistent` is accepted either way: an index here is caught up
 /// before every query answers, which is the stronger of the two promises.
 pub(crate) fn check_fulltext_options(
     options: Option<&engram_cypher::ast::Expr>,
-) -> Result<(), GraphError> {
+) -> Result<Analyzer, GraphError> {
     let refuse = |why: String| GraphError::SchemaConflict(format!("fulltext index OPTIONS: {why}"));
+    let mut analyzer = Analyzer::default();
     let Some(options) = options else {
-        return Ok(());
+        return Ok(analyzer);
     };
     let Value::Map(top) = option_literal(options)? else {
         return Err(refuse("must be a map".into()));
@@ -2116,13 +2243,17 @@ pub(crate) fn check_fulltext_options(
                 };
                 for (k, v) in cfg {
                     match (k.as_str(), v) {
-                        ("fulltext.analyzer", Value::Str(a))
-                            if a == "standard-no-stop-words" || a == FULLTEXT_ANALYZER => {}
+                        ("fulltext.analyzer", Value::Str(name)) => {
+                            analyzer = Analyzer::named(name).ok_or_else(|| {
+                                refuse(format!(
+                                    "`fulltext.analyzer` '{name}' is not available (the analyzers there are: {})",
+                                    crate::fulltext_analyzers::names()
+                                ))
+                            })?;
+                        }
                         ("fulltext.analyzer", other) => {
                             return Err(refuse(format!(
-                                "`fulltext.analyzer` {other:?} is not available: every fulltext \
-                                 index here uses `{FULLTEXT_ANALYZER}` (split on non-alphanumerics, \
-                                 lowercase), which 'standard-no-stop-words' also names"
+                                "`fulltext.analyzer` must be the name of an analyzer, got {other:?}"
                             )));
                         }
                         ("fulltext.eventually_consistent", Value::Bool(_)) => {}
@@ -2142,26 +2273,30 @@ pub(crate) fn check_fulltext_options(
             }
         }
     }
-    Ok(())
+    Ok(analyzer)
 }
 
-/// `skip` and `limit` for a fulltext query — Neo4j's `options` argument.
+/// `skip`, `limit` and `analyzer` for a fulltext query — Neo4j's `options`
+/// argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FulltextWindow {
     /// Hits dropped from the top of the ranking.
     pub skip: usize,
     /// Hits kept after the skip; `None` keeps every one.
     pub limit: Option<usize>,
+    /// The analyzer the question's own text is read by; `None` is the
+    /// index's.
+    pub analyzer: Option<Analyzer>,
 }
 
 impl FulltextWindow {
     /// How many of the best hits the window reaches, when it is bounded.
-    fn reach(self) -> Option<usize> {
+    pub(crate) fn reach(self) -> Option<usize> {
         self.limit.map(|l| self.skip.saturating_add(l))
     }
 
     /// Apply the window to a ranking that is already best first.
-    fn apply<T>(self, mut ranked: Vec<T>) -> Vec<T> {
+    pub(crate) fn apply<T>(self, mut ranked: Vec<T>) -> Vec<T> {
         if self.skip >= ranked.len() {
             return Vec::new();
         }
@@ -2191,6 +2326,43 @@ fn filter_props(kind: &str, prop: &str, with: &[String]) -> Result<Vec<String>, 
         }
     }
     Ok(with.to_vec())
+}
+
+/// A point index's `OPTIONS`, as Neo4j gives them: `{indexProvider:
+/// 'point-1.0', indexConfig: {`spatial.wgs-84.min`: [-180, -90], ..}}`, the
+/// bounds of the space its index is laid over. Engram's has none to lay, so
+/// they are read, held to what they may be, and set aside.
+fn point_options(options: Option<&engram_cypher::ast::Expr>) -> Result<(), GraphError> {
+    let refuse = |why: String| GraphError::SchemaConflict(format!("point index OPTIONS: {why}"));
+    let Some(options) = options else {
+        return Ok(());
+    };
+    let Value::Map(top) = option_literal(options)? else {
+        return Err(refuse("must be a map".into()));
+    };
+    for (key, value) in &top {
+        match (key.as_str(), value) {
+            ("indexProvider", Value::Str(p)) if p == "point-1.0" => {}
+            ("indexProvider", _) => return Err(refuse("indexProvider must be 'point-1.0'".into())),
+            ("indexConfig", Value::Map(config)) => {
+                for (k, v) in config {
+                    let bound = k.strip_prefix("spatial.").and_then(|k| k.strip_suffix(".min").or_else(|| k.strip_suffix(".max")));
+                    let of = match bound {
+                        Some("cartesian" | "wgs-84") => 2,
+                        Some("cartesian-3d" | "wgs-84-3d") => 3,
+                        _ => return Err(refuse(format!("`{k}` is not a point index setting (`spatial.cartesian.min` and its kind)"))),
+                    };
+                    let is_number = |v: &Value| matches!(v, Value::Int(_)) || matches!(v, Value::Float(f) if f.is_finite());
+                    if !matches!(v, Value::List(at) if at.len() == of && at.iter().all(is_number)) {
+                        return Err(refuse(format!("`{k}` must be a list of {of} numbers")));
+                    }
+                }
+            }
+            ("indexConfig", _) => return Err(refuse("indexConfig must be a map".into())),
+            (other, _) => return Err(refuse(format!("`{other}` is not an option (indexProvider, indexConfig)"))),
+        }
+    }
+    Ok(())
 }
 
 /// A sparse index's `OPTIONS`: `{indexProvider: 'engram-sparse-1.0',
@@ -2354,7 +2526,7 @@ pub(crate) fn filter_columns(
 fn index_options(def: &IndexDef) -> Value {
     let (provider, config) = match def {
         IndexDef::Vector { config, .. } => return vector_options(config),
-        IndexDef::Fulltext { scoring, .. } => {
+        IndexDef::Fulltext { scoring, analyzer, .. } => {
             let mut cfg = BTreeMap::new();
             cfg.insert(
                 "engram.scoring".to_string(),
@@ -2368,7 +2540,7 @@ fn index_options(def: &IndexDef) -> Value {
             );
             cfg.insert(
                 "fulltext.analyzer".to_string(),
-                Value::Str(FULLTEXT_ANALYZER.into()),
+                Value::Str(if *analyzer == Analyzer::default() { FULLTEXT_ANALYZER } else { analyzer.name() }.into()),
             );
             cfg.insert(
                 "fulltext.eventually_consistent".to_string(),
@@ -2378,6 +2550,9 @@ fn index_options(def: &IndexDef) -> Value {
         }
         IndexDef::Range { .. } => ("range-1.0", BTreeMap::new()),
         IndexDef::Trigram { .. } => ("engram-trigram-1.0", BTreeMap::new()),
+        // The bounds a statement may give one are read and set aside
+        // ([`point_options`]): nothing is shown for them.
+        IndexDef::Point { .. } => ("point-1.0", BTreeMap::new()),
         IndexDef::Sparse { config, .. } => {
             let mut cfg = BTreeMap::new();
             cfg.insert(
@@ -2721,9 +2896,9 @@ impl Graph {
     /// M23). Refused, never answered unkeyed, when the key is not to be had:
     /// an unkeyed marker is a dictionary test on disk, and a lookup under the
     /// wrong digest misses the duplicate it is there to find.
-    pub(crate) fn marker_hasher(&self) -> Result<Option<&engram_store::at_rest::NameHasher>, GraphError> {
+    pub(crate) fn marker_hasher(&self) -> Result<Option<engram_store::at_rest::NameHasher>, GraphError> {
         if let Some(h) = self.marker_keys.get() {
-            return Ok(h.as_ref());
+            return Ok(h);
         }
         let h = match self.store.at_rest() {
             None => None,
@@ -2732,7 +2907,7 @@ impl Graph {
                     .map_err(crate::name_key_refused)?,
             ),
         };
-        Ok(self.marker_keys.get_or_init(|| h).as_ref())
+        Ok(self.marker_keys.keep(h, self.mark()))
     }
 
     /// A constraint's 8-byte identity: keyed wherever the store seals.
@@ -2853,6 +3028,9 @@ impl Graph {
         // Held to the statement's scope before anything — the fence, the
         // name's existence, the population — is looked at.
         crate::access::hold_schema(cmd)?;
+        if let SchemaCmd::CreateConstraint { kind, props, of_type, .. } = cmd {
+            crate::property_types::whole(*kind, props, of_type.as_ref())?;
+        }
         // A declaration holds the fence from its look for an encrypted
         // property to its write (`Graph::with_schema_fenced`). A `DROP INDEX`
         // holds it from its read of the definition to its delete, so no
@@ -2863,6 +3041,7 @@ impl Graph {
             SchemaCmd::CreateVectorIndex { .. }
                 | SchemaCmd::CreateSparseIndex { .. }
                 | SchemaCmd::CreateTrigramIndex { .. }
+                | SchemaCmd::CreatePointIndex { .. }
                 | SchemaCmd::CreateFulltextIndex { .. }
                 | SchemaCmd::CreateRangeIndex { .. }
                 | SchemaCmd::CreateConstraint { .. }
@@ -2887,7 +3066,7 @@ impl Graph {
                 crate::columns::check_schema(self, std::slice::from_ref(prop))?;
                 crate::columns::check_schema(self, with)?
             }
-            SchemaCmd::CreateTrigramIndex { prop, .. } => {
+            SchemaCmd::CreateTrigramIndex { prop, .. } | SchemaCmd::CreatePointIndex { prop, .. } => {
                 crate::columns::check_schema(self, std::slice::from_ref(prop))?
             }
             SchemaCmd::CreateFulltextIndex { props, .. }
@@ -2913,8 +3092,8 @@ impl Graph {
                 let mut config = vector_config(options.as_ref())?;
                 config.filter_props = filter_props("vector", prop, with)?;
                 config.on_relationships = *on_relationships;
-                // A relationship index answers `queryRelationships`, which
-                // takes no filter; there is no relationship form of SEARCH.
+                // A relationship index answers `queryRelationships` and a
+                // SEARCH over relationships, neither of which takes a filter.
                 if *on_relationships && !config.filter_props.is_empty() {
                     return Err(GraphError::SchemaConflict(
                         "a relationship vector index takes no WITH properties: it is queried \
@@ -2938,16 +3117,20 @@ impl Graph {
                 labels,
                 props,
                 options,
+                on_relationships,
             } => {
-                check_fulltext_options(options.as_ref())?;
+                let analyzer = check_fulltext_options(options.as_ref())?;
                 self.create_index(
                     name,
                     *if_not_exists,
                     IndexDef::Fulltext {
                         labels: labels.clone(),
                         props: props.clone(),
-                        // Read HERE, at create, and written into the row.
-                        scoring: self.fulltext_default_scoring(),
+                        // Read HERE, at create, and written into the row. An
+                        // index over relationships has one scoring.
+                        scoring: if *on_relationships { Scoring::Bm25 } else { self.fulltext_default_scoring() },
+                        analyzer,
+                        on_relationships: *on_relationships,
                     },
                 )
             }
@@ -2971,6 +3154,11 @@ impl Graph {
                     },
                 )
             }
+            SchemaCmd::CreatePointIndex { name, if_not_exists, label, prop, options } => {
+                point_options(options.as_ref())?;
+                let name = name.clone().unwrap_or_else(|| crate::rule_names::of_point_index(label, prop));
+                self.create_index(&name, *if_not_exists, IndexDef::Point { label: label.clone(), prop: prop.clone() })
+            }
             SchemaCmd::CreateTrigramIndex {
                 name,
                 if_not_exists,
@@ -2993,7 +3181,7 @@ impl Graph {
             } => {
                 let name = name
                     .clone()
-                    .unwrap_or_else(|| format!("range_{label}_{}", props.join("_")));
+                    .unwrap_or_else(|| crate::rule_names::of_range_index(*on_relationships, label, props));
                 self.create_index(
                     &name,
                     *if_not_exists,
@@ -3010,11 +3198,12 @@ impl Graph {
                 label,
                 props,
                 kind,
+                of_type,
                 on_relationships,
             } => {
                 let name = name
                     .clone()
-                    .unwrap_or_else(|| format!("constraint_{label}_{}", props.join("_")));
+                    .unwrap_or_else(|| crate::rule_names::of_constraint(*kind, *on_relationships, label, props));
                 self.create_constraint(
                     &name,
                     *if_not_exists,
@@ -3022,6 +3211,7 @@ impl Graph {
                         label: label.clone(),
                         props: props.clone(),
                         kind: *kind,
+                        of_type: of_type.clone(),
                         on_relationships: *on_relationships,
                     },
                     fence,
@@ -3034,6 +3224,10 @@ impl Graph {
             SchemaCmd::Show { subject, .. } => Err(GraphError::SchemaConflict(format!(
                 "SHOW {subject} produces rows — run it as a statement"
             ))),
+            // A server answers these, and takes them out before its engine.
+            SchemaCmd::Transactions(_) => Err(GraphError::SchemaConflict(
+                "SHOW and TERMINATE TRANSACTIONS are asked of a server's session, as a statement of its own".into(),
+            )),
             // Refused by name as a statement (`unsupported_index`); here too,
             // for a direct caller.
             SchemaCmd::CreateUnsupportedIndex {
@@ -3241,7 +3435,7 @@ impl Graph {
     /// rule: by the statement, or by a COMMIT's prepare, which decides it over
     /// its transaction's own earlier statements (ledger L-2376) and so must
     /// not decide it again over the catalogue alone.
-    fn create_constraint_decided(
+    pub(crate) fn create_constraint_decided(
         &self,
         name: &str,
         if_not_exists: bool,
@@ -3266,6 +3460,15 @@ impl Graph {
         })
     }
 
+    /// Whether the constraint that stands under `name`, met by a create of
+    /// `def` once it was decided, makes it nothing under `IF NOT EXISTS`: any
+    /// where the statement wrote the name, and under a made-up one only `def`
+    /// itself, as [`RuleCatalogue::decide_by_name`] answers it.
+    fn standing_name_is_nothing(&self, name: &str, def: &ConstraintDef) -> Result<bool, GraphError> {
+        Ok(!crate::rule_names::is_made_up(name, NewRule::Constraint(def))
+            || self.rules_named(name)?.constraint(name) == Some(def))
+    }
+
     /// [`Graph::create_constraint`]'s steps, `dropped` set when a build that
     /// failed dropped the constraint it declared.
     fn declare_and_build_constraint(
@@ -3287,7 +3490,7 @@ impl Graph {
                 // A RECORDED existence read: a racing create of the same name
                 // conflicts at validation instead of both writing the row.
                 if self.store_get_w(&self.kv, &row).is_some() {
-                    if if_not_exists {
+                    if if_not_exists && self.standing_name_is_nothing(name, &def)? {
                         return Ok(Declared::Exists);
                     }
                     return Err(GraphError::SchemaRefused(SchemaRefusal {
@@ -3485,7 +3688,13 @@ impl Graph {
                 Err(e) => return Err(self.fail_constraint_build(name, e, dropped)),
             }
         }
-        let markers = all_encodable || matches!(def.kind, ConstraintKind::NotNull);
+        // EVERY VALUE THAT HAS A MARKER HAS IT NOW, and every write of one keeps it, so a
+        // miss says there is none of the value. A member whose value has no marker, a NaN
+        // or a vector, equals none that has one: it is looked for by a walk as it is
+        // written ([`Self::enforce_one`]), and says nothing of the others.
+        if !all_encodable {
+            counted!("graph.constraint built over members whose value has no marker");
+        }
         let online = self.in_own_txn(|| {
             let row = self.schema_row("con", name, false)?;
             match self.store_get_w(&self.kv, &row) {
@@ -3499,7 +3708,7 @@ impl Graph {
                     if building {
                         let encoded = self.named_value(
                             name,
-                            json::to_json(&constraint_row_value(def, markers, false)).into_bytes(),
+                            json::to_json(&constraint_row_value(def, true, false)).into_bytes(),
                         )?;
                         self.store_put(&self.kv, &row, StoredValue::Plain(encoded))
                             .map_err(GraphError::Store)?;
@@ -3588,6 +3797,9 @@ impl Graph {
             }
             self.enforce_one(c, id, c.def.on_relationships, &props)
                 .map_err(|e| match e {
+                    GraphError::ConstraintViolation(_) if c.def.kind == ConstraintKind::Typed => {
+                        crate::property_types::misfit(what, &c.name, &c.def)
+                    }
                     GraphError::ConstraintViolation(why) if !complete => {
                         GraphError::ConstraintViolation(format!(
                             "an existing {what} lacks `{}` required by `{}` ({why})",
@@ -3847,10 +4059,9 @@ impl Graph {
             "node"
         };
         let digest = self.con_digest(name)?;
-        // Backfill the marker family while validating. `all_encodable` gates
-        // the flag: a population member whose tuple the canonical encoding
-        // does not cover keeps the constraint on walk enforcement (v1) — a
-        // marker MISS must never mean "no duplicate" against an unmarked row.
+        // Backfill the marker family while validating. A population member
+        // whose tuple the canonical encoding does not cover has no marker, and
+        // equals none that has one (`constraint_key::canonical_tuple`).
         let mut all_encodable = true;
         // The duplicate check (the re-review of ledger L-2112): an encodable
         // tuple by the digest its marker row is keyed by, which is how the
@@ -3886,6 +4097,10 @@ impl Graph {
                     "an existing {what} lacks `{}`, which `{name}` requires",
                     def.props.join("`, `")
                 )));
+            }
+            if crate::property_types::broken_by(&def, props) {
+                sometimes!("graph.constraint refused", true);
+                return Err(crate::property_types::misfit(what, name, &def));
             }
             if !missing && matches!(def.kind, ConstraintKind::Unique | ConstraintKind::NodeKey) {
                 let refs: Vec<&Value> = tuple.into_iter().map(|v| v.expect("checked")).collect();
@@ -3925,10 +4140,13 @@ impl Graph {
             Ok(())
             })
         })?;
-        let markers_built = all_encodable || matches!(def.kind, ConstraintKind::NotNull);
+        // As a build ends ([`Self::build_constraint`]).
+        if !all_encodable {
+            counted!("graph.constraint built over members whose value has no marker");
+        }
         let encoded = self.named_value(
             name,
-            json::to_json(&constraint_row_value(&def, markers_built, false)).into_bytes(),
+            json::to_json(&constraint_row_value(&def, true, false)).into_bytes(),
         )?;
         self.store_put(&self.kv, &row, StoredValue::Plain(encoded))
             .map_err(GraphError::Store)?;
@@ -4025,9 +4243,7 @@ impl Graph {
             if if_exists {
                 return Ok(None);
             }
-            return Err(GraphError::SchemaConflict(format!(
-                "`{name}` does not exist"
-            )));
+            return Err(nothing_to_drop(false, name));
         }
         if let Some(hook) = take_drop_index_race_hook() {
             hook(self);
@@ -4059,6 +4275,9 @@ impl Graph {
         self.range_index_cache.borrow_mut().forget();
         self.trigram_index_cache.borrow_mut().forget();
         self.hint_catalogue_cache.borrow_mut().forget();
+        self.let_go_of_undeclared_rel_indexes();
+        self.let_go_of_undeclared_point_indexes();
+        let its_label = range_label.clone();
         // And its range sidecar — its properties' values in sorted order,
         // loaded into memory at every open (the #28 review, major 4) — once
         // the catalogue change has committed, and only for a property no
@@ -4089,6 +4308,10 @@ impl Graph {
                 }
             }
         }
+        // And what is held of it in memory, once its files can fill no slot.
+        if let Some(label) = its_label {
+            self.let_go_of_a_dropped_range_index(&label, &range_props);
+        }
     }
 
     /// Forget what is cached for the index `name`: its vector, relationship
@@ -4111,6 +4334,7 @@ impl Graph {
             next
         });
         self.term_cache.borrow_mut().retain(|(n, _, _), _| n != name);
+        self.rel_term_cache.borrow_mut().retain(|(n, _, _), _| n != name);
     }
 
     /// Drop a constraint: the schema row, its marker family, and the epoch
@@ -4205,7 +4429,7 @@ impl Graph {
             if if_exists {
                 return Ok(None);
             }
-            return Err(GraphError::SchemaConflict(format!("`{name}` does not exist")));
+            return Err(nothing_to_drop(true, name));
         };
         self.store_delete_w(&self.kv, &row);
         let mut own = None;
@@ -4333,12 +4557,13 @@ impl Graph {
     fn prepared_names_for(&self, cmd: &SchemaCmd) -> Vec<String> {
         match cmd {
             SchemaCmd::DropConstraint { name, .. } => vec![name.clone()],
-            SchemaCmd::CreateConstraint { label, props, kind, on_relationships, .. } => {
+            SchemaCmd::CreateConstraint { label, props, kind, of_type, on_relationships, .. } => {
                 let name = constraint_name_of(cmd).unwrap_or_default();
                 let def = ConstraintDef {
                     label: label.clone(),
                     props: props.clone(),
                     kind: *kind,
+                    of_type: of_type.clone(),
                     on_relationships: *on_relationships,
                 };
                 let mut waits = self.prepared_deciding(&name, Some(NewRule::Constraint(&def)));
@@ -4348,13 +4573,19 @@ impl Graph {
                 waits
             }
             SchemaCmd::CreateRangeIndex { name, label, props, on_relationships, .. } => {
-                let name = name.clone().unwrap_or_else(|| format!("range_{label}_{}", props.join("_")));
+                let name = name
+                    .clone()
+                    .unwrap_or_else(|| crate::rule_names::of_range_index(*on_relationships, label, props));
                 let def = IndexDef::Range {
                     label: label.clone(),
                     props: props.clone(),
                     on_relationships: *on_relationships,
                 };
                 self.prepared_deciding(&name, Some(NewRule::Index(&def)))
+            }
+            SchemaCmd::CreatePointIndex { name, label, prop, .. } => {
+                let name = name.clone().unwrap_or_else(|| crate::rule_names::of_point_index(label, prop));
+                self.prepared_deciding(&name, None)
             }
             // Any other index is never a constraint's own: its name alone
             // can meet one.
@@ -4368,7 +4599,8 @@ impl Graph {
 
     /// The constraints a COMMIT holds built and undecided that a create
     /// named `name` would be decided by (ledger L-2376): one of its name,
-    /// and of `rule` one equivalent to it, or for a range index a uniqueness
+    /// and of `rule` one equivalent to it or asking its property for another
+    /// type, or for a range index a uniqueness
     /// or key constraint over its schema, whose index it would be answered
     /// as. Such a one is waited out, as Neo4j makes a schema statement wait
     /// for the transaction whose schema change it would meet. Nothing, and
@@ -4387,6 +4619,7 @@ impl Graph {
                             || match rule {
                                 Some(NewRule::Constraint(def)) => {
                                     c.def == *def
+                                        || crate::property_types::conflict(&c.def, def)
                                         || (owns_an_index(def)
                                             && owns_an_index(&c.def)
                                             && own_index_of(&c.def) == own_index_of(def))
@@ -4461,9 +4694,21 @@ impl Graph {
             || named.indexes.iter().any(|(_, d, _)| !crate::access::sees_index(d));
         over(&mut named);
         if let Some(d) = named.decide_by_name(name, rule, if_not_exists) {
-            // An index's IF NOT EXISTS is nothing whichever kind holds the
-            // name, so it tells no kind, and stays nothing.
-            let kind_told = !(matches!(rule, NewRule::Index(_)) && if_not_exists);
+            let refused = matches!(d, Decision::Refuse(_));
+            // A made-up name another rule holds: an equivalent rule makes IF
+            // NOT EXISTS nothing under whatever name it stands, and only
+            // without one is the statement refused.
+            if refused && if_not_exists && crate::rule_names::is_made_up(name, rule) {
+                let mut all = self.rule_catalogue()?;
+                over(&mut all);
+                if matches!(all.decide_by_rule(name, rule, true), Decision::NoOp) {
+                    return Ok(Decision::NoOp);
+                }
+            }
+            // An index's IF NOT EXISTS under a name the statement wrote is
+            // nothing whichever kind holds the name, so it tells no kind, and
+            // stays nothing.
+            let kind_told = refused || !(matches!(rule, NewRule::Index(_)) && if_not_exists);
             if hidden && kind_told {
                 let code = match rule {
                     NewRule::Constraint(_) => SchemaRefusalCode::ConstraintWithNameAlreadyExists,
@@ -4619,7 +4864,7 @@ impl Graph {
             (Planned::Index { .. } | Planned::Constraint { .. }, _) => self.queued_create(&planned)?,
             (Planned::Drop { if_exists, .. }, Some(false)) => {
                 if !*if_exists {
-                    return Err(GraphError::SchemaConflict(format!("`{name}` does not exist")));
+                    return Err(nothing_to_drop(constraint, &name));
                 }
                 None
             }
@@ -4846,6 +5091,7 @@ impl Graph {
                 self.write_schema_intent(&key, &listed)?;
                 self.constraint_builds.set_prepared(&name, true);
                 making.set(Some(name.clone()));
+                let asked = def.clone();
                 // Declared in the plain form whatever the statement said: one
                 // another instance of the coordinate declared meanwhile — its
                 // fence is its own — is refused by name, and never answered
@@ -4861,13 +5107,17 @@ impl Graph {
                 match r {
                     Ok(()) => made.push(name),
                     // Its name declared meanwhile by another instance of the
-                    // coordinate, which IF NOT EXISTS makes nothing.
-                    Err(GraphError::SchemaRefused(SchemaRefusal {
-                        code: SchemaRefusalCode::ConstraintWithNameAlreadyExists,
-                        ..
-                    })) if if_not_exists => {
-                        counted!("graph.a transaction's constraint IF NOT EXISTS was found made at its commit");
+                    // coordinate, which IF NOT EXISTS makes nothing, or, under
+                    // a made-up name and as another rule, refuses. Nothing of
+                    // this COMMIT's stands under it, so its revert drops none.
+                    Err(GraphError::SchemaRefused(r))
+                        if if_not_exists && r.code == SchemaRefusalCode::ConstraintWithNameAlreadyExists =>
+                    {
                         self.constraint_builds.set_prepared(&name, false);
+                        if !self.standing_name_is_nothing(&name, &asked)? {
+                            return Err(GraphError::SchemaRefused(r));
+                        }
+                        counted!("graph.a transaction's constraint IF NOT EXISTS was found made at its commit");
                     }
                     // A build that failed dropped what it declared — unless
                     // its drop was refused and the constraint stands, building:
@@ -5279,10 +5529,11 @@ impl Graph {
     /// Upgrade v1 constraints (population-walk enforcement) to marker
     /// families — one bounded-retry transaction per constraint, idempotent,
     /// called at server boot. A constraint whose population holds a tuple
-    /// the canonical encoding does not cover stays v1 (the walk keeps
-    /// enforcing it, correctly); one whose population already holds
-    /// duplicates (drift through the phantom this work closes) also stays
-    /// v1 and is REPORTED — an upgrade must not certify what does not hold.
+    /// the canonical encoding does not cover is upgraded too: its other
+    /// values get their markers, and that one is looked for by a walk. One
+    /// whose population already holds duplicates (drift through the phantom
+    /// this work closes) stays v1 and is REPORTED — an upgrade must not
+    /// certify what does not hold.
     /// Returns `(upgraded, skipped-with-reasons)`.
     pub fn upgrade_constraint_markers(&self) -> Result<(usize, Vec<String>), GraphError> {
         if self.in_txn() {
@@ -6010,10 +6261,10 @@ impl Graph {
     /// `access`, the statement's scope, may not see (ledger L-2124; the
     /// owner, 2026-11-05: "Refuse by name, as Neo4j"). `USING INDEX` is
     /// answered by a range index on the label or type with exactly those
-    /// properties in that order, a text index on its one property, or a
-    /// uniqueness or key constraint on those properties; `RANGE` (`BTREE`) by
-    /// the first and the last, `TEXT` by a text index, and `POINT` by none,
-    /// as Engram has no point index. Each is answered only by an index or
+    /// properties in that order, a text or a point index on its one property, or
+    /// a uniqueness or key constraint on those properties; `RANGE` (`BTREE`) by
+    /// the first and the last, `TEXT` by a text index, and `POINT` by a point
+    /// index. Each is answered only by an index or
     /// constraint on its variable's own population, a node's or a
     /// relationship's. A label, type or property the scope hides is answered
     /// as one with no index, judged in the hinted variable's own dimension,
@@ -6086,7 +6337,7 @@ impl Graph {
     /// kept: the statement it serves fails. Nor is one read while an index
     /// was declared or dropped ([`HintCatalogueCache`]): it serves the
     /// statement that read it, and the next reads again.
-    fn hint_catalogue(&self) -> Result<std::sync::Arc<HintCatalogue>, GraphError> {
+    pub(crate) fn hint_catalogue(&self) -> Result<std::sync::Arc<HintCatalogue>, GraphError> {
         let generation = {
             let cache = self.hint_catalogue_cache.borrow();
             if let Some(c) = cache.kept() {
@@ -6108,6 +6359,9 @@ impl Graph {
                 }
                 IndexDef::Trigram { label, prop } => {
                     c.text.insert((label, prop));
+                }
+                IndexDef::Point { label, prop } => {
+                    c.point.insert((label, prop));
                 }
                 _ => {}
             }
@@ -6142,8 +6396,8 @@ impl Graph {
     }
 
     /// Answer `SHOW INDEXES` / `SHOW CONSTRAINTS` from the schema catalogue:
-    /// `(columns, rows)` in Neo4j's column vocabulary — tools key on those
-    /// exact names. Unimplemented subjects refuse BY NAME (the same contract
+    /// `(columns, rows)`, every column of Neo4j's by its name (`show_columns`) —
+    /// tools key on those exact names. Unimplemented subjects refuse BY NAME (the same contract
     /// procedures follow), and a YIELD/WHERE tail refuses rather than
     /// answering with the projection silently ignored.
     ///
@@ -6158,6 +6412,10 @@ impl Graph {
         tail: bool,
     ) -> Result<(Vec<String>, Vec<Vec<Value>>), GraphError> {
         let up = subject.to_ascii_uppercase();
+        // What the engine has to call, as far as the session may call it.
+        if let Some(listing) = crate::show_catalogue::list(&up, kind, tail) {
+            return listing;
+        }
         let known = matches!(
             up.as_str(),
             "INDEX" | "INDEXES" | "CONSTRAINT" | "CONSTRAINTS"
@@ -6225,6 +6483,14 @@ impl Graph {
                     }
                     let options = index_options(&def);
                     let ty = index_type_name(&def);
+                    // A constraint's own index is made by its constraint.
+                    let create = match &owner {
+                        Some(o) => owners
+                            .iter()
+                            .find(|c| c.name == *o)
+                            .and_then(|c| crate::show_columns::create_constraint(&c.name, &c.def)),
+                        None => crate::show_columns::create_index(&name, &def, self.fulltext_default_scoring()),
+                    };
                     let (on_relationships, labels, props) = match def {
                         // The vector property first, then the additional
                         // properties, in one list, as Neo4j reports them.
@@ -6237,13 +6503,13 @@ impl Graph {
                             labels,
                             std::iter::once(prop).chain(config.filter_props).collect(),
                         ),
-                        IndexDef::Fulltext { labels, props, .. } => (false, labels, props),
+                        IndexDef::Fulltext { labels, props, on_relationships, .. } => (on_relationships, labels, props),
                         IndexDef::Range {
                             label,
                             props,
                             on_relationships,
                         } => (on_relationships, vec![label], props),
-                        IndexDef::Trigram { label, prop } => (false, vec![label], vec![prop]),
+                        IndexDef::Trigram { label, prop } | IndexDef::Point { label, prop } => (false, vec![label], vec![prop]),
                         IndexDef::Sparse {
                             label,
                             prop,
@@ -6258,50 +6524,22 @@ impl Graph {
                     if kind.is_some_and(|k| k != ty) {
                         continue;
                     }
-                    let entity = if on_relationships { "RELATIONSHIP" } else { "NODE" };
-                    rows.push(vec![
-                        Value::Str(name),
-                        Value::Str(ty.into()),
-                        Value::Str(entity.into()),
-                        Value::List(
-                            labels
-                                .into_iter()
-                                .map(Value::Str)
-                                .collect::<Vec<_>>()
-                                .into(),
-                        ),
-                        Value::List(props.into_iter().map(Value::Str).collect::<Vec<_>>().into()),
-                        // Index population is synchronous here — a stored
-                        // index is a usable index, so state is a constant,
-                        // and so is Neo4j's population percentage beside it.
-                        // A constraint still marking its population lists
-                        // its index as populating.
-                        Value::Str((if building { "POPULATING" } else { "ONLINE" }).into()),
-                        Value::Float(if building { 0.0 } else { 100.0 }),
-                        options,
-                        owner.map_or(Value::Null, Value::Str),
-                    ]);
+                    rows.push(
+                        crate::show_columns::ListedIndex {
+                            name,
+                            kind: ty,
+                            on_relationships,
+                            labels,
+                            props,
+                            building,
+                            options,
+                            owner,
+                            create,
+                        }
+                        .row(),
+                    );
                 }
-                Ok((
-                    [
-                        "name",
-                        "type",
-                        "entityType",
-                        "labelsOrTypes",
-                        "properties",
-                        "state",
-                        "populationPercent",
-                        // Neo4j's `options` column (its `SHOW INDEXES YIELD *`
-                        // shape): the provider and the configuration APPLIED.
-                        "options",
-                        // The constraint whose own index it is, as Neo4j
-                        // names it, else null.
-                        "owningConstraint",
-                    ]
-                    .map(String::from)
-                    .to_vec(),
-                    rows,
-                ))
+                Ok((crate::show_columns::OF_INDEXES.map(String::from).to_vec(), rows))
             }
             "CONSTRAINT" | "CONSTRAINTS" => {
                 counted!("graph.show constraints");
@@ -6310,75 +6548,41 @@ impl Graph {
                 // yet decided (ledger L-2370).
                 let prepared = self.constraint_builds.prepared();
                 cs.retain(|c| crate::access::sees_constraint(&c.def) && !prepared.contains(&c.name));
+                cs.retain(|c| kind.is_none_or(|k| crate::show_columns::is_of_kind(&c.def, k)));
                 cs.sort_by(|a, b| a.name.cmp(&b.name));
                 let rows = cs
                     .into_iter()
                     .map(|c| {
                         let ty = constraint_type_name(c.def.kind, c.def.on_relationships);
-                        let entity = if c.def.on_relationships {
-                            "RELATIONSHIP"
-                        } else {
-                            "NODE"
-                        };
-                        // A uniqueness or key constraint's own index, as
-                        // `SHOW INDEXES` lists it (under the constraint's
-                        // name, `owningConstraint` naming it back) and its
-                        // options; an existence constraint owns none.
-                        let (owned, options) = match c.def.kind {
-                            ConstraintKind::Unique | ConstraintKind::NodeKey => {
-                                let own = IndexDef::Range {
-                                    label: c.def.label.clone(),
-                                    props: c.def.props.clone(),
-                                    on_relationships: c.def.on_relationships,
-                                };
-                                (Value::Str(c.name.clone()), index_options(&own))
-                            }
-                            ConstraintKind::NotNull => (Value::Null, Value::Null),
-                        };
-                        vec![
-                            Value::Str(c.name),
-                            Value::Str(ty.into()),
-                            Value::Str(entity.into()),
-                            Value::List((vec![Value::Str(c.def.label)]).into()),
-                            Value::List(
-                                c.def
-                                    .props
-                                    .into_iter()
-                                    .map(Value::Str)
-                                    .collect::<Vec<_>>()
-                                    .into(),
-                            ),
-                            owned,
-                            // Engram declares no property-type constraint.
-                            Value::Null,
-                            options,
-                        ]
+                        // The options of a uniqueness or key constraint's own
+                        // index, as `SHOW INDEXES` lists it (under the
+                        // constraint's name, `owningConstraint` naming it
+                        // back); another constraint owns none.
+                        let options =
+                            if owns_an_index(&c.def) { index_options(&own_index_of(&c.def)) } else { Value::Null };
+                        crate::show_columns::constraint_row(c.name, c.def, ty, options)
                     })
                     .collect();
-                Ok((
-                    [
-                        "name",
-                        "type",
-                        "entityType",
-                        "labelsOrTypes",
-                        "properties",
-                        // Neo4j 5's: the index a uniqueness or key
-                        // constraint owns, the type a property-type
-                        // constraint requires, and the owned index's
-                        // options.
-                        "ownedIndex",
-                        "propertyType",
-                        "options",
-                    ]
-                    .map(String::from)
-                    .to_vec(),
-                    rows,
-                ))
+                Ok((crate::show_columns::OF_CONSTRAINTS.map(String::from).to_vec(), rows))
             }
             _ => Err(GraphError::SchemaConflict(format!(
                 "SHOW {subject} is not supported yet"
             ))),
         }
+    }
+
+    /// Each constraint `SHOW CONSTRAINTS` lists to the running statement, by
+    /// name: whether it is of relationships, its label or type, and the
+    /// constraint as Neo4j writes one.
+    pub(crate) fn constraints_in_words(&self) -> Result<Vec<(bool, String, String)>, GraphError> {
+        let prepared = self.constraint_builds.prepared();
+        let mut listed = self.load_constraints_named()?;
+        listed.retain(|c| crate::access::sees_constraint(&c.def) && !prepared.contains(&c.name));
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(listed
+            .iter()
+            .map(|c| (c.def.on_relationships, c.def.label.clone(), constraint_text(&c.name, &c.def)))
+            .collect())
     }
 
     /// The names of every declared index and constraint over `property` —
@@ -6397,7 +6601,7 @@ impl Graph {
                 IndexDef::Sparse { prop, config, .. } => {
                     prop == property || config.filter_props.iter().any(|p| p == property)
                 }
-                IndexDef::Trigram { prop, .. } => prop == property,
+                IndexDef::Trigram { prop, .. } | IndexDef::Point { prop, .. } => prop == property,
                 IndexDef::Fulltext { props, .. } | IndexDef::Range { props, .. } => props.iter().any(|p| p == property),
             })
             .map(|(n, _)| n)
@@ -6491,16 +6695,19 @@ impl Graph {
         let on_relationships = matches!(m.get("on_rel"), Some(Value::Bool(true)));
         let markers_built = matches!(m.get("markers"), Some(Value::Bool(true)));
         let building = matches!(m.get("building"), Some(Value::Bool(true)));
+        let kind = match kind.as_str() {
+            "unique" => ConstraintKind::Unique,
+            "notnull" => ConstraintKind::NotNull,
+            "nodekey" => ConstraintKind::NodeKey,
+            _ => return Err(GraphError::Corrupt("constraint kind".into())),
+        };
+        let (kind, of_type) = crate::property_types::read_back(kind, &mut ps);
         Ok((
             ConstraintDef {
                 label: label.clone(),
                 props: ps,
-                kind: match kind.as_str() {
-                    "unique" => ConstraintKind::Unique,
-                    "notnull" => ConstraintKind::NotNull,
-                    "nodekey" => ConstraintKind::NodeKey,
-                    _ => return Err(GraphError::Corrupt("constraint kind".into())),
-                },
+                kind,
+                of_type,
                 on_relationships,
             },
             markers_built,
@@ -6671,7 +6878,9 @@ impl Graph {
             .collect())
     }
 
-    /// Enforce constraints for a node about to hold `labels` × `props`.
+    /// Enforce constraints for a node about to hold `labels` × `props`. Inside
+    /// a transaction a required property it lacks is noted for the commit, not
+    /// refused (`owed_at_commit`).
     /// `owner` is the node being written (fresh-minted for a create); its
     /// own current value never counts as a duplicate of itself.
     ///
@@ -6692,7 +6901,7 @@ impl Graph {
             if c.def.on_relationships || !labels.contains(&c.def.label) {
                 continue;
             }
-            self.enforce_one(c, owner, false, props)?;
+            self.enforce_or_owe(&cons, c, owner, false, props)?;
         }
         Ok(())
     }
@@ -6714,12 +6923,16 @@ impl Graph {
             if c.def.on_relationships || !labels.contains(&c.def.label) || !c.def.props.iter().any(|p| p == key) {
                 continue;
             }
-            self.enforce_one(c, owner, false, props)?;
+            self.enforce_or_owe(&cons, c, owner, false, props)?;
         }
         Ok(())
     }
 
-    fn enforce_one(
+    /// Hold a write to one constraint, its required properties refused at once
+    /// where they are missing, and a type rule's where it is of another type:
+    /// what a constraint's build asks of each member,
+    /// and a write asks through [`Self::enforce_or_owe`].
+    pub(crate) fn enforce_one(
         &self,
         c: &LoadedConstraint,
         owner: u64,
@@ -6741,6 +6954,9 @@ impl Graph {
         {
             return Err(required_missing(&c.def));
         }
+        if crate::property_types::broken_by(&c.def, props) {
+            return Err(crate::property_types::wrong_type(&c.def));
+        }
         // Uniqueness applies to rows with a COMPLETE tuple — null
         // components exempt a row, Neo4j's rule.
         if missing || !matches!(c.def.kind, ConstraintKind::Unique | ConstraintKind::NodeKey) {
@@ -6752,7 +6968,29 @@ impl Graph {
                 return self.enforce_marker(c, owner, is_rel, &t, &canon);
             }
         }
-        self.enforce_walk(c, owner, is_rel, &t)
+        self.enforce_walk(c, owner, is_rel, &t)?;
+        self.hold_what_the_walk_did_not_find(c, is_rel, &t);
+        Ok(())
+    }
+
+    /// THE WALK FOUND NO OTHER OF THE VALUE, and no marker will collide with another's:
+    /// so the value is held for the commit as a MERGE holds what it looked for, by the
+    /// label and the constraint's properties. A node of the value another transaction
+    /// commits meanwhile refuses this one's commit, and run again its walk finds it. No
+    /// other write of the label is refused.
+    ///
+    /// Nodes only, as a restriction is; nothing for a value that does not equal itself (a
+    /// NaN, a list with a null in it), which no other can double; and nothing outside a
+    /// transaction that validates what it reads, or with precision locking off, as for a
+    /// MERGE.
+    fn hold_what_the_walk_did_not_find(&self, c: &LoadedConstraint, is_rel: bool, t: &[&Value]) {
+        if is_rel || !self.validates_reads() || !t.iter().all(|v| crate::constraint_key::one_value(v, v)) {
+            return;
+        }
+        let props: Vec<(String, Value)> = c.def.props.iter().cloned().zip(t.iter().map(|v| (*v).clone())).collect();
+        let _whole = crate::restriction_demand_scope(engram_store::ReadDemand::WHOLE);
+        self.note_restriction_values(std::slice::from_ref(&c.def.label), &props);
+        counted!("graph.constraint held a value it has no marker for");
     }
 
     /// The marker path — see `constraint_key` for the key and the protocol.
@@ -7319,7 +7557,7 @@ impl Graph {
             if !c.def.on_relationships || c.def.label != rel_type {
                 continue;
             }
-            self.enforce_one(c, owner, true, props)?;
+            self.enforce_or_owe(&cons, c, owner, true, props)?;
         }
         Ok(())
     }
@@ -7339,7 +7577,7 @@ impl Graph {
             if !c.def.on_relationships || c.def.label != rel_type || !c.def.props.iter().any(|p| p == key) {
                 continue;
             }
-            self.enforce_one(c, owner, true, props)?;
+            self.enforce_or_owe(&cons, c, owner, true, props)?;
         }
         Ok(())
     }
@@ -7542,6 +7780,11 @@ impl Graph {
         // Inside a transaction with writes every form builds the node: a node
         // the transaction deleted is not a hit, and only its view says so.
         let materialise = materialise || self.in_txn_with_writes();
+        // An exact search may score every vector there is: by their ids, and the
+        // nodes of those that stay are built after. Not in a transaction with
+        // writes, whose view alone says which nodes there are.
+        let late = materialise && restriction.look.exact && !relationships && !self.in_txn_with_writes();
+        let materialise = materialise && !late;
         let Some(def) = def else {
             return Err(GraphError::SchemaConflict(format!(
                 "no such index `{index}`"
@@ -7575,6 +7818,7 @@ impl Graph {
                 .map(|conj| vector_filter_columns(index, &config.filter_props, conj))
                 .collect::<Result<_, _>>()?,
             ids: restriction.ids.as_ref().map(|ids| ids.iter().copied().collect()),
+            look: restriction.look,
         };
         if let Some(d) = config.dimensions {
             if query.len() != d {
@@ -7655,8 +7899,23 @@ impl Graph {
             std::collections::BTreeSet::new()
         };
         let want = want.saturating_add(touched.len());
+        // An exact search scores twice what it answers as it is stored, whatever
+        // expansion the index names: the first pass ranks in 32 bits.
+        let want = if restrict.look.exact { want.max(k.saturating_mul(2).saturating_add(touched.len())) } else { want };
+        // Codes rank by what they kept of a vector: an exact search over them
+        // scores every vector as it is stored.
+        let want = if restrict.look.exact && config.codes() != Quantization::None { want.max(view.snap.live()) } else { want };
+        // What an exact search ranks is the whole index: its scores, and with a
+        // restriction where each row that passes stands.
+        let mut scoring = crate::stmt_memory::Charge::new();
+        if restrict.look.exact && scoring.counting() {
+            // The list of rows that pass grows as it is filled: for a moment it
+            // stands once whole and once half.
+            let row = if restrict.is_open() { 16 } else { 72 };
+            scoring.set((view.snap.live() as u64).saturating_mul(row)).map_err(crate::stmt_memory::graph_err)?;
+        }
         let (candidates, arm, passing) = if restrict.is_open() {
-            let (c, used_ann) = view.snap.candidates(&q, want, exact_max);
+            let (c, used_ann) = view.snap.candidates_by(&q, want, exact_max, restrict.look);
             let arm = if used_ann {
                 VectorArm::Ann {
                     rebuilt: view.built_ann,
@@ -7677,6 +7936,9 @@ impl Graph {
             counted!("graph.vector filtered searches");
             (c, arm, Some(n))
         };
+        // A pass that was stopped ranked only some of them.
+        crate::cancel::check().map_err(crate::stmt_memory::graph_err)?;
+        drop(scoring);
         if !matches!(arm, VectorArm::Exact) {
             sometimes!("graph.vector planner chose ann", true);
         }
@@ -7715,7 +7977,10 @@ impl Graph {
         }
         let mut hits = crate::stmt_memory::Charge::new();
         let mut ranked: Vec<VectorHit> = Vec::with_capacity(candidates.len());
-        for id in candidates {
+        for (at, id) in candidates.into_iter().enumerate() {
+            if at % 1024 == 0 {
+                crate::cancel::check().map_err(crate::stmt_memory::graph_err)?;
+            }
             let node = if materialise {
                 let found = if relationships {
                     self.rel(id)?.map(|r| r.to_value())
@@ -7785,6 +8050,25 @@ impl Graph {
             }
         }
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        if late {
+            // One that went since it was scored is no hit: the next is.
+            let mut built = crate::stmt_memory::Charge::new();
+            let mut kept: Vec<VectorHit> = Vec::with_capacity(k.min(ranked.len()));
+            for (id, score, _) in ranked {
+                if kept.len() == k {
+                    break;
+                }
+                let Some(node) = self.node(id)? else { continue };
+                kept.push((id, score, Some(node)));
+                built
+                    .rows(kept.len(), || {
+                        let node = kept.last().and_then(|h| h.2.as_ref()).map_or(0, crate::stmt_memory::value_bytes);
+                        (std::mem::size_of::<VectorHit>() as u64).saturating_add(node)
+                    })
+                    .map_err(crate::stmt_memory::graph_err)?;
+            }
+            ranked = kept;
+        }
         ranked.truncate(k);
         let eligible = view.snap.live();
         let skipped = view.members.saturating_sub(eligible);
@@ -7848,12 +8132,22 @@ impl Graph {
             labels,
             props,
             scoring,
+            analyzer,
+            on_relationships,
         } = def
         else {
             return Err(GraphError::SchemaConflict(format!(
                 "`{index}` is not a fulltext index"
             )));
         };
+        // Each surface queries the entity it names: a relationship's id read
+        // as a node's names another entity.
+        if on_relationships {
+            return Err(GraphError::SchemaConflict(format!(
+                "`{index}` is a relationship fulltext index: query it with \
+                 db.index.fulltext.queryRelationships"
+            )));
+        }
         // As a vector index's view refuses one: an index an ENCRYPT raced
         // its CREATE over is neither built nor served (the rev 275 review).
         if let Some(p) = props.iter().find(|p| self.is_encrypted_property(p)) {
@@ -7861,6 +8155,7 @@ impl Graph {
                 "index `{index}` covers the encrypted property `{p}`: it is neither built nor served (drop the index)"
             )));
         }
+        let by = window.read_by(analyzer);
         if scoring == Scoring::Bm25 {
             // THE LEVER CHOOSES THE INDEX, NOT THE FORMULA. With it off the
             // query still gets BM25 — computed the slow way, by a scan. Letting
@@ -7868,7 +8163,7 @@ impl Graph {
             // A/B compared two different ANSWERS, so it could never show what
             // the index cost or saved.
             if self.bm25_scoring.get() {
-                if let Some(hits) = self.fulltext_bm25(index, &labels, &props, query, window.reach())? {
+                if let Some(hits) = self.fulltext_bm25(index, &labels, &props, by, query, window.reach())? {
                     counted!("graph.fulltext answered from the index");
                     return Ok(window.apply(hits));
                 }
@@ -7882,69 +8177,20 @@ impl Graph {
             }
             counted!("graph.fulltext fell back to a scan");
             return self
-                .fulltext_bm25_by_scan(&labels, &props, query)
+                .fulltext_bm25_by_scan(&labels, &props, by, query)
                 .map(|hits| window.apply(hits));
         }
-        let terms: Vec<String> = tokenize(query);
-        if terms.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut scored: Vec<(Value, f64)> = Vec::new();
-        // Each document it scores, charged to its statement's meter (ledger
-        // L-2056's review): a scan of a label holds every matching node.
-        let mut held = crate::stmt_memory::Charge::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for label in &labels {
-            for id in self.nodes_by_label(Some(label))? {
-                if !seen.insert(id) {
-                    continue;
-                }
-                let Some(node) = self.node(id)? else { continue };
-                let Value::Node { props: nprops, .. } = &node else {
-                    unreachable!()
-                };
-                let mut score = 0.0;
-                for p in &props {
-                    if let Some(Value::Str(text)) = nprops.get(p) {
-                        let toks = tokenize(text);
-                        for t in &terms {
-                            score += toks.iter().filter(|x| *x == t).count() as f64;
-                        }
-                    }
-                }
-                if score > 0.0 {
-                    scored.push((node, score));
-                    held.rows(scored.len(), || scored.last().map_or(0, |(n, _)| crate::stmt_memory::value_bytes(n) + 8))
-                        .map_err(crate::stmt_memory::graph_err)?;
-                }
-            }
-        }
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        counted!("graph.fulltext queries");
-        Ok(window.apply(scored))
+        self.fulltext_by_frequency(&labels, &props, by, query).map(|hits| window.apply(hits))
     }
 }
 
-/// The analyzer, delegated rather than duplicated.
-///
-/// `engram-graph` depends on `engram-store`, so the index build, the
-/// incremental catch-up and this scan can all call ONE function — and a
-/// ranking that drifted because two of them disagreed about what a token is
-/// would be near-impossible to attribute. Contrast `trigram::fold_scalar`,
-/// which genuinely must exist twice because `engram-cypher` cannot reach the
-/// store; that duplication is asserted equal by a test, and this one needs no
-/// test because there is nothing to keep equal.
-fn tokenize(text: &str) -> Vec<String> {
-    engram_store::text::analyse(text)
-}
-
 /// Why a Neo4j index type Engram has nothing to build for is refused: the
-/// text a `CREATE POINT INDEX`, a `CREATE LOOKUP INDEX` or a relationship
+/// text a `CREATE LOOKUP INDEX` or a relationship `CREATE POINT INDEX` or
 /// `CREATE TEXT INDEX` is answered with.
 pub fn unsupported_index(kind: &str, on_relationships: bool) -> String {
     match kind {
-        "POINT" => "a POINT index: Engram has no spatial index, so none is created; a seek over a point \
-                    property is answered by a scan"
+        "POINT" => "a relationship POINT index: a POINT index is over nodes, so none is created; a question \
+                    about a relationship's point is answered by a scan"
             .into(),
         "LOOKUP" => "a LOOKUP index: Engram answers every label and relationship-type lookup from the \
                      memberships it always keeps, so there is no lookup index to create or drop"
@@ -8053,6 +8299,7 @@ mod tests {
         ] {
             run(q);
         }
+        let _alone = crate::stmt_memory::alone();
         let (vector, fulltext) = (crate::stmt_memory::test_meter(1), crate::stmt_memory::test_meter(1));
         let hits = crate::stmt_memory::with_meter(Some(std::sync::Arc::clone(&vector)), || {
             g.vector_query("looks", 3000, &[1.0, 0.0]).expect("the vector search answers").0.len()
@@ -8357,7 +8604,7 @@ mod tests {
             let g = Graph::new(Store::with_at_rest(Arc::clone(&ar)), Realm(1), Namespace(1));
             if !keyed {
                 // The digest a store that does not seal keys markers by.
-                let _ = g.marker_keys.set(None);
+                let _ = g.marker_keys.keep(None, g.mark());
             }
             // One form read, as after the keying step.
             g.markers_state.store(MARKERS_KEYED, std::sync::atomic::Ordering::Release);
@@ -8391,7 +8638,7 @@ mod tests {
         let graph = |keyed: bool| {
             let g = Graph::new(Store::with_at_rest(Arc::clone(&ar)), Realm(1), Namespace(1));
             if !keyed {
-                let _ = g.marker_keys.set(None);
+                let _ = g.marker_keys.keep(None, g.mark());
             }
             g
         };
@@ -8462,6 +8709,7 @@ mod tests {
             kind: ConstraintKind::Unique,
             label: "Member".into(),
             props: vec!["k".into()],
+            of_type: None,
             on_relationships: false,
         };
         let rel_def = ConstraintDef {

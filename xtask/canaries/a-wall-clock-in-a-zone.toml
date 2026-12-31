@@ -1,0 +1,58 @@
+# A wall clock a named zone has twice is at the offset it had,
+# else at the earlier, and one it skips is later by what was skipped.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-the-later-of-two-is-moved-back"
+gate = "D3"
+what = "a datetime in the hour its zone has twice is read again at the earlier offset, whatever its own"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+    if let Some(found) = preferred.and_then(at).or_else(|| at(first)).or_else(|| at(before.min(after))) {
+'''
+new = '''
+    if let Some(found) = at(first).or_else(|| preferred.and_then(at)).or_else(|| at(before.min(after))) {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_wall_clock_a_zone_has_twice_or_skips"
+fn = "the_later_of_two_keeps_its_offset"
+expect = "2026-10-25T02:30:00+01:00[Europe/Paris]"
+
+[[canary]]
+name = "d3-a-wall-clock-had-twice-is-the-later"
+gate = "D3"
+what = "a wall clock its zone has twice is read at the later instant"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+    let first = before.max(after);
+'''
+new = '''
+    let first = before.min(after);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_wall_clock_a_zone_has_twice_or_skips"
+fn = "a_wall_clock_is_read_alike_from_text_from_a_map_and_from_a_local_one"
+expect = "is 2026-10-25T02:30:00+01:00[Europe/Paris]"
+
+[[canary]]
+name = "d3-a-skipped-wall-clock-goes-back"
+gate = "D3"
+what = "a wall clock its zone skips is moved back by what was skipped, not on"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+    let instant = local.checked_sub(i64::from(before))?;
+'''
+new = '''
+    let instant = local.checked_sub(i64::from(after))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_wall_clock_a_zone_has_twice_or_skips"
+fn = "a_wall_clock_is_read_alike_from_text_from_a_map_and_from_a_local_one"
+expect = "is 2026-03-29T01:30:00+01:00[Europe/Paris]"

@@ -644,13 +644,24 @@ fn whole_test_modules(texts: &BTreeMap<String, String>, findings: &mut Vec<Strin
 }
 
 /// The files a module `name` declared out of line in `decl` (a path from the
-/// root) may be: where its `#[path]` says, from `decl`'s directory; else
+/// root) may be: where its `#[path]` says, from `decl`'s directory, a `..`
+/// in it followed; else
 /// beside `decl` when it is a `lib.rs`, `main.rs` or `mod.rs`, and in the
 /// directory named after it when it is not, as `name.rs` or `name/mod.rs`.
 fn module_files(decl: &str, name: &str, path: Option<&str>) -> Vec<String> {
     let (dir, file) = decl.rsplit_once('/').unwrap_or(("", decl));
     if let Some(p) = path {
-        return vec![format!("{dir}/{}", p.replace('\\', "/"))];
+        let mut parts: Vec<&str> = dir.split('/').filter(|d| !d.is_empty()).collect();
+        for part in p.split(['/', '\\']) {
+            match part {
+                "." | "" => {}
+                ".." => {
+                    parts.pop();
+                }
+                _ => parts.push(part),
+            }
+        }
+        return vec![parts.join("/")];
     }
     let base = if matches!(file, "lib.rs" | "main.rs" | "mod.rs") {
         dir.to_string()

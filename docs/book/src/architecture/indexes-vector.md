@@ -33,6 +33,9 @@ flowchart TD
 2. **Rescore.** Every candidate is scored again, in 64-bit arithmetic, from the value stored on the node. The
    best `k` are returned.
 
+**One search can look harder.** In [`engram.vector.search`](../reference/procedures-search.md#engramvectorsearch), `efSearch` widens the
+beam, and `exact: true` compares every vector.
+
 So **the score is always exact**, whichever way the candidate was found. Only *which* rows are found can be
 approximate, and only above the limit.
 

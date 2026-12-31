@@ -33,6 +33,7 @@ constraint_creation_failed = 2010
 request_invalid = 2011
 statement_timed_out = 2012
 index_not_found = 2013
+statement_stopped = 2014
 conflict = 3001
 transaction_start_failed = 3002
 transaction_commit_failed = 3003

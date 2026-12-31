@@ -5,16 +5,18 @@ drivers, or from inside your own program through a Rust crate or a C ABI.
 
 > **Before you rely on it.** No outside security test has been run, there is no replication or failover,
 > and one tenant's memory is only partly kept apart from another's. Do not expose a server to a network you do not
-> control. Read [SECURITY.md](SECURITY.md) and [Known limits](docs/book/src/known-limits.md) first.
+> control. 0.3.2 is also [not fully benchmarked yet](docs/book/src/release-notes-0-3-2.md).
+> Read [SECURITY.md](SECURITY.md) and [Known limits](docs/book/src/known-limits.md) first.
 
 ## What it does
 
 | area | what you get |
 |---|---|
-| Query language | openCypher. **3,769 of 3,773** evaluated TCK scenarios pass, and CI fails if the number drops |
+| Query language | openCypher. **3,772 of 3,776** evaluated TCK scenarios pass, and CI fails if the number drops |
 | Protocol | Bolt 6.0 and 5.0 to 5.8 |
 | Storage | multi-version, with a write-ahead log synced before every acknowledgement, and graphs larger than memory |
 | Search | range, full-text, trigram, vector and sparse indexes, and hybrid search |
+| Text to vectors | [from an embedding service, a built-in model or your own function](docs/book/src/using/text-to-vectors.md) |
 | Algorithms | PageRank, components, shortest paths, communities, centrality |
 | Security | accounts, client certificates, OpenID Connect, roles, TLS, rate limits, an audit trail |
 | Encryption | data files encrypted by default, and chosen properties under keys of their own |

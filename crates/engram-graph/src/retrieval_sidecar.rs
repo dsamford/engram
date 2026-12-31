@@ -83,12 +83,15 @@ pub(crate) enum Kind {
     Vector,
     /// A relationship vector index.
     RelVector,
+    /// An algorithm's kept result (`crate::algo::kept`): no index's, and named
+    /// so that whatever clears a graph's or a realm's sidecars takes it.
+    Kept,
 }
 
 impl Kind {
     fn tag(self) -> &'static str {
         match self {
-            Kind::Vector => "vec",
+            Kind::Vector | Kind::Kept => "vec",
             Kind::RelVector => "rvec",
         }
     }
@@ -97,8 +100,15 @@ impl Kind {
         match self {
             Kind::Vector => 1,
             Kind::RelVector => 2,
+            Kind::Kept => 3,
         }
     }
+}
+
+/// How the files of the kept results of the graph `(realm, ns)` begin: a vector
+/// index's coordinate, then a word no index's hash is.
+pub(crate) fn kept_prefix(realm: Realm, ns: Namespace) -> String {
+    format!("{}-{:08x}{:08x}-kept-", Kind::Kept.tag(), realm.0, ns.0)
 }
 
 /// Which index a sidecar is of: the coordinate, the index, the property.
@@ -116,6 +126,10 @@ impl Identity<'_> {
     /// files never collide; the index's name hashed, since a name may hold any
     /// character. The binding, not the name, is what refuses a moved file.
     pub(crate) fn path(&self, dir: &Path) -> PathBuf {
+        if self.kind == Kind::Kept {
+            // `index` is a hash already.
+            return dir.join(format!("{}{}.egrx", kept_prefix(self.realm, self.ns), self.index));
+        }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in self.index.as_bytes() {
             h ^= u64::from(*b);
@@ -204,6 +218,12 @@ impl<'a> Writer<'a> {
 
     /// Write the footer, sync, and publish under the index's name.
     pub(crate) fn finish(mut self) -> Result<(), GraphError> {
+        self.close_off()?;
+        self.publish()
+    }
+
+    /// Write the footer and sync: the file is whole, under its temporary name.
+    pub(crate) fn close_off(&mut self) -> Result<(), GraphError> {
         let mut footer = Vec::with_capacity(FOOTER);
         footer.extend_from_slice(&self.records.to_le_bytes());
         footer.extend_from_slice(&self.vintage.to_le_bytes());
@@ -213,6 +233,18 @@ impl<'a> Writer<'a> {
         self.out.write_all(&footer).map_err(io)?;
         self.out.flush().map_err(io)?;
         self.out.get_ref().sync_all().map_err(io)?;
+        Ok(())
+    }
+
+    /// Whether the file has its name.
+    pub(crate) fn published(&self) -> bool {
+        self.done
+    }
+
+    /// Give the file [`Writer::close_off`] made whole its name. An error leaves
+    /// the file that had the name in its place, unless
+    /// [`Writer::published`].
+    pub(crate) fn publish(&mut self) -> Result<(), GraphError> {
         // Windows refuses a rename onto an existing file; on the platforms the
         // server runs on the rename replaces atomically.
         if cfg!(windows) && self.path.exists() {
@@ -250,6 +282,15 @@ pub(crate) enum Unloaded {
     /// It could not be read for a reason of the work reading it — outside
     /// its key view, keys unavailable. Nothing about the file is judged.
     Failed(StoreError),
+}
+
+/// Why a read of a record failed: the file ends before the record does, or the
+/// read itself failed, which says nothing of the file.
+pub(crate) fn not_read(e: &std::io::Error) -> Unloaded {
+    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+        return Unloaded::Refused("cut short".into());
+    }
+    Unloaded::Refused(format!("unreadable: {e}"))
 }
 
 /// Reads one sidecar, record by record, each opened under its binding.
@@ -305,6 +346,16 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// The build its footer names, which every record is bound to.
+    pub(crate) fn vintage(&self) -> u64 {
+        self.vintage
+    }
+
+    /// The bytes of its records.
+    pub(crate) fn size(&self) -> u64 {
+        self.end
+    }
+
     /// The next record, opened; `Ok(None)` after the last one.
     pub(crate) fn next_record(&mut self) -> Result<Option<Vec<u8>>, Unloaded> {
         let pos = self.file.stream_position().map_err(|e| Unloaded::Refused(format!("unreadable: {e}")))?;
@@ -316,13 +367,13 @@ impl<'a> Reader<'a> {
             };
         }
         let mut len = [0u8; 8];
-        self.file.read_exact(&mut len).map_err(|_| Unloaded::Refused("cut short".into()))?;
+        self.file.read_exact(&mut len).map_err(|e| not_read(&e))?;
         let len = u64::from_le_bytes(len);
         if len > RECORD_MAX || pos + 8 + len > self.end {
             return Err(Unloaded::Refused("a record longer than its file".into()));
         }
         let mut sealed = vec![0u8; len as usize];
-        self.file.read_exact(&mut sealed).map_err(|_| Unloaded::Refused("cut short".into()))?;
+        self.file.read_exact(&mut sealed).map_err(|e| not_read(&e))?;
         let binding = self.id.binding(self.next, self.vintage);
         self.next += 1;
         match self.store.open_retrieval_record(self.id.realm, self.id.ns, &binding, &sealed) {
@@ -438,7 +489,10 @@ pub fn remove_namespace_sidecars(dir: &Path, realm: Realm, ns: Namespace) -> usi
 
 /// Remove the retrieval sidecars of the graph `(realm, ns)` in `dir` whose
 /// index is not one of `keep` — an index dropped, or its property encrypted,
-/// while a crash kept its files (the #28 review, minor 6). The count removed.
+/// while a crash kept its files (the #28 review, minor 6). An algorithm's kept
+/// result is no index's: it is judged by what it was computed from
+/// (`Graph::sweep_kept_results`), and a temporary of one goes here as any does.
+/// The count removed.
 pub(crate) fn remove_orphan_sidecars(dir: &Path, realm: Realm, ns: Namespace, keep: &[&str]) -> usize {
     let coord = format!("{:08x}{:08x}-", realm.0, ns.0);
     let kept: Vec<String> = keep
@@ -450,11 +504,13 @@ pub(crate) fn remove_orphan_sidecars(dir: &Path, realm: Realm, ns: Namespace, ke
             })
         })
         .collect();
+    let results = kept_prefix(realm, ns);
     remove_matching(dir, |name| {
         let ours = [Kind::Vector, Kind::RelVector]
             .iter()
             .any(|k| name.starts_with(&format!("{}-{coord}", k.tag())))
-            && is_sidecar_file(name);
+            && is_sidecar_file(name)
+            && !(name.starts_with(&results) && name.ends_with(".egrx"));
         ours && !kept.iter().any(|s| name.starts_with(&format!("{s}.")))
     })
 }

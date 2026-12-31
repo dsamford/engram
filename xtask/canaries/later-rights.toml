@@ -1,0 +1,268 @@
+# A right that came after the first eleven: stored where an older version does not look, and void once such a version
+# has changed the catalogue, but a deny.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-later-rights-are-stored-where-older-versions-read"
+gate = "D3"
+what = "a grant of a right that came later is stored among those every version reads, and an older version refuses to start over it"
+file = "crates/engram-authz/src/catalogue.rs"
+old = '''
+    right_number(a) > EARLIER_RIGHTS
+'''
+new = '''
+    right_number(a) > EARLIER_RIGHTS + 100
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::a_later_right_is_under_a_kind_of_its_own_and_stands_while_only_this_version_writes"
+expect = "a right an older version does not know is where it reads grants"
+
+[[canary]]
+name = "d3-later-rights-outlive-a-change-by-an-older-version"
+gate = "D3"
+what = "a role an older version dropped and made anew has the right again that the first one had"
+file = "crates/engram-server/src/admin/later_rights.rs"
+old = '''
+falls(engram_authz::right_number(g.action()), knew, since);
+'''
+new = '''
+falls(engram_authz::right_number(g.action()), knew, since && knew == 0);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::a_grant_is_void_once_a_version_that_does_not_know_it_changed_the_catalogue"
+expect = "a right went to a role made anew by an older version"
+
+[[canary]]
+name = "d3-later-rights-a-deny-goes-with-the-grants"
+gate = "D3"
+what = "a deny is taken away with the grants an older version may have orphaned, and lets in whom it kept out"
+file = "crates/engram-server/src/admin/later_rights.rs"
+old = '''
+.filter(|g| g.effect() == Effect::Allow));
+'''
+new = '''
+.filter(|g| !g.role().is_empty()));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::a_grant_is_void_once_a_version_that_does_not_know_it_changed_the_catalogue"
+expect = "a right went to a role made anew by an older version"
+
+[[canary]]
+name = "d3-later-rights-a-change-revives-what-is-void"
+gate = "D3"
+what = "a change made before the void grants are gone marks the catalogue as sound, and the next start gives them out again"
+file = "crates/engram-server/src/admin/later_rights.rs"
+old = '''
+        if self.0.is_empty() {
+            let mark = mark(store, &writes);
+'''
+new = '''
+        if self.0.len() < usize::MAX {
+            let mark = mark(store, &writes);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::a_grant_is_void_once_a_version_that_does_not_know_it_changed_the_catalogue"
+expect = "a void grant came back at the next start"
+
+[[canary]]
+name = "d3-later-rights-go-without-a-record"
+gate = "D3"
+what = "a void grant is taken away though the audit trail did not take the record of it"
+file = "crates/engram-server/src/admin/later_rights.rs"
+old = '''
+            if let Err(e) = record(realm, event) {
+                return stopped(e);
+            }
+'''
+new = '''
+            let _ = record(realm, event);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::a_grant_is_void_once_a_version_that_does_not_know_it_changed_the_catalogue"
+expect = "a grant went that no record names"
+
+[[canary]]
+name = "d3-later-rights-a-mark-of-one-who-knew-less-counts"
+gate = "D3"
+what = "a grant stands by the mark of a version that did not know its right"
+file = "crates/engram-server/src/admin/later_rights.rs"
+old = '''
+    since || right > knew
+'''
+new = '''
+    since || right > knew.max(KNOWN)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::a_grant_is_void_without_a_mark_of_one_who_knows_its_right"
+expect = "a grant stands or falls by a mark: one who knew less"
+
+[[canary]]
+name = "d3-later-rights-a-right-to-come-stops-the-start"
+gate = "D3"
+what = "a grant of a right of a later version refuses the start of this one"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+                Err(e @ CatalogueError::UnknownRight(..)) => {
+'''
+new = '''
+                Err(e @ CatalogueError::UnknownRight(0, _)) => {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::what_has_no_role_goes_and_a_right_to_come_stays"
+expect = "a start over a right to come"
+
+[[canary]]
+name = "d3-later-rights-an-unknown-one-among-the-earlier-is-passed-over"
+gate = "D3"
+what = "a grant that can't be read among those every version reads is passed over, and a policy with a fact missing is served"
+file = "crates/engram-authz/src/catalogue.rs"
+old = '''
+                Err(e) if kind == Kind::LATER_GRANT || !matches!(e, CatalogueError::UnknownRight(..)) => return Err(e),
+'''
+new = '''
+                Err(e) => return Err(e),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::a_right_nobody_knows_among_the_earlier_ones_refuses_the_start"
+expect = "among the earlier"
+
+[[canary]]
+name = "d3-later-rights-a-row-taken-away-is-not-seen"
+gate = "D3"
+what = "a role an older version dropped, and the configuration file declares since, hands its old right to whoever the file names"
+file = "crates/engram-server/src/admin/later_rights.rs"
+old = '''
+        let since = newer || others;
+'''
+new = '''
+        let since = newer || (others && at == 0);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::a_role_dropped_there_and_declared_by_the_file_since_has_no_right_of_the_old_one"
+expect = "a dropped role's right went to the one the file declares"
+
+[[canary]]
+name = "d3-later-rights-members-moved-there-find-one"
+gate = "D3"
+what = "an organisation whose own binding an older version took away finds a right in the realm an older binding puts it in"
+file = "crates/engram-server/src/admin/later_rights.rs"
+old = '''
+    Kind::ORG_BINDING,
+    Kind::SUBJECT_REVOCATION,
+    Kind::LEGAL_HOLD,
+];
+'''
+new = '''
+    Kind::BLOB_T1,
+    Kind::SUBJECT_REVOCATION,
+    Kind::LEGAL_HOLD,
+];
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::members_an_unbinding_there_moved_have_no_right_where_they_come_to"
+expect = "members moved by an older version found a later right there"
+
+[[canary]]
+name = "d3-later-rights-the-mark-is-of-before-the-change"
+gate = "D3"
+what = "the mark says which rows there were before a change and not after it, so the next start takes every later right away"
+file = "crates/engram-server/src/admin/later_rights.rs"
+old = '''
+                keys.remove(&(kind.byte(), body.clone()));
+'''
+new = '''
+                let _ = (kind, body);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::what_this_version_takes_away_itself_makes_nothing_void"
+expect = "a later right fell by this version's own hand"
+
+[[canary]]
+name = "d3-later-rights-a-mark-of-another-form-counts"
+gate = "D3"
+what = "a mark of a form this version does not know is read as one of its own"
+file = "crates/engram-server/src/admin/later_rights.rs"
+old = '''
+                [FORM, knew, said @ ..] => (*knew, said, *at),
+'''
+new = '''
+                [_, knew, said @ ..] => (*knew, said, *at),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::a_grant_is_void_without_a_mark_of_one_who_knows_its_right"
+expect = "a grant stands or falls by a mark: another form"
+
+[[canary]]
+name = "d3-later-rights-the-next-right-stands-by-the-mark-before-it"
+gate = "D3"
+what = "a right that came after the writer of the mark stands by it, where the reader knows more rights than that"
+file = "crates/engram-server/src/admin/later_rights.rs"
+old = '''
+    since || right > knew
+'''
+new = '''
+    since || (right > knew && right <= KNOWN)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::the_mark_of_one_who_knew_twelve_keeps_the_twelfth_and_voids_the_thirteenth"
+expect = "the thirteenth stood by the mark of one who did not know it"
+
+[[canary]]
+name = "d3-later-rights-one-to-come-stays-behind-at-a-first-encryption"
+gate = "D3"
+what = "a right this version passes over stays under its old key when the directory is encrypted, and a later version does not start"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+    if sealed && !was_settled {
+        for (body, value) in to_come {
+'''
+new = '''
+    if !sealed && !was_settled {
+        for (body, value) in to_come {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::later_rights::tests::a_first_encryption_moves_a_right_to_come_too"
+expect = "a right to come is under the key a later version refuses"

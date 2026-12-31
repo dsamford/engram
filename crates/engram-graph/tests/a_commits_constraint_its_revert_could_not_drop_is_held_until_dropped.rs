@@ -77,7 +77,7 @@ fn commit(g: &Graph, txn: GraphTxn) -> Result<(), engram_graph::GraphError> {
 
 /// The constraints `SHOW CONSTRAINTS` lists.
 fn constraints(g: &Graph) -> Vec<String> {
-    run(g, "SHOW CONSTRAINTS")
+    run(g, "SHOW CONSTRAINTS YIELD name")
         .expect("show")
         .into_iter()
         .filter_map(|r| match r.into_iter().next() {

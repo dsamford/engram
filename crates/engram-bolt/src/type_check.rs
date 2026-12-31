@@ -21,6 +21,8 @@
 //!   were named lately is the one thing every session shares ([`TypeCheck`]): it shapes the operator's log alone.
 //! - The check itself cannot refuse anything here, and it cannot fail the statement: it is bounded, and a panic in it
 //!   is caught, counted ([`FAILED`]), named by the digest alone, and the statement passes.
+//!
+//! The refusing mode answers the same verdict to the client instead (`refuse`).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -28,6 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use engram_cypher::typecheck::{self, Mismatch, Ty};
 use engram_cypher::{Stmt, Value};
+
+mod refuse;
 
 /// Executions the check would refuse, in report mode, since the process started.
 pub static WOULD_REFUSE: AtomicU64 = AtomicU64::new(0);
@@ -112,11 +116,13 @@ impl Verdicts {
     }
 }
 
-/// The report mode's shared part, one for the server ([`crate::server::BoltServer::set_type_check`]): which digests
-/// the log named lately, so one is named once a minute however many sessions run it. No verdict is in it.
+/// The check's shared part, one for the server ([`crate::server::BoltServer::set_type_check`]): which digests the log
+/// named lately, so one is named once a minute however many sessions run it, and whether a statement it would refuse
+/// is refused ([`TypeCheck::refusing`]) or only reported. No verdict is in it.
 #[derive(Default)]
 pub struct TypeCheck {
     logged: Mutex<BTreeMap<u64, u64>>,
+    refuses: bool,
 }
 
 impl TypeCheck {
@@ -142,35 +148,7 @@ impl TypeCheck {
         digest: impl FnOnce() -> u64,
         now_us: Option<u64>,
     ) {
-        if verdicts.whose.as_ref().map(|(i, s)| (i.as_str(), s.as_str())) != whose {
-            verdicts.kept.clear();
-            verdicts.whose = whose.map(|(i, s)| (i.to_string(), s.to_string()));
-        }
-        let key = key_of(text, params);
-        let verdict = match verdicts.kept.get(&key) {
-            Some(v) => v.clone(),
-            None => {
-                VERDICTS_CHECKED.fetch_add(1, Ordering::Relaxed);
-                let typed: BTreeMap<String, Ty> =
-                    params.iter().map(|(k, v)| (k.clone(), typecheck::param_type(v))).collect();
-                let v = match checked(stmt, &typed) {
-                    Some(Ok(())) => Verdict::Passes,
-                    Some(Err(m)) => Verdict::WouldRefuse(Box::new(m)),
-                    None => {
-                        FAILED.fetch_add(1, Ordering::Relaxed);
-                        Verdict::Failed
-                    }
-                };
-                if keep {
-                    if verdicts.kept.len() >= VERDICTS_PER_CONNECTION {
-                        verdicts.kept.clear();
-                    }
-                    verdicts.kept.insert(key, v.clone());
-                }
-                v
-            }
-        };
-        match verdict {
+        match self.verdict(verdicts, whose, keep, text, stmt, params) {
             Verdict::Passes => {}
             Verdict::WouldRefuse(m) => {
                 WOULD_REFUSE.fetch_add(1, Ordering::Relaxed);
@@ -194,6 +172,44 @@ impl TypeCheck {
                 }
             }
         }
+    }
+
+    /// The verdict for `stmt`, parsed from `text`, run with `params` by the principal `whose`: the one the
+    /// connection's `verdicts` hold, or worked out now and kept there when `keep`.
+    fn verdict(
+        &self,
+        verdicts: &mut Verdicts,
+        whose: Option<(&str, &str)>,
+        keep: bool,
+        text: &str,
+        stmt: &Stmt,
+        params: &BTreeMap<String, Value>,
+    ) -> Verdict {
+        if verdicts.whose.as_ref().map(|(i, s)| (i.as_str(), s.as_str())) != whose {
+            verdicts.kept.clear();
+            verdicts.whose = whose.map(|(i, s)| (i.to_string(), s.to_string()));
+        }
+        let key = key_of(text, params);
+        if let Some(v) = verdicts.kept.get(&key) {
+            return v.clone();
+        }
+        VERDICTS_CHECKED.fetch_add(1, Ordering::Relaxed);
+        let typed: BTreeMap<String, Ty> = params.iter().map(|(k, v)| (k.clone(), typecheck::param_type(v))).collect();
+        let v = match checked(stmt, &typed) {
+            Some(Ok(())) => Verdict::Passes,
+            Some(Err(m)) => Verdict::WouldRefuse(Box::new(m)),
+            None => {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                Verdict::Failed
+            }
+        };
+        if keep {
+            if verdicts.kept.len() >= VERDICTS_PER_CONNECTION {
+                verdicts.kept.clear();
+            }
+            verdicts.kept.insert(key, v.clone());
+        }
+        v
     }
 
     /// Whether `digest` is to be named now: not named in the last [`LOG_EVERY_US`], or never.

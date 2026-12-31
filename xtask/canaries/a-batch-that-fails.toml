@@ -1,0 +1,147 @@
+# `CALL { .. } IN TRANSACTIONS ON ERROR CONTINUE | BREAK | FAIL REPORT STATUS AS s`: what a
+# failed batch leaves, what is not gone past, and what its status tells.
+
+[[canary]]
+name = "d3-a-statement-goes-on-past-what-must-end-it"
+gate = "D3"
+what = "ON ERROR CONTINUE and BREAK go on past a denial, a stop and a refusal for memory as past a fault of the batch's data"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        | RunError::HintRefused(_)
+        | RunError::Saturated => None,
+'''
+new = '''
+        | RunError::HintRefused(_)
+        | RunError::Saturated => Some("statement"),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::passed_over_tests::a_failed_batch_is_passed_over_for_its_datas_faults_alone"
+expect = "a statement would go on past what must end it"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_denial_in_the_graphs_own_form_makes_one_audit_record_with_its_principal"
+fn = "a_denial_in_a_second_batch_ends_the_statement_with_one_record"
+expect = "CONTINUE went on past a denial"
+
+[[canary]]
+name = "d3-a-statement-goes-on-past-a-commit-whose-outcome-is-unknown"
+gate = "D3"
+what = "ON ERROR CONTINUE goes on past a log that failed as a batch committed, and its status says the batch was not committed, though a start may find it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            | GraphError::LogRewritten
+            | GraphError::ColumnsChanged => None,
+'''
+new = '''
+            | GraphError::LogRewritten
+            | GraphError::ColumnsChanged => Some("graph"),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_that_fails_is_gone_past_as_its_statement_says"
+fn = "a_commit_whose_outcome_is_unknown_ends_the_statement"
+expect = "went on past a commit whose outcome is unknown"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::passed_over_tests::a_failed_batch_is_passed_over_for_its_datas_faults_alone"
+expect = "a statement would go on past what must end it"
+
+[[canary]]
+name = "d3-a-restricted-session-is-told-of-others-row-by-row"
+gate = "D3"
+what = "ON ERROR CONTINUE goes past a constraint, a conflict or an entity gone in a session that does not see all of the graph, and tells it row by row which of its values a hidden node holds"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let unlimited = |kind: &'static str| (!limited).then_some(kind);
+'''
+new = '''
+    let unlimited = |kind: &'static str| (!limited || !kind.is_empty()).then_some(kind);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_that_fails_is_gone_past_as_its_statement_says"
+fn = "a_restricted_session_is_not_told_of_others_row_by_row"
+expect = "a restricted session was told which of its values a hidden node holds"
+
+[[canary]]
+name = "d3-a-batch-is-begun-behind-on-error-break"
+gate = "D3"
+what = "ON ERROR BREAK runs the batches after the one that failed, as CONTINUE does"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if on_error == OnError::Break {
+'''
+new = '''
+        if on_error == OnError::Break && from >= rows.len() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_that_fails_is_gone_past_as_its_statement_says"
+fn = "each_mode_leaves_its_rows_and_its_batches"
+expect = "a batch was begun behind BREAK"
+
+[[canary]]
+name = "d3-a-failed-batchs-rows-are-kept"
+gate = "D3"
+what = "the rows the body left before its batch failed go on beside the batch's own, though what they stand for was undone"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        out.truncate(mark);
+        held.rows(out.len(), || 0)?;
+'''
+new = '''
+        held.rows(out.len(), || 0)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_that_fails_is_gone_past_as_its_statement_says"
+fn = "what_a_failed_batch_gathered_is_let_go_of"
+expect = "the rows of a failed batch went on"
+
+[[canary]]
+name = "d3-an-errors-text-is-told-beside-an-encrypted-property"
+gate = "D3"
+what = "a failed batch's status holds the error's text on a graph with an encrypted property, so a value computed from it can be stored in an ordinary one in the clear"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if !graph.columns.load().is_empty() || crate::federation::mentions_elsewhere(graph, body) {
+'''
+new = '''
+    if crate::federation::mentions_elsewhere(graph, body) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_that_fails_is_gone_past_as_its_statement_says"
+fn = "beside_an_encrypted_property_an_error_is_told_by_its_kind"
+expect = "an error's text was told where it may hold an encrypted value"
+
+[[canary]]
+name = "d3-on-error-continue-is-taken-with-no-transaction-to-undo"
+gate = "D3"
+what = "ON ERROR CONTINUE is run in a statement that publishes each write as it runs, so a batch that fails leaves what it wrote"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        // Nor has a statement that publishes each write as it runs.
+        if !graph.in_txn() {
+'''
+new = '''
+        // Nor has a statement that publishes each write as it runs.
+        if !graph.in_txn() && rows == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_that_fails_is_gone_past_as_its_statement_says"
+fn = "it_is_refused_where_no_batch_can_be_undone"
+expect = "was begun where nothing can undo its batch"

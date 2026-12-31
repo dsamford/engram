@@ -177,9 +177,9 @@ const CAPABILITY_CHAPTERS: [&str; 2] = ["using/", "reference/"];
 /// and it must be one the administrative grammar has. A new clause in the
 /// book's examples fails here by name, and its word belongs in this list.
 const QUERY_WORDS: &[&str] = &[
-    "AND", "AS", "CALL", "CASE", "CREATE", "DELETE", "DETACH", "DROP", "ELSE", "END", "EXPLAIN",
-    "FOR", "FOREACH", "LIMIT", "LOAD", "MATCH", "MERGE", "NOT", "ON", "OPTIONAL", "OPTIONS", "OR",
-    "ORDER", "PROFILE", "REMOVE", "RETURN", "SEARCH", "SET", "SHOW", "SKIP", "THEN", "UNION",
+    "AND", "AS", "CALL", "CASE", "CREATE", "CYPHER", "DELETE", "DETACH", "DROP", "ELSE", "END", "EXPLAIN",
+    "FILTER", "FOR", "FOREACH", "INSERT", "LET", "LIMIT", "LOAD", "MATCH", "MERGE", "NOT", "ON", "OPTIONAL", "OPTIONS", "OR",
+    "ORDER", "PROFILE", "REMOVE", "RETURN", "SEARCH", "SET", "SHOW", "SKIP", "TERMINATE", "THEN", "UNION",
     "UNWIND", "USE", "VECTOR", "WHEN", "WHERE", "WITH", "XOR", "YIELD",
 ];
 /// The two words a line of a `cypher` block opens with that belong to the
@@ -190,10 +190,10 @@ const QUERY_WORDS: &[&str] = &[
 /// A new two-word clause in the book's examples fails here by name, and its
 /// pair belongs in this list.
 const QUERY_HEADS: &[&str] = &[
-    "CREATE CONSTRAINT", "CREATE FULLTEXT", "CREATE INDEX", "CREATE RANGE", "CREATE SPARSE", "CREATE TRIGRAM",
-    "CREATE VECTOR", "DETACH DELETE", "DROP CONSTRAINT", "DROP INDEX", "OPTIONAL MATCH",
-    "ORDER BY", "RETURN DISTINCT", "SHOW CONSTRAINTS", "SHOW INDEXES", "SHOW VECTOR",
-    "USE NAMESPACE", "VECTOR INDEX",
+    "CREATE CONSTRAINT", "CREATE FULLTEXT", "CREATE INDEX", "CREATE POINT", "CREATE RANGE", "CREATE SPARSE", "CREATE TRIGRAM",
+    "CREATE VECTOR", "DETACH DELETE", "DROP CONSTRAINT", "DROP INDEX", "LOAD CSV", "MATCH REPEATABLE",
+    "OPTIONAL CALL", "OPTIONAL MATCH", "ORDER BY", "RETURN DISTINCT", "SHOW CONSTRAINTS", "SHOW FUNCTIONS", "SHOW INDEXES",
+    "SHOW PROCEDURES", "SHOW TRANSACTIONS", "SHOW VECTOR", "TERMINATE TRANSACTIONS", "USE NAMESPACE", "VECTOR INDEX",
 ];
 /// The struct the configuration file's top level is read into, from which
 /// every section's table is found by the field it is read into.
@@ -211,6 +211,12 @@ const PARSE_LEVEL_ROWS: usize = 0;
 /// unless this is raised beside it, in the open, and a row given a test
 /// lowers it.
 const UNTESTED_ROWS: usize = 0;
+/// Rows of what the tree holds and nothing serves yet, each with what it
+/// waits for (`unserved: why`): no page names it and no test drives it
+/// through its surface, for there is no way there. Exactly this many, as
+/// [`UNTESTED_ROWS`]: a new one is raised beside it, in the open. A page that
+/// names one fails the gate, so the row is given its test with the page.
+const UNSERVED_ROWS: usize = 0;
 /// The crates whose tests reach a capability as a client or a program does:
 /// the server, over Bolt or by running its binary, and the embedded library.
 /// A row's test is one of theirs. An engine crate's test calls the engine's
@@ -254,11 +260,12 @@ const ENGINE_ENTRY_POINTS: [&str; 2] = ["run_stmt", "run_query"];
 /// directory prepared and its store opened — each debt the reach rule above
 /// holds exactly: a row not listed must reach the server or the library, and
 /// a listed row whose test comes to reach one is a finding until it is taken
-/// off. None is listed: the twelve that were (the audit trail's settings,
+/// off. One is listed; the twelve that were (the audit trail's settings,
 /// `[keys] max_resident_keys` and `[encryption] at_rest`) are each held by a
 /// test of a server booted and reached over TLS, or of the shipped binary
-/// (ledger L-1722). A row added here is debt again, said by name.
-const IN_PROCESS_ROWS: &[&str] = &[];
+/// (ledger L-1722). A row added here is debt again, said by name: the longest
+/// pin is asked over a connection to a host started in the test's own process.
+const IN_PROCESS_ROWS: &[&str] = &["[limits] snapshot_pin_max_secs"];
 /// The procedure catalogue: every procedure a `CALL` reaches, by the name
 /// the book writes.
 const PROCEDURE_CATALOGUE: &str = "crates/engram-proc/src/lib.rs";
@@ -1017,6 +1024,7 @@ fn surfaces(
         cli_src: &read(CLI_SOURCE).unwrap_or_default(),
         catalogue: &read(PROCEDURE_CATALOGUE).unwrap_or_default(),
         untested_allowance: UNTESTED_ROWS,
+        unserved_allowance: UNSERVED_ROWS,
         end_to_end: &END_TO_END_CRATES,
         entries: &END_TO_END_ENTRIES,
         in_process: IN_PROCESS_ROWS,
@@ -1046,7 +1054,7 @@ fn surfaces(
     format!(
         "surfaces: {} statement(s), {} configuration key(s), {} subcommand(s), {} command-like flag(s) \
          and {} procedure(s) named across {} page(s), {} statement form(s) in the grammar, {} row(s) in \
-         {SURFACES}, {} of them held at the parse level only, {} with a listed reason in place of a \
+         {SURFACES}, {} of them held at the parse level only, {UNSERVED_ROWS} that nothing serves yet, {} with a listed reason in place of a \
          test and {} with a test that drives the server's own code in-process ({})",
         check.statements,
         check.keys,
@@ -1454,6 +1462,7 @@ fn surface_canary_with(end_to_end: &[&str], entries: &Entries<'_>) -> Option<Str
         cli_src: "",
         catalogue: "",
         untested_allowance: 0,
+        unserved_allowance: 0,
         end_to_end,
         entries,
         in_process: &[],
@@ -1512,6 +1521,9 @@ struct SurfaceInputs<'a> {
     /// How many rows the register holds with a listed reason in place of a
     /// test: exactly this many ([`UNTESTED_ROWS`]).
     untested_allowance: usize,
+    /// How many rows the register holds of what nothing serves yet: exactly
+    /// this many ([`UNSERVED_ROWS`]).
+    unserved_allowance: usize,
     /// The crates a row's test may be one of ([`END_TO_END_CRATES`]), each
     /// as its directory with a trailing `/`.
     end_to_end: &'a [&'a str],
@@ -1671,6 +1683,7 @@ fn check_surfaces(inp: &SurfaceInputs<'_>) -> SurfaceCheck {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut written = 0usize;
     let mut untested = 0usize;
+    let mut unserved_rows = 0usize;
     // The listed in-process rows the register holds with a test.
     let mut in_process_seen: BTreeSet<String> = BTreeSet::new();
     for (i, raw) in inp.register.lines().enumerate() {
@@ -1721,8 +1734,16 @@ fn check_surfaces(inp: &SurfaceInputs<'_>) -> SurfaceCheck {
         };
         // A listed reason in place of a test: counted, and held to its
         // allowance below.
+        let unserved = test.strip_prefix("unserved:").map(str::trim);
         let reason = test.strip_prefix("untested:").map(str::trim);
-        if let Some(why) = reason {
+        if let Some(why) = unserved {
+            unserved_rows += 1;
+            if why.is_empty() {
+                findings.push(format!(
+                    "{at}: `{capability}` is listed unserved and says not what it waits for: say it, or name the test"
+                ));
+            }
+        } else if let Some(why) = reason {
             untested += 1;
             if why.is_empty() {
                 findings.push(format!(
@@ -1800,7 +1821,18 @@ fn check_surfaces(inp: &SurfaceInputs<'_>) -> SurfaceCheck {
         // capability the book never promised. A procedure's row is held to
         // the catalogue instead, which declares every one the engine takes:
         // the book names the algorithms as a grid, not one by one.
-        if surface != Surface::Procedure && !named.iter().any(|n| covers(&row, n)) {
+        // What nothing serves yet is named by none, and the page that names
+        // it comes with its test.
+        let on_a_page = named.iter().find(|n| covers(&row, n));
+        if unserved.is_some() {
+            if let Some(n) = on_a_page {
+                findings.push(format!(
+                    "{at}: `{capability}` is listed unserved, and {} names it: the book promises what nothing \
+                     serves. Take it off the page, or give the row the test that drives it",
+                    n.at
+                ));
+            }
+        } else if surface != Surface::Procedure && on_a_page.is_none() {
             findings.push(format!(
                 "{at}: `{capability}` is named by no page of the book's using and reference \
                  chapters: take the row out, or document what it reaches"
@@ -1810,7 +1842,7 @@ fn check_surfaces(inp: &SurfaceInputs<'_>) -> SurfaceCheck {
         // Its test exists, is a test a gate runs, is one of the server's or
         // the library's, and reaches the surface itself: in what it, or a
         // helper it calls, sends or writes.
-        if !test.is_empty() && reason.is_none() {
+        if !test.is_empty() && reason.is_none() && unserved.is_none() {
             let mut end_to_end = true;
             if let Some((path, _)) = test.split_once("::")
                 && !inp.end_to_end.iter().any(|c| path.starts_with(c))
@@ -1912,6 +1944,16 @@ fn check_surfaces(inp: &SurfaceInputs<'_>) -> SurfaceCheck {
             "{SURFACES} holds {untested} row(s) with a listed reason in place of a test, fewer than the \
              {untested_allowance} it is allowed: lower UNTESTED_ROWS in xtask/src/docs.rs to {untested}, \
              so the allowance follows the register down"
+        ));
+    }
+
+    // ── The rows nothing serves yet: counted, and held to their allowance ──
+    let unserved_allowance = inp.unserved_allowance;
+    if unserved_rows != unserved_allowance {
+        findings.push(format!(
+            "{SURFACES} holds {unserved_rows} row(s) of what nothing serves yet (`unserved: why`), and \
+             UNSERVED_ROWS in xtask/src/docs.rs says {unserved_allowance}: raise it in the same change, where a \
+             reviewer sees it, or lower it as a row is given its test"
         ));
     }
 
@@ -4468,6 +4510,7 @@ struct FilePki {
             cli_src: "",
             catalogue: "",
             untested_allowance: 0,
+            unserved_allowance: 0,
             end_to_end: &["crates/s/"],
             entries: &FIXTURE_ENTRIES,
             in_process: &[],
@@ -4544,12 +4587,12 @@ CALL db.labels() YIELD label RETURN label
     /// The register check over `page` and `register` with the CLI and the
     /// catalogue above, allowing `untested` rows with a listed reason.
     fn command_findings(page: &str, register: &str, untested: usize) -> Vec<String> {
-        command_findings_listing(page, register, untested, &[])
+        command_findings_listing(page, register, untested, 0, &[])
     }
 
     /// [`command_findings`], with `in_process` listed as rows whose tests
     /// drive the server's own code in-process (`IN_PROCESS_ROWS`).
-    fn command_findings_listing(page: &str, register: &str, untested: usize, in_process: &[&str]) -> Vec<String> {
+    fn command_findings_listing(page: &str, register: &str, untested: usize, unserved: usize, in_process: &[&str]) -> Vec<String> {
         let pages = vec![("reference/cli.md".to_string(), page.to_string())];
         check_surfaces(&SurfaceInputs {
             pages: &pages,
@@ -4562,6 +4605,7 @@ CALL db.labels() YIELD label RETURN label
             cli_src: CLI,
             catalogue: CATALOGUE,
             untested_allowance: untested,
+            unserved_allowance: unserved,
             end_to_end: &["crates/s/"],
             entries: &FIXTURE_ENTRIES,
             in_process,
@@ -4631,6 +4675,34 @@ engram.algo.wcc.stats | procedure | crates/s/tests/commands.rs::labels_and_files
             "--version | flag | untested:",
         );
         refused(&command_findings(COMMANDS_PAGE, &empty, 1), "gives no reason");
+    }
+
+    /// What the tree holds and nothing serves yet has a row that says what it
+    /// waits for, and no page and no test. Such a row is counted, and a page
+    /// that names what it holds fails the gate.
+    #[test]
+    fn a_row_nothing_serves_yet_waits_and_no_page_may_name_it() {
+        let whole = "\
+--hash-password | flag | crates/s/tests/commands.rs::a_password_is_hashed
+--version | flag | crates/s/tests/commands.rs::the_version_is_printed
+db.labels | procedure | crates/s/tests/commands.rs::labels_and_files
+engram.export.file | procedure | crates/s/tests/commands.rs::labels_and_files
+engram.checkpoint | procedure | crates/s/tests/commands.rs::labels_and_files
+engram.algo.wcc.stats | procedure | crates/s/tests/commands.rs::labels_and_files
+";
+        let of = |page: &str, register: &str, unserved: usize| command_findings_listing(page, register, 0, unserved, &[]);
+        // `--workers` is a setting: no page's naming of it asks for a row, and a row of it is one no page names.
+        let waiting = format!("{whole}--workers | flag | unserved: the pool is not built\n");
+        assert!(of(COMMANDS_PAGE, &waiting, 1).is_empty(), "{:#?}", of(COMMANDS_PAGE, &waiting, 1));
+        refused(&of(COMMANDS_PAGE, &waiting, 0), "UNSERVED_ROWS in xtask/src/docs.rs says 0");
+        refused(&of(COMMANDS_PAGE, whole, 1), "holds 0 row(s) of what nothing serves yet");
+        refused(&of(COMMANDS_PAGE, &format!("{whole}--workers | flag | unserved:\n"), 1), "says not what it waits for");
+        // Named by the page: the row must have its test.
+        let hidden = whole.replace(
+            "--version | flag | crates/s/tests/commands.rs::the_version_is_printed",
+            "--version | flag | unserved: not yet",
+        );
+        refused(&of(COMMANDS_PAGE, &hidden, 1), "`--version` is listed unserved, and reference/cli.md:7 names it");
     }
 
     /// A row's test reaches its capability as a client or a program does:
@@ -4709,12 +4781,12 @@ engram.algo.wcc.stats | procedure | crates/s/tests/commands.rs::labels_and_files
             "db.labels | procedure | crates/s/tests/commands.rs::labels_and_files",
             "db.labels | procedure | crates/s/tests/direct.rs::the_engine_alone",
         );
-        let listed = command_findings_listing(COMMANDS_PAGE, &direct, 0, &["db.labels"]);
+        let listed = command_findings_listing(COMMANDS_PAGE, &direct, 0, 0, &["db.labels"]);
         assert!(listed.is_empty(), "a listed row whose test drives the server's code in-process was refused: {listed:#?}");
 
         // The row's test reaches the server now, and the list still names it.
         refused(
-            &command_findings_listing(COMMANDS_PAGE, whole, 0, &["db.labels"]),
+            &command_findings_listing(COMMANDS_PAGE, whole, 0, 0, &["db.labels"]),
             "`db.labels` is listed in IN_PROCESS_ROWS (xtask/src/docs.rs) as a row whose test drives the server's \
              own code in-process, and `labels_and_files` now reaches the server or the library: take it off the \
              list, so the list follows the debt down",
@@ -4722,7 +4794,7 @@ engram.algo.wcc.stats | procedure | crates/s/tests/commands.rs::labels_and_files
 
         // The list names a capability no row of the register holds.
         refused(
-            &command_findings_listing(COMMANDS_PAGE, whole, 0, &["engram.no.such.row"]),
+            &command_findings_listing(COMMANDS_PAGE, whole, 0, 0, &["engram.no.such.row"]),
             "IN_PROCESS_ROWS (xtask/src/docs.rs) lists `engram.no.such.row`, which no row of",
         );
     }
@@ -4911,6 +4983,23 @@ engram.algo.wcc.stats | procedure | crates/s/tests/commands.rs::labels_and_files
             let at = format!("using/holds.md:{line} names");
             assert!(!findings.iter().any(|f| f.contains(&at)), "a query's line was refused: {findings:#?}");
         }
+    }
+
+    /// What a client asks beside the administrative grammar: clauses of two words, a query's options, and the statements on
+    /// transactions, which a session answers. Two words that begin nothing are refused though each opens a line alone.
+    #[test]
+    fn a_querys_two_word_openings_are_no_statements_the_grammar_lacks() {
+        let page = "```cypher\nLOAD CSV FROM 'file:///a.csv' AS row\nOPTIONAL CALL (n) { RETURN 1 AS one }\n\
+                    MATCH REPEATABLE ELEMENTS (a)-->{2}(b)\nCREATE POINT INDEX at FOR (s:Shop) ON (s.at)\n\
+                    CYPHER 25 runtime=parallel MATCH (n) RETURN n\nSHOW TRANSACTIONS YIELD transactionId\n\
+                    TERMINATE TRANSACTIONS 'neo4j-transaction-1'\nLOAD MATCH\nTERMINATE CALL\n```\n";
+        let findings = check(GRAMMAR, CONFIG, page, "");
+        for line in 2..=8 {
+            let at = format!("using/holds.md:{line} names");
+            assert!(!findings.iter().any(|f| f.contains(&at)), "a query's line was refused: {findings:#?}");
+        }
+        refused(&findings, "using/holds.md:9 names `LOAD MATCH`, which begins no statement");
+        refused(&findings, "using/holds.md:10 names `TERMINATE CALL`, which begins no statement");
     }
 
     /// A key is held to the table its section is read into, not to any table

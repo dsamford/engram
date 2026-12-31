@@ -93,6 +93,8 @@ fn procedure(name: &str) -> Result<&str, Error> {
 
 trait Runner {
     fn exec(&mut self, text: &str, params: Params) -> Result<ResultSet, Error>;
+    /// Have each later [`Runner::exec`] run for so long at most.
+    fn within(&mut self, timeout: std::time::Duration) -> Result<(), Error>;
 }
 
 impl Runner for Session {
@@ -104,13 +106,30 @@ impl Runner for Session {
         if self.in_detached_transaction() {
             return self.run_in_transaction(text, params);
         }
-        self.run(text, params).map(|rows| rows.into_result_set())
+        let options = crate::RunOptions {
+            timeout: self.typed_within,
+            ..crate::RunOptions::default()
+        };
+        self.run_with(text, params, &options).map(|rows| rows.into_result_set())
+    }
+
+    fn within(&mut self, timeout: std::time::Duration) -> Result<(), Error> {
+        self.typed_within = Some(timeout);
+        Ok(())
     }
 }
 
 impl Runner for Transaction<'_> {
     fn exec(&mut self, text: &str, params: Params) -> Result<ResultSet, Error> {
         self.run(text, params).map(|rows| rows.into_result_set())
+    }
+
+    fn within(&mut self, _timeout: std::time::Duration) -> Result<(), Error> {
+        Err(Error::new(
+            ErrorCode::TransactionState,
+            "a transaction's time is one for all its statements: give it as the transaction is opened \
+             (TxOptions::timeout)",
+        ))
     }
 }
 
@@ -123,6 +142,7 @@ impl Session {
     /// Typed operations on this session's graph. Each one is a statement
     /// of its own: a write is committed, and durable, when its call returns.
     pub fn graph(&mut self) -> Graph<'_> {
+        self.typed_within = None;
         Graph { on: self }
     }
 }
@@ -282,7 +302,7 @@ impl Graph<'_> {
 
     /// Delete a node. With `detach`, its relationships go with it; without,
     /// a node that still has relationships is refused
-    /// ([`ErrorCode::ExecutionFailed`]). `false` when there is no such node.
+    /// ([`ErrorCode::ConstraintViolation`]). `false` when there is no such node.
     pub fn delete_node(&mut self, id: u64, detach: bool) -> Result<bool, Error> {
         let text = if detach {
             "MATCH (n) WHERE id(n) = $id WITH n, id(n) AS was DETACH DELETE n RETURN count(was)"
@@ -471,11 +491,48 @@ impl Graph<'_> {
         )
     }
 
+    /// [`Graph::vector_search`] among some of the index's nodes: `options` are
+    /// those of `engram.vector.search`, key for key. `filter` holds the
+    /// properties the index was declared `WITH`, `ids` the only nodes that may be
+    /// answered, `space` the embedding space `vector` is in, and `ownWrites`
+    /// searches what this transaction wrote too. The nearest are found among
+    /// those that pass, not thinned out after.
+    pub fn vector_search_within(
+        &mut self,
+        index: &str,
+        vector: Vec<f32>,
+        k: u32,
+        options: impl Into<Params>,
+    ) -> Result<ResultSet, Error> {
+        self.on.exec(
+            "CALL engram.vector.search($index, $k, $query, $options) YIELD node, score RETURN node, score",
+            Params::new()
+                .with("index", index)
+                .with("k", i64::from(k))
+                .with("query", Param::Vector(vector))
+                .with("options", Param::Map(options.into().0)),
+        )
+    }
+
+    /// The `k` relationships nearest `vector` in the relationship vector index
+    /// `index`: one row per relationship, the relationship in `relationship` and
+    /// its similarity in `score`.
+    pub fn vector_search_relationships(&mut self, index: &str, vector: Vec<f32>, k: u32) -> Result<ResultSet, Error> {
+        self.on.exec(
+            "CALL db.index.vector.queryRelationships($index, $k, $query) YIELD relationship, score RETURN relationship, score",
+            Params::new()
+                .with("index", index)
+                .with("k", i64::from(k))
+                .with("query", Param::Vector(vector)),
+        )
+    }
+
     /// The nodes matching `query` in the full-text index `index`: one row
-    /// per node, the node in `node` and its relevance in `score`.
+    /// per node, the node in `node` and its relevance in `score`. `query` may
+    /// be a passage of any length.
     pub fn fulltext_search(&mut self, index: &str, query: &str) -> Result<ResultSet, Error> {
         self.on.exec(
-            "CALL db.index.fulltext.queryNodes($index, $query) YIELD node, score RETURN node, score",
+            "CALL engram.fulltext.search($index, $query) YIELD node, score RETURN node, score",
             Params::new().with("index", index).with("query", query),
         )
     }
@@ -497,9 +554,28 @@ impl Graph<'_> {
             .exec(&format!("CALL {name}({})", holes.join(", ")), params)
     }
 
+    /// Each operation made with what this answers may run for `timeout`: past
+    /// it it is stopped, and nothing it computed or wrote is kept
+    /// ([`ErrorCode::StatementTimedOut`]), as [`RunOptions::timeout`](crate::RunOptions::timeout)
+    /// says. Refused in a transaction,
+    /// whose time is given as it is opened
+    /// ([`TxOptions::timeout`](crate::TxOptions::timeout)).
+    pub fn within(self, timeout: std::time::Duration) -> Result<Self, Error> {
+        self.on.within(timeout)?;
+        Ok(self)
+    }
+
     /// Run a graph algorithm: `algorithm` is its name (`pageRank`, `wcc`,
     /// `louvain`, …), `mode` is `stream`, `stats`, `mutate` or `write`, and
-    /// `config` is its configuration map.
+    /// `config` is its configuration map: all that the procedure
+    /// `engram.algo.<algorithm>.<mode>` takes, the labels and types it runs
+    /// over, `orientation`, `relationshipWeightProperty` and the rest, by the
+    /// same names. The rows have that procedure's own columns.
+    ///
+    /// What `mutate` published is read by [`Graph::call`] of
+    /// `engram.algo.result.stream`, or `engram.algo.result.pairs` of an
+    /// algorithm that compares nodes. A long run is bounded by
+    /// [`Graph::within`] and ended by a [`Stopper`](crate::Stopper).
     pub fn algorithm(
         &mut self,
         algorithm: &str,
@@ -570,7 +646,9 @@ impl Graph<'_> {
             .map(|_| ())
     }
 
-    /// The graph's indexes, as `SHOW INDEXES` lists them.
+    /// The graph's indexes, as `SHOW INDEXES` lists them: the columns it
+    /// answers without a `YIELD`. Run `SHOW INDEXES YIELD *` for its options and
+    /// the statement that makes each again.
     pub fn indexes(&mut self) -> Result<ResultSet, Error> {
         self.on.exec("SHOW INDEXES", Params::new())
     }

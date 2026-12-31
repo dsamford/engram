@@ -282,6 +282,9 @@ fn an_algorithms_working_set_is_charged_to_its_statement() {
         let _pool = Pool::of(0, 64 * MIB);
         let answered = run(&g, pagerank).expect("with no pool the algorithm is answered");
         assert_eq!(answered.rows, vec![vec![Value::Int(60_000)]]);
+        // A projection the graph kept is the graph's, and not charged to who reads it: after a
+        // commit the next run builds its own.
+        run(&g, "CREATE (:Other)").expect("a commit");
     }
     let _pool = Pool::of(MIB, MIB);
     let refused = run(&g, pagerank);

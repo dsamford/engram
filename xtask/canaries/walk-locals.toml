@@ -15,30 +15,15 @@ gate = "D3"
 what = "the seed's column filter names its walk's columns again for every member it judges"
 file = "crates/engram-graph/src/batch.rs"
 old = '''
-    let names = walk.locals_for(&reads);
-    let mut walk_slots = 0;
-    for mi in 0..walk.members.len() {
-        // A label is judged whole in this loop: the statement's stop is read
-        // in it, not after it.
-        if crate::cancel::every(mi as u32) {
-            crate::cancel::check()?;
-        }
-        let id = walk.members[mi];
-        scope.locals.truncate(walk_slots);
         walk.bind_named(graph, &reads, &names, &mut scope, mi, id)?;
+        walk_slots = scope.locals.len();
+        let v = match eval_with(&rw, &scope, None) {
 '''
 new = '''
-    let mut walk_slots = 0;
-    for mi in 0..walk.members.len() {
-        // A label is judged whole in this loop: the statement's stop is read
-        // in it, not after it.
-        if crate::cancel::every(mi as u32) {
-            crate::cancel::check()?;
-        }
-        let id = walk.members[mi];
-        scope.locals.truncate(walk_slots);
         let names = walk.locals_for(&reads);
         walk.bind_named(graph, &reads, &names, &mut scope, mi, id)?;
+        walk_slots = scope.locals.len();
+        let v = match eval_with(&rw, &scope, None) {
 '''
 
 [[canary.must_fail]]
@@ -54,6 +39,7 @@ what = "the columnar aggregate's walk names its columns again for every member i
 file = "crates/engram-graph/src/batch.rs"
 old = '''
                 let names = walk.locals_for(&plan.reads);
+                walk.asks_the_degrees_of(graph, walk.members.len());
                 let mut walk_slots = 0;
                 for mi in 0..walk.members.len() {
                     let id = walk.members[mi];
@@ -61,6 +47,7 @@ old = '''
                     walk.bind_named(graph, &plan.reads, &names, scope, mi, id)?;
 '''
 new = '''
+                walk.asks_the_degrees_of(graph, walk.members.len());
                 let mut walk_slots = 0;
                 for mi in 0..walk.members.len() {
                     let id = walk.members[mi];
@@ -81,36 +68,13 @@ gate = "D3"
 what = "the columnar projection's first phase names its walk's columns again for every member it judges"
 file = "crates/engram-graph/src/batch.rs"
 old = '''
-                    let names = pwalk.locals_for(phase1_reads);
-                    for c in order {
-                        if done {
-                            break;
-                        }
-                        // Fix 109: a chunk visited out of id order places
-                        // the bind cursors at its first member first.
-                        if both_ends {
-                            pwalk.seek_cursors(pwalk.members[c * PRED_CHUNK]);
-                        }
-                        for mi in c * PRED_CHUNK..n.min((c + 1) * PRED_CHUNK) {
-                            let id = pwalk.members[mi];
-                            scope.locals.clear();
-                            pwalk.bind_named(graph, phase1_reads, &names, &mut scope, mi, id)?;
+                            if !judged || !two_phase {
+                                pwalk.bind_named(graph, phase1_reads, &names, &mut scope, mi, id)?;
 '''
 new = '''
-                    for c in order {
-                        if done {
-                            break;
-                        }
-                        // Fix 109: a chunk visited out of id order places
-                        // the bind cursors at its first member first.
-                        if both_ends {
-                            pwalk.seek_cursors(pwalk.members[c * PRED_CHUNK]);
-                        }
-                        for mi in c * PRED_CHUNK..n.min((c + 1) * PRED_CHUNK) {
-                            let id = pwalk.members[mi];
-                            scope.locals.clear();
-                            let names = pwalk.locals_for(phase1_reads);
-                            pwalk.bind_named(graph, phase1_reads, &names, &mut scope, mi, id)?;
+                            if !judged || !two_phase {
+                                let names = pwalk.locals_for(phase1_reads);
+                                pwalk.bind_named(graph, phase1_reads, &names, &mut scope, mi, id)?;
 '''
 
 [[canary.must_fail]]
@@ -132,11 +96,11 @@ what = "the columnar projection's second phase names its walk's columns again fo
 file = "crates/engram-graph/src/batch.rs"
 old = '''
                         let names = walk.locals_for(&plan.reads);
+                        walk.asks_the_degrees_of(graph, walk.members.len());
                         for mi in 0..walk.members.len() {
                             let id = walk.members[mi];
                             scope.locals.clear();
                             walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
-                            project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
 '''
 new = '''
                         for mi in 0..walk.members.len() {
@@ -144,7 +108,6 @@ new = '''
                             scope.locals.clear();
                             let names = walk.locals_for(&plan.reads);
                             walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
-                            project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
 '''
 
 [[canary.must_fail]]
@@ -160,6 +123,9 @@ what = "the columnar projection names its walk's columns again for every hit its
 file = "crates/engram-graph/src/batch.rs"
 old = '''
                         let names = pwalk.locals_for(&plan.reads);
+                        if early_cap.is_none() {
+                            pwalk.asks_the_degrees_of(graph, hits.len());
+                        }
                         for mi in hits {
                             let id = pwalk.members[mi];
                             scope.locals.clear();
@@ -258,42 +224,12 @@ gate = "D3"
 what = "the hop aggregate names its relationships' columns again for every relationship"
 file = "crates/engram-graph/src/batch.rs"
 old = '''
-    let r_names = r_walk.locals_for(&plan.r_reads);
-    for ri in 0..ends.len() {
-        let (src, dst) = ends[ri];
-        let (a_id, b_id) = if plan.out { (src, dst) } else { (dst, src) };
-        if let Some(m) = &a_members {
-            if !m.contains(a_id) {
-                continue;
-            }
-        }
-        if let Some(m) = &b_members {
-            if !m.contains(b_id) {
-                continue;
-            }
-        }
-        scope.locals.clear();
-        let rel_id = r_walk.members[ri];
-        r_walk.bind_named(graph, &plan.r_reads, &r_names, &mut scope, ri, rel_id)?;
+        r_walk.bind_named(graph, &plan.r_reads, &r_names, &mut scope, at, read)?;
 '''
 new = '''
-    for ri in 0..ends.len() {
-        let (src, dst) = ends[ri];
-        let (a_id, b_id) = if plan.out { (src, dst) } else { (dst, src) };
-        if let Some(m) = &a_members {
-            if !m.contains(a_id) {
-                continue;
-            }
-        }
-        if let Some(m) = &b_members {
-            if !m.contains(b_id) {
-                continue;
-            }
-        }
-        scope.locals.clear();
-        let rel_id = r_walk.members[ri];
-        let r_names = r_walk.locals_for(&plan.r_reads);
-        r_walk.bind_named(graph, &plan.r_reads, &r_names, &mut scope, ri, rel_id)?;
+        let again = r_walk.locals_for(&plan.r_reads);
+        let _ = &r_names;
+        r_walk.bind_named(graph, &plan.r_reads, &again, &mut scope, at, read)?;
 '''
 
 [[canary.must_fail]]

@@ -22,6 +22,9 @@ engram-bolt = { workspace = true, features = ["measurement-switches"] }
 # binds a realm to (`floor`).
 engram-crypto.workspace = true
 engram-cypher.workspace = true
+# The built-in embedder's own crate, for a text's vector without a statement
+# (`embedown`).
+engram-embed.workspace = true
 engram-graph.workspace = true
 engram-key.workspace = true
 engram-log.workspace = true

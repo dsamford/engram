@@ -1,0 +1,37 @@
+# What a commit carried to a cached column, and who may have it folded in.
+
+[[canary]]
+name = "d3-a-carry-is-folded-under-any-view"
+gate = "D3"
+what = "a value a commit carried enters a cached column on a thread whose key view does not admit the graph, which could not have read it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            Some(view) => !view.is_refused() && view.admits(self.nodes.realm, self.nodes.namespace),
+'''
+new = '''
+            Some(view) => !view.is_refused(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "carried_view_tests::a_carried_value_is_folded_under_its_graphs_own_view_and_no_other"
+expect = "a carry was folded under another coordinate's view"
+
+[[canary]]
+name = "d3-an-encrypt-leaves-the-columns-of-its-property"
+gate = "D3"
+what = "a column made of a property before it was encrypted stays in memory, its values in the clear, with what commits carried to it"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            let gone: Vec<(u32, u32, bool)> = c.entries.keys().filter(|k| k.1 == t).copied().collect();
+'''
+new = '''
+            let gone: Vec<(u32, u32, bool)> = c.entries.keys().filter(|k| k.1 == t && t == u32::MAX).copied().collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_folds_what_its_commits_wrote_without_reading_them"
+fn = "an_encrypt_between_a_write_and_its_fold_keeps_no_carry"
+expect = "a column of the encrypted property is still cached"

@@ -57,7 +57,7 @@ A fold is expensive: at SF3 it writes about 14 GB to absorb well under 1 GB of n
 
 | Trigger | Setting |
 |---|---|
-| Number of segments | `--compact-after`, 8 |
+| Number of segments, also while the store is only read | `--compact-after`, 8 |
 | Tombstones | more than 0.2 of the versions, with at least 4,096 versions |
 | Time since the last one | `--compact-every`, off by default |
 | A history purge | [see there](./commit-log-retention.md#history-purges) |
@@ -66,6 +66,19 @@ A fold is expensive: at SF3 it writes about 14 GB to absorb well under 1 GB of n
 start of the last compaction. At a start it counts from the time the newest compaction output was last
 written, so a restart does not make it due. A store never compacted, or last compacted longer ago than `S`, is
 compacted soon after the start.
+
+### Beside a backup
+
+This applies where [the backup directory](../using/backup-restore.md#on-a-schedule) is on the store's volume. A compaction is put
+off if it would leave too little room for a backup:
+
+- the reserve (`--backup-reserve-mb`), when a scheduled round is due within the hour;
+- the reserve and the copy, while a backup runs, a `BACKUP STORE` included.
+
+An urgent compaction goes ahead: one for a history purge, one of a store with four times `--compact-after` segments, or one
+put off for three hours. The log says so. A backup waits for a compaction that runs, so the two never wait for each other.
+
+### When none starts
 
 No compaction starts while the server is still warming its caches or adopting its sidecars, or once it has
 begun to close.

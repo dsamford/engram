@@ -34,7 +34,7 @@ use engram_cypher::{Value, parse_any};
 use engram_graph::interp::MEMORY_MAX_MB;
 use engram_graph::stmt_memory::{
     AGGREGATE_WALKS_BATCHED_FOR_ROOM, COLUMN_GATHERS_REFUSED, GATHER_ROADS, GATHERINGS_DECLINED_BY_NOTE,
-    GATHERINGS_GIVEN_UP_AT_SHARE, STATEMENT_POOL, STATEMENT_SHARE_FLOOR,
+    GATHERINGS_GIVEN_UP_AT_SHARE, GATHERS_HELD_BYTES, STATEMENT_BYTES, STATEMENT_POOL, STATEMENT_SHARE_FLOOR,
 };
 use engram_graph::{Graph, MergeRaceHook, run_stmt};
 use engram_key::{Namespace, Realm};
@@ -264,6 +264,39 @@ fn once(g: &Graph, q: &str, pool: u64) -> Ran {
         before,
         after: counts(),
     }
+}
+
+/// A CONDITION ASKED BEFORE THE HOP THAT CUTS ITS ROWS is not refused for the
+/// column it reads: a wide text on each of 2,000 Crates, two of which lead on.
+/// Asked after that hop it reads the two; asked before it, the label, past its
+/// statement's room, and gives up there. The rows are the same.
+#[test]
+fn a_condition_asked_before_a_rare_hop_gives_up_past_its_room_and_the_rows_are_the_same() {
+    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = world(2_690, Fill::Wide, false);
+    ddl(&g, "MATCH (h:Hub) CREATE (:Stock {id: 0})-[:LISTS]->(h)", BTreeMap::new());
+    ddl(&g, "MATCH (c:Crate) WHERE c.k IN [3, 700] CREATE (c)-[:BEARS]->(:Mark {k: c.k})", BTreeMap::new());
+    let q = "MATCH (s:Stock)-[:LISTS]->(h:Hub) WITH DISTINCT h MATCH (h)-[:HAS]->(c:Crate)-[:BEARS]->(m:Mark) \
+             WHERE c.fill <> 'x' RETURN c.k AS k, m.k AS n ORDER BY k LIMIT 9";
+    let stages = "interp.dispatch run_multistage";
+    let pool = Fill::Wide.column() / 2;
+    let row = |k: i64| vec![Value::Int(k), Value::Int(k)];
+    g.set_stage_conditions_early(false);
+    let late = once(&g, q, pool);
+    assert!(late.moved(stages), "the premise, that the stages' road takes it: {:?}", late.counters);
+    assert_eq!(late.rows, Ok(vec![row(3), row(700)]), "the premise: asked after the hop it reads two texts");
+    assert_eq!(late.at_share(road("pipeline")), 0, "the premise: and gives nothing up");
+    g.set_stage_conditions_early(true);
+    for run in 1..=2 {
+        let early = once(&g, q, pool);
+        assert!(!early.refused(), "run {run}: a condition asked early was refused for its columns: {:?}", early.rows);
+        assert_eq!(early.rows, late.rows, "run {run}: asked early, the rows are apart");
+        assert!(early.at_share(road("pipeline")) >= 1, "run {run}: the premise, that it met its room: {:?}", early.counters);
+    }
+    // With room, the column is read whole, as before.
+    let roomy = once(&g, q, Fill::Wide.column() * 4);
+    assert_eq!(roomy.rows, late.rows);
+    assert_eq!(roomy.at_share_anywhere(), 0, "a condition within its room gave up: {:?}", roomy.counters);
 }
 
 /// A NARROW COLUMN IS GATHERED AND KEPT AS BEFORE: on its first run walked
@@ -603,4 +636,42 @@ fn a_batch_past_its_room_among_wide_texts_lying_together_is_halved_never_refused
     assert!(r.moved(HALVED), "the fixture: no batch was halved, every one fitted its room: {:?}", r.counters);
     assert!(r.at_share(road("aggregate")) >= 1, "a halved batch's give-up was not counted by road");
     assert_eq!(r.refusals(), 0, "a gather was refused");
+}
+
+/// A LABEL WHOSE NODES LIE APART, between others: its columns are gathered member by member,
+/// where those of one that lies together are read in one walk.
+fn scattered(realm: u32) -> Graph {
+    let g = Graph::new(Store::new(), Realm(realm), Namespace(1));
+    for from in (0..CRATES).step_by(100) {
+        ddl(&g, &format!("UNWIND range({from}, {}) AS i CREATE (:Crate {{k: i, fill: $t}})", from + 99), text(1_024));
+        ddl(&g, "UNWIND range(1, 2000) AS i CREATE (:Filler {f: i})", BTreeMap::new());
+    }
+    g.set_columnar_scans(true);
+    g
+}
+
+/// WHAT A WALK GATHERED IS CHARGED WHILE IT WAITS TO BE KEPT: read to its end and not yet the
+/// cache's, the column is on its statement's meter, once.
+#[test]
+fn a_column_read_and_not_yet_kept_is_on_its_statements_meter() {
+    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = scattered(2_671);
+    let column = CRATES as u64 * (1_024 + ENTRY);
+    let seen = Arc::new(Mutex::new(None));
+    let tells = Arc::clone(&seen);
+    let hook: MergeRaceHook = Arc::new(move |_: &Graph| {
+        *tells.lock().unwrap_or_else(|e| e.into_inner()) = Some((GATHERS_HELD_BYTES.load(Relaxed), STATEMENT_BYTES.load(Relaxed)));
+    });
+    // Once its last value is read, and before a column is kept.
+    g.set_column_gather_hook_for_test(true, Some(hook));
+    let r = once(&g, MAX, column * 4);
+    assert_eq!(r.answer(), Some(1_024), "{:?}", r.rows);
+    assert!(r.counted(GATHERED) == CRATES as u64, "the fixture: the column was not gathered: {:?}", r.counters);
+    let (gathers, statements) = seen.lock().unwrap_or_else(|e| e.into_inner()).expect("the fixture: the walk kept no column");
+    assert!(gathers >= column, "a column read and not yet kept stood on no meter: {gathers} of {column} bytes");
+    assert!(
+        (column..column * 3 / 2).contains(&statements),
+        "a column that waits to be kept is not charged once: {statements} bytes for {column}"
+    );
+    assert_eq!(GATHERS_HELD_BYTES.load(Relaxed), 0, "a gather's charge stood past its statement");
 }

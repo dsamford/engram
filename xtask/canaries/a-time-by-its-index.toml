@@ -1,0 +1,55 @@
+# A date, a time or a datetime sought by its index is what the label holds.
+
+[[canary]]
+name = "d3-a-range-of-times-reaches-into-another-kind"
+gate = "D3"
+what = "a range on a date runs on into the times and datetimes that lie behind the dates in the index, so a count takes values that compare as null with the bound"
+file = "crates/engram-store/src/index.rs"
+old = '''
+            IndexKey::Date(_) => (dates, times),
+'''
+new = '''
+            IndexKey::Date(_) => (dates, last),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_time_is_sought_by_its_index"
+fn = "a_time_is_found_by_its_index_as_the_label_has_it"
+expect = "the index answers otherwise than the label"
+
+[[canary]]
+name = "d3-a-zones-offset-is-left-out-of-the-key-sought"
+gate = "D3"
+what = "a datetime is sought by its instant alone, so one under an offset or in a zone is not found by its equal"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            IndexKey::datetime(*epoch_seconds, *nanos, *offset_seconds, zone.as_deref())
+'''
+new = '''
+            IndexKey::datetime(*epoch_seconds, *nanos, offset_seconds.min(&0).max(&0).to_owned(), zone.as_deref().filter(|z| z.is_empty()))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_time_is_sought_by_its_index"
+fn = "a_time_is_found_by_its_index_as_the_label_has_it"
+expect = "the index answers otherwise than the label"
+
+[[canary]]
+name = "d3-an-index-file-is-read-under-another-zone-table"
+gate = "D3"
+what = "an index's file made by one zone table is read by a version with another, whose keys are in another order, so a datetime in a named zone is not found"
+file = "crates/engram-store/src/index.rs"
+old = '''
+                if take(&mut p, len)? != zone_table_version().as_bytes() {
+'''
+new = '''
+                if take(&mut p, len)?.len() > zone_table_version().len() + 64 {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "an_index_orders_typed_temporals"
+fn = "a_file_with_a_key_in_a_named_zone_is_read_under_its_own_zone_table_alone"
+expect = "a key made by another zone table is taken for this one's"

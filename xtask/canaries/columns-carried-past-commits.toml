@@ -1,0 +1,89 @@
+# A cached property column is carried past a commit by what the commit reports,
+# so a write that leaves something out of its report leaves an old value to be
+# served.
+#
+# The first two forget it where the write is made, and the comparison a debug
+# build makes of each commit's report with what it wrote is what stops them. The
+# third loses it after that comparison, and only the answers show it. The last
+# puts the default back.
+
+[[canary]]
+name = "d3-a-set-of-several-properties-reports-one-alone"
+gate = "D3"
+what = "a SET of several properties at once reports the first alone, so the cached columns of the others are carried past the commit with the values it replaced"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                let labels = self.label_sets.id(tokens);
+                for c in changes {
+                    let (new, unordered) = Self::indexed_as(c.value);
+'''
+new = '''
+                let labels = self.label_sets.id(tokens);
+                for c in changes.into_iter().take(1) {
+                    let (new, unordered) = Self::indexed_as(c.value);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_restamped_column_answers_as_the_store"
+fn = "every_path_that_writes_leaves_the_column_answering_as_the_store"
+expect = "a commit changed a node and did not report it"
+
+[[canary]]
+name = "d3-a-label-added-is-not-reported"
+gate = "D3"
+what = "a label added to a node is not reported, and the commit reports the node's properties alone"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        self.note_membership(id, &added, true, stamp);
+'''
+new = '''
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_restamped_column_answers_as_the_store"
+fn = "every_path_that_writes_leaves_the_column_answering_as_the_store"
+expect = "a commit changed a node and did not report it"
+
+[[canary]]
+name = "d3-a-commits-plan-leaves-out-the-properties-it-wrote"
+gate = "D3"
+what = "a commit's plan for the cached columns leaves out the properties it wrote, so a column of one is carried past it with the value it replaced"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            props: touched.props.keys().copied().collect(),
+'''
+new = '''
+            props: std::collections::BTreeSet::new(),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_cached_column_answers_as_a_walk_after_every_way_to_write"
+fn = "every_statement_and_transaction_leaves_the_column_right"
+expect = "was answered otherwise than by a walk"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_restamped_column_answers_as_the_store"
+fn = "every_path_that_writes_leaves_the_column_answering_as_the_store"
+expect = "a column answered otherwise than the store after"
+
+[[canary]]
+name = "d3-a-server-with-nothing-set-retires-its-columns"
+gate = "D3"
+what = "a server with nothing set retires every cached column with no change log at each commit"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            prop_column_restamp: true,
+'''
+new = '''
+            prop_column_restamp: false,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_cached_column_answers_as_a_walk_after_every_way_to_write"
+fn = "a_server_with_nothing_set_carries_its_columns"
+expect = "retires its columns at every commit"

@@ -20,7 +20,7 @@ files are encrypted, by default.
 
 | area | what you get | start at |
 |---|---|---|
-| Query language | openCypher, with 3,769 of 3,773 evaluated TCK scenarios passing | [Cypher support](./using/cypher-support.md) |
+| Query language | openCypher, with 3,772 of 3,776 evaluated TCK scenarios passing | [Cypher support](./using/cypher-support.md) |
 | Protocol | Bolt 5.0 to 5.8 and 6.0 | [Connecting](./using/connecting.md) |
 | Transactions | explicit and autocommit, multi-writer, validated at commit | [Transactions and isolation](./using/transactions.md) |
 | Durability | with a data directory, every acknowledged write is synced to disk first. Without one, everything is in memory | [Durability and recovery](./using/durability.md) |
@@ -34,6 +34,7 @@ files are encrypted, by default.
 | Encryption | at rest by default, and by column under separate keys | [Encryption](./using/encryption.md) |
 | Several tenants | separate realms and namespaces, with separate keys | [Administration](./using/administration.md) |
 | Bulk data | Parquet and Arrow import and export, and a bulk-load mode | [Datasets](./using/datasets.md), [Loading data](./using/bulk-loading.md) |
+| Text to vectors | from an embedding service, a built-in model or your own function | [Turn text into vectors](./using/text-to-vectors.md) |
 | Embedding | the same engine in your process, from Rust or C | [Embedding Engram](./embedding/overview.md) |
 
 ## How it fits together
@@ -76,13 +77,13 @@ The [Glossary](./reference/glossary.md) defines the terms this book uses. The ge
 
 |  |  |
 |---|---|
-| **Measured standing** | <!-- publish:headline:BEGIN -->every query it was given was answered<!-- publish:headline:END -->: fastest of the three engines on all nine pattern-counting queries at SF3. PostgreSQL stays ahead on a set of heavy analytical joins, and both others on FinBench's transfer-path queries. See [Three engines](./measurements/three-engines-sf3-sf10.md) |
-| **openCypher conformance** | 3,769 of 3,773 evaluated TCK scenarios (99.9%). CI fails if the number drops |
+| **Measured standing** | <!-- publish:headline:BEGIN -->every query it was given was answered, but BI 17 at SF10<!-- publish:headline:END -->: fastest of the three engines on all nine pattern-counting queries at SF3. PostgreSQL stays ahead on a set of heavy analytical joins, and both others on FinBench's transfer-path queries. Measured on a build two days older than 0.3.2. See [Three engines](./measurements/three-engines-sf3-sf10.md) |
+| **openCypher conformance** | 3,772 of 3,776 evaluated TCK scenarios (99.9%). CI fails if the number drops |
 | **`unsafe` code** | only in the C ABI crate and in six platform files, checked by `cargo xtask unsafe-fence`. See [Memory safety](using/security-hardening.md#memory-safety) |
-| **Third-party crates** | 229 in `Cargo.lock`, development dependencies included, all permissively licensed |
+| **Third-party crates** | 231 in `Cargo.lock`, development dependencies included, all permissively licensed |
 | **Reproducibility** | one seed gives one identical trace in two processes, checked by a gate |
 
-[Three engines at SF3 and SF10](./measurements/three-engines-sf3-sf10.md) has the tables, the machine, the method and
+[Three engines at SF1, SF3 and SF10](./measurements/three-engines-sf3-sf10.md) has the tables, the machine, the method and
 what the figures do not cover. These are not official LDBC results.
 
 If a page here promises something the code does not do, the page is wrong. Please report it.

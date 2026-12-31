@@ -70,14 +70,10 @@ Start from batch execution instead.
 
 | item | status |
 |---|---|
-| `db.schema.*` procedures | **not started** |
-| Full-text analyzers: stemming, stop words, phrases | **not started** |
 | Faster top-k for full-text search (block-max WAND) | **not started**. Sparse search has it |
-| `SEARCH` over relationships, and filtered relationship vector search | **not started**. `db.index.vector.queryRelationships` works |
 | Vector indexes persisted outside a paged store | **not started**. They are built at each start |
 | Traversal and vector search across namespaces | **not started** |
 | Embedding text as it is written (an index with its own embedder) | **not started**. `ai.text.embed` works in a statement |
-| Sampled betweenness, eigenvector centrality, ArticleRank, A\*, similarity algorithms | **not started** |
 
 A sparse index is not persisted by design. Building it costs the same column read that checking a stored one would.
 

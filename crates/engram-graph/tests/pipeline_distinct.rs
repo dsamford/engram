@@ -157,10 +157,10 @@ fn distinct_matches_general_across_shapes() {
         "MATCH (a:Ad)-[:T]->(b:Bd) RETURN DISTINCT b.bx AS x ORDER BY b.bx DESC",
         // Multi-column dedup, no ORDER BY.
         "MATCH (a:Ad)-[:T]->(b:Bd) RETURN DISTINCT a.ak AS ak, b.gender AS g",
-        // Multi-column dedup + ORDER BY over both columns (by property, so the
-        // single-var recognizer accepts each key; ORDER BY over the ALIAS declines
-        // and is covered in the decline sweep).
+        // Multi-column dedup + ORDER BY over both columns, by property and by the
+        // items' names.
         "MATCH (a:Ad)-[:T]->(b:Bd) RETURN DISTINCT a.ak AS ak, b.gender AS g ORDER BY a.ak, b.gender",
+        "MATCH (a:Ad)-[:T]->(b:Bd) RETURN DISTINCT a.ak AS ak, b.gender AS g ORDER BY ak, g",
         // A whole NODE var — dedup by node identity (b0 reached from a0 AND a2).
         "MATCH (a:Ad)-[:T]->(b:Bd) RETURN DISTINCT b",
         "MATCH (a:Ad)-[:T]->(b:Bd) RETURN DISTINCT b ORDER BY b.bx, b.bn",
@@ -379,9 +379,8 @@ fn distinct_declines_and_falls_back_identically() {
         // 29 (v105) — see `distinct_with_tail_fires_and_agrees` below.)
         // A DISTINCT projection with no start label (rel-driven order).
         "MATCH (a)-[:T]->(b:Bd) RETURN DISTINCT b.bx AS x ORDER BY b.bx LIMIT 3",
-        // ORDER BY a projection ALIAS (not a pattern var/prop) — the single-var
-        // ORDER BY recognizer declines it; the general path answers identically.
-        "MATCH (a:Ad)-[:T]->(b:Bd) RETURN DISTINCT a.ak AS ak, b.gender AS g ORDER BY ak, g",
+        // A column named as the node it is made from: the name is the column's.
+        "MATCH (a:Ad)-[:T]->(b:Bd) RETURN DISTINCT a.ak AS ak, b.gender AS b ORDER BY ak, b",
     ];
     for src in declines {
         let (on, off) = both(&g, src, BTreeMap::new());

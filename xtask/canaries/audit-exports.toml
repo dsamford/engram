@@ -1,0 +1,215 @@
+# What an audit export was not sent (ledger L-2766), under one gate of
+# AuditSeam's: it is not rotated away within a bound; at the bound the oldest
+# go, named on the chain, a legal hold's never; and a target's position moves
+# only past what its file holds on the disk, or what stood two seconds with a
+# syslog collector.
+
+[[canary]]
+name = "d3-l2766-a-rotation-takes-what-an-export-was-not-sent"
+gate = "D3"
+what = "an exported trail rotates by its retention and its holds alone, so a record past its retention goes whether its export was sent it or not, and nothing says so (ledger L-2766)"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+    let sent: Vec<u64> = exporters.iter().map(Exporter::sent).collect();
+'''
+new = '''
+    let sent: Vec<u64> = exporters.iter().map(|e| e.sent().max(u64::MAX)).collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_record_that_comes_between_the_export_and_the_rotation_is_exported"
+expect = "was rotated away and never exported"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_file_export_down_for_longer_than_the_retention_is_sent_every_record"
+expect = "down for 400 days, the export lost"
+
+[[canary]]
+name = "d3-l2766-unsent-records-have-no-bound"
+gate = "D3"
+what = "what waits for an export past its retention is kept whatever it comes to, so a target that never comes back fills the disk, and the memory the chain is held in (ledger L-2766)"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+                if bytes > max_bytes {
+'''
+new = '''
+                if bytes > max_bytes && bytes == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "at_the_bound_the_oldest_unsent_records_go_and_the_chain_names_them"
+expect = "the bound does not hold"
+
+[[canary]]
+name = "d3-l2766-unsent-records-go-unnamed"
+gate = "D3"
+what = "records let go of at the bound without their export being sent them go with nothing on the chain that names them or their target (ledger L-2766)"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+        for &(target, from, below) in &done.lost {
+'''
+new = '''
+        for &(target, from, below) in done.lost.iter().filter(|(_, from, below)| from > below) {
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "at_the_bound_the_oldest_unsent_records_go_and_the_chain_names_them"
+expect = "the chain does not name what went unsent"
+
+[[canary]]
+name = "d3-l2766-the-bound-passes-over-a-legal-hold"
+gate = "D3"
+what = "at the bound the oldest unsent records go though a legal hold keeps their realm, so an export that is down undoes the hold (ledger L-2766)"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+            boundary = boundary.min(keep_from);
+'''
+new = '''
+            boundary = keep_from;
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "a_legal_hold_keeps_unsent_records_past_the_bound"
+expect = "a held record went at the bound"
+
+[[canary]]
+name = "d3-l2766-a-syslog-position-moves-as-its-lines-are-queued"
+gate = "D3"
+what = "a syslog target's position is saved past the lines handed to its sender, not past those that stood with the collector, so what the sender held as the server ended is never sent again (ledger L-2766)"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+            let handed = to.handed.below();
+'''
+new = '''
+            let handed = to.handed.below().max(self.next);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_syslog_collector_down_across_a_restart_is_sent_what_it_missed"
+expect = "were never sent to the collector"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_syslog_collector_is_never_sent_more_than_a_full_channel_and_backlog_past_the_saved_position"
+expect = "a position was saved past lines that are only queued"
+
+[[canary]]
+name = "d3-l2766-a-syslog-position-moves-as-its-lines-are-written"
+gate = "D3"
+what = "on a connection that is up, a syslog line counts as handed over at the sender's next look rather than once the connection has stood two seconds after it, so one a collector never read is not sent again (ledger L-2766)"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+                        while sent.front().is_some_and(|at| now.saturating_duration_since(*at) >= PROBATION) {
+'''
+new = '''
+                        while l.proven && sent.front().is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_syslog_line_is_handed_over_only_once_its_connection_has_stood_after_it"
+expect = "a line was counted handed over before it had stood two seconds"
+
+[[canary]]
+name = "d3-l2766-an-exports-position-is-saved-before-its-file"
+gate = "D3"
+what = "an export file is written and not forced to the disk before the position is saved past its lines, so a power loss can keep the position and take the lines (ledger L-2766)"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+                .and_then(|()| force(f)),
+'''
+new = '''
+                .and_then(|()| if out.is_empty() { force(f) } else { Ok(()) }),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::an_export_file_is_forced_to_the_disk_before_its_position_is_saved"
+expect = "was not forced to the disk once a pass"
+
+[[canary]]
+name = "d3-l2766-the-bound-takes-no-heed-of-the-free-disk"
+gate = "D3"
+what = "what may wait for an export is its share of memory whatever the chain's volume has free, so an export that is down fills a small volume before any record goes (ledger L-2766)"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+    free.map_or(share, |f| share.min(f / UNSENT_FREE_DIVISOR))
+'''
+new = '''
+    free.map_or(share, |f| share.min(f.max(u64::MAX) / UNSENT_FREE_DIVISOR))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::what_waits_for_an_export_takes_no_more_than_a_quarter_of_the_free_disk"
+expect = "a held record went for the free disk"
+
+[[canary]]
+name = "d3-l2766-a-syslog-sender-runs-on-past-its-saved-position"
+gate = "D3"
+what = "a syslog target is sent lines for as long as its sender takes them, however far past its saved position, so a collector can hold numbers past where a new chain resumes, and is given them again (ledger L-2766)"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+                    if e.seq >= self.saved.saturating_add(to.ahead) {
+'''
+new = '''
+                    if e.seq >= self.saved.saturating_add(to.ahead) && e.seq == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_syslog_collector_is_never_sent_more_than_a_full_channel_and_backlog_past_the_saved_position"
+expect = "a line went further past the saved position than a new chain resumes"
+
+[[canary]]
+name = "d3-l2766-a-quarantine-resumes-where-a-collector-may-be"
+gate = "D3"
+what = "a quarantine resumes at a syslog target's saved position, short of the lines its collector was sent after it was saved, so the new chain gives it sequence numbers it has seen (ledger L-2766)"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+            _ => saved.saturating_add(syslog::AHEAD),
+'''
+new = '''
+            _ => saved.saturating_add(syslog::AHEAD.min(0)),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_new_chain_resumes_past_what_a_syslog_collector_may_have_been_sent"
+expect = "a new chain resumes where a syslog collector may have been sent lines"
+
+[[canary]]
+name = "d3-l2766-a-quarantine-does-not-say-what-it-skipped"
+gate = "D3"
+what = "a quarantine that starts its chain past numbers the old one never held says nothing of them, so the jump reads as records taken from the chain (ledger L-2766)"
+file = "crates/engram-audit/src/log.rs"
+old = '''
+            if resumes_at > known {
+'''
+new = '''
+            if resumes_at > known && known == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-audit"
+test = "the_audit_chain"
+fn = "a_quarantine_names_the_numbers_it_skips"
+expect = "the new chain does not say which numbers it skipped"

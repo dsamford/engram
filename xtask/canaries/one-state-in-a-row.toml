@@ -1,0 +1,93 @@
+# A row's predicate and its items are of one reading, and a label's members and
+# columns of one membership (batch.rs, columns_of_the_walk, judged_by_its_items,
+# label_over_cached_columns).
+
+[[canary]]
+name = "d3-a-row-is-judged-by-a-later-commits-values"
+gate = "D3"
+what = "a walk's rows are judged by cached columns a commit has changed since the walk read them: a row is given whose own value fails the predicate"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        self.holds_this_column(label, prop, of).then_some(aligned)
+'''
+new = '''
+        Some(aligned)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_row_satisfies_its_predicate_by_its_own_values"
+expect = "a row its own predicate is false of"
+
+[[canary]]
+name = "d3-a-row-read-after-it-was-found-is-not-judged-again"
+gate = "D3"
+what = "a row found by one commit's values is given with a later one's, which fail the predicate"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+    if again.is_none_or(passes) {
+'''
+new = '''
+    if again.is_none_or(passes) || again.is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_row_satisfies_its_predicate_by_its_own_values"
+expect = "a row its own predicate is false of"
+
+[[canary]]
+name = "d3-a-node-deleted-as-columns-are-lined-up-is-counted"
+gate = "D3"
+what = "a label's members are read before a commit and its columns after it: a node it deleted has no value there, and is counted by a condition that asks for none"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        if graph.membership_epoch(label) == before {
+'''
+new = '''
+        if graph.membership_epoch(label) >= before {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_node_deleted_meanwhile_is_not_counted"
+expect = "a deleted node was counted, road 0"
+
+[[canary]]
+name = "d3-each-wait-for-a-commit-has-the-whole-price"
+gate = "D3"
+what = "a statement over many labels, or beside commit after commit, waits the whole price of a walk for each"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = '''
+    price_of_a_walk(nodes).saturating_sub(waited_already(graph)).min(Patience::of(graph, nodes).looks)
+'''
+new = '''
+    price_of_a_walk(nodes).min(Patience::of(graph, nodes).looks)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::what_a_statement_waited_comes_off_the_price_of_its_next_walk"
+expect = "what a walk is worth after the waits before it"
+
+[[canary]]
+name = "d3-a-page-a-commit-took-a-row-from-is-given-short"
+gate = "D3"
+what = "a page whose search stopped at its LIMIT is given with a row fewer where a commit changed one of its rows, and is taken for the last page"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            let a_full_page = early_cap.is_some_and(|cap| survivors.len() >= cap);
+'''
+new = '''
+            let a_full_page = early_cap.is_some_and(|cap| survivors.len() > cap);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_page_a_commit_took_a_row_from_is_full_all_the_same"
+expect = "a page cut short"

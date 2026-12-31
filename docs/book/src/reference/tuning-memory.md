@@ -10,7 +10,7 @@ grows, or to size a server.
 | `memory ceiling reached` | The process's memory | [Ceiling](#statements-are-refused-for-memory) |
 | `the statement held <n> MB of working memory` | A statement's share of the statement pool | [Share](#a-statement-is-refused-past-its-share) |
 | `stopped to relieve the server's memory`, `the transaction was rolled back` | The process's memory, at the last | [Stops](#a-statement-or-transaction-is-stopped) |
-| `the statement was stopped three times in a minute` | Repeated stops | [Stops](#a-statement-or-transaction-is-stopped) |
+| `the statement's kind was stopped three times in a minute` | Repeated stops | [Stops](#a-statement-or-transaction-is-stopped) |
 
 ## The memory model
 
@@ -35,8 +35,8 @@ Memory divides into parts with different rules:
 
 | Part | Limit | Under pressure |
 |---|---|---|
-| Block cache (paged mode) | `--paged-cache-mb` (4096) | Shrinks to its floor: a quarter of its budget, or 64 MiB if that is more |
-| Derived structures: indexes, adjacency tables, memberships, property columns | Builds stay under 80% of the ceiling. Property columns also under `--prop-column-budget-mb` (512 MiB) | Let go of, least useful first, and rebuilt later |
+| Block cache (paged mode) | `--paged-cache-mb` (a quarter of the memory, at most 4,096) | Shrinks to its floor: a quarter of its budget, or 64 MiB if that is more |
+| Derived structures: indexes, adjacency tables, memberships, property columns | Builds stay under 80% of the ceiling. Property columns also under `--prop-column-budget-mb` (a sixteenth of the memory, at most 1 GiB) | Let go of, least useful first, and rebuilt later |
 | Statements, held results, open transactions | The **statement pool**: what is left under 90% of the ceiling, and never less than a tenth of it | Refused past their share, then stopped |
 | Everything else | None | Shows as `unattributed` |
 
@@ -156,13 +156,14 @@ running statement, held result and idle transaction is.
 publishes as it runs. If a transaction wrote and one of its unread results was dropped, its `COMMIT` commits nothing and
 returns the same transient error.
 
-**Repeated stops.** The same statement text from the same identity, stopped three times in a minute, is refused for the
-next minute. The code is `Neo.ClientError.Statement.ExecutionFailed`, which drivers do not retry:
+**Repeated stops.** The same kind of statement (the text without its values) from the same identity, stopped three times in a
+minute, is refused for ten seconds. The code is `Neo.TransientError.General.MemoryPoolOutOfMemoryError` with `retry_after_ms`,
+so a driver tries again:
 
 <!-- quoted from the source -->
 ```text
-the statement was stopped three times in a minute to relieve the server's memory, and the server
-refuses it for a minute; nothing was run
+the statement's kind was stopped three times in a minute to relieve the server's memory, and the
+server refuses it for 10 s; nothing was run; retry after 10000 ms
 ```
 
 **Confirm.** `engram_memory_stops_total` rises. The log names each stop: `memory: stopped the statement on conn`,
@@ -180,7 +181,7 @@ stream
 ```
 
 **What it means.** One statement built too many intermediate rows. This limit works between two memory readings, and in
-an embedded database too.
+an embedded database too, where it counts the rows and nothing bounds the memory they take.
 
 **How the share works.** The default budget is a quarter of the memory available, at 96 bytes a row, between 1,000,000
 and 4,000,000,000 rows. `--row-budget` replaces it, and `0` removes it. The budget is divided among the tenants with
@@ -208,9 +209,9 @@ order, and stops when it has enough:
    `past the reclaim line: the <n> statement(s) past their share`, and the step moves on.
 3. **What costs only a re-read.** Adjacency tables and memberships built at the start or by a compaction that no
    statement has read, once past a grace period of five times their build time and at least thirty seconds. Then the
-   block cache down to its floor, the imported-identity cache, and index copies loaded from disk that nothing uses.
+   parsed statements, the block cache down to its floor, the imported-identity cache, and index copies loaded from disk that nothing uses.
 4. **Statements past their share** again, for what is still needed.
-5. **Structures**: undeclared indexes, then property columns, adjacency tables and memberships. In each group the largest
+5. **Structures**: undeclared indexes, then kept projections of graph algorithms, property columns, adjacency tables and memberships. In each group the largest
    and longest unused go first.
 6. **Structures read periodically**, in the same order. Then adjacency tables that are read more often than they could
    be rebuilt.
@@ -298,7 +299,7 @@ rss <n> MB (anon <n> MB, file <n> MB, shmem <n> MB), unattributed <n> MB
 | `cache` | `--paged-cache-mb`. It is meant to fill | Lower the flag |
 | `adjacency` | Grows with the relationship types and directions queried | Raise `--degree-table-after`, so that fewer tables are built and more reads walk the store |
 | `range indexes` | Every declared index once used, and at most 256 undeclared ones with 64 composites. Each graph within its share of 80% of the ceiling | Drop unused indexes |
-| `property columns` | `--prop-column-budget-mb` | Lower the flag |
+| `property columns` | `--prop-column-budget-mb`, and as much again for relationship properties kept between statements: at most twice the figure. By default that is an eighth of the memory, and 2 GiB at most | Lower the flag, which lowers both. `engram_memory_relationship_property_bytes` is the second part. It goes at the next commit to its graph, and before the columns when memory runs short |
 | `building` | 80% of the ceiling | — |
 | `statements`, `results`, `transactions` | The statement pool. Results also `unpulled_results_mb`, and transactions their timeouts | Fix the client |
 | `vector indexes`, `text indexes` | Kept while the index is declared | Drop the index |

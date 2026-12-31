@@ -69,7 +69,9 @@ OPTIONS:
                             --data-dir; a spill checkpoints the WAL behind the
                             segments it wrote. Mutually exclusive with
                             --data-dir (two layouts, one durability).
-        --paged-cache-mb N  Block-cache budget for --paged-dir, MiB [default: 4096]
+        --paged-cache-mb N  Block-cache budget for --paged-dir, MiB [default: a
+                            quarter of the memory this process may use, or of
+                            --memory-max-mb where that is lower, at most 4096]
         --wal-dir DIR       Keep --paged-dir's write-ahead log in DIR, apart
                             from its segments, so the log's sync, which every
                             commit waits on, does not wait behind the
@@ -175,6 +177,13 @@ OPTIONS:
                             A newly created fulltext index is stamped for
                             term-frequency scoring rather than BM25. Existing
                             indexes are unaffected either way.
+        --fulltext-plain-words
+                            Read a full-text query under Neo4j's names as
+                            plain words, its signs only parting them, instead
+                            of in the query language (AND, OR, NOT, +, -,
+                            parentheses, title:x, phrases, lat*). Off by
+                            default. For clients that hand over what people
+                            type without escaping it.
         --no-property-seek  An anchored MATCH scans its label instead of
                             seeking a property range index. Exists for
                             comparison against the seek.
@@ -184,6 +193,10 @@ OPTIONS:
                             table stale repairs the whole change set instead
                             of asking whether its own node changed. Exists
                             for comparison.
+        --no-sorted-distinct-ids  The distinct ids of a chunk's rows go
+                            through a tree and are not charged, instead of
+                            being gathered in one list, sorted and charged to
+                            the statement. Exists for comparison.
         --no-writer-column-filter  A statement that writes reads every
                             member of a label its MATCH walks and leaves each
                             to its WHERE, instead of testing the members from
@@ -201,8 +214,9 @@ OPTIONS:
                             where they are fewer. Exists for comparison.
         --no-undeclared-map-seek  A writing statement's start whose map
                             has several keys, none of them declared, walks
-                            its label instead of seeking its first key's
-                            undeclared index. Exists for comparison.
+                            its label instead of seeking the undeclared
+                            index of the key that names the fewest nodes.
+                            Exists for comparison.
         --seal-wide-records-in-chunks  A node or relationship record wider
                             than 16 KiB is sealed at rest in chunks of 8 KiB,
                             its property directory in the first, as segment
@@ -217,6 +231,30 @@ OPTIONS:
                             every node, instead of the relationships of its
                             types where those are the smallest population.
                             Exists for comparison.
+        --no-few-far-ends   A hop from a start its pattern leaves alone, to a
+                            small label or to nodes a key of its WHERE names,
+                            walks every relationship instead of beginning at
+                            those nodes. Exists for comparison.
+        --no-distinct-by-alias  A DISTINCT over a hop that is ordered by the
+                            names of its items is answered a row at a time,
+                            instead of in columns. Exists for comparison.
+        --no-judged-by-batches  The nodes of a walk that no cached column was
+                            lined up with are asked every condition one at a
+                            time, instead of a batch at a time over the walk's
+                            columns. Exists for comparison.
+        --no-wait-by-price  A statement that could ask its conditions over
+                            cached columns walks their label at once where a
+                            commit publishes, instead of waiting for it as long
+                            as the walk would take. Exists for comparison.
+        --no-column-work-outside-lock  A cached property column is lined up
+                            with its label's nodes, and one let go of is freed,
+                            under the cache's lock, and every short read and
+                            commit of the graph waits. Exists for comparison.
+        --no-list-prelude   A list a statement's first clause collects, which
+                            the rest reads only by IN, is made by the general
+                            plan as it runs the whole, instead of first, with
+                            the rest planned in columns over it. Exists for
+                            comparison.
         --no-rel-seed-table-ask  A statement that reads every relationship
                             of named types reads the store's whole out side
                             for them unless a table of the types happens to
@@ -242,6 +280,10 @@ OPTIONS:
                             member, instead of each later conjunct only over
                             the members the earlier ones left. Exists for
                             comparison.
+        --no-stage-conditions-early  The conditions of a later stage (MATCH ..
+                            WITH .. MATCH ..) are asked after its last hop,
+                            instead of as soon as the names they read are
+                            bound. Exists for comparison.
         --no-adj-change-filter  Answer that per-node question under the change
                             log's lock instead of with one atomic load.
         --no-single-node-stale-walk  A reader whose node changed repairs the
@@ -256,6 +298,10 @@ OPTIONS:
                             default: it removes duplicated repair work and
                             makes readers wait on one lock instead. Exists
                             for comparison, not as a setting.
+        --no-column-in-lookup  A column of values tested with IN against a
+                            constant list that is not all strings is compared
+                            with each item, instead of looked up in the
+                            list's sorted values. Exists for comparison.
         --no-subquery-end-gather  A subquery hop over a label past the
                             whole-label read ceiling reads one projected
                             record per end node, instead of gathering just
@@ -360,6 +406,18 @@ OPTIONS:
                             name=N,url=https://HOST/v1,space=S,model=M[,ca=PEM]
                             [,key=FILE|secret=FILE,label=L|bearer=FILE][,timeout-ms=,batch=,
                             inflight=,rate=]. Refused at boot if it cannot be used
+        --embed-builtin DIR The built-in embedder, `builtin` for ai.text.embed: a
+                            small model computed in this process, whose files
+                            lie in DIR. Off by default, and nothing is fetched:
+                            `engram-server embed-model show` says which files.
+                            For occasional use. Refused at boot if a file is
+                            missing or is another
+        --embed-builtin-own DIR  The same, with a model of your own of an
+                            architecture that can be computed (modernbert):
+                            config.json, tokenizer.json, model.safetensors and
+                            1_Pooling/config.json
+        --embed-builtin-length N  With --embed-builtin-own: vectors cut to N
+                            numbers, where the model says they may be
         --no-deferred-reader-fold
                             A reader's adjacency repair folds its overlay into
                             a new base on the query thread, one pass over
@@ -513,6 +571,30 @@ OPTIONS:
                                      each node on a variable-length hop (LDBC
                                      FinBench). Off by default: it changes
                                      answers by design.
+        --no-index-order-page        Read and sort every node for `ORDER BY n.time
+                                     DESC LIMIT 200`, and for `WHERE n.owner = $x
+                                     .. ORDER BY n.time LIMIT 200`, instead of
+                                     reading the page from the end or the
+                                     beginning of a declared index over (time) or
+                                     (owner, time). The rows are the same.
+        --index-order-page           The default: the page is read from the index.
+        --no-relationship-indexes    Make no index over a property of
+                                     relationships and seek by none: a pattern
+                                     that says a value of one reads every
+                                     relationship of its type. The rows are the
+                                     same.
+        --no-ordered-page-behind     Make every row of a pattern before an
+                                     `ORDER BY m.day LIMIT 20` is applied to
+                                     them, instead of gathering the first rows
+                                     behind its last hop a part at a time. The
+                                     rows are the same.
+        --composites-of-strings-alone
+                                     Hold in a declared index over several
+                                     properties only the nodes whose values are
+                                     all strings, and seek it by all its keys
+                                     alone. Off by default: it holds every node
+                                     that has the first property, which takes
+                                     more memory.
         --path-estimate              Choose which end of a both-ends-bound path
                                      of three or more hops to start from by an
                                      estimate of the whole path. Off by
@@ -549,25 +631,32 @@ OPTIONS:
                                      the block cache lets go of and reads
                                      again. What the cache keeps is the
                                      same.
+        --no-sorted-keys    Find the distinct rows and the joined rows of the
+                            columnar pipeline by a tree of keys, where many
+                            told apart by one node or two would be sorted.
+                            Exists for comparison: the rows are the same.
         --no-prop-column-epoch-currency  Any commit anywhere retires every
                             cached property column, instead of only a commit
                             that moved the column's own label or property
                             epoch. Exists for comparison: it shows what the
                             column cache is worth under a write stream.
-        --prop-column-restamp  A commit that touched neither a cached
-                            property column's label nor its property advances
-                            that column's stamp instead of retiring it, which
-                            keeps columns of properties with no change log
-                            current. Off by default: it is the one currency
-                            setting that can revive a stale column if a write
-                            path does not report what it wrote.
+        --no-prop-column-restamp  Any commit to a graph retires each of its
+                            cached property columns whose property has no
+                            change log, and the next statement reads the whole
+                            label again, instead of carrying the column past a
+                            commit that touched neither its label nor its
+                            property.
+        --prop-column-restamp  The default: such a commit carries the column.
         --no-prop-column-fold  A commit that touched a cached property
                             column's label or property retires the column,
                             instead of noting the nodes it changed for the
-                            column to read again. Exists for comparison; the
-                            fold acts only with --prop-column-restamp.
+                            column to read again. Exists for comparison; with
+                            --no-prop-column-restamp it changes nothing.
         --prop-column-budget-mb N  The property-column cache's byte budget in
-                            MiB [default: 512]. 0 turns the cache off, which
+                            MiB [default: a sixteenth of the memory it may
+                            use, at most 1024]. The relationship property
+                            values kept have the same again. 0 turns both
+                            off, which
                             exists to compare the cache against none; a small
                             value exercises eviction.
         --walk-note-age-ms N  How long a note of a walk that gave up at its
@@ -671,7 +760,7 @@ OPTIONS:
                             store up on a schedule, as BACKUP STORE does,
                             each backup into DIR/engram-<UTC moment>. DIR is
                             absolute, and neither inside --paged-dir nor
-                            beside the WAL. A round that finds a backup
+                            inside the WAL's own. A round that finds a backup
                             running is skipped; once a round's backup
                             finishes, older backups past --backup-keep, and
                             incomplete ones older than the newest complete,
@@ -686,10 +775,13 @@ OPTIONS:
         --backup-keep N     With --backup-dir: the complete backups kept,
                             newest first [default: 2; at least 1]
         --backup-reserve-mb N
-                            With --backup-dir: MiB DIR's volume keeps free
-                            after a round's copy (segments, WAL and a tenth
-                            of the segments); a round without room for both
-                            is not begun. Rounds run before they prune, so
+                            MiB the volume a backup goes to keeps free
+                            after its copy (segments, WAL and a tenth of the
+                            segments): a round's of the schedule, and a
+                            BACKUP STORE's where this is given, which needs
+                            room for the backup alone otherwise. One
+                            without room for both is not begun. Rounds
+                            of --backup-dir run before they prune, so
                             the volume holds --backup-keep + 1 copies at its
                             peak [default: 5% of the volume, at least
                             20 GiB]
@@ -724,7 +816,9 @@ OPTIONS:
                             the live unlock material, rows OpenBao wraps
                             unwrapped through OpenBao, without starting a
                             server, then exit. The live keystore itself is
-                            refused. Only a complete proof is recorded.
+                            refused. Only a complete proof is recorded. With -
+                            for FILE, a plain tar archive of the two files is
+                            read from standard input and kept in memory alone
         --hash-password     Read a password from standard input and print its
                             argon2id verifier, for a local account in the
                             configuration file, then exit.
@@ -818,7 +912,8 @@ COMMANDS:
                             keystore generated beside DIR — and with neither
                             the backup is refused, nothing written.
         --out FILE          Where to write the backup.
-    engram-server verify-backup FILE [--config FILE] [--data-dir DATA]
+    engram-server verify-backup FILE|DIR [--config FILE] [--data-dir DATA] [--accept-unproved]
+    engram-server verify-backup DIR [DIR ...] --figures
                             Check a backup's chain and its manifest; exit 1 if
                             either disagrees (a truncated backup is caught by
                             the head). With the keys (--config's [keys], or
@@ -826,8 +921,32 @@ COMMANDS:
                             manifest MAC is checked too; without them the
                             report says it was not authenticated. A sealed
                             backup whose manifest carries no MAC is refused.
-    engram-server restore --from FILE --data-dir DIR [--as-of TS] [--config FILE]
+                            DIR is a paged store's backup, as BACKUP STORE
+                            wrote it: every block of every segment is read
+                            too, and a sealed one is refused without its keys
+                            (with DATA, those generated beside the paged
+                            directory). It changes nothing of the backup and
+                            starts no server. Exits 0 when the backup is whole;
+                            4 when it is whole and in the clear though keys are
+                            given, which prove nothing of it, unless
+                            --accept-unproved is given: the report says NOT
+                            PROVED either way. Exits 5 when it is whole as far
+                            as it was read, but a key could not be had, so what
+                            is under it was not checked (NOT CHECKED): it may
+                            pass when asked again.
+        --figures           Print what the manifest of each DIR says, a line
+                            each, and verify nothing: its date, its segments
+                            and their bytes, where its log starts, its
+                            records, the head it was cut at, the last whole
+                            commit, and whether records are missing below the
+                            head. No key is asked for, and neither a segment
+                            nor a log is read. Exits 0 when each is whole by
+                            its own figures, 3 when one lacks records, else 1
+                            when one was stopped before its end or is no
+                            paged backup.
+    engram-server restore --from FILE --data-dir DIR [--as-of TS] [--config FILE] [--accept-unproved]
     engram-server restore --from BACKUP --paged-dir NEWDIR [--wal-dir DIR] [--as-of TS] [--config FILE]
+                          [--accept-unproved]
                             Restore a backup into the empty directory DIR, and
                             verify the result by opening it as the server would.
                             A backup of a directory encrypted at rest is opened
@@ -838,6 +957,9 @@ COMMANDS:
         --from FILE         The backup to restore.
         --as-of TS          Restore only what was committed at or before commit
                             timestamp TS — never half a transaction.
+        --accept-unproved   Restore a backup in the clear though keys are
+                            given, which prove nothing of it. Without it such
+                            a backup is refused, and nothing is written.
     engram-server export --data-dir DIR --label L --out FILE [--props a,b]
                          [--as-of TS] [--format parquet|arrow] [--config FILE]
                             Write the nodes of label L as a Parquet (default)
@@ -858,6 +980,12 @@ COMMANDS:
         --label L           The label whose nodes are exported or imported.
         --props a,b         Export only these properties.
         --format F          parquet or arrow.
+    engram-server embed-model show | check DIR | check-own DIR
+                            The models of the built-in embedder: which files
+                            each is made of, where they are published, their
+                            lengths, sums and licence; or whether DIR holds
+                            one that can be used. It starts no server and
+                            fetches nothing.
     engram-server open-export FILE [--config FILE] [--data-dir DATA] [--out OUT]
                             Open a sealed export a server wrote
                             (engram.export.file) under the keys it was sealed
@@ -960,6 +1088,7 @@ fn export_command(args: &[String]) -> std::io::Result<()> {
                 r.as_of,
                 r.columns.join(", ")
             );
+            println!("[engram-server] {}", engram_server::dataset::THE_ONE_GRAPH);
             Ok(())
         }
         Err(e) => refuse("export", &e),
@@ -997,6 +1126,7 @@ fn import_command(args: &[String]) -> std::io::Result<()> {
                 r.batches,
                 r.columns.join(", ")
             );
+            println!("[engram-server] {}", engram_server::dataset::THE_ONE_GRAPH);
             Ok(())
         }
         Err(e) => refuse("import", &e),
@@ -1038,10 +1168,11 @@ fn backup_command(args: &[String]) -> std::io::Result<()> {
         refuse("backup", &"it needs --data-dir DIR and --out FILE");
     };
     let keys = operator_keys(args, "backup", Some(std::path::Path::new(dir)));
-    match engram_server::backup::backup_with(std::path::Path::new(dir), std::path::Path::new(out), keys.as_ref()) {
-        Ok(m) => {
+    match engram_server::backup::backup_verified(std::path::Path::new(dir), std::path::Path::new(out), keys.as_ref()) {
+        Ok(v) => {
+            let m = &v.manifest;
             println!(
-                "[engram-server] backed up {} record(s), commit ts {}..{}, head {}, to {out}{}",
+                "[engram-server] backed up {} record(s), commit ts {}..{}, head {}, to {out}{}{}",
                 m.entries,
                 m.first_ts.unwrap_or(0),
                 m.last_ts.unwrap_or(0),
@@ -1051,7 +1182,8 @@ fn backup_command(args: &[String]) -> std::io::Result<()> {
                     "; encrypted at rest, its manifest authenticated under the store's keys"
                 } else {
                     "; a plaintext directory, so its manifest carries no MAC"
-                }
+                },
+                said_of_the_unasked(v.keys_unasked)
             );
             Ok(())
         }
@@ -1059,33 +1191,174 @@ fn backup_command(args: &[String]) -> std::io::Result<()> {
     }
 }
 
-/// `engram-server verify-backup FILE [--config FILE] [--data-dir DATA]`.
+/// `engram-server verify-backup FILE|DIR [--config FILE] [--data-dir DATA]
+/// [--accept-unproved]`, and
+/// `verify-backup DIR.. --figures`, which reads the manifests alone.
 fn verify_backup_command(args: &[String]) -> std::io::Result<()> {
-    refuse_what_is_not_taken("`verify-backup`", args, 2, &["FILE"], VERIFY_BACKUP_FLAGS);
+    // One backup is verified; the figures of several are told in one call.
+    let figures = args.iter().any(|a| a == "--figures");
+    let named = args.iter().take_while(|a| !a.starts_with('-')).count();
+    let leading = if figures { vec!["DIR"; named.max(1)] } else { vec!["FILE"] };
+    refuse_what_is_not_taken("`verify-backup`", args, 2, &leading, VERIFY_BACKUP_FLAGS);
     // A first argument that is a flag is no FILE: the check above takes a
     // command line with FILE left out, and the backup is not looked for
     // under a flag's name.
     let Some(file) = args.first().filter(|a| !a.starts_with('-')) else {
-        refuse("verify-backup", &"it needs the backup FILE");
+        refuse("verify-backup", &"it needs the backup FILE, or the directory BACKUP STORE wrote");
     };
+    if figures {
+        let accepts = args.iter().any(|a| a == "--accept-unproved");
+        if accepts || flag_value(args, "--config").is_some() || flag_value(args, "--data-dir").is_some() {
+            eprintln!(
+                "[engram-server] `--figures` takes no --config, no --data-dir and no --accept-unproved: it asks for no \
+                 key and verifies nothing. Leave it out to verify a backup under its keys"
+            );
+            exit(2);
+        }
+        exit(engram_server::backup_figures::tell(&args[..named], &mut std::io::stdout())?);
+    }
     let keys = operator_keys(args, "verify-backup", flag_value(args, "--data-dir").map(std::path::Path::new));
+    if std::path::Path::new(file).is_dir() {
+        return verify_paged_backup_command(args, file, keys.as_ref());
+    }
     match engram_server::backup::verify_backup_with(std::path::Path::new(file), keys.as_ref()) {
         Ok(v) => {
+            let (first, last) = said_of_keys_that_prove_nothing(v.mac, keys.is_some());
             println!(
-                "[engram-server] {file} is whole: {} record(s), commit ts {}..{}, head {}; {}",
+                "[engram-server] {first}{file} is whole: {} record(s), commit ts {}..{}, head {}; {}{}{last}",
                 v.manifest.entries,
                 v.manifest.first_ts.unwrap_or(0),
                 v.manifest.last_ts.unwrap_or(0),
                 v.manifest.head,
-                v.mac.describe()
+                v.mac.describe(),
+                said_of_the_unasked(v.keys_unasked)
             );
-            Ok(())
+            verified_as(args, v.keys_unasked, first.is_empty())
         }
         Err(e) => refuse("verify-backup", &e),
     }
 }
 
-/// `engram-server restore --from FILE --data-dir DIR [--as-of TS] [--config FILE]`.
+/// `verify-backup` of the paged backup in the directory `dir`.
+fn verify_paged_backup_command(
+    args: &[String],
+    dir: &str,
+    keys: Option<&engram_server::config::KeySettings>,
+) -> std::io::Result<()> {
+    let verified = keys
+        .map(engram_server::paged_backup::keys_from)
+        .transpose()
+        .and_then(|keys| engram_server::paged_backup::verify_paged_backup(std::path::Path::new(dir), keys.as_ref()));
+    match verified {
+        Ok(v) => {
+            let m = &v.manifest;
+            let mac = if v.authenticated {
+                engram_server::backup::ManifestMac::Verified
+            } else {
+                engram_server::backup::ManifestMac::Absent
+            };
+            let (first, last) = said_of_keys_that_prove_nothing(mac, keys.is_some());
+            println!(
+                "[engram-server] {first}{dir} is whole: {} segment(s), every block of them read, and {} log record(s) from \
+                 sequence {} up to the head at {}, chain head {}; {}{}{last}",
+                m.segments.len(),
+                m.wal_entries,
+                m.wal_first_seq,
+                m.head_seq,
+                m.wal_head,
+                mac.describe(),
+                said_of_the_unasked(v.keys_unasked)
+            );
+            verified_as(args, v.keys_unasked, first.is_empty())
+        }
+        Err(e) => refuse("verify-backup", &e),
+    }
+}
+
+/// `verify-backup`'s exit status for a backup that is whole and in the clear, which
+/// the keys given prove nothing of. 3 is its `--figures`' for missing records.
+const NOT_PROVED: i32 = 4;
+
+/// `verify-backup`'s exit status for a backup that is whole as far as it was read,
+/// some of the keys it was written under not to be had: what is under them was not
+/// checked, and may pass once they are there.
+const NOT_CHECKED: i32 = 5;
+
+/// The end of a verification that found nothing wrong with a backup: with a status of
+/// its own where `keys_unasked` of its key generations could not be had, whatever is
+/// accepted, and where it is not `proved` by the keys given and `--accept-unproved` is
+/// not.
+fn verified_as(args: &[String], keys_unasked: usize, proved: bool) -> std::io::Result<()> {
+    if keys_unasked > 0 {
+        exit(NOT_CHECKED)
+    }
+    if proved || args.iter().any(|a| a == "--accept-unproved") {
+        return Ok(());
+    }
+    exit(NOT_PROVED)
+}
+
+/// What is said of `keys` key generations that could not be had as a backup was
+/// held against its keys.
+fn said_of_the_unasked(keys: usize) -> String {
+    if keys == 0 {
+        return String::new();
+    }
+    format!(
+        "; NOT CHECKED: {keys} of the key generations it was written under could not be had now, so whether these keys \
+         open what is under them is not known"
+    )
+}
+
+/// What a restore says first and last of the backup at `from`: that nothing
+/// authenticated it, where nothing did, so that nobody has to read for it.
+fn said_of_the_proof(mac: engram_server::backup::ManifestMac, from: &str) -> (&'static str, String) {
+    if mac == engram_server::backup::ManifestMac::Verified {
+        return ("", String::new());
+    }
+    (
+        "NOTHING AUTHENTICATED THIS BACKUP: ",
+        format!(" Nothing authenticated this backup: whoever can write to {from} can have written it"),
+    )
+}
+
+/// What `verify-backup` says first and last of a backup in the clear it was given
+/// `keys` for.
+fn said_of_keys_that_prove_nothing(mac: engram_server::backup::ManifestMac, keys: bool) -> (&'static str, &'static str) {
+    if !keys || mac != engram_server::backup::ManifestMac::Absent {
+        return ("", "");
+    }
+    (
+        "NOT PROVED: ",
+        "; the keys given prove nothing of it: it may be from before the database was encrypted, or not be the backup \
+         that was taken",
+    )
+}
+
+/// What `restore` does with a backup in the clear, `keys` given or found for it.
+fn restores_in_the_clear(args: &[String], keys: bool) -> engram_server::backup::InTheClear {
+    use engram_server::backup::InTheClear;
+    if keys && !args.iter().any(|a| a == "--accept-unproved") { InTheClear::Refused } else { InTheClear::Taken }
+}
+
+/// Refuse a `restore` of the backup at `from` for `why`.
+fn refuse_restore(from: &str, why: &engram_server::backup::BackupError) -> ! {
+    match why {
+        engram_server::backup::BackupError::NothingProvesIt => refuse(
+            "restore",
+            &format!(
+                "the backup {from} is in the clear, and keys were given, or found beside the new directory, as for an \
+                 encrypted one. They prove nothing of it: it may be from before the database was encrypted, or not be \
+                 the backup that was taken. Nothing was written. To restore it all the same, unproved, give \
+                 --accept-unproved"
+            ),
+        ),
+        _ => refuse("restore", why),
+    }
+}
+
+/// `engram-server restore --from FILE --data-dir DIR [--as-of TS] [--config FILE]
+/// [--accept-unproved]`.
 fn restore_command(args: &[String]) -> std::io::Result<()> {
     refuse_what_is_not_taken("`restore`", args, 2, &[], RESTORE_FLAGS);
     // A paged store's backup — a directory `BACKUP STORE TO` wrote (ledger
@@ -1113,29 +1386,39 @@ fn restore_command(args: &[String]) -> std::io::Result<()> {
             None => None,
         };
         let wal_dir = flag_value(args, "--wal-dir");
-        match engram_server::paged_backup::restore_paged_to(
+        let clear = restores_in_the_clear(args, at_rest.is_some());
+        match engram_server::paged_backup::restore_paged_proved(
             std::path::Path::new(from),
             std::path::Path::new(paged),
             wal_dir.map(std::path::Path::new),
             at_rest,
             as_of,
+            clear,
         ) {
             Ok(r) => {
                 let start = match wal_dir {
                     Some(w) => format!("--paged-dir {paged} --wal-dir {w}"),
                     None => format!("--paged-dir {paged}"),
                 };
+                let mac = if r.authenticated {
+                    engram_server::backup::ManifestMac::Verified
+                } else {
+                    engram_server::backup::ManifestMac::Absent
+                };
+                let (first, last) = said_of_the_proof(mac, from);
                 println!(
-                    "[engram-server] restored {} segment(s) and {} log record(s) (last commit ts {}) into {paged}, \
-                     the log at {}; verified and opened as the server opens it. Start the server with {start}.",
+                    "[engram-server] {first}restored {} segment(s) and {} log record(s) (last commit ts {}) into {paged}, \
+                     the log at {}; verified and opened as the server opens it; {}{}. Start the server with {start}.{last}",
                     r.segments,
                     r.entries,
                     r.last_ts.unwrap_or(0),
-                    r.wal.display()
+                    r.wal.display(),
+                    mac.describe(),
+                    said_of_the_unasked(r.keys_unasked)
                 );
                 return Ok(());
             }
-            Err(e) => refuse("restore", &e),
+            Err(e) => refuse_restore(from, &e),
         }
     }
     if flag_value(args, "--wal-dir").is_some() {
@@ -1155,21 +1438,25 @@ fn restore_command(args: &[String]) -> std::io::Result<()> {
         },
     };
     let keys = operator_keys(args, "restore", Some(std::path::Path::new(dir)));
-    match engram_server::backup::restore_with(std::path::Path::new(from), std::path::Path::new(dir), as_of, keys.as_ref()) {
+    let clear = restores_in_the_clear(args, keys.is_some());
+    let (backup, into) = (std::path::Path::new(from), std::path::Path::new(dir));
+    match engram_server::backup::restore_proved(backup, into, as_of, keys.as_ref(), clear) {
         Ok(r) => {
+            let (first, last) = said_of_the_proof(r.mac, from);
             println!(
-                "[engram-server] restored {} record(s) (last commit ts {}) into {}; verified \
-                 faithful{}; {}. Start the server with --data-dir {dir}{}.",
+                "[engram-server] {first}restored {} record(s) (last commit ts {}) into {}; verified \
+                 faithful{}; {}{}. Start the server with --data-dir {dir}{}.{last}",
                 r.entries,
                 r.last_ts.unwrap_or(0),
                 r.wal.display(),
                 if r.sealed { ", opened under its keys, and marked encrypted at rest" } else { "" },
                 r.mac.describe(),
+                said_of_the_unasked(r.keys_unasked),
                 if r.sealed { " and the same keys" } else { "" }
             );
             Ok(())
         }
-        Err(e) => refuse("restore", &e),
+        Err(e) => refuse_restore(from, &e),
     }
 }
 
@@ -1298,20 +1585,29 @@ const SERVE_FLAGS: &[(&str, Takes)] = &[
     ("--no-tail-copyout", Takes::Nothing),
     ("--no-lazy-stale-serve", Takes::Nothing),
     ("--no-writer-column-filter", Takes::Nothing),
+    ("--no-sorted-distinct-ids", Takes::Nothing),
     ("--no-writer-clause-scan", Takes::Nothing),
     ("--no-bound-end-seek", Takes::Nothing),
     ("--no-undeclared-map-seek", Takes::Nothing),
     ("--seal-wide-records-in-chunks", Takes::Nothing),
     ("--no-hop-from-relationships", Takes::Nothing),
+    ("--no-few-far-ends", Takes::Nothing),
+    ("--no-distinct-by-alias", Takes::Nothing),
+    ("--no-judged-by-batches", Takes::Nothing),
+    ("--no-wait-by-price", Takes::Nothing),
+    ("--no-column-work-outside-lock", Takes::Nothing),
+    ("--no-list-prelude", Takes::Nothing),
     ("--no-bind-at-the-breaker", Takes::Nothing),
     ("--no-seed-filter-by-conjunct", Takes::Nothing),
     ("--no-windowed-expansion", Takes::Nothing),
     ("--no-rel-seed-table-ask", Takes::Nothing),
     ("--no-staged-conjuncts", Takes::Nothing),
+    ("--no-stage-conditions-early", Takes::Nothing),
     ("--no-adj-change-filter", Takes::Nothing),
     ("--no-single-node-stale-walk", Takes::Nothing),
     ("--single-flight-repair", Takes::Nothing),
     ("--no-subquery-end-gather", Takes::Nothing),
+    ("--no-column-in-lookup", Takes::Nothing),
     ("--whole-label-read-max", Takes::Number),
     ("--match-start-chunk", Takes::Number),
     ("--wide-column-mb", Takes::Number),
@@ -1321,6 +1617,9 @@ const SERVE_FLAGS: &[(&str, Takes)] = &[
     ("--range-sidecar-every-secs", Takes::Number),
     ("--metrics-addr", Takes::Value),
     ("--embed-provider", Takes::Values),
+    ("--embed-builtin", Takes::Value),
+    ("--embed-builtin-own", Takes::Value),
+    ("--embed-builtin-length", Takes::Number),
     ("--term-cache-max", Takes::Number),
     ("--statement-cache", Takes::Number),
     ("--statement-growth-report", Takes::Value),
@@ -1355,6 +1654,11 @@ const SERVE_FLAGS: &[(&str, Takes)] = &[
     ("--no-fold-hoisted-close", Takes::Nothing),
     ("--no-fold-symmetry-breaking", Takes::Nothing),
     ("--no-rel-predicate-pushdown", Takes::Nothing),
+    ("--index-order-page", Takes::Nothing),
+    ("--no-index-order-page", Takes::Nothing),
+    ("--composites-of-strings-alone", Takes::Nothing),
+    ("--no-relationship-indexes", Takes::Nothing),
+    ("--no-ordered-page-behind", Takes::Nothing),
     ("--path-estimate", Takes::Nothing),
     ("--expand-truncation", Takes::Nothing),
     ("--no-prefix-streaming", Takes::Nothing),
@@ -1364,7 +1668,9 @@ const SERVE_FLAGS: &[(&str, Takes)] = &[
     ("--no-sought-rows-from-columns", Takes::Nothing),
     ("--no-block-returns", Takes::Nothing),
     ("--no-prop-column-epoch-currency", Takes::Nothing),
+    ("--no-sorted-keys", Takes::Nothing),
     ("--prop-column-restamp", Takes::Nothing),
+    ("--no-prop-column-restamp", Takes::Nothing),
     ("--no-prop-column-fold", Takes::Nothing),
     ("--prop-column-budget-mb", Takes::Number),
     ("--walk-note-age-ms", Takes::Number),
@@ -1376,6 +1682,7 @@ const SERVE_FLAGS: &[(&str, Takes)] = &[
     ("--no-trigram-indexes", Takes::Nothing),
     ("--no-bm25", Takes::Nothing),
     ("--no-bm25-by-default", Takes::Nothing),
+    ("--fulltext-plain-words", Takes::Nothing),
     ("--no-property-seek", Takes::Nothing),
     ("--no-label-scoped-indexes", Takes::Nothing),
     ("--precision-locking", Takes::Nothing),
@@ -1428,8 +1735,14 @@ const IMPORT_FLAGS: &[(&str, Takes)] = &[
 const BACKUP_FLAGS: &[(&str, Takes)] =
     &[("--data-dir", Takes::Value), ("--out", Takes::Value), ("--config", Takes::Value)];
 
-/// The flags of `engram-server verify-backup FILE`.
-const VERIFY_BACKUP_FLAGS: &[(&str, Takes)] = &[("--config", Takes::Value), ("--data-dir", Takes::Value)];
+/// The flags of `engram-server verify-backup`.
+const VERIFY_BACKUP_FLAGS: &[(&str, Takes)] =
+    &[
+        ("--config", Takes::Value),
+        ("--data-dir", Takes::Value),
+        ("--figures", Takes::Nothing),
+        ("--accept-unproved", Takes::Nothing),
+    ];
 
 /// The flags of `engram-server restore`. `--as-of` is checked by the
 /// command, as export's is.
@@ -1440,6 +1753,7 @@ const RESTORE_FLAGS: &[(&str, Takes)] = &[
     ("--wal-dir", Takes::Value),
     ("--as-of", Takes::Value),
     ("--config", Takes::Value),
+    ("--accept-unproved", Takes::Nothing),
 ];
 
 /// Refuse `what`'s command line, by name and with exit status 2, unless each
@@ -1495,6 +1809,20 @@ fn main() -> std::io::Result<()> {
     // new file --out names.
     if args.first().is_some_and(|a| a == "open-export") {
         exit(engram_server::export::command_open(&args[1..]));
+    }
+    // The models of the built-in embedder: which there are, and whether a
+    // folder is one.
+    if args.first().is_some_and(|a| a == "embed-model") {
+        match engram_server::built_in::command(&args[1..]) {
+            Ok(said) => {
+                print!("{said}");
+                exit(0);
+            }
+            Err(e) => {
+                eprintln!("[engram-server] {e}");
+                exit(2);
+            }
+        }
     }
     match args.first().map(String::as_str) {
         Some("export") => return export_command(&args[1..]),
@@ -1560,7 +1888,8 @@ fn main() -> std::io::Result<()> {
         .unwrap_or_else(|| "127.0.0.1:7687".to_string());
     let data_dir: Option<PathBuf> = value_of(["-d", "--data-dir"]).map(PathBuf::from);
     let paged_dir: Option<PathBuf> = value_of(["--paged-dir", "--paged-dir"]).map(PathBuf::from);
-    let paged_cache_mb = num_of(["--paged-cache-mb", "--paged-cache-mb"]).unwrap_or(4096);
+    let paged_cache_mb = num_of(["--paged-cache-mb", "--paged-cache-mb"])
+        .unwrap_or_else(|| engram_server::auto_paged_cache_mb(num_of(["--memory-max-mb", "--memory-max-mb"])));
     if data_dir.is_some() && paged_dir.is_some() {
         // Two durability contracts cannot hold over one store: the WAL dir
         // fsyncs every acknowledged write; the paged dir persists only at seal
@@ -1781,6 +2110,9 @@ fn main() -> std::io::Result<()> {
     engram_server::govern_memory(&mut cfg, mem_ceiling);
     // Said once the governor has started, or found it cannot.
     eprintln!("[engram-server] memory ceiling: {}", engram_server::memory_ceiling_said(&mem_why, &cfg));
+    if let Some(small) = engram_server::auto_small_ceiling_said(cfg.memory_max_mb) {
+        eprintln!("[engram-server] {small}");
+    }
     if let Some(secs) = num_of(["--range-sidecar-every-secs", "--range-sidecar-every-secs"]) {
         cfg.range_sidecar_every = (secs > 0).then(|| std::time::Duration::from_secs(secs as u64));
     }
@@ -1866,13 +2198,31 @@ fn main() -> std::io::Result<()> {
                 exit(1);
             }
         };
-        match engram_server::at_rest::verify_backup(&backup, &keys) {
+        let began = engram_server::unix_ms();
+        // `-`: the copy as a tar archive on standard input, kept in memory.
+        let (verified, whence) = if backup.as_os_str() == "-" {
+            let (keystore, table) = engram_server::at_rest::names_of(&keys);
+            let verified = engram_server::key_copy::from_standard_input(&keystore, &table).and_then(|copy| {
+                if copy.passed_over > 0 {
+                    eprintln!(
+                        "[engram-server] {} other file(s) of the archive were passed over and not kept: the unlock \
+                         material used is the live keys' own",
+                        copy.passed_over
+                    );
+                }
+                engram_server::at_rest::verify_copy(&copy, &keys)
+            });
+            (verified, "the copy on standard input".to_string())
+        } else {
+            (engram_server::at_rest::verify_backup(&backup, &keys), backup.display().to_string())
+        };
+        match verified {
             Ok(r) => {
                 println!(
                     "verified: {} live key(s) in {} realm(s) unwrap from {}{}; {} destroyed",
                     r.live,
                     r.realms,
-                    backup.display(),
+                    whence,
                     if r.remote > 0 {
                         format!(", {} of them through OpenBao", r.remote)
                     } else {
@@ -1882,11 +2232,10 @@ fn main() -> std::io::Result<()> {
                 );
                 // Only now, after every live key was found and recovered:
                 // the stamp is what silences the boot's reminder.
-                let stamp = engram_server::at_rest::backup_stamp(&keys.keystore);
-                if let Err(e) = std::fs::write(&stamp, engram_server::unix_ms().to_string()) {
+                if let Err(e) = engram_server::at_rest::record_proof(&keys.keystore, began, &r) {
                     eprintln!(
                         "[engram-server] could not record the verification at {}: {e}",
-                        stamp.display()
+                        engram_server::at_rest::backup_stamp(&keys.keystore).display()
                     );
                 }
                 return Ok(());
@@ -1967,6 +2316,12 @@ fn main() -> std::io::Result<()> {
             "[engram-server] --no-lazy-stale-serve: a single-node reader that finds its adjacency table stale repairs the whole change set instead of asking whether its own node changed (exists for comparison)"
         );
     }
+    if args.iter().any(|a| a == "--no-sorted-distinct-ids") {
+        cfg.sorted_distinct_ids = false;
+        eprintln!(
+            "[engram-server] --no-sorted-distinct-ids: the distinct ids of a chunk's rows go through a tree and are not charged, instead of being gathered in one list, sorted and charged to the statement (exists for comparison)"
+        );
+    }
     if args.iter().any(|a| a == "--no-writer-column-filter") {
         cfg.writer_column_filter = false;
         eprintln!(
@@ -1997,10 +2352,46 @@ fn main() -> std::io::Result<()> {
             "[engram-server] --no-seed-filter-by-conjunct: a read's seed is filtered from its label's columns by every conjunct of its WHERE over the start or by none, instead of by the conjuncts the column evaluator takes (exists for comparison)"
         );
     }
+    if args.iter().any(|a| a == "--no-list-prelude") {
+        cfg.list_prelude = false;
+        eprintln!(
+            "[engram-server] --no-list-prelude: a list a statement's first clause collects, which the rest reads only by IN, is made by the general plan as it runs the whole, instead of first (exists for comparison)"
+        );
+    }
     if args.iter().any(|a| a == "--no-hop-from-relationships") {
         cfg.hop_from_relationships = false;
         eprintln!(
             "[engram-server] --no-hop-from-relationships: a hop whose start has no label and no seek walks the labels its WHERE implies, or every node, instead of the relationships of its types where those are the smallest population (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-column-work-outside-lock") {
+        cfg.column_work_outside_lock = false;
+        eprintln!(
+            "[engram-server] --no-column-work-outside-lock: a cached property column is lined up with its label's nodes, and one let go of is freed, under the cache's lock, and every short read and commit of the graph waits (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-wait-by-price") {
+        cfg.wait_by_price = false;
+        eprintln!(
+            "[engram-server] --no-wait-by-price: a statement that could ask its conditions over cached columns walks their label at once where a commit publishes, instead of waiting for it as long as the walk would take (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-judged-by-batches") {
+        cfg.judged_by_batches = false;
+        eprintln!(
+            "[engram-server] --no-judged-by-batches: the nodes of a walk that no cached column was lined up with are asked every condition one at a time, instead of a batch at a time over the walk's columns (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-distinct-by-alias") {
+        cfg.distinct_by_alias = false;
+        eprintln!(
+            "[engram-server] --no-distinct-by-alias: a DISTINCT over a hop that is ordered by the names of its items is answered a row at a time, instead of in columns (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-few-far-ends") {
+        cfg.few_far_ends = false;
+        eprintln!(
+            "[engram-server] --no-few-far-ends: a hop from a start its pattern leaves alone, to a small label or to nodes a key of its WHERE names, walks every relationship instead of beginning at those nodes (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-writer-clause-scan") {
@@ -2018,7 +2409,7 @@ fn main() -> std::io::Result<()> {
     if args.iter().any(|a| a == "--no-undeclared-map-seek") {
         cfg.undeclared_map_seek = false;
         eprintln!(
-            "[engram-server] --no-undeclared-map-seek: a writing statement's start whose map has several keys, none of them declared, walks its label instead of seeking its first key's undeclared index (exists for comparison)"
+            "[engram-server] --no-undeclared-map-seek: a writing statement's start whose map has several keys, none of them declared, walks its label instead of seeking the undeclared index of the key that names the fewest nodes (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--seal-wide-records-in-chunks") {
@@ -2031,6 +2422,12 @@ fn main() -> std::io::Result<()> {
         cfg.staged_conjuncts = false;
         eprintln!(
             "[engram-server] --no-staged-conjuncts: a predicate judged from a label's property columns has every conjunct evaluated over every member instead of each later conjunct only over the members the earlier ones left (exists for comparison)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-stage-conditions-early") {
+        cfg.stage_conditions_early = false;
+        eprintln!(
+            "[engram-server] --no-stage-conditions-early: the conditions of a later stage are asked after its last hop instead of as soon as the names they read are bound (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-adj-change-filter") {
@@ -2049,6 +2446,12 @@ fn main() -> std::io::Result<()> {
         cfg.single_flight_repair = true;
         eprintln!(
             "[engram-server] --single-flight-repair: readers queue on the table's build guard so a stale table is repaired once between them, and wait on one lock instead of repairing in parallel (exists for comparison, not as a setting)"
+        );
+    }
+    if args.iter().any(|a| a == "--no-column-in-lookup") {
+        cfg.column_in_lookup = false;
+        eprintln!(
+            "[engram-server] --no-column-in-lookup: a column of values tested with IN against a constant list that is not all strings is compared with each item, instead of looked up in the list's sorted values (exists for comparison)"
         );
     }
     if args.iter().any(|a| a == "--no-subquery-end-gather") {
@@ -2130,6 +2533,7 @@ fn main() -> std::io::Result<()> {
             eprintln!("[engram-server] --embed-provider needs a SPEC");
             exit(2);
         };
+        cfg.files_of_flags.extend(engram_server::embed::files_in_spec(spec));
         match engram_server::embed::provider_from_spec(spec) {
             Ok((name, p)) => {
                 eprintln!("[engram-server] embedding provider `{name}` configured");
@@ -2139,6 +2543,24 @@ fn main() -> std::io::Result<()> {
                 eprintln!("[engram-server] --embed-provider: {e}");
                 exit(2);
             }
+        }
+    }
+    let named = |flag: &str| flag_value(&args, flag).map(String::as_str);
+    let (known, own, length) = (named("--embed-builtin"), named("--embed-builtin-own"), named("--embed-builtin-length"));
+    match engram_server::built_in::of_flags(known, own, length) {
+        Ok(None) => {}
+        Ok(Some((b, files))) if !cfg.embedders.iter().any(|(name, _)| name == engram_server::built_in::NAME) => {
+            eprintln!("[engram-server] embedding provider `{}` {}", engram_server::built_in::NAME, b.said());
+            cfg.files_of_flags.extend(files);
+            cfg.embedders.push((engram_server::built_in::NAME.to_string(), b));
+        }
+        Ok(Some(_)) => {
+            eprintln!("[engram-server] `{}` is the built-in embedder's name, and an --embed-provider has it", engram_server::built_in::NAME);
+            exit(2);
+        }
+        Err(e) => {
+            eprintln!("[engram-server] --embed-builtin: {e}");
+            exit(2);
         }
     }
     if let Some(n) = args
@@ -2220,7 +2642,7 @@ fn main() -> std::io::Result<()> {
     if args.iter().any(|a| a == "--gathers-in-turn") {
         cfg.gathers_in_turn = true;
         eprintln!(
-            "[engram-server] --gathers-in-turn: a statement waits for another's reading of a column no cache holds, and for room beside the readings in flight, half the workers at most"
+            "[engram-server] --gathers-in-turn: a statement waits for another's reading of a column no cache holds, and for room beside the readings in flight; at most half of the workers and standby workers together wait, and half of the workers alone while memory is short (its reclaim at work, admission narrowed, or its ceiling reached)"
         );
     }
     if args.iter().any(|a| a == "--no-adjacency-build-thread") {
@@ -2358,6 +2780,24 @@ fn main() -> std::io::Result<()> {
     if args.iter().any(|a| a == "--no-rel-predicate-pushdown") {
         cfg.rel_predicate_pushdown = false;
     }
+    cfg.index_order_page = on_unless_refused(&args, "--index-order-page", "--no-index-order-page", cfg.index_order_page);
+    if args.iter().any(|a| a == "--index-order-page") {
+        eprintln!("[engram-server] --index-order-page: the default now, and need not be given");
+    }
+    if !cfg.index_order_page {
+        eprintln!(
+            "[engram-server] the first page of an ORDER BY with a LIMIT is read by sorting every node, not from a declared index (--no-index-order-page, or `index_order_page = false`)"
+        );
+    }
+    if args.iter().any(|a| a == "--composites-of-strings-alone") {
+        cfg.composites_of_every_kind = false;
+    }
+    if args.iter().any(|a| a == "--no-relationship-indexes") {
+        cfg.relationship_indexes = false;
+    }
+    if args.iter().any(|a| a == "--no-ordered-page-behind") {
+        cfg.ordered_page_behind = false;
+    }
     if args.iter().any(|a| a == "--path-estimate") {
         cfg.path_estimate = true;
     }
@@ -2400,16 +2840,24 @@ fn main() -> std::io::Result<()> {
             "[engram-server] --no-block-returns: the block cache keeps no sampled record of the blocks it lets go of and reads again"
         );
     }
+    if args.iter().any(|a| a == "--no-sorted-keys") {
+        cfg.sorted_keys = false;
+        eprintln!("[engram-server] --no-sorted-keys: distinct and joined rows are found by a tree (exists for comparison)");
+    }
     if args.iter().any(|a| a == "--no-prop-column-epoch-currency") {
         cfg.prop_column_epoch_currency = false;
         eprintln!(
             "[engram-server] --no-prop-column-epoch-currency: any commit retires every cached property column (exists for comparison)"
         );
     }
+    cfg.prop_column_restamp =
+        on_unless_refused(&args, "--prop-column-restamp", "--no-prop-column-restamp", cfg.prop_column_restamp);
     if args.iter().any(|a| a == "--prop-column-restamp") {
-        cfg.prop_column_restamp = true;
+        eprintln!("[engram-server] --prop-column-restamp: the default now, and need not be given");
+    }
+    if !cfg.prop_column_restamp {
         eprintln!(
-            "[engram-server] --prop-column-restamp: a commit that touched neither a cached property column's label nor its property advances that column's stamp instead of retiring it"
+            "[engram-server] any commit retires the cached property columns whose property has no change log (--no-prop-column-restamp, or `prop_column_restamp = false`)"
         );
     }
     if args.iter().any(|a| a == "--no-prop-column-fold") {
@@ -2423,6 +2871,8 @@ fn main() -> std::io::Result<()> {
         cfg.prop_column_budget_mb = Some(mb);
         eprintln!("[engram-server] property column cache budget: {mb} MiB (0 = off)");
     }
+    let cache_in_circuit = paged_dir.as_ref().map(|_| paged_cache_mb);
+    eprintln!("[engram-server] {}", engram_server::kept_for_speed_said(cache_in_circuit, &cfg));
     if let Some(ms) = num_of(["--walk-note-age-ms", "--walk-note-age-ms"]) {
         // 0 is a setting, not an absence: no note is kept.
         cfg.walk_note_age_ms = Some(ms as u64);
@@ -2472,6 +2922,12 @@ fn main() -> std::io::Result<()> {
         cfg.bm25_by_default = false;
         eprintln!(
             "[engram-server] --no-bm25-by-default: a newly created fulltext index is stamped for term-frequency scoring; existing indexes keep the scoring in their catalogue row"
+        );
+    }
+    if args.iter().any(|a| a == "--fulltext-plain-words") {
+        cfg.fulltext_query_language = false;
+        eprintln!(
+            "[engram-server] --fulltext-plain-words: a full-text query under Neo4j's names is read as plain words; AND, NOT, quotes and other signs of the query language mean nothing in it"
         );
     }
     if args.iter().any(|a| a == "--no-property-seek") {
@@ -2524,7 +2980,7 @@ fn main() -> std::io::Result<()> {
     // Backups of the paged store on a schedule (ledger L-2377). Refused
     // here, with the other arguments, before anything is locked or bound: a
     // period under a minute, none kept, a directory that is not absolute or
-    // lies inside the store's directory or beside its log, no paged store,
+    // lies inside the store's directory or its log's own, no paged store,
     // or no authentication, whose administration the schedule runs under.
     // `BACKUP STORE` refuses such a place at each backup, and a round would
     // find it only once it ran. The boot asks the same again, and says the
@@ -2533,11 +2989,15 @@ fn main() -> std::io::Result<()> {
     let backup_every = num_of(["--backup-every", "--backup-every"]);
     let backup_keep = num_of(["--backup-keep", "--backup-keep"]);
     let backup_reserve = num_of(["--backup-reserve-mb", "--backup-reserve-mb"]);
-    if backup_dir.is_none() && (backup_every.is_some() || backup_keep.is_some() || backup_reserve.is_some()) {
+    if backup_dir.is_none() && (backup_every.is_some() || backup_keep.is_some()) {
         eprintln!(
-            "[engram-server] --backup-every, --backup-keep and --backup-reserve-mb shape the backup schedule --backup-dir starts: they need --backup-dir"
+            "[engram-server] --backup-every and --backup-keep shape the backup schedule --backup-dir starts: they need --backup-dir"
         );
         exit(2);
+    }
+    // A `BACKUP STORE`'s reserve too, schedule or none.
+    if let Some(n) = backup_reserve {
+        cfg.backup_reserve_mb = Some(n as u64);
     }
     if let Some(dir) = backup_dir {
         if let Some(n) = backup_every {
@@ -2545,9 +3005,6 @@ fn main() -> std::io::Result<()> {
         }
         if let Some(n) = backup_keep {
             cfg.backup_keep = u32::try_from(n).unwrap_or(u32::MAX);
-        }
-        if let Some(n) = backup_reserve {
-            cfg.backup_reserve_mb = Some(n as u64);
         }
         if let Err(e) = engram_server::backup_schedule_admitted(
             Some(dir.as_path()),
@@ -2697,7 +3154,8 @@ fn main() -> std::io::Result<()> {
         eprintln!(
             "[engram-server] BULK INGEST ON: writes skip the commit log (durability by \
              re-ingest, NOT by replay), ids reserve in ranges of 4096, autocommit is not \
-             serialisable. Restart without --bulk-ingest to serve normally."
+             serialisable. Load with one writer: two at once can store one value twice, a \
+             uniqueness constraint notwithstanding. Restart without --bulk-ingest to serve normally."
         );
     }
 
@@ -2882,6 +3340,7 @@ fn main() -> std::io::Result<()> {
         // behind every spill. With `--wal-dir` it is kept there instead,
         // placed above.
         let wal = paged_wal.clone().unwrap_or_else(|| dir.join(engram_log::WAL_FILE));
+        engram_graph::Graph::give_the_store_its_keys();
         let (store, cache) = match Store::open_paged_dir_with_wal_opts(
             &dir,
             paged_cache_mb << 20,

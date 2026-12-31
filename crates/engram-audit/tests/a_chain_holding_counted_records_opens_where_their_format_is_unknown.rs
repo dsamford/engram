@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use engram_audit::{
-    AuditCipher, AuditError, AuditEvent, AuditLog, BeaconCheck, Dropped, EventClass, FileBeacons, KeyRingCipher,
+    AuditCipher, AuditError, AuditEvent, AuditLog, AuditRecord, BeaconCheck, Dropped, EventClass, FileBeacons, KeyRingCipher,
     Retention, SchemaName, StatementDigest, SubjectExport, json_line, open_entry, verify_chain, verify_file,
 };
 use engram_crypto::{DeterministicKeyRng, KeyError, KeyRing, KeyRingConfig, KeyRng, KeyTable, LocalCustodian, MemoryKeyTable};
@@ -297,4 +297,93 @@ fn a_rotation_with_a_loss_pending_names_its_start_in_the_first_format() {
     let log = open(&wal, &beacons, old, ten_seconds())
         .unwrap_or_else(|e| panic!("a build that cannot read a report of a loss refused the rotated chain: {e}"));
     assert_eq!(log.first_retained(), 1);
+}
+
+/// The audit key as a build from before the exports' own events reads with it
+/// (ledger L-2766): every payload opens, but the kind of one that names
+/// records an export was not sent, or numbers a quarantine skipped, is a byte
+/// that build never wrote. Both are the server's own, written with no actor
+/// and no connection, so the kind is the byte after the format, the time, the
+/// realm and those two.
+struct BeforeTheExportsEvents(Arc<dyn AuditCipher>);
+
+impl AuditCipher for BeforeTheExportsEvents {
+    fn seal(&self, plain: &[u8], binding: &[u8]) -> Result<Vec<u8>, KeyError> {
+        self.0.seal(plain, binding)
+    }
+    fn open(&self, sealed: &[u8], binding: &[u8]) -> Result<Vec<u8>, AuditError> {
+        const KIND: usize = 1 + 8 + 4 + 1 + 1;
+        let mut plain = self.0.open(sealed, binding)?;
+        let new = AuditRecord::decode(&plain)
+            .is_some_and(|r| matches!(r.event, AuditEvent::ExportLost { .. } | AuditEvent::NumbersSkipped { .. }));
+        if new {
+            assert!(matches!(plain[KIND], 34 | 35), "the fixture: the kind is not at byte {KIND}: {plain:?}");
+            plain[KIND] = 0xFF;
+        }
+        Ok(plain)
+    }
+    fn keyed_hash(&self, domain: &[u8], data: &[u8]) -> Result<[u8; 32], KeyError> {
+        self.0.keyed_hash(domain, data)
+    }
+}
+
+/// GOING BACK A VERSION KEEPS THE CHAIN: a build that does not know the
+/// records an export's bound and a quarantine write still opens, verifies and
+/// rotates the chain they are on, and reads every other record. Those read as
+/// malformed there. So it is for a chain rotated at the bound, and for one a
+/// quarantine started past numbers it skipped.
+#[test]
+fn a_chain_holding_the_exports_new_events_opens_verifies_and_rotates_where_they_are_unknown() {
+    let dir = Dir::new("exports");
+    let (wal, beacons) = (dir.0.join("audit.wal"), dir.0.join("beacons"));
+    let c = cipher();
+    let old: Arc<dyn AuditCipher> = Arc::new(BeforeTheExportsEvents(Arc::clone(&c)));
+    let stands = |when: &str| {
+        let report = verify_chain(&wal, Some(&FileBeacons::new(&beacons)), Some(old.as_ref())).unwrap_or_else(|e| {
+            panic!("a chain holding events this reader does not know was refused by the verifier, {when}: {e}")
+        });
+        assert!(report.stands() && report.anchor_named == Some(true), "{when}: {report:?}");
+    };
+
+    let mut log = open(&wal, &beacons, Arc::clone(&c), ten_seconds()).expect("a new chain");
+    for i in 0..3 {
+        log.record(i, TENANT, None, Some(i), AuditEvent::tls_refused()).expect("a record");
+    }
+    // Records 3 and 4, and the newest of the server's own after them.
+    let done = log.rotate_exported(50_000, &[0], 0).expect("rotates");
+    assert_eq!((done.dropped, done.lost), (3, vec![(0, 0, 3)]), "the control: the rotation let them go unsent");
+    let newest = AuditEvent::ExportLost {
+        target: 1,
+        from: 1,
+        below: 3,
+    };
+    log.record(50_001, Realm(0), None, None, newest).expect("another");
+    log.beacon().expect("beacon");
+    assert!(log.read(3).is_ok() && log.read(5).is_ok(), "the control: this build reads them");
+    drop(log);
+
+    stands("rotated at the bound");
+    let mut log = open(&wal, &beacons, Arc::clone(&old), ten_seconds())
+        .unwrap_or_else(|e| panic!("a chain holding events this reader does not know was refused: {e}"));
+    assert_eq!(log.first_retained(), 3);
+    for unknown in [3, 5] {
+        assert!(matches!(log.read(unknown), Err(AuditError::Malformed)), "record {unknown}: {:?}", log.read(unknown));
+    }
+    assert!(matches!(log.read(4).expect("opens").event, AuditEvent::Rotated { below: 3 }));
+    assert_eq!(log.rotate(80_000).expect("rotates past them"), 3);
+    log.record(80_001, TENANT, None, Some(9), AuditEvent::tls_refused()).expect("goes on writing");
+    log.beacon().expect("beacon");
+    drop(log);
+    stands("rotated again by the older build");
+
+    let store = Box::new(FileBeacons::new(&beacons));
+    let (log, q) = AuditLog::quarantine(&wal, Arc::clone(&c), rng(3), ten_seconds(), store, 1_000, 90_000, 500)
+        .expect("quarantined");
+    assert!(q.resumes_at == 500 && q.skipped_from.is_some(), "the control: numbers were skipped: {q:?}");
+    drop(log);
+    stands("quarantined past numbers it skipped");
+    let log = open(&wal, &beacons, old, ten_seconds())
+        .unwrap_or_else(|e| panic!("a chain holding events this reader does not know was refused: {e}"));
+    assert!(matches!(log.read(500).expect("opens").event, AuditEvent::Quarantined { .. }));
+    assert!(matches!(log.read(501), Err(AuditError::Malformed)), "{:?}", log.read(501));
 }

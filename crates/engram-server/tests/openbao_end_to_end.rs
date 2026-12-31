@@ -1186,7 +1186,9 @@ fn the_rotation_schedule_names_once(t: &Transit, realm: u32) {
     engram_server::at_rest::spawn_rotation_on(&ctl, Arc::clone(&ring), None, 1, 0, Duration::from_millis(10), None);
     std::thread::sleep(Duration::from_millis(600));
     ctl.stop();
-    let named = logged_where(|l| l.contains(&format!("realm {realm}")));
+    // But for its first key, which is said as it is made; a second would be a rotation's.
+    let first = format!("(realm {realm} epoch 1)");
+    let named = logged_where(|l| l.contains(&format!("realm {realm}")) && !l.contains(&first));
     assert_eq!(named.len(), 1, "the schedule did not name realm {realm} once, at its first check: {named:?}");
     assert!(named[0].contains("acme"), "the line does not name the key that holds the realm: {}", named[0]);
     assert_eq!(ring.custodian_name(Realm(realm)), "keystore", "the control: the realm is bound to nothing");

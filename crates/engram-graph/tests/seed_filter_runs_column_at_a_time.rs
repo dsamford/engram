@@ -123,24 +123,32 @@ fn sorted(mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
 
 #[test]
 fn a_the_whole_label_filter_runs_column_at_a_time_once_its_columns_are_cached() {
-    let g = corpus();
-    // A proposal nobody has: the corpus case, 0 rows.
-    assert_eq!(general(&g, ORIG, "repo:nobody"), Vec::<Vec<Value>>::new());
-    // The first run walks the label per member and KEEPS the columns.
-    let (got, c) = traced(&g, ORIG, "repo:nobody");
-    assert!(got.is_empty());
-    assert_eq!(count_of(&c, FILTERED), 1, "{c:?}");
-    let walked = count_of(&c, EXPRESSIONS);
-    assert!(walked >= 2000, "the first run evaluates per member: {c:?}");
-    // The second run reads the cached columns as vectors.
-    let (got, c) = traced(&g, ORIG, "repo:nobody");
-    assert!(got.is_empty());
-    assert_eq!(count_of(&c, VECTORISED), 1, "{c:?}");
-    assert_eq!(count_of(&c, FILTERED), 1, "{c:?}");
-    assert!(
-        count_of(&c, EXPRESSIONS) < 64,
-        "no expression per member once the columns are cached: {c:?}"
-    );
+    // The first run by the batch, and each member by itself.
+    for by_batches in [true, false] {
+        let g = corpus();
+        g.set_judged_by_batches(by_batches);
+        // A proposal nobody has: the corpus case, 0 rows.
+        assert_eq!(general(&g, ORIG, "repo:nobody"), Vec::<Vec<Value>>::new());
+        // The first run walks the label and KEEPS the columns.
+        let (got, c) = traced(&g, ORIG, "repo:nobody");
+        assert!(got.is_empty());
+        assert_eq!(count_of(&c, FILTERED), 1, "{c:?}");
+        let walked = count_of(&c, EXPRESSIONS);
+        if by_batches {
+            assert!(walked < 64, "the first run evaluates by the batch: {c:?}");
+        } else {
+            assert!(walked >= 2000, "the first run evaluates per member: {c:?}");
+        }
+        // The second run reads the cached columns as vectors.
+        let (got, c) = traced(&g, ORIG, "repo:nobody");
+        assert!(got.is_empty());
+        assert_eq!(count_of(&c, VECTORISED), 1, "{c:?}");
+        assert_eq!(count_of(&c, FILTERED), 1, "{c:?}");
+        assert!(
+            count_of(&c, EXPRESSIONS) < 64,
+            "no expression per member once the columns are cached: {c:?}"
+        );
+    }
 }
 
 /// A proposal WITH criteria: byte-identical rows, the vectorised filter

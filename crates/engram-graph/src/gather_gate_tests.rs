@@ -109,10 +109,119 @@ fn two_statements_that_want_one_cold_column_gather_it_once() {
     });
     assert_eq!(first.0.expect("the first"), largest());
     assert_eq!(second.0.expect("the second"), largest());
-    assert_eq!(count(&first.1, KEPT), 1, "the fixture: the first kept no column: {:#?}", first.1);
+    // The second first: one that waited for nothing keeps the column before the first does.
     assert_eq!(count(&second.1, KEPT), 0, "the second statement gathered the column again: {:#?}", second.1);
+    assert_eq!(count(&first.1, KEPT), 1, "the fixture: the first kept no column: {:#?}", first.1);
     assert_eq!(count(&second.1, WAITED), 1, "{:#?}", second.1);
     assert!(count(&second.1, CACHE) >= 1, "{:#?}", second.1);
+}
+
+/// ONE THAT LOOKED TOO EARLY: another statement gathers the column and keeps it
+/// between this one's look, which found it cold, and its asking for a turn. It
+/// has a turn at once, looks again in it, and reads the column kept.
+#[test]
+fn a_statement_that_looked_before_another_kept_the_column_reads_the_one_kept() {
+    let g = Arc::new(world());
+    let beside = Arc::clone(&g);
+    let (told, first) = mpsc::channel();
+    gather_gate::once_looked_for_test(move || {
+        let theirs = std::thread::scope(|s| s.spawn(|| traced(&beside, MAX)).join()).expect("the other statement");
+        told.send(theirs).expect("the test listens");
+    });
+    let (rows, c) = traced(&g, MAX);
+    let (theirs, their_counts) = first.try_recv().expect("the fixture: the statement found no column cold");
+    assert_eq!(count(&their_counts, KEPT), 1, "the fixture: the other gathered the column: {their_counts:#?}");
+    assert_eq!((rows.expect("its rows"), theirs.expect("the other's")), (largest(), largest()));
+    assert_eq!(count(&c, KEPT), 0, "a column kept since a statement looked was gathered again: {c:#?}");
+    assert!(count(&c, CACHE) >= 1, "it did not read the column kept: {c:#?}");
+}
+
+/// A COLUMN HELD THAT NO STATEMENT IS SERVED, as a commit publishes: of three
+/// statements that ask in that moment one reads the label, the other two wait for
+/// it, and are served from the cache once the commit has ended.
+#[test]
+fn of_three_statements_not_served_a_column_held_one_reads_the_label() {
+    let g = world();
+    assert_eq!(ask(&g, MAX).expect("the fixture"), largest());
+    let (reading, reached) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let (reading, released) = (Mutex::new(reading), Mutex::new(released));
+    let hook: MergeRaceHook = Arc::new(move |g: &Graph| {
+        // The test's own patience, no engine time.
+        #[allow(clippy::disallowed_methods)]
+        let since = std::time::Instant::now();
+        while gather_gate::waiting(g.graph_id) < 2 && since.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        let _ = reading.lock().expect("the sender").send(());
+        let _ = released.lock().expect("the receiver").recv(); // or its sender dropped
+    });
+    // Before a column read from the label is kept: a walk served from the cache never comes there.
+    g.set_column_gather_hook_for_test(true, Some(hook));
+    let publishing = g.publishing();
+    let g = &g;
+    let asked: Vec<_> = std::thread::scope(|s| {
+        let freed = release;
+        let three: Vec<_> = (0..3).map(|_| s.spawn(move || traced(g, MAX))).collect();
+        reached.recv().expect("one reads the label");
+        publishing.unpublished();
+        freed.send(()).expect("it waits");
+        three.into_iter().map(|t| t.join().expect("a statement")).collect()
+    });
+    let from_the_cache = asked.iter().filter(|(_, c)| count(c, CACHE) >= 1).count();
+    assert_eq!(from_the_cache, 2, "more than one statement read the label of a column held: {asked:#?}");
+    for (rows, _) in asked {
+        assert_eq!(rows.expect("its rows"), largest());
+    }
+}
+
+/// THE COMMIT PUBLISHES THROUGHOUT: a statement not served reads the label, and in a
+/// turn, whose bytes stand against the room gathers share. A column of values, and
+/// one of presence.
+#[test]
+fn a_column_held_and_not_served_is_read_in_a_turn() {
+    for (what, q, want) in
+        [("values", MAX, MEMBERS), ("presence", "MATCH (c:Crate) WHERE c.fill IS NULL RETURN count(c) AS n", 0)]
+    {
+        let g = world();
+        let (_, c) = traced(&g, q);
+        assert!(count(&c, KEPT) >= 1, "the fixture: no column of {what} was kept: {c:#?}");
+        let in_a_turn = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&in_a_turn);
+        let hook: MergeRaceHook = Arc::new(move |_: &Graph| told.lock().expect("the list").push(gather_gate::holds()));
+        g.set_column_gather_hook_for_test(true, Some(hook));
+        let publishing = g.publishing();
+        let g = &g;
+        let (rows, c) = std::thread::scope(|s| s.spawn(move || traced(g, q)).join()).expect("the statement");
+        publishing.unpublished();
+        assert_eq!(rows.expect("its rows"), vec![vec![Value::Int(want)]], "{what}");
+        assert_eq!(count(&c, CACHE), 0, "the fixture: a column of {what} was served as a commit published: {c:#?}");
+        let in_a_turn = in_a_turn.lock().expect("the list").clone();
+        assert_eq!(in_a_turn, vec![true], "a column of {what} held and not served was read in no turn");
+    }
+}
+
+/// A WAIT FOR A COLUMN HELD ENDS AS IT CAN BE SERVED, though the gather waited for goes
+/// on: the statement would have read the label sooner than that ends.
+#[test]
+fn a_statement_waits_no_longer_than_until_its_column_can_be_served() {
+    let g = world();
+    assert_eq!(ask(&g, MAX).expect("the fixture"), largest());
+    let another = turn(gather_gate::ask(g.graph_id, &[key(&g)], 0, true, &|| false));
+    let publishing = g.publishing();
+    let g = &g;
+    let (rows, c) = std::thread::scope(|s| {
+        let another = another;
+        let asking = s.spawn(move || traced(g, MAX));
+        until_one_waits(g, &|| asking.is_finished());
+        publishing.unpublished();
+        soon("a statement waited on for a gather once its column could be served", &|| asking.is_finished());
+        drop(another);
+        asking.join().expect("the statement")
+    });
+    assert_eq!(rows.expect("its rows"), largest());
+    assert!(count(&c, CACHE) >= 1, "{c:#?}");
+    assert_eq!(count(&c, WAITED), 1, "the fixture: it waited for the gather: {c:#?}");
 }
 
 /// UNASKED, NO GATHER TAKES A TURN (ledger L-2721): while one statement's gather of
@@ -196,6 +305,54 @@ fn a_statement_that_wants_a_column_the_warm_reads_waits_for_it() {
     assert_eq!(count(&asked.1, WAITED), 1, "a statement read a label's rows beside the warm that reads them: {:#?}", asked.1);
     assert!(count(&asked.1, CACHE) >= 1, "{:#?}", asked.1);
     assert_eq!(count(&asked.1, KEPT), 0, "{:#?}", asked.1);
+}
+
+/// A LABEL IS WANTED FOR A MINUTE by each statement that asked for a cold column of it, once a
+/// statement however often it looks, and by none that found its column kept. Told by graph.
+#[test]
+fn a_label_is_wanted_for_a_minute_by_whoever_found_its_column_cold() {
+    let g = world();
+    let labels = ["Crate", "Nowhere"];
+    gather_gate::set_time_for_test(g.graph_id, 1_000);
+    assert_eq!(g.labels_wanted(&labels), [0, 0]);
+    assert_eq!(ask(&g, MAX).expect("it gathers"), largest());
+    assert_eq!(g.labels_wanted(&labels), [1, 0], "a statement that asked for a cold column was not noted, once");
+    assert_eq!(ask(&g, MAX).expect("from the column"), largest());
+    assert_eq!(g.labels_wanted(&labels), [1, 0], "a statement answered from the column wants nothing");
+    assert_eq!(world().labels_wanted(&labels), [0, 0], "another graph's label was told as wanted");
+    gather_gate::set_time_for_test(g.graph_id, 61_000);
+    assert_eq!(g.labels_wanted(&labels), [1, 0]);
+    gather_gate::set_time_for_test(g.graph_id, 61_001);
+    assert_eq!(g.labels_wanted(&labels), [0, 0], "a label is wanted long after anybody asked for it");
+}
+
+/// ONE WAIT IS COUNTED ONCE, however often other gathers end beside it (ledger
+/// L-2767): the gate is the process's, and a waiter looks at the cache again as
+/// any gather ends. Three of other columns end while a statement waits for the
+/// gather of its own.
+#[test]
+fn a_statement_that_looks_again_as_others_end_waited_once() {
+    let g = world();
+    let (graph, keys) = (g.graph_id, [key(&g)]);
+    let its = turn(gather_gate::ask(graph, &keys, 0, true, &|| false));
+    let g = &g;
+    let (rows, c) = std::thread::scope(|s| {
+        let its = its;
+        let second = s.spawn(move || traced(g, MAX));
+        for other in 0..3 {
+            until_one_waits(g, &|| second.is_finished());
+            let looks = gather_gate::looks_for_test(graph);
+            // Another graph's, of no column of this one's.
+            drop(turn(gather_gate::ask(u64::MAX - other, &keys, 0, true, &|| false)));
+            while gather_gate::looks_for_test(graph) == looks && !second.is_finished() {
+                std::thread::yield_now();
+            }
+        }
+        drop(its);
+        second.join().expect("the second")
+    });
+    assert_eq!(rows.expect("the second"), largest());
+    assert_eq!(count(&c, WAITED), 1, "one wait was counted at every look: {c:#?}");
 }
 
 /// A CROWD WAITS FOR THE WARM NO LONGER THAN ITS LIMIT, AND THEN FOR ONE OF ITS
@@ -384,9 +541,14 @@ fn gather_on(graph: u64, n: u32, bytes: u64, came: mpsc::Sender<u32>, go: mpsc::
 }
 
 /// A LARGE GATHER IS NOT PASSED OVER BY THOSE THAT COME AFTER IT. One reads, holding
-/// half the room; one that needs three quarters waits; and as each that reads ends,
-/// another of a half has just asked. Each of those had room at once, and the large
-/// one never: a client waited half a minute for it and left.
+/// half the room; one that needs three quarters waits; and four of a half ask after it.
+/// The first of those has room at once, and the large one is not to see it go ahead: as
+/// each that read ended another of a half had just asked, and a client waited half a
+/// minute for the large one and left. All of them wait, and the large one is the next.
+///
+/// NOTHING ENDS WHILE THE FOUR ASK. The one that reads holds its half all along, so the
+/// large one cannot have its turn, whoever goes ahead: one that did is not counted against
+/// it, and had the first ended it would have come beside that one.
 #[test]
 fn a_gather_that_waits_for_room_is_not_passed_over_again_and_again() {
     let _one = BOUNDED.lock().unwrap_or_else(|e| e.into_inner());
@@ -399,27 +561,28 @@ fn a_gather_that_waits_for_room_is_not_passed_over_again_and_again() {
             s.spawn(move || gather_on(graph, n, bytes, came, goes));
             go
         };
-        let mut reads = on(0, ROOM / 2);
+        let reads = on(0, ROOM / 2);
         assert_eq!(comes.recv_timeout(PATIENCE), Ok(0));
         let large = on(1, ROOM / 4 * 3);
         soon("the premise: the large one waits", &|| gather_gate::waiting(graph) == 1);
         let (mut passed, mut later) = (0, Vec::new());
         for n in 2..6 {
-            let go = on(n, ROOM / 2);
+            let held = gather_gate::held_by(graph);
+            later.push(on(n, ROOM / 2));
             soon("one after the large one neither waited nor had its turn", &|| {
-                gather_gate::held_by(graph) > ROOM / 2 || gather_gate::waiting(graph) == n as usize - passed
+                gather_gate::held_by(graph) > held || gather_gate::waiting(graph) == n as usize - passed
             });
-            if gather_gate::held_by(graph) > ROOM / 2 {
-                // It went ahead: the one before it ends, and leaves too little again.
-                passed += 1;
-                assert_eq!(comes.recv_timeout(PATIENCE), Ok(n));
-                reads = go;
-            } else {
-                later.push(go);
-            }
+            // It went ahead of the large one, which waits still.
+            passed += usize::from(gather_gate::held_by(graph) > held);
         }
-        // All end, whatever order they had.
-        drop((reads, large, later));
+        // The one that reads ends, and the large one is the next, before all that asked
+        // after it. Not asked where one of those has gone already: that is said below.
+        drop(reads);
+        if passed == 0 {
+            assert_eq!(comes.recv_timeout(PATIENCE), Ok(1), "the next to have room is not the one that asked first");
+        }
+        // All end, whatever order they have.
+        drop((large, later));
         passed
     });
     assert_eq!(passed, 0, "a gather that waited for room was passed over {passed} times by some that asked later");
@@ -659,6 +822,7 @@ fn a_stopped_gather_reads_no_further_but_in_its_turn() {
     ask(&g, "UNWIND range(1, 2000) AS i CREATE (:Crate {fill: reduce(s = 'abcd', x IN range(1, 10) | s + s)})").expect("the fixture");
     let ids: Vec<u64> = g.members(Some("Crate")).expect("the members").iter().collect();
     let fill = ["fill".to_string()];
+    let _alone = stmt_memory::alone();
     let gather = |metered: bool| {
         let gone = Some(Arc::new(AtomicBool::new(true)));
         let meter = metered.then(|| stmt_memory::test_meter(9_301));
@@ -830,4 +994,54 @@ fn a_stopped_gathers_column_is_kept_beside_a_retry_begun_after_it() {
     let (rows, c) = traced(g, MAX);
     assert_eq!(rows.expect("the next"), vec![vec![Value::Int(3_000)]]);
     assert!(count(&c, CACHE) >= 1 && count(&c, KEPT) == 0, "the next statement gathered the column again: {c:#?}");
+}
+
+/// Real threads, as a server's pool uses.
+struct Threads;
+
+impl crate::ScopedExec for Threads {
+    fn width(&self) -> usize {
+        4
+    }
+
+    fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        std::thread::scope(|s| {
+            for i in 0..n {
+                s.spawn(move || f(i));
+            }
+        });
+    }
+}
+
+/// WHAT A GATHER READ IS ON ITS STATEMENT'S METER UNTIL IT IS HANDED OVER, by one run or by
+/// one a worker: not until its last value is read.
+#[test]
+fn a_gathers_columns_stay_charged_until_they_are_handed_over() {
+    const NODES: usize = 16_000;
+    let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    ask(&g, &format!("UNWIND range(1, {NODES}) AS i CREATE (:Crate {{k: i, w: i}})")).expect("the fixture");
+    let ids: Vec<u64> = g.members(Some("Crate")).expect("the members").iter().collect();
+    let props = ["k".to_string(), "w".to_string()];
+    let whole = 2 * (NODES * std::mem::size_of::<(u64, Value)>()) as u64;
+    let _alone = stmt_memory::alone();
+    let on_every_gather = || stmt_memory::GATHERS_HELD_BYTES.load(Ordering::Relaxed);
+    for split in [false, true] {
+        g.set_exec(split.then(|| Arc::new(Threads) as Arc<dyn crate::ScopedExec>));
+        let meter = stmt_memory::test_meter(9_302);
+        stmt_memory::with_meter(Some(Arc::clone(&meter)), || {
+            let (columns, held) = g.column_entries_gather_held(ColumnFamily::Nodes, &props, &ids).expect("gathered");
+            assert_eq!(columns.iter().map(Vec::len).collect::<Vec<_>>(), [NODES; 2]);
+            assert_eq!(held.len(), if split { 16 } else { 1 }, "the fixture: a charge a run");
+            assert_eq!(meter.held(), whole, "a gather's columns stood on nobody's meter (split: {split})");
+            assert_eq!(on_every_gather(), whole, "the gathers' gauge does not tell what one holds (split: {split})");
+            assert!(stmt_memory::GATHERS_HELD_HIGHEST_BYTES.load(Ordering::Relaxed) >= whole);
+            drop(held);
+            assert_eq!((meter.held(), on_every_gather()), (0, 0), "a gather's charge stood past its handing over");
+            if split {
+                // Kept, it is given its room where it stands.
+                let room = crate::column_room(NODES);
+                assert!(columns[0].capacity() >= NODES + room, "a kept column was to be moved whole to be given its room");
+            }
+        });
+    }
 }

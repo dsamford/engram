@@ -21,7 +21,7 @@ never are.
 | `key` | `key`: keys made, unwrapped, rotated, destroyed or unavailable |
 | `config` | `config`: the effective configuration, and certificate reloads |
 | `data_access` | `data_access`: reads of a column marked `AUDIT READS`; `export` |
-| `privileged` | `privileged`, `rotated`, `erased`, `legal_hold`, `quarantined`, `export_outage`, `parties_let_go` |
+| `privileged` | `privileged`, `rotated`, `erased`, `legal_hold`, `quarantined`, `export_outage`, `export_lost`, `numbers_skipped`, `parties_let_go` |
 
 ## What each event says
 
@@ -157,6 +157,16 @@ the last record on disk when the first of them was. A loss nothing follows withi
 about a second gets a `privileged` record of its own, with the `op`
 `audit events dropped`. A record offered as the trail stops is reported the same
 way by the trail's last record, and under `fail_closed` its caller is refused.
+
+### A change that was not made
+
+A change that cannot be taken back is on the trail before it is made. If the trail does not confirm that record, the change is
+refused, but the record can stand on the chain. The trail then adds a `privileged` record, `change not made`, whose target
+begins with `record N`, the number of the record it is about.
+
+It follows within about a second. After a crash it can be missing. So read the last records before an unclean start as asked
+for, not as made: the database itself says whether a change took effect. A legal hold the trail did not confirm **stands**, and
+the statement says so.
 
 ## What is never recorded
 

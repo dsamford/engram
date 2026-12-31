@@ -70,9 +70,9 @@ fn estate(odd: Option<(i64, BTreeMap<String, Value>)>) -> Graph {
     }
     g.shared_store().seal();
     // A property-column cache that keeps the narrow columns and not the
-    // wide one: ten megabytes of text against a megabyte and a half of
+    // wide one: ten megabytes of text against two and a half of
     // integers and ids.
-    g.set_prop_column_budget(4 << 20);
+    g.set_prop_column_budget(8 << 20);
     g
 }
 

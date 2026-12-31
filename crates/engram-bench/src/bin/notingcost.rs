@@ -32,8 +32,12 @@
 //!
 //! ```text
 //! notingcost [--writers 1,2,4,8,16,32] [--samples 7] [--row-puts 2000] [--transactions 1000]
-//!            [--loads 1]
+//!            [--loads 1] [--timed]
 //! ```
+//!
+//! `--timed` gives the engine a clock, as the server does: each commit's
+//! publishing is then timed (`engram_commits_publishing_timed_total`). A run with
+//! it beside a run without says what the timing costs a commit.
 //!
 //! A measurement: build it in release, for the bench host's musl
 //! (`measurements/pod/build-v12-pod.sh`).
@@ -115,6 +119,11 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let timed = argv.iter().any(|a| a == "--timed");
+    if timed {
+        let start = std::time::Instant::now();
+        engram_graph::set_spent_clock(Box::new(move || start.elapsed().as_micros() as u64));
+    }
     // Every sample first, and the figures only once all are quoted.
     let mut got: Vec<(usize, Shape, Vec<Sample>)> = Vec::new();
     let mut not_quoted = 0usize;
@@ -148,8 +157,9 @@ fn main() {
         std::process::exit(2);
     }
     println!(
-        "# what a commit of one graph costs at N writers, the build that serves: {} sample(s), shapes rotating; build={} \
+        "# what a commit of one graph costs at N writers, the build that serves{}: {} sample(s), shapes rotating; build={} \
          ({} CPUs); the noting alone it is weighed against is engram-graph's what_noting_a_commits_point_costs_at_n_writers",
+        if timed { ", each commit timed" } else { "" },
         opts.samples,
         if cfg!(debug_assertions) { "debug" } else { "release" },
         std::thread::available_parallelism().map_or(0, |n| n.get()),

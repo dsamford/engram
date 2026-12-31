@@ -67,6 +67,8 @@
 
 mod canaries;
 mod capi_abi;
+mod databases_turn;
+mod databases_whole;
 mod docs;
 mod foreign_names;
 mod fuzz_matrix;
@@ -76,6 +78,7 @@ mod plaintext_tests;
 mod public_tree;
 mod scrub;
 mod serial_tests;
+mod tall_trees;
 mod unsafe_fence;
 
 use std::collections::{BTreeMap, BTreeSet};

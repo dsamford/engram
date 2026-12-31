@@ -1,0 +1,327 @@
+# The databases of a namespace: the list of them, and what keeps their numbers
+# from every client.
+
+[[canary]]
+name = "d3-databases-a-number-opens-a-database"
+gate = "D3"
+what = "a client that names a database's number opens it: any number in an embedding with no security configuration, and one declared as a namespace too in a server"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            if n == engram_authz::AUTHZ_NS || n == engram_audit::AUDIT_NS || databases.hides(r, n) != of_the_list {
+'''
+new = '''
+            if n == engram_authz::AUTHZ_NS || n == engram_audit::AUDIT_NS || (of_the_list && !databases.hides(r, n)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_databases_number_reaches_nothing"
+fn = "with_authentication_off"
+expect = "a session was opened on a database by its number"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_databases_number_reaches_nothing"
+fn = "with_authentication_on"
+expect = "a session was opened on a database by its number"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_databases_number_reaches_nothing"
+fn = "with_no_security_configuration"
+expect = "a session was opened on a database by its number"
+
+[[canary]]
+name = "d3-databases-the-list-is-read-only-where-there-is-a-registry"
+gate = "D3"
+what = "an embedding with no security configuration starts without the list of databases, and every number is open there"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        for n in databases.read(&store, declared.as_deref()).map_err(std::io::Error::other)? {
+'''
+new = '''
+        for n in if declared.is_some() { databases.read(&store, declared.as_deref()).map_err(std::io::Error::other)? } else { Vec::new() } {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_databases_number_reaches_nothing"
+fn = "with_no_security_configuration"
+expect = "a session was opened on a database by its number"
+
+[[canary]]
+name = "d3-databases-a-database-is-declared-as-a-namespace"
+gate = "D3"
+what = "CREATE NAMESPACE takes a database's number, and declares the database's rows as a namespace's"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        if self.registry.databases().hides(realm, namespace) {
+'''
+new = '''
+        if self.registry.databases().hides(realm, namespace) && ns == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_databases_number_is_no_namespace_to_a_statement"
+expect = "a database's number was declared as a namespace"
+
+[[canary]]
+name = "d3-databases-a-database-is-dropped-as-a-namespace"
+gate = "D3"
+what = "DROP NAMESPACE takes a database's number, and destroys a database nobody named"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        if self.registry.databases().hides(realm, ns) {
+'''
+new = '''
+        if self.registry.databases().hides(realm, ns) && ns.0 == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_databases_number_is_no_namespace_to_a_statement"
+expect = "a database was dropped by its number"
+
+[[canary]]
+name = "d3-databases-a-name-is-found-in-every-namespace-of-the-realm"
+gate = "D3"
+what = "a session finds another namespace's database by its name"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+        self.listed.load().names.get(&named).cloned()
+'''
+new = '''
+        self.listed.load().names.values().find(|d| d.realm == named.0 && d.name == named.2).cloned()
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_name_is_found_in_its_own_namespace_and_nowhere_else"
+expect = "a name was found from another namespace"
+
+[[canary]]
+name = "d3-databases-a-number-is-given-over-rows"
+gate = "D3"
+what = "a new database is given a number that holds rows, and shows them as its own"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+        if store.may_hold_namespace(realm, number) {
+'''
+new = '''
+        if store.may_hold_namespace(realm, number) && number.0 < FIRST_NUMBER {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_number_is_never_given_over_something"
+expect = "a database was given a number that holds rows"
+
+[[canary]]
+name = "d3-databases-a-dropped-number-is-given-again"
+gate = "D3"
+what = "a new database is given the number of one that was dropped, whose key is destroyed"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+            if keyed || ring.is_namespace_dropped(realm, number).map_err(NotMade::Keys)? {
+'''
+new = '''
+            if keyed {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_number_is_never_given_over_something"
+expect = "a number was given again"
+
+[[canary]]
+name = "d3-databases-a-listed-number-is-given-again"
+gate = "D3"
+what = "two databases are given one number, and hold each other's rows"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+        if listed.contains(&(realm, number)) {
+'''
+new = '''
+        if listed.contains(&(realm, number)) && number.0 < FIRST_NUMBER {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_number_is_never_given_over_something"
+expect = "a number was given again"
+
+[[canary]]
+name = "d3-databases-a-row-written-otherwise"
+gate = "D3"
+what = "a stopped database is written as another state than the one that is written down, so a store of one release is not read by the next"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+            State::Stopped => 2,
+'''
+new = '''
+            State::Stopped => 5,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "the_row_is_the_one_that_is_written_down"
+expect = "a row written byte by byte is read"
+
+[[canary]]
+name = "d3-databases-an-unreadable-rows-number-is-open"
+gate = "D3"
+what = "the number of a database whose row cannot be read is not hidden, and a client that names it reads it"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+            listed.numbers.insert((realm, number));
+            let Some(database)'''
+new = '''
+            if Database::read(at, &value).is_some() {
+                listed.numbers.insert((realm, number));
+            }
+            let Some(database)'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_row_that_cannot_be_served_closes_its_database_and_no_more"
+expect = "the number of a database that is not served is open"
+
+[[canary]]
+name = "d3-databases-an-unreadable-row-stops-the-start"
+gate = "D3"
+what = "one row that cannot be read stops the start of the whole server"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+                close(&mut listed.closed, at, "it is not one this release reads");
+                continue;
+'''
+new = '''
+                return Err("a row of the list is not one this release reads".into());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_row_that_cannot_be_served_closes_its_database_and_no_more"
+expect = "one row stopped the start"
+
+[[canary]]
+name = "d3-databases-one-of-two-of-a-name-is-served"
+gate = "D3"
+what = "where two rows hold one name, the one read last is served"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+                Some(only) if of.is_empty() => {
+'''
+new = '''
+                Some(only) if of.len() < 2 => {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_row_that_cannot_be_served_closes_its_database_and_no_more"
+expect = "a database whose row contradicts another is served"
+
+[[canary]]
+name = "d3-databases-a-number-declared-as-a-namespace-is-served"
+gate = "D3"
+what = "a database whose number is declared as a namespace too is served, with whatever was written there as the namespace's"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+            if registry.is_some_and(|reg| reg.serves(realm, number)) {
+'''
+new = '''
+            if registry.is_some_and(|reg| reg.serves(realm, number) && number.0 < FIRST_NUMBER) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_row_that_cannot_be_served_closes_its_database_and_no_more"
+expect = "a database whose row contradicts another is served"
+
+[[canary]]
+name = "d3-databases-a-row-closes-an-operators-namespace"
+gate = "D3"
+what = "a row that names a namespace an operator declared closes that namespace to its own sessions"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+(FIRST_NUMBER..PAST_NUMBERS).contains(&n.0));
+'''
+new = '''
+(0..PAST_NUMBERS).contains(&n.0));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_row_that_cannot_be_served_closes_its_database_and_no_more"
+expect = "a row closed a namespace that is no database"
+
+[[canary]]
+name = "d3-databases-a-database-is-made-beside-a-closed-one"
+gate = "D3"
+what = "a database is made in a realm that holds one whose row cannot be read, and may take its name"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+        if next.closed.iter().any(|(r, h, _)| (*r, *h) == (new.realm, new.home)) {
+'''
+new = '''
+        if next.closed.iter().any(|(r, h, _)| (*r, *h) == (new.realm, new.home)) && new.now_ms == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_row_that_cannot_be_served_closes_its_database_and_no_more"
+expect = "a database was made beside one that is closed"
+
+[[canary]]
+name = "d3-databases-the-catalogue-reads-the-list"
+gate = "D3"
+what = "the security catalogue reads the list of databases as rows of its own, and refuses every start over one"
+file = "crates/engram-authz/src/catalogue.rs"
+old = '''
+    Kind::ENCRYPTED_PROPERTY,
+    Kind::LEGAL_HOLD,
+];
+'''
+new = '''
+    Kind::ENCRYPTED_PROPERTY,
+    Kind::DATABASE,
+];
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "the_catalogue_is_opened_past_the_list"
+expect = "the catalogue reads the list of databases as its own"
+
+[[canary]]
+name = "d3-databases-a-database-is-called-as-the-server"
+gate = "D3"
+what = "a database may be called system, which is kept for the server"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+    if name.starts_with("system") {
+'''
+new = '''
+    if name.starts_with("system") && name.len() > 63 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_name_is_letters_digits_dots_and_dashes"
+expect = "was taken for a database's name"

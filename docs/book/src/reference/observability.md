@@ -102,7 +102,9 @@ The listener starts while the server is still starting. For readiness, wait unti
 | Erased data still on disk | `engram_server_history_purge_held_ms > 0` for some minutes | A reader holds back a shred, a dropped namespace or an `ENCRYPT` |
 | Too little room to compact | `engram_store_volume_free_bytes < 2 * engram_store_bytes` | A full compaction writes the store again before it removes its inputs. Without room it is declined, and the segments stay |
 | The log's volume filling | `engram_wal_volume_free_bytes < 0.1 * engram_wal_volume_total_bytes`, with `--wal-dir` | A log that cannot write stops the server |
-| Backups | `time() - engram_backup_last_success_timestamp_seconds` over two periods, or `increase(engram_backup_failures_total[1d]) > 0` | The last good backup is getting old |
+| A purge that does not get done | `engram_server_history_purge_owed_ms` above an hour, or `engram_server_history_purges_failed_total` rising | What was dropped or encrypted can still be read in the files |
+| Backups | `time() - engram_backup_last_success_timestamp_seconds` over two periods, or `increase(engram_backup_failures_total[1d]) > 0` | The last good backup is getting old. [What to do](../using/operations.md#when-a-scheduled-backup-does-not-run) |
+| No room for both compactions and backups | `engram_server_compactions_into_the_backup_reserve_total` rising | Enlarge the volume, or put the backups on another |
 | Audit records lost or refused | `engram_audit_lazy_dropped_total`, `engram_audit_durable_refused_total` rising | Under `fail_closed` a refused record refused its statement. Under `fail_open` the statement ran without it. A dropped record is reported on the chain, but its content is lost |
 | Audit records late | `rate(engram_server_audit_hold_timeouts_total[5m]) > 0` | Under `fail_closed` each closes a connection. `engram_audit_slow_syncs_total` and `engram_audit_beacon_max_microseconds` say whether the disk is the cause |
 | An audit export target down | `engram_audit_exports_out > 0` | The chain keeps every record, and the collector lacks them until it is back |
@@ -142,10 +144,12 @@ How the phases are defined is on [Tracing](./observability-tracing.md#where-a-st
 | `engram_bolt_escalated_losses_total` | counter | Conflicts suffered while escalated | A rising rate means a hot key that locks do not cover |
 | `engram_store_phantom_conflicts_total` | counter | Commits refused because a node committed meanwhile matches a pattern the transaction read | Normal for writers that read by pattern: see [Isolation](./tuning.md#isolation) |
 | `engram_store_precision_passes_total` | counter | Commits whose read patterns were tested against what committed meanwhile and found no match | — |
-| `engram_store_precision_skipped_over_the_cap_total` | counter | Commits whose pattern test was skipped because it would have had to read more than 4,096 of the rows committed meanwhile. They committed on read-set validation alone | If it rises, a phantom can pass: shorten the transactions |
-| `engram_store_precision_skipped_no_window_total` | counter | Commits whose pattern test was skipped because the transaction was older than the commit window | As above |
-| `engram_store_precision_skipped_predicates_total` | counter | Patterns the skipped commits held, summed | How much went untested |
-| `engram_store_precision_delta_max` | gauge | The most rows one commit's pattern test had to read, skipped or not | Compare with the cap of 4,096 |
+| `engram_store_precision_tested_before_the_latch_total` | counter | Commits that tested their patterns in rounds, because more than 4,096 node records were committed meanwhile | Normal beside a large load |
+| `engram_store_precision_refused_after_rounds_total` | counter | Commits refused because after the last round there was still more to test: over 4,096 new records, or more than the commit window keeps. Drivers retry | If it rises, load in smaller batches or at another time |
+| `engram_store_commits_that_walked_total` | counter | Commits whose transaction was older than the commit window, and which read the store to test their patterns | If it rises, commits take longer: shorten the transactions |
+| `engram_store_records_walked_by_commits_total` | counter | Node records those commits read | What old transactions cost |
+| `engram_store_precision_delta_max` | gauge | The most node records one commit's pattern test had to read | Past 4,096 it is tested in rounds |
+| `engram_precision_body_starts_registered_total` | counter | Nodes looked for by a map inside a `CALL`, `COUNT`, `EXISTS` or `COLLECT` body, recorded once a transaction and tested at its commit | — |
 | `engram_precision_start_site_could_not_say_total` | counter | Pattern starts that registered nothing to test, because the engine could not say whether the clause has a `WHERE` | Expected 0. Report anything else |
 | `engram_unminted_name_phantoms_total` | counter | Commits refused because something committed meanwhile matches a read of a label, property or relationship type that did not exist yet | The retry succeeds |
 | `engram_unminted_name_refusals_total` | counter | Commits refused as a precaution at a namespace's first new name | At most one in a namespace's life |
@@ -154,18 +158,21 @@ How the phases are defined is on [Tracing](./observability-tracing.md#where-a-st
 | `engram_reads_past_their_runs_total` | counter | Reads that met such a delete at every run, or that call a procedure and are not run again. The client gets a code its driver retries | Above 0 only beside a steady stream of deletes |
 | `engram_statements_conflicted_on_an_entity_gone_total` | counter | Statements of a transaction that can write, ended as a conflict for the same reason | Normal beside deletes: the server or the driver runs them again |
 | `engram_entities_lost_total{kind}` | counter | Statements that met a `node` or `relationship` the graph names and the store has no record of, again after 10 seconds or more | **Alert above 0: this is damage, not load.** The log names the entity |
-| `engram_label_wide_restrictions_past_the_cap_total` | counter | Writing clauses with more values than the transaction's 10,000-pattern cap leaves room for. They register the whole label, so any change to the label refuses the commit | Batch the write into smaller transactions |
+| `engram_label_wide_restrictions_past_the_cap_total` | counter | Writing clauses with more values than the transaction has room to register. They register the whole label, so any change to the label refuses the commit | Batch the write into smaller transactions |
 | `engram_store_put_put_exempted_total` | counter | Write-write conflicts waived because both sides wrote the same guard row | — |
 | `engram_store_reads_admitted_by_precision_total` | counter | Reads accepted because nothing they depended on changed, which whole-node validation would have refused | — |
 | `engram_store_range_reads_refused_past_the_point_read_cap_total` | counter | Commits refused because rows deleted under their range reads needed more than 1,553 point reads to judge (a millisecond's worth, at the 644 ns one read was measured to cost on a warm page cache) | Follows deletes of nodes with many relationships. The client may run it again |
 | `engram_store_range_reads_refused_past_the_latch_budget_total` | counter | The same, when those reads took one millisecond before reaching the cap | A cold or slow disk. The client may run it again |
+| `engram_store_reads_refused_past_the_latch_budget_total` | counter | Commits refused because their transaction was older than the recent-commit window, and comparing what it had read took all the time or reads one commit may spend while other writers wait | Shorten long transactions. The client may run it again |
 | `engram_store_validate_from_window_total` | counter | Validations answered from the recent-commit window | — |
 | `engram_store_validate_fell_back_total` | counter | Validations that read each key instead, because the transaction was older than the window | Shorten long transactions |
 | `engram_store_validate_fallback_keys_total` | counter | Keys those validations read | Their cost |
+| `engram_store_validate_fallback_keys_max` | gauge | The most keys one such validation read while every other writer waited | High: a large, old transaction held up writers |
 | `engram_store_window_entries_scanned_total` | counter | Commit-window entries that validation scanned | — |
 | `engram_commits_stepped_out_of_stamp_order_total` | counter | Commit steps taken below a stamp that had already stepped. A diagnostic, not an exact count of commits | — |
 | `engram_commits_published_beside_another_total` | counter | Times a graph's write began publishing while another was publishing. A diagnostic, not an exact count | — |
 | `engram_graph_writes_published_without_a_transaction_total` | counter | Graph writes published with no transaction around them: direct writes, a schema statement's own writes, writes under `--bulk-ingest` | — |
+| `engram_change_feed_values_unreadable_total` | counter | Values the change feed met and could not read, a newer version's or damaged. The change is given with the property's name among its `unreadable` | — |
 | `engram_transactions_published_without_a_restamp_plan_total` | counter | Writing transactions that published without noting their changes on the cached property columns | — |
 | `engram_transactions_carried_without_a_node_write_total` | counter | Transactions that wrote only rows no cached property column reads, and kept every column current | — |
 
@@ -190,7 +197,10 @@ How the phases are defined is on [Tracing](./observability-tracing.md#where-a-st
 | `engram_wal_volume_free_bytes` | gauge | Bytes free on the log's volume. Given only with `--wal-dir`, once maintenance has read it | Alert under 10% of the total: a log that cannot grow stops the server |
 | `engram_wal_volume_total_bytes` | gauge | The size of that volume. Given under the same condition | — |
 | `engram_backup_last_success_timestamp_seconds` | gauge | When the last finished backup of the paged store began, in Unix seconds. A schedule sets it at the start from the newest complete backup it finds. 0 until one has finished | Alert when it is older than two periods |
-| `engram_backup_failures_total` | counter | Backups that failed, and scheduled rounds not begun for want of room or of an audit record. A round skipped because a backup was running is not counted | Alert above 0, and read the log |
+| `engram_backup_failures_total` | counter | Backups that failed, and scheduled rounds not begun for want of room or of an audit record, or for a compaction. Each round counts once, when its first try ends. A round skipped because a backup was running is not counted | Alert above 0, and read the log |
+| `engram_backup_rounds_tried_again_total` | counter | Later tries of rounds refused for want of room or for a compaction, however they ended | — |
+| `engram_backup_next_due_timestamp_seconds` | gauge | When the next round or try is due, in Unix seconds. 0 without a schedule, and in the past while a round runs or waits | — |
+| `engram_backup_last_round_not_run{reason}` | gauge | 1 for the reason the last round did not back the store up: `room`, `merge`, `failed`, or `none` | [What to do](../using/operations.md#when-a-scheduled-backup-does-not-run) |
 
 #### Store, segments and compaction
 
@@ -212,6 +222,8 @@ How the phases are defined is on [Tracing](./observability-tracing.md#where-a-st
 | `engram_server_paged_compactions_by_cadence_total` | counter | Of those, the ones `--compact-every` started | — |
 | `engram_server_compactions_asked_for_tombstones_total` | counter | Compactions started by the share of deleted versions, not the segment count | — |
 | `engram_server_compactions_declined_for_room_total` | counter | Paged compactions not started because the volume lacks room | Free space, or move the store |
+| `engram_server_compactions_put_off_for_a_backup_total{reason}` | counter | Compactions put off to leave [a backup its room](../architecture/paged-mode-spill-compaction.md#beside-a-backup): `due`, a round due within the hour; `running`, a backup that runs | — |
+| `engram_server_compactions_into_the_backup_reserve_total{reason}` | counter | Urgent compactions that took that room: `purge`, `segments`, or `waited` (put off for three hours) | Rising: enlarge the volume, or put the backups on another |
 | `engram_store_compaction_written_bytes_total` | counter | Bytes compactions wrote. A full one writes the whole store | High against your write rate: raise `--compact-fold-percent` |
 | `engram_store_compaction_last_output_bytes` | gauge | The size of the last compaction's file | — |
 | `engram_store_compaction_paced_bytes_total` | counter | Bytes of compacted segment written at the background rate. 0 under `--background-write-mb-per-sec 0` | — |
@@ -227,6 +239,12 @@ How the phases are defined is on [Tracing](./observability-tracing.md#where-a-st
 | `engram_server_maintenance_small_tails_left_total` | counter | Ticks that left a small tail beside four segments or more to the age seal | — |
 | `engram_server_history_purges_total` | counter | History purges finished: old values are gone from the segments and the log | Confirms a shred, a dropped namespace or an `ENCRYPT` |
 | `engram_server_history_purge_held_ms` | gauge | How long a reader's pin has held the purge back; 0 when none is held | Above 0, the old values are still in the files. End the reader |
+| `engram_server_history_purge_owed_ms` | gauge | How long a purge has been owed; 0 when none is. Starts again at a start | Above an hour: read the log |
+| `engram_server_history_purges_failed_total` | counter | Tries of a purge that ran and did not finish. Each is tried again, after a wait that doubles | Rising: the log says why |
+| `engram_server_history_purges_asked_again_total` | counter | Of those, the ones that ended without a word and that the server asked for again | — |
+| `engram_server_databases` | gauge | [Databases](../using/databases.md) beside the namespaces' homes, stopped ones included | — |
+| `engram_server_databases_awaiting_purge` | gauge | Dropped databases whose rows can still be read in the files. Always 0 with encryption at rest | Above 0 for hours: look at the purge |
+| `engram_server_databases_closed` | gauge | Databases whose entry in the list cannot be read or contradicts another. Nothing opens them, and the log names each at a start | Above 0: read the log |
 | `engram_server_history_purges_declined_for_room_total` | counter | Purges declined because the volume lacks room. The old values stay in the files until it runs | Free space |
 
 #### Block cache and storage reads
@@ -305,6 +323,7 @@ How the phases are defined is on [Tracing](./observability-tracing.md#where-a-st
 | `engram_server_tls_peers_bound_total` | counter | Client certificates bound to a session | — |
 | `engram_server_tls_reloads_total` | counter | Certificate reloads that took effect | Confirms a rotation |
 | `engram_server_tls_reloads_refused_total` | counter | Certificate reloads refused; the old certificate still serves | Fix the file before the old one expires |
+| `engram_keys_newer_than_verified_copy{copy}` | gauge | Keys that no [verified copy of the keystore](../using/encryption-keys.md#back-up-the-keys-and-verify-the-backup) holds. With `copy="none known"` no copy was ever verified, and it counts every key | Alert above 0: make a new copy and verify it |
 | `engram_server_keys_rotated_total` | counter | Tenant keys rotated on schedule | — |
 
 #### Statements on the wire
@@ -321,7 +340,7 @@ How the phases are defined is on [Tracing](./observability-tracing.md#where-a-st
 | `engram_bolt_growth_probes_total` | counter | Reads of the process's memory for the [growth report](./observability-tracing.md#statements-that-grow-memory) | Shows which report mode runs |
 | `engram_bolt_trace_marker_honoured_total` | counter | Statements traced for carrying the marker | — |
 | `engram_bolt_trace_marker_ignored_total` | counter | Statements that carried the marker without permission | Grant `TRACE`, or ignore it |
-| `engram_bolt_type_check_would_refuse_total` | counter | Statements that Neo4j's compiler would refuse, with `type_check = "report"`. They still run | See [the type check](../using/cypher-support-gaps.md#type-checks-happen-when-a-statement-runs) |
+| `engram_bolt_type_check_would_refuse_total` | counter | Statements whose types cannot fit. They were refused, or with `type_check = "report"` they ran | See [the type check](../using/cypher-support-gaps.md#the-type-check-before-a-statement-runs) |
 | `engram_bolt_type_check_verdicts_checked_total` | counter | Verdicts worked out afresh | — |
 | `engram_bolt_type_check_failed_total` | counter | Type checks that ended in a fault; the statement still ran | Expected 0. Report it |
 | `engram_server_row_budget_refusals_total` | counter | Statements refused by the row budget | See [A query is refused](./tuning-memory.md#the-row-budget-refuses-a-query) |
@@ -363,6 +382,8 @@ A session's turn runs on an engine worker (`--workers`), on a lane worker (short
 | `engram_inprocess_replies_by_spin_total` | counter | Replies an in-process caller found by spinning | — |
 | `engram_inprocess_replies_by_park_total` | counter | Replies an in-process caller parked for | — |
 | `engram_server_realm_shares_held` | gauge | Tenants holding a share of the query-parallelism budget now | — |
+| `engram_server_parallel_runs_begun_alone_total` | counter | Parallel runs begun on the statement's own thread alone, because no other could be had | Rising: many statements share few CPUs |
+| `engram_server_parallel_runs_joined_later_total` | counter | Parallel runs that began short and were given more threads later | — |
 | `engram_server_parallel_grants_capped_at_a_realms_share_total` | counter | Parallel runs given fewer workers because their tenant held its share (`realm_parallel_percent`) | Expected with several busy tenants |
 | `engram_server_parallel_grants_short_of_their_realms_own_slots_total` | counter | Parallel runs given fewer workers because the tenant's own statements held the slots | See [Parallelism](./tuning.md#parallelism) |
 
@@ -402,8 +423,11 @@ See [The audit trail's counters](./observability-logs.md#the-audit-trail) for ho
 | `engram_audit_files_put_off_total` | counter | Times the trail put its own files off to serve a waiting record | Normal on a busy trail |
 | `engram_audit_files_overdue_total` | counter | Times it wrote one step of them first, having put them off for five seconds | — |
 | `engram_audit_rotations_forced_total` | counter | Rotations made with a record waiting, one interval late | — |
-| `engram_audit_export_dropped_total` | counter | Syslog lines dropped: a full backlog, or still unsent thirty seconds after the trail stopped | Fix the collector. The chain still holds the records |
-| `engram_audit_export_outages_total` | counter | Export outages longer than `export_outage_secs` | As above |
+| `engram_audit_export_dropped_total` | counter | Syslog lines still unsent thirty seconds after the trail stopped. The next start sends them again | Fix the collector |
+| `engram_audit_export_lost_total` | counter | Records dropped from the chain that a target was not sent, once for each target | Alert above 0. See [What waits for an export](./configuration-audit.md#what-waits-for-an-export) |
+| `engram_audit_export_unsent_bytes` | gauge | Bytes of the chain kept past their retention for a target, as the last rotation left them | Alert above 0.75 of the next |
+| `engram_audit_export_unsent_max_bytes` | gauge | The bound on them. 0 until an exported trail first rotates | — |
+| `engram_audit_export_outages_total` | counter | Export outages longer than `export_outage_secs` | Fix the target |
 | `engram_audit_exports_out` | gauge | Export targets out for that long now | Alert above 0 |
 | `engram_server_audit_hold_timeouts_total` | counter | Records a held reply waited for that were not durable in time | Alert when it rises: under `fail_closed` each closes a connection |
 | `engram_server_audit_hold_timeouts_by_cause_total{cause}` | counter | The same by cause: `late` (two seconds passed), `refused` (the trail refused it) or `trail_gone` | `late` points at the disk |
@@ -465,6 +489,7 @@ The `threads` label is the pool: `engine`, `standby`, `lane`, `helper` (a statem
 | `engram_memory_reclaim_steps_total` | counter | Reclaim steps, taken at or above 80% of the ceiling | A steady rate means the ceiling is too small for the load: see [Sizing the block cache](./tuning-memory.md#sizing-the-block-cache) |
 | `engram_memory_reclaimed_bytes_total` | counter | Bytes the reclaim let go of, in all | — |
 | `engram_memory_reclaimed_cache_bytes_total` | counter | Of the block cache | Lower `--paged-cache-mb` if it is large |
+| `engram_memory_reclaimed_statement_cache_bytes_total` | counter | Of parsed statements. One is parsed again when it is next sent | — |
 | `engram_memory_reclaimed_cache_held_bytes_total` | counter | Of those, blocks a reader still held: they leave memory when the reader ends | — |
 | `engram_memory_reclaimed_unread_bytes_total` | counter | Of adjacency tables and memberships that no statement had read since they were built | — |
 | `engram_memory_reclaimed_undeclared_index_bytes_total` | counter | Of undeclared indexes, the change feed's log index, and index copies no seek had used | Declare the indexes your queries seek |
@@ -530,7 +555,7 @@ The `threads` label is the pool: `engine`, `standby`, `lane`, `helper` (a statem
 | `engram_memory_txns_failed_total` | counter | Of those, transactions rolled back | — |
 | `engram_memory_stopped_every_statement_total` | counter | Times every running statement was stopped, past 98% and rising | Alert above 0: the ceiling is too small |
 | `engram_memory_stopped_with_held_kept_total` | counter | Statements stopped while frequently read adjacency tables were kept | — |
-| `engram_memory_storm_refusals_total` | counter | Statements refused because the same text was stopped three times in a minute | Fix the statement; its retries cannot succeed |
+| `engram_memory_storm_refusals_total` | counter | Statements refused because their kind was stopped three times in a minute | Fix the statement. A retry runs it again and may be stopped again |
 | `engram_memory_uncharged_kept_highest_bytes{road}` | gauge | The most one statement was charged for the values its aggregates kept, on two roads. `road` is `batch` (the batch walk) or `pipeline` (the vectorized pipeline) | — |
 | `engram_memory_uncharged_kept_bytes_total{road}` | counter | The same for all statements, added up | — |
 | `engram_memory_uncharged_kept_over_64mib_total{road}` | counter | Statements charged more than 64 MiB there | Collect less, or add `LIMIT` |
@@ -542,6 +567,12 @@ The `threads` label is the pool: `engine`, `standby`, `lane`, `helper` (a statem
 | `engram_memory_aggregate_walks_batched_for_room_total` | counter | Aggregates that read their columns in batches because the whole would not fit | — |
 | `engram_memory_gatherings_given_up_at_share_total{road}` | counter | Column reads that stopped at the statement's share and went on another way. `road` is `aggregate`, `hop_aggregate`, `stage`, `projection`, `label_columns` or `pipeline` | — |
 | `engram_memory_gatherings_declined_by_note_total{road}` | counter | Column reads not started because the same one had already given up in this statement | — |
+| `engram_memory_kept_for_speed_bytes` | gauge | Bytes held for speed alone: block cache, adjacency tables, property columns and projections, at the last report | — |
+| `engram_memory_kept_for_speed_highest_bytes` | gauge | The most that has been since the start | — |
+| `engram_memory_property_column_budget_bytes` | gauge | Bytes the property columns of all graphs may hold together. Values of relationship properties may hold as much again | See `--prop-column-budget-mb` |
+| `engram_memory_adjacency_table_most_bytes` | gauge | Bytes one adjacency table may hold. Past it the relationships are walked | — |
+| `engram_memory_gathers_held_bytes` | gauge | Bytes of column reads that statements have not used yet. Part of `engram_memory_statement_bytes` | — |
+| `engram_memory_gathers_held_highest_bytes` | gauge | The most that has been since the start | — |
 | `engram_memory_column_gathers_refused_total` | counter | Column reads with no other way, refused together with their statement | Limit the statement, or raise the ceiling |
 | `engram_memory_seed_filters_cut_total` | counter | Filters that read only the narrow columns first because the others are too wide | — |
 | `engram_memory_statement_pool_cache_room_bytes` | gauge | Reads 0: the cache's room is not lent to statements | — |
@@ -572,6 +603,7 @@ The figures of the [memory line](./observability-logs.md#memory), set at every r
 | `engram_memory_property_column_bytes` | gauge | What they hold, with the spare room each is given | Bounded by `--prop-column-budget-mb` |
 | `engram_memory_property_column_value_bytes` | gauge | Of that, values on the heap: strings, lists, vectors | — |
 | `engram_memory_property_column_aligned_bytes` | gauge | Of that, the copies aligned to a label's members | — |
+| `engram_memory_relationship_property_bytes` | gauge | Of that, relationship properties kept between statements. They may take as much as `--prop-column-budget-mb` again | — |
 | `engram_memory_property_columns_unserved` | gauge | Columns no statement has read in the last hour. High in the first hour after a start | — |
 | `engram_memory_property_column_unserved_bytes` | gauge | What those hold | Large for days: lower `--prop-column-budget-mb` |
 | `engram_memory_relationship_population_bytes` | gauge | Relationship populations | — |
@@ -767,6 +799,9 @@ What the [warm](./tuning.md#my-first-query-after-a-restart-is-slow) built before
 | Series | Type | Meaning | What to do |
 |---|---|---|---|
 | `engram_range_sidecars_adopted_total` | counter | Saved range indexes loaded | — |
+| `engram_indexes_to_build_again` | gauge | Range and composite indexes loaded from an older version's files, waiting to be built again in the background | Until then, searches for booleans, durations, points and lists, and some sorted pages, read as before the upgrade. It falls to 0 once, or to the next figure |
+| `engram_indexes_given_up` | gauge | Of those, the ones not tried again before the next start: writes came faster than three builds | They serve as they are. Restart at a quieter hour |
+| `engram_indexes_built_again_total` | counter | Such indexes built again | — |
 | `engram_range_sidecars_caught_up_total` | counter | Of those, the ones caught up over later writes | — |
 | `engram_range_sidecars_adopted_older_total` | counter | Of those, the ones saved over an earlier set of segments | — |
 | `engram_range_sidecars_caught_up_ids_total` | counter | Nodes those read again: of the nodes written since the file, the ones its index or label holds | — |
@@ -818,14 +853,14 @@ A property column holds one property of one label in memory, so that a filter or
 | `engram_property_columns_retired_unserved_total` | counter | Of those, columns no read had used | — |
 | `engram_property_column_bytes_retired_unserved_total` | counter | Their bytes | — |
 | `engram_property_columns_retired_out_of_step_total` | counter | Of those, columns a commit passed without noting its changes | — |
-| `engram_property_columns_retired_past_the_fold_bound_total` | counter | Columns retired because over an eighth of their label changed, or the changes were not carried | Batch updates change most of a label: expected |
-| `engram_property_columns_retired_past_the_pending_bound_total` | counter | Of those, by the eighth | — |
+| `engram_property_columns_retired_past_the_fold_bound_total` | counter | Columns retired because too much of their label changed (half, or an eighth where it must be read again), or the changes were not carried | Batch updates change most of a label: expected |
+| `engram_property_columns_retired_past_the_pending_bound_total` | counter | Of those, by that bound | — |
 | `engram_property_columns_retired_past_the_fold_ids_total` | counter | Of those, one commit changed more than 65,536 nodes | — |
 | `engram_property_columns_retired_kept_after_the_plan_total` | counter | Of those, kept after the commit's plan was made | — |
 | `engram_property_columns_retired_without_the_label_epoch_total` | counter | Of those, a label the plan did not read | — |
 | `engram_property_columns_kept_in_step_total` | counter | Columns gathered while commits landed, and kept current | — |
 | `engram_property_columns_kept_a_step_behind_total` | counter | Columns kept behind the commits: the next read gathers them again | — |
-| `engram_property_column_gathers_unnoted_total{reason}` | counter | Whole-label gathers that no commit could note its changes on. `reason` is `off` or `publishing` | — |
+| `engram_property_column_gathers_unnoted_total{reason}` | counter | Whole-label gathers that no commit could note its changes on. `reason` is `off`: noting is turned off, or the read is of a past moment | — |
 | `engram_property_column_bytes_gathered_unnoted_total` | counter | Their bytes | — |
 | `engram_property_column_gathers_passed_by_a_step_total` | counter | Gathers a commit had already passed | — |
 | `engram_property_column_gathers_not_carried_total` | counter | Gathers a commit's changes could not be noted on | — |
@@ -835,6 +870,8 @@ A property column holds one property of one label in memory, so that a filter or
 | `engram_property_column_gathers_past_the_waiters_bound_total` | counter | Gathers begun without waiting, because half the engine workers waited already | — |
 | `engram_gathers_across_a_seal_total` | counter | Reads over a label's records during which the write tail was sealed. The rows that moved are read from their new place | — |
 | `engram_property_column_reads_waited_for_a_commit_total` | counter | Short waits of a column read for a commit in flight | — |
+| `engram_property_column_reads_held_for_a_commit_total` | counter | Reads of cached columns that waited for a commit in flight to end, before reading the nodes instead: up to a millisecond for every 250 nodes, and at most two seconds | — |
+| `engram_property_column_reads_held_in_vain_total` | counter | Of those, the ones whose wait ran out | High: commits follow each other too closely for the columns to be used |
 | `engram_property_column_reads_went_round_again_total` | counter | Further rounds of such a wait, at most four a read | — |
 | `engram_property_column_reads_walked_with_a_column_held_total` | counter | Reads that walked the label although a column was held, because it was behind | High: writes land between reads often enough to defeat the cache |
 | `engram_property_column_reads_walked_past_a_publishing_commit_total` | counter | Of those, because a commit was in flight | — |
@@ -842,7 +879,14 @@ A property column holds one property of one label in memory, so that a filter or
 | `engram_property_column_choices_walked_past_a_publishing_commit_total` | counter | Aggregates that walked the label because a commit was in flight | — |
 | `engram_property_column_notes_older_than_the_held_note_total` | counter | Change notes passed over for a later one of the same node | — |
 | `engram_property_column_notes_read_again_past_the_folded_stamp_total` | counter | Nodes read again because a note arrived out of order | Expected 0. Report a rise |
-| `engram_column_gathers_total{road}` | counter | Reads of the properties of a known set of nodes, by method: `split` (over the statement's workers), `serial_in_txn` (in a transaction that has written), `serial_no_executor`, `serial_under_min` (under 1,024 nodes), `per_property` or `span_walk` | — |
+| `engram_commits_publishing_timed_total{part}` | counter | Commits whose publishing was timed: `whole`, and `column_cache_lock`, the part of it that waited for the cached columns | — |
+| `engram_commits_publishing_micros_total{part}` | counter | Microseconds they took | — |
+| `engram_commits_publishing_slower_than_total{part,ms}` | counter | Of them, those that took at least `ms` milliseconds | Take the difference of two readings |
+| `engram_lists_made_first_total` | counter | Statements that made a list first because the rest reads it only with `IN` | — |
+| `engram_lists_made_first_for_nothing_total` | counter | Of those, lists that had to be made again | — |
+| `engram_predicates_judged_one_at_a_time_total` | counter | Nodes and relationships whose conditions were tested one at a time and not in batches | — |
+| `engram_property_column_line_ups_not_served_total{why}` | counter | Cached columns a statement asked for to test its conditions in batches, and did not get | — |
+| `engram_column_gathers_total{road}` | counter | Reads of the properties of a known set of nodes, by method: `split` (over the statement's workers), `split_alone` (split, but no worker came free), `serial_in_txn` (in a transaction that has written), `serial_no_executor`, `serial_under_min` (under 1,024 nodes), `per_property` or `span_walk` | — |
 | `engram_column_gather_ids_total{road}` | counter | The nodes those reads read | — |
 
 ## Embedded databases

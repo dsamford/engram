@@ -1,0 +1,205 @@
+# A MATCH of repeated paths is a clause of its own, and each reader of a clause knows it.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-paths-a-name-it-binds-is-lost-to-a-later-where"
+gate = "D3"
+what = "a name a MATCH of repeated paths binds is no name of the scope after it, and a later WHERE whose subquery reads it finds a new variable"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            Clause::MatchPaths(m) => m.binds().for_each(|v| add(&mut scope, v)),
+'''
+new = '''
+            Clause::MatchPaths(_) => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::clause_tests::a_with_carries_the_names_a_subquery_reads"
+expect = "the WITH carries a name"
+
+[[canary]]
+name = "d3-paths-a-name-it-reads-is-not-told"
+gate = "D3"
+what = "what a MATCH of repeated paths reads leaves out the names of its own pattern, and one bound before a WITH is dropped under a subquery that holds the clause"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            out.extend(m.binds().cloned());
+            for (e, _) in m.exprs() {
+'''
+new = '''
+            for (e, _) in m.exprs() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::clause_tests::a_with_carries_the_names_a_subquery_reads"
+expect = "the WITH carries a name"
+
+[[canary]]
+name = "d3-paths-a-stage-takes-it"
+gate = "D3"
+what = "the gate of the stream lets a MATCH of repeated paths in, to stages that pass it by"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Clause::Unwind { .. } | Clause::With { .. } | Clause::Return { .. } => true,
+        _ => call_ok(i, c),
+'''
+new = '''
+        Clause::Unwind { .. } | Clause::With { .. } | Clause::Return { .. } | Clause::MatchPaths(_) => true,
+        _ => call_ok(i, c),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::clause_tests::no_clause_streams_but_those_a_stage_knows"
+expect = "whether a stage takes"
+
+[[canary]]
+name = "d3-paths-a-statement-holds-no-start-of-it"
+gate = "D3"
+what = "a statement notes no start of a MATCH of repeated paths that asks nothing before it runs"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if match_paths::conditions(m).is_none() {
+'''
+new = '''
+            if false && match_paths::conditions(m).is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::tests::a_statement_holds_the_start_of_its_repeated_paths_before_it_runs"
+expect = "before it runs: refused beside"
+
+[[canary]]
+name = "d3-paths-a-subquery-that-ends-in-it-has-no-columns"
+gate = "D3"
+what = "an EXISTS or a COUNT that ends in a MATCH of repeated paths is given no RETURN, and is refused as a statement that ends in one"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        | Some(Clause::Search(_))
+        | Some(Clause::MatchPaths(_))
+'''
+new = '''
+        | Some(Clause::Search(_))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::clause_tests::it_answers_wherever_it_stands"
+expect = "in an EXISTS: refused with"
+
+[[canary]]
+name = "d3-paths-a-subquery-of-it-may-write"
+gate = "D3"
+what = "an EXISTS that writes is let into a condition of a MATCH of repeated paths"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            Clause::MatchPaths(m) => m.exprs().into_iter().any(|(e, _)| exists_subquery_updates(e)),
+'''
+new = '''
+            Clause::MatchPaths(_) => false,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::clause_tests::what_it_asks_is_held_to_what_a_where_is"
+expect = "an EXISTS that writes: refused with"
+
+[[canary]]
+name = "d3-paths-the-walk-is-not-told-what-a-session-sees"
+gate = "D3"
+what = "a session that may not see all has nothing asked of the nodes and relationships a repeated path is walked over"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+            m.seen = Some(PathSight { node, rel });
+'''
+new = '''
+            m.seen = Some(PathSight { node, rel }).filter(|_| false);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::clause_tests::what_a_session_may_see_goes_into_the_walk"
+expect = "a hidden label is asked of every node"
+
+[[canary]]
+name = "d3-paths-a-repeated-parts-condition-reads-a-denied-property"
+gate = "D3"
+what = "the condition of a repeated part is not held to the properties a session may not read"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+                        wheres.extend(g.where_.iter_mut());
+'''
+new = '''
+                        wheres.extend(g.where_.iter_mut().take(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::clause_tests::what_a_session_may_see_goes_into_the_walk"
+expect = "a repeated part's condition: a denied property was not refused"
+
+[[canary]]
+name = "d3-paths-a-repeated-parts-condition-reads-an-encrypted-property"
+gate = "D3"
+what = "the condition of a repeated part is not held to the columns that are encrypted"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                    self.filter_rows(&mut g.where_)?;
+'''
+new = '''
+                    self.filter_rows(&mut None)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_match_of_repeated_paths_is_held_to_its_columns"
+fn = "an_encrypted_property_is_refused_wherever_it_is_asked"
+expect = "a repeated part's condition: without a key"
+
+[[canary]]
+name = "d3-paths-a-node-of-another-namespace-begins-one"
+gate = "D3"
+what = "a node read from another namespace is taken as the start of a repeated path of this one"
+file = "crates/engram-graph/src/federation.rs"
+old = '''
+    if let Some(v) = m.binds().find(|v| tainted.contains(*v)) {
+'''
+new = '''
+    if let Some(v) = m.binds().take(0).find(|v| tainted.contains(*v)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::clause_tests::a_node_of_another_namespace_is_refused_in_it"
+expect = "its start"
+
+[[canary]]
+name = "d3-paths-a-repeated-parts-condition-is-no-expression-of-it"
+gate = "D3"
+what = "the condition of a repeated part is not among what the clause asks: a draw or a call in it is not seen"
+file = "crates/engram-cypher/src/stmt.rs"
+old = '''
+.chain(g.where_.iter()).map(|e| (e, Some(g))));
+'''
+new = '''
+.chain(g.where_.iter().take(0)).map(|e| (e, Some(g))));
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_match_of_repeated_paths_is_read_whole"
+fn = "what_it_reads_is_read_in_every_place"
+expect = "every expression the statement wrote"

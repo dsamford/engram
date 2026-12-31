@@ -1,0 +1,37 @@
+# What the library and a start owe a second database.
+
+[[canary]]
+name = "d3-databases-the-library-loses-the-number"
+gate = "D3"
+what = "an element id of a second database leaves the library as one of the home, where it finds another node"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let ids_number = stream.ids_number;
+'''
+new = '''
+        let ids_number = stream.ids_number.filter(|_| false);
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_result_of_a_second_database_names_it"
+fn = "an_id_of_a_second_database_finds_nothing_at_home"
+expect = "a result of a second database does not say which"
+
+[[canary]]
+name = "d3-databases-a-start-keys-the-homes-markers-alone"
+gate = "D3"
+what = "a store encrypted after it had a second database keeps that one's values as unkeyed digests"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+            .chain(databases.everywhere())
+'''
+new = '''
+            .chain(databases.everywhere().into_iter().take(0))
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_second_databases_unique_markers_are_keyed_once_its_store_is"
+fn = "the_markers_of_a_database_nobody_opens_are_keyed"
+expect = "of its unique markers under their unkeyed digests"

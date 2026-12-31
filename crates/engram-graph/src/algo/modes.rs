@@ -37,10 +37,12 @@ pub enum AlgoValues {
     Distance(Vec<Option<f64>>),
     /// A depth per node, absent where unreachable.
     Depth(Vec<Option<u32>>),
+    /// Pairs of nodes, and how alike the two of each are.
+    Pairs(super::Pairs),
 }
 
 impl AlgoValues {
-    /// How many nodes carry a value.
+    /// How many nodes carry a value, or how many pairs there are.
     #[must_use]
     pub fn len(&self) -> usize {
         match self {
@@ -48,6 +50,7 @@ impl AlgoValues {
             AlgoValues::Id(v) | AlgoValues::Count(v) => v.len(),
             AlgoValues::Distance(v) => v.len(),
             AlgoValues::Depth(v) => v.len(),
+            AlgoValues::Pairs(p) => p.others.len(),
         }
     }
 
@@ -96,6 +99,8 @@ impl AlgoValues {
                 Some(Some(d)) => Value::Int(i64::from(*d)),
                 _ => Value::Null,
             },
+            // A pair is no one node's value.
+            AlgoValues::Pairs(_) => Value::Null,
         }
     }
 
@@ -113,6 +118,7 @@ impl AlgoValues {
             // record rather than an accident nobody noticed.
             AlgoValues::Distance(v) => v.iter().filter_map(|x| *x).collect(),
             AlgoValues::Depth(v) => v.iter().filter_map(|x| x.map(f64::from)).collect(),
+            AlgoValues::Pairs(p) => p.scores.clone(),
         }
     }
 }
@@ -130,7 +136,8 @@ pub struct AlgoResult {
     ///
     /// Reported in every mode, including `stream`, where it is constant per
     /// row. That redundancy is deliberate: the alternative is a user joining a
-    /// stream result to a stats result to discover its vintage.
+    /// stream result to a stats result to discover its vintage. One read back
+    /// from an earlier run has none that says anything (`kept::EARLIER`).
     pub as_of: u64,
     /// How many iterations ran.
     pub iterations: u32,
@@ -144,6 +151,9 @@ pub struct AlgoResult {
     pub converged: bool,
     /// Edges whose other end fell outside the projection.
     pub outside: u64,
+    /// Edges of the projection the run was over, an undirected one's counted
+    /// from both their ends.
+    pub relationships: u64,
     /// Extra per-algorithm summary values (modularity, community count).
     pub extra: Vec<(String, Value)>,
     /// What the values were computed from, by property, so a statement that
@@ -179,6 +189,7 @@ impl AlgoResult {
                 AlgoValues::Id(v) | AlgoValues::Count(v) => v.len() * 8,
                 AlgoValues::Distance(v) => v.len() * 16,
                 AlgoValues::Depth(v) => v.len() * 8,
+                AlgoValues::Pairs(p) => p.bytes(),
             }
     }
 }
@@ -194,7 +205,8 @@ pub struct AlgoConfig {
     pub damping: f64,
     /// The convergence threshold.
     pub tolerance: f64,
-    /// The iteration cap.
+    /// The iteration cap. An approximate search has its own
+    /// ([`super::Approximate`]), with a default of its own.
     pub max_iterations: u32,
     /// Louvain's resolution.
     pub resolution: f64,
@@ -204,6 +216,19 @@ pub struct AlgoConfig {
     pub target: Option<i64>,
     /// `k` — how many routes a k-shortest-paths call asks for.
     pub k: usize,
+    /// `samplingSize` — how many sources a betweenness runs from. Every one
+    /// where it is not given, and the answer exact.
+    pub sampling_size: Option<usize>,
+    /// `samplingSeed` — which sources those are. 0 where it is not given, so
+    /// the same call has the same answer.
+    pub sampling_seed: Option<i64>,
+    /// `latitudeProperty` and `longitudeProperty`, or `pointProperty` — where
+    /// A* reads that a node is.
+    pub coordinates: Option<super::astar::Coordinates>,
+    /// What the algorithms that compare nodes are asked for.
+    pub pairs: super::PairConfig,
+    /// `nodeProperties`: what the nearest nodes are found by.
+    pub node_properties: Vec<super::ComparedProperty>,
     /// `concurrency` — an UPPER BOUND on the executor width this run may use.
     ///
     /// It can only ever narrow. The engine never spawns a thread, so the
@@ -218,6 +243,9 @@ pub struct AlgoConfig {
     pub concurrency: Option<usize>,
     /// The cache key for `mutate`, or the key to read.
     pub mutate_key: Option<String>,
+    /// `keep`: whether what `mutate` publishes stays over a restart, in a file
+    /// beside the graph's segments.
+    pub keep: bool,
     /// The property `write` sets.
     pub write_property: Option<String>,
     /// How many nodes per write transaction.
@@ -267,8 +295,14 @@ impl Default for AlgoConfig {
             source: None,
             target: None,
             k: 1,
+            sampling_size: None,
+            sampling_seed: None,
+            coordinates: None,
+            pairs: super::PairConfig::default(),
+            node_properties: Vec::new(),
             concurrency: None,
             mutate_key: None,
+            keep: false,
             write_property: None,
             write_batch_size: 10_000,
             graphalytics: false,

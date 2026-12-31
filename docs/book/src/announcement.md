@@ -1,5 +1,7 @@
 # Hello, World! Meet Engram 👋
 
+> This is the announcement of 0.3.0, as it was sent. What has changed since is in the [release notes of 0.3.2](./release-notes-0-3-2.md).
+
 **Engram 0.3.0 is public: a property-graph database written in Rust.** openCypher over Bolt, MIT licensed, one binary, no JVM. Or embed the same engine through a Rust crate or C ABI.
 
 ## Many tenants, one database
@@ -41,7 +43,7 @@ Against Neo4j 5.26 Community and PostgreSQL 17, same server type (40 cores, 140 
 - **Analytics (SNB BI):** faster than Neo4j on 18 of 20 queries, PostgreSQL on 14 of 22.
 - **64 clients:** 7,836 reads/s (Neo4j 3,408, PostgreSQL 1,450). All updating one node: 8,749/s (713, 744).
 - **Where we lose:** PostgreSQL wins heavy joins and most write loads. Neo4j wins plain writes at 64 clients. Both win money-transfer paths (FinBench).
-Every table: <https://dsamford.github.io/engram/measurements/three-engines-sf3-sf10.html>
+These are the figures published with 0.3.0. Newer ones, and every table: <https://dsamford.github.io/engram/measurements/three-engines-sf3-sf10.html>
 
 ## Hello, World
 ```cypher

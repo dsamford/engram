@@ -38,6 +38,7 @@ Then add a range index for each other property you search by.
 flowchart TD
     Q{What do you search by?} -->|"exact value, prefix or range"| R[Range index]
     Q -->|"a value that identifies it"| U[Uniqueness constraint]
+    Q -->|"a place, a distance"| P[Point index]
     Q -->|"part of a string, regex"| T[Trigram index]
     Q -->|"words, ranked"| F[Full-text index]
     Q -->|"similar embeddings"| V[Vector index]
@@ -47,10 +48,11 @@ flowchart TD
 | you write | declare |
 |---|---|
 | `MATCH (p:Person {email: $e})` | range index on `email`, or a uniqueness constraint |
-| `WHERE p.born > 1800` | range index on `born` |
+| `WHERE p.born > 1800` | range index on `born`, also for a date or a time |
 | `WHERE p.name STARTS WITH 'A'` | range index on `name` |
 | `WHERE p.id IN $ids` | range index or uniqueness constraint on `id` |
 | `WHERE d.body CONTAINS 'loom'`, `ENDS WITH`, `=~` | trigram index on `body` |
+| `WHERE point.distance(s.at, $here) < 500` | point index on `at` |
 | the best matches for some words | full-text index |
 | the nearest embeddings | vector index |
 
@@ -58,30 +60,27 @@ flowchart TD
 
 | kind | create | on relationships |
 |---|---|---|
-| range | `CREATE INDEX name FOR (n:Label) ON (n.a, n.b)` | accepted and listed, but **no query uses it** |
+| range | `CREATE INDEX name FOR (n:Label) ON (n.a, n.b)` | [yes](./schema-indexes.md#on-relationships) |
 | trigram | `CREATE TRIGRAM INDEX name FOR (n:Label) ON (n.a)`, or `CREATE TEXT INDEX` | no |
+| point | `CREATE POINT INDEX name FOR (n:Label) ON (n.a)` | no |
 | vector | `CREATE VECTOR INDEX name FOR (n:Label) ON n.a` | yes |
-| full-text | `CREATE FULLTEXT INDEX name FOR (n:A\|B) ON EACH [n.a, n.b]` | no |
+| full-text | `CREATE FULLTEXT INDEX name FOR (n:A\|B) ON EACH [n.a, n.b]` | yes |
 | sparse | `CREATE SPARSE INDEX name FOR (n:Label) ON (n.a)` | no |
 | uniqueness | `CREATE CONSTRAINT name FOR (n:Label) REQUIRE n.a IS UNIQUE` | yes |
 | key | `… REQUIRE (n.a, n.b) IS NODE KEY` | yes, `IS RELATIONSHIP KEY` |
 | existence | `… REQUIRE n.a IS NOT NULL` | yes |
+| property type | `… REQUIRE n.a IS :: INTEGER` | yes |
 
 List what exists with `SHOW INDEXES` and `SHOW CONSTRAINTS`. Remove with
 `DROP INDEX name` and `DROP CONSTRAINT name`.
 
-Two of Neo4j's index types are refused with
-`Neo.ClientError.Statement.NotSupported`:
-
-- `CREATE POINT INDEX`, because Engram has no spatial index;
-- `CREATE LOOKUP INDEX`, because finding nodes by label and relationships by type
-  is always fast and needs no index.
+`CREATE LOOKUP INDEX` is refused with `Neo.ClientError.Statement.NotSupported`.
+Finding nodes by label and relationships by type is always fast and needs no index.
 
 ## What does not exist
 
 - **No schema migrations.** Nothing tracks versions or order. Write your
   statements with `IF NOT EXISTS` and run them from your own tool.
-- **No property type constraints.**
 - **No way to force an index.** A [planner hint](./cypher-support-clauses.md#planner-hints)
   is checked and never followed.
 - **No statement that says how a label is owned** by tenants.

@@ -1,0 +1,91 @@
+# What the figures of a paged backup say of it, and what they are not taken for.
+
+[[canary]]
+name = "d3-backup-figures-missing-records-go-unsaid"
+gate = "D3"
+what = "a backup that lacks records below its head is told as one that is whole"
+file = "crates/engram-server/src/backup_figures.rs"
+old = '''
+        missing: m.head_seq - ends,
+'''
+new = '''
+        missing: (m.head_seq - ends) / u64::MAX,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_backups_figures_are_told_and_taken_for_no_verification"
+fn = "each_backup_says_what_it_holds_and_one_that_lacks_records_has_an_exit_code_of_its_own"
+expect = "record(s) are missing below the head. NOT VERIFIED` is not said"
+
+[[canary]]
+name = "d3-backup-figures-the-last-backup-asked-for-answers-for-all"
+gate = "D3"
+what = "of several backups the exit code is the last one's, and one that lacks records is hidden by a sound one after it"
+file = "crates/engram-server/src/backup_figures.rs"
+old = '''
+        code = code.max(asks);
+'''
+new = '''
+        code = code.min(0).max(asks);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_backups_figures_are_told_and_taken_for_no_verification"
+fn = "each_backup_says_what_it_holds_and_one_that_lacks_records_has_an_exit_code_of_its_own"
+expect = "a sound backup after a short one hides it"
+
+[[canary]]
+name = "d3-backup-figures-a-stopped-backup-has-figures"
+gate = "D3"
+what = "a backup that was stopped, or is being written, is given the reason of another"
+file = "crates/engram-server/src/backup_figures.rs"
+old = '''
+    if backup.join(INCOMPLETE).exists() {
+'''
+new = '''
+    if backup.join(INCOMPLETE).is_dir() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_backups_figures_are_told_and_taken_for_no_verification"
+fn = "each_backup_says_what_it_holds_and_one_that_lacks_records_has_an_exit_code_of_its_own"
+expect = "`stopped before its end` is not said"
+
+[[canary]]
+name = "d3-backup-figures-pass-for-a-verification"
+gate = "D3"
+what = "a line of figures does not say that it verified nothing"
+file = "crates/engram-server/src/backup_figures.rs"
+old = '''
+            Ok(f) => (format!("{f}. NOT VERIFIED"), if f.missing == 0 { WHOLE } else { RECORDS_MISSING }),
+'''
+new = '''
+            Ok(f) => (format!("{f}. VERIFIED"), if f.missing == 0 { WHOLE } else { RECORDS_MISSING }),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_backups_figures_are_told_and_taken_for_no_verification"
+fn = "a_backup_of_a_paged_store_is_verified_by_the_command_and_its_figures_are_not_that"
+expect = "the figures pass for a verification"
+
+[[canary]]
+name = "d3-backup-figures-the-end-of-a-backup-does-not-tell-its-head"
+gate = "D3"
+what = "what is kept of a backup that ended gives the number of its records for the head it was cut at"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+            head_seq: m.head_seq,
+'''
+new = '''
+            head_seq: m.wal_entries,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::the_server_administrator_backs_up_the_paged_store_one_backup_at_a_time"
+expect = "where the log starts and ends"

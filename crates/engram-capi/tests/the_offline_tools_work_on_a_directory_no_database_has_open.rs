@@ -111,6 +111,10 @@ fn the_offline_tools_work_on_a_directory_no_database_has_open() {
     .expect("a restore into an empty directory");
     let restored = report(restored);
     assert_eq!(field(&restored, "entries"), field(&taken, "entries"), "every record was restored");
+    for row in [&taken, &restored] {
+        assert_eq!(field(row, "authenticated"), &Value::Bool(false), "nothing authenticates one in the clear: {row:?}");
+        assert_eq!(field(row, "keys_unasked"), &Value::Int(0), "{row:?}");
+    }
     assert!(matches!(field(&restored, "wal"), Value::Str(w) if w.contains("engram.wal")), "{restored:?}");
 
     // The restored directory is a database, holding what the original held.

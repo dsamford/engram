@@ -142,6 +142,20 @@ pub enum BackupError {
         seq: u64,
         /// Its byte offset in the file.
         offset: u64,
+        /// The last record the log is known to hold, where the store it is of
+        /// says so.
+        goes_on_to: Option<u64>,
+    },
+    /// A paged backup's log cannot be taken up to the head the backup was cut
+    /// at: the commits between are not in it, or no beacon of the sealed store it
+    /// is of covers them.
+    CutShort {
+        /// The sequence its log can be taken up to, itself not in it.
+        ends: u64,
+        /// The sequence the backup was cut at.
+        head: u64,
+        /// The commit timestamp it holds everything up to.
+        whole_to: u64,
     },
     /// The restored store is not the history it was built from.
     Unfaithful(String),
@@ -153,6 +167,13 @@ pub enum BackupError {
     SealedNeedsKeys,
     /// The keys given do not open the backup.
     Keys(String),
+    /// The keys given are the store's and do not open all of the backup: they
+    /// lack a key it was written under, which this names by its realm and
+    /// generation. No place of a key is in it.
+    KeysLack(String),
+    /// The backup is in the clear, where its caller takes none that is
+    /// ([`InTheClear::Refused`]).
+    NothingProvesIt,
     /// A point-in-time restore asked for a moment beneath the backup's
     /// history floor: the log it was taken from was rewritten by a history
     /// purge, which kept there only the versions a compaction left.
@@ -173,7 +194,7 @@ impl std::fmt::Display for BackupError {
                 f,
                 "the log was rotated at a checkpoint and starts at record {first_seq}: the \
                  history before it lives in a paged store's segments, so the log alone is not \
-                 a backup (stop the server and copy the whole --paged-dir instead)"
+                 a backup (stop what has it open and copy the whole paged directory instead)"
             ),
             BackupError::ChainBroken(e) => write!(f, "the backup's hash chain does not verify: {e}"),
             BackupError::ManifestMismatch(e) => write!(f, "the backup does not match its manifest: {e}"),
@@ -190,10 +211,19 @@ impl std::fmt::Display for BackupError {
                  alone is not a backup of it (stop the server and copy the whole directory instead)",
                 dir.display()
             ),
-            BackupError::Damaged { seq, offset } => write!(
+            BackupError::Damaged { seq, offset, goes_on_to } => {
+                write!(f, "the log is damaged: record {seq}, at byte {offset}, fails its check and ")?;
+                match goes_on_to {
+                    Some(last) => write!(f, "the log is known to go on to record {last}")?,
+                    None => f.write_str("more of the log follows it")?,
+                }
+                f.write_str(". A copy would hold only the records before it and look whole")
+            }
+            BackupError::CutShort { ends, head, whole_to } => write!(
                 f,
-                "the log is damaged: record {seq}, at byte {offset}, fails its check and more of the \
-                 log follows it. A copy would hold only the records before it and look whole"
+                "the backup was cut at record {head}, and its log can be taken only up to record {ends}: the commits \
+                 from there on are not in it, or nothing of the store's own vouches for them. It is whole as of commit \
+                 {whole_to}: a restore as of {whole_to} is every write up to there"
             ),
             BackupError::Unfaithful(e) => write!(f, "the restore is not faithful: {e}"),
             BackupError::SealedWithoutKeys => write!(
@@ -210,6 +240,15 @@ impl std::fmt::Display for BackupError {
                  [keys] the directory is served under — nothing was written"
             ),
             BackupError::Keys(e) => write!(f, "{e}"),
+            BackupError::KeysLack(why) => write!(
+                f,
+                "it holds values the keys given do not open ({why}): they are older than the backup, or another \
+                 store's. Give a copy of the keys made after it"
+            ),
+            BackupError::NothingProvesIt => f.write_str(
+                "it is in the clear, so nothing proves that it is what was backed up, and the database it is restored \
+                 for keeps its data encrypted: nothing was written",
+            ),
             BackupError::BelowHistoryFloor { as_of, floor } => write!(
                 f,
                 "a restore as of {as_of} is beneath the backup's history floor, {floor}: its log was rewritten \
@@ -381,7 +420,7 @@ pub fn manifest_path(backup: &Path) -> PathBuf {
 fn read_verified(path: &Path) -> Result<(WalAnchor, Vec<Entry>, [u8; 32]), BackupError> {
     let (anchor, entries) = read_whole(path).map_err(|e| match e {
         ReadRefused::Wal(why) => BackupError::Wal(why),
-        ReadRefused::Damaged { seq, offset } => BackupError::Damaged { seq, offset },
+        ReadRefused::Damaged { seq, offset } => BackupError::Damaged { seq, offset, goes_on_to: None },
     })?;
     if anchor.first_seq != 0 {
         return Err(BackupError::Rotated {
@@ -496,6 +535,12 @@ pub fn backup(data_dir: &Path, out: &Path) -> Result<Manifest, BackupError> {
 /// so a manifest without one is known for a forgery. The keys are read
 /// only, beside the running server.
 pub fn backup_with(data_dir: &Path, out: &Path, keys: Option<&KeySettings>) -> Result<Manifest, BackupError> {
+    backup_verified(data_dir, out, keys).map(|v| v.manifest)
+}
+
+/// [`backup_with`], returning what the check of the copy found: every backup is
+/// read back as a restore would read it before this returns.
+pub fn backup_verified(data_dir: &Path, out: &Path, keys: Option<&KeySettings>) -> Result<Verified, BackupError> {
     if holds_segments(data_dir) {
         return Err(BackupError::Paged(data_dir.to_path_buf()));
     }
@@ -503,6 +548,15 @@ pub fn backup_with(data_dir: &Path, out: &Path, keys: Option<&KeySettings>) -> R
     let (anchor, entries, head) = read_verified(&source)?;
     if out.exists() {
         return Err(BackupError::TargetNotEmpty(out.to_path_buf()));
+    }
+    // One lying there without its backup is of a backup that was moved, and
+    // written over it leaves that one with nothing to prove it whole.
+    if manifest_path(out).exists() {
+        return Err(BackupError::Manifest(format!(
+            "{} is there already, of a backup that is not: put the two together again, or name another file. Nothing \
+             was written",
+            manifest_path(out).display()
+        )));
     }
     let floor = floor_of(&source);
     let mut manifest = Manifest::of(&anchor, &entries, head, floor);
@@ -534,8 +588,7 @@ pub fn backup_with(data_dir: &Path, out: &Path, keys: Option<&KeySettings>) -> R
     std::fs::rename(&tmp, &mpath)?;
     engram_log::sync_parent_dir(&mpath)?;
     // The copy is checked as a restore would read it, not trusted.
-    verify_backup_with(out, keys)?;
-    Ok(manifest)
+    verify_backup_with(out, keys)
 }
 
 /// Whether a backup's manifest was authenticated.
@@ -570,6 +623,16 @@ impl ManifestMac {
     }
 }
 
+/// What a restore does with a backup in the clear, whose manifest nothing
+/// authenticates: whoever can write to where it is kept can have written it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InTheClear {
+    /// Restored, and its report says that nothing proves it.
+    Taken,
+    /// Refused, before anything is written ([`BackupError::NothingProvesIt`]).
+    Refused,
+}
+
 /// What verifying a backup found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
@@ -577,6 +640,10 @@ pub struct Verified {
     pub manifest: Manifest,
     /// Whether its manifest was authenticated.
     pub mac: ManifestMac,
+    /// How many of the key generations it was written under could not be had
+    /// now, so that whether the keys given open what is under them was not
+    /// asked.
+    pub keys_unasked: usize,
 }
 
 /// Verify a backup: its records' chain, and every figure in its manifest —
@@ -616,6 +683,7 @@ fn verify_read(backup: &Path, keys: Option<&KeySettings>) -> Result<(Verified, W
             if want.sealed { ", sealed" } else { "" },
         )));
     }
+    let mut keys_unasked = 0;
     let mac = match (&want.mac, keys) {
         // Its records say it is sealed (the comparison above), and a sealed
         // backup is always taken with a MAC: this one's was stripped, and
@@ -648,10 +716,12 @@ fn verify_read(backup: &Path, keys: Option<&KeySettings>) -> Result<(Verified, W
                         .to_string(),
                 ));
             }
+            keys_unasked =
+                Store::log_values_open(&entries, &at_rest).map_err(|e| BackupError::KeysLack(e.to_string()))?.len();
             ManifestMac::Verified
         }
     };
-    Ok((Verified { manifest: got, mac }, anchor, entries))
+    Ok((Verified { manifest: got, mac, keys_unasked }, anchor, entries))
 }
 
 /// What a restore produced.
@@ -668,6 +738,8 @@ pub struct RestoreReport {
     pub sealed: bool,
     /// Whether the backup's manifest was authenticated.
     pub mac: ManifestMac,
+    /// See [`Verified::keys_unasked`].
+    pub keys_unasked: usize,
 }
 
 /// The records of a sealed backup a restore keeps — those before `cut` that
@@ -676,7 +748,12 @@ pub struct RestoreReport {
 /// the backup covers was never acknowledged, and is never adopted: the store
 /// drops it at its own open, and a restore that re-beaconed it would launder
 /// whatever a writer without the keys appended.
-fn covered_prefix(anchor: WalAnchor, entries: &[Entry], cut: usize, at_rest: &AtRest) -> Result<Vec<Entry>, BackupError> {
+pub(crate) fn covered_prefix(
+    anchor: WalAnchor,
+    mut entries: Vec<Entry>,
+    cut: usize,
+    at_rest: &AtRest,
+) -> Result<Vec<Entry>, BackupError> {
     let mac = at_rest.beacon_mac().map_err(|e| {
         BackupError::Keys(format!(
             "the keys given hold no key for the store the backup is of ({e}): they are not the keys it was \
@@ -685,7 +762,7 @@ fn covered_prefix(anchor: WalAnchor, entries: &[Entry], cut: usize, at_rest: &At
     })?;
     // Its beacons are checked over the chain its records hash to (ledger
     // L-2045), not over the hashes they carry.
-    let run = engram_log::VerifiedRun::verify(anchor, entries).map_err(|fault| {
+    let run = engram_log::VerifiedRun::verify(anchor, &entries).map_err(|fault| {
         BackupError::Unfaithful(format!("the backup's log does not hash to its own chain: {fault}; nothing was written"))
     })?;
     let walk = engram_log::walk_beacons(&run, &*mac).map_err(|f| {
@@ -695,25 +772,28 @@ fn covered_prefix(anchor: WalAnchor, entries: &[Entry], cut: usize, at_rest: &At
             f.seq
         ))
     })?;
-    if walk.covered == 0 && !entries.is_empty() {
+    if anchor.first_seq == 0 && walk.covered == 0 && !entries.is_empty() {
         return Err(BackupError::Unfaithful(
             "the backup of an encrypted directory carries no keyed beacon: nothing in it was acknowledged".into(),
         ));
     }
-    let keep = cut.min(walk.covered);
-    let mut log = CommitLog::new();
-    for e in &entries[..keep] {
-        log.append(e.header, e.payload.clone());
+    entries.truncate(cut.min(walk.covered));
+    if let Some(last) = entries.last().filter(|e| !engram_log::is_beacon(&e.header)) {
+        // Over a log that starts at the last record: the beacon is of the
+        // chain's length and head there, and carries its timestamp.
+        let before = entries.len().checked_sub(2).map_or(anchor.prev_hash, |i| entries[i].hash);
+        let mut end = CommitLog::new();
+        end.seed_anchor(WalAnchor { first_seq: last.seq, prev_hash: before });
+        end.append(last.header, last.payload.clone());
+        if end.head() != last.hash {
+            return Err(BackupError::Unfaithful("the kept records do not rebuild the backup's chain".into()));
+        }
+        end.set_beacons(mac);
+        end.append_beacon(engram_log::BeaconKind::Batch);
+        let beacon = end.tail(last.seq + 1).to_vec();
+        entries.extend(beacon);
     }
-    // The backup's own chain, record for record.
-    if keep > 0 && log.head() != entries[keep - 1].hash {
-        return Err(BackupError::Unfaithful("the kept records do not rebuild the backup's chain".into()));
-    }
-    if entries[..keep].last().is_some_and(|e| !engram_log::is_beacon(&e.header)) {
-        log.set_beacons(mac);
-        log.append_beacon(engram_log::BeaconKind::Batch);
-    }
-    Ok(log.tail(0).to_vec())
+    Ok(entries)
 }
 
 /// Restore `backup` into the EMPTY directory `data_dir` — everything, or
@@ -735,6 +815,18 @@ pub fn restore_with(
     as_of: Option<u64>,
     keys: Option<&KeySettings>,
 ) -> Result<RestoreReport, BackupError> {
+    restore_proved(backup, data_dir, as_of, keys, InTheClear::Taken)
+}
+
+/// [`restore_with`], for a caller that says what becomes of a backup in the
+/// clear.
+pub fn restore_proved(
+    backup: &Path,
+    data_dir: &Path,
+    as_of: Option<u64>,
+    keys: Option<&KeySettings>,
+    clear: InTheClear,
+) -> Result<RestoreReport, BackupError> {
     // Read once: the records restored are the records verified against the
     // manifest. A second read could be handed other bytes by whoever holds
     // the backup's storage — a share that answers each read as it likes —
@@ -747,6 +839,9 @@ pub fn restore_with(
         }
     });
     let sealed = verified.manifest.sealed;
+    if !sealed && clear == InTheClear::Refused {
+        return Err(BackupError::NothingProvesIt);
+    }
     // Refused before anything is written, the target included.
     let at_rest = match (sealed, keys) {
         (false, _) => None,
@@ -765,7 +860,7 @@ pub fn restore_with(
     };
     let kept = match at_rest.as_deref() {
         None => entries[..cut].to_vec(),
-        Some(ar) => covered_prefix(anchor, &entries, cut, ar)?,
+        Some(ar) => covered_prefix(anchor, entries, cut, ar)?,
     };
     std::fs::create_dir_all(data_dir)?;
     // The server's own lock, recorded as `pid N`, the form a lock's record
@@ -852,6 +947,7 @@ pub fn restore_with(
         wal,
         sealed,
         mac: verified.mac,
+        keys_unasked: verified.keys_unasked,
     })
 }
 

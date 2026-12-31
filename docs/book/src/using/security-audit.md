@@ -28,9 +28,9 @@ kind = "jsonl"
 path = "/var/log/engram/audit.jsonl"
 ```
 
-Keep the file beside the collector: [a syslog collector can miss
-records](../reference/configuration-audit.md#a-syslog-collector-can-miss-records), and the
-file is sent them after an outage or a restart.
+Both go on where they stopped after an outage or a restart. Records wait for them [up to a
+bound](../reference/configuration-audit.md#what-waits-for-an-export). Keep the file too:
+syslog has no acknowledgement, so nothing proves that a collector received a line.
 
 Check a chain at any time, without a server and without changing it:
 

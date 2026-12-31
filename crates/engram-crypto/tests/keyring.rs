@@ -210,26 +210,44 @@ fn an_unreachable_key_provider_is_unavailable_never_destroyed() {
     assert!(matches!(r2.provision(Realm(9), 0), Err(KeyError::Unavailable { .. })));
 }
 
-/// Two rings — two processes, or a primary and a replica — over ONE table
+/// Rings over ONE table — two processes, a primary and a replica, and one started again —
 /// never hand out the same nonce stream, so they never repeat a nonce.
+///
+/// The STREAM is compared, the nonce's first four bytes, and not the whole nonce alone:
+/// each sealer's counter starts at a place of its own (L-2613), so two sealers on one
+/// stream repeat no nonce this test would live to see, and the stream handed out twice
+/// would go unseen.
 #[test]
 fn two_processes_over_one_realm_never_share_a_nonce() {
     let table = Arc::new(MemoryKeyTable::new());
     let c = custodian(&[(1, 7)]);
     let a = ring(&table, c.clone());
-    let b = ring(&table, c);
+    let b = ring(&table, c.clone());
     a.provision(Realm(1), 0).expect("provision");
+    let mut streams = BTreeSet::new();
     let mut nonces = BTreeSet::new();
-    let mut n = 0;
-    for i in 0..200 {
-        let r = if i % 2 == 0 { &a } else { &b };
+    let (mut sealers, mut n) = (0, 0);
+    let mut seals_on = |r: &KeyRing| {
         let mut s = r.sealer(Realm(1)).expect("sealer");
+        let stream = s.stream().0.to_be_bytes();
+        streams.insert(stream);
+        sealers += 1;
         for _ in 0..5 {
             let env = s.seal(&Secret::new(b"x".to_vec()));
+            assert_eq!(env[6..10], stream, "the premise: a nonce begins with its sealer's stream");
             nonces.insert(env[6..18].to_vec());
             n += 1;
         }
+    };
+    for i in 0..200 {
+        seals_on(if i % 2 == 0 { &a } else { &b });
     }
+    // One started again over the table the two have left, with streams of theirs unused.
+    let again = ring(&table, c);
+    for _ in 0..100 {
+        seals_on(&again);
+    }
+    assert_eq!(streams.len(), sealers, "two sealers over one table were handed one nonce stream");
     assert_eq!(nonces.len(), n, "two rings over one table repeated a nonce");
 }
 
@@ -1721,7 +1739,7 @@ fn destroying_a_namespaces_key_leaves_the_realms_stable_key_live() {
     // A key derived from it is never in the table: its destruction goes with
     // its namespace's key, and is refused by name on its own.
     let derived = KeyId::in_namespace(realm, engram_key::Namespace(1), KeyEpoch(1));
-    assert!(r.destroy(derived, 12).is_err(), "a derived key was destroyed on its own");
+    assert!(matches!(r.destroy(derived, 12), Err(KeyError::Unprovisioned(_))), "a derived key was destroyed on its own");
     assert_eq!(open_in(&r, realm, 1, &one), Ok(b"one".to_vec()), "and the sibling still opens");
 }
 

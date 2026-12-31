@@ -196,9 +196,18 @@ fn id(v: u64, what: &str) -> Result<i64, Error> {
     i64::try_from(v).map_err(|_| unencodable(&format!("{what} is past the signed 64-bit range")))
 }
 
+/// The id of an entity of namespace `ns`: negative for one in no graph, which
+/// `db.schema.visualization()` made up.
+fn entity_id(ns: Option<u32>, v: u64, what: &str) -> Result<i64, Error> {
+    engram_cypher::made_up::signed(ns, v).map_or_else(|| id(v, what), Ok)
+}
+
 /// An element id: `n:<id>` in the result's own graph, `n:<namespace>:<id>`
-/// for an entity read from another.
+/// for an entity read from another, and `n:-<id>` for one in no graph.
 fn element_id(kind: char, ns: Option<u32>, id: u64) -> String {
+    if let Some(id) = engram_cypher::made_up::signed(ns, id) {
+        return format!("{kind}:{id}");
+    }
     match ns {
         None => format!("{kind}:{id}"),
         Some(ns) => format!("{kind}:{ns}:{id}"),
@@ -211,25 +220,43 @@ thread_local! {
     /// the result (`ResultSet::node_identities`). Unset: every node is `n:<id>`.
     static NODE_IDENTITIES: std::cell::RefCell<Option<std::sync::Arc<BTreeMap<u64, String>>>> =
         const { std::cell::RefCell::new(None) };
+    /// And the number its own element ids name, of a database beside a home
+    /// (`ResultSet::ids_number`). Unset: they name none.
+    static OWN_NUMBER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The number an element id of an entity of `ns` names: its own namespace's
+/// where it is another graph's, else the result's own.
+fn number_of(ns: Option<u32>) -> Option<u32> {
+    ns.or_else(|| OWN_NUMBER.with(std::cell::Cell::get))
 }
 
 /// Installs a result's node identities for the rows encoded while it lives,
 /// and takes them away when dropped, however the encoding ends.
-pub(crate) struct NodeIdentities(());
+pub(crate) struct NodeIdentities {
+    /// The number for the compatible encoding, which is Bolt's encoder and
+    /// asks one of its own.
+    _bolts: packstream::OwnNumber,
+}
 
 impl NodeIdentities {
-    /// `None` (a result with no imported identities) installs nothing.
-    pub(crate) fn install(identities: Option<std::sync::Arc<BTreeMap<u64, String>>>) -> Self {
+    /// `None` (a result with no imported identities) installs nothing, and so
+    /// does no `number`.
+    pub(crate) fn install(identities: Option<std::sync::Arc<BTreeMap<u64, String>>>, number: Option<u32>) -> Self {
+        OWN_NUMBER.with(|cell| cell.set(number));
         if let Some(m) = identities {
             NODE_IDENTITIES.with(|cell| *cell.borrow_mut() = Some(m));
         }
-        NodeIdentities(())
+        NodeIdentities {
+            _bolts: packstream::OwnNumber::install(number),
+        }
     }
 }
 
 impl Drop for NodeIdentities {
     fn drop(&mut self) {
         NODE_IDENTITIES.with(|cell| *cell.borrow_mut() = None);
+        OWN_NUMBER.with(|cell| cell.set(None));
     }
 }
 
@@ -242,7 +269,7 @@ fn node_element_id(ns: Option<u32>, id: u64) -> String {
             return imported;
         }
     }
-    element_id('n', ns, id)
+    element_id('n', number_of(ns), id)
 }
 
 // ─── The full encoding ──────────────────────────────────────────────────────
@@ -291,7 +318,7 @@ fn node<'a>(
 ) -> Result<(), Error> {
     depth.open()?;
     struct_header(SIG_NODE, 4, out);
-    int(id(node_id, "a node's id")?, out);
+    int(entity_id(ns, node_id, "a node's id")?, out);
     depth.open()?;
     list_header(labels.len(), out)?;
     for label in labels {
@@ -322,14 +349,14 @@ fn relationship<'a>(
 ) -> Result<(), Error> {
     depth.open()?;
     struct_header(SIG_RELATIONSHIP, 8, out);
-    int(id(rel_id, "a relationship's id")?, out);
-    int(id(src, "a relationship's start")?, out);
-    int(id(dst, "a relationship's end")?, out);
+    int(entity_id(ns, rel_id, "a relationship's id")?, out);
+    int(entity_id(ns, src, "a relationship's start")?, out);
+    int(entity_id(ns, dst, "a relationship's end")?, out);
     string(rel_type, out)?;
     stack.push(Task::Close);
     stack.push(Task::Text(node_element_id(ns, dst)));
     stack.push(Task::Text(node_element_id(ns, src)));
-    stack.push(Task::Text(element_id('r', ns, rel_id)));
+    stack.push(Task::Text(element_id('r', number_of(ns), rel_id)));
     stack.push(Task::Props(props));
     Ok(())
 }
@@ -489,6 +516,11 @@ fn full(value: &Value, out: &mut Vec<u8>) -> Result<(), Error> {
                 out,
             )?,
             Value::Vector(v) => vector(v, &mut depth, out)?,
+            Value::Point(p) => {
+                depth.open()?;
+                packstream::encode_point(p, out);
+                depth.close();
+            }
             Value::Matrix(m) => {
                 let (held, data, scales): (i64, Vec<u8>, Vec<u8>) = match &m.codes {
                     MatrixCodes::F16(c) => (0, c.iter().flat_map(|x| x.to_be_bytes()).collect(), Vec::new()),
@@ -761,6 +793,27 @@ mod tests {
             let e = encode_value(&nested(MAX_DEPTH + 1), encoding, &mut Vec::new()).expect_err("past it");
             assert_eq!(e.code(), ErrorCode::NotSupported, "{encoding:?}");
             assert!(e.message().contains("ENGRAM_MAX_DEPTH"), "{}", e.message());
+        }
+    }
+
+    /// A result of a database beside a home says so in each element id of its
+    /// own, in both encodings, and only while it is encoded.
+    #[test]
+    fn an_element_id_names_the_database_its_result_is_of() {
+        let node = Value::Node { id: 12, labels: vec!["Crate".into()], props: BTreeMap::new() };
+        let holds = |out: &[u8], text: &str| out.windows(text.len()).any(|w| w == text.as_bytes());
+        for encoding in [Encoding::Full, Encoding::Compat] {
+            let encoded = || {
+                let mut out = Vec::new();
+                encode_row(std::slice::from_ref(&node), encoding, &mut out).expect("a row");
+                out
+            };
+            {
+                let _of = NodeIdentities::install(None, Some(7));
+                assert!(holds(&encoded(), "n:7:12"), "an element id does not name its result's database: {encoding:?}");
+            }
+            let home = encoded();
+            assert!(holds(&home, "n:12") && !holds(&home, "n:7:12"), "a result of a home names a database: {encoding:?}");
         }
     }
 

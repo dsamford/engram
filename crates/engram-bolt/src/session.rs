@@ -125,7 +125,7 @@ impl TicketKind {
             E::RateLimited { .. } => TicketKind::RateLimited,
             E::Key { .. } => TicketKind::Keys,
             E::Privileged { .. } => TicketKind::Privileged,
-            E::DataAccess { .. } => TicketKind::DataAccess,
+            E::DataAccess { .. } | E::Import(_) => TicketKind::DataAccess,
             E::Export(_) => TicketKind::Export,
             _ => TicketKind::Other,
         }
@@ -156,6 +156,10 @@ pub struct HeldTicket {
 /// The audit sink could not take a record now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditRefused;
+
+/// The connection of a record made on none: a server's own connections are
+/// numbered from 0, so 0 is one of them. A trail keeps such a record with none.
+pub const NO_CONNECTION: u64 = u64::MAX;
 
 /// Whose share of the audit trail a record takes (remediation plan M28). A
 /// sink that bounds what it holds bounds each share on its own, so one that
@@ -830,6 +834,7 @@ pub struct AdminContext<'a> {
     pub caller: AdminCaller<'a>,
     audit: &'a dyn AuditSink,
     tickets: &'a mut Vec<AuditTicket>,
+    home: Option<(Realm, engram_key::Namespace)>,
 }
 
 impl<'a> AdminContext<'a> {
@@ -840,7 +845,21 @@ impl<'a> AdminContext<'a> {
             caller,
             audit,
             tickets,
+            home: None,
         }
+    }
+
+    /// This context, of a session bound to the namespace `home`; `None`, of
+    /// one bound to no graph, as a new context is.
+    pub fn at_home(mut self, home: Option<(Realm, engram_key::Namespace)>) -> Self {
+        self.home = home;
+        self
+    }
+
+    /// The namespace the session is bound to, whose databases are the ones a
+    /// statement names: `None` for a session bound to no graph.
+    pub fn home(&self) -> Option<(Realm, engram_key::Namespace)> {
+        self.home
     }
 
     /// Whether the audit trail's subject table takes `(issuer, subject)` as
@@ -1314,21 +1333,24 @@ impl std::fmt::Display for KeysUnavailable {
 /// and the digest beside it describe the same statement.
 pub(crate) enum Masked {
     /// A literal, with its value gone: `b's'` a string, `b'i'` an integer,
-    /// `b'f'` a float, `b'b'` a boolean.
+    /// `b'f'` a float, `b'b'` a boolean, and `b'w'` a word that may be a name.
     Literal(u8),
     /// Any other token.
     Kept(engram_cypher::TokenKind),
 }
 
 /// `query`'s tokens, every literal masked; the lexer's refusal when it does
-/// not lex. Comments are not tokens, so they are gone too.
+/// not lex. Comments are not tokens, so they are gone too, and so are the
+/// `CYPHER` and the options before it: they say nothing of what it does.
 pub(crate) fn masked_tokens(query: &str) -> Result<Vec<Masked>, engram_cypher::LexError> {
     use engram_cypher::TokenKind;
-    Ok(engram_cypher::tokenize(query)?
+    let text = engram_cypher::tokens_of_statement(query)?;
+    let slip = crate::database_names::is_a_slip(query, &text);
+    let mut tokens: Vec<Masked> = text
         .into_iter()
         .map(|t| match t.kind {
             TokenKind::Str(_) => Masked::Literal(b's'),
-            TokenKind::Int(_) => Masked::Literal(b'i'),
+            TokenKind::Int(_) | TokenKind::LeastInt => Masked::Literal(b'i'),
             TokenKind::Float(_) => Masked::Literal(b'f'),
             // The lexer spells a boolean as a keyword, but it is the client's
             // value as a string is. `NULL` is kept: `IS NULL` is syntax, and a
@@ -1336,7 +1358,25 @@ pub(crate) fn masked_tokens(query: &str) -> Result<Vec<Masked>, engram_cypher::L
             TokenKind::Keyword("TRUE" | "FALSE") => Masked::Literal(b'b'),
             other => Masked::Kept(other),
         })
-        .collect())
+        .collect();
+    // Options that are refused leave no place where the statement begins, and
+    // a database's name is found by its place: any word may be one, a word of
+    // the language too.
+    if engram_cypher::options_are_refused(query) {
+        for t in tokens.iter_mut().skip(1) {
+            if matches!(t, Masked::Kept(TokenKind::Ident(_) | TokenKind::Keyword(_) | TokenKind::Param(_))) {
+                *t = Masked::Literal(b'w');
+            }
+        }
+        return Ok(tokens);
+    }
+    if slip {
+        crate::database_names::mask_a_slip(&mut tokens);
+        return Ok(tokens);
+    }
+    // A database's name is its tenant's text.
+    crate::database_names::mask(&mut tokens);
+    Ok(tokens)
 }
 
 /// For a statement that does not lex, refused as `e`: the masked tokens of

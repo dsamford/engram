@@ -1,0 +1,73 @@
+# What a start is fixed by is held to its commit, of whatever kind the value is.
+
+[[canary]]
+name = "d3-the-commit-knows-numbers-and-strings-alone"
+gate = "D3"
+what = "a commit compares the value a start was fixed by with a changed node's as a number, a string or a boolean and as no other kind, so a transaction that looked for a date, a duration, a point or a list and wrote because there was none commits beside one that made it"
+file = "crates/engram-graph/src/precision.rs"
+old = '''
+                .any(|(want, demand, also)| demand.meets(changed) && v.eq3(want) == Truth::True && passes(also, &have, id, &rec))
+'''
+new = '''
+                .any(|(want, demand, also)| demand.meets(changed) && same_value(&v, want) && passes(also, &have, id, &rec))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_start_fixed_by_a_value_of_any_kind_is_held_to_its_commit"
+fn = "what_a_walk_looked_for_is_held"
+expect = "a value another committed first got through"
+
+[[canary]]
+name = "d3-a-walk-registers-no-date-of-its-list"
+gate = "D3"
+what = "a writing statement that walks its label for a list with a date, a point or another list in it registers the others of the list alone, and commits beside one that made a node with the date"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let vs: Vec<Value> = vs.into_iter().filter(|v| !crate::seek_kinds::equals_no_property(v)).collect();
+'''
+new = '''
+        let vs: Vec<Value> = vs.into_iter().filter(|v| !crate::seek_kinds::equals_no_property(v) && !crate::seek_kinds::is_keyed_besides(v)).collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_start_fixed_by_a_value_of_any_kind_is_held_to_its_commit"
+fn = "what_a_walk_looked_for_is_held"
+expect = "a value another committed first got through"
+
+[[canary]]
+name = "d3-a-turned-paths-value-is-not-registered"
+gate = "D3"
+what = "a path walked from its end, sought there by a date or a list, registers nothing of it, so a node made with it meanwhile, and a relationship to it, get through"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if besides {
+'''
+new = '''
+    if besides && entries.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_start_fixed_by_a_value_of_any_kind_is_held_to_its_commit"
+fn = "what_a_walk_looked_for_is_held"
+expect = "a value another committed first got through"
+
+[[canary]]
+name = "d3-a-booleans-index-puts-out-a-numbers"
+gate = "D3"
+what = "a declared index on a boolean outranks the seek of a number beside it on which none is declared, so a node looked for by its number and a flag is found by reading half its label"
+file = "crates/engram-graph/src/seek_kinds.rs"
+old = '''
+        let may_outrank = none_outranked || !values.iter().any(|v| matches!(v, Value::Bool(_)));
+'''
+new = '''
+        let may_outrank = none_outranked || !values.is_empty();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_start_fixed_by_a_value_of_any_kind_is_held_to_its_commit"
+fn = "a_boolean_is_not_put_before_a_number"
+expect = "a flag's index put out the seek of a number"

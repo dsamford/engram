@@ -1,0 +1,80 @@
+# Every relationship of a type is read from the untyped adjacency table where
+# the type's own is not held (ledger L-2781).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2781-a-population-walks-past-the-untyped-table"
+gate = "D3"
+what = "with a table of every relationship in memory, the few of one type are found by a walk of the graph's whole out side in the store"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if type_tokens.is_empty() || !self.adj_tables_usable() {
+'''
+new = '''
+        if type_tokens.len() < 2 || !self.adj_tables_usable() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_population_tests::a_population_from_the_untyped_table_is_the_walks"
+expect = "the graph's out side was walked with the untyped table held"
+
+[[canary]]
+name = "d3-l2781-a-population-is-read-from-a-stale-untyped-table"
+gate = "D3"
+what = "a relationship made since the untyped table was built is missing from its type's population"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if adj_current(&held, epoch) {
+            return Some(held);
+        }
+'''
+new = '''
+        if adj_current(&held, epoch.min(1)) {
+            return Some(held);
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_population_tests::a_population_from_the_untyped_table_is_the_walks"
+expect = "a relationship made since the table was built is not in the population"
+
+[[canary]]
+name = "d3-l2781-a-population-holds-every-type-of-the-untyped-table"
+gate = "D3"
+what = "a population read from the untyped table holds the relationships of every type"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                for e in row.iter().filter(|e| types.binary_search(&e.type_token).is_ok()) {
+'''
+new = '''
+                for e in row.iter().filter(|_| !types.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_population_tests::a_population_from_the_untyped_table_is_the_walks"
+expect = "the population holds others than the type's"
+
+[[canary]]
+name = "d3-l2781-a-hop-walks-a-large-graph-to-save-work"
+gate = "D3"
+what = "a hop walks a large graph's whole out side on its statement's thread for the starts of a few relationships, to save the frames of a few nodes"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if held.is_none() && !graph.rel_population_is_at_hand(&rel.types) {
+'''
+new = '''
+    if held.is_some() && !graph.rel_population_is_at_hand(&rel.types) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_population_tests::a_hop_goes_without_a_sparse_types_starts_until_their_table_is_built"
+expect = "a large graph's out side was walked to save work"

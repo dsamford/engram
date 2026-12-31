@@ -12,9 +12,11 @@
 //! Here the composite is derived once and caught up over other labels' writes.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use engram_cypher::{Value, parse_any};
-use engram_graph::{Graph, run_stmt};
+use engram_graph::explain::describe;
+use engram_graph::{AccessScope, Graph, Visibility, run_stmt, with_access};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
 
@@ -97,4 +99,79 @@ fn the_owner_lookups_seek_their_indexes_while_other_labels_are_written() {
         rows(&g, "UNWIND range(1, 50) AS i CREATE (:Other {userId: 'u' + toString(i), nodeType: 'leaf'})", &BTreeMap::new());
         rows(&g, "MATCH (n:Alder {nodeId: 'n9'}) SET n.threadId = 'th-moved'", &BTreeMap::new());
     }
+}
+
+/// OF THE DECLARED COMPOSITES A SEEK FITS the one that names the fewest nodes is sought, whichever the catalogue
+/// has first, and no other is made for it: by the keys' own indexes where they are held, and where none is yet,
+/// before one of a flag.
+#[test]
+fn an_owners_nodes_are_sought_by_the_composite_that_names_the_fewest() {
+    const WIDER: &str = "the owner was sought by a wider composite";
+    let none = BTreeMap::new();
+    for (state, is_measured) in [("'s' + toString(i % 11)", true), ("i % 11 = 1", false)] {
+        let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+        rows(&g, "CREATE INDEX thing_kind_state FOR (n:Thing) ON (n.kind, n.state)", &none);
+        rows(&g, "CREATE INDEX thing_owner_kind FOR (n:Thing) ON (n.owner, n.kind)", &none);
+        rows(
+            &g,
+            &format!(
+                "UNWIND range(0, 3999) AS i CREATE (:Thing {{k: i, owner: 'o' + toString(i % 100), kind: 'k' + toString(i % 2), \
+                 state: {state}}})"
+            ),
+            &none,
+        );
+        if is_measured {
+            // Each key's own index is made by a question for it alone.
+            for alone in ["{owner: 'o7'}", "{kind: 'k9'}", "{state: 's99'}"] {
+                rows(&g, &format!("MATCH (n:Thing {alone}) RETURN n.k"), &none);
+            }
+        }
+        // i = 7 + 100m, and i % 11 = 1 where m is 5, 16, 27 or 38.
+        let sought = if is_measured { "'s1'" } else { "true" };
+        let (got, c) = traced(&g, &format!("MATCH (n:Thing {{kind: 'k1', state: {sought}, owner: 'o7'}}) RETURN n.k"), &none);
+        assert_eq!((got.len(), n(&c, "graph.composite index derived")), (4, 1), "{WIDER}, measured {is_measured}: {c:?}");
+        let (got, c) = traced(&g, "MATCH (n:Thing {owner: 'o7', kind: 'k1'}) RETURN n.k", &none);
+        assert_eq!((got.len(), n(&c, "graph.composite index derived")), (40, 0), "{WIDER}, measured {is_measured}: {c:?}");
+    }
+}
+
+/// A SESSION THAT ROWS ARE HIDDEN FROM is told one order of the indexes, whichever of two values it asks of:
+/// one that five hundred nodes have which it may not see, and one that none has. A session that sees them all
+/// is told two.
+#[test]
+fn the_order_of_the_indexes_says_nothing_of_hidden_nodes() {
+    let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    let none = BTreeMap::new();
+    for src in [
+        "CREATE INDEX thing_kind_state FOR (n:Thing) ON (n.kind, n.state)",
+        "CREATE INDEX thing_owner_kind FOR (n:Thing) ON (n.owner, n.kind)",
+        "UNWIND range(0, 3999) AS i CREATE (:Thing {k: i, owner: 'o' + toString(i % 100), kind: 'k' + toString(i % 2), \
+         state: 's' + toString(i % 2000)})",
+        "UNWIND range(0, 499) AS i CREATE (:Thing:Secret {k: 9000 + i, owner: 'none', kind: 'k1', state: 's3'})",
+        // Each key's own index is made by a question for it alone.
+        "MATCH (n:Thing {owner: 'o7'}) RETURN n.k",
+        "MATCH (n:Thing {kind: 'k9'}) RETURN n.k",
+        "MATCH (n:Thing {state: 's1'}) RETURN n.k",
+    ] {
+        rows(&g, src, &none);
+    }
+    // Whether the index over the owner is named before the other.
+    let is_owner_first = |state: &str| {
+        let src = format!("MATCH (n:Thing {{kind: 'k1', state: '{state}', owner: 'o7'}}) RETURN n.k");
+        let told = format!("{:?}", describe(&g, &parse_any(&src).expect("parse"), &none).expect("described"));
+        let at = |name: &str| told.find(name).unwrap_or_else(|| panic!("`{name}` is not named: {told}"));
+        at("thing_owner_kind") < at("thing_kind_state")
+    };
+    assert_eq!([is_owner_first("s1"), is_owner_first("s3")], [false, true], "the premise: to one who sees all, the fewest first");
+    let hides = Arc::new(AccessScope {
+        labels: Visibility { only: None, hidden: ["Secret".to_string()].into_iter().collect() },
+        ..AccessScope::default()
+    });
+    with_access(Some(hides), || {
+        assert_eq!(is_owner_first("s1"), is_owner_first("s3"), "the order of the indexes tells of nodes the session may not see");
+        for state in ["s1", "s3"] {
+            let src = format!("MATCH (n:Thing {{kind: 'k1', state: '{state}'}}) RETURN n.k");
+            assert_eq!(rows(&g, &src, &none).len(), 2, "what it may see of `{state}`");
+        }
+    });
 }

@@ -1,0 +1,192 @@
+# ON ERROR RETRY: whether a batch is tried again, for how long, and what waits meanwhile.
+
+[[canary]]
+name = "d3-a-batch-waits-with-its-snapshot-held"
+gate = "D3"
+what = "a batch that lost its commit waits to be tried again in the next transaction already, whose snapshot keeps every version since for as long as it waits"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            match graph.commit_installed() {
+'''
+new = '''
+            match graph.commit_installed_and_renew() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_is_tried_again_for_the_time_it_is_given"
+fn = "a_batch_that_goes_on_losing_is_tried_until_it_wins"
+expect = "a batch was given up"
+
+[[canary]]
+name = "d3-every-batch-has-a-time-of-its-own"
+gate = "D3"
+what = "RETRY's time begins again with every batch, so a statement of a thousand batches may wait a thousand times five minutes"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let mut tries = 0u32;
+'''
+new = '''
+        let mut tries = 0u32;
+        let _ = std::mem::take(repeats);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_is_tried_again_for_the_time_it_is_given"
+fn = "every_batch_shares_the_one_time"
+expect = "a batch had a time of its own"
+
+[[canary]]
+name = "d3-a-batch-that-meets-no-conflict-spends-the-time-to-retry"
+gate = "D3"
+what = "RETRY's time runs on from a statement's first conflict through every batch that meets none, so the second conflict of a long statement is given up at once"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        repeats.ended();
+'''
+new = '''
+        if failed.is_some() {
+            repeats.ended();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_is_tried_again_for_the_time_it_is_given"
+fn = "what_runs_without_a_conflict_spends_none_of_it"
+expect = "a batch that met no conflict spent the time to retry"
+
+[[canary]]
+name = "d3-a-statement-that-may-wait-to-retry-takes-the-queues-locks"
+gate = "D3"
+what = "a statement with ON ERROR RETRY that the server runs again takes the entity locks its last commit lost, and holds them for as long as its batches wait"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                                && !parsed.retries_its_batches()
+'''
+new = '''
+                                && (!parsed.retries_its_batches() || attempt > 0)
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statement_whose_batches_committed_is_never_run_again_whole"
+fn = "a_statement_that_may_wait_to_retry_takes_no_lock_of_the_queue"
+expect = "queued for a lock"
+
+[[canary]]
+name = "d3-an-entity-gone-is-looked-for-until-the-time-is-up"
+gate = "D3"
+what = "a batch whose row names a node another session deleted is tried again until RETRY's time is up, though no attempt can find it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                let lost = !met_again && matches!(e, RunError::Graph(GraphError::TxnConflict));
+'''
+new = '''
+                let lost = (!met_again || retry_ms.is_some()) && matches!(e, RunError::Graph(GraphError::TxnConflict));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_is_tried_again_for_the_time_it_is_given"
+fn = "what_no_attempt_can_change_is_not_tried_again"
+expect = "was tried again until its time was up"
+
+[[canary]]
+name = "d3-every-worker-may-wait-to-try-a-batch-again"
+gate = "D3"
+what = "a batch waits to be tried again however many workers wait already, so a few clients put every worker to sleep and nobody is answered"
+file = "crates/engram-graph/src/waits.rs"
+old = '''
+    place_within(most())
+'''
+new = '''
+    place_within(most().max(usize::MAX))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "batch_retry::tests::no_more_than_half_the_workers_wait"
+expect = "a second of three workers waited"
+
+[[canary]]
+name = "d3-a-server-says-no-bound-on-its-waits"
+gate = "D3"
+what = "only a server whose gathers take turns says how many workers may wait at once, so on every other, the default, commits that wait for their walk put them all to sleep"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    engram_graph::serve_with_standby(workers, standby);
+'''
+new = '''
+    if cfg.gathers_in_turn {
+        engram_graph::serve_with_standby(workers, standby);
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_batch_waits_to_be_tried_again_on_half_the_workers"
+fn = "a_server_with_no_setting_of_it_has_the_bound"
+expect = "on more than half of nine workers"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "commits_that_wait_for_their_walk_leave_the_workers_to_others"
+fn = "a_read_is_answered_beside_commits_that_wait_to_walk"
+expect = "THE SERVER IS LATE"
+
+[[canary]]
+name = "d3-a-wait-to-retry-is-slept-out-past-a-stop"
+gate = "D3"
+what = "a statement stopped while its batch waits to be tried again sleeps the wait out on its worker before it hears of it"
+file = "crates/engram-graph/src/batch_retry.rs"
+old = '''
+        drop(never.wait_timeout(held, Duration::from_millis(left.min(LOOKS_EVERY_MS))));
+'''
+new = '''
+        drop(never.wait_timeout(held, Duration::from_millis(left.max(LOOKS_EVERY_MS))));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "batch_retry::tests::a_wait_looks_whether_its_statement_was_stopped"
+expect = "a stop during the wait was not heard"
+
+[[canary]]
+name = "d3-a-time-to-retry-past-five-minutes-is-taken"
+gate = "D3"
+what = "a client's RETRY may hold a worker for as long as it says"
+file = "crates/engram-graph/src/batch_retry.rs"
+old = '''
+    if !(0.0..=MOST_SECONDS).contains(&seconds) {
+'''
+new = '''
+    if !(0.0..=f64::MAX).contains(&seconds) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "batch_retry::tests::the_time_is_a_number_of_seconds_up_to_five_minutes"
+expect = "taken for a time to retry for"
+
+[[canary]]
+name = "d3-a-statement-that-waited-to-retry-is-run-again-whole"
+gate = "D3"
+what = "the server runs a statement again whose batch lost for as long as RETRY gave it, and each run has that time once more"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                let published = published || waited;
+'''
+new = '''
+                let published = published || (waited && published);
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statement_whose_batches_committed_is_never_run_again_whole"
+fn = "a_statement_that_waited_to_try_a_batch_again_is_not_run_again"
+expect = "was run again whole"

@@ -1,0 +1,300 @@
+# The status code a client is sent for what fails by its values or names, and what split()
+# answers. Each change builds without a warning, as CI
+# builds.
+
+[[canary]]
+name = "d3-a-division-by-zero-is-told-as-a-bad-argument"
+gate = "D3"
+what = "a division by zero is sent as an argument error, where Neo4j's code is ArithmeticError"
+file = "crates/engram-bolt/src/server/codes.rs"
+old = '''
+        EvalError::DivisionByZero => ARITHMETIC,
+'''
+new = '''
+        EvalError::DivisionByZero => "Neo.ClientError.Statement.ArgumentError",
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_division_by_zero_and_a_failed_procedure_carry_neo4js_codes"
+fn = "whole_numbers_that_do_not_compute_are_an_arithmetic_error"
+expect = "a division by zero: `RETURN 1 / 0 AS x`"
+
+[[canary]]
+name = "d3-an-overflow-is-told-as-a-bad-argument"
+gate = "D3"
+what = "a sum past what a whole number holds is sent as an argument error, where Neo4j's code is ArithmeticError"
+file = "crates/engram-bolt/src/server/codes.rs"
+old = '''
+    matches!(what, "+" | "-" | "*" | "/" | "%" | "negation" | "abs" | "sum")
+'''
+new = '''
+    matches!(what, "-" | "*" | "/" | "%" | "negation" | "abs" | "sum")
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_division_by_zero_and_a_failed_procedure_carry_neo4js_codes"
+fn = "whole_numbers_that_do_not_compute_are_an_arithmetic_error"
+expect = "an overflow: `RETURN 9223372036854775807 + 1 AS x`"
+
+[[canary]]
+name = "d3-a-type-that-does-not-fit-is-told-as-a-bad-argument"
+gate = "D3"
+what = "a value of a type its operator does not take is sent as an argument error, where Neo4j says TypeError"
+file = "crates/engram-bolt/src/server/codes.rs"
+old = '''
+        EvalError::Type { .. } => TYPE,
+'''
+new = '''
+        EvalError::Type { what, .. } if what.is_empty() => TYPE,
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_division_by_zero_and_a_failed_procedure_carry_neo4js_codes"
+fn = "each_cause_has_neo4js_code"
+expect = "a boolean added to a number"
+
+[[canary]]
+name = "d3-a-node-that-is-gone-is-told-as-a-bad-argument"
+gate = "D3"
+what = "a read of a node its statement deleted is sent as an argument error, where Neo4j says EntityNotFound"
+file = "crates/engram-bolt/src/server/codes.rs"
+old = '''
+        EvalError::DeletedEntity => NO_ENTITY,
+'''
+new = '''
+        EvalError::DeletedEntity => ARITHMETIC,
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_division_by_zero_and_a_failed_procedure_carry_neo4js_codes"
+fn = "each_cause_has_neo4js_code"
+expect = "a node read once it is deleted"
+
+[[canary]]
+name = "d3-a-failed-function-of-apocs-is-told-by-what-failed-it"
+gate = "D3"
+what = "a bad pattern inside a function of APOC is sent as the statement's own, where Neo4j says the call failed"
+file = "crates/engram-cypher/src/apoc.rs"
+old = '''
+        e if e.is_of_a_value() => refused(name, e.to_string()),
+'''
+new = '''
+        e if e.is_of_a_value() && name.is_empty() => refused(name, e.to_string()),
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_division_by_zero_and_a_failed_procedure_carry_neo4js_codes"
+fn = "a_function_of_apocs_that_fails_is_a_failed_call"
+expect = "a function of APOC's: `RETURN apoc.text.replace"
+
+[[canary]]
+name = "d3-a-text-split-at-nothing-has-empty-ends"
+gate = "D3"
+what = "split('abc', '') has an empty text before the first character and behind the last"
+file = "crates/engram-cypher/src/split_text.rs"
+old = '''
+    let each = at.is_empty().then(|| text.split("").filter(|p| !p.is_empty()));
+'''
+new = '''
+    let each = at.is_empty().then(|| text.split("").filter(|p| p.len() < 5));
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_text_is_split_at_nothing_into_its_characters"
+fn = "a_text_falls_into_the_pieces_neo4j_gives"
+expect = "the pieces of `split('abc', '')`"
+
+[[canary]]
+name = "d3-a-dropped-constraint-nobody-has-is-told-as-an-index"
+gate = "D3"
+what = "a DROP CONSTRAINT of none is sent as a failed drop of an index, where Neo4j says ConstraintDropFailed"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+        code: if constraint { SchemaRefusalCode::ConstraintDropFailed } else { SchemaRefusalCode::IndexDropFailed },
+'''
+new = '''
+        code: if constraint && name.is_empty() { SchemaRefusalCode::ConstraintDropFailed } else { SchemaRefusalCode::IndexDropFailed },
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_division_by_zero_and_a_failed_procedure_carry_neo4js_codes"
+fn = "each_cause_has_neo4js_code"
+expect = "a constraint nobody has"
+
+[[canary]]
+name = "d3-a-later-argument-of-the-wrong-kind-is-told-as-a-bad-value"
+gate = "D3"
+what = "round() with a text as its precision is refused as a bad value and not as a type that does not fit"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+        return Err(wrong_argument("round", "precision must be a whole number", args[1].type_name()));
+'''
+new = '''
+        return refused(format!("precision must be a whole number, got {}", args[1].type_name()));
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_text_is_split_at_nothing_into_its_characters"
+fn = "a_later_argument_is_judged_by_its_kind_and_then_by_its_value"
+expect = "the wrong kind, `round(1.5, 'x')`"
+
+[[canary]]
+name = "d3-a-whole-number-past-one-is-no-true"
+gate = "D3"
+what = "toBoolean(2) is false, where every whole number but 0 is true"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+                Value::Int(i) => Ok(Value::Bool(*i != 0)),
+'''
+new = '''
+                Value::Int(i) => Ok(Value::Bool(*i == 1)),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_whole_number_is_a_boolean_and_a_list_is_no_path_on_every_lane"
+fn = "a_whole_number_is_a_boolean_on_every_lane"
+expect = "written out"
+
+[[canary]]
+name = "d3-a-list-has-a-length-as-a-path-has"
+gate = "D3"
+what = "length() of a list counts the relationships in it, where Neo4j says it is no path"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+                Value::Path(l) => Ok(Value::Int(
+'''
+new = '''
+                Value::List(l) | Value::Path(l) => Ok(Value::Int(
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_whole_number_is_a_boolean_and_a_list_is_no_path_on_every_lane"
+fn = "a_list_is_no_path_on_any_lane"
+expect = "length() of a list written out"
+
+[[canary]]
+name = "d3-a-list-has-nodes-as-a-path-has"
+gate = "D3"
+what = "nodes() of a list picks the nodes out of it, where Neo4j says it is no path"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+                Value::Path(l) => {
+                    let want_node = name == "nodes";
+'''
+new = '''
+                Value::List(l) | Value::Path(l) => {
+                    let want_node = name == "nodes";
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_whole_number_is_a_boolean_and_a_list_is_no_path_on_every_lane"
+fn = "a_list_is_no_path_on_any_lane"
+expect = "nodes() of a list written out"
+
+[[canary]]
+name = "d3-of-two-separators-at-one-place-the-last-wins"
+gate = "D3"
+what = "split('xabcy', ['ab', 'abc']) takes the later of two separators at one place, where Neo4j takes the first in the list"
+file = "crates/engram-cypher/src/split_text.rs"
+old = '''
+    let turned = |which: usize| separators.len() - 1 - which;
+'''
+new = '''
+    let turned = |which: usize| which;
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_text_is_split_at_nothing_into_its_characters"
+fn = "a_text_is_split_at_any_of_a_list_of_separators"
+expect = "the pieces of `split('xabcy', ['ab', 'abc'])`"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_text_is_split_at_any_of_several_separators_on_every_lane"
+fn = "a_text_is_split_at_a_list_on_every_lane"
+expect = "`RETURN split('xabcy', $short) AS v`"
+
+[[canary]]
+name = "d3-an-empty-text-is-split-at-a-text-alone"
+gate = "D3"
+what = "split('', 1) is refused for the 1, where Neo4j answers an empty text before it looks at the separator"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+                (Value::Str(s), _) if s.is_empty() => Ok(Value::List(vec![Value::Str(String::new())].into())),
+'''
+new = '''
+                (Value::Str(s), Value::Str(_)) if s.is_empty() => Ok(Value::List(vec![Value::Str(String::new())].into())),
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_text_is_split_at_nothing_into_its_characters"
+fn = "an_empty_text_is_one_piece_whatever_it_is_split_at"
+expect = "the pieces of `split('', 1)`"
+
+[[canary]]
+name = "d3-a-split-at-a-list-is-charged-once-built"
+gate = "D3"
+what = "split() at a list of separators is charged when it returns, its pieces built already"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+        ("split", [Value::Str(s), Value::List(at)]) if !s.is_empty() => {
+'''
+new = '''
+        ("split", [Value::Str(s), Value::List(at)]) if s.len() > 1 << 40 => {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_list_a_built_in_would_build_is_charged_before_it_is_built"
+fn = "a_split_at_several_separators_is_charged_its_pieces"
+expect = "the refusal names what it would build"
+
+[[canary]]
+name = "d3-a-write-whose-sync-failed-is-told-as-unwound"
+gate = "D3"
+what = "a write whose sync failed is told as unwound, though the next start may find it in the log"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                "write NOT made durable, and not acknowledged: the running database does not hold it, and whether \
+                 it stands is known only when it is opened again ({e})"
+'''
+new = '''
+                "write NOT made durable, so it was not acknowledged and has been unwound: {e}"
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_write_whose_sync_failed_is_not_told_as_taken_back"
+fn = "its_client_is_told_that_nobody_knows"
+expect = "a start finds is told as taken back"
+
+[[canary]]
+name = "d3-a-commit-whose-sync-failed-is-told-as-unpublished"
+gate = "D3"
+what = "a COMMIT whose sync failed is told that nothing was published, though the next start may find it in the log"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            "the store could not make the transaction durable",
+'''
+new = '''
+            "the store could not publish the transaction, and nothing was published",
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_write_whose_sync_failed_is_not_told_as_taken_back"
+fn = "its_client_is_told_that_nobody_knows"
+expect = "a start finds is told as taken back"

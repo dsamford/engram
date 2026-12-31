@@ -290,7 +290,7 @@ fn sidecar_path(dir: &TmpDir, c: (Realm, Namespace), token: u32) -> std::path::P
 
 /// Tenant A's `secret` index persisted and served back (the control), then
 /// its file replaced by the image in the clear — bare, as a build before
-/// remediation plan NEW-5 wrote it, or `bound` behind the `ENGRIDWP` set, its
+/// remediation plan NEW-5 wrote it, or `bound` behind the `ENGRIDYP` set, its
 /// segments and the binding a clear sidecar carries — and the directory reopened. `sealed` runs it
 /// in a store that seals at rest, where the same bytes are a plaintext file
 /// planted beside ciphertext. The image is A's own, at A's own vintage, so
@@ -337,12 +337,12 @@ fn a_clear_image_is_refused(tag: &str, sealed: bool, bound: bool) {
     };
     let (head, image) = match at_rest() {
         None => {
-            let rest = bytes.strip_prefix(b"ENGRIDWP").expect("a bound file in the clear");
+            let rest = bytes.strip_prefix(b"ENGRIDYP").expect("a bound file in the clear");
             let (head, rest) = rest.split_at(head_of(rest));
             (head.to_vec(), rest[32..].to_vec())
         }
         Some(ar) => {
-            let rest = bytes.strip_prefix(b"ENGRIDWQ").expect("a sealed file");
+            let rest = bytes.strip_prefix(b"ENGRIDYQ").expect("a sealed file");
             let (head, ct) = rest.split_at(head_of(rest));
             let name = path.file_name().and_then(|n| n.to_str()).expect("name");
             // The envelope is bound to the name, the set and its segments.
@@ -372,7 +372,7 @@ fn a_clear_image_is_refused(tag: &str, sealed: bool, bound: bool) {
         h.update(&index.as_of().to_le_bytes());
         h.update(&head);
         h.update(&image[image.len() - 32..]);
-        let mut out = b"ENGRIDWP".to_vec();
+        let mut out = b"ENGRIDYP".to_vec();
         out.extend_from_slice(&head);
         out.extend_from_slice(h.finalize().as_bytes());
         out.extend_from_slice(&image);

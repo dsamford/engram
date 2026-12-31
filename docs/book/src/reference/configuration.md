@@ -50,6 +50,7 @@ Without `--config` the server runs the **secure defaults**:
 | <a id="limits"></a><a id="limitsrealm--one-tenants-own-statement-timeout"></a>`[limits]`, `[[limits.realm]]` | what one identity and one tenant may take of the server | [Limits, diagnostics and exports](./configuration-limits.md) |
 | <a id="diagnostics"></a>`[trace]`, `[diagnostics]` | what statements write to the server's log | [Limits, diagnostics and exports](./configuration-limits.md#trace) |
 | <a id="export"></a>`[export]` | where the server writes export files | [Limits, diagnostics and exports](./configuration-limits.md#export) |
+| <a id="load_csv"></a>`[load_csv]` | the folder `LOAD CSV` reads from | [Limits, diagnostics and exports](./configuration-limits.md#load_csv) |
 
 Every section is optional.
 

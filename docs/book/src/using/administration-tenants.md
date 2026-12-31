@@ -52,6 +52,8 @@ destroyed.
 `state` is `live` for one the server serves, `dropped` after `DROP NAMESPACE`, and `shredded` when its realm's keys were destroyed. A
 dropped or shredded namespace stays listed and is refused to every session, because its number is never used again.
 
+A namespace can hold several databases, which its own administrator makes. See [Several databases](./databases.md).
+
 ## Destroying a tenant or a namespace
 
 Each of these destroys keys, which makes the data unreadable for good. **Each needs a second key administrator**: it returns a
@@ -67,7 +69,7 @@ DROP REALM r
 
 | statement | destroys | leaves |
 |---|---|---|
-| `DROP NAMESPACE n FOR REALM r` | the namespace's key and its graph's column keys | the tenant's other namespaces, untouched. The declaration stays, `dropped` |
+| `DROP NAMESPACE n FOR REALM r` | the keys of the namespace and of every database in it, and their column keys | the tenant's other namespaces, untouched. The declaration stays, `dropped` |
 | `DESTROY KEYS FOR REALM r` | every key of the realm | its declarations, `shredded`, and its roles, grants and bindings, as the record of who could reach it |
 | `DROP REALM r` | the same, unless they were destroyed already, then the namespaces declared for it by statement and its graphs' column catalogue | its roles, grants and bindings, as above. A namespace the configuration file declares stays, `shredded`, until it is removed from the file |
 
@@ -85,6 +87,10 @@ audit trail, the bookmark key).
 
 **What a destruction does not reach**, a backup of the keys taken before it above all, and when the rows leave the files, are in
 [Deleting encrypted data](./encryption-deletion.md).
+
+**A drop ends what runs there.** `DROP NAMESPACE`, `DROP REALM` and `DESTROY KEYS` stop the statements on the graphs they take
+and roll open transactions back. Each such session is told once, with `Neo.ClientError.Transaction.Terminated`. The statement
+waits up to five seconds for them. If something is left, its answer has a column `still_ending` with the number.
 
 ## Backups
 
@@ -115,6 +121,36 @@ One backup runs at a time, a [scheduled one](./backup-restore.md#on-a-schedule) 
 `Neo.TransientError.General.DatabaseUnavailable`. A server that keeps no paged store refuses the statement: back a `--data-dir` up with
 `engram-server backup`. What a backup holds and how to restore it is in
 [Backup and restore](./backup-restore.md).
+
+## Running transactions
+
+See what runs, and stop it:
+
+```cypher
+SHOW TRANSACTIONS YIELD transactionId, username, elapsedTime, currentQuery ORDER BY elapsedTime DESC
+```
+
+```cypher
+TERMINATE TRANSACTIONS 'neo4j-transaction-6812345678901234567'
+```
+
+The list holds every statement that runs now and every open explicit transaction, those waiting for their client included.
+Several ids go in one statement, or as a list in a parameter. A stopped transaction ends with
+`Neo.ClientError.Transaction.Terminated`, and nothing it wrote is published.
+
+| whose | who sees and stops them | what is shown |
+|---|---|---|
+| your own | every session | everything |
+| a realm's | its `tenant_admin` | all but `connectionId` and `clientAddress` |
+| every realm's | `server_admin` | all but those, `currentQuery` and `parameters` |
+
+- For anything else the id counts as not found. Ids are random and say nothing about how many there are.
+- The last two rows need TLS, and a second factor where the server asks for one, as administrative statements do.
+- Stopping someone else's transaction is written to the audit trail of its realm first. While the trail takes no record, the
+  transaction is not stopped.
+- **`currentQuery` shows the values written in a statement.** Send values as parameters: `parameters` shows names only. On a
+  graph with encrypted properties, others see `?` for each written value.
+- Both answer while every worker is busy, as long as the part after `YIELD` only names, filters and sorts columns.
 
 ## In the source
 

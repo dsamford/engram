@@ -1,0 +1,77 @@
+# What a cached column's slots are charged (ledger L-2736), under the gate of a
+# fold's charge, GraphLayer's. That a value's size is the one the budget was
+# weighed at is held by a compile-time check, so it has no entry here.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2736-a-columns-slot-is-charged-at-half"
+gate = "D3"
+what = "a value of a cached column is charged 40 bytes and takes 80, so the cache holds twice its budget"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        PropColumn::Values(v) => charged_slots(v.len(), v.capacity()) * COLUMN_SLOT_BYTES,
+'''
+new = '''
+        PropColumn::Values(v) => charged_slots(v.len(), v.capacity()) * 40,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::a_column_of_numbers_and_its_aligned_copy_are_charged_what_they_have_allocated"
+expect = "the column is not charged what it has allocated"
+
+[[canary]]
+name = "d3-l2736-an-aligned-slot-is-charged-at-half"
+gate = "D3"
+what = "a value of an aligned copy is charged 32 bytes as the copy is kept and takes 72"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let bytes = charged_slots(aligned.len(), aligned.capacity()) * ALIGNED_SLOT_BYTES
+'''
+new = '''
+        let bytes = charged_slots(aligned.len(), aligned.capacity()) * 32
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::a_column_of_numbers_and_its_aligned_copy_are_charged_what_they_have_allocated"
+expect = "the aligned copy is not charged what it has allocated"
+
+[[canary]]
+name = "d3-l2736-a-lists-items-are-charged-at-half"
+gate = "D3"
+what = "a list's items are charged 32 bytes each and take 72"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            items.iter().map(value_heap_bytes).sum::<usize>() + items.len() * std::mem::size_of::<Value>()
+'''
+new = '''
+            items.iter().map(value_heap_bytes).sum::<usize>() + items.len() * 32
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "charge_tests::a_list_in_a_column_is_charged_what_its_items_take"
+expect = "the list's items are not charged what they take"
+
+[[canary]]
+name = "d3-l2736-the-warm-sums-a-column-at-half"
+gate = "D3"
+what = "the warm sums what it gathers at 40 bytes a value, so it reads a column to its end that the cache has no room for"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                    *bytes += more.len() * COLUMN_SLOT_BYTES
+'''
+new = '''
+                    *bytes += more.len() * 40
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "label_reading_tests::a_labels_columns_past_the_room_are_left_out_or_given_up_and_the_others_kept"
+expect = "a column past the room was gathered to its end"

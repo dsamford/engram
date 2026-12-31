@@ -259,3 +259,84 @@ fn a_serve_copies_at_most_twice_for_commits_landing_during_its_copies() {
         assert_eq!(got, want, "the members `{text}` holds");
     }
 }
+
+/// How often `why` of the reasons a column was not lined up for was told. The
+/// process's count: another test may move it too, so it is held from below, and
+/// the reason itself by the counters of this thread.
+fn told(why: &str) -> u64 {
+    let at = crate::counters::PROP_COLUMN_LINE_UP_WHYS.iter().position(|w| *w == why).expect("a reason");
+    crate::counters::PROP_COLUMN_LINE_UPS_NOT_SERVED[at].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `p`'s column asked for lined up with `:A`'s members: whether it came, and the
+/// thread's counters.
+fn lined_up(g: &Graph) -> (bool, BTreeMap<String, u64>) {
+    let members = g.members_ids(Some("A")).expect("members");
+    let (col, t) = engram_observe::with_trace(|| g.prop_column_aligned("A", "p", &members));
+    (col.is_some(), t.counters().clone())
+}
+
+/// A COLUMN NOT LINED UP FOR A NOTE PENDING says so: a commit lands after each of
+/// a serve's folds, as often as it folds.
+#[test]
+fn a_column_not_lined_up_for_a_note_pending_says_so() {
+    const PENDING: &str = "graph.property column not served: a delta noted since its fold";
+    let g = graph();
+    assert!(lined_up(&g).0, "the premise: the column is held");
+    commit(&g, "MATCH (a:A) WHERE a.i = 1 SET a.p = 'first'");
+    let mut writes = 0;
+    FOLD_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |g: &Graph, at: FoldAt| {
+            if at == FoldAt::Landed {
+                // Another value each time: one it holds already is no write.
+                let q = format!("MATCH (a:A) WHERE a.i = 2 SET a.p = 'after fold {writes}'");
+                writes += 1;
+                std::thread::scope(|s| {
+                    s.spawn(|| commit(g, &q));
+                });
+            }
+        }));
+    });
+    let before = told("note_pending");
+    let (came, t) = lined_up(&g);
+    FOLD_HOOK.with(|h| *h.borrow_mut() = None);
+    assert_eq!((came, n(&t, PENDING)), (false, 1), "the premise: a note was pending after the last fold: {t:#?}");
+    assert!(told("note_pending") > before, "a note pending was not told as one");
+    assert!(lined_up(&g).0, "with no commit after a fold it is lined up");
+}
+
+/// A COLUMN NOT LINED UP FOR ITS COPIES LOST TO COMMITS says so: held by a
+/// statement, it is copied for each fold, and a commit lands during each copy.
+#[test]
+fn a_column_not_lined_up_for_copies_lost_to_commits_says_so() {
+    let g = graph();
+    let held = g.prop_column("A", "p", false).expect("p's column is held");
+    commit(&g, "MATCH (a:A) WHERE a.i = 1 SET a.p = 'first'");
+    let p = key(&g, "p");
+    let mut landed: Vec<PropColumn> = Vec::new();
+    let mut writes = 0;
+    FOLD_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |g: &Graph, at: FoldAt| match at {
+            FoldAt::Merging { .. } => {
+                // Another value each time: one it holds already is no write.
+                let q = format!("MATCH (a:A) WHERE a.i = 2 SET a.p = 'during copy {writes}'");
+                writes += 1;
+                std::thread::scope(|s| {
+                    s.spawn(|| commit(g, &q));
+                });
+            }
+            FoldAt::Landed => {
+                if let Some(e) = g.columns_lock().entries.get(&p) {
+                    landed.push(e.col.clone());
+                }
+            }
+            FoldAt::Read => {}
+        }));
+    });
+    let before = told("copies");
+    let (came, t) = lined_up(&g);
+    FOLD_HOOK.with(|h| *h.borrow_mut() = None);
+    drop(held);
+    assert_eq!((came, n(&t, WALKED)), (false, 1), "the premise: its copies were lost to commits: {t:#?}");
+    assert!(told("copies") > before, "copies lost to commits were not told as such");
+}

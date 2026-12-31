@@ -1,0 +1,21 @@
+# An instant converted to a named zone has the offset the zone has at the instant.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-instant-is-read-as-a-wall-clock"
+gate = "D3"
+what = "an instant converted to a named zone is looked up as a wall clock of the zone, and is an hour out for hours beside a change"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+                        zone_at_instant(z, instant, zones).map(|o| (instant, o))
+'''
+new = '''
+                        wall_in_zone(z, instant, None, zones).map(|(_, o)| (instant, o))
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "an_instant_is_read_in_a_zone_by_the_instant"
+fn = "a_datetime_converted_near_a_change_of_clocks"
+expect = "timezone: 'Europe/Paris'})"

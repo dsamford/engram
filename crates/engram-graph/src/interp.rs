@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use engram_cypher::ast::{BinOp, Expr};
 use engram_cypher::eval::{EvalError, GraphHooks, Scope, eval_where_with, eval_with, is_known_function};
 use engram_cypher::stmt::{
-    Clause, NodePattern, PathPattern, Pattern, ProjItem, Projection, Query, RelDir, RelPattern,
+    Clause, NodePattern, OnError, PathPattern, Pattern, ProjItem, Projection, Query, RelDir, RelPattern,
     RemoveItem, SetItem, Shortest, SingleQuery, SubqueryBody,
 };
 use engram_cypher::value::{Truth, Value};
@@ -19,7 +19,30 @@ use engram_observe::{counted, sometimes};
 
 use crate::procbind::{Binding, ProcRow, emit_procedure_rows, resolve_bindings};
 use crate::site::Said;
+use crate::memo_held::{MemoHeld, SharedHeld};
 use crate::{Dir, Graph, GraphError, RunBegan};
+use run_memos::{
+    BOUND_ROW, CARRIED_ENDS, COMPREHENSIONS_SEEN, DECORR_PROFILE, DECORR_REPEATS, HOP0_MEMO, MIDDLE_JOIN, NEAR_SETS,
+    PATH_TAILS, PINNED_WALKS, SPARSE_ENDS,
+};
+
+mod body_names;
+mod few_far_ends;
+mod from_around;
+mod groups_kept;
+mod index_page;
+pub(crate) use index_page::{entries_in_order, ranges_in_order};
+mod point_seek;
+mod rel_seek;
+pub(crate) use rel_seek::is_sought_for;
+mod listing;
+pub use listing::run_listing;
+mod match_paths;
+pub(crate) mod named;
+mod last_tree;
+mod run_memos;
+mod shortest_expr;
+pub(crate) use match_paths::begins_at;
 
 /// The NULL sentinel for an OPTIONAL-MATCH binding in a columnar id column
 /// (Phase 4b2). An id-column entry of `NULL_ID` is the LEFT-JOIN's null-fill:
@@ -101,6 +124,11 @@ pub enum RunError {
     /// A construct this interpreter does not implement yet — refused by
     /// name, never answered with empty rows.
     Unsupported(String),
+    /// A procedure called by a name none has. Nothing of the statement's other
+    /// clauses that ran before it stands.
+    NoProcedure(String),
+    /// A function called by a name none has, met before anything ran.
+    NoFunction(String),
     /// A semantic rule (clause ordering, type expectations) was violated.
     Semantic(String),
     /// The session may not do what the statement asks — an encrypted
@@ -141,8 +169,9 @@ pub enum RunError {
     },
     /// Refused at its start: statements of its kind — its principal's and
     /// its text's, in its realm — were stopped for memory three times in a
-    /// minute, and the server refuses them for the next minute, so a
-    /// driver's retry loop cannot drive a storm of stops ([`crate::stmt_memory`]).
+    /// minute, and the server refuses them for a while
+    /// ([`crate::stmt_memory::STORM_REFUSED_MS`]), so a driver's retry loop
+    /// cannot drive a storm of stops. A transient refusal: run again after it.
     StoppedTooOften,
     /// A planner hint refused by name, as Neo4j refuses it (ledger L-2124):
     /// one naming a label or type its variable carries neither in its
@@ -168,7 +197,8 @@ impl std::fmt::Display for RunError {
             ),
             RunError::Eval(e) => write!(f, "{e}"),
             RunError::Graph(e) => write!(f, "{e}"),
-            RunError::Unsupported(what) => write!(f, "not supported yet: {what}"),
+            RunError::Unsupported(what) | RunError::NoProcedure(what) => write!(f, "not supported yet: {what}"),
+            RunError::NoFunction(what) => write!(f, "{what}"),
             RunError::Semantic(what) => write!(f, "{what}"),
             RunError::Forbidden(what) => write!(f, "{what}"),
             RunError::Cancelled => write!(f, "the statement was cancelled, and nothing it computed is answered"),
@@ -193,8 +223,10 @@ impl std::fmt::Display for RunError {
             ),
             RunError::StoppedTooOften => write!(
                 f,
-                "the statement was stopped three times in a minute to relieve the server's memory, and the server \
-                 refuses it for a minute; nothing was run"
+                "the statement's kind was stopped three times in a minute to relieve the server's memory, and the \
+                 server refuses it for {} s; nothing was run; retry after {} ms",
+                crate::stmt_memory::STORM_REFUSED_MS / 1_000,
+                crate::stmt_memory::STORM_REFUSED_MS
             ),
             RunError::HintRefused(h) if !h.on_pattern => write!(
                 f,
@@ -303,18 +335,26 @@ pub(crate) fn free_vars_of(e: &Expr, out: &mut Vec<String>) {
 }
 
 fn free_vars(e: &Expr, locals: &mut Vec<String>, out: &mut Vec<String>) {
+    free_vars_but(e, &|_| false, locals, out);
+}
+
+/// [`free_vars`] of `e` outside what `but` holds for: such an expression is passed over whole.
+fn free_vars_but<F: Fn(&Expr) -> bool>(e: &Expr, but: &F, locals: &mut Vec<String>, out: &mut Vec<String>) {
+    if but(e) {
+        return;
+    }
     match e {
         Expr::Var(v) if !locals.contains(v) && !out.contains(v) => {
             out.push(v.clone());
         }
         Expr::Call { args, .. } | Expr::List(args) => {
             for a in args {
-                free_vars(a, locals, out);
+                free_vars_but(a, but, locals, out);
             }
         }
         Expr::Map(entries) => {
             for (_, v) in entries {
-                free_vars(v, locals, out);
+                free_vars_but(v, but, locals, out);
             }
         }
         Expr::Bin(_, a, b)
@@ -323,18 +363,18 @@ fn free_vars(e: &Expr, locals: &mut Vec<String>, out: &mut Vec<String>) {
         | Expr::Xor(a, b)
         | Expr::In(a, b)
         | Expr::Index(a, b) => {
-            free_vars(a, locals, out);
-            free_vars(b, locals, out);
+            free_vars_but(a, but, locals, out);
+            free_vars_but(b, but, locals, out);
         }
-        Expr::Not(a) | Expr::Neg(a) | Expr::Prop(a, _) => free_vars(a, locals, out),
-        Expr::IsNull { of, .. } => free_vars(of, locals, out),
+        Expr::Not(a) | Expr::Neg(a) | Expr::Prop(a, _) => free_vars_but(a, but, locals, out),
+        Expr::IsNull { of, .. } => free_vars_but(of, but, locals, out),
         Expr::Slice { of, from, to } => {
-            free_vars(of, locals, out);
+            free_vars_but(of, but, locals, out);
             if let Some(f) = from {
-                free_vars(f, locals, out);
+                free_vars_but(f, but, locals, out);
             }
             if let Some(t) = to {
-                free_vars(t, locals, out);
+                free_vars_but(t, but, locals, out);
             }
         }
         Expr::Case {
@@ -343,14 +383,14 @@ fn free_vars(e: &Expr, locals: &mut Vec<String>, out: &mut Vec<String>) {
             otherwise,
         } => {
             if let Some(x) = subject {
-                free_vars(x, locals, out);
+                free_vars_but(x, but, locals, out);
             }
             for (w, t) in arms {
-                free_vars(w, locals, out);
-                free_vars(t, locals, out);
+                free_vars_but(w, but, locals, out);
+                free_vars_but(t, but, locals, out);
             }
             if let Some(x) = otherwise {
-                free_vars(x, locals, out);
+                free_vars_but(x, but, locals, out);
             }
         }
         Expr::ListComp {
@@ -359,13 +399,13 @@ fn free_vars(e: &Expr, locals: &mut Vec<String>, out: &mut Vec<String>) {
             filter,
             map,
         } => {
-            free_vars(source, locals, out);
+            free_vars_but(source, but, locals, out);
             locals.push(var.clone());
             if let Some(f) = filter {
-                free_vars(f, locals, out);
+                free_vars_but(f, but, locals, out);
             }
             if let Some(m) = map {
-                free_vars(m, locals, out);
+                free_vars_but(m, but, locals, out);
             }
             locals.pop();
         }
@@ -376,11 +416,11 @@ fn free_vars(e: &Expr, locals: &mut Vec<String>, out: &mut Vec<String>) {
             source,
             step,
         } => {
-            free_vars(init, locals, out);
-            free_vars(source, locals, out);
+            free_vars_but(init, but, locals, out);
+            free_vars_but(source, but, locals, out);
             locals.push(acc.clone());
             locals.push(var.clone());
-            free_vars(step, locals, out);
+            free_vars_but(step, but, locals, out);
             locals.pop();
             locals.pop();
         }
@@ -390,17 +430,17 @@ fn free_vars(e: &Expr, locals: &mut Vec<String>, out: &mut Vec<String>) {
             filter,
             ..
         } => {
-            free_vars(source, locals, out);
+            free_vars_but(source, but, locals, out);
             locals.push(var.clone());
-            free_vars(filter, locals, out);
+            free_vars_but(filter, but, locals, out);
             locals.pop();
         }
-        Expr::HasLabels { of, .. } => free_vars(of, locals, out),
+        Expr::HasLabels { of, .. } => free_vars_but(of, but, locals, out),
         Expr::MapProjection { of, items } => {
-            free_vars(of, locals, out);
+            free_vars_but(of, but, locals, out);
             for it in items {
                 if let engram_cypher::ast::MapProjectionItem::Entry(_, e) = it {
-                    free_vars(e, locals, out);
+                    free_vars_but(e, but, locals, out);
                 }
             }
         }
@@ -428,7 +468,7 @@ pub(crate) fn subquery_mentions(e: &Expr, out: &mut Vec<String>) -> Option<()> {
         }
         Expr::PatternPredicate(path) => path_mentions(path, out)?,
         Expr::ExistsSub(body) | Expr::CountSub(body) => match body.as_ref() {
-            engram_cypher::stmt::SubqueryBody::Pattern { pattern, where_ } => {
+            engram_cypher::stmt::SubqueryBody::Pattern { pattern, where_, bare: _ } => {
                 for path in &pattern.paths {
                     path_mentions(path, out)?;
                 }
@@ -442,6 +482,11 @@ pub(crate) fn subquery_mentions(e: &Expr, out: &mut Vec<String>) -> Option<()> {
                 }
             }
         },
+        Expr::RowsSub(body) => {
+            for c in body.query.arms().iter().flat_map(|a| &a.clauses) {
+                out.extend(clause_mentions(c)?);
+            }
+        }
         Expr::Call { args, .. } | Expr::List(args) => {
             for a in args {
                 subquery_mentions(a, out)?;
@@ -576,8 +621,9 @@ fn check_fn_arg_kinds(
             // scalar builtin are known; a dotted name (`datetime.fromEpoch`) is
             // checked as its lower-cased whole.
             if !is_known_function(name) {
-                return Err(RunError::Semantic(format!(
-                    "unknown function `{name}()` (UnknownFunction)"
+                let instead = engram_cypher::instead_of_an_apoc_name(name).map(|i| format!(": use {i}")).unwrap_or_default();
+                return Err(RunError::NoFunction(format!(
+                    "unknown function `{name}()` (UnknownFunction){instead}"
                 )));
             }
             if let Some(Expr::Var(v)) = args.first() {
@@ -674,7 +720,7 @@ fn check_fn_arg_kinds(
 /// `None` and keeps the full-subquery treatment.
 pub(crate) fn pattern_body(body: &SubqueryBody) -> Option<(&Pattern, Option<&Expr>)> {
     match body {
-        SubqueryBody::Pattern { pattern, where_ } => Some((pattern, where_.as_ref())),
+        SubqueryBody::Pattern { pattern, where_, bare: _ } => Some((pattern, where_.as_ref())),
         SubqueryBody::Query(q) => match q.clauses.as_slice() {
             [
                 Clause::Match {
@@ -694,9 +740,8 @@ pub(crate) fn pattern_body(body: &SubqueryBody) -> Option<(&Pattern, Option<&Exp
 /// subqueries live); a subquery nested inside a scalar is rare and left to run.
 fn exists_subquery_updates(e: &Expr) -> bool {
     use engram_cypher::stmt::SubqueryBody;
-    let body_updates = |b: &SubqueryBody| match b {
-        SubqueryBody::Pattern { .. } => false,
-        SubqueryBody::Query(sq) => sq.clauses.iter().any(|c| {
+    let updates = |sq: &SingleQuery| {
+        sq.clauses.iter().any(|c| {
             matches!(
                 c,
                 Clause::Set { .. }
@@ -705,11 +750,16 @@ fn exists_subquery_updates(e: &Expr) -> bool {
                     | Clause::Merge { .. }
                     | Clause::Remove { .. }
                     | Clause::Foreach { .. }
-            )
-        }),
+            ) || matches!(c, Clause::Named(n) if n.clause.may_write())
+        })
+    };
+    let body_updates = |b: &SubqueryBody| match b {
+        SubqueryBody::Pattern { .. } => false,
+        SubqueryBody::Query(sq) => updates(sq),
     };
     match e {
         Expr::ExistsSub(b) | Expr::CountSub(b) => body_updates(b),
+        Expr::RowsSub(b) => b.query.arms().iter().any(updates),
         Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
             exists_subquery_updates(a) || exists_subquery_updates(b)
         }
@@ -726,6 +776,12 @@ fn collect_pattern_preds<'a>(e: &'a Expr, out: &mut Vec<&'a PathPattern>) {
     use engram_cypher::ast::MapProjectionItem;
     match e {
         Expr::PatternPredicate(p) => out.push(p),
+        // One written with a condition of its own, `(a)-->(b:B|C)`.
+        Expr::ExistsSub(body) => {
+            if let engram_cypher::stmt::SubqueryBody::Pattern { pattern, bare: true, .. } = body.as_ref() {
+                out.extend(&pattern.paths);
+            }
+        }
         Expr::Call { args, .. } | Expr::List(args) => {
             args.iter().for_each(|a| collect_pattern_preds(a, out));
         }
@@ -1938,8 +1994,12 @@ pub fn run_stmt_counted(
 fn run_stmt_uncounted(
     graph: &Graph,
     stmt: &engram_cypher::stmt::Stmt,
-    params: BTreeMap<String, Value>,
+    mut params: BTreeMap<String, Value>,
 ) -> Result<QueryResult, RunError> {
+    // A name that begins with a NUL or a U+0001 is the engine's own, and a parameter is
+    // looked up by it: no statement can name one, so one sent is dropped
+    // (ledger L-2764).
+    params.retain(|name, _| !name.starts_with(['\0', '\u{1}']));
     // ONE CLOCK A STATEMENT (ledger L-2669): the graph's clock read once, as
     // the statement starts, and installed for its run, so that every row of
     // it, on its thread and on every worker, reads one time, as Neo4j's
@@ -1978,6 +2038,8 @@ fn run_stmt_uncounted(
         _ => (false, false),
     };
     let meter = crate::stmt_memory::enter(graph, stoppable, refusable)?;
+    // What embedding providers answer it, let go of before its meter ends.
+    let answered = crate::embed_answers::run();
     // A statement stopped before it began runs nothing (remediation plan
     // H11): its client reset it, or its transaction ran out, while it waited.
     crate::cancel::check()?;
@@ -2014,7 +2076,9 @@ fn run_stmt_uncounted(
     let kind = match stmt {
         engram_cypher::stmt::Stmt::Query(q) if q.may_write() => Some(crate::TxnKind::Write),
         engram_cypher::stmt::Stmt::Schema(
-            engram_cypher::stmt::SchemaCmd::Show { .. } | engram_cypher::stmt::SchemaCmd::CreateUnsupportedIndex { .. },
+            engram_cypher::stmt::SchemaCmd::Show { .. }
+            | engram_cypher::stmt::SchemaCmd::Transactions(_)
+            | engram_cypher::stmt::SchemaCmd::CreateUnsupportedIndex { .. },
         ) => None,
         engram_cypher::stmt::Stmt::Schema(_) => Some(crate::TxnKind::Schema),
         _ => None,
@@ -2067,6 +2131,7 @@ fn run_stmt_uncounted(
                 .into(),
         )),
     });
+    drop(answered);
     // STOPPED IS STOPPED, whatever came back. A loop that saw the flag
     // returned what it had — partial rows, or an error raised on the way out
     // of a stage that swallowed the checkpoint's — and none of it is the
@@ -2141,6 +2206,8 @@ fn show_tail(
         return Err(RunError::Semantic(format!("expected {why}")));
     }
     crate::access::hold_params(params)?;
+    // What its rows have the thread keep goes as it ends.
+    let _statement = StatementScope::enter();
     let yielded: Vec<(String, String)> = match &t.yields {
         Some(items) => {
             let mut out = Vec::with_capacity(items.len());
@@ -2264,12 +2331,76 @@ fn check_create_path_bindings(
     Ok(())
 }
 
+/// A COLUMN A CALL BRINGS IS A NEW NAME, a procedure's `YIELD` and a body's
+/// `RETURN` alike, in `q` and in every CALL body in it. Over a name the row
+/// holds it is refused as `already declared`: it took the name's place, and
+/// every clause after it read the column where the statement had written of
+/// what was there. `held`: the names bound before `q`.
+///
+/// A `RETURN *` returns what its body imported beside what is new, and brings
+/// only the new.
+///
+/// So is the name an `UNWIND` gives its rows. Not a FOREACH's, which has a
+/// scope of its own: the name is its updates' alone, and what it hides is
+/// there again after them.
+fn call_names_are_new(q: &SingleQuery, mut held: BTreeSet<String>) -> Result<(), RunError> {
+    let new = |name: &str, held: &BTreeSet<String>| {
+        if held.contains(name) {
+            return Err(RunError::Semantic(format!("Variable `{name}` already declared (VariableAlreadyBound)")));
+        }
+        Ok(())
+    };
+    for clause in &q.clauses {
+        match clause {
+            Clause::Unwind { alias, .. } => new(alias, &held)?,
+            Clause::CallProcedure { yields, .. } => {
+                for (column, alias) in yields {
+                    new(alias.as_ref().unwrap_or(column), &held)?;
+                }
+            }
+            Clause::CallSubquery { query, imports, .. } => {
+                let arms = match query.as_ref() {
+                    Query::Single(q) => std::slice::from_ref(q),
+                    Query::Union { arms, .. } => arms.as_slice(),
+                };
+                for arm in arms {
+                    if let Some(Clause::Return { proj }) = arm.clauses.last() {
+                        for name in proj.items.iter().filter_map(projected_name) {
+                            new(name, &held)?;
+                        }
+                    }
+                    // What the body holds as it begins: its list's names, every
+                    // one for `*`, and for the form without a list what its
+                    // leading WITH takes, which binds them itself.
+                    let within = if imports.iter().any(|i| i == "*") {
+                        held.clone()
+                    } else {
+                        imports.iter().cloned().collect()
+                    };
+                    call_names_are_new(arm, within)?;
+                }
+            }
+            _ => {}
+        }
+        bind_clause(clause, &mut held);
+    }
+    Ok(())
+}
+
 /// Static semantic checks over one query arm, run before execution so they hold
 /// regardless of the data (a compile-time error must fire even when the read
 /// that would trip the runtime check returns no rows). Scope-tracking is
 /// data-independent: each clause adds the variables it introduces, a `WITH`
 /// resets scope to its projection.
 fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
+    // One whose names come from its rows is judged by its clause as written,
+    // after what gives the names, each an expression of the same scope.
+    if q.clauses.iter().any(|c| matches!(c, Clause::Named(_))) {
+        return validate_single(&named::as_written(q));
+    }
+    // The names a CALL and an UNWIND bring are new ones.
+    call_names_are_new(q, BTreeSet::new())?;
+    body_names::are_new(q, &BTreeSet::new())?;
     // The node + relationship variables of a path (NOT its path variable) —
     // these may legally repeat (that is how patterns join), so they are never
     // themselves the already-bound error, but a colliding PATH variable is.
@@ -2314,15 +2445,16 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
         }
         out
     }
+    match_paths::check(q)?;
     let mut scope: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut types: BTreeMap<String, char> = BTreeMap::new();
     // Register each pattern var's kind, raising VariableTypeConflict on a kind
     // change. A path kind is never re-registered here — its freshness (and hence
     // any collision) is the VariableAlreadyBound check's job.
     let register = |types: &mut BTreeMap<String, char>,
-                    path: &engram_cypher::stmt::PathPattern|
+                    kinds: Vec<(String, char)>|
      -> Result<(), RunError> {
-        for (v, k) in pattern_var_kinds(path) {
+        for (v, k) in kinds {
             if k == 'p' {
                 types.insert(v, 'p');
             } else if let Some(&old) = types.get(&v) {
@@ -2370,17 +2502,24 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
                             )));
                         }
                     }
-                    register(&mut types, p)?;
+                    register(&mut types, pattern_var_kinds(p))?;
                     for v in path_vars(p) {
                         local.insert(v);
                     }
                 }
                 scope = local;
             }
+            Clause::MatchPaths(m) => {
+                for (w, _) in m.wheres() {
+                    no_agg_in_where(Some(w))?;
+                }
+                register(&mut types, match_paths::kinds(m))?;
+                scope.extend(m.binds().cloned());
+            }
             Clause::Search(s) => {
                 no_agg_in_where(s.post.as_ref())?;
                 scope.extend(s.binds().cloned());
-                types.insert(s.var.clone(), 'n');
+                types.insert(s.var.clone(), if s.on_relationships { 'r' } else { 'n' });
                 if let Some(score) = &s.score {
                     types.insert(score.clone(), 'v');
                 }
@@ -2391,14 +2530,14 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
             Clause::Create { pattern } => {
                 for p in &pattern.paths {
                     check_create_path_bindings(p, &scope)?;
-                    register(&mut types, p)?;
+                    register(&mut types, pattern_var_kinds(p))?;
                     for v in path_vars(p) {
                         scope.insert(v);
                     }
                 }
             }
             Clause::Merge { path, .. } => {
-                register(&mut types, path)?;
+                register(&mut types, pattern_var_kinds(path))?;
                 for v in path_vars(path) {
                     scope.insert(v);
                 }
@@ -2436,6 +2575,7 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
                             | Expr::HasLabels { .. }
                             | Expr::IsNull { .. }
                     ) || it.expr.as_fold().is_some()
+                        || it.expr.as_concat().is_some()
                     {
                         // (A long arithmetic chain is arithmetic, though the
                         // parser writes it as a call: `Expr::as_fold`.)
@@ -2474,6 +2614,14 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
             } => {
                 where_kind_ok(w, &types)?;
                 check_fn_arg_kinds(w, &types)?;
+            }
+            Clause::MatchPaths(m) => {
+                for (w, group) in m.wheres() {
+                    where_kind_ok(w, &match_paths::kinds_inside(&types, group))?;
+                }
+                for (e, group) in m.exprs() {
+                    check_fn_arg_kinds(e, &match_paths::kinds_inside(&types, group))?;
+                }
             }
             Clause::Search(s) => {
                 for e in s.input_exprs() {
@@ -2600,6 +2748,11 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
             Clause::Match {
                 where_: Some(w), ..
             } => comp_ok(w)?,
+            Clause::MatchPaths(m) => {
+                for (e, _) in m.exprs() {
+                    comp_ok(e)?;
+                }
+            }
             Clause::Search(s) => {
                 for e in s.input_exprs().chain(s.post.iter()) {
                     comp_ok(e)?;
@@ -2646,6 +2799,7 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
                             | Expr::HasLabels { .. }
                             | Expr::IsNull { .. }
                     ) || e.as_fold().is_some()
+                        || e.as_concat().is_some()
                     {
                         // (A long arithmetic chain is arithmetic, though the
                         // parser writes it as a call: `Expr::as_fold`.)
@@ -2718,10 +2872,12 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
                 }
             }
             Clause::Search(s) => all_bound.extend(s.binds().cloned()),
+            Clause::MatchPaths(m) => all_bound.extend(m.binds().cloned()),
             Clause::Foreach { var, .. } => {
                 all_bound.insert(var.clone());
             }
-            Clause::CallSubquery { query, .. } => {
+            Clause::CallSubquery { query, batches, .. } => {
+                all_bound.extend(batches.as_ref().and_then(|b| b.status.clone()));
                 let arm = match query.as_ref() {
                     Query::Single(s) => Some(s),
                     Query::Union { arms, .. } => arms.first(),
@@ -2796,6 +2952,12 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
                     // declines by name before any read), keeping that path — and
                     // its coverage — live.
                 }
+                // Its conditions as well: no road refuses them as it runs.
+                Clause::MatchPaths(m) => {
+                    for (e, _) in m.exprs() {
+                        check(e)?;
+                    }
+                }
                 Clause::Create { pattern } => {
                     for p in &pattern.paths {
                         path_props(p)?;
@@ -2862,7 +3024,8 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
                     ));
                 }
                 for v in node_rel_vars(p) {
-                    if !all_bound.contains(&v) {
+                    // A name the parser gave an unnamed part is no variable.
+                    if !v.starts_with('\u{0}') && !all_bound.contains(&v) {
                         return Err(RunError::Semantic(format!(
                             "Variable `{v}` not defined (UndefinedVariable)"
                         )));
@@ -2876,6 +3039,11 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
                 Clause::Match {
                     where_: Some(w), ..
                 } => check_preds(w)?,
+                Clause::MatchPaths(m) => {
+                    for (e, _) in m.exprs() {
+                        check_preds(e)?;
+                    }
+                }
                 Clause::With { proj, where_ } => {
                     for it in &proj.items {
                         check_preds(&it.expr)?;
@@ -2925,20 +3093,18 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
     // An `EXISTS { … }` / `COUNT { … }` subquery is read-only; a write clause
     // inside it (`WHERE exists { MATCH … SET … }`) is a composition error.
     for clause in &q.clauses {
-        let w = match clause {
+        let updates = match clause {
             Clause::Match {
                 where_: Some(w), ..
             }
             | Clause::With {
                 where_: Some(w), ..
-            } => w,
-            Clause::Search(s) => match &s.post {
-                Some(w) => w,
-                None => continue,
-            },
-            _ => continue,
+            } => exists_subquery_updates(w),
+            Clause::Search(s) => s.post.as_ref().is_some_and(exists_subquery_updates),
+            Clause::MatchPaths(m) => m.exprs().into_iter().any(|(e, _)| exists_subquery_updates(e)),
+            _ => false,
         };
-        if exists_subquery_updates(w) {
+        if updates {
             return Err(RunError::Semantic(
                 "a read-only subquery may not contain an update clause (InvalidClauseComposition)"
                     .into(),
@@ -2951,11 +3117,15 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
     // aggregate with SIMPLE grouping keys — a compound non-aggregate operand
     // (`me.age + you.age + count(*)`) is ambiguous; and a non-deterministic
     // function inside an aggregate (`count(rand())`) is NonConstantExpression.
+    // In a CALL's body and a subquery expression's too, but for the names it has
+    // from around, each one value for all its rows.
+    body_names::each_body(q, BTreeSet::new(), &mut columns_group_by_what_they_read)?;
     for clause in &q.clauses {
         if let Clause::Return { proj } | Clause::With { proj, .. } = clause {
             for it in &proj.items {
                 if contains_aggregate(&it.expr) {
                     check_agg_ambiguity(&it.expr)?;
+                    check_grouped_by_what_it_reads(proj, &it.expr, &from_around::OneValue::new())?;
                     if agg_over_nondeterministic(&it.expr) {
                         return Err(RunError::Semantic(
                             "a non-deterministic function may not be aggregated (NonConstantExpression)"
@@ -3080,6 +3250,8 @@ fn validate_single(q: &SingleQuery) -> Result<(), RunError> {
                         in_scope.insert(a.clone().unwrap_or_else(|| n.clone()));
                     }
                 }
+                Clause::MatchPaths(m) => in_scope.extend(m.binds().cloned()),
+                Clause::CallSubquery { batches: Some(b), .. } => in_scope.extend(b.status.clone()),
                 // Neo4j: the binding variable is the one its own MATCH
                 // introduces, and the score is a new name too.
                 Clause::Search(s) => {
@@ -3395,6 +3567,7 @@ fn carry_as_its_properties(q: &SingleQuery) -> Option<SingleQuery> {
     for e in [&new_ret.skip, &new_ret.limit].into_iter().flatten() {
         let mut fv = Vec::new();
         free_vars_of(e, &mut fv);
+        // `has_subquery`: a question of names, which a body hides.
         if fv.iter().any(|f| f == v) || e.has_subquery() {
             return None;
         }
@@ -3493,6 +3666,7 @@ fn carried_prop_name(v: &str, p: &str) -> String {
 fn carry_props_substituted(e: &Expr, v: &str, props: &mut Vec<String>) -> Option<Expr> {
     let mut fv = Vec::new();
     free_vars_of(e, &mut fv);
+    // `has_subquery`: a question of names, which a body hides.
     if !fv.iter().any(|f| f == v) && !e.has_subquery() {
         return Some(e.clone());
     }
@@ -3554,6 +3728,11 @@ fn filter_before_distinct(q: &SingleQuery, seed: &[Row]) -> Option<SingleQuery> 
         let mut read = Vec::new();
         free_vars_of(p, &mut read);
         if read.iter().any(|v| !names.contains(v)) {
+            return None;
+        }
+        // Asked before the DISTINCT, it is asked of every row the DISTINCT
+        // would have left out: no text is sent for one of those.
+        if p.asks_a_provider() {
             return None;
         }
         let printed = format!("{p:?}");
@@ -3631,6 +3810,9 @@ fn filter_before_distinct(q: &SingleQuery, seed: &[Row]) -> Option<SingleQuery> 
 struct DeletedSets {
     nodes: std::collections::BTreeSet<u64>,
     rels: std::collections::BTreeSet<u64>,
+    /// Of them, a relationship or not and its id, those the running attempt of a batch
+    /// deleted first: its rollback leaves them undeleted ([`undo_the_attempts_deletes`]).
+    attempt: Option<Vec<(bool, u64)>>,
 }
 
 thread_local! {
@@ -3678,6 +3860,13 @@ thread_local! {
     /// statement's meter. Cleared and let go of as `EXISTS_REMAINDER_MEMO` is.
     static EXISTS_PREFILTER_MEMO: std::cell::RefCell<BTreeMap<crate::site::SitePlace, PrefilterMemo>> =
         const { std::cell::RefCell::new(BTreeMap::new()) };
+
+    /// Per statement, the starts of its bodies whose map had to be worked out
+    /// ([`with_its_values`]), by the path each begins: one a path the
+    /// statement writes, its values charged to the statement's meter. Let go
+    /// of as `EXISTS_PREFILTER_MEMO` is.
+    static STARTS_WORKED_OUT: std::cell::RefCell<BTreeMap<crate::site::SitePlace, KeptStart>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
 /// Let go of the per-statement memos this thread holds — an EXISTS body's
@@ -3688,7 +3877,13 @@ thread_local! {
 /// outlived its statement, one entry for each first-hop end it met, charged
 /// to no meter once the statement had given its charge back: on an idle
 /// session's thread, or a worker's, for as long as nothing else ran there.
+///
+/// Every memo of a run goes here: those declared in `run_memos.rs`, those
+/// below, and what the evaluator keeps of a list for `IN`.
 pub(crate) fn let_go_of_statement_memos() {
+    run_memos::let_go();
+    engram_cypher::let_go_of_list_memos();
+    engram_cypher::regex::let_go_of_outdated_patterns();
     EXISTS_REMAINDER_MEMO.with(|m| {
         let mut m = m.borrow_mut();
         if !m.is_empty() {
@@ -3697,8 +3892,15 @@ pub(crate) fn let_go_of_statement_memos() {
     });
     // Its entries' charges are given back as they drop.
     let held = EXISTS_PREFILTER_MEMO.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    drop(STARTS_WORKED_OUT.with(|m| std::mem::take(&mut *m.borrow_mut())));
     drop(held);
     let held = EXISTS_END_SET_MEMO.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    drop(held);
+    // What its comprehensions remember, and the groups they were answered from,
+    // whose charge goes back with them.
+    let held = COMP_MEMO.try_with(|m| std::mem::take(&mut *m.borrow_mut()));
+    drop(held);
+    let held = DECORR_GROUPS.try_with(|g| std::mem::take(&mut *g.borrow_mut()));
     drop(held);
     // And the sites they were kept under, with the joined patterns kept for
     // them (ledger L-2428).
@@ -3706,12 +3908,103 @@ pub(crate) fn let_go_of_statement_memos() {
     crate::site::let_go_of_sites();
 }
 
+/// Keep the nodes `db.schema.visualization()` made up, by id, for the
+/// statement's rows that ask an end of one of its relationships: without them
+/// each would read every declared index and constraint again. `held` is what
+/// they are charged, given back as they go with the statement's other memos.
+pub(crate) fn keep_the_picture(nodes: BTreeMap<u64, Value>, held: crate::stmt_memory::Charge) {
+    drop(run_memos::PICTURE_NODES.with(|m| m.replace(Some((nodes, held)))));
+}
+
+/// The node of id `id` in the last picture kept, if one is.
+pub(crate) fn node_of_the_picture(id: u64) -> Option<Value> {
+    run_memos::PICTURE_NODES.with(|m| m.borrow().as_ref().and_then(|(nodes, _)| nodes.get(&id).cloned()))
+}
+
+/// Let go of what this thread keeps for the run's speed alone, the run going
+/// on without it ([`crate::memo_held::give_up_where`]): what its statement is
+/// charged for, and not what was learned beside it, so that no row tries again
+/// what an earlier one found too large. A far half is built again once as many
+/// walks have paid for it. Whether all of it went: one in use further up this
+/// thread's stack stays.
+pub(crate) fn let_go_of_run_memos() -> bool {
+    crate::embed_answers::let_go_for_room();
+    // Each out of its place first, and dropped as this returns.
+    let walks = PINNED_WALKS.with(|m| m.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)));
+    let survivors = HOP0_MEMO.with(|m| m.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)));
+    let trees = run_memos::LAST_TREES.with(|m| m.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)));
+    let near = NEAR_SETS.with(|m| {
+        m.try_borrow_mut().map(|mut m| {
+            // One being read stays where it is, on the meter.
+            let alone = |n: &NearSet| n.near.as_ref().is_some_and(|ids| std::rc::Rc::strong_count(ids) == 1);
+            let (kept, stay): (Vec<NearSet>, Vec<NearSet>) = std::mem::take(&mut *m).into_iter().partition(alone);
+            *m = stay;
+            kept
+        })
+    });
+    let halves = MIDDLE_JOIN.with(|m| {
+        m.try_borrow_mut().map(|mut m| {
+            m.1.values_mut()
+                .filter(|slot| matches!(slot, MiddleSlot::Built { .. }))
+                .map(|slot| std::mem::replace(slot, MiddleSlot::Seen(0, 0)))
+                .collect::<Vec<MiddleSlot>>()
+        })
+    });
+    // What a row still reads is on the server's total until the row is done.
+    survivors.iter().flatten().for_each(|(_, _, held)| held.give_up());
+    for slot in halves.iter().flatten() {
+        if let MiddleSlot::Built { held, .. } = slot {
+            held.give_up();
+        }
+    }
+    walks.is_ok() && survivors.is_ok() && trees.is_ok() && near.is_ok() && halves.is_ok()
+}
+
+/// A memo of a run on this thread that holds `held`.
+#[cfg(test)]
+pub(crate) fn keep_a_run_memo_for_test(held: MemoHeld) {
+    let key = (crate::site::SiteKey::unasked(1), 1, Vec::new());
+    HOP0_MEMO.with(|m| m.borrow_mut().push((key, std::sync::Arc::new(Vec::new()), SharedHeld::new(held))));
+}
+
 /// Record DELETEd node and relationship ids for the running statement.
 fn note_deleted(node_ids: impl IntoIterator<Item = u64>, rel_ids: impl IntoIterator<Item = u64>) {
     DELETED_ENTITIES.with(|d| {
         let mut d = d.borrow_mut();
-        d.nodes.extend(node_ids);
-        d.rels.extend(rel_ids);
+        let of_nodes = node_ids.into_iter().map(|id| (false, id));
+        for (is_rel, id) in of_nodes.chain(rel_ids.into_iter().map(|id| (true, id))) {
+            let first = if is_rel { d.rels.insert(id) } else { d.nodes.insert(id) };
+            if let Some(attempt) = d.attempt.as_mut().filter(|_| first) {
+                attempt.push((is_rel, id));
+            }
+        }
+    });
+}
+
+/// An attempt of a batch of `CALL { .. } IN TRANSACTIONS` begins: what it deletes is noted
+/// apart, until it is undone or the batch has committed ([`keep_the_attempts_deletes`]).
+fn note_an_attempts_deletes() {
+    DELETED_ENTITIES.with(|d| d.borrow_mut().attempt = Some(Vec::new()));
+}
+
+/// The attempt's transaction committed: what it deleted is deleted.
+fn keep_the_attempts_deletes() {
+    DELETED_ENTITIES.with(|d| d.borrow_mut().attempt = None);
+}
+
+/// The attempt was rolled back: what it deleted stands, and is read by the attempt after it.
+/// Kept as deleted, `CALL (n) { WITH n WHERE n.x > 0 DELETE n }` run again after a conflict
+/// was refused as a read of a deleted entity.
+fn undo_the_attempts_deletes() {
+    DELETED_ENTITIES.with(|d| {
+        let mut d = d.borrow_mut();
+        for (is_rel, id) in d.attempt.take().unwrap_or_default() {
+            if is_rel {
+                d.rels.remove(&id);
+            } else {
+                d.nodes.remove(&id);
+            }
+        }
     });
 }
 
@@ -3794,57 +4087,714 @@ fn note_query_restrictions(graph: &Graph, query: &Query, params: &BTreeMap<Strin
             continue;
         }
         // The names bound before each clause: an arm begins with none.
-        let mut bound: BTreeSet<String> = BTreeSet::new();
-        for (ci, clause) in q.clauses.iter().enumerate() {
-            // An OPTIONAL MATCH too (ledger L-2451): a node made meanwhile
-            // that it would have matched turns its null row into a row. Here,
-            // before the statement runs, whatever road answers it: a count
-            // or a stream that walks no row registers nothing as it runs.
-            if let Clause::Match {
-                optional: _,
-                pattern,
-                where_: None,
-            } = clause
-            {
-                // And before each path: an earlier comma path's as well.
-                let mut before = bound.clone();
-                for path in &pattern.paths {
-                    // The START only. A hop's node is reached by traversing
-                    // an edge, so a phantom there needs a new EDGE and not
-                    // merely a matching node; registering it would abort on a
-                    // matching node that nothing connects to us.
-                    // Counted where a restriction would have been
-                    // recorded: a statement outside a transaction records
-                    // none, and validates nothing.
-                    match start_is_no_scan(path, &before) {
-                        // With what the statement reads of the node it binds
-                        // (ledger L-2522): the clauses after this one, as the
-                        // clause itself has no WHERE; the whole record for a
-                        // path variable, or outside a transaction, which
-                        // records nothing.
-                        None => {
-                            let demand = if path.var.is_some() || !graph.in_txn() {
-                                engram_store::ReadDemand::WHOLE
-                            } else {
-                                let after = demands_after(&q.clauses[ci + 1..]);
-                                start_read_demand(graph, Some(&after), path.start.var.as_deref(), &path.start.props)
-                            };
-                            let _demand = crate::restriction_demand_scope(demand);
-                            graph.note_restriction(&path.start, params);
+        note_arm_restrictions(graph, q, BTreeSet::new(), params, Starts::All);
+    }
+}
+
+/// Which of a query's starts are registered before it runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Starts {
+    /// A statement's: a start with a map, and one of a label alone, whose
+    /// restriction every new node of the label meets.
+    All,
+    /// A body's: those sought by a map that asks the same of every row.
+    ///
+    /// NOT ONE OF A LABEL ALONE, `CALL { MATCH (n:P) RETURN n.k AS k }`: it
+    /// would hold the whole label, and refuse the commit for every node of it
+    /// made meanwhile. So a transaction may write on what such a body read
+    /// while another adds to it, which the book says where it tells what is
+    /// held. A `CALL` that does nothing but count the label is held all the
+    /// same, by the count itself ([`Graph::note_label_count_read`]).
+    OfAMap,
+}
+
+/// Whether `e` is written out: a literal or a parameter, which says its value
+/// without being evaluated.
+fn is_written_out(e: &Expr) -> bool {
+    matches!(e, Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Param(_))
+}
+
+/// Whether `n` is sought by a map that asks the same of every row: each of its
+/// values reads no name, draws nothing and asks nothing of the graph, as `7`,
+/// `$k`, `$k + 1` and `toLower($name)`. One that reads its row registers for
+/// each, where its start is walked ([`note_row_restriction`]).
+fn is_sought_by_a_constant_map(n: &NodePattern) -> bool {
+    let same_for_all = |e: &Expr| {
+        is_written_out(e) || {
+            let mut free = Vec::new();
+            free_vars_of(e, &mut free);
+            // `has_subquery`: what names nothing and draws nothing is one value for
+            // the statement and no row's text. An embedding in it is asked once, here,
+            // though no row may come to it.
+            free.is_empty() && !e.has_subquery() && !e.draws()
+        }
+    };
+    match &n.props {
+        Some(Expr::Map(entries)) => entries.iter().all(|(_, e)| same_for_all(e)),
+        Some(Expr::Param(_)) => true,
+        _ => false,
+    }
+}
+
+/// A start whose map is parameters of the engine's own, and what they hold.
+type WorkedOut = (NodePattern, BTreeMap<String, Value>);
+
+/// A body's start as it was worked out, and what its values hold on the
+/// statement's meter for as long as it is kept.
+struct KeptStart {
+    start: Option<std::rc::Rc<WorkedOut>>,
+    _held: crate::stmt_memory::Charge,
+}
+
+/// [`with_its_values`] of the start of `path`, in a body that runs for many
+/// rows: worked out for the first of them, however dear it is.
+///
+/// Where the statement's share would not bear its values beside what it holds,
+/// none is kept and none registered: the body works the same values out for
+/// itself next, and is refused there.
+fn once_with_its_values(graph: &Graph, path: &PathPattern, params: &BTreeMap<String, Value>) -> Option<std::rc::Rc<WorkedOut>> {
+    if matches!(&path.start.props, Some(Expr::Map(entries)) if entries.iter().all(|(_, e)| is_written_out(e))) {
+        return None;
+    }
+    let place = crate::site::place_of(graph, crate::site::Said::Path(path), params);
+    if let Some(known) = place.and_then(|p| STARTS_WORKED_OUT.with(|m| m.borrow().get(&p).map(|k| k.start.clone()))) {
+        return known;
+    }
+    let mut out = with_its_values(graph, &path.start, params).map(std::rc::Rc::new);
+    let mut held = crate::stmt_memory::Charge::new();
+    if held.counting() {
+        let bytes = out.iter().flat_map(|w| w.1.values()).map(crate::stmt_memory::value_bytes).fold(0u64, u64::saturating_add);
+        if held.would_pass_its_share(bytes) || held.set(bytes).is_err() {
+            counted!("interp.a start's values were too large to keep for its restriction");
+            out = None;
+            held = crate::stmt_memory::Charge::none();
+        }
+    }
+    if let Some(p) = place {
+        STARTS_WORKED_OUT.with(|m| m.borrow_mut().insert(p, KeptStart { start: out.clone(), _held: held }));
+    }
+    out
+}
+
+/// `n`, sought by a constant map of which a value has to be worked out, with
+/// each value worked out: under a parameter of the engine's own, and those
+/// parameters. `None` where every value is written out, and where one fails,
+/// which is the statement's to say as it runs.
+///
+/// `MATCH (n:P {k: $k + 1})` registered nothing where its label's columns
+/// answered it: what registers a map reads literals and parameters alone.
+fn with_its_values(graph: &Graph, n: &NodePattern, params: &BTreeMap<String, Value>) -> Option<WorkedOut> {
+    let Some(Expr::Map(entries)) = &n.props else {
+        return None;
+    };
+    if entries.iter().all(|(_, e)| is_written_out(e)) || !is_sought_by_a_constant_map(n) {
+        return None;
+    }
+    counted!("interp.a start's values were worked out for its restriction");
+    let mut own = BTreeMap::new();
+    let mut named = Vec::with_capacity(entries.len());
+    for (i, (key, e)) in entries.iter().enumerate() {
+        // No statement writes a name that begins so.
+        let name = format!("\u{0}start{i}");
+        own.insert(name.clone(), constant_of(graph, e, params)?);
+        named.push((key.clone(), Expr::Param(name)));
+    }
+    Some((NodePattern { var: n.var.clone(), labels: n.labels.clone(), props: Some(Expr::Map(named)) }, own))
+}
+
+/// Starts sought by a constant map inside a body, a `CALL { .. }`, a
+/// `COUNT { .. }`, an `EXISTS { .. }` or a `COLLECT { .. }`, that a
+/// transaction which can write registered for its commit: each once a
+/// transaction, whatever number of rows ran the body.
+pub static PRECISION_BODY_STARTS_REGISTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// WHAT A BODY LOOKS FOR IS REGISTERED BEFORE IT RUNS, as a statement's own
+/// MATCH is ([`note_query_restrictions`]): a lone MATCH may be answered from
+/// its label's columns, a road that walks no node and registers nothing. A
+/// transaction then wrote on what a body did not find while another made it,
+/// and both committed.
+///
+/// `bound` is asked only of a body that has such a start, and is the names of
+/// the row it runs for.
+///
+/// WHAT BOUNDS IT: a start asks the same of every row, so a transaction holds
+/// it once, and each row after the first compares it with what is held and
+/// builds nothing. A statement has as many as it writes; the transaction's own
+/// bound on restrictions holds for them as for any.
+fn note_body_restrictions(
+    graph: &Graph,
+    q: &SingleQuery,
+    bound: impl FnOnce() -> BTreeSet<String>,
+    params: &BTreeMap<String, Value>,
+) {
+    let has_one = |c: &Clause| match c {
+        Clause::Match { pattern, where_: None, .. } => pattern.paths.iter().any(|p| is_sought_by_a_constant_map(&p.start)),
+        Clause::MatchPaths(m) => match_paths::conditions(m).is_none(),
+        _ => false,
+    };
+    if !graph.records_hop_reads() || !q.clauses.iter().any(has_one) || crate::federation::elsewhere(graph, q).is_some() {
+        return;
+    }
+    note_arm_restrictions(graph, q, bound(), params, Starts::OfAMap);
+}
+
+/// What a MATCH that takes a name from its row looks for ([`named::run`]): registered as the written clause is before its
+/// statement runs, once its names are in it. Nothing did, since the statement as it was given has no such MATCH; a road
+/// that reads a label's columns then found nothing, and a node made meanwhile refused no commit.
+///
+/// `bound`: the names of the row. Asked once for each new set of names, and what is held already is held once.
+fn note_a_named_look(graph: &Graph, q: &SingleQuery, bound: &[String], params: &BTreeMap<String, Value>) {
+    if !graph.records_hop_reads() {
+        return;
+    }
+    let bound = bound.iter().cloned().collect();
+    note_arm_restrictions(graph, q, bound, params, Starts::All);
+}
+
+/// And what it looks for by a value its row gives, `(n:$(r.label) {k: r.k})`: asked for every row, since rows of one name
+/// give different values. A start that is walked registers it too, and it is held once.
+///
+/// `writes`: whether the statement the clause stands in writes. Then what its WHERE fixes a start by is held, as a written
+/// one's is, for the row: the clause runs as a query of its own, which reads, and holds only what it did not find. A
+/// WHERE that fixes no start, by a range alone, holds nothing, written or chosen. `held_whole`: whether the labels are
+/// held whole for these names.
+fn note_a_named_look_of_a_row(
+    graph: &Graph,
+    q: &SingleQuery,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    writes: bool,
+    held_whole: &std::cell::Cell<bool>,
+) {
+    if !graph.records_hop_reads() {
+        return;
+    }
+    let Some(Clause::Match { pattern, where_, .. }) = q.clauses.first() else {
+        return;
+    };
+    if let Some(w) = where_ {
+        if writes {
+            note_a_named_where_of_a_row(graph, pattern, w, &q.clauses[1..], row, params, held_whole);
+        }
+        return;
+    }
+    for path in &pattern.paths {
+        // One that asks for an embedding is registered where its start is walked, and not asked here as well.
+        let by_its_row = path
+            .start
+            .props
+            .as_ref()
+            .is_some_and(|m| !m.draws() && !m.asks_a_provider() && !is_sought_by_a_constant_map(&path.start));
+        if by_its_row {
+            // One that fails here fails as the clause runs, which says so: a value read from an earlier path of the
+            // clause is among them, and its start is walked.
+            let _ = note_row_restriction(graph, &path.start, row, params, false, StartWhere::NoWhere);
+        }
+    }
+}
+
+/// [`note_a_named_look_of_a_row`] for a clause with the WHERE `w`.
+fn note_a_named_where_of_a_row(
+    graph: &Graph,
+    pattern: &Pattern,
+    w: &Expr,
+    after: &[Clause],
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    held_whole: &std::cell::Cell<bool>,
+) {
+    // What it asks the same of every row, with all else it asks of the node.
+    let asked = wheres_asked(graph, pattern, w, after, &|v| row.contains_key(v), params);
+    asked.iter().for_each(|a| a.hold(graph, None));
+    if asked.len() >= pattern.paths.len() {
+        return;
+    }
+    for path in &pattern.paths {
+        if path.start.var.as_deref().is_some_and(|v| row.contains_key(v)) {
+            continue;
+        }
+        if let Some(map) = &path.start.props {
+            // A map that reads the row: registered whatever its WHERE, and one that fails is the clause's to say. One
+            // that draws or asks for an embedding is not asked ahead of its place.
+            if !map.draws() && !map.asks_a_provider() && !is_sought_by_a_constant_map(&path.start) {
+                let _ = note_row_restriction(graph, &path.start, row, params, false, StartWhere::UnderAWhere);
+            }
+            continue;
+        }
+        // Of the WHERE it takes no condition that draws, and none that asks for an embedding or a subquery
+        // ([`prop_eq_candidates_reading`]). By the one function a written clause's rows register by where no walk of theirs reads the label.
+        scanned_start_registers_its_wheres_list(graph, path, w, row, params, held_whole);
+    }
+}
+
+/// [`note_query_restrictions`] for one arm, `bound` the names bound before it:
+/// none for a statement's, the row's for a body's ([`note_body_restrictions`]).
+fn note_arm_restrictions(
+    graph: &Graph,
+    q: &SingleQuery,
+    mut bound: BTreeSet<String>,
+    params: &BTreeMap<String, Value>,
+    which: Starts,
+) {
+    for (ci, clause) in q.clauses.iter().enumerate() {
+        // An OPTIONAL MATCH too (ledger L-2451): a node made meanwhile
+        // that it would have matched turns its null row into a row. Here,
+        // before the statement runs, whatever road answers it: a count
+        // or a stream that walks no row registers nothing as it runs.
+        if let Clause::Match {
+            optional: _,
+            pattern,
+            where_: None,
+        } = clause
+        {
+            note_starts(graph, pattern, &bound, &q.clauses[ci + 1..], params, which);
+        }
+        if let Clause::MatchPaths(m) = clause {
+            if match_paths::conditions(m).is_none() {
+                note_starts(graph, &match_paths::as_a_pattern(m), &bound, &q.clauses[ci + 1..], params, which);
+            }
+        }
+        bind_clause(clause, &mut bound);
+    }
+}
+
+/// Registers where each path of `pattern` starts by its labels and map
+/// ([`note_query_restrictions`]), for a clause with no condition. `bound`: the names
+/// bound before it; `after`: the clauses after it.
+fn note_starts(
+    graph: &Graph,
+    pattern: &Pattern,
+    bound: &BTreeSet<String>,
+    after: &[Clause],
+    params: &BTreeMap<String, Value>,
+    which: Starts,
+) {
+    // And before each path: an earlier comma path's as well.
+    let mut before = bound.clone();
+    for path in &pattern.paths {
+        if which == Starts::OfAMap && !is_sought_by_a_constant_map(&path.start) {
+            before.extend(path_vars(path));
+            continue;
+        }
+        // The START only. A hop's node is reached by traversing
+        // an edge, so a phantom there needs a new EDGE and not
+        // merely a matching node; registering it would abort on a
+        // matching node that nothing connects to us.
+        // Counted where a restriction would have been
+        // recorded: a statement outside a transaction records
+        // none, and validates nothing.
+        match start_is_no_scan(path, &before) {
+            // With what the statement reads of the node it binds
+            // (ledger L-2522): the clauses after this one, as the
+            // clause itself has no WHERE; the whole record for a
+            // path variable, or outside a transaction, which
+            // records nothing.
+            None => {
+                let demand = if path.var.is_some() || !graph.in_txn() {
+                    engram_store::ReadDemand::WHOLE
+                } else {
+                    let after = demands_after(after);
+                    start_read_demand(graph, Some(&after), path.start.var.as_deref(), &path.start.props)
+                };
+                let _demand = crate::restriction_demand_scope(demand);
+                let worked_out = match which {
+                    Starts::All => with_its_values(graph, &path.start, params).map(std::rc::Rc::new),
+                    Starts::OfAMap => once_with_its_values(graph, path, params),
+                };
+                let (start, params) = worked_out.as_ref().map_or((&path.start, params), |w| (&w.0, &w.1));
+                let mut remembered = false;
+                if which == Starts::OfAMap {
+                    if let Some(Expr::Map(entries)) = &start.props {
+                        if graph.start_is_held(&start.labels, entries, params) {
+                            before.extend(path_vars(path));
+                            continue;
                         }
-                        Some(NoScan::FromABoundNode) if graph.in_txn() => {
-                            counted!("interp.a path from a bound node registered no restriction");
+                        // Held with its values, which the body's next row compares. A list or a map is never
+                        // compared, so no row has a copy of one made.
+                        let plain = |e: &Expr| match e {
+                            Expr::Param(p) => params.get(p).filter(|v| !matches!(v, Value::List(_) | Value::Map(_))).cloned(),
+                            written => constant_of(graph, written, params),
+                        };
+                        let values = entries.iter().map(|(k, e)| Some((k.clone(), plain(e)?))).collect::<Option<Vec<_>>>();
+                        if let Some(values) = values {
+                            graph.note_start_values(&start.labels, &values);
+                            remembered = true;
                         }
-                        Some(NoScan::NeedsAnEdge) if graph.in_txn() => {
-                            counted!("interp.a start every node satisfies registered no restriction: its path has a hop");
-                        }
-                        Some(_) => {}
                     }
-                    before.extend(path_vars(path));
+                    PRECISION_BODY_STARTS_REGISTERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if !remembered {
+                    graph.note_restriction(start, params);
                 }
             }
-            bind_clause(clause, &mut bound);
+            Some(NoScan::FromABoundNode) if graph.in_txn() => {
+                counted!("interp.a path from a bound node registered no restriction");
+            }
+            Some(NoScan::NeedsAnEdge) if graph.in_txn() => {
+                counted!("interp.a start every node satisfies registered no restriction: its path has a hop");
+            }
+            Some(_) => {}
         }
+        before.extend(path_vars(path));
+    }
+}
+
+/// What a MATCH's WHERE and map say of one of its starts, for the restriction it
+/// registers ([`wheres_asked`]).
+struct WhereAsked {
+    labels: Vec<String>,
+    /// The property the start is fixed by, and the values it may have: one for an
+    /// equality, each for a list.
+    fixed: (String, Vec<Value>),
+    /// Whether they are a list's.
+    by_a_list: bool,
+    also: Vec<crate::precision::Plain<String>>,
+    demand: engram_store::ReadDemand,
+}
+
+impl WhereAsked {
+    /// Register it, one restriction a value, with `end`, the end of the page the
+    /// start was read for.
+    fn hold(&self, graph: &Graph, end: Option<&crate::precision::Plain<String>>) {
+        let also: Vec<_> = self.also.iter().chain(end).cloned().collect();
+        for v in &self.fixed.1 {
+            let equal = (self.fixed.0.clone(), v.clone());
+            if let Some(r) = crate::precision::Restriction::of_where(graph, &self.labels, equal, also.clone(), self.demand) {
+                graph.note_where_restriction(&self.labels, r);
+            }
+        }
+    }
+}
+
+/// The value of `e` where it is one for the whole statement: it names nothing,
+/// draws nothing and reads no graph. `None` as well for one that raises, which is
+/// the WHERE's to raise.
+fn constant_of(graph: &Graph, e: &Expr, params: &BTreeMap<String, Value>) -> Option<Value> {
+    // `has_subquery`: what names nothing and draws nothing is one value for
+    // the statement and no row's text. An embedding in it is asked once, here,
+    // though no row may come to it.
+    if e.has_subquery() || e.draws() {
+        return None;
+    }
+    let mut free = Vec::new();
+    free_vars_of(e, &mut free);
+    if !free.is_empty() {
+        return None;
+    }
+    eval_expr(graph, e, &Row::new(), params).ok()
+}
+
+/// The most conditions of one conjunct, and the most values of one list, a commit
+/// asks of a node beside its equality.
+const PLAIN_CONDITIONS_MAX: usize = 64;
+const PLAIN_LIST_MAX: usize = 256;
+
+/// `e` as a condition on `var`'s node alone, or `None` for any other. `left`:
+/// how many more it may be made of.
+fn plain_of(
+    e: &Expr,
+    var: &str,
+    constant: &dyn Fn(&Expr) -> Option<Value>,
+    left: &mut usize,
+) -> Option<crate::precision::Plain<String>> {
+    use crate::precision::Plain;
+    use engram_cypher::BinOp;
+    *left = left.checked_sub(1)?;
+    let is_var = |e: &Expr| matches!(e, Expr::Var(v) if v == var);
+    let own = |e: &Expr| match e {
+        Expr::Prop(base, p) if is_var(base) => Some(p.clone()),
+        _ => None,
+    };
+    match e {
+        Expr::Bin(op @ (BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, b) => {
+            if let Some(p) = own(a) {
+                return Some(Plain::Compares(p, *op, constant(b)?));
+            }
+            let turned = match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                op => *op,
+            };
+            Some(Plain::Compares(own(b)?, turned, constant(a)?))
+        }
+        Expr::In(a, b) => match constant(b)? {
+            Value::List(vs) if vs.len() <= PLAIN_LIST_MAX => Some(Plain::In(own(a)?, vs.to_vec())),
+            _ => None,
+        },
+        Expr::IsNull { of, negated } => {
+            let null = Plain::Null(own(of)?);
+            Some(if *negated { Plain::Not(Box::new(null)) } else { null })
+        }
+        Expr::HasLabels { of, labels } if is_var(of) => Some(Plain::And(labels.iter().cloned().map(Plain::Label).collect())),
+        Expr::Not(x) => Some(Plain::Not(Box::new(plain_of(x, var, constant, left)?))),
+        Expr::And(a, b) => Some(Plain::And(vec![plain_of(a, var, constant, left)?, plain_of(b, var, constant, left)?])),
+        Expr::Or(a, b) => Some(Plain::Or(vec![plain_of(a, var, constant, left)?, plain_of(b, var, constant, left)?])),
+        _ => None,
+    }
+}
+
+/// WHAT THE WHERE `w` OF A MATCH OF `pattern` FIXES ITS STARTS BY: for each path
+/// whose start is a scan, an equality of the WHERE or of the start's map with a
+/// value the whole statement shares, or else a list of such values, and with it
+/// every other condition on that node alone.
+///
+/// A node that comes to match holds the equality and meets every one of the
+/// conditions, so leaving one out refuses more and misses nothing. A conjunct that
+/// reads another name, or the graph, is left out, and so is an entry of the map
+/// that does. A start no equality and no list fixes, by a range alone, is not
+/// among them, nor one of no label whose WHERE implies one, which its own road
+/// registers. `after`: the clauses after it.
+fn wheres_asked(
+    graph: &Graph,
+    pattern: &Pattern,
+    w: &Expr,
+    after: &[Clause],
+    bound: &dyn Fn(&str) -> bool,
+    params: &BTreeMap<String, Value>,
+) -> Vec<WhereAsked> {
+    use crate::precision::Plain;
+    let constant = |e: &Expr| constant_of(graph, e, params);
+    let mut before: BTreeSet<String> = BTreeSet::new();
+    let mut asked = Vec::new();
+    for path in &pattern.paths {
+        let var = path.start.var.as_deref();
+        let is_bound = |v: &str| before.contains(v) || bound(v);
+        let ends = path.hops.iter().filter_map(|(_, n)| n.var.as_deref());
+        let names: BTreeSet<String> = var.into_iter().chain(ends).filter(|v| is_bound(v)).map(str::to_string).collect();
+        let scan = start_is_no_scan(path, &names).is_none();
+        before.extend(path_vars(path));
+        if !scan || (path.start.labels.is_empty() && var.and_then(|v| crate::batch::implied_labels(w, v)).is_some()) {
+            continue;
+        }
+        let mut conditions: Vec<Plain<String>> = Vec::new();
+        match &path.start.props {
+            Some(Expr::Map(entries)) => {
+                let told = entries.iter().filter_map(|(k, e)| Some(Plain::Compares(k.clone(), engram_cypher::BinOp::Eq, constant(e)?)));
+                conditions.extend(told);
+            }
+            Some(Expr::Param(p)) => {
+                if let Some(Value::Map(m)) = params.get(p) {
+                    let told = m.iter().map(|(k, v)| Plain::Compares(k.clone(), engram_cypher::BinOp::Eq, v.clone()));
+                    conditions.extend(told);
+                }
+            }
+            _ => {}
+        }
+        if let Some(v) = var {
+            conditions.extend(w.conjuncts().into_iter().filter_map(|c| {
+                let mut left = PLAIN_CONDITIONS_MAX;
+                plain_of(c, v, &constant, &mut left)
+            }));
+        }
+        // Equal to null, or in a list of nothing: no node, now or after.
+        let none = conditions.iter().any(|c| match c {
+            Plain::Compares(_, engram_cypher::BinOp::Eq, v) => matches!(v, Value::Null),
+            Plain::In(_, vs) => vs.iter().all(|v| matches!(v, Value::Null)),
+            _ => false,
+        });
+        let by = conditions
+            .iter()
+            .position(|c| matches!(c, Plain::Compares(_, engram_cypher::BinOp::Eq, _)))
+            .or_else(|| conditions.iter().position(|c| matches!(c, Plain::In(..))));
+        let (false, Some(by)) = (none, by) else {
+            continue;
+        };
+        let by_a_list = matches!(conditions[by], Plain::In(..));
+        let fixed = match conditions.remove(by) {
+            Plain::Compares(p, _, v) => (p, vec![v]),
+            Plain::In(p, vs) => (p, vs.into_iter().filter(|v| !matches!(v, Value::Null)).collect()),
+            _ => continue,
+        };
+        // What the whole statement reads of the node, the clause's WHERE and maps
+        // with it: a change of anything else leaves a match as it was.
+        let mut reads = demands_after(after);
+        let mut locals = Vec::new();
+        collect_demand(w, &mut locals, &mut reads);
+        for p in &pattern.paths {
+            let hops = p.hops.iter().flat_map(|(r, n)| [r.props.as_ref(), n.props.as_ref()]);
+            for e in std::iter::once(p.start.props.as_ref()).chain(hops).flatten() {
+                collect_demand(e, &mut locals, &mut reads);
+            }
+        }
+        let demand = if path.var.is_some() {
+            engram_store::ReadDemand::WHOLE
+        } else {
+            start_read_demand(graph, Some(&reads), var, &path.start.props)
+        };
+        asked.push(WhereAsked { labels: path.start.labels.clone(), fixed, by_a_list, also: conditions, demand });
+    }
+    asked
+}
+
+/// THE PAGE A MATCH'S NODES ARE READ FOR: the WITH right after it, which orders
+/// them by their own properties, or not at all, and keeps the first LIMIT. A node
+/// that comes after the last one kept, or level with it, changes nothing of the
+/// page: one who takes the oldest of a queue is not in the way of those who add to
+/// its end.
+struct PageAsked<'q> {
+    limit: &'q Expr,
+    /// The name the WITH passes the node on by.
+    carried: String,
+    /// ORDER BY's keys, each a property of the node, and which way it goes.
+    props: Vec<String>,
+    order: Vec<engram_cypher::stmt::OrderItem>,
+}
+
+/// Where a page ended.
+enum PageEnd {
+    /// Full, and in no order: any others would have done.
+    Any,
+    At(crate::precision::Plain<String>),
+    /// Not full, or its last node doesn't say.
+    NotKnown,
+}
+
+impl<'q> PageAsked<'q> {
+    fn of(q: &'q SingleQuery, at: usize) -> Option<PageAsked<'q>> {
+        let (Clause::Match { pattern, .. }, Clause::With { proj, .. }) = (q.clauses.get(at)?, q.clauses.get(at + 1)?) else {
+            return None;
+        };
+        let [path] = pattern.paths.as_slice() else {
+            return None;
+        };
+        let var = path.start.var.as_deref().filter(|_| path.hops.is_empty() && path.var.is_none())?;
+        if proj.distinct || proj.star || proj.items.iter().any(|it| contains_aggregate(&it.expr)) {
+            return None;
+        }
+        let named = |it: &engram_cypher::stmt::ProjItem| match (&it.alias, &it.expr) {
+            (Some(a), _) => Some(a.clone()),
+            (None, Expr::Var(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let is_node = |e: &Expr| matches!(e, Expr::Var(v) if v == var);
+        // The node's own name for anything else would have ORDER BY read that.
+        if proj.items.iter().any(|it| named(it).as_deref() == Some(var) && !is_node(&it.expr)) {
+            return None;
+        }
+        let carried = proj.items.iter().find(|it| is_node(&it.expr)).and_then(named)?;
+        let own = |e: &Expr| match e {
+            Expr::Prop(base, p) if is_node(base) => Some(p.clone()),
+            _ => None,
+        };
+        let key = |e: &Expr| match e {
+            Expr::Var(a) => proj.items.iter().find(|it| it.alias.as_ref() == Some(a)).and_then(|it| own(&it.expr)),
+            e => own(e),
+        };
+        let props: Vec<String> = proj.order.iter().map(|o| key(&o.expr)).collect::<Option<_>>()?;
+        Some(PageAsked { limit: proj.limit.as_ref()?, carried, props, order: proj.order.clone() })
+    }
+
+    /// The page's end, once `rows` are its rows.
+    fn end(&self, graph: &Graph, rows: &[Row], params: &BTreeMap<String, Value>) -> Result<PageEnd, RunError> {
+        if eval_count(graph, Some(self.limit), params, "LIMIT")? != Some(rows.len()) {
+            return Ok(PageEnd::NotKnown);
+        }
+        if self.order.is_empty() {
+            return Ok(PageEnd::Any);
+        }
+        let Some(Value::Node { props: have, .. }) = rows.last().and_then(|r| r.get(&self.carried)) else {
+            return Ok(PageEnd::NotKnown);
+        };
+        // A property the node lacks is not told from one it was not read for.
+        let last: Option<Vec<Value>> = self.props.iter().map(|p| have.get(p).filter(|v| !matches!(v, Value::Null)).cloned()).collect();
+        Ok(last.map_or(PageEnd::NotKnown, |last| {
+            PageEnd::At(crate::precision::Plain::Before { props: self.props.clone(), order: self.order.clone(), last })
+        }))
+    }
+}
+
+/// WHICH OF A STAGE'S MATCHES RAN, AND WHICH FOUND A ROW (ledger L-2483), kept in a
+/// transaction that validates its reads for the clauses with a WHERE among them. A
+/// MATCH that found some depends on those it found, and they are recorded. One that
+/// ran and found nothing read that there is no such node, and nothing but what its
+/// WHERE fixes its starts by can say so at the commit ([`hold_what_was_not_found`]).
+#[derive(Default)]
+struct Looks {
+    /// A bit a clause of the stage, by its place in it.
+    ran: std::sync::atomic::AtomicU64,
+    found: std::sync::atomic::AtomicU64,
+}
+
+impl Looks {
+    fn of(graph: &Graph, prefix: &[Clause]) -> Option<Looks> {
+        let looks = prefix.iter().any(|c| matches!(c, Clause::Match { where_: Some(_), .. }));
+        (looks && graph.records_hop_reads()).then(Looks::default)
+    }
+
+    fn note(at: &std::sync::atomic::AtomicU64, clause: usize) {
+        if clause < u64::BITS as usize {
+            at.fetch_or(1 << clause, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the MATCHes `first..=last`, one look between them, ran and found
+    /// nothing. A stage longer than its bits is told of nothing.
+    fn none(&self, first: usize, last: usize) -> bool {
+        let seen = |at: &std::sync::atomic::AtomicU64, clause: usize| {
+            clause < u64::BITS as usize && at.load(std::sync::atomic::Ordering::Relaxed) & (1 << clause) != 0
+        };
+        last < u64::BITS as usize && seen(&self.ran, first) && !seen(&self.found, last)
+    }
+}
+
+/// A MATCH THAT FOUND NOTHING is registered by what its WHERE fixes its starts by:
+/// who looks whether there is one, is told there is none and makes it, is refused
+/// where another made one meanwhile (ledger L-2483). `clauses[..split]` are the
+/// stage's, `names` what was bound before it.
+///
+/// WHENEVER IT IS REGISTERED, A NODE MADE SINCE THE LOOK IS HELD AGAINST IT: the
+/// commit asks its restrictions of every node committed after the transaction's
+/// snapshot, and the look came after that.
+///
+/// Plain MATCHes with no WHERE of their own right before one with a WHERE are one
+/// look with it: a MATCH of several nodes is run a node a clause, its WHERE on the
+/// last, and where that reads an earlier node the last may not run at all.
+fn hold_what_was_not_found(
+    graph: &Graph,
+    clauses: &[Clause],
+    split: usize,
+    plan: &StagePlan,
+    names: &[String],
+    params: &BTreeMap<String, Value>,
+) {
+    let Some(looks) = &plan.looks else {
+        return;
+    };
+    let mut bound: BTreeSet<String> = names.iter().cloned().collect();
+    // Where the look a clause belongs to began, and the names bound before it.
+    let mut began: Option<(usize, BTreeSet<String>)> = None;
+    for (i, c) in clauses[..split].iter().enumerate() {
+        let before = began.take();
+        if let Clause::Match { optional, pattern, where_ } = c {
+            let (first, before) = before.filter(|_| !*optional).unwrap_or_else(|| (i, bound.clone()));
+            match where_ {
+                Some(w) if looks.none(first, i) => {
+                    let earlier = clauses[first..i].iter().filter_map(|c| match c {
+                        Clause::Match { pattern, .. } => Some(&pattern.paths),
+                        _ => None,
+                    });
+                    let pattern = Pattern { paths: earlier.chain([&pattern.paths]).flatten().cloned().collect() };
+                    wheres_asked(graph, &pattern, w, &clauses[i + 1..], &|v| before.contains(v), params)
+                        .iter()
+                        .for_each(|a| a.hold(graph, None));
+                }
+                None if !*optional => began = Some((first, before)),
+                _ => {}
+            }
+        }
+        bind_clause(c, &mut bound);
+    }
+}
+
+/// Whether a MATCH run over rows that hold the names `first` holds found nothing:
+/// `rows`, what it left, are none, or null in what it binds, as the row an OPTIONAL
+/// MATCH leaves where there was none.
+fn found_none(pattern: &Pattern, first: &Row, rows: &[Row]) -> bool {
+    match pattern.paths.iter().flat_map(path_vars).find(|v| !first.contains_key(v)) {
+        None => rows.is_empty(),
+        Some(v) => rows.iter().all(|r| matches!(r.get(&v), None | Some(Value::Null))),
     }
 }
 
@@ -3904,6 +4854,8 @@ fn bind_clause(clause: &Clause, bound: &mut BTreeSet<String>) {
         }
         Clause::Merge { path, .. } => bound.extend(path_vars(path)),
         Clause::Search(s) => bound.extend(s.binds().cloned()),
+        Clause::MatchPaths(m) => bound.extend(m.binds().cloned()),
+        Clause::Named(n) => bind_clause(&n.clause, bound),
         Clause::Unwind { alias, .. } => {
             bound.insert(alias.clone());
         }
@@ -3913,16 +4865,36 @@ fn bind_clause(clause: &Clause, bound: &mut BTreeSet<String>) {
                 bound.insert(alias.clone().unwrap_or_else(|| name.clone()));
             }
         }
-        Clause::CallSubquery { query, imports, .. } => {
+        Clause::CallSubquery { query, imports, batches, optional: _ } => {
             let returned = returned_names(query, imports, bound);
             bound.extend(returned);
+            bound.extend(batches.as_ref().and_then(|b| b.status.clone()));
         }
         Clause::Return { .. }
         | Clause::Set { .. }
         | Clause::Remove { .. }
         | Clause::Delete { .. }
         | Clause::Foreach { .. }
-        | Clause::Use { .. } => {}
+        | Clause::Use { .. }
+        | Clause::Finish => {}
+    }
+}
+
+/// The row an `OPTIONAL CALL` keeps where its body gave none: a null for each
+/// column `body` returns. A name the row holds that a `RETURN *` returns with
+/// the others stays as it is; one returned by its own name is refused where the
+/// statement is checked, and is null here all the same, in a body whose own
+/// check knows nothing of what is around it.
+pub(crate) fn row_with_nulls_for(row: &mut Row, columns: &[String], body: &Query) {
+    let last = match body {
+        Query::Single(q) => q.clauses.last(),
+        Query::Union { arms, .. } => arms.first().and_then(|q| q.clauses.last()),
+    };
+    let star = matches!(last, Some(Clause::Return { proj }) if proj.star);
+    for c in columns {
+        if !star || !row.contains_key(c) {
+            row.insert(c.clone(), Value::Null);
+        }
     }
 }
 
@@ -4077,6 +5049,12 @@ fn run_query_in_view(
     mut params: BTreeMap<String, Value>,
 ) -> Result<QueryResult, RunError> {
     counted!("interp.statements run");
+    // NAMES CHOSEN BY AN EXPRESSION, put in first of all (`named.rs`): what a
+    // session may see, what is encrypted and every plan are asked of a
+    // statement whose names stand in it as if written. Anew each run: another
+    // parameter is another statement.
+    let named = named::settled(graph, query, &params)?;
+    let query = named.as_ref().map_or(query, |(q, _)| q);
     // A read of another namespace: every use of what it returns that would
     // need that namespace's graph is refused before anything runs
     // (`federation.rs`). A statement that reads only its own graph pays one
@@ -4185,6 +5163,7 @@ fn run_checked(graph: &Graph, query: &Query, params: &BTreeMap<String, Value>) -
     HOP_END_MISSES.with(|m| m.borrow_mut().clear());
     EXISTS_REMAINDER_MEMO.with(|m| m.borrow_mut().clear());
     let held = EXISTS_PREFILTER_MEMO.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    drop(STARTS_WORKED_OUT.with(|m| std::mem::take(&mut *m.borrow_mut())));
     drop(held);
     let held = EXISTS_END_SET_MEMO.with(|m| std::mem::take(&mut *m.borrow_mut()));
     drop(held);
@@ -4208,6 +5187,8 @@ fn run_checked(graph: &Graph, query: &Query, params: &BTreeMap<String, Value>) -
             let hoisted = hoist_with_where(q);
             let q = hoisted.as_ref().unwrap_or(q);
             validate_single(q)?;
+            let settled = batches_settled(graph, q, params)?;
+            let q = settled.as_ref().unwrap_or(q);
             run_single(graph, q, params, vec![Row::new()])
         }
         Query::Union { all, arms } => {
@@ -4315,6 +5296,9 @@ fn fold_constant_conjuncts(
         for c in conj {
             let mut free = Vec::new();
             free_vars(&c, &mut Vec::new(), &mut free);
+            // `has_subquery`: what names nothing and draws nothing is one value for
+            // the statement and no row's text. An embedding in it is asked once, here,
+            // though no row may come to it.
             if !free.is_empty() || c.has_subquery() || calls_nondeterministic(&c) {
                 match fold_constant_operands(&c, params) {
                     Some(simpler) => {
@@ -4358,6 +5342,58 @@ fn fold_constant_conjuncts(
         }
     }
     Ok(out)
+}
+
+/// `q` with every value of a MATCH's maps that asks for an embedding, and is
+/// one for the whole statement ([`constant_of`]), asked for here, once, and read
+/// from a parameter of the engine's own; and the parameters with those among
+/// them. `None` where there is none.
+///
+/// A map is held against each node that may match it, and its values are worked
+/// out for each: `MATCH (n:L {k: f(ai.text.embed($q, 'p'))})` sent one text as
+/// often as `L` has nodes. One that fails is left as it is written, and raises
+/// where a node is held against it.
+fn constant_embeddings_told(
+    graph: &Graph,
+    q: &SingleQuery,
+    params: &BTreeMap<String, Value>,
+) -> Option<(SingleQuery, BTreeMap<String, Value>)> {
+    let asks = |map: &Option<Expr>| matches!(map, Some(Expr::Map(entries)) if entries.iter().any(|(_, e)| e.asks_a_provider()));
+    if !q.clauses.iter().any(|c| match c {
+        Clause::Match { pattern, .. } => {
+            pattern.paths.iter().any(|p| asks(&p.start.props) || p.hops.iter().any(|(r, n)| asks(&r.props) || asks(&n.props)))
+        }
+        _ => false,
+    }) {
+        return None;
+    }
+    let (mut out, mut with_told) = (q.clone(), params.clone());
+    for c in &mut out.clauses {
+        let Clause::Match { pattern, .. } = c else {
+            continue;
+        };
+        for path in &mut pattern.paths {
+            let maps = std::iter::once(&mut path.start.props)
+                .chain(path.hops.iter_mut().flat_map(|(r, n)| [&mut r.props, &mut n.props]));
+            for map in maps {
+                let Some(Expr::Map(entries)) = map else {
+                    continue;
+                };
+                for (_, e) in entries.iter_mut().filter(|(_, e)| e.asks_a_provider()) {
+                    let Some(v) = constant_of(graph, e, params) else {
+                        continue;
+                    };
+                    counted!("interp.a map's embedding was asked for once for its statement");
+                    // No statement writes a name that begins so, and one this
+                    // runs in may have told some of its own.
+                    let name = format!("\u{0}told{}", with_told.len());
+                    with_told.insert(name.clone(), v);
+                    *e = Expr::Param(name);
+                }
+            }
+        }
+    }
+    (with_told.len() > params.len()).then_some((out, with_told))
 }
 
 /// A WHERE conjunct that reads a variable, with its constant boolean operand
@@ -4611,6 +5647,7 @@ fn fold_chain_counts(q: &SingleQuery) -> Option<SingleQuery> {
         let body = SubqueryBody::Pattern {
             pattern: pattern.clone(),
             where_: where_.cloned(),
+            bare: false,
         };
         let folded = Expr::Call {
             name: "sum".into(),
@@ -4961,6 +5998,8 @@ fn push_topk_below_grouping(q: &SingleQuery) -> Option<SingleQuery> {
             },
             e => e.clone(),
         };
+        // `has_subquery`: a question of names. The key is asked once a group
+        // here as there.
         if contains_aggregate(&expr) || expr.has_subquery() {
             return None;
         }
@@ -5041,7 +6080,7 @@ fn push_topk_below_grouping(q: &SingleQuery) -> Option<SingleQuery> {
 /// The rule is restored the way a planner states it, as predicates the WHERE
 /// already knows how to run: every pair of relationship patterns in DIFFERENT
 /// paths whose types can coincide is named (anonymous ones get a hidden
-/// `__iso<n>` name) and kept apart — `a <> b` for two single hops, `NOT a IN
+/// `iso<n>` name, a NUL before it) and kept apart — `a <> b` for two single hops, `NOT a IN
 /// b` against a variable-length list, `none(x IN a WHERE x IN b)` for two
 /// lists. Relationships compare by identity (`Value::eq3`), so each predicate
 /// is exactly "not the same relationship", and every matcher, recogniser and
@@ -5077,24 +6116,33 @@ fn enforce_clause_rel_uniqueness(
     let overlaps = |a: &RelPattern, b: &RelPattern| {
         a.types.is_empty() || b.types.is_empty() || a.types.iter().any(|t| b.types.contains(t))
     };
-    // `x <> y` or `NOT x = y`, either way round, as a top-level conjunct
-    fn states_unequal(w: Option<&Expr>, x: &str, y: &str) -> bool {
-        let Some(w) = w else { return false };
-        let mut conj = Vec::new();
-        conjuncts_of(w, &mut conj);
-        let is = |e: &Expr, a: &str| matches!(e, Expr::Var(v) if v == a);
-        conj.iter().any(|c| {
-            let (l, r) = match c {
-                Expr::Bin(BinOp::Neq, l, r) => (l.as_ref(), r.as_ref()),
-                Expr::Not(inner) => match inner.as_ref() {
-                    Expr::Bin(BinOp::Eq, l, r) => (l.as_ref(), r.as_ref()),
-                    _ => return false,
-                },
-                _ => return false,
-            };
-            (is(l, x) && is(r, y)) || (is(l, y) && is(r, x))
-        })
+    // Every pair of names a WHERE keeps apart at its top level, `x <> y` or
+    // `NOT x = y`, each pair in name order: read off the WHERE once, however
+    // many pairs of relationships ask.
+    fn stated_unequal(w: Option<&Expr>) -> BTreeSet<(String, String)> {
+        let conjuncts = w.map(Expr::conjuncts).unwrap_or_default();
+        conjuncts
+            .into_iter()
+            .filter_map(|c| {
+                let (l, r) = match c {
+                    Expr::Bin(BinOp::Neq, l, r) => (l.as_ref(), r.as_ref()),
+                    Expr::Not(inner) => match inner.as_ref() {
+                        Expr::Bin(BinOp::Eq, l, r) => (l.as_ref(), r.as_ref()),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let (Expr::Var(x), Expr::Var(y)) = (l, r) else {
+                    return None;
+                };
+                Some(if x <= y { (x.clone(), y.clone()) } else { (y.clone(), x.clone()) })
+            })
+            .collect()
     }
+    let states_unequal = |stated: &BTreeSet<(String, String)>, x: &String, y: &String| {
+        let pair = if x <= y { (x.clone(), y.clone()) } else { (y.clone(), x.clone()) };
+        stated.contains(&pair)
+    };
     // A relationship joins exactly two nodes, so two SINGLE hops can bind the
     // same one only where their end nodes coincide, in some orientation the
     // directions allow. Where the WHERE already keeps an aligned pair of ends
@@ -5131,7 +6179,7 @@ fn enforce_clause_rel_uniqueness(
             })
         })
     };
-    let kept_apart = |pattern: &Pattern, w: Option<&Expr>, (pi, hi): (usize, usize), (pj, hj): (usize, usize)| {
+    let kept_apart = |pattern: &Pattern, stated: &BTreeSet<(String, String)>, (pi, hi): (usize, usize), (pj, hj): (usize, usize)| {
         type Ends<'p> = (RelDir, &'p NodePattern, &'p NodePattern);
         let ends = |p: usize, h: usize| -> Option<Ends<'_>> {
             let path = &pattern.paths[p];
@@ -5156,7 +6204,7 @@ fn enforce_clause_rel_uniqueness(
                 return true;
             }
             match (x.var.as_ref(), y.var.as_ref()) {
-                (Some(x), Some(y)) => x != y && states_unequal(w, x, y),
+                (Some(x), Some(y)) => x != y && states_unequal(stated, x, y),
                 _ => false,
             }
         };
@@ -5189,6 +6237,7 @@ fn enforce_clause_rel_uniqueness(
             .flat_map(|(pi, p)| (0..p.hops.len()).map(move |hi| (pi, hi)))
             .collect();
         let mut pairs: Vec<((usize, usize), (usize, usize))> = Vec::new();
+        let mut stated: Option<BTreeSet<(String, String)>> = None;
         for (i, &(pi, hi)) in slots.iter().enumerate() {
             for &(pj, hj) in &slots[i + 1..] {
                 if pi == pj {
@@ -5198,7 +6247,8 @@ fn enforce_clause_rel_uniqueness(
                 if !overlaps(a, b) || (a.var.is_some() && a.var == b.var) {
                     continue;
                 }
-                if kept_apart(pattern, where_.as_ref(), (pi, hi), (pj, hj)) {
+                let stated = stated.get_or_insert_with(|| stated_unequal(where_.as_ref()));
+                if kept_apart(pattern, stated, (pi, hi), (pj, hj)) {
                     counted!("interp.MATCH relationship pair already kept apart by the WHERE");
                     continue;
                 }
@@ -5227,7 +6277,7 @@ fn enforce_clause_rel_uniqueness(
             for (p, h) in [x, y] {
                 let rel = &mut pattern.paths[p].hops[h].0;
                 if rel.var.is_none() {
-                    rel.var = Some(format!("__iso{hidden}"));
+                    rel.var = Some(format!("\u{0}iso{hidden}"));
                     hidden += 1;
                 }
             }
@@ -5242,9 +6292,9 @@ fn enforce_clause_rel_uniqueness(
                 (true, false) => Expr::Not(Box::new(Expr::In(var(b), var(a)))),
                 (true, true) => Expr::ListPredicate {
                     kind: engram_cypher::ast::ListPredicateKind::None,
-                    var: "__isox".to_string(),
+                    var: "\u{0}isox".to_string(),
                     source: var(a),
-                    filter: Box::new(Expr::In(Box::new(Expr::Var("__isox".to_string())), var(b))),
+                    filter: Box::new(Expr::In(Box::new(Expr::Var("\u{0}isox".to_string())), var(b))),
                 },
             };
             conj.push(pred);
@@ -5289,7 +6339,9 @@ fn enforce_clause_rel_uniqueness(
 /// `*`, a procedure CALL that yields nothing named, a search.
 fn user_scope_through(clauses: &[Clause]) -> Option<Vec<String>> {
     fn add(scope: &mut Vec<String>, v: &str) {
-        if !scope.iter().any(|s| s == v) {
+        // A name the engine gave is not one of the statement's own (ledger
+        // L-2760).
+        if !v.starts_with('\u{0}') && !scope.iter().any(|s| s == v) {
             scope.push(v.to_string());
         }
     }
@@ -5319,21 +6371,27 @@ fn user_scope_through(clauses: &[Clause]) -> Option<Vec<String>> {
                 }
             }
             Clause::Unwind { alias, .. } => add(&mut scope, alias),
+            Clause::MatchPaths(m) => m.binds().for_each(|v| add(&mut scope, v)),
             Clause::With { proj, .. } | Clause::Return { proj } => {
                 let mut next = if proj.star { scope.clone() } else { Vec::new() };
                 named(&mut next, &proj.items)?;
                 scope = next;
             }
-            Clause::Set { .. } | Clause::Remove { .. } | Clause::Delete { .. } | Clause::Foreach { .. } | Clause::Use { .. } => {}
-            Clause::CallSubquery { query, .. } => match query.as_ref() {
-                Query::Single(body) => match body.clauses.last() {
-                    Some(Clause::Return { proj }) if !proj.star => named(&mut scope, &proj.items)?,
-                    Some(Clause::Return { .. }) => return None,
-                    // A unit subquery returns nothing.
-                    _ => {}
-                },
-                Query::Union { .. } => return None,
-            },
+            Clause::Set { .. } | Clause::Remove { .. } | Clause::Delete { .. } | Clause::Foreach { .. } | Clause::Use { .. } | Clause::Finish => {}
+            Clause::CallSubquery { query, batches, .. } => {
+                match query.as_ref() {
+                    Query::Single(body) => match body.clauses.last() {
+                        Some(Clause::Return { proj }) if !proj.star => named(&mut scope, &proj.items)?,
+                        Some(Clause::Return { .. }) => return None,
+                        // A unit subquery returns nothing.
+                        _ => {}
+                    },
+                    Query::Union { .. } => return None,
+                }
+                if let Some(status) = batches.as_ref().and_then(|b| b.status.as_ref()) {
+                    add(&mut scope, status);
+                }
+            }
             Clause::CallProcedure { yields, .. } if !yields.is_empty() => {
                 for (name, alias) in yields {
                     add(&mut scope, alias.as_ref().unwrap_or(name));
@@ -5593,6 +6651,8 @@ fn subqueries_last(q: &SingleQuery) -> Option<SingleQuery> {
                 None => (*p).clone(),
             })
             .collect();
+        // `has_subquery`: these are the operands that are MOVED. One that asks
+        // for an embedding stays where it is written.
         let first_opaque = parts.iter().position(|p| p.has_subquery());
         let last_cheap = parts.iter().rposition(|p| !p.has_subquery());
         if let (Some(fo), Some(lc)) = (first_opaque, last_cheap) {
@@ -5838,6 +6898,8 @@ fn factored_window(q: &SingleQuery, first: usize, end: usize, scope: &[String]) 
             let maps = std::iter::once(&path.start.props)
                 .chain(path.hops.iter().flat_map(|(r, n)| [&r.props, &n.props]));
             for m in maps.flatten() {
+                // `has_subquery`, here and below: a question of names, which a body
+                // hides. A window apart is asked for fewer rows, never for more.
                 if m.has_subquery() || m.calls_nondeterministic() {
                     return None;
                 }
@@ -6016,6 +7078,8 @@ fn run_factored_window(
     let mut held = crate::stmt_memory::Charge::new();
     let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
     let mut order_keys: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
+    // The factors no incoming row found anything for ([`hold_what_was_not_found`]).
+    let mut none = vec![!rows.is_empty() && graph.records_hop_reads(); factors.len()];
     for group in &groups {
         crate::cancel::check()?;
         let mut incoming: Vec<Row> = group.iter().map(|&ri| rows[ri].clone()).collect();
@@ -6040,6 +7104,7 @@ fn run_factored_window(
                 incoming.clone()
             };
             let matched = exec_match(graph, pattern, *where_, true, driving, params, demand, None)?;
+            none[f] = none[f] && found_none(pattern, &template, &matched);
             if held.counting() {
                 held.set(crate::stmt_memory::rows_bytes(&matched))?;
             }
@@ -6070,6 +7135,13 @@ fn run_factored_window(
         }
         order_keys.push(order);
         out_rows.push(out);
+    }
+    for (f, (pattern, where_, _)) in factors.iter().enumerate() {
+        if let (true, Some(cond), Some(first)) = (none[f], *where_, rows.first()) {
+            wheres_asked(graph, pattern, cond, &q.clauses[w.first + f + 1..], &|v| first.contains_key(v), params)
+                .iter()
+                .for_each(|a| a.hold(graph, None));
+        }
     }
     Ok(Some(project_tail(graph, proj, params, columns, out_rows, order_keys)?))
 }
@@ -6112,7 +7184,7 @@ fn factor_aggregate(
         } else {
             compute_aggregate(graph, &site.name, site.distinct, &site.args, site.star, rows, params)?
         };
-        p.insert(format!("__agg{i}"), v);
+        p.insert(format!("\u{0}agg{i}"), v);
     }
     let template = rows.first().cloned().unwrap_or_default();
     Ok(Some(eval_expr(graph, &rewritten, &template, &p)?))
@@ -6134,8 +7206,28 @@ pub(crate) fn run_single(
     graph: &Graph,
     q: &SingleQuery,
     params: &BTreeMap<String, Value>,
-    mut rows: Vec<Row>,
+    rows: Vec<Row>,
 ) -> Result<QueryResult, RunError> {
+    run_single_seeded(graph, q, params, rows, PlainNames::default())
+}
+
+/// [`run_single`] over rows a CALL or a FOREACH made: `seeds`, their names
+/// that hold no entity ([`names_without_entities`]).
+fn run_single_seeded(
+    graph: &Graph,
+    q: &SingleQuery,
+    params: &BTreeMap<String, Value>,
+    mut rows: Vec<Row>,
+    mut seeds: PlainNames,
+) -> Result<QueryResult, RunError> {
+    if !seeds.is_empty() {
+        // Of the names the row has: one a body did not import is its own.
+        let row = rows.first();
+        let had = |n: &&String| row.is_some_and(|r| r.contains_key(n));
+        seeds = seeds.iter().filter(had).cloned().collect();
+    }
+    // What a body has from around, for its aggregates over no row.
+    let _around = from_around::hold(q, &rows)?;
     // A statement's arm that begins `USE NAMESPACE` of another namespace runs
     // on that namespace, whole (`federation.rs`). A CALL body's arm is sent
     // there by its CALL, which knows what it imports.
@@ -6149,7 +7241,7 @@ pub(crate) fn run_single(
     // same class, by name, before running anything.
     if let Some(last) = q.clauses.last() {
         let concluding_reader = match last {
-            Clause::Match { .. } | Clause::Search(_) => Some("MATCH"),
+            Clause::Match { .. } | Clause::Search(_) | Clause::MatchPaths(_) => Some("MATCH"),
             Clause::Unwind { .. } => Some("UNWIND"),
             Clause::With { .. } => Some("WITH"),
             _ => None,
@@ -6168,6 +7260,10 @@ pub(crate) fn run_single(
     // new address, which the lookup would not recognise. The rewrites keep
     // the concluding RETURN's columns, so the demand holds for their result.
     let call_out = call_output_demand_for(q);
+    // A map's value or a SKIP or LIMIT that calls `rand()` is put where it is
+    // drawn as often as Cypher says (ledger L-2760).
+    let settled = draws_settled(graph, q, params, &rows);
+    let q: &SingleQuery = settled.as_ref().unwrap_or(q);
     // Fix 45: a `type(r) IN [...]` / `type(r) = '…'` conjunct over an
     // untyped hop folds into the hop's types before ANY path sees the
     // statement — the recognisers, the fused pass and the general path
@@ -6184,6 +7280,9 @@ pub(crate) fn run_single(
     // recogniser reads the statement.
     let constant_folded = fold_constant_conjuncts(graph, q, params)?;
     let q: &SingleQuery = constant_folded.as_ref().unwrap_or(q);
+    // And a map's value that asks for an embedding of nothing of a row's.
+    let told = constant_embeddings_told(graph, q, params);
+    let (q, params): (&SingleQuery, &BTreeMap<String, Value>) = told.as_ref().map_or((q, params), |(q, params)| (q, params));
     // Fix 53: every WHERE's subquery operands move behind its cheap ones,
     // for every path below alike.
     let ordered = subqueries_last(q);
@@ -6230,6 +7329,28 @@ pub(crate) fn run_single(
     if seeded && !dead {
         counted!("interp.recognisers passed over for a seed that binds what the statement reads");
     }
+    // A PAGE IN ITS INDEX'S ORDER (ledger L-2780), before the recognisers, whose
+    // columnar projection would read the whole label's columns for it. Its nodes
+    // are the rows the rest of the statement runs on, its first projection with
+    // its ORDER BY, SKIP and LIMIT among it: what sorts, pages and shows them is
+    // what always did.
+    if !dead && !seeded && !recording {
+        if let Some(page) = index_page::index_order_page(graph, q, params, &rows[0])? {
+            counted!(CLAIMED_INDEX_ORDER_PAGE);
+            let rest = SingleQuery { clauses: q.clauses[1..].to_vec() };
+            return run_single(graph, &rest, params, page);
+        }
+        // THE NODES A POINT INDEX NAMES, each a row with the node bound: the
+        // statement runs over them as it is written.
+        if let Some((rows, _held)) = point_seek::starts(graph, q, params, &rows[0])? {
+            return run_single(graph, q, params, rows);
+        }
+        if read_only {
+            if let Some((rest, rows, _held)) = point_seek::starts_later(graph, q, params, &rows[0])? {
+                return run_single(graph, &rest, params, rows);
+            }
+        }
+    }
     // FIRST PASS: every recogniser sees the ORIGINAL clauses — the
     // multi-MATCH operators (the IC5 hash join and friends) keep every
     // shape they already claim, untouched.
@@ -6257,6 +7378,31 @@ pub(crate) fn run_single(
             counted!("interp.consecutive matches fused for the recognisers");
             if let Some(r) = try_recognisers(graph, &f, params)? {
                 return Ok(r);
+            }
+        }
+    }
+    // THE FIRST AGGREGATE OF SEVERAL (ledger L-2777): every recogniser takes a
+    // statement whole, and one aggregate over a chain is all any of them takes,
+    // so `MATCH .. WITH max(m.t) AS l RETURN count(l)` made a row of every
+    // relationship for a second projection over one row. The MATCH and its first
+    // aggregate are offered as a statement of their own, and what follows runs
+    // on the rows they leave, as it runs after a prefix cut below.
+    if !dead && !seeded && !recording {
+        if let Some((head, having, rest)) = first_aggregate_apart(q) {
+            let claimed = match try_recognisers(graph, &head, params)? {
+                Some(r) => Some(r),
+                None => match fuse_consecutive_matches(&head) {
+                    Some(f) => try_recognisers(graph, &f, params)?,
+                    None => None,
+                },
+            };
+            if let Some(QueryResult { columns, rows: aggregated }) = claimed {
+                counted!("interp.the first aggregate of several was answered apart from what follows it");
+                let mut left = Projected { columns, rows: aggregated }.into_rows()?;
+                if let Some(w) = having {
+                    left = filter_rows(graph, left, w, params)?;
+                }
+                return run_single(graph, &rest, params, left);
             }
         }
     }
@@ -6342,6 +7488,12 @@ pub(crate) fn run_single(
         }
     }
     let mut result: Option<QueryResult> = None;
+    // The batches of CALL { .. } IN TRANSACTIONS begun so far: a batch's name
+    // in its status.
+    let mut batches_begun = 0u64;
+    // What trying them again under RETRY has cost: its time is the statement's,
+    // and every CALL's of it.
+    let mut repeats = crate::batch_retry::Repeats::default();
     // The current column names — tracked so `*` can still expand when a clause
     // leaves ZERO rows (its schema is known from the query structure regardless).
     let mut schema: Vec<String> = match head_columns {
@@ -6354,13 +7506,18 @@ pub(crate) fn run_single(
     // What a clause leaves for the next is held until the next takes it:
     // counted between the two (ledger L-2056).
     let mut rows_held = crate::stmt_memory::Charge::new();
+    // What a MATCH's WHERE asked, where the WITH after it cuts its rows to a page:
+    // registered once the page's end is known.
+    let mut paged: Option<(Vec<WhereAsked>, PageAsked<'_>)> = None;
     // Past a factored window (ledger L-2380) the loop resumes after its
     // projection.
     let mut resume = 0usize;
+    let plain_at = names_without_entities(&q.clauses, seeds);
     for (i, clause) in q.clauses.iter().enumerate().skip(start) {
         if i < resume {
             continue;
         }
+        let plain: PlainNames = plain_at.get(i).cloned().unwrap_or_default();
         if result.is_some() {
             return Err(RunError::Semantic("RETURN must be the final clause".into()));
         }
@@ -6390,6 +7547,8 @@ pub(crate) fn run_single(
             // The namespace this arm reads was chosen before it ran: the arm
             // is running on it (`federation::run_arm`).
             Clause::Use { .. } => {}
+            // The rows the clause before it left are nobody's.
+            Clause::Finish => rows = Vec::new(),
             Clause::Match {
                 optional,
                 pattern,
@@ -6401,13 +7560,35 @@ pub(crate) fn run_single(
                 // Fix 51: what the REST of the statement reads of each
                 // variable this MATCH binds — the matcher binds its hop
                 // ends to that demand instead of in full.
-                let demand = demands_after(&q.clauses[i + 1..]);
+                let demand = demands_or_stop(&q.clauses[i + 1..])?;
                 // What the WITH right after it keeps of its rows, where that is
                 // their first n (ledger L-2335).
                 let cap = if *optional {
                     None
                 } else {
                     RowCap::of_the_with_after(graph, q.clauses.get(i + 1), where_.as_ref(), params)
+                };
+                // WHAT THE WHERE FIXES ITS STARTS BY, registered as a map is. Only a
+                // clause that runs, and a transaction that validates what it reads;
+                // and only where these clauses write. Ones that only read register
+                // what they did not find, below.
+                let holds = where_.is_some() && graph.records_hop_reads() && q.may_write();
+                if let (true, Some(w), Some(row)) = (holds, where_, rows.first()) {
+                    let mut asked = wheres_asked(graph, pattern, w, &q.clauses[i + 1..], &|v| row.contains_key(v), params);
+                    // A LIST IS REGISTERED BY THE ROAD THAT SEEKS IT, or walks the label
+                    // for it, one restriction a value. That road seeks only where the
+                    // transaction has room for the whole list: held here first, one that
+                    // fits once and not twice would find no room and walk the label.
+                    asked.retain(|a| !a.by_a_list);
+                    let page = if *optional || rows.len() > 1 { None } else { PageAsked::of(q, i) };
+                    match page {
+                        Some(page) => paged = Some((asked, page)),
+                        None => asked.iter().for_each(|a| a.hold(graph, None)),
+                    }
+                }
+                let looks = match (where_, rows.first()) {
+                    (Some(w), Some(row)) if graph.records_hop_reads() && !q.may_write() => Some((w, row.clone())),
+                    _ => None,
                 };
                 // Fix 101: a required hop over a dead type — no row, no seed.
                 rows = if !*optional && pattern_has_dead_hop(graph, pattern) {
@@ -6424,6 +7605,14 @@ pub(crate) fn run_single(
                         cap,
                     )?
                 };
+                // As a stage that streams does ([`hold_what_was_not_found`]).
+                if let Some((w, first)) = looks {
+                    if found_none(pattern, &first, &rows) {
+                        wheres_asked(graph, pattern, w, &q.clauses[i + 1..], &|v| first.contains_key(v), params)
+                            .iter()
+                            .for_each(|a| a.hold(graph, None));
+                    }
+                }
             }
             Clause::Unwind { expr, alias } => {
                 schema.push(alias.clone());
@@ -6477,6 +7666,14 @@ pub(crate) fn run_single(
                 let projected = project(graph, proj, rows, params, &schema)?;
                 schema = projected.columns.clone();
                 rows = projected.into_rows()?;
+                if let Some((asked, page)) = paged.take() {
+                    match page.end(graph, &rows, params)? {
+                        // As many as it wanted, in no order: any others would do.
+                        PageEnd::Any => {}
+                        PageEnd::At(end) => asked.iter().for_each(|a| a.hold(graph, Some(&end))),
+                        PageEnd::NotKnown => asked.iter().for_each(|a| a.hold(graph, None)),
+                    }
+                }
                 if let Some(w) = where_ {
                     rows = filter_rows(graph, rows, w, params)?;
                 }
@@ -6516,270 +7713,32 @@ pub(crate) fn run_single(
                 on_match,
             } => {
                 schema.extend(path_vars(path));
-                let mut out = Vec::new();
-                let began = writes_so_far();
-                let create_reads: Vec<Reads> = on_create.iter().map(Reads::of_item).collect();
-                let match_reads: Vec<Reads> = on_match.iter().map(Reads::of_item).collect();
-                // What this MERGE's items and the clauses after it read of
-                // its start, which a match between two bound nodes reads it
-                // again for (ledger L-2337); `None`: the whole record.
-                let after_merge = path.start.var.as_ref().map(|_| demands_after(&q.clauses[i..]));
-                let start_demand = path.start.var.as_ref().zip(after_merge.as_ref()).and_then(|(v, d)| {
-                    match (d.contains_key(DEMAND_EVERYTHING), d.get(v)) {
-                        (false, Some(VarDemand::Props(set))) => Some(set.clone()),
-                        _ => None,
-                    }
-                });
-                // And as a read's demand (ledger L-2522): that it is there,
-                // its labels, and what they read of it.
-                let start_read = match (path.start.var.as_deref(), after_merge.as_ref()) {
-                    (Some(v), Some(d)) => start_read_demand(graph, Some(d), Some(v), &None),
-                    _ => engram_store::ReadDemand::WHOLE,
-                };
-                for row in rows {
-                    crate::cancel::check()?;
-                    merge_no_null_props(graph, path, &row, params)?;
-                    // A single-node MERGE's match is a scan a concurrent
-                    // create can phantom into: register it, so the loser of
-                    // that race aborts and re-runs instead of committing a
-                    // duplicate (with no constraint to catch it).
-                    if path.hops.is_empty() {
-                        note_row_restriction(graph, &path.start, &row, params, true, StartWhere::NoWhere)?;
-                    }
-                    let matched = match merge_match_between_bound_ends(graph, path, &row, params, start_demand.as_ref(), start_read)? {
-                        Some(matched) => matched,
-                        None => match_path(graph, path, &row, params, true, StartWhere::NoWhere)?,
-                    };
-                    if matched.is_empty() {
-                        // THE RACE WINDOW, made reachable on purpose: a test
-                        // hook fires here once, standing in for another writer
-                        // whose commit lands between this MERGE's empty match
-                        // and its create. The sim sweep cannot race real
-                        // threads and stay deterministic, and the convergence
-                        // below is a declared state the sweep must reach.
-                        if let Some(hook) = graph.take_merge_race_hook() {
-                            hook(graph);
-                        }
-                        let mut r = row.clone();
-                        // Fix 75: a refusal an EARLIER statement left on this
-                        // thread must not name the winner here.
-                        let _ = graph.take_unique_refusal();
-                        match exec_create_path(graph, path, &mut r, params, true) {
-                            Ok(()) => {
-                                sometimes!("interp.merge created", true);
-                                apply_set_items(graph, on_create, &create_reads, &mut r, params, began)?;
-                                out.push(r);
-                            }
-                            // MERGE LOST THE RACE.
-                            //
-                            // Two concurrent MERGEs of one value can both find
-                            // nothing and both take the create arm. The loser's
-                            // create then meets the winner's COMMITTED
-                            // uniqueness marker and gets a ConstraintViolation —
-                            // which is a hard error the Bolt retry loop does not
-                            // re-run, so `MERGE` surfaced a violation to a
-                            // client instead of converging. Measured at roughly
-                            // 1 run in 4 of the racing-merge test.
-                            //
-                            // A re-MATCH is the exact discriminator, and it
-                            // TERMINATES: if the value is now visible the race
-                            // is over and this row takes the match arm; if it
-                            // still is not, the violated constraint is about
-                            // something other than the merged pattern and the
-                            // violation is genuine, so it surfaces unchanged.
-                            // Mapping the error to a conflict unconditionally
-                            // would instead spin a real violation up to the
-                            // retry bound before reporting it.
-                            Err(RunError::Graph(GraphError::ConstraintViolation(why))) => {
-                                // Fix 75: the re-match MISSED the winner about
-                                // 1–3 % of the racing-merge test's runs (gate72
-                                // under load; v135 1/91 and v136 3/86 alone):
-                                // the constraint check had just proved the
-                                // winner LIVE by a record read, but the
-                                // re-match seeks through the scoped index,
-                                // and a commit records the log entries that
-                                // advance the index's epoch AFTER it publishes
-                                // its rows — in that window the cached index
-                                // reads as current and does not hold the
-                                // winner. Two levers, in order: the refusal
-                                // names the winner, so a hop-less pattern
-                                // binds it BY ID and tests it with the same
-                                // `node_satisfies` a match would (a record
-                                // read, never a derived structure); anything
-                                // else settles behind the in-flight writers
-                                // — the fence a commit holds until its entries
-                                // are recorded — and only then re-matches.
-                                let refused = graph.take_unique_refusal();
-                                let mut now: Vec<Row> = Vec::new();
-                                if let (Some((false, id)), true) = (refused, path.hops.is_empty()) {
-                                    if let Some(node) = graph.node(id)? {
-                                        if node_satisfies(graph, &node, &path.start, &row, params)?
-                                        {
-                                            counted!(
-                                                "interp.merge converged on the refusing node by id"
-                                            );
-                                            let mut r = row.clone();
-                                            if let Some(v) = &path.start.var {
-                                                r.insert(v.clone(), node);
-                                            }
-                                            now.push(r);
-                                        }
-                                    }
-                                }
-                                if now.is_empty() {
-                                    graph.settle_in_flight_writers();
-                                    now = match_path(graph, path, &row, params, true, StartWhere::NoWhere)?;
-                                }
-                                if now.is_empty() {
-                                    return Err(RunError::Graph(GraphError::ConstraintViolation(
-                                        why,
-                                    )));
-                                }
-                                sometimes!(
-                                    "interp.merge converged after losing a create race",
-                                    true
-                                );
-                                counted!("interp.merge races converged");
-                                for mut r in now {
-                                    apply_set_items(graph, on_match, &match_reads, &mut r, params, began)?;
-                                    out.push(r);
-                                }
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    } else {
-                        for mut r in matched {
-                            apply_set_items(graph, on_match, &match_reads, &mut r, params, began)?;
-                            out.push(r);
-                        }
-                    }
+                rows = merge_rows(graph, q, i, path, on_create, on_match, params, rows, &plain)?;
+            }
+            Clause::Named(n) => {
+                match &n.clause {
+                    Clause::Match { pattern, .. } | Clause::Create { pattern } => schema.extend(pattern.paths.iter().flat_map(path_vars)),
+                    Clause::Merge { path, .. } => schema.extend(path_vars(path)),
+                    _ => {}
                 }
-                read_what_was_written(graph, &mut out, began, &q.clauses[i + 1..])?;
-                rows = out;
+                rows = named::run(graph, n, std::mem::take(&mut rows), params, &q.clauses[i + 1..], &plain, q.may_write())?;
             }
             Clause::Set { items } => {
                 let began = writes_so_far();
                 let reads: Vec<Reads> = items.iter().map(Reads::of_item).collect();
+                let mut inside = Inside::since(began, &plain);
                 for row in &mut rows {
                     crate::cancel::check()?;
-                    apply_set_items(graph, items, &reads, row, params, began)?;
+                    apply_set_items(graph, items, &reads, row, params, &mut inside)?;
                 }
-                read_what_was_written(graph, &mut rows, began, &q.clauses[i + 1..])?;
+                drop(inside);
+                read_what_was_written(graph, &mut rows, began, &q.clauses[i + 1..], &plain)?;
             }
             Clause::Remove { items } => {
-                let began = writes_so_far();
-                for row in &mut rows {
-                    crate::cancel::check()?;
-                    let mut at = RowReads::begin();
-                    for item in items {
-                        match item {
-                            RemoveItem::Prop { base, key } => {
-                                // A base that is not the binding itself may
-                                // read what was written before it.
-                                if !matches!(base, Expr::Var(_)) {
-                                    read_before(graph, row, &Reads::of_expr(base), began, &mut at)?;
-                                }
-                                let target = eval_expr(graph, base, row, params)?;
-                                if matches!(target, Value::Peer { .. }) {
-                                    return Err(crate::federation::peer_refused(var_named(base), "REMOVE"));
-                                }
-                                set_entity_prop(graph, &target, key, &Value::Null)?;
-                            }
-                            RemoveItem::Labels { var, labels } => {
-                                match row.get(var) {
-                                    // openCypher IGNORES REMOVE on a null entity.
-                                    Some(target @ Value::Node { id, .. }) => {
-                                        graph.remove_labels(*id, labels)?;
-                                        note_write(target, true)?;
-                                    }
-                                    Some(Value::Null) => {}
-                                    Some(Value::Peer { .. }) => {
-                                        return Err(crate::federation::peer_refused(Some(var.as_str()), "REMOVE"));
-                                    }
-                                    _ => {
-                                        return Err(RunError::Semantic(format!(
-                                            "REMOVE labels needs a bound node, `{var}` is not one"
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                read_what_was_written(graph, &mut rows, began, &q.clauses[i + 1..])?;
+                remove_from_rows(graph, q, i, items, params, &mut rows, &plain)?;
             }
             Clause::Delete { detach, exprs } => {
-                // DELETE is idempotent WITHIN a statement: the same entity can
-                // arrive on more than one row (an undirected match binds each
-                // relationship in both orientations; DETACH DELETE removes a
-                // relationship a later row also names), and re-deleting it is a
-                // no-op, not a "does not exist" error. Other failures (a still-
-                // connected node under a non-detach DELETE) still propagate.
-                let swallow_missing = |r: Result<(), GraphError>| -> Result<(), RunError> {
-                    match r {
-                        Ok(()) | Err(GraphError::Missing(..)) => Ok(()),
-                        Err(e) => Err(e.into()),
-                    }
-                };
-                // Gather every node and relationship across ALL rows and delete
-                // targets (a path/list/map deletes each entity it holds), then
-                // remove RELATIONSHIPS before NODES — so a non-detach delete of a
-                // node still joined by another target's relationship does not trip
-                // StillConnected (`DELETE p0, p1` over two paths sharing a node).
-                let (mut rel_ids, mut node_ids) = (Vec::new(), Vec::new());
-                for row in &rows {
-                    crate::cancel::check()?;
-                    for e in exprs {
-                        let target = eval_expr(graph, e, row, params)?;
-                        if matches!(target, Value::Peer { .. }) {
-                            return Err(crate::federation::peer_refused(var_named(e), "DELETE"));
-                        }
-                        let mut stack = vec![target];
-                        while let Some(item) = stack.pop() {
-                            match item {
-                                Value::Null => {}
-                                // One a list or a map held.
-                                Value::Peer { .. } => {
-                                    return Err(crate::federation::peer_refused(None, "DELETE"));
-                                }
-                                Value::Node { id, .. } => node_ids.push(id),
-                                Value::Rel { id, .. } => rel_ids.push(id),
-                                // A PATH deletes every node and relationship it
-                                // holds (DETACH DELETE of a whole path); its trail
-                                // recurses exactly like a list.
-                                Value::List(inner) | Value::Path(inner) => {
-                                    stack.extend((inner).iter().cloned())
-                                }
-                                Value::Map(m) => stack.extend(m.into_values()),
-                                other => {
-                                    return Err(RunError::Semantic(format!(
-                                        "DELETE takes nodes or relationships, got {}",
-                                        other.type_name()
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                }
-                // Mark them deleted for the rest of the statement: a later
-                // `RETURN d.prop` / `labels(d)` on a snapshot still in a row must
-                // raise DeletedEntityAccess, which the graph alone cannot detect.
-                note_deleted(node_ids.iter().copied(), rel_ids.iter().copied());
-                // A check beside every delete, as beside every other write
-                // clause's write: a detach delete is a node's write and its
-                // relationships', and with a read of the flag only every
-                // 1,024 of them a stop waited 135 to 185 ms for its next one
-                // in a debug build alone, deleting on after its flag until
-                // it came (ledger L-1717; the cancellation corpus's write
-                // loop holds it by the graph's clock).
-                for id in rel_ids {
-                    crate::cancel::check()?;
-                    swallow_missing(graph.delete_rel(id))?;
-                }
-                for id in node_ids {
-                    crate::cancel::check()?;
-                    swallow_missing(graph.delete_node(id, *detach))?;
-                }
+                delete_of_rows(graph, *detach, exprs, params, &rows)?;
             }
             Clause::Foreach {
                 var,
@@ -6790,94 +7749,65 @@ pub(crate) fn run_single(
                 // earlier row's and an earlier item's alike, and the clauses
                 // after read what every body wrote (ledger L-2231).
                 let began = writes_so_far();
-                let body_reads = Reads::of(&demands_after(updates));
+                let body_reads = [Reads::of(&demands_after(updates))];
+                let source_reads = [Reads::of_expr(source)];
+                let mut inside = Inside::since(began, &plain);
+                // Nor do the items of a list that holds none.
+                let items_plain = holds_no_entity(source, &plain);
+                // The items' name may be one the row has already, for a value
+                // of another making.
+                let of_the_row = plain.iter().filter(|n| *n != var);
+                let body_plain: PlainNames = of_the_row.chain(items_plain.then_some(var)).cloned().collect();
                 for row in &mut rows {
                     crate::cancel::check()?;
+                    let mut at = RowReads::begin();
+                    read_before(graph, row, &source_reads[0], began, &mut at)?;
                     // A value that is not a list is iterated as a list of
                     // that value, once, as Neo4j iterates it and as UNWIND
                     // unwinds it (ledger L-2176). Null iterates nothing.
-                    let list = match eval_expr(graph, source, row, params)? {
+                    let evaluated = {
+                        let renewed = inside.row(graph, row, &source_reads, &mut at)?;
+                        eval_expr(graph, source, renewed.as_ref().map_or(&*row, |f| &f.row), params)?
+                    };
+                    let list = match evaluated {
                         Value::Null => Vec::new().into(),
                         Value::List(items) => items,
                         other => vec![other].into(),
                     };
-                    let mut at = RowReads::begin();
+                    let listed = writes_so_far();
+                    let mut looks = 0usize;
                     for item in list.iter() {
                         crate::cancel::check()?;
-                        read_before(graph, row, &body_reads, began, &mut at)?;
-                        let mut inner = row.clone();
-                        inner.insert(var.clone(), item.clone());
+                        read_before(graph, row, &body_reads[0], began, &mut at)?;
+                        let mut inner = match inside.row(graph, row, &body_reads, &mut at)? {
+                            Some(renewed) => renewed.row,
+                            None => row.clone(),
+                        };
+                        // One node may be more than one item.
+                        let fresh = if items_plain || writes_so_far() == listed {
+                            None
+                        } else {
+                            counted!("interp.a value was looked through for what its statement wrote");
+                            read_again_inside(graph, item, listed, &mut looks)?
+                        };
+                        inner.insert(var.clone(), fresh.unwrap_or_else(|| item.clone()));
                         let sub = SingleQuery {
                             clauses: updates.clone(),
                         };
-                        let _ = run_single(graph, &sub, params, vec![inner])?;
+                        let _ = run_single_seeded(graph, &sub, params, vec![inner], std::rc::Rc::clone(&body_plain))?;
                     }
                 }
-                read_what_was_written(graph, &mut rows, began, &q.clauses[i + 1..])?;
+                read_what_was_written(graph, &mut rows, began, &q.clauses[i + 1..], &plain)?;
             }
-            Clause::CallSubquery { query, imports, .. } if crate::federation::query_elsewhere(graph, query) => {
-                rows = crate::federation::call(graph, query, imports, params, rows)?;
+            Clause::CallSubquery { query, imports, optional, .. } if crate::federation::query_elsewhere(graph, query) => {
+                rows = crate::federation::call(graph, query, imports, *optional, params, rows)?;
             }
-            Clause::CallSubquery {
-                query,
-                in_transactions,
-                rows_per_transaction,
-                imports,
-            } => {
-                // `IN TRANSACTIONS` (ledger L-2211): within a statement's
-                // transaction, what the statement read before this clause
-                // ends with it, each batch of rows commits before the next
-                // begins, and a fresh transaction carries the rest.
-                let batch = if *in_transactions {
-                    // A follower replay's statement (ledger L-2378) is in an
-                    // explicit transaction, the replay's, and runs the clause
-                    // as one `CALL { … }` of it: the batches its primary
-                    // committed one by one commit here with the replay's seq,
-                    // all or nothing. Any other explicit transaction refuses it.
-                    let replay = graph.in_explicit_txn() && crate::follower::in_replay();
-                    if graph.in_explicit_txn() && !replay {
-                        return Err(RunError::Semantic(
-                            "A query with 'CALL { ... } IN TRANSACTIONS' can only be executed in an implicit \
-                             transaction, but tried to execute in an explicit transaction."
-                                .into(),
-                        ));
-                    }
-                    // Its batches are transactions of their own, and a write
-                    // before it would be the outer statement's, in none of
-                    // them: Neo4j refuses it, and so does this.
-                    if q.clauses[..i].iter().any(Clause::may_write) {
-                        return Err(RunError::Semantic(
-                            "CALL { ... } IN TRANSACTIONS after a write clause is not supported".into(),
-                        ));
-                    }
-                    let n = match rows_per_transaction {
-                        None => 1_000,
-                        Some(e) => match eval_expr(graph, e, &Row::new(), params)? {
-                            Value::Int(n) if n > 0 => usize::try_from(n).unwrap_or(usize::MAX),
-                            other => {
-                                let said = match &other {
-                                    Value::Int(n) => n.to_string(),
-                                    Value::Str(s) => s.clone(),
-                                    v => v.type_name().to_string(),
-                                };
-                                return Err(RunError::Semantic(format!(
-                                    "Invalid input. '{said}' is not a valid value. Must be a positive integer."
-                                )));
-                            }
-                        },
-                    };
-                    if replay {
-                        counted!("interp.a follower replay ran CALL IN TRANSACTIONS as one CALL of its transaction");
-                        None
-                    } else {
-                        graph.in_txn().then_some(n)
-                    }
-                } else {
-                    None
-                };
-                if batch.is_some() {
-                    graph.commit_installed_and_renew()?;
-                }
+            Clause::CallSubquery { batches: Some(_), .. } => {
+                rows = call_in_transactions(
+                    graph, q, i, params, rows, &plain, &mut schema, &mut batches_begun, &mut repeats,
+                )?;
+            }
+            Clause::CallSubquery { query, imports, optional, batches: None } => {
                 // What the clauses after this CALL read of each column the
                 // body returns: the body's concluding RETURN binds a returned
                 // node to that rather than in full (`plan_stage`).
@@ -6898,101 +7828,39 @@ pub(crate) fn run_single(
                     Query::Single(s) => vec![Reads::of(&demands_after(&s.clauses))],
                     Query::Union { arms, .. } => arms.iter().map(|s| Reads::of(&demands_after(&s.clauses))).collect(),
                 };
-                // One run of the rows, or a batch of them a transaction.
-                let per = batch.unwrap_or(usize::MAX).max(1);
-                let limit = graph.autocommit_retry_limit().max(1);
-                let mut from = 0usize;
-                while from < rows.len() {
-                    let to = from.saturating_add(per).min(rows.len());
-                    let mark = out.len();
-                    let mut tries = 0u32;
-                    let mut gone_before: Option<(&'static str, u64)> = None;
-                    loop {
-                        let mut body = || -> Result<(), RunError> {
-                            for row in &rows[from..to] {
-                                let mut row = row.clone();
-                                let mut at = RowReads::begin();
-                                for reads in &body_reads {
-                                    read_before(graph, &mut row, reads, began, &mut at)?;
-                                }
-                                let sub = run_query_seeded(graph, query, imports, params, &row)?;
-                                if sub.columns.is_empty() {
-                                    out.push(row);
-                                    held.rows(out.len(), || out.last().map_or(0, crate::stmt_memory::row_bytes))?;
-                                } else {
-                                    for sub_row in &sub.rows {
-                                        let mut r = row.clone();
-                                        for (c, v) in sub.columns.iter().zip(sub_row) {
-                                            r.insert(c.clone(), v.clone());
-                                        }
-                                        out.push(r);
-                                        held.rows(out.len(), || out.last().map_or(0, crate::stmt_memory::row_bytes))?;
-                                    }
-                                }
-                            }
-                            Ok(())
-                        };
-                        // Each attempt counted apart, kept once its batch
-                        // commits: one a conflict runs again is not the
-                        // statement's (ledger L-2371).
-                        let (ran, counted) = crate::counts::attempt(&mut body);
-                        if batch.is_none() {
-                            ran?;
-                            crate::counts::keep(counted);
-                            break;
-                        }
-                        // A failed batch is undone; the ones before it stand.
-                        // One that met a conflict as it ran — a write whose
-                        // target was committed after the batch's transaction
-                        // began (ledger L-2630) — runs again as one whose
-                        // commit lost does, within the same bound: its rows
-                        // and its counts go with the attempt.
-                        // So does one that met an entity another's commit
-                        // took (ledger L-2704): asked while the batch's
-                        // transaction, which knows its own, still stands.
-                        // Once an entity: the batch's rows are the ones the
-                        // clauses before this one matched, the same at every
-                        // attempt. Gone again at the next, the entity is one of
-                        // theirs, and no attempt will find it.
-                        if let Err(e) = ran {
-                            let gone = entity_gone(&e);
-                            let met_again = gone.is_some() && gone == gone_before;
-                            gone_before = gone;
-                            let e = taken_by_another(graph, e.lifted());
-                            graph.rollback_installed_and_renew();
-                            if met_again {
-                                return Err(e);
-                            }
-                            if matches!(e, RunError::Graph(GraphError::TxnConflict)) && tries + 1 < limit {
-                                tries += 1;
-                                counted!("interp.CALL IN TRANSACTIONS ran a batch again after a conflict as it ran");
-                                out.truncate(mark);
-                                continue;
-                            }
-                            return Err(e);
-                        }
-                        match graph.commit_installed_and_renew() {
-                            Ok(()) => {
-                                counted!("interp.CALL IN TRANSACTIONS committed a batch");
-                                crate::counts::keep(counted);
-                                break;
-                            }
-                            Err(GraphError::TxnConflict) if tries + 1 < limit => {
-                                tries += 1;
-                                counted!("interp.CALL IN TRANSACTIONS ran a batch again after a conflict");
-                                out.truncate(mark);
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                    from = to;
+                // One run of all the rows, counted once it has ended.
+                if !rows.is_empty() {
+                    let (ran, counted) = crate::counts::attempt(|| {
+                        call_body_over(
+                            graph,
+                            query,
+                            imports,
+                            *optional,
+                            params,
+                            &rows,
+                            began,
+                            &body_reads,
+                            None,
+                            &[],
+                            &[],
+                            &plain,
+                            &mut out,
+                            &mut held,
+                        )
+                    });
+                    ran?;
+                    crate::counts::keep(counted);
                 }
-                read_what_was_written(graph, &mut out, began, &q.clauses[i + 1..])?;
+                read_what_was_written(graph, &mut out, began, &q.clauses[i + 1..], &plain)?;
                 rows = out;
             }
             Clause::Search(s) => {
                 schema.extend(s.binds().cloned());
                 rows = exec_search(graph, s, rows, params)?;
+            }
+            Clause::MatchPaths(m) => {
+                schema.extend(m.binds().cloned());
+                rows = match_paths::run(graph, m, rows, &q.clauses[i + 1..], q.may_write(), params)?;
             }
             Clause::CallProcedure {
                 name,
@@ -7017,7 +7885,9 @@ pub(crate) fn run_single(
                 for c in &cols {
                     schema.push(c.clone());
                 }
+                let began = writes_so_far();
                 rows = call_procedure(graph, name, args, yields, where_.as_ref(), rows, params)?;
+                read_what_was_written(graph, &mut rows, began, &q.clauses[i + 1..], &plain)?;
                 if is_last {
                     sometimes!(
                         "interp.a standalone CALL produced its default columns",
@@ -7058,6 +7928,655 @@ pub(crate) fn run_single(
         columns: Vec::new(),
         rows: Vec::new(),
     }))
+}
+
+/// Runs the body of a `CALL { .. }` over each of `rows`, and leaves in `out` what they become, charged to `held`. `batch`:
+/// the rows a transaction takes, of a CALL whose batches are transactions of their own; `batch_reads` and `holding` are
+/// such a CALL's alone.
+#[allow(clippy::too_many_arguments)]
+fn call_body_over(
+    graph: &Graph,
+    query: &Query,
+    imports: &[String],
+    optional: bool,
+    params: &BTreeMap<String, Value>,
+    rows: &[Row],
+    began: u64,
+    body_reads: &[Reads],
+    batch: Option<usize>,
+    batch_reads: &[Reads],
+    holding: &[String],
+    plain: &PlainNames,
+    out: &mut Vec<Row>,
+    held: &mut crate::stmt_memory::Charge,
+) -> Result<(), RunError> {
+    let mut inside = ReadInside::new();
+    // An attempt's own: what one that was undone read
+    // of its writes is not another's.
+    let mut lists = Inside::since(began, plain);
+    for row in rows {
+        let mut row = row.clone();
+        if batch.is_some() {
+            read_in_its_batch(graph, &mut row, batch_reads)?;
+        }
+        let mut at = RowReads::begin();
+        for reads in body_reads {
+            read_before(graph, &mut row, reads, began, &mut at)?;
+        }
+        // Its lists, maps and paths are read again for the body
+        // alone: the row goes on with those it came with, which
+        // the rows share.
+        let renewed = if batch.is_none() {
+            lists.row(graph, &row, body_reads, &mut at)?.map(|f| f.row)
+        } else if holding.is_empty() {
+            None
+        } else {
+            Some(inside.of_row(graph, &row, holding)?)
+        };
+        let seed = renewed.as_ref().unwrap_or(&row);
+        let sub = run_query_seeded(graph, query, imports, params, seed, plain)?;
+        drop(renewed);
+        if optional && sub.rows.is_empty() {
+            row_with_nulls_for(&mut row, &sub.columns, query);
+            out.push(row);
+            held.rows(out.len(), || out.last().map_or(0, crate::stmt_memory::row_bytes))?;
+        } else if sub.columns.is_empty() {
+            out.push(row);
+            held.rows(out.len(), || out.last().map_or(0, crate::stmt_memory::row_bytes))?;
+        } else {
+            for sub_row in &sub.rows {
+                let mut r = row.clone();
+                for (c, v) in sub.columns.iter().zip(sub_row) {
+                    r.insert(c.clone(), v.clone());
+                }
+                out.push(r);
+                held.rows(out.len(), || out.last().map_or(0, crate::stmt_memory::row_bytes))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the `i`th clause of `q`, a `CALL { .. } IN TRANSACTIONS`, over `rows`: what they become. `batches_begun` and
+/// `repeats` are the statement's, over every such clause of it; `schema` gets the name its status is told by.
+/// A function of its own, so that the frame a run inside a run stands on has none of its locals.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn call_in_transactions(
+    graph: &Graph,
+    q: &SingleQuery,
+    i: usize,
+    params: &BTreeMap<String, Value>,
+    rows: Vec<Row>,
+    plain: &PlainNames,
+    schema: &mut Vec<String>,
+    batches_begun: &mut u64,
+    repeats: &mut crate::batch_retry::Repeats,
+) -> Result<Vec<Row>, RunError> {
+    let Clause::CallSubquery { query, batches: Some(batches), imports, optional } = &q.clauses[i] else {
+        unreachable!("only a CALL IN TRANSACTIONS is run here");
+    };
+    // `IN TRANSACTIONS` (ledger L-2211): within a statement's
+    // transaction, what the statement read before this clause
+    // ends with it, each batch of rows commits before the next
+    // begins, and a fresh transaction carries the rest.
+    // Asked of every such clause before the statement's first
+    // ([`batches_settled`]), and here again of a statement
+    // that came another way.
+    let n = rows_a_batch(graph, q, i, batches, params)?;
+    let batch = if graph.in_explicit_txn() {
+        counted!("interp.a follower replay ran CALL IN TRANSACTIONS as one CALL of its transaction");
+        None
+    } else {
+        graph.in_txn().then_some(n)
+    };
+    if batch.is_some() {
+        graph.commit_installed_and_renew()?;
+    }
+    // What a batch that fails leaves of the statement, and the
+    // name its rows are told by. Only a batch of its own can be
+    // undone alone (`rows_a_batch`).
+    let on_error = batches.on_error;
+    let status = batches.status.as_ref();
+    schema.extend(status.cloned());
+    let returned = match rows.first() {
+        Some(row) if on_error != OnError::Fail => names_a_body_returns(query, imports, row),
+        _ => Vec::new(),
+    };
+    let mut told = crate::stmt_memory::Charge::new();
+    let mut told_bytes = 0u64;
+    // What the clauses after this CALL read of each column the
+    // body returns: the body's concluding RETURN binds a returned
+    // node to that rather than in full (`plan_stage`).
+    let _out = CallOutputDemand::set(query, demands_after(&q.clauses[i + 1..]));
+    let mut out = Vec::new();
+    // The rows the body leaves for every outer row, charged as they
+    // gather (ledger L-2068's review).
+    let mut held = crate::stmt_memory::Charge::new();
+    // A body reads its row as the bodies before it left it, and
+    // the clauses after read what every body wrote (ledger
+    // L-2231).
+    let began = writes_so_far();
+    let body_reads: Vec<Reads> = match query.as_ref() {
+        Query::Single(s) => vec![Reads::of(&demands_after(&s.clauses))],
+        Query::Union { arms, .. } => arms.iter().map(|s| Reads::of(&demands_after(&s.clauses))).collect(),
+    };
+    let batch_reads: Vec<Reads> = match (batch, query.as_ref()) {
+        (None, _) => Vec::new(),
+        (Some(_), Query::Single(s)) => vec![reads_in_a_batch(&s.clauses)],
+        (Some(_), Query::Union { arms, .. }) => arms.iter().map(|s| reads_in_a_batch(&s.clauses)).collect(),
+    };
+    let holding = names_that_hold_entities(&rows, &batch_reads)?;
+    // One run of the rows, or a batch of them a transaction.
+    let per = batch.unwrap_or(usize::MAX).max(1);
+    let limit = graph.autocommit_retry_limit().max(1);
+    let retry_ms = match batch {
+        Some(_) => time_to_retry(graph, batches, params)?,
+        None => None,
+    };
+    let mut from = 0usize;
+    while from < rows.len() {
+        let to = from.saturating_add(per).min(rows.len());
+        let mark = out.len();
+        let mut tries = 0u32;
+        let mut gone_before: Option<(&'static str, u64)> = None;
+        if batch.is_some() {
+            *batches_begun += 1;
+        }
+        // Why the batch failed for good; its transaction is undone.
+        let mut failed: Option<RunError> = None;
+        loop {
+            if batch.is_some() {
+                note_an_attempts_deletes();
+            }
+            // Each attempt counted apart, kept once its batch
+            // commits: one a conflict runs again is not the
+            // statement's (ledger L-2371).
+            let (ran, counted) = crate::counts::attempt(|| {
+                call_body_over(
+                    graph,
+                    query,
+                    imports,
+                    *optional,
+                    params,
+                    &rows[from..to],
+                    began,
+                    &body_reads,
+                    batch,
+                    &batch_reads,
+                    &holding,
+                    plain,
+                    &mut out,
+                    &mut held,
+                )
+            });
+            if batch.is_none() {
+                ran?;
+                crate::counts::keep(counted);
+                break;
+            }
+            // A failed batch is undone; the ones before it stand.
+            // One that met a conflict as it ran — a write whose
+            // target was committed after the batch's transaction
+            // began (ledger L-2630) — runs again as one whose
+            // commit lost does, within the same bound: its rows
+            // and its counts go with the attempt.
+            // So does one that met an entity another's commit
+            // took (ledger L-2704): asked while the batch's
+            // transaction, which knows its own, still stands.
+            // Once an entity: the batch's rows are the ones the
+            // clauses before this one matched, the same at every
+            // attempt. Gone again at the next, the entity is one of
+            // theirs, and no attempt will find it.
+            if let Err(e) = ran {
+                let gone = entity_gone(&e);
+                let met_again = gone.is_some() && gone == gone_before;
+                gone_before = gone;
+                let e = taken_by_another(graph, e.lifted());
+                graph.rollback_installed();
+                undo_the_attempts_deletes();
+                let lost = !met_again && matches!(e, RunError::Graph(GraphError::TxnConflict));
+                // It waits, where it does, between its two
+                // transactions; one is installed again whatever
+                // comes of it.
+                let again = if lost {
+                    repeats.again(graph, tries, limit, retry_ms)
+                } else {
+                    Ok(false)
+                };
+                graph.install_the_next();
+                if again? {
+                    tries += 1;
+                    counted!("interp.CALL IN TRANSACTIONS ran a batch again after a conflict as it ran");
+                    out.truncate(mark);
+                    continue;
+                }
+                failed = Some(e);
+                break;
+            }
+            match graph.commit_installed() {
+                Ok(()) => {
+                    graph.install_the_next();
+                    keep_the_attempts_deletes();
+                    counted!("interp.CALL IN TRANSACTIONS committed a batch");
+                    crate::batches_done::note(to - from);
+                    crate::counts::keep(counted);
+                    break;
+                }
+                Err(GraphError::TxnConflict) => {
+                    undo_the_attempts_deletes();
+                    let again = repeats.again(graph, tries, limit, retry_ms);
+                    graph.install_the_next();
+                    if !again? {
+                        failed = Some(GraphError::TxnConflict.into());
+                        break;
+                    }
+                    tries += 1;
+                    counted!("interp.CALL IN TRANSACTIONS ran a batch again after a conflict");
+                    out.truncate(mark);
+                }
+                Err(e) => {
+                    graph.install_the_next();
+                    undo_the_attempts_deletes();
+                    failed = Some(e.into());
+                    break;
+                }
+            }
+        }
+        repeats.ended();
+        let Some(e) = failed else {
+            if let Some(name) = status {
+                // Said once the commit has returned.
+                let of = status_of(Some((*batches_begun, None)));
+                told_bytes += (out.len() - mark) as u64 * crate::stmt_memory::value_bytes(&of);
+                told.set(told_bytes)?;
+                for row in &mut out[mark..] {
+                    row.insert(name.clone(), of.clone());
+                }
+            }
+            from = to;
+            continue;
+        };
+        let kind = match on_error {
+            OnError::Fail => None,
+            OnError::Continue | OnError::Break => kind_passed_over(&e, crate::access::reach_limited_now()),
+        };
+        let Some(kind) = kind else {
+            return Err(e);
+        };
+        counted!("interp.CALL IN TRANSACTIONS went on past a batch that failed");
+        crate::cancel::check()?;
+        out.truncate(mark);
+        held.rows(out.len(), || 0)?;
+        let mut leave = |rows: &[Row], of: &Value| -> Result<(), RunError> {
+            for row in rows {
+                out.push(row_of_no_batch(row, &returned, status, of));
+                held.rows(out.len(), || out.last().map_or(0, crate::stmt_memory::row_bytes))?;
+            }
+            Ok(())
+        };
+        leave(&rows[from..to], &status_of(Some((*batches_begun, Some(told_of(graph, query, &e, kind))))))?;
+        from = to;
+        if on_error == OnError::Break {
+            leave(&rows[from..], &status_of(None))?;
+            break;
+        }
+    }
+    read_what_was_written(graph, &mut out, began, &q.clauses[i + 1..], plain)?;
+    Ok(out)
+}
+
+/// Runs the `i`th clause of `q`, a MERGE of `path`, over `rows`: what they become.
+/// A function of its own, so that the frame a run inside a run stands on has none of its locals.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn merge_rows(
+    graph: &Graph,
+    q: &SingleQuery,
+    i: usize,
+    path: &PathPattern,
+    on_create: &[SetItem],
+    on_match: &[SetItem],
+    params: &BTreeMap<String, Value>,
+    rows: Vec<Row>,
+    plain: &PlainNames,
+) -> Result<Vec<Row>, RunError> {
+    // One draw a row for what is looked for and what is created
+    // (ledger L-2760).
+    let (named, drawn) = merge_draws_named(path);
+    let path = named.as_ref().unwrap_or(path);
+    let mut out = Vec::new();
+    let began = writes_so_far();
+    let create_reads: Vec<Reads> = on_create.iter().map(Reads::of_item).collect();
+    let match_reads: Vec<Reads> = on_match.iter().map(Reads::of_item).collect();
+    let mut pattern_reads = vec![Reads::of_pattern(path)];
+    pattern_reads.extend(drawn.iter().map(|(_, e)| Reads::of_expr(e)));
+    let mut inside = Inside::since(began, plain);
+    // What this MERGE's items and the clauses after it read of
+    // its start, which a match between two bound nodes reads it
+    // again for (ledger L-2337); `None`: the whole record.
+    let after_merge = path.start.var.as_ref().map(|_| demands_after(&q.clauses[i..]));
+    let start_demand = path.start.var.as_ref().zip(after_merge.as_ref()).and_then(|(v, d)| {
+        match (d.contains_key(DEMAND_EVERYTHING), d.get(v)) {
+            (false, Some(VarDemand::Props(set))) => Some(set.clone()),
+            _ => None,
+        }
+    });
+    // And as a read's demand (ledger L-2522): that it is there,
+    // its labels, and what they read of it.
+    let start_read = match (path.start.var.as_deref(), after_merge.as_ref()) {
+        (Some(v), Some(d)) => start_read_demand(graph, Some(d), Some(v), &None),
+        _ => engram_store::ReadDemand::WHOLE,
+    };
+    // WHAT A MERGE OF ONE NODE READS OF THE NODE IT FINDS (ledger
+    // L-2775): that it is there, its labels, its pattern's keys,
+    // and what this MERGE's items and the clauses after it read of
+    // it. It was the whole record for want of being told, so any
+    // change of the node refused the commit. This MERGE itself is
+    // not among the clauses asked: its pattern restates the node,
+    // which reads as a use of all of it. A pattern with a hop reads
+    // each node of it whole, as it did.
+    let found_read = if path.hops.is_empty() && path.var.is_none() {
+        let mut after = demands_after(&q.clauses[i + 1..]);
+        set_items_demand(on_create, &mut after);
+        set_items_demand(on_match, &mut after);
+        start_read_demand(graph, Some(&after), path.start.var.as_deref(), &path.start.props)
+    } else {
+        engram_store::ReadDemand::WHOLE
+    };
+    let match_it = |row: &Row| {
+        let _read = crate::restriction_demand_scope(found_read);
+        match_path(graph, path, row, params, true, StartWhere::NoWhere)
+    };
+    for mut own in rows {
+        crate::cancel::check()?;
+        let mut at = RowReads::begin();
+        for reads in &pattern_reads {
+            read_before(graph, &mut own, reads, began, &mut at)?;
+        }
+        let mut renewed = inside.row(graph, &own, &pattern_reads, &mut at)?;
+        for (name, e) in &drawn {
+            let v = eval_expr(graph, e, renewed.as_ref().map_or(&own, |f| &f.row), params)?;
+            if let Some(f) = &mut renewed {
+                f.row.insert(name.clone(), v.clone());
+            }
+            own.insert(name.clone(), v);
+        }
+        // What the pattern is asked of; what is made of it goes on
+        // with the row's own lists.
+        let renewed = renewed;
+        let row: &Row = renewed.as_ref().map_or(&own, |f| &f.row);
+        let give_back = |r: &mut Row| RenewedRow::give_back(renewed.as_ref(), r, &own);
+        merge_no_null_props(graph, path, row, params)?;
+        // A single-node MERGE's match is a scan a concurrent
+        // create can phantom into: register it, so the loser of
+        // that race aborts and re-runs instead of committing a
+        // duplicate (with no constraint to catch it).
+        if path.hops.is_empty() {
+            note_row_restriction_demanding(graph, &path.start, row, params, true, StartWhere::NoWhere, found_read)?;
+        }
+        let matched = match merge_match_between_bound_ends(graph, path, row, params, start_demand.as_ref(), start_read)? {
+            Some(matched) => matched,
+            None => match_it(row)?,
+        };
+        if matched.is_empty() {
+            // THE RACE WINDOW, made reachable on purpose: a test
+            // hook fires here once, standing in for another writer
+            // whose commit lands between this MERGE's empty match
+            // and its create. The sim sweep cannot race real
+            // threads and stay deterministic, and the convergence
+            // below is a declared state the sweep must reach.
+            if let Some(hook) = graph.take_merge_race_hook() {
+                hook(graph);
+            }
+            let mut r = row.clone();
+            // Fix 75: a refusal an EARLIER statement left on this
+            // thread must not name the winner here.
+            let _ = graph.take_unique_refusal();
+            match exec_create_path(graph, path, &mut r, params, true) {
+                Ok(()) => {
+                    sometimes!("interp.merge created", true);
+                    give_back(&mut r);
+                    apply_set_items(graph, on_create, &create_reads, &mut r, params, &mut inside)?;
+                    out.push(r);
+                }
+                // MERGE LOST THE RACE.
+                //
+                // Two concurrent MERGEs of one value can both find
+                // nothing and both take the create arm. The loser's
+                // create then meets the winner's COMMITTED
+                // uniqueness marker and gets a ConstraintViolation —
+                // which is a hard error the Bolt retry loop does not
+                // re-run, so `MERGE` surfaced a violation to a
+                // client instead of converging. Measured at roughly
+                // 1 run in 4 of the racing-merge test.
+                //
+                // A re-MATCH is the exact discriminator, and it
+                // TERMINATES: if the value is now visible the race
+                // is over and this row takes the match arm; if it
+                // still is not, the violated constraint is about
+                // something other than the merged pattern and the
+                // violation is genuine, so it surfaces unchanged.
+                // Mapping the error to a conflict unconditionally
+                // would instead spin a real violation up to the
+                // retry bound before reporting it.
+                Err(RunError::Graph(GraphError::ConstraintViolation(why))) => {
+                    // Fix 75: the re-match MISSED the winner about
+                    // 1–3 % of the racing-merge test's runs (gate72
+                    // under load; v135 1/91 and v136 3/86 alone):
+                    // the constraint check had just proved the
+                    // winner LIVE by a record read, but the
+                    // re-match seeks through the scoped index,
+                    // and a commit records the log entries that
+                    // advance the index's epoch AFTER it publishes
+                    // its rows — in that window the cached index
+                    // reads as current and does not hold the
+                    // winner. Two levers, in order: the refusal
+                    // names the winner, so a hop-less pattern
+                    // binds it BY ID and tests it with the same
+                    // `node_satisfies` a match would (a record
+                    // read, never a derived structure); anything
+                    // else settles behind the in-flight writers
+                    // — the fence a commit holds until its entries
+                    // are recorded — and only then re-matches.
+                    let refused = graph.take_unique_refusal();
+                    let mut now: Vec<Row> = Vec::new();
+                    if let (Some((false, id)), true) = (refused, path.hops.is_empty()) {
+                        if let Some(node) = graph.node(id)? {
+                            if node_satisfies(graph, &node, &path.start, row, params)?
+                            {
+                                counted!(
+                                    "interp.merge converged on the refusing node by id"
+                                );
+                                let mut r = row.clone();
+                                if let Some(v) = &path.start.var {
+                                    r.insert(v.clone(), node);
+                                }
+                                now.push(r);
+                            }
+                        }
+                    }
+                    if now.is_empty() {
+                        graph.settle_in_flight_writers();
+                        now = match_it(row)?;
+                    }
+                    if now.is_empty() {
+                        return Err(RunError::Graph(GraphError::ConstraintViolation(
+                            why,
+                        )));
+                    }
+                    sometimes!(
+                        "interp.merge converged after losing a create race",
+                        true
+                    );
+                    counted!("interp.merge races converged");
+                    for mut r in now {
+                        give_back(&mut r);
+                        apply_set_items(graph, on_match, &match_reads, &mut r, params, &mut inside)?;
+                        out.push(r);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            for mut r in matched {
+                give_back(&mut r);
+                apply_set_items(graph, on_match, &match_reads, &mut r, params, &mut inside)?;
+                out.push(r);
+            }
+        }
+    }
+    for (name, _) in &drawn {
+        for r in &mut out {
+            r.remove(name);
+        }
+    }
+    read_what_was_written(graph, &mut out, began, &q.clauses[i + 1..], plain)?;
+    Ok(out)
+}
+
+/// Runs the `i`th clause of `q`, a REMOVE of `items`, over `rows`.
+/// A function of its own, so that the frame a run inside a run stands on has none of its locals.
+#[inline(never)]
+fn remove_from_rows(
+    graph: &Graph,
+    q: &SingleQuery,
+    i: usize,
+    items: &[RemoveItem],
+    params: &BTreeMap<String, Value>,
+    rows: &mut [Row],
+    plain: &PlainNames,
+) -> Result<(), RunError> {
+    let began = writes_so_far();
+    let mut inside = Inside::since(began, plain);
+    for row in rows.iter_mut() {
+        crate::cancel::check()?;
+        let mut at = RowReads::begin();
+        for item in items {
+            match item {
+                RemoveItem::Prop { base, key } => {
+                    // A base that is not the binding itself may
+                    // read what was written before it.
+                    let mut renewed = None;
+                    if !matches!(base, Expr::Var(_)) {
+                        let reads = [Reads::of_expr(base)];
+                        read_before(graph, row, &reads[0], began, &mut at)?;
+                        renewed = inside.row(graph, row, &reads, &mut at)?;
+                    }
+                    let seen: &Row = renewed.as_ref().map_or(&*row, |f| &f.row);
+                    let target = eval_expr(graph, base, seen, params)?;
+                    if matches!(target, Value::Peer { .. }) {
+                        return Err(crate::federation::peer_refused(var_named(base), "REMOVE"));
+                    }
+                    set_entity_prop(graph, &target, key, &Value::Null)?;
+                }
+                RemoveItem::Labels { var, labels } => {
+                    match row.get(var) {
+                        // openCypher IGNORES REMOVE on a null entity.
+                        Some(target @ Value::Node { id, .. }) => {
+                            graph.remove_labels(*id, labels)?;
+                            note_write(target, true)?;
+                        }
+                        Some(Value::Null) => {}
+                        Some(Value::Peer { .. }) => {
+                            return Err(crate::federation::peer_refused(Some(var.as_str()), "REMOVE"));
+                        }
+                        _ => {
+                            return Err(RunError::Semantic(format!(
+                                "REMOVE labels needs a bound node, `{var}` is not one"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    read_what_was_written(graph, rows, began, &q.clauses[i + 1..], plain)?;
+    Ok(())
+}
+
+/// Runs a DELETE of `exprs`, `detach` or not, over `rows`.
+/// A function of its own, so that the frame a run inside a run stands on has none of its locals.
+#[inline(never)]
+fn delete_of_rows(
+    graph: &Graph,
+    detach: bool,
+    exprs: &[Expr],
+    params: &BTreeMap<String, Value>,
+    rows: &[Row],
+) -> Result<(), RunError> {
+    // DELETE is idempotent WITHIN a statement: the same entity can
+    // arrive on more than one row (an undirected match binds each
+    // relationship in both orientations; DETACH DELETE removes a
+    // relationship a later row also names), and re-deleting it is a
+    // no-op, not a "does not exist" error. Other failures (a still-
+    // connected node under a non-detach DELETE) still propagate.
+    let swallow_missing = |r: Result<(), GraphError>| -> Result<(), RunError> {
+        match r {
+            Ok(()) | Err(GraphError::Missing(..)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    };
+    // Gather every node and relationship across ALL rows and delete
+    // targets (a path/list/map deletes each entity it holds), then
+    // remove RELATIONSHIPS before NODES — so a non-detach delete of a
+    // node still joined by another target's relationship does not trip
+    // StillConnected (`DELETE p0, p1` over two paths sharing a node).
+    let (mut rel_ids, mut node_ids) = (Vec::new(), Vec::new());
+    for row in rows {
+        crate::cancel::check()?;
+        for e in exprs {
+            let target = eval_expr(graph, e, row, params)?;
+            if matches!(target, Value::Peer { .. }) {
+                return Err(crate::federation::peer_refused(var_named(e), "DELETE"));
+            }
+            let mut stack = vec![target];
+            while let Some(item) = stack.pop() {
+                match item {
+                    Value::Null => {}
+                    // One a list or a map held.
+                    Value::Peer { .. } => {
+                        return Err(crate::federation::peer_refused(None, "DELETE"));
+                    }
+                    Value::Node { id, .. } => node_ids.push(id),
+                    Value::Rel { id, .. } => rel_ids.push(id),
+                    // A PATH deletes every node and relationship it
+                    // holds (DETACH DELETE of a whole path); its trail
+                    // recurses exactly like a list.
+                    Value::List(inner) | Value::Path(inner) => {
+                        stack.extend((inner).iter().cloned())
+                    }
+                    Value::Map(m) => stack.extend(m.into_values()),
+                    other => {
+                        return Err(RunError::Semantic(format!(
+                            "DELETE takes nodes or relationships, got {}",
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    // Mark them deleted for the rest of the statement: a later
+    // `RETURN d.prop` / `labels(d)` on a snapshot still in a row must
+    // raise DeletedEntityAccess, which the graph alone cannot detect.
+    note_deleted(node_ids.iter().copied(), rel_ids.iter().copied());
+    // A check beside every delete, as beside every other write
+    // clause's write: a detach delete is a node's write and its
+    // relationships', and with a read of the flag only every
+    // 1,024 of them a stop waited 135 to 185 ms for its next one
+    // in a debug build alone, deleting on after its flag until
+    // it came (ledger L-1717; the cancellation corpus's write
+    // loop holds it by the graph's clock).
+    for id in rel_ids {
+        crate::cancel::check()?;
+        swallow_missing(graph.delete_rel(id))?;
+    }
+    for id in node_ids {
+        crate::cancel::check()?;
+        swallow_missing(graph.delete_node(id, detach))?;
+    }
+    Ok(())
 }
 
 /// A CALL body's output demand and the body queries it applies to.
@@ -7138,6 +8657,7 @@ fn call_body_seed(row: &Row, arm: &SingleQuery, imports: &[String]) -> Row {
                     .chain(proj.limit.iter())
                     .chain(where_.iter());
                 let exprs: Vec<&Expr> = exprs.collect();
+                // `has_subquery`: a question of names, which a body hides.
                 if proj.star || exprs.iter().any(|e| e.has_subquery()) {
                     return row.clone();
                 }
@@ -7162,17 +8682,48 @@ fn call_body_seed(row: &Row, arm: &SingleQuery, imports: &[String]) -> Row {
     seed
 }
 
+/// `row` for an arm of a CALL body's UNION, with what the arm reads of it read
+/// again where an arm before it has written since `began`: a node, and what a
+/// list, a map or a path holds, but of the names `plain`. `None` where nothing
+/// was written. The arms run one after another over one row, and each was
+/// seeded with the row as the first found it: two arms that count one node up
+/// counted it up once.
+fn row_as_the_arms_before_left_it(
+    graph: &Graph,
+    row: &Row,
+    arm: &SingleQuery,
+    began: u64,
+    plain: &PlainNames,
+) -> Result<Option<Row>, RunError> {
+    if writes_so_far() == began {
+        return Ok(None);
+    }
+    let reads = [named_and_restated(&arm.clauses)];
+    let mut at = RowReads::begin();
+    let mut row = row.clone();
+    read_before(graph, &mut row, &reads[0], began, &mut at)?;
+    let renewed = Inside::since(began, plain).row(graph, &row, &reads, &mut at)?;
+    Ok(Some(renewed.map_or(row, |r| r.row)))
+}
+
 /// A `CALL` body run for one outer `row`, each arm seeded with what the call
-/// imports ([`call_body_seed`]).
+/// imports ([`call_body_seed`]) of the row as the arms before it left it.
+/// `plain`: of `row`, the names that hold no entity
+/// ([`names_without_entities`]).
 fn run_query_seeded(
     graph: &Graph,
     query: &Query,
     imports: &[String],
     params: &BTreeMap<String, Value>,
     row: &Row,
+    plain: &PlainNames,
 ) -> Result<QueryResult, RunError> {
     match query {
-        Query::Single(q) => run_single(graph, q, params, vec![call_body_seed(row, q, imports)]),
+        Query::Single(q) => {
+            let seed = call_body_seed(row, q, imports);
+            note_body_restrictions(graph, q, || seed.keys().cloned().collect(), params);
+            run_single_seeded(graph, q, params, vec![seed], std::rc::Rc::clone(plain))
+        }
         // Each arm runs against the SAME seed row, and the arms are
         // concatenated in order — the top-level UNION rule applied at subquery
         // scope. SNB BI's bi4 is the shape that wanted it: the two arms count
@@ -7188,8 +8739,12 @@ fn run_query_seeded(
             // What the arms' rows hold together, on the statement's meter as
             // they are buffered (ledger L-2068).
             let mut held = crate::stmt_memory::Charge::new();
+            let began = writes_so_far();
             for arm in arms {
-                let r = run_single(graph, arm, params, vec![call_body_seed(row, arm, imports)])?;
+                let renewed = row_as_the_arms_before_left_it(graph, row, arm, began, plain)?;
+                let seed = call_body_seed(renewed.as_ref().unwrap_or(row), arm, imports);
+                note_body_restrictions(graph, arm, || seed.keys().cloned().collect(), params);
+                let r = run_single_seeded(graph, arm, params, vec![seed], std::rc::Rc::clone(plain))?;
                 match &columns {
                     None => columns = Some(r.columns),
                     Some(c) if *c != r.columns => {
@@ -7509,6 +9064,7 @@ fn concludable(q: &SingleQuery) -> std::borrow::Cow<'_, SingleQuery> {
     match q.clauses.last() {
         Some(Clause::Match { .. })
         | Some(Clause::Search(_))
+        | Some(Clause::MatchPaths(_))
         | Some(Clause::With { .. })
         | Some(Clause::Unwind { .. }) => {
             let mut q2 = q.clone();
@@ -7518,6 +9074,9 @@ fn concludable(q: &SingleQuery) -> std::borrow::Cow<'_, SingleQuery> {
                     star: false,
                     items: vec![engram_cypher::stmt::ProjItem {
                         expr: Expr::Int(1),
+                        // A plain name (ledger L-2764): the item reads no
+                        // variable, nothing follows it, and the body's rows
+                        // are counted, never read by name.
                         alias: Some("__row".to_string()),
                         text: None,
                     }],
@@ -7567,8 +9126,11 @@ pub(crate) fn reversed_path(
         };
         for (k, e) in entries {
             let mut fv = Vec::new();
+            // A seek is made before anything else of the body is asked: not
+            // by an embedding.
             if expr_mentions(e, &mut fv).is_some()
                 && fv.is_empty()
+                && !e.asks_a_provider()
                 && graph.declared_scope_for(&n.labels, k)?.is_some()
             {
                 return Ok(true);
@@ -7744,7 +9306,9 @@ fn exists_by_first_hop_memo(
             }
         }
     }
-    if mentions.iter().any(|v| v == start_var) {
+    // Nor an answer that rests on a draw: it is each row's own (ledger
+    // L-2760).
+    if mentions.iter().any(|v| v == start_var) || path.draws() || where_.is_some_and(Expr::draws) {
         return Ok(None);
     }
     let Some(tokens) = graph.type_tokens_peek(&first_rel.types) else {
@@ -7878,7 +9442,8 @@ enum PrefilterMemo {
 /// commit of the graph's is publishing. A memo is read again once the graph
 /// has committed since it was read ([`Graph::cache_vintage`]): the
 /// statement's own writes are seen by every row after them. A conjunct
-/// holding a subquery or calling `rand()` stays with the row's. Past
+/// holding a subquery, asking for an embedding or calling `rand()` stays with
+/// the row's: judged here it is judged of every node of the label. Past
 /// [`PREFILTER_MEMO_ROWS`] candidates the memo keeps nothing, and the body is
 /// matched per row; a body with no conjunct of the row's is then true.
 fn exists_by_uncorrelated_prefilter(
@@ -7907,7 +9472,7 @@ fn exists_by_uncorrelated_prefilter(
     if let Some(map) = &path.start.props {
         let mut fv = Vec::new();
         free_vars_of(map, &mut fv);
-        if !fv.is_empty() || map.has_subquery() {
+        if !fv.is_empty() || contains_opaque(map) || map.calls_nondeterministic() {
             return Ok(None);
         }
     }
@@ -7917,7 +9482,7 @@ fn exists_by_uncorrelated_prefilter(
     for c in parts {
         let mut fv = Vec::new();
         free_vars_of(&c, &mut fv);
-        if fv.iter().all(|x| x == var) && !c.has_subquery() && !calls_nondeterministic(&c) {
+        if fv.iter().all(|x| x == var) && !contains_opaque(&c) && !calls_nondeterministic(&c) {
             own.push(c);
         } else {
             rows_own.push(c);
@@ -8282,7 +9847,7 @@ fn exists_by_end_set(
         e.as_ref().is_some_and(|e| {
             let mut fv = Vec::new();
             free_vars_of(e, &mut fv);
-            !fv.is_empty() || e.has_subquery()
+            !fv.is_empty() || contains_opaque(e) || e.calls_nondeterministic()
         })
     };
     let (_, end) = path.hops.last().expect("a hop, checked above");
@@ -8325,7 +9890,7 @@ fn exists_by_end_set(
     if let Some(w) = where_ {
         let mut fv = Vec::new();
         free_vars_of(w, &mut fv);
-        if fv.iter().any(|v| !own.contains(&v.as_str())) || w.has_subquery() || calls_nondeterministic(w) {
+        if fv.iter().any(|v| !own.contains(&v.as_str())) || contains_opaque(w) || calls_nondeterministic(w) {
             return Ok(None);
         }
     }
@@ -9179,9 +10744,25 @@ fn reverse_pattern_paths<'p>(
 }
 
 impl Hooks<'_> {
+    /// What the body of an `EXISTS { .. }` or a `COUNT { .. }` looks for,
+    /// registered before any road answers it ([`note_body_restrictions`]).
+    fn note_what_it_looks_for(&self, body: &SubqueryBody, scope: &Scope<'_>) {
+        let bound = || scope.materialise().keys().cloned().collect::<BTreeSet<String>>();
+        match body {
+            SubqueryBody::Query(q) => note_body_restrictions(self.graph, q, bound, self.params),
+            SubqueryBody::Pattern { pattern, where_: None, bare: _ } => {
+                if self.graph.records_hop_reads() && pattern.paths.iter().any(|p| is_sought_by_a_constant_map(&p.start)) {
+                    note_starts(self.graph, pattern, &bound(), &[], self.params, Starts::OfAMap);
+                }
+            }
+            SubqueryBody::Pattern { where_: Some(_), .. } => {}
+        }
+    }
+
     /// `EXISTS { body }` by the general road: the fast paths, then the
     /// pattern matcher or the interpreter.
     fn exists_by_the_general_road(&self, body: &SubqueryBody, scope: &Scope<'_>) -> Result<Value, EvalError> {
+        self.note_what_it_looks_for(body, scope);
         // A pattern-shaped body (`pattern_body`: the bare pattern, or a
         // Query whose only clause is a plain MATCH of it) takes the pattern
         // path — the adjacency fast probe, then the pattern matcher; any
@@ -9324,9 +10905,14 @@ impl Hooks<'_> {
 impl GraphHooks for Hooks<'_> {
     /// Ledger L-2348: `elementId(n)` answers the node's imported identity.
     fn node_element_id(&self, id: u64) -> Result<Option<String>, EvalError> {
-        self.graph
+        let imported = self.graph
             .imported_identity(id)
-            .map_err(|e: GraphError| run_to_eval(e.into()))
+            .map_err(|e: GraphError| run_to_eval(e.into()))?;
+        Ok(imported.or_else(|| self.graph.ids_number().map(|_| self.graph.own_element_id('n', id))))
+    }
+
+    fn rel_element_id(&self, id: u64) -> Option<String> {
+        self.graph.ids_number().map(|_| self.graph.own_element_id('r', id))
     }
 
     fn embed(
@@ -9344,7 +10930,17 @@ impl GraphHooks for Hooks<'_> {
                 name: "ai.text.embed".into(),
                 detail,
             },
+            crate::embed::EmbedFailure::Ended(e) => run_to_eval(e),
         })
+    }
+
+    fn may_compare(
+        &self,
+        name: &str,
+        a: &std::sync::Arc<engram_cypher::VectorValue>,
+        b: &std::sync::Arc<engram_cypher::VectorValue>,
+    ) -> Result<(), EvalError> {
+        crate::embed_spaces::of_one_space(a, b).map_err(|detail| EvalError::Function { name: name.into(), detail })
     }
 
     fn exists(&self, body: &SubqueryBody, scope: &Scope<'_>) -> Result<Value, EvalError> {
@@ -9384,6 +10980,7 @@ impl GraphHooks for Hooks<'_> {
     }
 
     fn count(&self, body: &SubqueryBody, scope: &Scope<'_>) -> Result<Value, EvalError> {
+        self.note_what_it_looks_for(body, scope);
         let n = match pattern_body(body) {
             Some((pattern, where_)) => {
                 // Fix 76: the seed row carries the bound nodes trimmed to
@@ -9450,6 +11047,69 @@ impl GraphHooks for Hooks<'_> {
         Ok(Value::Int(n as i64))
     }
 
+    fn rows(&self, body: &engram_cypher::RowsBody, scope: &Scope<'_>) -> Result<Value, EvalError> {
+        // A whole query, which may read anything of the row: each arm runs
+        // from all of it, as a COUNT's whole query does, and records what that
+        // records for a commit.
+        let row: Row = scope.materialise();
+        let tells_apart = matches!(&body.query, Query::Union { all: false, .. });
+        // The rows met, told apart as a statement's UNION tells them, and what
+        // the set of them holds.
+        let mut met = std::collections::BTreeSet::new();
+        let mut met_held = crate::stmt_memory::KeptCharge::new();
+        let mut nonce = 0u64;
+        let mut gathered = engram_cypher::Gathered::by("COLLECT {}");
+        let mut list: Vec<Value> = Vec::new();
+        let mut count = 0i64;
+        // Every row a UNION ALL's arms give stands in the list at once.
+        let mut stood = 0usize;
+        for arm in body.query.arms() {
+            // What it looks for, whichever road answers it: one that reads a
+            // label's column registers nothing as it runs.
+            note_body_restrictions(self.graph, arm, || row.keys().cloned().collect(), self.params);
+            let q = reverse_subquery_paths(self.graph, arm, &row).map_err(run_to_eval)?;
+            let ran = run_single(self.graph, &q, self.params, vec![row.clone()]).map_err(run_to_eval)?;
+            // The run gave its charge back as it returned, and all its rows
+            // stand here: held whole again before one is taken, and each let go
+            // of once what is kept of it is charged.
+            // An arm is held to the row budget as it runs, and all of them
+            // together here.
+            let mut standing = crate::stmt_memory::Charge::new();
+            stood = stood.saturating_add(ran.rows.len());
+            // What they hold is charged in the line after, to the byte.
+            held_check(self.graph, &mut standing, stood, || 0).map_err(run_to_eval)?;
+            if standing.counting() {
+                let all = ran.rows.iter().map(|r| crate::stmt_memory::values_bytes(r)).fold(0u64, u64::saturating_add);
+                standing.set(all).map_err(run_to_eval)?;
+            }
+            for mut values in ran.rows {
+                let taken = if standing.counting() { crate::stmt_memory::values_bytes(&values) } else { 0 };
+                if tells_apart {
+                    let key = agg_key_of(&values, &mut nonce);
+                    let bytes = (key.capacity() + std::mem::size_of::<Vec<u8>>()) as u64;
+                    if !met.insert(key) {
+                        standing.lower_by(taken);
+                        continue;
+                    }
+                    met_held.add(bytes).map_err(run_to_eval)?;
+                }
+                count += 1;
+                if body.gives == engram_cypher::Gives::List {
+                    // One column: the parser holds the body to it.
+                    let v = values.pop().unwrap_or(Value::Null);
+                    gathered.keep(&v)?;
+                    crate::stmt_memory::push_growing(&mut list, v).map_err(run_to_eval)?;
+                }
+                standing.lower_by(taken);
+            }
+            gathered.settle()?;
+        }
+        Ok(match body.gives {
+            engram_cypher::Gives::List => Value::List(list.into()),
+            engram_cypher::Gives::Count => Value::Int(count),
+        })
+    }
+
     fn node_by_id(&self, id: u64) -> Result<Value, EvalError> {
         let node = self
             .graph
@@ -9470,6 +11130,10 @@ impl GraphHooks for Hooks<'_> {
         })
     }
 
+    fn made_up_node(&self, id: u64) -> Result<Value, EvalError> {
+        crate::schema_visualization::node_of(self.graph, id).map_err(run_to_eval)
+    }
+
     fn is_deleted(&self, id: u64, is_rel: bool) -> bool {
         is_deleted_entity(id, is_rel)
     }
@@ -9481,6 +11145,7 @@ impl GraphHooks for Hooks<'_> {
         map: &Expr,
         scope: &Scope<'_>,
     ) -> Result<Value, EvalError> {
+        shortest_expr::check_the_ends(path, scope)?;
         // THE SAME COMPREHENSION, ON THE SAME NODES, ANSWERS THE SAME THING.
         //
         // A pattern comprehension is evaluated once per ROW, and a scoring
@@ -9502,6 +11167,10 @@ impl GraphHooks for Hooks<'_> {
         // that outlived its snapshot would answer from a graph that no longer
         // exists. It caches a VALUE the engine would have computed anyway,
         // so a miss costs a lookup and a hit costs a clone.
+        // WHAT IT GATHERS IS CHARGED HERE, a value as it is made and by what it
+        // holds, before the memo has its copy: a list two hold is taken by an
+        // account for one held elsewhere.
+        let mut gathered = engram_cypher::Gathered::by("a pattern comprehension");
         // Fix 51: the comprehension reads its vars in its filter and map
         // only. Fix 76: the pattern's inline maps join that demand, and the
         // seed row carries the bound nodes trimmed to it — the KM work-item
@@ -9523,7 +11192,13 @@ impl GraphHooks for Hooks<'_> {
         // was another comprehension's on a copy of a UNION arm or a CALL
         // body. None inside a transaction that has written: nothing below is
         // remembered there.
-        let comp_site = crate::site::site_of(self.graph, Said::Comp(path, filter, map), self.params);
+        // None for one that draws, whose answer is each row's own (ledger
+        // L-2760).
+        let comp_site = if path.draws() || filter.is_some_and(Expr::draws) || map.draws() {
+            None
+        } else {
+            crate::site::site_of(self.graph, Said::Comp(path, filter, map), self.params)
+        };
         let seen = comp_site.map_or(0, |s| comprehension_site_seen(s.key()));
         let memo_key = match comp_site {
             Some(s) if seen >= COMP_MEMO_AFTER => {
@@ -9544,6 +11219,10 @@ impl GraphHooks for Hooks<'_> {
             match decorrelated_answer(self, path, filter, map, &row, &demand, &keep_full, key) {
                 Ok(Some(v)) => {
                     counted!("interp.comprehension answered from its grouped form");
+                    if let Value::List(items) = &v {
+                        // Its own copy of the group's.
+                        items.iter().try_for_each(|v| gathered.keep(v))?;
+                    }
                     return Ok(v);
                 }
                 Ok(None) => {}
@@ -9554,6 +11233,9 @@ impl GraphHooks for Hooks<'_> {
             if let Some(v) = comprehension_memo_get(key) {
                 counted!("interp.comprehension answered from an identical earlier row");
                 decorr_note_repeat(key.0);
+                // The list an earlier row was charged for, or the memo's bound
+                // holds: none of it is new.
+                gathered.settle()?;
                 return Ok(v);
             }
         }
@@ -9643,17 +11325,7 @@ impl GraphHooks for Hooks<'_> {
                     )
                     .map_err(run_to_eval)?;
                     if let (Some(own), Some(key)) = (&own, key) {
-                        pinned_walk_put(
-                            key,
-                            walked
-                                .iter()
-                                .map(|m| {
-                                    own.iter()
-                                        .filter_map(|k| m.get(k).map(|v| (k.clone(), v.clone())))
-                                        .collect()
-                                })
-                                .collect(),
-                        );
+                        pinned_walk_put(key, own, &walked);
                     }
                     all.extend(walked);
                 }
@@ -9682,23 +11354,47 @@ impl GraphHooks for Hooks<'_> {
             Some((f, p)) => (Some(f), p),
             None => (filter, self.params),
         };
+        // The matches stand until the last is read, charged to nobody since
+        // their walk returned: held again where they are many, and let go of
+        // as they are read.
+        let mut standing = crate::stmt_memory::Charge::none();
+        let mut each_step = 0u64;
+        if matches.len() >= MATCHES_HELD_FROM {
+            standing = crate::stmt_memory::Charge::new();
+            if standing.counting() {
+                let all = crate::stmt_memory::rows_bytes(&matches);
+                standing.set(all).map_err(run_to_eval)?;
+                each_step = all / (matches.len() / MATCHES_HELD_FROM) as u64;
+            }
+        }
         let mut out = Vec::new();
-        for m in matches {
+        for (i, m) in matches.into_iter().enumerate() {
+            if i % MATCHES_HELD_FROM == MATCHES_HELD_FROM - 1 {
+                standing.lower_by(each_step);
+            }
             if let Some(f) = filter {
                 let v = eval_expr(self.graph, f, &m, filter_params).map_err(run_to_eval)?;
                 if v.truth() != Some(Truth::True) {
                     continue;
                 }
             }
-            out.push(eval_expr(self.graph, map, &m, self.params).map_err(run_to_eval)?);
+            let v = eval_expr(self.graph, map, &m, self.params).map_err(run_to_eval)?;
+            gathered.keep(&v)?;
+            crate::stmt_memory::push_growing(&mut out, v).map_err(run_to_eval)?;
         }
+        gathered.settle()?;
         let value = Value::List((out).into());
         if let Some(key) = memo_key {
-            comprehension_memo_put(key, &value);
+            comprehension_memo_put(self.graph, key, &value);
         }
         Ok(value)
     }
 }
+
+/// The matches of one comprehension from which they are held on the statement
+/// while they are read, and how many are let go of at once: under it a walk's
+/// rows are a few hundred kilobytes, not worth sizing.
+const MATCHES_HELD_FROM: usize = 1024;
 
 /// Answer this row from the comprehension evaluated once for EVERY value of
 /// its correlated variable, building that grouped form on first use.
@@ -9763,7 +11459,31 @@ fn decorrelated_answer(
         return Ok(None);
     }
     let _ = keep_full;
-    for m in matches {
+    // EVERY MATCH AT ONCE, and then every group for as long as the statement
+    // runs: charged as they stand, and where the statement's share would not
+    // bear them the site walks a row at a time, which holds one row's worth.
+    // Asked before it is charged: a refusal is the statement's end.
+    let mut held = crate::stmt_memory::Charge::new();
+    let mut standing = if held.counting() { crate::stmt_memory::rows_bytes(&matches) } else { 0 };
+    let each_step = standing / (matches.len() / MATCHES_HELD_FROM).max(1) as u64;
+    let mut kept = 0u64;
+    if held.would_pass_its_share(standing) {
+        counted!("interp.comprehension declined to group: too many matches");
+        decorr_decline(site);
+        return Ok(None);
+    }
+    held.set(standing).map_err(run_to_eval)?;
+    for (i, m) in matches.into_iter().enumerate() {
+        if i % MATCHES_HELD_FROM == MATCHES_HELD_FROM - 1 {
+            standing = standing.saturating_sub(each_step);
+            let now = standing.saturating_add(kept);
+            if held.would_pass_its_share(now) {
+                counted!("interp.comprehension declined to group: too many matches");
+                decorr_decline(site);
+                return Ok(None);
+            }
+            held.set(now).map_err(run_to_eval)?;
+        }
         if let Some(f) = filter {
             let v = eval_expr(hooks.graph, f, &m, hooks.params).map_err(run_to_eval)?;
             if v.truth() != Some(Truth::True) {
@@ -9779,11 +11499,18 @@ fn decorrelated_answer(
         };
         let id = *id;
         let value = eval_expr(hooks.graph, map, &m, hooks.params).map_err(run_to_eval)?;
+        kept = kept.saturating_add(crate::stmt_memory::value_bytes(&value));
         groups.entry(id).or_default().push(value);
     }
+    if held.would_pass_its_share(kept) {
+        counted!("interp.comprehension declined to group: too many matches");
+        decorr_decline(site);
+        return Ok(None);
+    }
+    held.set(kept).map_err(run_to_eval)?;
     counted!("interp.comprehension evaluated once for every correlated value");
     let others = key.1.iter().filter(|(v, _)| *v != var).cloned().collect();
-    decorr_store(site, var, others, groups);
+    decorr_store(site, var, others, groups, held);
     match decorr_lookup(site, key, row) {
         Grouped::Served(v) => Ok(Some(v)),
         Grouped::Apart | Grouped::Absent => Ok(None),
@@ -9800,6 +11527,11 @@ fn decorr_candidate(
     filter: Option<&Expr>,
     map: &Expr,
 ) -> Option<String> {
+    // Not a shortest path: with an end left unbound it is another search, one of every way
+    // to every node it reaches, where between two bound ends each node is reached once.
+    if path.shortest.is_some() {
+        return None;
+    }
     if decorr_repeats(site) < DECORR_MIN_REPEATS {
         return None;
     }
@@ -9849,11 +11581,12 @@ type DecorrProfile = (
 );
 
 /// The run's era, and per site: the variable the grouped answer is keyed by,
-/// the comprehension's other bindings it was built under, and the answer.
-type DecorrGroups = (
-    u64,
-    std::collections::BTreeMap<crate::site::SiteKey, (String, Vec<(String, CompBind)>, BTreeMap<u64, Vec<Value>>)>,
-);
+/// the comprehension's other bindings it was built under, the answer, and what
+/// the answer holds, on the statement's meter.
+type DecorrGroups = (u64, std::collections::BTreeMap<crate::site::SiteKey, DecorrGroup>);
+
+/// One site's of [`DecorrGroups`].
+type DecorrGroup = (String, Vec<(String, CompBind)>, BTreeMap<u64, Vec<Value>>, crate::stmt_memory::Charge);
 
 /// What a site's grouped form says of a row ([`decorr_lookup`]).
 enum Grouped {
@@ -9866,8 +11599,6 @@ enum Grouped {
 }
 
 thread_local! {
-    static DECORR_PROFILE: std::cell::RefCell<DecorrProfile> =
-        const { std::cell::RefCell::new((0, std::collections::BTreeMap::new())) };
     static DECORR_GROUPS: std::cell::RefCell<DecorrGroups> =
         const { std::cell::RefCell::new((0, std::collections::BTreeMap::new())) };
 }
@@ -9903,13 +11634,6 @@ fn decorr_profile(site: crate::site::SiteKey, binds: &[(String, CompBind)]) -> O
         }
         e.2.iter().next().cloned()
     })
-}
-
-thread_local! {
-    /// How often a site has been answered from the memo — a direct count of
-    /// the repetition that makes grouping worth its enumeration.
-    static DECORR_REPEATS: std::cell::RefCell<(u64, std::collections::BTreeMap<crate::site::SiteKey, u32>)> =
-        const { std::cell::RefCell::new((0, std::collections::BTreeMap::new())) };
 }
 
 fn decorr_note_repeat(site: crate::site::SiteKey) {
@@ -9957,6 +11681,8 @@ fn decorr_store(
     var: String,
     others: Vec<(String, CompBind)>,
     groups: BTreeMap<u64, Vec<Value>>,
+    // Theirs, for as long as they are kept.
+    held: crate::stmt_memory::Charge,
 ) {
     DECORR_GROUPS.with(|g| {
         let mut g = g.borrow_mut();
@@ -9964,7 +11690,7 @@ fn decorr_store(
             g.0 = site.era();
             g.1.clear();
         }
-        g.1.insert(site, (var, others, groups));
+        g.1.insert(site, (var, others, groups, held));
     });
 }
 
@@ -9978,7 +11704,7 @@ fn decorr_lookup(site: crate::site::SiteKey, key: &CompKey, row: &Row) -> Groupe
         if g.0 != site.era() {
             return Grouped::Absent;
         }
-        let Some((var, others, groups)) = g.1.get(&site) else {
+        let Some((var, others, groups, _held)) = g.1.get(&site) else {
             return Grouped::Absent;
         };
         if !key.1.iter().filter(|(v, _)| v != var).eq(others.iter()) {
@@ -10269,6 +11995,12 @@ pub(crate) fn statement_gen() -> u64 {
     STATEMENT.with(|s| s.borrow().0)
 }
 
+/// Whether this thread runs a statement of its own, and no part of another's: a
+/// worker opens no scope.
+pub(crate) fn on_a_statements_own_thread() -> bool {
+    STATEMENT.with(|s| s.borrow().1 > 0)
+}
+
 /// The newest statement generation begun, on any thread: every statement
 /// that began before this call has a generation ([`statement_gen`]) at or
 /// below it. What a cache notes as it drops what a statement already running
@@ -10294,9 +12026,10 @@ impl StatementScope {
         // Only the OUTERMOST statement on this thread advances the generation:
         // a nested `CALL {}` that bumped it would throw away the caches of the
         // statement it belongs to, halfway through.
-        STATEMENT.with(|s| {
+        let begun = STATEMENT.with(|s| {
             let mut s = s.borrow_mut();
-            if s.1 == 0 {
+            let outermost = s.1 == 0;
+            if outermost {
                 // Ordered before anything the statement reads: a cache that
                 // drops what a running statement may still publish compares
                 // the generation it notes with this one
@@ -10306,7 +12039,13 @@ impl StatementScope {
                 era_begins_after_the_publishes_so_far();
             }
             s.1 = s.1.saturating_add(1);
+            outermost.then_some(s.0)
         });
+        // What the thread kept as another run's helper goes. Inside a part of
+        // a run it goes on for that run, which its memos are keyed by.
+        if let Some(generation) = begun.filter(|_| CARRIED_RUN.with(std::cell::Cell::get).is_none()) {
+            run_memos::keep_for(generation);
+        }
         StatementScope
     }
 }
@@ -10328,8 +12067,9 @@ impl Drop for StatementScope {
         if ended.is_some() {
             crate::algo::graph::release_named_projections();
             crate::algo::graph::release_statement_projection();
-            let_go_of_statement_memos();
+            run_memos::ended(CARRIED_RUN.with(std::cell::Cell::get).map(|run| run.generation));
             let_go_of_statement_writes();
+            crate::txn_folds::let_go_of_others();
             STATEMENT_READS_ONLY.with(|r| r.set(false));
         }
     }
@@ -10484,6 +12224,11 @@ impl crate::ScopedExec for CarryStatement {
                 PART_PINS.with(|p| p.replace(pins)),
             );
             era_begins_after_the_publishes_so_far();
+            // A thread that outlives its calls lets go here of what it kept
+            // for another run. The run's own thread keeps its own.
+            if let Some(run) = run {
+                run_memos::keep_for(run.generation);
+            }
             f(i);
             if PUBLISHED.with(std::cell::Cell::get).0 != before {
                 published.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -10501,8 +12246,10 @@ thread_local! {
     /// capped so a statement over millions of distinct bindings cannot turn a
     /// cache into a leak — at the cap it is emptied rather than evicted one
     /// at a time, because the cheap case is the one worth keeping cheap.
-    static COMP_MEMO: std::cell::RefCell<(u64, std::collections::BTreeMap<CompKey, Value>)> =
-        const { std::cell::RefCell::new((0, std::collections::BTreeMap::new())) };
+    ///
+    /// The era, the answers, and the bytes they hold.
+    static COMP_MEMO: std::cell::RefCell<(u64, std::collections::BTreeMap<CompKey, Value>, u64)> =
+        const { std::cell::RefCell::new((0, std::collections::BTreeMap::new(), 0)) };
 }
 
 const COMP_MEMO_MAX: usize = 200_000;
@@ -10514,11 +12261,7 @@ const COMP_MEMO_AFTER: u32 = 4;
 
 /// How often this era of the run has reached this comprehension, by site.
 fn comprehension_site_seen(site: crate::site::SiteKey) -> u32 {
-    thread_local! {
-        static SEEN: std::cell::RefCell<(u64, std::collections::BTreeMap<crate::site::SiteKey, u32>)> =
-            const { std::cell::RefCell::new((0, std::collections::BTreeMap::new())) };
-    }
-    SEEN.with(|s| {
+    COMPREHENSIONS_SEEN.with(|s| {
         let mut s = s.borrow_mut();
         if s.0 != site.era() {
             s.0 = site.era();
@@ -10534,26 +12277,40 @@ fn comprehension_memo_get(key: &CompKey) -> Option<Value> {
     COMP_MEMO.with(|m| {
         let mut m = m.borrow_mut();
         if m.0 != key.0.era() {
-            m.0 = key.0.era();
-            m.1.clear();
+            *m = (key.0.era(), std::collections::BTreeMap::new(), 0);
             return None;
         }
         m.1.get(key).cloned()
     })
 }
 
-fn comprehension_memo_put(key: CompKey, value: &Value) {
+/// Remember `value` for `key`: held to a bound in bytes a thread, a part of the
+/// statement's share, and to [`COMP_MEMO_MAX`] answers. What is let go of is
+/// worked out again where it is asked for.
+fn comprehension_memo_put(graph: &Graph, key: CompKey, value: &Value) {
+    let bound = crate::stmt_memory::remembered_bound(graph.exec_workers());
+    let names = key.1.iter().fold(0usize, |n, (v, b)| {
+        let text = if let CompBind::Str(s) = b { s.capacity() } else { 0 };
+        n.saturating_add(std::mem::size_of::<(String, CompBind)>()).saturating_add(v.capacity()).saturating_add(text)
+    });
+    // Its own copy's place, and the list while nothing else holds it.
+    let bytes = crate::stmt_memory::value_bytes(value).saturating_add((names + std::mem::size_of::<CompKey>()) as u64);
+    // One that would leave room for few others is not kept.
+    if bytes > bound / 4 {
+        return;
+    }
     COMP_MEMO.with(|m| {
         let mut m = m.borrow_mut();
         if m.0 != key.0.era() {
-            m.0 = key.0.era();
-            m.1.clear();
+            *m = (key.0.era(), std::collections::BTreeMap::new(), 0);
         }
-        if m.1.len() >= COMP_MEMO_MAX {
+        if m.1.len() >= COMP_MEMO_MAX || m.2.saturating_add(bytes) > bound {
             counted!("interp.comprehension memo cleared at its cap");
             m.1.clear();
+            m.2 = 0;
         }
         m.1.insert(key, value.clone());
+        m.2 = m.2.saturating_add(bytes);
     });
 }
 
@@ -10565,10 +12322,35 @@ type PinnedKey = (crate::site::SiteKey, u64);
 /// the PATTERN binds (`pinned_walk_own_vars`); the row supplies the rest.
 type PinnedWalk = std::rc::Rc<Vec<Vec<(String, Value)>>>;
 
-thread_local! {
-    /// This era's pinned walks, and the matches they hold between them.
-    static PINNED_WALKS: std::cell::RefCell<(u64, BTreeMap<PinnedKey, PinnedWalk>, usize)> =
-        const { std::cell::RefCell::new((0, BTreeMap::new(), 0)) };
+/// One era's pinned walks (`PINNED_WALKS`).
+#[derive(Default)]
+struct PinnedWalks {
+    era: u64,
+    walks: BTreeMap<PinnedKey, PinnedWalk>,
+    /// The matches they hold between them, a walk that found none counted
+    /// as one.
+    matches: usize,
+    /// What they hold, on the statement's meter.
+    held: Option<MemoHeld>,
+}
+
+impl PinnedWalks {
+    const fn new() -> PinnedWalks {
+        PinnedWalks {
+            era: 0,
+            walks: BTreeMap::new(),
+            matches: 0,
+            held: None,
+        }
+    }
+
+    /// None yet, of the era `era`.
+    fn of(era: u64) -> PinnedWalks {
+        PinnedWalks {
+            era,
+            ..PinnedWalks::new()
+        }
+    }
 }
 
 /// The matches the pinned walks may hold between them; at the cap the cache is
@@ -10578,23 +12360,56 @@ const PINNED_WALK_MAX_MATCHES: usize = 500_000;
 fn pinned_walk_get(key: &PinnedKey) -> Option<PinnedWalk> {
     PINNED_WALKS.with(|m| {
         let m = m.borrow();
-        (m.0 == key.0.era()).then(|| m.1.get(key).cloned()).flatten()
+        (m.era == key.0.era()).then(|| m.walks.get(key).cloned()).flatten()
     })
 }
 
-fn pinned_walk_put(key: PinnedKey, walk: Vec<Vec<(String, Value)>>) {
+/// The matches of one walk sized to tell what its copy will hold, evenly
+/// spaced; the rest are counted at their mean.
+const PINNED_WALK_SIZED: usize = 64;
+
+/// What a pinned walk's bindings of the pattern's `own` variables hold.
+fn pinned_walk_bytes(own: &[String], walked: &[Row]) -> u64 {
+    let entry = std::mem::size_of::<(PinnedKey, PinnedWalk)>() + std::mem::size_of::<Vec<Vec<(String, Value)>>>();
+    let sized = walked.len().min(PINNED_WALK_SIZED);
+    if sized == 0 {
+        return entry as u64;
+    }
+    let of_one = |m: &Row| {
+        own.iter().filter_map(|k| m.get(k).map(|v| (k.len() + std::mem::size_of::<String>(), v))).fold(
+            std::mem::size_of::<Vec<(String, Value)>>() as u64,
+            |bytes, (name, v)| bytes.saturating_add(name as u64).saturating_add(crate::stmt_memory::value_bytes(v)),
+        )
+    };
+    let sum = (0..sized).map(|i| of_one(&walked[i * walked.len() / sized])).fold(0u64, u64::saturating_add);
+    let all = u128::from(sum) * walked.len() as u128 / sized as u128;
+    u64::try_from(all).unwrap_or(u64::MAX).saturating_add(entry as u64)
+}
+
+/// Keep what the walk bound of the pattern's `own` variables: charged before
+/// it is copied, and not kept where its statement's share is wanted for its
+/// rows.
+fn pinned_walk_put(key: PinnedKey, own: &[String], walked: &[Row]) {
     PINNED_WALKS.with(|m| {
         let mut m = m.borrow_mut();
-        if m.0 != key.0.era() {
-            *m = (key.0.era(), BTreeMap::new(), 0);
+        if m.era != key.0.era() {
+            *m = PinnedWalks::of(key.0.era());
         }
-        if m.2 + walk.len() > PINNED_WALK_MAX_MATCHES {
+        if m.matches + walked.len() > PINNED_WALK_MAX_MATCHES {
             counted!("interp.comprehension pinned walks cleared at their cap");
-            m.1.clear();
-            m.2 = 0;
+            *m = PinnedWalks::of(key.0.era());
         }
-        m.2 += walk.len();
-        m.1.insert(key, std::rc::Rc::new(walk));
+        let held = m.held.get_or_insert_with(MemoHeld::new);
+        if held.counting() && !held.more(pinned_walk_bytes(own, walked)) {
+            counted!("interp.comprehension pinned walk was not kept: its statement's share is for its rows");
+            return;
+        }
+        let walk: Vec<Vec<(String, Value)>> = walked
+            .iter()
+            .map(|r| own.iter().filter_map(|k| r.get(k).map(|v| (k.clone(), v.clone()))).collect())
+            .collect();
+        m.matches += walk.len().max(1);
+        m.walks.insert(key, std::rc::Rc::new(walk));
     });
 }
 
@@ -11084,7 +12899,7 @@ impl SemiTable {
 /// general road's draws. A variable a comprehension binds counts as read,
 /// which only declines more.
 fn semi_reads_the_row(e: &Expr, own: &[&str]) -> bool {
-    if e.has_subquery() {
+    if contains_opaque(e) {
         return false;
     }
     let mut reads = false;
@@ -11173,6 +12988,8 @@ fn semi_seek_form<'b>(body: &'b SubqueryBody, bound: &dyn Fn(&str) -> bool) -> O
     if !semi_reads_the_row(value, &own) {
         return None;
     }
+    // `has_subquery`, here and below: a question of names, which a body
+    // hides. What is asked is asked of the candidates as it is written.
     if where_.is_some_and(|w| w.has_subquery() || has_identity_eq(w)) {
         return None;
     }
@@ -11261,7 +13078,7 @@ fn semi_seek_shape<'b>(
             let own = w.conjuncts().into_iter().any(|c| {
                 let mut fv = Vec::new();
                 free_vars_of(c, &mut fv);
-                fv.iter().all(|x| x == var) && !c.has_subquery() && !calls_nondeterministic(c)
+                fv.iter().all(|x| x == var) && !contains_opaque(c) && !calls_nondeterministic(c)
             });
             if own {
                 return Ok(Err(SemiDecline::Own));
@@ -11404,9 +13221,10 @@ impl SemiPlan {
                 return Ok(Some(false));
             }
             Value::Int(_) | Value::Float(_) | Value::Str(_) => {}
-            // A list, a map, a boolean, a temporal, an entity, and a null in
-            // the WHERE's spelling, which the general road walks the label
-            // for.
+            v if crate::seek_kinds::is_a_time(v) => {}
+            // A list, a map, a boolean, an entity, and a null in the WHERE's
+            // spelling, which are the general road's: a boolean's index names
+            // half a label for each row that asks.
             _ => {
                 SemiBack::Unserved.count();
                 return Ok(None);
@@ -11906,6 +13724,10 @@ fn match_pattern_rows_of(
         } else {
             None
         };
+        // What it says of a hop's relationship alone is asked before the
+        // relationship's row (ledger L-2777), under the lever of the walk's
+        // other filters.
+        let asked = keep.filter(|_| graph.rel_predicate_pushdown_enabled());
         // Only the last path's rows are the clause's: an earlier path's are
         // partial. And only rows the WHERE has passed are counted (ledger
         // L-2335): `RowCap::of_the_with_after` takes no cap where it runs late.
@@ -11966,12 +13788,27 @@ fn match_pattern_rows_of(
             // find the one the statement had named. The relationship is
             // offered to the pattern as any other is (`RelHop`), and the
             // WHERE runs over what comes out exactly as it does below.
-            if let Some(id) = sought_rel_id(graph, path, where_, &row, params) {
-                counted!("interp.relationship sought by its id");
+            //
+            // And those a declared index names for a value or a range of it
+            // (`rel_seek`), each offered alike.
+            let sought = match sought_rel_id(graph, path, where_, &row, params) {
+                Some(id) => {
+                    counted!("interp.relationship sought by its id");
+                    Some(vec![id])
+                }
+                None => rel_seek::sought_rels(graph, path, where_, &row, params)?,
+            };
+            if let Some(ids) = sought {
                 let read = row_restriction_demand(graph, path, demand);
                 note_row_restriction_demanding(graph, &path.start, &row, params, false, site, read)?;
                 let hop = RelHop::new(graph, path, &row, params, None, None);
-                if let Some(rel) = hop.lookup(id)? {
+                for (i, &id) in ids.iter().enumerate() {
+                    if crate::cancel::every(i as u32) {
+                        crate::cancel::check()?;
+                    }
+                    let Some(rel) = hop.lookup(id)? else {
+                        continue;
+                    };
                     hop.offer(rel, &mut |r| {
                         let kept = match keep {
                             Some(w) => where_keeps_semi(graph, w, &r, params, semi)?,
@@ -11982,8 +13819,8 @@ fn match_pattern_rows_of(
                         }
                         Ok(())
                     })?;
+                    held_check(graph, &mut held, next.len(), || next.last().map_or(0, crate::stmt_memory::row_bytes))?;
                 }
-                held_check(graph, &mut held, next.len(), || next.last().map_or(0, crate::stmt_memory::row_bytes))?;
                 continue 'rows;
             }
             let mut seeded: Option<Row> = None;
@@ -12079,7 +13916,7 @@ fn match_pattern_rows_of(
                     let mut bound = start.clone();
                     bound.insert(var.clone(), node);
                     match keep {
-                        Some(w) => match_path_into(graph, path, &bound, params, false, demand, &mut |r| {
+                        Some(w) => match_path_under(graph, path, &bound, params, false, demand, None, asked, None, &mut |r| {
                             if where_keeps_semi(graph, w, &r, params, semi)? {
                                 next.push(r);
                                 held_check(graph, &mut held, next.len(), || {
@@ -12110,7 +13947,7 @@ fn match_pattern_rows_of(
             let walked = match (keep, cap_here.as_deref_mut()) {
                 (Some(w), mut cap_now) => {
                     note_row_restriction_demanding(graph, &path.start, start, params, false, site, read)?;
-                    match_path_under(graph, path, start, params, false, demand, start_test, first_chunk, &mut |r| {
+                    match_path_under(graph, path, start, params, false, demand, start_test, asked, first_chunk, &mut |r| {
                         if cap_now.as_deref().is_some_and(RowCap::full) {
                             return Err(RunError::Saturated);
                         }
@@ -12129,7 +13966,7 @@ fn match_pattern_rows_of(
                 // the path emits is one of the clause's.
                 (None, Some(c)) => {
                     note_row_restriction_demanding(graph, &path.start, start, params, false, site, read)?;
-                    match_path_under(graph, path, start, params, false, demand, None, first_chunk, &mut |r| {
+                    match_path_under(graph, path, start, params, false, demand, None, None, first_chunk, &mut |r| {
                         if c.full() {
                             return Err(RunError::Saturated);
                         }
@@ -12407,8 +14244,12 @@ fn row_id_seek(graph: &Graph, e: &Expr, row: &Row, params: &BTreeMap<String, Val
     };
     match v {
         Value::Int(i) if i >= 0 => RowIdSeek::Id(i as u64),
-        Value::Str(t) => match t.strip_prefix("n:") {
-            Some(d) => d.parse::<u64>().map_or(RowIdSeek::Declined, RowIdSeek::Id),
+        Value::Str(t) => match graph.own_id('n', &t) {
+            Some(id) => RowIdSeek::Id(id),
+            // One of engram's own form that this graph does not write: no
+            // node of a graph whose ids name it.
+            None if t.starts_with("n:") && graph.ids_number().is_some() => RowIdSeek::NoNode,
+            None if t.starts_with("n:") => RowIdSeek::Declined,
             // Another engine's element id names the node that adopted it as
             // its imported identity (ledger L-2348), and no node otherwise.
             None => match graph.node_by_identity(&t) {
@@ -12439,6 +14280,88 @@ fn row_id_seek(graph: &Graph, e: &Expr, row: &Row, params: &BTreeMap<String, Val
 /// bound nodes it joins, and every node and relationship of a path it names
 /// in full.
 pub(crate) fn demands_after(clauses: &[Clause]) -> BTreeMap<String, VarDemand> {
+    let mut suffixes = Suffixes::of(clauses);
+    let all = suffixes.demands(0);
+    drop(suffixes);
+    std::rc::Rc::try_unwrap(all).unwrap_or_else(|kept| (*kept).clone())
+}
+
+/// [`demands_after`], or [`RunError::Cancelled`] where the statement is
+/// stopped between two of its places.
+fn demands_or_stop(clauses: &[Clause]) -> Result<BTreeMap<String, VarDemand>, RunError> {
+    let mut suffixes = Suffixes { stops: true, ..Suffixes::of(clauses) };
+    let all = suffixes.demands(0);
+    if suffixes.stopped {
+        return Err(RunError::Cancelled);
+    }
+    drop(suffixes);
+    Ok(std::rc::Rc::try_unwrap(all).unwrap_or_else(|kept| (*kept).clone()))
+}
+
+/// What the clauses from each place on demand ([`demands_after`]), each
+/// place walked once for the length of one call: a WITH asks what the
+/// clauses after it read more than once, and each of those answers asks of
+/// the WITH after it.
+struct Suffixes<'a> {
+    clauses: &'a [Clause],
+    kept: Vec<Option<std::rc::Rc<BTreeMap<String, VarDemand>>>>,
+    /// Whether the statement's flag ends the walk, and whether it did: from
+    /// there every place answers nothing, and what was found is let go of.
+    stops: bool,
+    stopped: bool,
+    /// How many places were walked, and at which of them a test sets the
+    /// statement's flag.
+    #[cfg(test)]
+    walks: usize,
+    #[cfg(test)]
+    stop_at: usize,
+}
+
+impl<'a> Suffixes<'a> {
+    fn of(clauses: &'a [Clause]) -> Suffixes<'a> {
+        Suffixes {
+            clauses,
+            kept: vec![None; clauses.len() + 1],
+            stops: false,
+            stopped: false,
+            #[cfg(test)]
+            walks: 0,
+            #[cfg(test)]
+            stop_at: 0,
+        }
+    }
+
+    /// What the clauses from `from` on demand.
+    fn demands(&mut self, from: usize) -> std::rc::Rc<BTreeMap<String, VarDemand>> {
+        if let Some(kept) = &self.kept[from] {
+            return std::rc::Rc::clone(kept);
+        }
+        // Asked between two places, each of which is one pass over its clauses.
+        if self.stops && !self.stopped {
+            self.stopped = crate::cancel::cancel_requested();
+        }
+        if self.stopped {
+            return std::rc::Rc::default();
+        }
+        #[cfg(test)]
+        {
+            self.walks += 1;
+            if self.walks == self.stop_at {
+                if let Some(flag) = crate::cancel::current() {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        let found = std::rc::Rc::new(demands_from(self, from));
+        self.kept[from] = Some(std::rc::Rc::clone(&found));
+        found
+    }
+}
+
+/// [`Suffixes::demands`]'s walk.
+fn demands_from(suffixes: &mut Suffixes<'_>, from: usize) -> BTreeMap<String, VarDemand> {
+    let all = suffixes.clauses;
+    let clauses = &all[from..];
     let mut demands: BTreeMap<String, VarDemand> = BTreeMap::new();
     let walk = |e: &Expr, demands: &mut BTreeMap<String, VarDemand>| {
         collect_demand(e, &mut Vec::new(), demands);
@@ -12516,7 +14439,7 @@ pub(crate) fn demands_after(clauses: &[Clause]) -> BTreeMap<String, VarDemand> {
                     note_full(&mut demands, DEMAND_EVERYTHING);
                     break;
                 }
-                carry_demand_through_with(proj, where_.as_ref(), &clauses[i + 1..], &mut demands);
+                carry_demand_through_with(proj, where_.as_ref(), suffixes, from + i + 1, &mut demands);
                 break;
             }
             Clause::Return { proj, .. } => {
@@ -12777,10 +14700,11 @@ fn merge_demand_on(demands: &mut BTreeMap<String, VarDemand>, var: &str, d: Opti
 fn carry_demand_through_with(
     proj: &Projection,
     where_: Option<&Expr>,
-    rest: &[Clause],
+    suffixes: &mut Suffixes<'_>,
+    rest: usize,
     demands: &mut BTreeMap<String, VarDemand>,
 ) {
-    let mut later = demands_after(rest);
+    let mut later = (*suffixes.demands(rest)).clone();
     let everything = later.remove(DEMAND_EVERYTHING).is_some();
     if everything {
         counted!("interp.a later clause's demand of everything was held to what its WITH passes on");
@@ -12818,7 +14742,7 @@ fn carry_demand_through_with(
             }
             PassedOn::Gathered(x) => {
                 let elements = if !everything && reads.iter().all(|e| reads_only_the_length_of(e, name)) {
-                    element_demand(rest, name)
+                    element_demand(suffixes, rest, name)
                 } else {
                     VarDemand::Full
                 };
@@ -12831,7 +14755,7 @@ fn carry_demand_through_with(
     }
 }
 
-/// What the clauses `clauses` read of an element of the list `list` (ledger
+/// What the clauses from `from` on read of an element of the list `list` (ledger
 /// L-2126): an element taken by `UNWIND list AS y`, by `list[i] AS y`, or by
 /// `head(list)` or `last(list)` in a WITH is demanded as `y` is after it, and
 /// `size(list)` reads none of them. Any other mention of the list — passed to
@@ -12851,24 +14775,26 @@ fn carry_demand_through_with(
 /// beyond its length (in full), and a later clause this walk does not read
 /// through, a MERGE, a CREATE or a CALL, which reads the element in full as
 /// it reads everything (ledger L-2232), where it was read as nothing.
-fn element_demand(clauses: &[Clause], list: &str) -> VarDemand {
+fn element_demand(suffixes: &mut Suffixes<'_>, from: usize, list: &str) -> VarDemand {
+    let all = suffixes.clauses;
+    let clauses = &all[from..];
     let mut out = VarDemand::Props(std::collections::BTreeSet::new());
-    // What the clauses after the `at`th read of `alias`, an element of the
+    // What the clauses from `at` on read of `alias`, an element of the
     // list: `None` when they test it for a label, which only its record
     // answers in full, or when one of them reads everything.
-    let taken = |at: usize, alias: &str| -> Option<VarDemand> {
-        let after = demands_after(&clauses[at + 1..]);
+    fn taken(suffixes: &mut Suffixes<'_>, at: usize, alias: &str) -> Option<VarDemand> {
+        let after = suffixes.demands(at);
         if after.contains_key(&label_demand_key(alias)) || after.contains_key(DEMAND_EVERYTHING) {
             return None;
         }
         Some(after.get(alias).cloned().unwrap_or_else(|| VarDemand::Props(std::collections::BTreeSet::new())))
-    };
+    }
     let is_list = |e: &Expr| matches!(e, Expr::Var(v) if v == list);
     for (i, c) in clauses.iter().enumerate() {
         match c {
             Clause::Unwind { expr, alias } => {
                 if is_list(expr) {
-                    let Some(d) = taken(i, alias) else {
+                    let Some(d) = taken(suffixes, from + i + 1, alias) else {
                         return VarDemand::Full;
                     };
                     merge_demand(&mut out, &d);
@@ -12911,10 +14837,10 @@ fn element_demand(clauses: &[Clause], list: &str) -> VarDemand {
                                 counted!("interp.a list passed on under a new name was read by its own WITH: its elements read in full");
                                 return VarDemand::Full;
                             }
-                            merge_demand(&mut out, &element_demand(&clauses[i + 1..], name));
+                            merge_demand(&mut out, &element_demand(suffixes, from + i + 1, name));
                         }
                         (_, Some(name)) if element => {
-                            let Some(d) = taken(i, name) else {
+                            let Some(d) = taken(suffixes, from + i + 1, name) else {
                                 return VarDemand::Full;
                             };
                             merge_demand(&mut out, &d);
@@ -13624,7 +15550,9 @@ fn try_shortest_path_bfs(
             if let Ok(Some(ids)) =
                 graph.index_probe_in_scoped(k, std::slice::from_ref(&v), Some(2), label)
             {
-                if ids.len() == 1 {
+                // The index is committed state: a node this transaction has
+                // deleted is in it, and is no end of a path.
+                if ids.len() == 1 && (!graph.in_txn_with_writes() || graph.node(ids[0])?.is_some()) {
                     return Ok(Some(ids[0]));
                 }
                 if ids.len() > 1 {
@@ -13742,8 +15670,8 @@ fn try_shortest_path_bfs(
     // keeps the per-pair BIDIRECTIONAL BFS below: its early-stop wins for a single
     // far pair (IC13), and a full forward BFS would be unbounded there.
     if let Some(m) = max {
-        let tree = graph.forward_bfs_tree(start_id, dir, &tokens, m);
-        let Some(&total_len) = tree.dist.get(&end_id) else {
+        let tree = last_tree::tree_of(graph, last_tree::Asks::APath, start_id, dir, &tokens, m)?;
+        let Some(total_len) = tree.depth(end_id) else {
             return Ok(Some(Vec::new())); // unreachable within max — no row
         };
         // Reconstruct start→end via forward parents: [start, rel, node, …, end] —
@@ -13751,7 +15679,7 @@ fn try_shortest_path_bfs(
         let mut half: Vec<(u64, u64)> = Vec::new(); // (rel into node, node), end→start
         let mut cur = end_id;
         while cur != start_id {
-            let (p, r) = tree.parent[&cur];
+            let (p, r) = tree.came_by(cur).expect("a node on the way was reached");
             half.push((r, cur));
             cur = p;
         }
@@ -13941,8 +15869,9 @@ fn try_shortest_path_bfs(
 /// `var.prop IN [..]` conjunct of the clause WHERE (`prop_eq_candidates`),
 /// each evaluated against the row — a map value may read an outer bound
 /// variable, which is why this runs per seed row. A key the map already
-/// named is not repeated from the WHERE. Values a range index cannot order
-/// (a boolean, a null, a list) are dropped here, not probed.
+/// named is not repeated from the WHERE. A value that is neither a number nor
+/// a string is offered after those that are, on a key declared for it
+/// ([`crate::seek_kinds::offered`]); a null, a map and an entity are dropped.
 pub(crate) fn seek_candidates(
     graph: &Graph,
     path: &PathPattern,
@@ -13972,33 +15901,35 @@ fn seek_candidates_reading(
     // pipeline's `anchored_seed_ids` makes the same choice for the same
     // reason: a seek is a performance choice, never a new failure.
     let mut out: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut besides: Vec<(String, Vec<Value>)> = Vec::new();
     if let Some(Expr::Map(entries)) = &path.start.props {
         for (k, e) in entries {
             let Ok(v) = eval_expr(graph, e, seed, params) else {
                 continue;
             };
-            if matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_)) {
+            if crate::seek_kinds::is_always_sought(&v) {
                 out.push((k.clone(), vec![v]));
+            } else if crate::seek_kinds::is_keyed_besides(&v) {
+                besides.push((k.clone(), vec![v]));
             }
         }
     }
     if let Some(var) = path.start.var.as_deref() {
         for (k, values) in prop_eq_candidates_reading(clause_where, var, bound) {
-            if out.iter().any(|(have, _)| *have == k) {
+            if out.iter().chain(&besides).any(|(have, _)| *have == k) {
                 continue;
             }
             let Ok(Some(vs)) = values.evaluated(|e| eval_expr(graph, e, seed, params)) else {
                 continue;
             };
-            if vs
-                .iter()
-                .all(|v| matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_)))
-            {
+            if vs.iter().all(crate::seek_kinds::is_always_sought) {
                 out.push((k, vs));
+            } else if vs.iter().all(crate::seek_kinds::may_be_sought) {
+                besides.push((k, vs));
             }
         }
     }
-    Ok(out)
+    Ok(crate::seek_kinds::offered(graph, &path.start.labels, out, besides)?)
 }
 
 /// A full-key equality on a node uniqueness or key constraint's properties
@@ -14237,6 +16168,14 @@ pub(crate) fn best_declared_seek(
     Ok(best_declared_seek_kind(graph, labels, candidates, cap)?.map(|(w, ids, _)| (w, ids)))
 }
 
+/// The one value `candidates` give `key`; `None` where they give none or several.
+fn single_candidate(candidates: &[(String, Vec<Value>)], key: &str) -> Option<Value> {
+    candidates.iter().find_map(|(k, values)| match values.as_slice() {
+        [one] if k == key => Some(one.clone()),
+        _ => None,
+    })
+}
+
 /// [`best_declared_seek`] with the kind of anchor that answered (ledger
 /// L-2195): a label with no member, a constraint's markers, a declared
 /// composite or key (the most selective of several when more than one was
@@ -14286,9 +16225,11 @@ pub(crate) fn best_declared_seek_kind(
         // The widest first; a narrower one, on a prefix of the keys, when it
         // cannot be served — its derivation declined for memory, or not
         // built — before any key's own index or a scan (ledger L-2163).
-        for (n, (label, props)) in graph.declared_composites_for(labels, &single)?.into_iter().enumerate() {
-            let mut vals: Vec<Value> = Vec::with_capacity(props.len());
-            for p in &props {
+        let value = |key: &str| single_candidate(candidates, key);
+        let composites = graph.composites_for_the_seek(labels, &single, &value)?;
+        for (n, crate::CompositeFit { label, props, sought }) in composites.into_iter().enumerate() {
+            let mut vals: Vec<Value> = Vec::with_capacity(sought);
+            for p in &props[..sought] {
                 if let Some(i) = candidates
                     .iter()
                     .position(|(k, vs)| k == p && vs.len() == 1)
@@ -14297,7 +16238,7 @@ pub(crate) fn best_declared_seek_kind(
                     vals.push(candidates[i].1[0].clone());
                 }
             }
-            if vals.len() == props.len() {
+            if vals.len() == sought {
                 if let Some(ids) = graph.index_probe_composite(&label, &props, &vals, Some(cap))? {
                     counted!("interp.seed probed a declared composite");
                     if n > 0 {
@@ -14505,6 +16446,9 @@ pub(crate) const SEED_WON_BY_ID: &str = "interp.seed looked its start up by its 
 pub(crate) const SEED_WON_TRIGRAM: &str = "interp.seed answered by a trigram index";
 /// An existence probe's constant end named the starts.
 pub(crate) const SEED_WON_EXISTS_END: &str = "interp.seed answered from an existence probe's end";
+/// A one-hop pattern whose start nothing constrains began at its few far
+/// ends (`few_far_ends`).
+pub(crate) const SEED_WON_FAR_END: &str = "interp.seed begun at a hop's few far ends";
 /// A one-hop pattern whose start nothing constrains drove from the
 /// relationship partition.
 pub(crate) const SEED_WON_RELS: &str = "interp.seed drove from the relationship partition";
@@ -14546,6 +16490,8 @@ pub(crate) enum SeedWon {
     Trigram,
     /// An existence probe's constant end.
     ExistsEnd,
+    /// The few far ends of a hop whose start nothing constrains.
+    FarEnd,
     /// The relationship partition.
     Rels,
     /// A walk of the start's label.
@@ -14568,6 +16514,7 @@ impl SeedWon {
             SeedWon::ById => counted!(SEED_WON_BY_ID),
             SeedWon::Trigram => counted!(SEED_WON_TRIGRAM),
             SeedWon::ExistsEnd => counted!(SEED_WON_EXISTS_END),
+            SeedWon::FarEnd => counted!(SEED_WON_FAR_END),
             SeedWon::Rels => counted!(SEED_WON_RELS),
             SeedWon::Label => counted!(SEED_WON_LABEL),
             SeedWon::AllNodes => counted!(SEED_WON_ALL_NODES),
@@ -14591,6 +16538,7 @@ impl SeedWon {
             SeedWon::ById => SEED_WON_BY_ID,
             SeedWon::Trigram => SEED_WON_TRIGRAM,
             SeedWon::ExistsEnd => SEED_WON_EXISTS_END,
+            SeedWon::FarEnd => SEED_WON_FAR_END,
             SeedWon::Rels => SEED_WON_RELS,
             SeedWon::Label => SEED_WON_LABEL,
             SeedWon::AllNodes => SEED_WON_ALL_NODES,
@@ -14648,6 +16596,15 @@ pub(crate) enum Attempt {
         /// on the seek's first probe.
         built: bool,
     },
+    /// Of a writing start's map of several keys, the undeclared one that names
+    /// the fewest nodes, chosen a row at a time (ledger L-2755).
+    NarrowestOf {
+        /// The start's first label.
+        label: String,
+        /// The keys, in the order the map writes them, each with whether its
+        /// index is held now.
+        keys: Vec<(String, bool)>,
+    },
     /// A declared trigram index's seek.
     Trigram {
         /// The index.
@@ -14663,6 +16620,16 @@ pub(crate) enum Attempt {
         /// The attempts the probe's own path, the pattern reversed to start
         /// at its constant end, is anchored by.
         probe: Vec<Attempt>,
+    },
+    /// The same pattern begun at its far end, a few nodes, where what they
+    /// have costs less to read than the walk the attempts after it name.
+    FarEnd {
+        /// The far end's name in the pattern.
+        end: String,
+        /// Its label.
+        label: String,
+        /// The relationship types.
+        types: Vec<String>,
     },
     /// A one-hop pattern whose start nothing constrains, driven from the
     /// relationship partition.
@@ -14710,9 +16677,10 @@ impl Attempt {
             Attempt::Marker { .. } => SeedWon::Marker,
             Attempt::Declared(_) => SeedWon::Declared,
             Attempt::MostSelectiveOf(_) => SeedWon::MostSelective,
-            Attempt::UndeclaredSeek { .. } => SeedWon::Undeclared,
+            Attempt::UndeclaredSeek { .. } | Attempt::NarrowestOf { .. } => SeedWon::Undeclared,
             Attempt::Trigram { .. } => SeedWon::Trigram,
             Attempt::ExistsEnd { .. } => SeedWon::ExistsEnd,
+            Attempt::FarEnd { .. } => SeedWon::FarEnd,
             Attempt::Rels { .. } => SeedWon::Rels,
             Attempt::LabelScan { .. } => SeedWon::Label,
             Attempt::AllNodes => SeedWon::AllNodes,
@@ -14726,13 +16694,29 @@ impl Attempt {
 /// holds none here: the walk raises its error as it did.
 fn start_map_holds_a_null(graph: &Graph, path: &PathPattern, seed: &Row, params: &BTreeMap<String, Value>) -> bool {
     if let Some(pv @ Expr::Map(_)) = &path.start.props {
-        if !pv.has_subquery() {
+        if !contains_opaque(pv) {
             if let Ok(Value::Map(want)) = eval_expr(graph, pv, seed, params) {
                 return want.values().any(|v| matches!(v, Value::Null));
             }
         }
     }
     false
+}
+
+/// The far end `path` may begin at instead of the walk its start is left to
+/// (`few_far_ends`).
+#[cfg_attr(
+    not(any(test, feature = "race-hooks-for-test")),
+    allow(dead_code, reason = "EXPLAIN reads the attempts (ledger L-2195)")
+)]
+fn far_end_attempt(graph: &Graph, path: &PathPattern, where_: Option<&Expr>, bound: &[String]) -> Option<Attempt> {
+    let label = few_far_ends::label_to_begin_at(graph, path, where_, bound)?;
+    let (rel, end) = path.hops.first()?;
+    Some(Attempt::FarEnd {
+        end: end.var.clone().unwrap_or_default(),
+        label,
+        types: rel.types.clone(),
+    })
 }
 
 /// The attempts a path's start is found by, in the order execution makes
@@ -14772,7 +16756,9 @@ pub(crate) fn anchor_attempts(
         }
         Seed::Rels => {
             let types = path.hops.first().map(|(r, _)| r.types.clone()).unwrap_or_default();
-            return Ok(vec![Attempt::Rels { types }]);
+            out.extend(far_end_attempt(graph, path, where_, bound));
+            out.push(Attempt::Rels { types });
+            return Ok(out);
         }
         Seed::AllNodes => None,
         // A start the WHERE implies one of several labels of (ledger
@@ -14782,6 +16768,9 @@ pub(crate) fn anchor_attempts(
         Seed::AnyLabel(any_of) => {
             let offered = seek_candidates(graph, path, where_, seed, params)?;
             let mut seeks: Vec<Attempt> = Vec::new();
+            if offered.is_empty() {
+                seeks.extend(far_end_attempt(graph, path, where_, bound));
+            }
             for label in &any_of {
                 if graph.label_holds_no_node(label) {
                     continue;
@@ -15177,6 +17166,64 @@ pub(crate) fn undeclared_attempt(graph: &Graph, labels: &[String], key: &str) ->
     }
 }
 
+/// What a writing statement's start of several keys is found by beside its
+/// `attempts` ([`undeclared_map_seek`], ledger L-2755), put where the run asks
+/// it: after its declared keys, or in the place of its first key's undeclared
+/// seek. Read from metadata alone, as [`anchor_attempts`] is. A value only a row
+/// gives is taken for one a seek takes.
+pub(crate) fn with_the_narrowest_of_its_map(
+    graph: &Graph,
+    path: &PathPattern,
+    params: &BTreeMap<String, Value>,
+    attempts: &mut Vec<Attempt>,
+) -> Result<(), RunError> {
+    let labels = &path.start.labels;
+    let (Some(label), Some(Expr::Map(entries))) = (labels.first(), &path.start.props) else {
+        return Ok(());
+    };
+    let levers = graph.property_seek_enabled() && graph.pattern_map_seek_enabled() && graph.undeclared_map_seek_enabled();
+    if entries.len() < 2 || !levers {
+        return Ok(());
+    }
+    let mut declared = false;
+    let mut keys: Vec<(String, bool)> = Vec::new();
+    for (i, (key, value)) in entries.iter().enumerate() {
+        match eval_expr(graph, value, &Row::new(), params) {
+            Ok(Value::Int(_) | Value::Float(_) | Value::Str(_)) | Err(_) => {}
+            Ok(_) => continue,
+        }
+        if graph.declared_scope_for(labels, key)?.is_some() {
+            declared = true;
+        } else if !graph.is_encrypted_property(key) {
+            let Attempt::UndeclaredSeek { built, .. } = undeclared_attempt(graph, labels, key) else {
+                continue;
+            };
+            keys.push((key.clone(), built));
+        } else if i == 0 {
+            return Ok(());
+        }
+    }
+    if keys.is_empty() || (keys.len() < 2 && !declared) {
+        return Ok(());
+    }
+    let narrowest = Attempt::NarrowestOf {
+        label: label.clone(),
+        keys,
+    };
+    let of_a_key = |a: &Attempt| {
+        matches!(a, Attempt::Declared(_) | Attempt::MostSelectiveOf(_)) || (!declared && matches!(a, Attempt::UndeclaredSeek { .. }))
+    };
+    let after_its_keys = attempts.iter().rposition(of_a_key).map(|at| at + 1);
+    let before_the_walk = || attempts.iter().position(|a| matches!(a, Attempt::LabelScan { .. }));
+    if let Some(at) = after_its_keys.or_else(before_the_walk) {
+        attempts.insert(at, narrowest);
+        if !declared {
+            attempts.retain(|a| !matches!(a, Attempt::UndeclaredSeek { .. }));
+        }
+    }
+    Ok(())
+}
+
 /// What [`best_declared_seek_kind`] probes for `candidates`, as attempts, in
 /// its order: a label with no member, a constraint's markers, the declared
 /// composites they cover (the widest first), the declared keys (the most
@@ -15199,10 +17246,11 @@ fn declared_seek_attempts(
         .filter(|(_, vs)| vs.len() == 1)
         .map(|(k, _)| k.as_str())
         .collect();
-    for (label, props) in graph.declared_composites_for(labels, &single)? {
+    let value = |key: &str| single_candidate(candidates, key);
+    for crate::CompositeFit { label, props, sought } in graph.composites_for_the_seek(labels, &single, &value)? {
         out.push(Attempt::Declared(DeclaredSeek {
             index: graph.declared_index_named(&label, &props)?.unwrap_or_default(),
-            key: props.join(", "),
+            key: props[..sought].join(", "),
             built: graph.composite_index_held(&label, &props),
             label,
         }));
@@ -15318,9 +17366,9 @@ fn anchored_start_candidate_ids(
                 // candidate set stays a superset of the answer, which is what
                 // lets `node_satisfies` remain the sole authority. The
                 // declared keys are probed alone, so no undeclared key is
-                // probed beside one; where the map names no declared key,
-                // its first key's undeclared index is asked below
-                // (`undeclared_map_seek`, ledger L-2480).
+                // probed beside one; an undeclared key's index is asked below
+                // where the map names no declared key, or where those name
+                // many nodes (`undeclared_map_seek`, ledgers L-2480, L-2755).
                 let cands = seek_candidates(graph, path, None, seed, params)?;
                 // A uniqueness constraint's keys, which no declared index
                 // need cover, answered from its markers (ledger L-2167).
@@ -15331,12 +17379,11 @@ fn anchored_start_candidate_ids(
                     let held = crate::HeldIds::of_statement(std::sync::Arc::new(ids))?;
                     return Ok(held);
                 }
-                let first = cands.first().cloned();
                 let declared: Vec<(String, Vec<Value>)> = {
                     let mut d = Vec::with_capacity(cands.len());
-                    for (k, vs) in cands {
-                        if graph.declared_scope_for(&path.start.labels, &k)?.is_some() {
-                            d.push((k, vs));
+                    for (k, vs) in &cands {
+                        if graph.declared_scope_for(&path.start.labels, k)?.is_some() {
+                            d.push((k.clone(), vs.clone()));
                         }
                     }
                     d
@@ -15347,10 +17394,35 @@ fn anchored_start_candidate_ids(
                     .first()
                     .map(|l| graph.count_label_nodes(l));
                 let cap = label_n.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
-                if let Some((winner, ids, won)) =
-                    best_declared_seek_kind(graph, &path.start.labels, &declared, cap)?
-                {
+                // A MAP WITH AN UNDECLARED KEY BESIDE ITS DECLARED ONES (ledger
+                // L-2755): the declared keys are asked for few nodes first.
+                // Where they name more, the undeclared key that won before
+                // may answer with none of them gathered.
+                let mixed = !declared.is_empty() && declared.len() < cands.len();
+                let mut found = None;
+                if mixed {
+                    found = best_declared_seek_kind(graph, &path.start.labels, &declared, cap.min(SEEK_FIRST_LOOK))?;
+                    if found.is_none() {
+                        if let Some(held) = sought_by_the_key_kept(graph, path, &cands)? {
+                            return Ok(held);
+                        }
+                    }
+                }
+                if found.is_none() {
+                    found = best_declared_seek_kind(graph, &path.start.labels, &declared, cap)?;
+                }
+                if let Some((winner, ids, won)) = found {
                     if label_n.is_none_or(|n| ids.len() as u64 <= n) {
+                        // A DECLARED KEY THAT NAMES MANY is held against the
+                        // undeclared ones beside it (ledger L-2755). It
+                        // outranks them still where it is worth a seek: none
+                        // is built for until its reads have paid for it.
+                        if mixed && ids.len() > MAP_KEY_KEPT {
+                            let beside = Some(ids.len());
+                            if let Some(held) = undeclared_map_seek(graph, path, &cands, beside, label_n, for_merge)? {
+                                return Ok(held);
+                            }
+                        }
                         seed_chose_later(winner);
                         counted!("interp.pattern map seeks");
                         won.count();
@@ -15362,7 +17434,7 @@ fn anchored_start_candidate_ids(
                 // Only where no key of the map is declared: a declared
                 // candidate outranks an undeclared one (ledger L-2206).
                 if declared.is_empty() {
-                    if let Some(held) = undeclared_map_seek(graph, path, first, label_n, for_merge)? {
+                    if let Some(held) = undeclared_map_seek(graph, path, &cands, None, label_n, for_merge)? {
                         return Ok(held);
                     }
                 }
@@ -15372,7 +17444,7 @@ fn anchored_start_candidate_ids(
             if entries.len() == 1 {
                 let (key, val_expr) = &entries[0];
                 let v = eval_expr(graph, val_expr, seed, params)?;
-                if matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_)) {
+                if crate::seek_kinds::is_sought(graph, &path.start.labels, key, &v)? {
                     // A UNIQUENESS CONSTRAINT'S KEY, WHICH NO DECLARED INDEX
                     // NEED COVER, IS ANSWERED FROM ITS MARKERS (ledger
                     // L-2214): one point read to the node that holds the
@@ -15476,54 +17548,190 @@ fn anchored_start_candidate_ids(
     })
 }
 
-/// A start of several keys, none of them declared, found by its first key's
-/// undeclared index in the matcher every writing statement takes (ledger
-/// L-2480).
-pub(crate) const MAP_SOUGHT_UNDECLARED: &str = "interp.pattern map sought its first undeclared key's index";
-/// Such a start's first key named more nodes than can beat the walk it
-/// replaces, or no index served it: the label is walked (ledger L-2480).
-pub(crate) const MAP_UNDECLARED_LOST: &str = "interp.pattern map's first undeclared key lost to the walk";
+/// A start of several keys, none of them declared, found by the undeclared
+/// index of one of them in the matcher every writing statement takes (ledgers
+/// L-2480, L-2755).
+pub(crate) const MAP_SOUGHT_UNDECLARED: &str = "interp.pattern map sought an undeclared key's index";
+/// No key of such a start named few enough nodes to beat the walk it
+/// replaces, or no index served one: the label is walked (ledger L-2480).
+pub(crate) const MAP_UNDECLARED_LOST: &str = "interp.pattern map's undeclared keys lost to the walk";
 /// Such a start was walked because a writer whose rows are visible had not
 /// recorded its changes within the settle's bound (ledger L-2480).
 pub(crate) const MAP_UNDECLARED_UNSETTLED: &str =
-    "interp.pattern map's first undeclared key left to the walk: a writer whose rows are visible had not recorded them";
+    "interp.pattern map's undeclared keys left to the walk: a writer whose rows are visible had not recorded them";
+/// Which key of its map such a start was sought by (ledger L-2755), by its place
+/// there: what PROFILE says, beside the plan that lists the keys in order.
+const MAP_SOUGHT_BY_ITS_FIRST: &str = "interp.pattern map sought by its first key";
+/// See [`MAP_SOUGHT_BY_ITS_FIRST`].
+const MAP_SOUGHT_BY_ITS_SECOND: &str = "interp.pattern map sought by its second key";
+/// See [`MAP_SOUGHT_BY_ITS_FIRST`].
+const MAP_SOUGHT_BY_ITS_THIRD: &str = "interp.pattern map sought by its third key";
+/// See [`MAP_SOUGHT_BY_ITS_FIRST`].
+const MAP_SOUGHT_BY_A_LATER: &str = "interp.pattern map sought by a key past its third";
 
-/// A START WHOSE MAP HAS SEVERAL KEYS, NONE OF THEM DECLARED, SOUGHT BY ITS
-/// FIRST KEY'S UNDECLARED INDEX (ledger L-2480), where a constraint's markers
-/// and the declared keys of [`anchored_start_candidate_ids`] did not answer.
-/// The index is the one the columnar seek and a map of one key probe for
-/// that key ([`probe_undeclared`]: the smallest label's, or the partition's
-/// where that label is past an eighth of it), so no second index of the key
-/// is built. `first` is the first entry of the map whose value a seek takes.
+/// The most nodes a map's key may name and be taken with no look at the
+/// others (ledger L-2755): the bound the key sought last is kept under. Past it
+/// its hits have JUMPED, and every key that has an index is asked again. A
+/// look costs a capped count a key, about what a record read or two does, so
+/// under eight reads there is nothing to save by one.
+const MAP_KEY_KEPT: usize = 8;
+
+/// One undeclared key of a start's map, as [`undeclared_map_seek`] weighs it.
+struct MapKey<'a> {
+    key: &'a str,
+    value: &'a Value,
+    /// Its token; none where nothing was ever given the property.
+    token: Option<u32>,
+    /// The label whose index its seek reads, or the partition's
+    /// ([`label_for_an_undeclared_seek`]).
+    scope: Option<&'a String>,
+    /// Whether that index can be asked with no build.
+    held: bool,
+}
+
+/// The keys of `candidates` a map's undeclared seek may ask, and the hint the
+/// graph keeps of such a map by. An encrypted key is served by no index.
+fn undeclared_map_keys<'a>(
+    graph: &Graph,
+    labels: &'a [String],
+    candidates: &'a [(String, Vec<Value>)],
+) -> Result<Option<(crate::map_seek::MapOfKeys, Vec<MapKey<'a>>)>, RunError> {
+    let Some(label) = labels.first().and_then(|l| graph.label_token_peek(l)) else {
+        return Ok(None);
+    };
+    let mut keys = Vec::with_capacity(candidates.len());
+    for (key, values) in candidates {
+        let [value] = values.as_slice() else {
+            continue;
+        };
+        if graph.is_encrypted_property(key) || graph.declared_scope_for(labels, key)?.is_some() {
+            continue;
+        }
+        let token = graph.prop_token_peek(key);
+        let scope = label_for_an_undeclared_seek(graph, key, labels);
+        // A property nothing was ever given is asked for nothing: no node
+        // holds it.
+        let held = token.is_none() || graph.range_index_held_without_a_build(key, scope.map(String::as_str));
+        keys.push(MapKey { key, value, token, scope, held });
+    }
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let mut tokens: Vec<u32> = keys.iter().map(|k| k.token.unwrap_or(u32::MAX)).collect();
+    tokens.sort_unstable();
+    Ok(Some(((label, tokens), keys)))
+}
+
+/// The nodes the seek by `key` names, as a start's candidates: in the walk's
+/// order, and counted, with the key's place in its map.
+fn sought_by_a_map_key(path: &PathPattern, key: &str, mut ids: Vec<u64>) -> Result<crate::HeldIds, RunError> {
+    ids.sort_unstable();
+    ids.dedup();
+    counted!(MAP_SOUGHT_UNDECLARED);
+    counted!(SEED_WON_UNDECLARED);
+    let place = match &path.start.props {
+        Some(Expr::Map(entries)) => entries.iter().position(|(k, _)| k == key),
+        _ => None,
+    };
+    match place {
+        Some(0) => counted!(MAP_SOUGHT_BY_ITS_FIRST),
+        Some(1) => counted!(MAP_SOUGHT_BY_ITS_SECOND),
+        Some(2) => counted!(MAP_SOUGHT_BY_ITS_THIRD),
+        _ => counted!(MAP_SOUGHT_BY_A_LATER),
+    }
+    Ok(crate::HeldIds::of_statement(std::sync::Arc::new(ids))?)
+}
+
+/// THE UNDECLARED KEY THAT NAMED THE FEWEST LAST, where the map's declared keys
+/// name many (ledger L-2755): its index held and naming no more than
+/// [`MAP_KEY_KEPT`] nodes, it answers the row with nothing of the declared
+/// keys gathered. It builds nothing, and
+/// `None` leaves the start to the seeks after it.
+fn sought_by_the_key_kept(
+    graph: &Graph,
+    path: &PathPattern,
+    candidates: &[(String, Vec<Value>)],
+) -> Result<Option<crate::HeldIds>, RunError> {
+    let labels = &path.start.labels;
+    if !graph.undeclared_map_seek_enabled() || !smallest_label_worth_probing(graph, labels) {
+        return Ok(None);
+    }
+    let Some((map, keys)) = undeclared_map_keys(graph, labels, candidates)? else {
+        return Ok(None);
+    };
+    let last = graph.map_sought_last(&map);
+    let Some(k) = keys.iter().find(|k| k.held && last.is_some() && k.token == last) else {
+        return Ok(None);
+    };
+    if !graph.settle_writers_visible_now() {
+        return Ok(None);
+    }
+    match probe_undeclared_at(graph, k.key, k.value, Some(MAP_KEY_KEPT), k.scope)? {
+        Some(ids) if ids.len() <= MAP_KEY_KEPT => Ok(Some(sought_by_a_map_key(path, k.key, ids)?)),
+        _ => Ok(None),
+    }
+}
+
+/// A START WHOSE MAP HAS SEVERAL KEYS, SOUGHT BY THE UNDECLARED ONE THAT NAMES
+/// THE FEWEST NODES (ledgers L-2480, L-2755), where a constraint's markers did
+/// not answer it: `beside` is how many nodes its declared keys name where it
+/// has any, and `None` where none of its keys is declared. The index is the
+/// one the columnar seek and a map of one key probe for that key
+/// ([`probe_undeclared`]: the smallest label's, or the partition's where that
+/// label is past an eighth of it), so no second index of a key is built.
 ///
-/// Asked only where no key of the map is declared (a declared candidate
-/// outranks an undeclared one, ledger L-2206). `None`, and the label is
-/// walked, where the lever is off ([`Graph::set_undeclared_map_seek`]), the
-/// start names no label (no partition-wide build for a pattern of no label, as the
-/// columnar seek rules), its smallest label is under the seek's floor, a
-/// writer whose rows are visible has not recorded them within the settle's
-/// bound, or the probe names more nodes than can win.
+/// It was sought by its FIRST key alone. `MERGE (x:L {a: $a, b: $b, id: $id})`
+/// over a label whose nodes share `a` read every one of them for each row,
+/// where `{id: $id, a: $a, b: $b}` read one; and a declared index on `a` alone
+/// changed nothing, since a declared key was never held against another.
 ///
-/// What can win depends on the walk it replaces. A MERGE's walk reads every
-/// member's record, so the seek wins wherever it names no more nodes than the
-/// label holds, as a map of one undeclared key's does. Any other start's walk
-/// is tested from the label's columns first, at about a sixteenth of a
-/// record read a member, so its seek must win as a per-id seek does
-/// ([`Graph::property_seek_wins`]). The probe is capped there: a key that
+/// 1. THE KEYS THAT HAVE AN INDEX ARE ASKED, the one that won last first, each
+///    counted no further than the best before it. One that names no more than
+///    [`MAP_KEY_KEPT`] is taken, and the rest are not asked.
+/// 2. A KEY WITH NO INDEX IS LOOKED AT ONLY ONCE THE LOOK IS PAID FOR: where
+///    the best names more than [`SEEK_FIRST_LOOK`] nodes, or none beats the
+///    walk, and the map's starts have read as many records as the index's build would
+///    ([`Graph::map_seek_is_due`]). Then [`crate::map_seek::MAP_SAMPLE`]
+///    members say which key looks the narrowest, and its index is built only if
+///    it looks to name at most half as many. So a map whose keys are all broad
+///    builds nothing more and reads a sample now and then; and what a build
+///    costs is at most what had been read without it.
+/// 3. WHERE NO KEY HAS AN INDEX and the map was never looked at, one is built,
+///    as one was: the narrowest in the sample, the first written among equals.
+/// 4. A BUILD THAT FINDS NO ROOM leaves the look to the next narrow key. Where
+///    none finds room the map is walked, and looked at again once its reads
+///    have paid twice what they had to, and twice that the next time.
+///
+/// A session whose view is restricted takes no sample: its first key alone is
+/// built for, where none has an index.
+///
+/// `None`, and the label is walked (or its declared key taken), where the lever
+/// is off ([`Graph::set_undeclared_map_seek`]), the start names no label, its
+/// smallest label is under the seek's floor, a writer whose rows are visible
+/// has not recorded them within the settle's bound, or no key names few enough.
+/// A map whose first key is encrypted, with no declared key, is walked as it was.
+///
+/// What is few enough depends on what is replaced. A declared key's nodes are
+/// read one by one, so fewer wins. A MERGE's walk reads every member's record,
+/// so the seek wins wherever it names no more nodes than the label holds. Any
+/// other start's walk is tested from the label's columns first, at about a
+/// sixteenth of a record read a member, so its seek must win as a per-id seek
+/// does ([`Graph::property_seek_wins`]). Each probe is capped there: a key that
 /// loses costs a count that stops at the cap, and gathers nothing.
 ///
-/// A CANDIDATE SET, NEVER THE ANSWER: each id is read through the
-/// transaction and held to the whole pattern, as a walked member is. The
-/// probe lays the transaction's own writes over the committed index
-/// (`Graph::index_probe_eq_scoped`), so a node it made or gave the value is
-/// a candidate, and one it deleted or moved away reads as it now stands. The
-/// ids are sorted, so the rows come in the walk's order: the overlay puts the
-/// transaction's nodes after the index's. What the transaction registers is
-/// the pattern's own predicate (`note_row_restriction`), whatever the seek.
+/// A CANDIDATE SET, NEVER THE ANSWER, whichever key won: each id is read
+/// through the transaction and held to the whole pattern, as a walked member
+/// is. The probe lays the transaction's own writes over the committed index
+/// (`Graph::index_probe_eq_scoped`), so a node it made or gave the value is a
+/// candidate, and one it deleted or moved away reads as it now stands. The ids
+/// are sorted, so the rows come in the walk's order. What the transaction
+/// registers is the pattern's own predicate (`note_row_restriction`), whatever
+/// the seek.
 fn undeclared_map_seek(
     graph: &Graph,
     path: &PathPattern,
-    first: Option<(String, Vec<Value>)>,
+    candidates: &[(String, Vec<Value>)],
+    beside: Option<usize>,
     label_n: Option<u64>,
     for_merge: bool,
 ) -> Result<Option<crate::HeldIds>, RunError> {
@@ -15531,50 +17739,142 @@ fn undeclared_map_seek(
         return Ok(None);
     }
     let labels = &path.start.labels;
-    let (Some(label), Some(members), Some((key, values))) = (labels.first(), label_n, first) else {
-        return Ok(None);
-    };
-    let [value] = values.as_slice() else {
+    let (Some(label), Some(members)) = (labels.first(), label_n) else {
         return Ok(None);
     };
     if !smallest_label_worth_probing(graph, labels) {
-        counted!("interp.seed undeclared probe left for a label under the seek's floor");
+        if beside.is_none() {
+            counted!("interp.seed undeclared probe left for a label under the seek's floor");
+        }
         return Ok(None);
     }
+    let encrypted_first = candidates.first().is_some_and(|(k, _)| graph.is_encrypted_property(k));
+    let keys = if encrypted_first && beside.is_none() { None } else { undeclared_map_keys(graph, labels, candidates)? };
+    let Some((map, keys)) = keys else {
+        if beside.is_none() && !candidates.is_empty() {
+            counted!(MAP_UNDECLARED_LOST);
+        }
+        return Ok(None);
+    };
     // A COMMIT STILL PUBLISHING: its rows are visible to the walk's record
     // reads before it records the property's change, so an index judged by
     // that record reads as current without them (`Graph::range_index_look`).
     // The seek waits for every writer whose rows are visible now to record
     // them, a few microseconds each; behind a stalled one it walks.
     if !graph.settle_writers_visible_now() {
-        counted!(MAP_UNDECLARED_UNSETTLED);
+        if beside.is_none() {
+            counted!(MAP_UNDECLARED_UNSETTLED);
+        }
         return Ok(None);
     }
-    // A MERGE's seek wins at no more ids than the label holds; any other's
-    // where `property_seek_wins` takes it: under its cap and a sixteenth of
-    // the label (`probe * 16 < members`).
-    let cap = if for_merge {
-        members
-    } else {
-        members.saturating_sub(1) / crate::PROPERTY_SEEK_SELECTIVITY
-    };
     let members = usize::try_from(members).unwrap_or(usize::MAX);
-    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
-    let cap = if for_merge { cap } else { cap.min(crate::PROPERTY_SEEK_MAX_PROBE) };
-    let won = match probe_undeclared(graph, &key, value, Some(cap), labels)? {
-        Some(ids) if for_merge && ids.len() <= members => Some(ids),
-        Some(ids) if !for_merge && graph.property_seek_wins(Some(label.as_str()), ids.len()) => Some(ids),
-        _ => None,
+    let by_columns = members.saturating_sub(1) / crate::PROPERTY_SEEK_SELECTIVITY as usize;
+    // The most nodes a key may name and win.
+    let cap = match beside {
+        Some(n) => n.saturating_sub(1),
+        None if for_merge => members,
+        None => by_columns.min(crate::PROPERTY_SEEK_MAX_PROBE),
     };
-    let Some(mut ids) = won else {
-        counted!(MAP_UNDECLARED_LOST);
+    let mut won: Option<(usize, Vec<u64>)> = None;
+    let ask = |i: usize, won: &mut Option<(usize, Vec<u64>)>| -> Result<(), RunError> {
+        let k = &keys[i];
+        let bound = won.as_ref().map_or(cap, |(_, best)| best.len().saturating_sub(1));
+        // The transaction's own nodes come past the bound the index was
+        // asked under: what won is held to it again.
+        if let Some(ids) = probe_undeclared_at(graph, k.key, k.value, Some(bound), k.scope)? {
+            let few = match (won.as_ref(), beside) {
+                (Some((_, best)), _) => ids.len() < best.len(),
+                (None, Some(n)) => ids.len() < n,
+                (None, None) if for_merge => ids.len() <= members,
+                (None, None) => graph.property_seek_wins(Some(label.as_str()), ids.len()),
+            };
+            if few {
+                *won = Some((i, ids));
+            }
+        }
+        Ok(())
+    };
+    let kept = |won: &Option<(usize, Vec<u64>)>| won.as_ref().is_some_and(|(_, ids)| ids.len() <= MAP_KEY_KEPT);
+    let last = graph.map_sought_last(&map);
+    let at_last = keys.iter().position(|k| k.token.is_some() && k.token == last);
+    for i in at_last.into_iter().chain((0..keys.len()).filter(|i| Some(*i) != at_last)) {
+        if keys[i].held && !kept(&won) {
+            ask(i, &mut won)?;
+        }
+    }
+    let unheld: Vec<usize> = (0..keys.len()).filter(|i| !keys[*i].held).collect();
+    if let (false, Some(&first)) = (kept(&won), unheld.first()) {
+        let none_held = beside.is_none() && unheld.len() == keys.len();
+        // What the start reads as things stand, and what a key must look to
+        // halve.
+        let named = won.as_ref().map(|(_, ids)| ids.len()).or(beside);
+        let reads = named.unwrap_or(if for_merge { members } else { by_columns });
+        let to_halve = named.unwrap_or(if for_merge { members } else { cap.saturating_mul(2) });
+        // A session whose view is restricted has no member read for it that it
+        // may not see: its first key is built for where none has an index, as it
+        // was, and it asks the indexes others' looks have built.
+        let restricted = crate::access::current().is_some_and(|s| !s.is_unrestricted());
+        let tries: Vec<usize> = if restricted || (none_held && keys.len() == 1) {
+            if none_held { vec![first] } else { Vec::new() }
+        } else {
+            let build = match keys[first].scope {
+                Some(_) => members as u64,
+                None => graph.partition_nodes_kept().unwrap_or(0).max(members as u64),
+            };
+            // Of a map never looked at, whose keys have no index, at once: one
+            // is built, as one was.
+            let look = (none_held && last.is_none())
+                || (named.is_none_or(|n| n > SEEK_FIRST_LOOK) && graph.map_seek_is_due(&map, reads as u64, build));
+            if look {
+                let asked: Vec<(&str, &Value)> = unheld.iter().map(|&i| (keys[i].key, keys[i].value)).collect();
+                let (read, held) = graph.held_in_a_sample(label, &asked)?;
+                let mut by_matches: Vec<(usize, usize)> = held.into_iter().zip(unheld.iter().copied()).collect();
+                by_matches.sort_by_key(|(n, _)| *n);
+                let narrow = |n: usize| n.saturating_mul(members).saturating_mul(2) <= to_halve.saturating_mul(read);
+                by_matches
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(at, (n, _))| (none_held && *at == 0) || narrow(*n))
+                    .map(|(_, (_, i))| i)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        // THE NARROWEST WHOSE INDEX FINDS ROOM: the next is tried where one is
+        // refused, since what a build takes goes by its key's width, and a
+        // number's may fit where a long string's does not.
+        let mut found_room = false;
+        for &i in &tries {
+            // Noted before it is asked: a map is looked at at once only once.
+            if let Some(token) = keys[i].token {
+                graph.note_map_sought_by(&map, token);
+            }
+            ask(i, &mut won)?;
+            let k = &keys[i];
+            found_room = won.as_ref().is_some_and(|(w, _)| *w == i)
+                || graph.range_index_held_without_a_build(k.key, k.scope.map(String::as_str));
+            if found_room {
+                break;
+            }
+            counted!("interp.pattern map's undeclared key found no room for its index");
+        }
+        if !restricted && !tries.is_empty() {
+            graph.note_map_found_room(&map, found_room);
+        }
+    }
+    let Some((i, ids)) = won else {
+        if beside.is_none() {
+            counted!(MAP_UNDECLARED_LOST);
+        }
         return Ok(None);
     };
-    ids.sort_unstable();
-    ids.dedup();
-    counted!(MAP_SOUGHT_UNDECLARED);
-    counted!(SEED_WON_UNDECLARED);
-    Ok(Some(crate::HeldIds::of_statement(std::sync::Arc::new(ids))?))
+    if keys[i].token != last {
+        if let Some(token) = keys[i].token {
+            graph.note_map_sought_by(&map, token);
+        }
+    }
+    Ok(Some(sought_by_a_map_key(path, keys[i].key, ids)?))
 }
 
 fn match_path(
@@ -15756,6 +18056,29 @@ fn note_row_restriction_demanding(
     Ok(())
 }
 
+/// A PATH TURNED TO BEGIN AT ITS END IS SOUGHT BY A VALUE NO NUMBER AND NO
+/// STRING: the value is registered as the start's predicate. The walk of the
+/// end's label read every member, so one given the value meanwhile refused the
+/// commit; the seek reads those that hold it.
+///
+/// A map that does not evaluate is the walk's to raise.
+fn note_a_turned_start(graph: &Graph, turned: &PathPattern, row: &Row, params: &BTreeMap<String, Value>) -> Result<(), RunError> {
+    let (true, Some(Expr::Map(entries))) = (graph.records_hop_reads(), &turned.start.props) else {
+        return Ok(());
+    };
+    let mut besides = false;
+    for (_, e) in entries {
+        let Ok(v) = eval_expr(graph, e, row, params) else {
+            return Ok(());
+        };
+        besides |= crate::seek_kinds::is_keyed_besides(&v);
+    }
+    if besides {
+        note_row_restriction(graph, &turned.start, row, params, false, StartWhere::NoWhere)?;
+    }
+    Ok(())
+}
+
 /// Fix 51: the property set a node bound under `var` (with `pat_props` as
 /// its inline map) needs under `demand` — `None` for the full record. The
 /// rule `StreamPlan::props_for` applies to the streaming matcher, here for
@@ -15901,15 +18224,10 @@ fn shape_tails(graph: &Graph, path: &PathPattern) -> (Option<u128>, Option<u128>
     // the 28,800-probe end. Harmless to answers (either end matches the
     // same rows), not to cost. The price reads no parameter's value, so the
     // place is asked with none.
-    /// (the path's place, (forward, reversed) tails)
-    type TailCache = Vec<(crate::site::SitePlace, (Option<u128>, Option<u128>))>;
-    thread_local! {
-        static CACHE: std::cell::RefCell<TailCache> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let k = path.hops.len();
     let place = crate::site::place_of(graph, Said::Path(path), &BTreeMap::new());
     if let Some(hit) = place.and_then(|place| {
-        CACHE.with(|c| c.borrow().iter().find(|(p, _)| *p == place).map(|(_, v)| *v))
+        PATH_TAILS.with(|c| c.borrow().iter().find(|(p, _)| *p == place).map(|(_, v)| *v))
     }) {
         counted!("interp.pattern reused its shape's join order");
         return hit;
@@ -15966,7 +18284,7 @@ fn shape_tails(graph: &Graph, path: &PathPattern) -> (Option<u128>, Option<u128>
     counted!("interp.pattern estimated a new shape's join order");
     let v = (one(false), one(true));
     if let Some(place) = place {
-        CACHE.with(|c| {
+        PATH_TAILS.with(|c| {
             let mut c = c.borrow_mut();
             // another run's places can never match again
             c.retain(|(p, _)| p.run() == place.run());
@@ -16105,14 +18423,14 @@ struct HopPlan<'p> {
     types: Option<Vec<String>>,
     min: u64,
     max: Option<u64>,
-    to_end: Option<std::sync::Arc<crate::BfsTree>>,
+    to_end: Option<std::sync::Arc<crate::bfs_trees::BfsTree>>,
     peer_props: Option<BTreeSet<String>>,
     rel_lean: Option<BTreeSet<String>>,
     end_set: Option<std::sync::Arc<Vec<u64>>>,
     end_props: Option<BTreeSet<String>>,
-    /// Ledger L-2313: `end_set` is `resolve_constant_end`'s, the same for
-    /// every row; false for a set carried back to it (ledger L-2316).
-    constant_ends: bool,
+    /// Where `end_set` came from: a set carried back to the hop (ledger
+    /// L-2316) is no constant.
+    ends_from: EndsFrom,
 }
 
 /// [`match_path_with`], handing each finished row to `emit` instead of
@@ -16127,7 +18445,7 @@ fn match_path_into(
     demand: Option<&BTreeMap<String, VarDemand>>,
     emit: &mut dyn FnMut(Row) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
-    match_path_under(graph, path, seed, params, for_merge, demand, None, None, emit)
+    match_path_under(graph, path, seed, params, for_merge, demand, None, None, None, emit)
 }
 
 /// [`match_path_into`] under the WHERE of its clause (`start_test`), where
@@ -16135,6 +18453,9 @@ fn match_path_into(
 /// the start's label then tests its candidates from the label's columns
 /// before any is read ([`start_candidates_kept_by_columns`]). The WHERE is
 /// the caller's to run still; nothing here decides a row by it.
+/// `rel_where` is that WHERE, for what it says of a hop's relationship alone
+/// (`expand_var_length`): it outlives a turn of the path, which `start_test`,
+/// a test of the start as written, does not.
 /// `first_chunk`, where the caller stops at a count of rows ([`RowCap`]), is
 /// how many starts a walk binds first, doubling from there to the chunk.
 #[allow(clippy::too_many_arguments)]
@@ -16146,9 +18467,15 @@ fn match_path_under(
     for_merge: bool,
     demand: Option<&BTreeMap<String, VarDemand>>,
     start_test: Option<&StartTest<'_>>,
+    rel_where: Option<&Expr>,
     first_chunk: Option<usize>,
     emit: &mut dyn FnMut(Row) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
+    // A MERGE hands over what it reads of the start as this thread's demand
+    // (ledger L-2775). It is the start's alone: whatever else this path
+    // registers for, it registers for whole.
+    let merged = for_merge.then(crate::restriction_demand);
+    let _whole = for_merge.then(|| crate::restriction_demand_scope(engram_store::ReadDemand::WHOLE));
     // A path variable exposes every trail node in full.
     let demand = if for_merge || path.var.is_some() {
         None
@@ -16207,7 +18534,7 @@ fn match_path_under(
                 }
                 counted!("interp.path driven from its bound end");
                 let restore = reversal_needs_restore(path);
-                return match_path_into(graph, &rev, seed, params, for_merge, demand, &mut |mut row| {
+                return match_path_under(graph, &rev, seed, params, for_merge, demand, None, rel_where, None, &mut |mut row| {
                     if restore {
                         restore_reversed_bindings(&mut row, path);
                     }
@@ -16228,6 +18555,7 @@ fn match_path_under(
             // again on it. Neither a path variable nor a variable-length hop
             // is reversed by that rule, so nothing bound needs turning back.
             if let Some(rev) = reverse_to_selective_end(graph, path, seed, params) {
+                note_a_turned_start(graph, &rev, seed, params)?;
                 // A reversed start with no map is the labelled end a start
                 // with no label is reached from (ledger L-2236): its seed is
                 // its label's members, and the rule turns it back only once
@@ -16237,7 +18565,7 @@ fn match_path_under(
                 } else {
                     counted!("interp.materialising path driven from its index-servable end");
                 }
-                return match_path_into(graph, &rev, seed, params, for_merge, demand, emit);
+                return match_path_under(graph, &rev, seed, params, for_merge, demand, None, rel_where, None, emit);
             }
         }
     }
@@ -16323,7 +18651,7 @@ fn match_path_under(
     let narrow = graph.read_set_bindings_only() && !for_merge;
     let (hops, flags) = (hops.as_slice(), (want_trail, narrow));
     match bound {
-        Some(node) => finish_path(graph, path, seed, params, hops, flags, vec![node], emit),
+        Some(node) => finish_path(graph, path, seed, params, hops, flags, rel_where, vec![node], emit),
         None => {
             // WHAT THE START'S READS STAND ON AND WHAT THEY DEMAND (ledger
             // L-2522): the graph's clock, taken before the label's members,
@@ -16331,16 +18659,13 @@ fn match_path_under(
             // the committed state as it stood then or later; and what the
             // statement reads of the start, so a commit after it that
             // changed nothing of that does not refuse the reader.
-            let read_note = (graph.read_clock(), start_read_demand(graph, demand, path.start.var.as_deref(), &path.start.props));
+            let read = merged.unwrap_or_else(|| start_read_demand(graph, demand, path.start.var.as_deref(), &path.start.props));
+            let read_note = (graph.read_clock(), read);
             // THE RESTRICTIONS THE START REGISTERS CARRY THAT DEMAND (ledger
             // L-2522), until its candidates are found: a change of a node
             // matching one that touches nothing the statement reads of it
-            // does not refuse the commit. A MERGE's start, the whole record.
-            let restriction_scope = crate::restriction_demand_scope(if for_merge {
-                engram_store::ReadDemand::WHOLE
-            } else {
-                read_note.1
-            });
+            // does not refuse the commit.
+            let restriction_scope = crate::restriction_demand_scope(read_note.1);
             // NARROWING (default off): a candidate that `node_satisfies` will
             // reject contributes nothing but its ABSENCE, so recording it in
             // the read set is conservative rather than necessary — and on a
@@ -16415,7 +18740,7 @@ fn match_path_under(
                 if let Some(all) = &owed {
                     graph.note_node_reads_demanded(all.as_slice(), read_note.0, read_note.1);
                 }
-                return finish_path(graph, path, seed, params, hops, flags, Vec::new(), emit);
+                return finish_path(graph, path, seed, params, hops, flags, rel_where, Vec::new(), emit);
             }
             // A CALLER THAT STOPS AT A COUNT OF ROWS BINDS AS MANY STARTS FIRST
             // (ledger L-2335), and twice as many each chunk after, up to the
@@ -16464,7 +18789,7 @@ fn match_path_under(
                             candidates.push(n);
                         }
                     }
-                    finish_path(graph, path, seed, params, hops, flags, candidates, &mut *emit)?;
+                    finish_path(graph, path, seed, params, hops, flags, rel_where, candidates, &mut *emit)?;
                 }
                 Ok(())
             };
@@ -16511,7 +18836,7 @@ fn match_path_under(
 ///
 /// A CANDIDATE SET, NEVER THE ANSWER: each id is read and held to the
 /// pattern, and the caller runs the whole WHERE over what the path emits.
-/// A value an index cannot order (a null, a boolean) drops its key from the
+/// A value no index may be asked for (a null, a map) drops its key from the
 /// candidates, and the label is walked as it was.
 ///
 /// WHAT THE STATEMENT THEN RECORDS IS WHAT IT SOUGHT, not the label: the
@@ -16596,10 +18921,7 @@ fn start_found_by_its_wheres_list(
     let disjunction = declared.is_empty();
     if disjunction {
         if let Some((key, values)) = wheres_disjunction_values(graph, &start.labels, where_, var, &bound, seed, params, true) {
-            if values
-                .iter()
-                .all(|v| matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_)))
-            {
+            if values.iter().all(crate::seek_kinds::may_be_sought) {
                 declared.push((key, values));
             }
         }
@@ -16747,17 +19069,11 @@ const BOUND_END_ROW_ASKS_A_SEEK: usize = 256;
 /// row of its subqueries, asks it of the same node (ledger L-2683). As a
 /// table's estimate, it does not follow the statement's own writes.
 fn bound_row_counted(graph: &Graph, node: u64, side: Dir, tokens: &Option<Vec<u32>>) -> usize {
-    /// The run and the graph ([`run_on`]), the node, the side and the types
-    /// counted, and the count.
-    type Counted = (RunOnGraph, u64, Dir, Option<Vec<u32>>, usize);
-    thread_local! {
-        static COUNTED: std::cell::RefCell<Option<Counted>> = const { std::cell::RefCell::new(None) };
-    }
     // Outside a run nothing is kept, and a worker keeps it for the run it
     // works for.
     let run = run_on(graph);
     let kept = run.and_then(|run| {
-        COUNTED.with(|c| c.borrow().as_ref().filter(|k| (k.0, k.1, k.2) == (run, node, side) && &k.3 == tokens).map(|k| k.4))
+        BOUND_ROW.with(|c| c.borrow().as_ref().filter(|k| (k.0, k.1, k.2) == (run, node, side) && &k.3 == tokens).map(|k| k.4))
     });
     if let Some(n) = kept {
         return n;
@@ -16765,10 +19081,18 @@ fn bound_row_counted(graph: &Graph, node: u64, side: Dir, tokens: &Option<Vec<u3
     counted!("interp.a bound node's row was counted from its keys: no table says how long it is");
     let n = usize::try_from(graph.count_adjacent(node, side, tokens)).unwrap_or(usize::MAX);
     if let Some(run) = run {
-        COUNTED.with(|c| *c.borrow_mut() = Some((run, node, side, tokens.clone(), n)));
+        BOUND_ROW.with(|c| *c.borrow_mut() = Some((run, node, side, tokens.clone(), n)));
     }
     n
 }
+
+/// What [`shape_tails`] priced: each path's place, and its (forward,
+/// reversed) tails.
+type PathTails = Vec<(crate::site::SitePlace, (Option<u128>, Option<u128>))>;
+
+/// The run and the graph ([`run_on`]), the node, the side and the types
+/// [`bound_row_counted`] counted, and the count.
+type BoundRow = (RunOnGraph, u64, Dir, Option<Vec<u32>>, usize);
 
 /// A hop's sought node and its bound one (ledger L-2635): the seek found and
 /// not yet taken, the bound node, the hop's type tokens, the graph's clock
@@ -16908,8 +19232,8 @@ fn bound_end_seek_wins(
 /// that a uniqueness constraint's markers or a declared index name for the
 /// map's values on the row, found and not yet taken, with every key = value
 /// pair of the map as its predicate, as a map-sought start's is registered.
-/// Not found where a value does not evaluate or is not a number or a
-/// string, where no key is declared, or where the transaction may register
+/// Not found where a value does not evaluate or is of no kind an index
+/// holds, where no key is declared, or where the transaction may register
 /// no more: the walk it would replace answers those as it did.
 fn node_found_by_its_map(
     graph: &Graph,
@@ -16928,7 +19252,7 @@ fn node_found_by_its_map(
         let Ok(v) = eval_expr(graph, e, seed, params) else {
             return Ok(None);
         };
-        if !matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_)) {
+        if !crate::seek_kinds::may_be_sought(&v) {
             return Ok(None);
         }
         pairs.push((key.clone(), v));
@@ -17251,9 +19575,9 @@ type MarkersFound = (Vec<u64>, Vec<(String, Value)>);
 /// start whose values this row gives, the one of fewest values, one
 /// restriction a value. Every one of them is a conjunct, so a node that
 /// comes to match holds a value of each: one list registered whole is
-/// enough. A null in a list is left out, since it equals nothing. A list
-/// that holds a value a restriction cannot say (a list, a map) is not
-/// taken. A list that names nothing, empty or all nulls, is true of no
+/// enough. What equals no property, a null, a map or a node, is left out.
+/// Every other value is registered whatever its kind: the commit asks `=` of
+/// it. A list that names nothing, empty or all nulls, is true of no
 /// node: nothing is registered for it, and nothing need be. A list on a
 /// property nothing has written yet is registered by the property's name,
 /// as a pattern naming such a property is (ledger L-2373). Where the WHERE
@@ -17351,21 +19675,15 @@ fn wheres_list_of_a_row(
         let Ok(Some(vs)) = values.evaluated(|e| eval_expr(graph, e, seed, params)) else {
             continue;
         };
-        let vs: Vec<Value> = vs.into_iter().filter(|v| !matches!(v, Value::Null)).collect();
-        if !vs
-            .iter()
-            .all(|v| matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Bool(_)))
-        {
-            continue;
-        }
+        let vs: Vec<Value> = vs.into_iter().filter(|v| !crate::seek_kinds::equals_no_property(v)).collect();
         if fewest.as_ref().is_none_or(|(_, have)| vs.len() < have.len()) {
             fewest = Some((key, vs));
         }
     }
     // THE WHERE'S DISJUNCTION, where it holds no list or equality on the
     // start (ledger L-2383): one that every arm pins on a declared key, its
-    // arms' values put together, registered as a list is, nulls left out,
-    // each value one a restriction can say, all of them or none. A node that
+    // arms' values put together, registered as a list is: values of every
+    // kind but what equals no property, which is left out. A node that
     // comes to match holds an arm, so its key holds one of those values: the
     // union registered whole is enough, as one list is. `WHERE e.status =
     // 'running' OR e.status = 'failed'` too wide to seek walked its label and
@@ -17373,13 +19691,8 @@ fn wheres_list_of_a_row(
     // registered here.
     let disjunction = fewest.is_none();
     if disjunction {
-        fewest = wheres_disjunction_values(graph, &start.labels, where_, var, &bound, seed, params, false).and_then(|(key, vs)| {
-            let vs: Vec<Value> = vs.into_iter().filter(|v| !matches!(v, Value::Null)).collect();
-            let sayable = vs
-                .iter()
-                .all(|v| matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Bool(_)));
-            sayable.then_some((key, vs))
-        });
+        fewest = wheres_disjunction_values(graph, &start.labels, where_, var, &bound, seed, params, false)
+            .map(|(key, vs)| (key, vs.into_iter().filter(|v| !crate::seek_kinds::equals_no_property(v)).collect()));
     }
     let (key, values) = fewest?;
     // True of no node: nothing to register.
@@ -17472,7 +19785,7 @@ static LABEL_WHOLE_SAID: std::sync::Mutex<BTreeMap<[u8; 8], (u64, u64)>> = std::
 /// by a scan is paced ([`crate::build_budget`]); a statement it named at no
 /// time is said once. Nothing for a statement its adapter named not: the
 /// counter of such clauses still moves.
-fn note_label_held_whole(labels: &[String]) {
+pub(crate) fn note_label_held_whole(labels: &[String]) {
     let Some(name) = crate::stmt_memory::current_statement_name() else {
         return;
     };
@@ -17751,16 +20064,14 @@ fn start_scan_of(
         return Ok(None);
     }
     // The conjuncts over the start alone, tested once.
-    let mut alone: Option<Expr> = None;
+    let mut alone: Vec<Expr> = Vec::new();
     let mut none = BTreeMap::new();
     for c in where_.conjuncts() {
         if let Some(over) = conjunct_over_the_start(graph, c, var, &Row::new(), params, &mut none) {
-            alone = Some(match alone {
-                Some(p) => Expr::And(Box::new(p), Box::new(over)),
-                None => over,
-            });
+            alone.push(over);
         }
     }
+    let alone = Expr::join(alone, Expr::And);
     let kept: std::sync::Arc<Vec<u64>> = match &alone {
         Some(pred) => match crate::batch::filter_ids_of_a_kept_scan(graph, &path.start.labels, var, pred, params, footprint, read_note)? {
             Some(kept) => kept,
@@ -17994,7 +20305,7 @@ fn start_candidates_kept_by_their_map(
     }
     let var = path.start.var.clone().unwrap_or_else(|| "\u{1}start".to_string());
     let mut values: BTreeMap<String, Value> = BTreeMap::new();
-    let mut pred: Option<Expr> = None;
+    let mut each: Vec<Expr> = Vec::with_capacity(entries.len());
     for (i, (key, e)) in entries.iter().enumerate() {
         if graph.is_encrypted_property(key) {
             return Ok(ids);
@@ -18011,17 +20322,13 @@ fn start_candidates_kept_by_their_map(
         }
         let name = format!("\u{1}map{i}");
         values.insert(name.clone(), v);
-        let c = Expr::Bin(
+        each.push(Expr::Bin(
             BinOp::Eq,
             Box::new(Expr::Prop(Box::new(Expr::Var(var.clone())), key.clone())),
             Box::new(Expr::Param(name)),
-        );
-        pred = Some(match pred {
-            Some(p) => Expr::And(Box::new(p), Box::new(c)),
-            None => c,
-        });
+        ));
     }
-    let Some(pred) = pred else {
+    let Some(pred) = Expr::join(each, Expr::And) else {
         return Ok(ids);
     };
     let mut all = params.clone();
@@ -18101,7 +20408,7 @@ fn start_candidates_kept_by_columns(
     // which tests every candidate kept; `left_out` keeps one a taken conjunct
     // raises an error of a value for, for the WHERE to decide.
     let (own, left_out) = conjuncts_the_filter_takes(graph, own, var);
-    let Some(pred) = own.into_iter().reduce(|p, c| Expr::And(Box::new(p), Box::new(c))) else {
+    let Some(pred) = Expr::join(own, Expr::And) else {
         return Ok(ids);
     };
     let with_the_rows;
@@ -18395,7 +20702,10 @@ fn plan_hops<'p>(
         // far end to depth `d - 1`, over the reversed hop. The far end is the
         // probe's, which it resolved to ONE node or declined; `None` keeps
         // the unpruned walk.
-        let mut to_end: Option<std::sync::Arc<crate::BfsTree>> = None;
+        let mut to_end: Option<std::sync::Arc<crate::bfs_trees::BfsTree>> = None;
+        // From a node to itself the path of no relationship is the one shortest, where the
+        // length may be 0. The probe below declines one node at both ends.
+        let max = if min == 0 && shortest_expr::begins_where_it_ends(path, seed) { Some(0) } else { max };
         let max =
             if path.shortest == Some(Shortest::All) {
                 let mut probe = path.clone();
@@ -18433,15 +20743,22 @@ fn plan_hops<'p>(
                                     } else {
                                         graph.type_tokens_peek(&rel_pat.types)
                                     };
-                                    to_end = Some(graph.forward_bfs_tree(
+                                    to_end = Some(last_tree::tree_of(
+                                        graph,
+                                        last_tree::Asks::Distances,
                                         end,
                                         dir.flipped(),
                                         &tokens,
                                         d as u64 - 1,
-                                    ));
+                                    )?);
                                 }
                                 Some(d as u64)
                             }
+                            // the BFS found no route: no walk completes, so none is
+                            // begun. But while a transaction records its hops, the
+                            // walk is what records the ranges of the nodes it
+                            // reaches, and it is made
+                            None if rows.is_empty() && !graph.records_hop_reads() => Some(0),
                             // the BFS answered but carried no path (no path
                             // variable to read a length from): leave it unbounded
                             // rather than guess a depth and lose routes
@@ -18496,7 +20813,7 @@ fn plan_hops<'p>(
             to_end,
             peer_props,
             rel_lean,
-            constant_ends: end_set.is_some(),
+            ends_from: if end_set.is_some() { EndsFrom::Constant } else { EndsFrom::Row },
             end_set,
             end_props,
         });
@@ -18510,9 +20827,17 @@ fn plan_hops<'p>(
             // A few known ends' near nodes (ledger L-2316), or the nodes a
             // sparse type leaves from (ledger L-2319).
             let carried = match plans[i].end_set.clone() {
-                Some(ends) if plans[i].constant_ends => near_ends_of_the_hop_before(graph, path, i, &ends, seed)?,
+                Some(ends) if plans[i].ends_from == EndsFrom::Constant => {
+                    near_ends_of_the_hop_before(graph, path, i, &ends, seed)?
+                }
                 Some(_) => None,
-                None => sparse_hop_ends_of_the_hop_before(graph, path, i, seed)?,
+                None => match near_ends_of_a_bound_end(graph, path, seed)? {
+                    Some(ids) => {
+                        plans[i - 1].ends_from = EndsFrom::UniqueKey;
+                        Some(ids)
+                    }
+                    None => sparse_hop_ends_of_the_hop_before(graph, path, i, seed)?,
+                },
             };
             if let Some(ids) = carried {
                 let node_pat = plans[i - 1].node_pat;
@@ -18536,6 +20861,7 @@ fn finish_path(
     params: &BTreeMap<String, Value>,
     hops: &[HopPlan<'_>],
     (want_trail, narrow): (bool, bool),
+    rel_where: Option<&Expr>,
     candidates: Vec<Value>,
     emit: &mut dyn FnMut(Row) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
@@ -18590,10 +20916,11 @@ fn finish_path(
                 false,
                 hop.peer_props.as_ref(),
                 hop.rel_lean.as_ref(),
+                rel_where,
                 hop.end_set.as_deref().map(|v| v.as_slice()),
                 hop.end_props.as_ref(),
-                hop.constant_ends,
-                hop.to_end.as_deref().map(|t| &t.dist),
+                hop.ends_from,
+                hop.to_end.as_deref(),
                 &mut |p2| {
                     next.push(p2);
                     Ok(())
@@ -18719,7 +21046,10 @@ fn resolve_constant_end(
     let [(key, e)] = entries.as_slice() else {
         return Ok(None);
     };
-    if e.has_subquery() {
+    // `has_subquery`: what names nothing and draws nothing is one value for
+    // the statement and no row's text. An embedding in it is asked once, here,
+    // though no row may come to it.
+    if e.has_subquery() || e.calls_nondeterministic() {
         return Ok(None);
     }
     let mut fv = Vec::new();
@@ -18735,7 +21065,125 @@ fn resolve_constant_end(
     if !matches!(v, Value::Str(_)) {
         return Ok(None);
     }
+    // A peer outside the set is passed by, its record unread. One that comes to
+    // have the label and the key, or is made with them, would be an end: they are
+    // registered as a start's are, for a node that comes to match and no other.
+    if graph.records_hop_reads() && !graph.is_encrypted_property(key) {
+        let _told = crate::restriction_demand_scope(engram_store::ReadDemand::NOTHING);
+        graph.note_restriction_values(std::slice::from_ref(label), &[(key.clone(), v.clone())]);
+    }
     Ok(graph.constant_end_ids(label, key, &v, crate::CONSTANT_END_CAP)?)
+}
+
+/// WHERE A HOP'S KNOWN ENDS COME FROM ([`HopLeanPlan`], `expand_var_length`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndsFrom {
+    /// The row: an end it binds, or a list of nodes its WHERE names.
+    Row,
+    /// [`resolve_constant_end`]: the same for every row of the statement, so
+    /// their near set is worth reading (ledger L-2313).
+    Constant,
+    /// A unique key whose value the row gives ([`end_named_by_a_unique_key`]),
+    /// or the end the row binds the hop after it to
+    /// ([`near_ends_of_a_bound_end`]): the rows keep the walk's order.
+    UniqueKey,
+}
+
+/// THE FAR END OF A LONE HOP NAMED BY A UNIQUE KEY: where the end's map or its
+/// WHERE's equalities, valued on the row, give a uniqueness constraint's every
+/// key, the node its markers name, one point read. `UNWIND $keys AS k MATCH
+/// (:P {id: $id})-[r:HAS]->(:A {key: k})` then reads the relationships between
+/// the two, and none of the rest `:P` holds, for each row anew.
+///
+/// The set is taken for proof of the label and the map (`bind_resolved_end`),
+/// so its node is held to the whole pattern here, by the walk's own test. No
+/// node of the key, or a null in the map, is an empty set: no row. The WHERE
+/// still runs over every row.
+///
+/// `None` keeps the walk: a map that reads a name the row does not bind, that
+/// draws, asks the graph or does not evaluate; a key no constraint holds; and
+/// a transaction that can write, which records what its walk read and has a
+/// road of its own ([`bound_end_seek_wins`]). A path of several hops is left to
+/// what carries a hop's ends to the hop before it. Off with
+/// `Graph::set_bound_end_seek(false)`.
+fn end_named_by_a_unique_key(
+    graph: &Graph,
+    path: &PathPattern,
+    clause_where: Option<&Expr>,
+    seed: &Row,
+    params: &BTreeMap<String, Value>,
+) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
+    let [(rel, end)] = path.hops.as_slice() else {
+        return Ok(None);
+    };
+    if !graph.bound_end_seek_enabled()
+        || !graph.property_seek_enabled()
+        || graph.validates_reads()
+        || graph.in_txn_with_writes()
+        || rel.length.is_some()
+        || rel.var.as_ref().is_some_and(|v| seed.contains_key(v))
+        || end.labels.is_empty()
+        || (end.var.is_some() && end.var == path.start.var)
+    {
+        return Ok(None);
+    }
+    let mut keyed: Vec<(String, Vec<Value>)> = Vec::new();
+    if let Some(map) = &end.props {
+        let Expr::Map(entries) = map else {
+            return Ok(None);
+        };
+        let mut read = Vec::new();
+        if contains_opaque(map)
+            || map.calls_nondeterministic()
+            || expr_mentions(map, &mut read).is_none()
+            || read.iter().any(|v| !seed.contains_key(v))
+        {
+            return Ok(None);
+        }
+        for (key, e) in entries {
+            let Ok(v) = eval_expr(graph, e, seed, params) else {
+                return Ok(None);
+            };
+            keyed.push((key.clone(), vec![v]));
+        }
+        if keyed.iter().any(|(_, vs)| matches!(vs[0], Value::Null)) {
+            counted!("interp.a hop to an end whose map holds a null found nothing");
+            return Ok(Some(std::sync::Arc::new(Vec::new())));
+        }
+    }
+    let tested: std::collections::BTreeSet<String> = keyed.iter().map(|(key, _)| key.clone()).collect();
+    if let (Some(var), Some(_)) = (end.var.as_deref(), clause_where) {
+        let bound: Vec<String> = seed.keys().cloned().collect();
+        for (key, values) in prop_eq_candidates_reading(clause_where, var, &bound) {
+            if keyed.iter().any(|(have, _)| *have == key) {
+                continue;
+            }
+            if let Ok(Some(vs)) = values.evaluated(|e| eval_expr(graph, e, seed, params)) {
+                if vs.len() == 1 {
+                    keyed.push((key, vs));
+                }
+            }
+        }
+    }
+    if keyed.is_empty() {
+        return Ok(None);
+    }
+    let Some((_, named)) = marker_seek(graph, &end.labels, &keyed)? else {
+        return Ok(None);
+    };
+    let mut ids = Vec::with_capacity(named.len());
+    for id in named {
+        let Some(node) = mat_node(graph, id, Some(&tested))? else {
+            continue;
+        };
+        if node_satisfies(graph, &node, end, seed, params)? {
+            ids.push(id);
+        }
+    }
+    counted!("interp.a hop's far end was named by a unique key its row gives");
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(Some(std::sync::Arc::new(ids)))
 }
 
 /// The expansion's lean relationships this many or more read their demanded
@@ -18759,12 +21207,248 @@ const HOP_WINDOW_FIRST: usize = 256;
 /// The most entries one window takes.
 const HOP_WINDOW_MOST: usize = 65_536;
 
+/// The demanded properties of one hop's relationships, read as one batch
+/// ([`lean_rel_columns`]).
+struct LeanRelColumns {
+    /// The relationships read, ascending, each once.
+    ids: Vec<u64>,
+    /// Each property's values aligned to `ids`, `Null` where a relationship
+    /// does not carry it, which a stored property never is.
+    cols: BTreeMap<String, Vec<Value>>,
+}
+
+impl LeanRelColumns {
+    /// Where `rel` stands in the batch.
+    fn at(&self, rel: u64) -> usize {
+        self.ids.binary_search(&rel).expect("every relationship of the hop is in the batch")
+    }
+
+    /// The properties of the relationship at `at`: one it does not carry is
+    /// absent.
+    fn props(&self, at: usize) -> BTreeMap<String, Value> {
+        self.cols
+            .iter()
+            .filter(|(_, vals)| !matches!(vals[at], Value::Null))
+            .map(|(prop, vals)| (prop.clone(), vals[at].clone()))
+            .collect()
+    }
+}
+
+/// `set` of each of `rels`, read as one batch. `None` where the batch does not
+/// answer, and each is read by itself: inside a transaction, whose reads are
+/// at its snapshot, see its own writes and are noted for its commit, and for a property held encrypted.
+fn lean_rel_columns(
+    graph: &Graph,
+    set: &std::collections::BTreeSet<String>,
+    rels: impl Iterator<Item = u64>,
+) -> Result<Option<LeanRelColumns>, RunError> {
+    if graph.in_txn() {
+        return Ok(None);
+    }
+    let mut ids: Vec<u64> = rels.collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(graph
+        .rel_props_aligned(set, &ids)?
+        .map(|cols| LeanRelColumns { ids, cols: set.iter().cloned().zip(cols).collect() }))
+}
+
+/// What a clause's WHERE says of the relationship `var` ALONE (ledger L-2777):
+/// each conjunct of its top-level AND that reads `var` and no other variable.
+/// Constants and parameters are free, and an OR inside one is part of it.
+///
+/// Asked of a hop's relationships before a row is made of any, they refuse what
+/// the WHERE would refuse of the finished row: it takes a row only where every
+/// conjunct is TRUE, a conjunct's value rests on what it reads, and a hop's
+/// relationship is not bound again further on. They are COPIED: the WHERE runs
+/// over what is left as it is written. So an OPTIONAL MATCH answers its null row
+/// where it did, the rows that survive the WHERE being the same.
+///
+/// Left where they are written: a conjunct that calls `rand()` or
+/// `randomUUID()`, which would be drawn twice (ledger L-2760), and one that
+/// holds a subquery or asks for an embedding ([`contains_opaque`]).
+fn conditions_on_the_relationship<'w>(where_: &'w Expr, var: &str) -> Vec<&'w Expr> {
+    where_
+        .conjuncts()
+        .into_iter()
+        .filter(|c| {
+            if contains_opaque(c) || c.draws() {
+                return false;
+            }
+            let mut read = Vec::new();
+            free_vars_of(c, &mut read);
+            matches!(read.as_slice(), [v] if v == var)
+        })
+        .collect()
+}
+
+/// Whether `cond` reads of `var` properties of `set` alone, those its hop binds.
+/// One that takes the relationship whole is the WHERE's.
+fn reads_within(cond: &Expr, var: &str, set: &std::collections::BTreeSet<String>) -> bool {
+    let mut read: BTreeMap<String, VarDemand> = BTreeMap::new();
+    collect_demand(cond, &mut Vec::new(), &mut read);
+    matches!(read.get(var), Some(VarDemand::Props(props)) if props.is_subset(set))
+}
+
+/// Whether a condition's answer refuses its row for certain. TRUE does not,
+/// and what is no boolean, like an error, is the WHERE's to answer.
+fn refuses(answer: &Value) -> bool {
+    matches!(answer, Value::Bool(false) | Value::Null)
+}
+
+/// Which relationships of the batch one of `conds` refuses, each condition
+/// evaluated over the batch's columns, with no value and no row made for a
+/// relationship. `None` where a condition is not one a column answers, or
+/// raises for a relationship: each is then asked by itself.
+fn refused_by_their_columns(
+    graph: &Graph,
+    conds: &[&Expr],
+    var: &str,
+    read: &LeanRelColumns,
+    params: &BTreeMap<String, Value>,
+) -> Option<Vec<bool>> {
+    if !graph.columnar_scans_enabled() {
+        return None;
+    }
+    let no_row = Row::new();
+    let scope = Scope::over(params, &no_row, graph.statement_ms(), graph.zone_provider());
+    let view = crate::vectorized::view(&read.cols);
+    let mut refused = vec![false; read.ids.len()];
+    for cond in conds {
+        // Only what reads the relationship by property: a relationship read
+        // whole has no column.
+        let (mut props, mut others) = (BTreeSet::new(), BTreeSet::new());
+        crate::vectorized::key_side(cond, var, "\u{0}no other", &mut props, &mut others)?;
+        if !props.iter().all(|p| read.cols.contains_key(p)) {
+            return None;
+        }
+        // Nor of a property this session may not read, which the batch holds
+        // and the relationship's value does not.
+        if crate::access::readable_names(props.iter().cloned().collect()).len() < props.len() {
+            return None;
+        }
+        let answers = crate::vectorized::eval_column(cond, var, read.ids.len(), &view, &scope)?;
+        for (out, answer) in refused.iter_mut().zip(answers.iter()) {
+            *out |= refuses(answer);
+        }
+    }
+    Some(refused)
+}
+
+/// The relationship an adjacency entry names, bound LEAN from the entry: its
+/// id, its ends (`at` is the node the hop expands, `leg` the side the entry is
+/// on) and its type, with `props`.
+fn lean_rel_value(
+    graph: &Graph,
+    type_names: &mut BTreeMap<u32, String>,
+    at: u64,
+    leg: Dir,
+    e: &crate::SlimAdj,
+    props: BTreeMap<String, Value>,
+) -> Result<Value, GraphError> {
+    let rel_type = match type_names.get(&e.type_token) {
+        Some(n) => n.clone(),
+        None => {
+            let n = graph.rel_type_name(e.type_token)?;
+            type_names.insert(e.type_token, n.clone());
+            n
+        }
+    };
+    let (src, dst) = match leg {
+        Dir::Out => (at, e.peer),
+        _ => (e.peer, at),
+    };
+    Ok(crate::materialise::rel(e.rel, src, dst, rel_type, props))
+}
+
+/// A hop's `offered` relationships that no condition of `conds` refuses, in
+/// their order, each bound lean with its properties of `set` (ledger L-2777).
+/// `at` is the node the hop expands, `end` what the row binds the hop's end to.
+///
+/// READ BY ITSELF IS IN THE READ SET. A transaction that validates its reads
+/// takes no batch (`lean_rel_columns`): it reads each relationship through
+/// [`Graph::rel_projected`], which notes the whole record at the snapshot, so
+/// the properties the condition asks for with it. One refused is there as one
+/// kept is, and another's commit that would let it pass refuses this one's.
+/// Nothing else notes it. (One this transaction wrote itself is read from its
+/// own writes, which the commit tests by themselves.)
+#[allow(clippy::too_many_arguments)]
+#[inline(never)] // its frame is not the walk's, which recurses once a hop
+fn kept_by_their_conditions(
+    graph: &Graph,
+    conds: &[&Expr],
+    var: &str,
+    set: &std::collections::BTreeSet<String>,
+    offered: &[(Dir, crate::SlimAdj)],
+    at: u64,
+    end: Option<&Value>,
+    type_names: &mut BTreeMap<u32, String>,
+    params: &BTreeMap<String, Value>,
+) -> Result<Vec<(crate::SlimAdj, Value)>, RunError> {
+    // The look at the cancel flag is made at a frame: a window none of which
+    // passes makes none.
+    crate::cancel::check()?;
+    counted!(
+        "interp.expansion asked a hop's relationships their own condition before their rows",
+        offered.len() as u64
+    );
+    let read = lean_rel_columns(graph, set, offered.iter().map(|(_, e)| e.rel))?;
+    let judged = read.as_ref().and_then(|r| refused_by_their_columns(graph, conds, var, r, params));
+    // The node at the end of one refused is not read, and was, for the row the
+    // WHERE dropped: noted as that read noted it, so that what this
+    // transaction's commit is tested against is what it was. Not an end the
+    // row's own binding refuses, which was not read.
+    let note_ends = graph.validates_reads();
+    let mut kept: Vec<(crate::SlimAdj, Value)> = Vec::new();
+    for (i, (leg, e)) in offered.iter().enumerate() {
+        if crate::cancel::every(i as u32) {
+            crate::cancel::check()?;
+        }
+        let place = read.as_ref().map_or(0, |r| r.at(e.rel));
+        if !judged.as_ref().is_some_and(|j| j[place]) {
+            let props = match &read {
+                Some(r) => r.props(place),
+                None => match graph.rel_projected(e.rel, set)? {
+                    Some(r) => {
+                        counted!("interp.matcher bound a relationship by a projected read");
+                        r.props
+                    }
+                    None => BTreeMap::new(),
+                },
+            };
+            let rel = lean_rel_value(graph, type_names, at, *leg, e, props)?;
+            // An error keeps it, and the WHERE raises it.
+            let refused = judged.is_none() && {
+                let mut alone = Row::new();
+                alone.insert(var.to_string(), rel.clone());
+                conds
+                    .iter()
+                    .any(|c| eval_expr(graph, c, &alone, params).is_ok_and(|v| refuses(&v)))
+            };
+            if !refused {
+                kept.push((*e, rel));
+                continue;
+            }
+        }
+        if note_ends && end.is_none_or(|b| matches!(b, Value::Node { id, .. } if *id == e.peer)) {
+            graph.note_node_read(e.peer);
+        }
+    }
+    if kept.len() < offered.len() {
+        counted!(
+            "interp.expansion skipped a relationship its own condition refuses before its row",
+            (offered.len() - kept.len()) as u64
+        );
+    }
+    Ok(kept)
+}
+
 /// The demanded properties of the relationships one expansion bound lean,
 /// in `deferred`'s order (`(frame index, relationship id)`, one per frame).
 ///
 /// A few are read as fix 103 reads them: a projected record read each. From
-/// [`LEAN_REL_BATCH`] up, outside a transaction, they are read as ONE batch per
-/// property through [`Graph::rel_prop_aligned`]: values an earlier statement
+/// [`LEAN_REL_BATCH`] up, outside a transaction, they are read as ONE batch,
+/// each record once for all of them, through [`Graph::rel_props_aligned`]: values an earlier statement
 /// read are served without a read, and the rest are gathered in id order
 /// through a shared block cursor, where a projected read per edge searched
 /// the store from its root each time. SNB Interactive IS3 binds 1,190 KNOWS
@@ -18781,37 +21465,13 @@ fn lean_rel_props(
     set: &std::collections::BTreeSet<String>,
     deferred: &[(usize, u64)],
 ) -> Result<Vec<BTreeMap<String, Value>>, RunError> {
-    if deferred.len() >= LEAN_REL_BATCH && !graph.in_txn() {
-        let mut ids: Vec<u64> = deferred.iter().map(|&(_, id)| id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut cols: Vec<(&String, Vec<Value>)> = Vec::with_capacity(set.len());
-        for prop in set {
-            match graph.rel_prop_aligned(prop, &ids)? {
-                Some(vals) => cols.push((prop, vals)),
-                None => {
-                    cols.clear();
-                    break;
-                }
-            }
-        }
-        if cols.len() == set.len() {
+    if deferred.len() >= LEAN_REL_BATCH {
+        if let Some(read) = lean_rel_columns(graph, set, deferred.iter().map(|&(_, id)| id))? {
             counted!(
                 "interp.matcher bound a hop's relationships by a batched property read",
                 deferred.len() as u64
             );
-            return Ok(deferred
-                .iter()
-                .map(|&(_, id)| {
-                    let at = ids
-                        .binary_search(&id)
-                        .expect("every deferred relationship is in the batch");
-                    cols.iter()
-                        .filter(|(_, vals)| !matches!(vals[at], Value::Null))
-                        .map(|(prop, vals)| ((*prop).clone(), vals[at].clone()))
-                        .collect()
-                })
-                .collect());
+            return Ok(deferred.iter().map(|&(_, id)| read.props(read.at(id))).collect());
         }
     }
     deferred
@@ -18839,6 +21499,12 @@ fn bind_resolved_end(
 ) -> Result<Value, RunError> {
     if let Some(set) = end_props {
         if set.is_empty() {
+            // Its record unread, its labels and its map's keys told by the set:
+            // a commit that takes one away takes the row away.
+            if graph.validates_reads() {
+                let told = start_read_demand(graph, Some(&BTreeMap::new()), None, &node_pat.props);
+                graph.note_nodes_told(&[id], told);
+            }
             counted!("interp.matcher bound a hop end from the resolved end set");
             return Ok(crate::materialise::node(id, node_pat.labels.clone(), BTreeMap::new()));
         }
@@ -18912,6 +21578,8 @@ struct NearSet {
     tokens: Option<Vec<u32>>,
     ends: Vec<u64>,
     near: Option<std::rc::Rc<Vec<u64>>>,
+    /// What it holds, on the statement's meter.
+    _held: Option<MemoHeld>,
 }
 
 /// Whether a hop of length one from `at` over `types` in `dir` can reach one
@@ -18930,9 +21598,6 @@ fn hop_reaches_a_known_end(graph: &Graph, dir: Dir, types: Option<&[String]>, en
 /// sorted. `None`: not known (a writing transaction, a commit publishing,
 /// more than [`NEAR_SET_MAX`]).
 fn near_set(graph: &Graph, dir: Dir, types: Option<&[String]>, ends: &[u64]) -> Option<std::rc::Rc<Vec<u64>>> {
-    thread_local! {
-        static NEAR_SETS: std::cell::RefCell<Vec<NearSet>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     if graph.in_txn_with_writes() {
         return None;
     }
@@ -18979,6 +21644,11 @@ fn near_set(graph: &Graph, dir: Dir, types: Option<&[String]>, ends: &[u64]) -> 
                     Some(std::rc::Rc::new(ids))
                 };
                 counted!("interp.hop to a known end set read the near nodes its ends reach");
+                // Where the statement's share is wanted for its rows it is as
+                // one too large: noted, so that no later row reads it again.
+                let bytes = near.as_ref().map_or(0, |n| n.capacity() * std::mem::size_of::<u64>()) as u64;
+                let held = MemoHeld::of(bytes);
+                let near = near.filter(|_| held.is_some());
                 if m.len() >= 8 {
                     m.remove(0);
                 }
@@ -18989,6 +21659,7 @@ fn near_set(graph: &Graph, dir: Dir, types: Option<&[String]>, ends: &[u64]) -> 
                     tokens,
                     ends: ends.to_vec(),
                     near: near.clone(),
+                    _held: held,
                 });
                 near
             }
@@ -19001,16 +21672,53 @@ fn near_set(graph: &Graph, dir: Dir, types: Option<&[String]>, ends: &[u64]) -> 
 const NEAR_ENDS_CARRIED_MAX: usize = 1 << 14;
 
 /// The ends carried back, by statement, commit vintage, hop and labels.
-type CarriedEnds = Vec<(RunOnGraph, u64, Dir, Vec<String>, Vec<u64>, Vec<String>, std::sync::Arc<Vec<u64>>)>;
+type CarriedEnds = Vec<(RunOnGraph, u64, Dir, Vec<String>, Vec<u64>, Vec<String>, Carried)>;
+
+/// The nodes carried back to a hop, and those left out of them for want of the
+/// hop's end labels.
+type Carried = (std::sync::Arc<Vec<u64>>, std::sync::Arc<Vec<u64>>);
+
+/// `near` parted into the members of `labels` and the rest.
+fn parted_by_labels(graph: &Graph, near: &[u64], labels: &[String]) -> Result<Carried, RunError> {
+    if labels.is_empty() {
+        return Ok((std::sync::Arc::new(near.to_vec()), std::sync::Arc::default()));
+    }
+    let members = graph.members_all(labels).map_err(RunError::Graph)?;
+    let (with, without): (Vec<u64>, Vec<u64>) = near.iter().copied().partition(|id| members.contains(*id));
+    Ok((std::sync::Arc::new(with), std::sync::Arc::new(without)))
+}
+
+/// The most carried ends without their label that are noted one by one.
+const UNLABELLED_NOTED_MAX: usize = 64;
+
+/// WHAT A CARRY LEAVES OUT FOR WANT OF A LABEL IS HELD TO THE COMMIT. Such a
+/// node is passed by from the membership, its record unread, and another
+/// transaction that gives it the label puts it on a path the statement said was
+/// not there. Each is noted for its labels alone, as few as they are: nearly
+/// every node a type joins has the label its pattern names. Past
+/// [`UNLABELLED_NOTED_MAX`] the labels are held whole, once a transaction, for a
+/// node that comes to have them; with precision locking off each is noted.
+/// Asked for each row, since the rows of one statement may be of several
+/// transactions.
+fn note_the_unlabelled(graph: &Graph, labels: &[String], without: &[u64]) {
+    use engram_store::ReadDemand;
+    if without.len() > UNLABELLED_NOTED_MAX && graph.records_hop_reads() {
+        let _told = crate::restriction_demand_scope(ReadDemand::NOTHING);
+        graph.note_label_wide_restriction(labels);
+        counted!("interp.a hop's carried ends without their label were many: the label is held whole");
+        return;
+    }
+    graph.note_nodes_told(without, ReadDemand::LABELS.with(ReadDemand::EXISTS));
+}
 
 /// The run and the graph a set of nodes is kept for ([`run_on`]).
-type RunOnGraph = (u64, u64);
+pub(crate) type RunOnGraph = (u64, u64);
 
 /// The run this thread works for and `graph`'s identity: what a set of node
 /// ids or type tokens is kept under. A federated run reads more than one
 /// graph under one run, and two graphs' vintages are separate counters that
 /// can coincide (ledger L-2428). `None` outside a run: nothing is kept.
-fn run_on(graph: &Graph) -> Option<RunOnGraph> {
+pub(crate) fn run_on(graph: &Graph) -> Option<RunOnGraph> {
     statement_run().map(|run| (run.generation, graph.graph_id))
 }
 
@@ -19031,9 +21739,6 @@ fn near_ends_of_the_hop_before(
     ends: &[u64],
     seed: &Row,
 ) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
-    thread_local! {
-        static CARRIED: std::cell::RefCell<CarriedEnds> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let (rel, _) = &path.hops[i];
     let (before, end) = &path.hops[i - 1];
     if rel.length.is_some() || before.length.is_some() || end.props.is_some() || ends.is_empty() || ends.len() > NEAR_SET_ENDS {
@@ -19080,32 +21785,87 @@ fn near_ends_of_the_hop_before(
             graph.note_hop_read_from(e, types, sides, &crate::HopEnd::Whole);
         }
     }
-    let held = CARRIED.with(|c| {
+    let held = CARRIED_ENDS.with(|c| {
         let mut c = c.borrow_mut();
         c.retain(|e| e.0 == generation);
         c.iter()
             .find(|e| e.1 == vintage && e.2 == dir && e.3 == rel.types && e.4 == ends && e.5 == end.labels)
-            .map(|e| std::sync::Arc::clone(&e.6))
+            .map(|e| e.6.clone())
     });
-    if let Some(ids) = held {
+    if let Some((ids, without)) = held {
+        note_the_unlabelled(graph, &end.labels, &without);
         return Ok(Some(ids));
     }
-    let ids: Vec<u64> = if end.labels.is_empty() {
-        near.to_vec()
-    } else {
-        let members = graph.members_all(&end.labels).map_err(RunError::Graph)?;
-        near.iter().copied().filter(|id| members.contains(*id)).collect()
-    };
+    let (ids, without) = parted_by_labels(graph, &near, &end.labels)?;
+    note_the_unlabelled(graph, &end.labels, &without);
     counted!("interp.hop's ends carried back from the known ends of the hop after it");
-    let ids = std::sync::Arc::new(ids);
-    CARRIED.with(|c| {
+    CARRIED_ENDS.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= 8 {
             c.remove(0);
         }
-        c.push((generation, vintage, dir, rel.types.clone(), ends.to_vec(), end.labels.clone(), std::sync::Arc::clone(&ids)));
+        let carried = (std::sync::Arc::clone(&ids), without);
+        c.push((generation, vintage, dir, rel.types.clone(), ends.to_vec(), end.labels.clone(), carried));
     });
     Ok(Some(ids))
+}
+
+/// The relationships a bound start must hold on its first hop's side before
+/// the path's other bound end is asked what reaches it.
+const BOUND_START_ASKS_ITS_END: usize = 8;
+
+/// THE MIDDLE OF A PATH OF TWO HOPS BETWEEN TWO NODES THE ROW BINDS: only a
+/// node the far end reaches by the second hop turned round is on it, so where
+/// the far end holds fewer relationships of that hop than the start holds of
+/// the first, those nodes are the first hop's end set, and the start's other
+/// relationships are passed by. `MATCH (p)-[:R]->(:T)-[:S]->(x)` for a hundred
+/// `x` of one `p` expanded every `T` under `p` for each.
+///
+/// The path is walked as it is written, so its rows are the walk's in the
+/// walk's order; the reading matcher turns such a path instead
+/// ([`reverse_both_bound_path`]). A far end no table measures is asked what it
+/// reaches, which is kept for the statement ([`near_set`]). Off with
+/// `Graph::set_bound_end_seek(false)`.
+fn near_ends_of_a_bound_end(graph: &Graph, path: &PathPattern, seed: &Row) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
+    let [(first, middle), (second, last)] = path.hops.as_slice() else {
+        return Ok(None);
+    };
+    if !graph.bound_end_seek_enabled() || first.length.is_some() || second.length.is_some() || middle.props.is_some() {
+        return Ok(None);
+    }
+    let bound = |n: &NodePattern| match n.var.as_ref().and_then(|v| seed.get(v)) {
+        Some(Value::Node { id, .. }) => Some(*id),
+        _ => None,
+    };
+    let (Some(start), Some(end)) = (bound(&path.start), bound(last)) else {
+        return Ok(None);
+    };
+    let side = |rel: &RelPattern| match rel.dir {
+        RelDir::Out => Dir::Out,
+        RelDir::In => Dir::In,
+        RelDir::Undirected => Dir::Both,
+    };
+    let tokens = |rel: &RelPattern| if rel.types.is_empty() { None } else { graph.type_tokens_peek(&rel.types) };
+    let (out, back) = (tokens(first), tokens(second));
+    let held = match graph.adjacent_slim_len_estimate(start, side(first), &out) {
+        Some(n) => n,
+        None => bound_row_counted(graph, start, side(first), &out),
+    };
+    if held <= BOUND_START_ASKS_ITS_END
+        || graph.adjacent_slim_len_estimate(end, side(second).flipped(), &back).is_some_and(|n| n >= held)
+    {
+        return Ok(None);
+    }
+    let types = (!second.types.is_empty()).then_some(second.types.as_slice());
+    if near_set(graph, side(second), types, &[end]).is_none_or(|near| near.len() >= held) {
+        return Ok(None);
+    }
+    // The carry notes for the commit what it leaves out for want of a label.
+    let middles = near_ends_of_the_hop_before(graph, path, 1, &[end], seed)?;
+    if middles.is_some() {
+        counted!("interp.a path between two nodes its row binds was walked by what its far end reaches");
+    }
+    Ok(middles)
 }
 
 /// The most live relationships a hop's types may hold for the nodes they
@@ -19113,8 +21873,8 @@ fn near_ends_of_the_hop_before(
 const SPARSE_HOP_MAX_RELS: u64 = 1 << 14;
 
 /// The nodes carried back from a sparse hop, by statement, commit vintage,
-/// direction, types and labels.
-type SparseCarried = Vec<(RunOnGraph, u64, Dir, Vec<String>, Vec<String>, std::sync::Arc<Vec<u64>>)>;
+/// direction, types and labels; `None` where the statement goes without them.
+type SparseCarried = Vec<(RunOnGraph, u64, Dir, Vec<String>, Vec<String>, Option<Carried>)>;
 
 /// THE ENDS OF THE HOP BEFORE A HOP OVER A SPARSE TYPE (ledger L-2319): hop
 /// `i` of `path` is of length one over types holding at most
@@ -19130,16 +21890,17 @@ type SparseCarried = Vec<(RunOnGraph, u64, Dir, Vec<String>, Vec<String>, std::s
 /// no RIPPLES_TO. `None`, and nothing carried, under the known ends'
 /// conditions on hop `i - 1`, for an untyped hop, in a writing transaction,
 /// past the bound, and where the types' population is not read
-/// (`rel_members` declines).
+/// (`rel_members` declines), or not without a walk of a large graph's whole
+/// out side on this thread (ledger L-2781): it only saves the frames of nodes
+/// that complete nothing, so the hop runs as it is written, the types' table is
+/// asked of the build thread, and a later statement carries. Decided once a
+/// statement and vintage, not for each of its rows.
 fn sparse_hop_ends_of_the_hop_before(
     graph: &Graph,
     path: &PathPattern,
     i: usize,
     seed: &Row,
 ) -> Result<Option<std::sync::Arc<Vec<u64>>>, RunError> {
-    thread_local! {
-        static SPARSE: std::cell::RefCell<SparseCarried> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let (rel, _) = &path.hops[i];
     let (before, end) = &path.hops[i - 1];
     if rel.types.is_empty() || rel.length.is_some() || before.length.is_some() || end.props.is_some() || graph.in_txn_with_writes() {
@@ -19169,20 +21930,39 @@ fn sparse_hop_ends_of_the_hop_before(
         RelDir::In => Dir::In,
         RelDir::Undirected => Dir::Both,
     };
+    let keep = |ids: Option<Carried>| {
+        SPARSE_ENDS.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() >= 8 {
+                c.remove(0);
+            }
+            c.push((generation, vintage, dir, rel.types.clone(), end.labels.clone(), ids));
+        });
+    };
+    let held = SPARSE_ENDS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.retain(|e| e.0 == generation);
+        c.iter()
+            .find(|e| e.1 == vintage && e.2 == dir && e.3 == rel.types && e.4 == end.labels)
+            .map(|e| e.5.clone())
+    });
+    // Gone without, before anything is noted: nothing is skipped.
+    if matches!(held, Some(None)) {
+        return Ok(None);
+    }
+    if held.is_none() && !graph.rel_population_is_at_hand(&rel.types) {
+        counted!("interp.hop went without a sparse type's starts: their table was asked of the build thread");
+        keep(None);
+        return Ok(None);
+    }
     // While a transaction records its hops (ledger L-2285), a peer the carry
     // skips is one a new relationship of the sparse types could put on a
     // path: the types are its range.
     if graph.records_hop_reads() {
         graph.note_hop_type_read(&rel.types);
     }
-    let held = SPARSE.with(|c| {
-        let mut c = c.borrow_mut();
-        c.retain(|e| e.0 == generation);
-        c.iter()
-            .find(|e| e.1 == vintage && e.2 == dir && e.3 == rel.types && e.4 == end.labels)
-            .map(|e| std::sync::Arc::clone(&e.5))
-    });
-    if let Some(ids) = held {
+    if let Some((ids, without)) = held.flatten() {
+        note_the_unlabelled(graph, &end.labels, &without);
         return Ok(Some(ids));
     }
     let Some((_, _, ends)) = graph.rel_members(&rel.types).map_err(RunError::Graph)? else {
@@ -19195,19 +21975,10 @@ fn sparse_hop_ends_of_the_hop_before(
     };
     near.sort_unstable();
     near.dedup();
-    if !end.labels.is_empty() {
-        let members = graph.members_all(&end.labels).map_err(RunError::Graph)?;
-        near.retain(|id| members.contains(*id));
-    }
+    let (ids, without) = parted_by_labels(graph, &near, &end.labels)?;
+    note_the_unlabelled(graph, &end.labels, &without);
     counted!("interp.hop's ends carried back from the nodes a sparse type leaves from");
-    let ids = std::sync::Arc::new(near);
-    SPARSE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() >= 8 {
-            c.remove(0);
-        }
-        c.push((generation, vintage, dir, rel.types.clone(), end.labels.clone(), std::sync::Arc::clone(&ids)));
-    });
+    keep(Some((std::sync::Arc::clone(&ids), without)));
     Ok(Some(ids))
 }
 
@@ -19279,17 +22050,21 @@ fn expand_var_length(
     // (`Some(empty)`). Fix 103: read by PROPERTY (`Some(props)`), the
     // same, plus a projected record read per edge. `None`: the full walk.
     rel_lean: Option<&std::collections::BTreeSet<String>>,
+    // Ledger L-2777: the clause's WHERE, where the caller runs it over every
+    // row this hop leads to. What it says of the hop's relationship alone is
+    // asked of the relationships before a row is made of any
+    // (`conditions_on_the_relationship`). `None`: nothing is asked here.
+    rel_where: Option<&Expr>,
     // Fix 73: the hop end's resolved id set (sorted) and the demand on it
     // beyond the map, when `resolve_constant_end` answered.
     end_set: Option<&[u64]>,
     end_props: Option<&std::collections::BTreeSet<String>>,
-    // Ledger L-2313: `end_set` came from `resolve_constant_end`, the same
-    // for every row of the statement, so its near set is worth reading.
-    constant_ends: bool,
+    // Where `end_set` came from.
+    ends_from: EndsFrom,
     // `allShortestPaths`: each node's distance to the one far end the walk
     // can complete at (absent: farther than `max`). A frame is pushed only
     // at a peer that can still reach it within `max` — see `match_path_with`.
-    to_end: Option<&BTreeMap<u64, u64>>,
+    to_end: Option<&crate::bfs_trees::BfsTree>,
     emit: &mut dyn FnMut(Partial) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
     // Depth-first over rel-distinct walks; min..=max depths that satisfy the
@@ -19320,6 +22095,46 @@ fn expand_var_length(
         pos: (usize, usize),
         take: usize,
     }
+    /// Read the properties `set` of the relationships `deferred`, each with its frame's place in `stack`, or have them
+    /// read as their frames complete.
+    /// Apart from the walk, whose frame everything behind a hop stands on.
+    #[inline(never)]
+    fn read_what_was_deferred(
+        graph: &Graph,
+        set: &std::collections::BTreeSet<String>,
+        deferred: &[(usize, u64)],
+        stack: &mut [State],
+    ) -> Result<(), RunError> {
+        // A FEW ARE READ WHEN THEIR FRAME COMPLETES, AND ONLY IF
+        // ITS END PASSES. Read here, every edge paid its
+        // projected read before its end was tested. FinBench
+        // tcr1's `(other)<-[signIn:signIn]-(medium:Medium
+        // {isBlocked: true})` runs once per path, ~1.1 edges
+        // each: at SF10 it read 25,993 signIn records one by
+        // one for their timestamps, and only 8% of media are
+        // blocked (78,225 of 978,000). A frame whose end fails
+        // is never emitted, so its properties were never looked
+        // at. A batch keeps its read here: it is one gather,
+        // largely from the memo. Inside a transaction the read
+        // stays at the push, where fix 103 made it.
+        if deferred.len() < LEAN_REL_BATCH && !graph.in_txn() {
+            counted!(
+                "interp.matcher deferred a lean relationship's properties until its end passed",
+                deferred.len() as u64
+            );
+            for (at, _) in deferred {
+                stack[*at].rel_props_pending = true;
+            }
+        } else {
+            let props = lean_rel_props(graph, set, deferred)?;
+            for ((at, _), p) in deferred.iter().zip(props) {
+                if let Some(Value::Rel { props, .. }) = stack[*at].rels.last_mut() {
+                    *props = p;
+                }
+            }
+        }
+        Ok(())
+    }
     let is_var_length = rel_pat.length.is_some();
     // A TRANSACTION RECORDS WHAT ITS HOPS READ (ledger L-2285): the range of
     // each node the hop expands from, this first one before anything below
@@ -19342,12 +22157,17 @@ fn expand_var_length(
         );
         return Ok(());
     }
+    // A HOP TO AN END THAT IS NO NODE completes nowhere either.
+    if !is_var_length && end_set.is_some_and(<[u64]>::is_empty) {
+        counted!("interp.a hop to an end no node is found nothing");
+        return Ok(());
+    }
     // A HOP TO A FEW KNOWN ENDS FROM A START NONE OF THEM REACHES completes
     // nowhere (ledger L-2313): skipped before its expansion reads anything.
-    // Only for ends the statement holds for every row (`constant_ends`): an
+    // Only for ends the statement holds for every row (`EndsFrom::Constant`): an
     // end the seed pins, or a membership list the row gives, changes row by
     // row, and its one binary search costs less than a near set read anew.
-    if constant_ends && !is_var_length && min == 1 && max == Some(1) {
+    if ends_from == EndsFrom::Constant && !is_var_length && min == 1 && max == Some(1) {
         if let Some(ends) = end_set.filter(|e| !e.is_empty() && e.len() <= NEAR_SET_ENDS) {
             if hop_reaches_a_known_end(graph, dir, types, ends, from.at) == Some(false) {
                 counted!("interp.hop to a known end set skipped a start none of its ends reaches");
@@ -19467,7 +22287,7 @@ fn expand_var_length(
     };
     // Whether a frame at `peer` after `depth` hops can still complete.
     let reaches = |peer: u64, depth: u64| match to_end {
-        Some((dist, m)) => dist.get(&peer).is_some_and(|&k| k + depth <= m),
+        Some((dist, m)) => dist.depth(peer).is_some_and(|k| k + depth <= m),
         None => true,
     };
     let each = rel_pat.each.as_ref();
@@ -19762,7 +22582,20 @@ fn expand_var_length(
                                 .map(|set| set[0])
                                 .or(row_peer)
                         })
-                        .flatten();
+                        .flatten()
+                        // THE ROWS KEEP THE WALK'S ORDER. A row past
+                        // `HOP_WINDOW` is walked a window at a time, each
+                        // window's frames last first, so several relationships
+                        // of one pair may fall in two windows: there the
+                        // entries are walked, and those to another node are
+                        // passed over by their id. Half the window, since a
+                        // table's row is an estimate.
+                        .filter(|&to| {
+                            ends_from != EndsFrom::UniqueKey
+                                || !graph.windowed_expansion_enabled()
+                                || graph.adjacent_slim_len_estimate(s.at, dir, &tokens).is_some_and(|n| n <= HOP_WINDOW / 2)
+                                || graph.edge_count_slim(s.at, dir, &tokens, to) < 2
+                        });
                     // A truncated hop cannot stream: it has to see the whole
                     // candidate set, rank it by the property, and keep the top
                     // `limit`. Everything downstream is unchanged — the same
@@ -19879,6 +22712,17 @@ fn expand_var_length(
                     // their properties in one batch instead (`lean_rel_props`).
                     let defer_props = lean_rel && rel_lean.is_some_and(|set| !set.is_empty());
                     let mut deferred: Vec<(usize, u64)> = Vec::new();
+                    // THE RELATIONSHIP'S OWN CONDITION BEFORE ITS ROW (ledger
+                    // L-2777). Every relationship of a hop was made a frame, a
+                    // value with its type's name and its properties, its end
+                    // node and a copy of the row, and only then asked the
+                    // WHERE: a hub few of whose relationships pass made a row
+                    // of every one. Where the WHERE runs over what
+                    // comes out of here, a hop's relationships are held as
+                    // their adjacency entries until all of them (a window's)
+                    // are known, and asked together below.
+                    let asks = rel_where.filter(|_| defer_props);
+                    let mut offered: Vec<(Dir, crate::SlimAdj)> = Vec::new();
                     // A continuation takes its next window from its rows, and
                     // goes back beneath that window's frames while entries
                     // remain: it is popped again once they are completed.
@@ -19979,28 +22823,24 @@ fn expand_var_length(
                                     }
                                 }
                             }
+                            if asks.is_some() {
+                                // In the read set as it is bound, or as it is
+                                // read to be asked (`kept_by_their_conditions`).
+                                offered.push((leg, *e));
+                                return;
+                            }
                             let mut used = s.used.clone();
                             used.push(e.rel);
                             let mut rels = s.rels.clone();
                             if lean_rel {
-                                let rel_type = match type_names.get(&e.type_token) {
-                                    Some(n) => n.clone(),
-                                    None => match graph.rel_type_name(e.type_token) {
-                                        Ok(n) => {
-                                            type_names.insert(e.type_token, n.clone());
-                                            n
+                                let rel = match lean_rel_value(graph, &mut type_names, s.at, leg, e, BTreeMap::new()) {
+                                    Ok(rel) => rel,
+                                    Err(err) => {
+                                        if name_err.is_none() {
+                                            name_err = Some(err);
                                         }
-                                        Err(err) => {
-                                            if name_err.is_none() {
-                                                name_err = Some(err);
-                                            }
-                                            return;
-                                        }
-                                    },
-                                };
-                                let (src, dst) = match leg {
-                                    Dir::Out => (s.at, e.peer),
-                                    _ => (e.peer, s.at),
+                                        return;
+                                    }
                                 };
                                 // Fix 103: the demanded properties by a projected
                                 // read of the relationship record — `rels_of`
@@ -20012,7 +22852,7 @@ fn expand_var_length(
                                 }
                                 counted!("interp.matcher bound a lean relationship");
                                 graph.note_rel_read(e.rel);
-                                rels.push(crate::materialise::rel(e.rel, src, dst, rel_type, BTreeMap::new()));
+                                rels.push(rel);
                             }
                             stack.push(State {
                                 at: e.peer,
@@ -20031,6 +22871,49 @@ fn expand_var_length(
                         } else {
                             for &leg in legs {
                                 visit(leg, &mut big, &mut |e| on_edge(leg, e));
+                            }
+                        }
+                    }
+                    if let (Some(w), Some(var), Some(set)) = (asks, rel_pat.var.as_deref(), rel_lean) {
+                        // The frame of a relationship kept, as `on_edge` makes
+                        // one of a relationship nothing is asked of.
+                        let frame = |e: &crate::SlimAdj, rel: Value| {
+                            let mut used = s.used.clone();
+                            used.push(e.rel);
+                            let mut rels = s.rels.clone();
+                            rels.push(rel);
+                            State {
+                                at: e.peer,
+                                used,
+                                rels,
+                                trail: s.trail.clone(),
+                                depth: s.depth + 1,
+                                rel_props_pending: false,
+                                cont: None,
+                            }
+                        };
+                        // Fewer than a batch are not asked: each is read once its
+                        // end passed, below, and not at all where it does not.
+                        let conds: Vec<&Expr> = if offered.len() >= LEAN_REL_BATCH {
+                            conditions_on_the_relationship(w, var).into_iter().filter(|c| reads_within(c, var, set)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if conds.is_empty() {
+                            for (leg, e) in &offered {
+                                let rel = lean_rel_value(graph, &mut type_names, s.at, *leg, e, BTreeMap::new())?;
+                                counted!("interp.matcher bound a lean relationship");
+                                graph.note_rel_read(e.rel);
+                                deferred.push((stack.len(), e.rel));
+                                stack.push(frame(e, rel));
+                            }
+                        } else {
+                            let end = node_pat.var.as_ref().and_then(|v| from.row.get(v));
+                            for (e, rel) in kept_by_their_conditions(
+                                graph, &conds, var, set, &offered, s.at, end, &mut type_names, params,
+                            )? {
+                                counted!("interp.matcher bound a lean relationship");
+                                stack.push(frame(&e, rel));
                             }
                         }
                     }
@@ -20056,34 +22939,7 @@ fn expand_var_length(
                         return Err(err);
                     }
                     if let Some(set) = rel_lean.filter(|_| !deferred.is_empty()) {
-                        // A FEW ARE READ WHEN THEIR FRAME COMPLETES, AND ONLY IF
-                        // ITS END PASSES. Read here, every edge paid its
-                        // projected read before its end was tested. FinBench
-                        // tcr1's `(other)<-[signIn:signIn]-(medium:Medium
-                        // {isBlocked: true})` runs once per path, ~1.1 edges
-                        // each: at SF10 it read 25,993 signIn records one by
-                        // one for their timestamps, and only 8% of media are
-                        // blocked (78,225 of 978,000). A frame whose end fails
-                        // is never emitted, so its properties were never looked
-                        // at. A batch keeps its read here: it is one gather,
-                        // largely from the memo. Inside a transaction the read
-                        // stays at the push, where fix 103 made it.
-                        if deferred.len() < LEAN_REL_BATCH && !graph.in_txn() {
-                            counted!(
-                                "interp.matcher deferred a lean relationship's properties until its end passed",
-                                deferred.len() as u64
-                            );
-                            for (at, _) in &deferred {
-                                stack[*at].rel_props_pending = true;
-                            }
-                        } else {
-                            let props = lean_rel_props(graph, set, &deferred)?;
-                            for ((at, _), p) in deferred.iter().zip(props) {
-                                if let Some(Value::Rel { props, .. }) = stack[*at].rels.last_mut() {
-                                    *props = p;
-                                }
-                            }
-                        }
+                        read_what_was_deferred(graph, set, &deferred, &mut stack)?;
                     }
                 }
                 continue;
@@ -20113,25 +22969,24 @@ fn expand_var_length(
                 None
             };
             let incident = match pinned_peer {
-                Some(to) => {
-                    counted!("interp.full walk read only the edges to a bound peer");
-                    let tokens = match types {
-                        Some(ts) => graph.type_tokens_peek(ts),
-                        None => None,
-                    };
-                    let mut ids = Vec::new();
-                    if !matches!(&tokens, Some(v) if v.is_empty()) {
-                        graph.edges_to_peer_slim(s.at, dir, &tokens, to, |e| ids.push(e.rel));
-                    }
-                    ids.sort_unstable();
-                    ids.dedup();
-                    let mut out = Vec::with_capacity(ids.len());
-                    for id in ids {
-                        if let Some(r) = graph.rel(id)? {
-                            out.push(r);
+                Some(to) => rels_to_a_bound_peer(graph, s.at, dir, types, to)?,
+                // Only the edges to the ends the hop is known to have, in the
+                // order the walk of them all reads them.
+                None if !is_var_length && end_set.is_some() => {
+                    counted!("interp.full walk read only the edges to its known ends");
+                    let ends = end_set.unwrap_or(&[]);
+                    match (ends, types.and_then(|ts| graph.type_tokens_peek(ts))) {
+                        ([to], Some(one)) if one.len() == 1 && *to != s.at => {
+                            let mut ids = Vec::new();
+                            graph.edges_to_peer_slim(s.at, dir, &Some(one), *to, |e| ids.push(e.rel));
+                            let mut out = Vec::with_capacity(ids.len());
+                            for id in ids {
+                                out.extend(graph.rel(id)?);
+                            }
+                            out
                         }
+                        _ => graph.rels_of_where(s.at, dir, types, &|peer| ends.binary_search(&peer).is_ok())?,
                     }
-                    out
                 }
                 None if to_end.is_some() => {
                     counted!("interp.full walk read only the edges on a shortest route");
@@ -20141,40 +22996,7 @@ fn expand_var_length(
             };
             // The full walk already holds each record, so ranking is free
             // here — no second read, unlike the slim branch above.
-            let incident = match truncate.as_ref() {
-                Some((prop, lim, asc)) if incident.len() > *lim => {
-                    let mut keyed: Vec<(Option<i64>, crate::RelRow)> = incident
-                        .into_iter()
-                        .map(|r| {
-                            let k = truncation_key(r.props.get(prop));
-                            (k, r)
-                        })
-                        .collect();
-                    if keyed.iter().all(|(k, _)| k.is_none()) {
-                        counted!(
-                            "interp.expansion declined to truncate on a property nothing carries"
-                        );
-                        keyed.into_iter().map(|(_, r)| r).collect()
-                    } else {
-                        keyed.sort_by(|a, b| match (a.0, b.0) {
-                            (Some(x), Some(y)) => {
-                                if *asc {
-                                    x.cmp(&y)
-                                } else {
-                                    y.cmp(&x)
-                                }
-                            }
-                            (Some(_), None) => std::cmp::Ordering::Less,
-                            (None, Some(_)) => std::cmp::Ordering::Greater,
-                            (None, None) => std::cmp::Ordering::Equal,
-                        });
-                        keyed.truncate(*lim);
-                        counted!("interp.expansion truncated to the step's edge limit");
-                        keyed.into_iter().map(|(_, r)| r).collect()
-                    }
-                }
-                _ => incident,
-            };
+            let incident = within_the_truncation(incident, truncate.as_ref());
             for rel in incident {
                 if s.used.contains(&rel.id) {
                     continue; // relationship isomorphism
@@ -20234,6 +23056,76 @@ fn expand_var_length(
         }
     }
     Ok(())
+}
+
+/// The relationships of the node `at` that lead to the node `to`, each read whole.
+/// Apart from the walk, whose frame everything behind a hop stands on.
+#[inline(never)]
+fn rels_to_a_bound_peer(
+    graph: &Graph,
+    at: u64,
+    dir: Dir,
+    types: Option<&[String]>,
+    to: u64,
+) -> Result<Vec<crate::RelRow>, RunError> {
+    counted!("interp.full walk read only the edges to a bound peer");
+    let tokens = match types {
+        Some(ts) => graph.type_tokens_peek(ts),
+        None => None,
+    };
+    let mut ids = Vec::new();
+    if !matches!(&tokens, Some(v) if v.is_empty()) {
+        graph.edges_to_peer_slim(at, dir, &tokens, to, |e| ids.push(e.rel));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(r) = graph.rel(id)? {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// Of a node's relationships `incident`, those a truncated walk follows: all of them where nothing is truncated.
+/// Apart from the walk, whose frame everything behind a hop stands on.
+#[inline(never)]
+fn within_the_truncation(incident: Vec<crate::RelRow>, truncate: Option<&(String, usize, bool)>) -> Vec<crate::RelRow> {
+    match truncate {
+        Some((prop, lim, asc)) if incident.len() > *lim => {
+            let mut keyed: Vec<(Option<i64>, crate::RelRow)> = incident
+                .into_iter()
+                .map(|r| {
+                    let k = truncation_key(r.props.get(prop));
+                    (k, r)
+                })
+                .collect();
+            if keyed.iter().all(|(k, _)| k.is_none()) {
+                counted!(
+                    "interp.expansion declined to truncate on a property nothing carries"
+                );
+                keyed.into_iter().map(|(_, r)| r).collect()
+            } else {
+                keyed.sort_by(|a, b| match (a.0, b.0) {
+                    (Some(x), Some(y)) => {
+                        if *asc {
+                            x.cmp(&y)
+                        } else {
+                            y.cmp(&x)
+                        }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                });
+                keyed.truncate(*lim);
+                counted!("interp.expansion truncated to the step's edge limit");
+                keyed.into_iter().map(|(_, r)| r).collect()
+            }
+        }
+        _ => incident,
+    }
 }
 
 /// The length of the shortest cycle through `start` over UNDIRECTED edges of
@@ -20689,12 +23581,13 @@ impl PropReads {
                 }
             }
             Expr::ExistsSub(body) | Expr::CountSub(body) => match body.as_ref() {
-                engram_cypher::stmt::SubqueryBody::Pattern { pattern, where_ } => {
+                engram_cypher::stmt::SubqueryBody::Pattern { pattern, where_, bare: _ } => {
                     pattern.paths.iter().for_each(|p| self.path(p));
                     where_.iter().for_each(|w| self.expr(w));
                 }
                 engram_cypher::stmt::SubqueryBody::Query(q) => self.clauses(&q.clauses),
             },
+            Expr::RowsSub(body) => body.query.arms().iter().for_each(|a| self.clauses(&a.clauses)),
             Expr::PatternComp { path, filter, map } => {
                 self.path(path);
                 filter.iter().for_each(|x| self.expr(x));
@@ -20817,6 +23710,22 @@ fn with_only_carries(proj: &Projection) -> bool {
             .items
             .iter()
             .all(|it| matches!(&it.expr, Expr::Var(v) if it.alias.as_deref().is_none_or(|a| a == v)))
+}
+
+/// Every name clause `c` of a subquery mentions, demanded in full: a name it
+/// binds for itself is none of the row's, and demanding it does no harm. One
+/// it cannot be read through demands every name.
+fn demand_what_it_mentions(c: &Clause, locals: &[String], demands: &mut BTreeMap<String, VarDemand>) {
+    match clause_mentions(c) {
+        Some(names) => {
+            for v in names {
+                if !locals.contains(&v) {
+                    note_full(demands, &v);
+                }
+            }
+        }
+        None => note_full(demands, DEMAND_EVERYTHING),
+    }
 }
 
 pub(crate) fn collect_demand(
@@ -21133,19 +24042,16 @@ pub(crate) fn collect_demand(
                     unreachable!("a bare pattern body is always pattern-shaped")
                 };
                 for c in &q.clauses {
-                    match clause_mentions(c) {
-                        Some(names) => {
-                            for v in names {
-                                if !locals.contains(&v) {
-                                    note_full(demands, &v);
-                                }
-                            }
-                        }
-                        None => note_full(demands, DEMAND_EVERYTHING),
-                    }
+                    demand_what_it_mentions(c, locals, demands);
                 }
             }
         },
+        // As any other whole query: every name in full.
+        Expr::RowsSub(body) => {
+            for c in body.query.arms().iter().flat_map(|a| &a.clauses) {
+                demand_what_it_mentions(c, locals, demands);
+            }
+        }
         Expr::PatternPredicate(path) => {
             let one = Pattern {
                 paths: vec![(**path).clone()],
@@ -22040,7 +24946,9 @@ fn prop_eq_candidates_reading(where_: Option<&Expr>, var: &str, bound: &[String]
     let var_free = |e: &Expr| -> bool {
         let mut fv = Vec::new();
         free_vars(e, &mut Vec::new(), &mut fv);
-        fv.iter().all(|v| v != var && bound.contains(v))
+        // A value that draws is no value to seek by (ledger L-2760): the
+        // WHERE draws another for each candidate.
+        fv.iter().all(|v| v != var && bound.contains(v)) && !e.calls_nondeterministic()
     };
     let mut out = Vec::new();
     for c in conj {
@@ -22177,7 +25085,7 @@ fn pinned_by(c: &Expr, var: &str, bound: &[String]) -> Option<(String, SeekValue
     let var_free = |e: &Expr| -> bool {
         let mut fv = Vec::new();
         free_vars(e, &mut Vec::new(), &mut fv);
-        fv.iter().all(|v| v != var && bound.contains(v))
+        fv.iter().all(|v| v != var && bound.contains(v)) && !e.calls_nondeterministic()
     };
     let of_var = |e: &Expr| -> Option<String> {
         match e {
@@ -22343,7 +25251,7 @@ pub(crate) fn prop_prefix_candidates(where_: Option<&Expr>, var: &str) -> Vec<(S
             if let Expr::Prop(base, key) = a.as_ref() {
                 let mut fv = Vec::new();
                 free_vars(b, &mut Vec::new(), &mut fv);
-                if matches!(base.as_ref(), Expr::Var(v) if v == var) && fv.is_empty() {
+                if matches!(base.as_ref(), Expr::Var(v) if v == var) && fv.is_empty() && !b.calls_nondeterministic() {
                     out.push((key.clone(), (**b).clone()));
                 }
             }
@@ -22371,7 +25279,7 @@ pub(crate) fn prop_range_candidates(
     let var_free = |e: &Expr| -> bool {
         let mut fv = Vec::new();
         free_vars(e, &mut Vec::new(), &mut fv);
-        fv.is_empty()
+        fv.is_empty() && !e.calls_nondeterministic()
     };
     let mut out = Vec::new();
     for c in conj {
@@ -22428,6 +25336,7 @@ pub(crate) fn id_in_seek_expr(where_: Option<&Expr>, var: &str) -> Option<Expr> 
             && args.len() == 1
             && matches!(&args[0], Expr::Var(v) if v == var)
             && !conjunct_reads_var(list, var)
+            && !list.calls_nondeterministic()
         {
             return Some((**list).clone());
         }
@@ -22455,6 +25364,7 @@ pub(crate) fn id_seek_expr(where_: Option<&Expr>, var: &str) -> Option<Expr> {
                 && args.len() == 1
                 && matches!(&args[0], Expr::Var(v) if v == var)
                 && !conjunct_reads_var(other, var)
+                && !other.calls_nondeterministic()
             {
                 return Some((**other).clone());
             }
@@ -22568,6 +25478,8 @@ struct StagePlan {
     /// Path variables of this stage whose trail nodes nothing reads
     /// (`bare_trail_paths`): their walks bind the trail's nodes bare.
     bare_trails: std::collections::BTreeSet<String>,
+    /// Which of its MATCHes ran and which found a row; `None` where none is asked.
+    looks: Option<Looks>,
 }
 
 impl StagePlan {
@@ -22647,14 +25559,21 @@ impl StagePlan {
     }
 }
 
-/// Whether an expression contains a shape whose variable usage
-/// `free_vars` cannot see (subqueries, pattern predicates/comprehensions).
-/// Such conjuncts are never pushed: their earliest safe point is unknowable
-/// statically, and the full WHERE evaluates them exactly where it always did.
+/// Whether an expression holds what only the graph answers: a shape whose
+/// variable usage `free_vars` cannot see (subqueries, pattern
+/// predicates/comprehensions), or a call of `ai.text.embed`. Such conjuncts
+/// are never pushed, and the full WHERE evaluates them in their place: of a
+/// subquery the earliest safe point is unknowable statically, and an
+/// embedding asked early sends away the text of a row another conjunct drops.
+/// A lane that holds no graph declines both: it has no provider to ask.
 pub(crate) fn contains_opaque(e: &Expr) -> bool {
-    // One definition of "opaque", owned by the AST (the evaluator's lazy
-    // connectives read the same one): a shape both sides classify alike.
-    e.has_subquery()
+    // One definition, owned by the AST; the evaluator's lazy connectives
+    // read the same one. THE RULE: whether an expression may be asked
+    // earlier, more often or for more rows than it is written for is asked
+    // here. `has_subquery` alone answers where names are read, which a body
+    // hides, where operands are moved behind the others, and where a value
+    // that is no row's is asked once for the statement; each says so.
+    e.asks_the_graph()
 }
 
 /// Whether an expression contains an `all(x IN xs WHERE p)` anywhere — the
@@ -22929,6 +25848,12 @@ fn clause_mentions(c: &Clause) -> Option<Vec<String>> {
             }
             for o in &proj.order {
                 expr_mentions(&o.expr, &mut out)?;
+            }
+        }
+        Clause::MatchPaths(m) => {
+            out.extend(m.binds().cloned());
+            for (e, _) in m.exprs() {
+                expr_mentions(e, &mut out)?;
             }
         }
         _ => return None,
@@ -23759,6 +26684,11 @@ fn plan_stage(
             for o in &proj.order {
                 walk(&o.expr, &mut demands);
             }
+            // An ORDER BY names the columns: `RETURN w AS v ORDER BY v.x`
+            // reads `x` of `w`, which its item demands by `out_demand` alone.
+            if out_demand.is_some() {
+                walk_with_own_reads(proj, None, &mut demands);
+            }
         }
         Clause::With { proj, where_ } => {
             with_items(proj, live_after, props_after, labels_after, &mut demands);
@@ -23904,7 +26834,11 @@ fn plan_stage(
                         after_path: vec![Vec::new(); pattern.paths.len()],
                     };
                     for cexpr in conj {
-                        if contains_opaque(&cexpr) {
+                        // Nor one that draws (ledger L-2760): it reads no
+                        // variable, so it was an ENTRY conjunct, judged once
+                        // for the row that starts the scan: every member of
+                        // the label or none.
+                        if contains_opaque(&cexpr) || cexpr.calls_nondeterministic() {
                             continue; // stays in the full WHERE, unpushed
                         }
                         let mut free = Vec::new();
@@ -24086,6 +27020,7 @@ fn plan_stage(
         call_out,
         pre_eval: Vec::new(),
         bare_trails: Default::default(),
+        looks: Looks::of(graph, prefix),
     }
 }
 
@@ -24285,6 +27220,7 @@ fn trail_nodes_unread_in(e: &Expr, p: &str) -> bool {
         Expr::PatternPredicate(_)
         | Expr::ExistsSub(_)
         | Expr::CountSub(_)
+        | Expr::RowsSub(_)
         | Expr::PatternComp { .. } => false,
     }
 }
@@ -24578,6 +27514,7 @@ fn expr_analyzable(e: &Expr) -> bool {
                 | Expr::MapProjection { .. }
                 | Expr::ExistsSub(_)
                 | Expr::CountSub(_)
+                | Expr::RowsSub(_)
                 | Expr::PatternComp { .. }
         ) {
             ok = false;
@@ -24620,8 +27557,8 @@ fn mat_node_noting(
 /// the rest of the statement read of it (`demand`, the statement's
 /// [`VarDemand`]s), each by its token.
 ///
-/// The whole record wherever less cannot be told: no demand (a MERGE, a
-/// path variable); a clause the demand walk cannot model
+/// The whole record wherever less cannot be told: no demand (a MERGE of a
+/// path, a path variable); a clause the demand walk cannot model
 /// ([`DEMAND_EVERYTHING`]); the node read whole (a bare variable returned,
 /// carried or handed to a function or procedure, `properties`, `keys`, a
 /// computed key, a map projection's `.*`, `SET n = map`); its labels read
@@ -24695,23 +27632,45 @@ fn mat_end(
 type ValueColumn = std::sync::Arc<Vec<(u64, Value)>>;
 
 /// The value columns a walk fetched for its hop ends' demand, each `None`
-/// until the walk's first end asks.
+/// until the walk's first end asks, and the memberships its ends are held to.
+///
+/// A LABEL'S MEMBERSHIP IS TAKEN ONCE, BEFORE ITS COLUMNS, AND KEPT WITH THEM.
+/// A cached column is in step with its label's members and with no other
+/// node: a write to a node outside the label is passed over, though the column
+/// may hold a value of it, from before it left the label or from a walk of the
+/// label's id span, and may hold none of a node made since. Given the label
+/// while a walk is under way, such a node is a member now, and no member of
+/// what the walk's columns were in step with. Asked of the label as it stands
+/// at each end, it was bound from a column that is wrong of it, at a value
+/// replaced before the statement began or at none. Held to the membership
+/// taken before the columns, it is no member for this walk, as it was none
+/// when the walk began: a labelled end is passed by, and an unlabelled one is
+/// read from its record.
+///
+/// Borrowed, as an expansion holds its own ([`Graph::members_ref`]): an end
+/// asks the view and nothing shared.
 #[derive(Default)]
 struct EndColumns {
+    /// A labelled end's label, taken before `one`.
+    members: Option<crate::MembersRef>,
     /// A labelled end: one column per demanded property, in the set's
     /// order, `None` where the column is not cached.
     one: Option<Vec<Option<ValueColumn>>>,
     /// An UNLABELLED end: every label that holds all of them cached.
-    any: Option<Vec<(String, Vec<ValueColumn>)>>,
+    any: Option<Vec<LabelColumns>>,
 }
 
-/// The labels whose cached value columns hold EVERY property in `set`, with
-/// those columns in the set's order — sorted by label, so the first holding
-/// a node is always the same one (and any of them holds its values).
+/// A label's membership, and its cached columns fetched after it.
+type LabelColumns = (crate::MembersRef, Vec<ValueColumn>);
+
+/// The labels whose cached value columns hold EVERY property in `set`: each
+/// label's membership and those columns in the set's order — sorted by label,
+/// so the first holding a node is always the same one (and any of them holds
+/// its values).
 fn label_columns_holding(
     graph: &Graph,
     set: &std::collections::BTreeSet<String>,
-) -> Vec<(String, Vec<ValueColumn>)> {
+) -> Result<Vec<LabelColumns>, GraphError> {
     let cached = graph.cached_prop_columns();
     let mut labels: Vec<&String> = cached
         .iter()
@@ -24722,6 +27681,8 @@ fn label_columns_holding(
     labels.dedup();
     let mut out = Vec::new();
     for label in labels {
+        // Before the columns (see [`EndColumns`]).
+        let members = graph.members_ref(label)?;
         let cols: Option<Vec<ValueColumn>> = set
             .iter()
             .map(|p| match graph.prop_column_for(label, p, false, crate::ColumnReader::Hop) {
@@ -24730,10 +27691,10 @@ fn label_columns_holding(
             })
             .collect();
         if let Some(cols) = cols {
-            out.push((label.clone(), cols));
+            out.push((members, cols));
         }
     }
-    out
+    Ok(out)
 }
 
 /// [`mat_end`] for a WALK: its ends share one pattern node and one demand,
@@ -24760,13 +27721,19 @@ fn mat_end_with(
     // record. Same guards as the member branches: the columnar paths on,
     // no writing transaction (its buffered labels must win).
     //
-    // ONE membership test per end, borrowed (`label_contains`). The blocks
-    // below asked again under guards this one implies — a per-end owned view
-    // each time, 16 shared refcount writes apiece.
+    // ONE membership test per end, of the view the walk borrowed at its first
+    // (`EndColumns`). The blocks below asked again under guards this one
+    // implies — a per-end owned view each time, 16 shared refcount writes
+    // apiece.
     let mut member = false;
     if let [label] = node_pat.labels.as_slice() {
         if peer_props.is_some() && graph.columnar_scans_enabled() && !graph.in_txn_with_writes() {
-            if !graph.label_contains(label, id)? {
+            if cols.members.is_none() {
+                cols.members = Some(graph.members_ref(label)?);
+            } else {
+                counted!("interp.matcher held a hop end to the membership its walk began with");
+            }
+            if !cols.members.as_ref().is_some_and(|m| graph.members_contains(m.view(), id)) {
                 // Rejected from membership, its record unread: noted as the
                 // record read would have been (ledger L-2334).
                 graph.note_node_read(id);
@@ -24851,8 +27818,9 @@ fn mat_end_with(
             // record read. Count the miss against the label; at the
             // batch floor the label's columns are read whole and kept,
             // and the statement's later ends bind from them above — so
-            // the walk asks again at its next end.
+            // the walk asks again at its next end, its membership with them.
             cols.one = None;
+            cols.members = None;
             warm_label_columns_after_misses(graph, label, set)?;
         }
     }
@@ -24867,9 +27835,11 @@ fn mat_end_with(
     // node whole — so it binds with none, as the bare branch above does.
     if let (Some(set), []) = (peer_props, node_pat.labels.as_slice()) {
         if !set.is_empty() && graph.columnar_scans_enabled() && !graph.in_txn_with_writes() {
-            let holding = cols.any.get_or_insert_with(|| label_columns_holding(graph, set));
-            for (label, columns) in holding.iter() {
-                if !graph.label_contains(label, id)? {
+            if cols.any.is_none() {
+                cols.any = Some(label_columns_holding(graph, set)?);
+            }
+            for (members, columns) in cols.any.iter().flatten() {
+                if !graph.members_contains(members.view(), id) {
                     continue;
                 }
                 let mut props = BTreeMap::new();
@@ -25410,6 +28380,7 @@ fn seed_binds_what_it_reads(q: &SingleQuery, rows: &[Row]) -> bool {
 /// a MATCH's maps and WHERE, an UNWIND's list, a WITH's or RETURN's
 /// projection and WHERE. Any other clause answers true.
 fn clause_holds_a_subquery(c: &Clause) -> bool {
+    // `has_subquery`: a question of names, which a body hides.
     let sub = |e: &Expr| e.has_subquery();
     let proj = |p: &Projection| {
         p.items.iter().any(|i| sub(&i.expr))
@@ -25449,6 +28420,8 @@ pub(crate) const CLAIMED_UNWIND_HOP_TOPK: &str = "interp.recogniser claimed: a v
 pub(crate) const CLAIMED_COLLECT_TOPK: &str = "interp.recogniser claimed: a vectorized collect top-k";
 pub(crate) const CLAIMED_HOP_AGGREGATE: &str = "interp.recogniser claimed: a columnar hop aggregate";
 
+pub(crate) const CLAIMED_INDEX_ORDER_PAGE: &str = "interp.recogniser claimed: a page in its index's order";
+
 /// The recogniser that may claim `q` by its shape, in the cascade's order,
 /// read without running anything (ledger L-2195): what EXPLAIN names. As
 /// `run_single` offers them: the clauses as written, then a run of
@@ -25465,10 +28438,73 @@ pub(crate) fn may_claim(graph: &Graph, q: &SingleQuery) -> Result<Option<&'stati
     if let Some(name) = may_claim_as_written(graph, q)? {
         return Ok(Some(name));
     }
-    match fuse_consecutive_matches(q) {
-        Some(f) => may_claim_as_written(graph, &f),
+    if let Some(f) = fuse_consecutive_matches(q) {
+        if let Some(name) = may_claim_as_written(graph, &f)? {
+            return Ok(Some(name));
+        }
+    }
+    // The first aggregate of several, offered apart: what follows it holds no
+    // MATCH, and is not taken apart again.
+    match first_aggregate_apart(q) {
+        Some((head, _, _)) => may_claim(graph, &head),
         None => Ok(None),
     }
+}
+
+/// A read of MATCHes alone, a WITH that aggregates, and projections alone after
+/// it, taken apart at the WITH (ledger L-2777): the MATCHes with the WITH's
+/// projection as their RETURN, the WITH's own WHERE, and what follows. The rows
+/// the first gives are the rows the WITH passes on, and nothing else is in scope
+/// after a WITH, so the rest run on them answers what the whole would.
+///
+/// `None` where what follows is one RETURN that does not aggregate: the
+/// recognisers take that statement whole, and one that declined it on its data
+/// would only decline its first part again. And for a `*`, whose columns are the
+/// row's, which no row may be left to tell; for a clause of another kind, which
+/// may read as much as the first did; and where anything draws.
+///
+/// NOR WHERE THE WITH PASSES ON A NODE OR A RELATIONSHIP ITSELF, or a list of them.
+/// A RETURN reads each it returns whole, one record a group, for all of them; the
+/// general road binds it to what is read of it further on, which is often nothing,
+/// and reads whole only the few a LIMIT leaves. `WITH country, forum, count(person)
+/// AS n .. WITH DISTINCT forum LIMIT 100` over some million groups read two records
+/// for each. Their properties, and how many there are, no record is read for.
+fn first_aggregate_apart(q: &SingleQuery) -> Option<(SingleQuery, Option<&Expr>, SingleQuery)> {
+    let aggregates = |p: &Projection| p.items.iter().any(|it| expr_has_aggregate(&it.expr));
+    let cut = q.clauses.iter().position(|c| !matches!(c, Clause::Match { .. }))?;
+    let Clause::With { proj, where_ } = &q.clauses[cut] else {
+        return None;
+    };
+    let after = &q.clauses[cut + 1..];
+    let whole = matches!(after, [Clause::Return { proj }] if !aggregates(proj));
+    let projections = after
+        .iter()
+        .all(|c| matches!(c, Clause::With { proj, .. } | Clause::Return { proj } if !proj.star));
+    if cut == 0 || whole || !projections || proj.star || !aggregates(proj) || q.clauses.iter().any(Clause::draws) {
+        return None;
+    }
+    if reads_an_entity_whole(proj) {
+        return None;
+    }
+    let mut head = q.clauses[..cut].to_vec();
+    head.push(Clause::Return { proj: proj.clone() });
+    Some((SingleQuery { clauses: head }, where_.as_ref(), SingleQuery { clauses: after.to_vec() }))
+}
+
+/// Whether an item or an ORDER BY of `proj`, over what MATCHes alone bind, reads or
+/// passes on a node, a relationship or a path itself, or all its labels: more than
+/// its properties by name, its id or that it is there ([`collect_demand`]). A name an
+/// item gives, in the ORDER BY, is that item's value and was judged there.
+fn reads_an_entity_whole(proj: &Projection) -> bool {
+    let mut read = BTreeMap::new();
+    for it in &proj.items {
+        collect_demand(&it.expr, &mut Vec::new(), &mut read);
+    }
+    let mut given: Vec<String> = proj.items.iter().filter_map(|it| it.alias.clone()).collect();
+    for o in &proj.order {
+        collect_demand(&o.expr, &mut given, &mut read);
+    }
+    read.values().any(|d| matches!(d, VarDemand::Full))
 }
 
 /// [`may_claim`] over the clauses as given.
@@ -25477,6 +28513,9 @@ pub(crate) fn may_claim(graph: &Graph, q: &SingleQuery) -> Result<Option<&'stati
     allow(dead_code, reason = "EXPLAIN names the recogniser that may claim a statement (ledger L-2195)")
 )]
 fn may_claim_as_written(graph: &Graph, q: &SingleQuery) -> Result<Option<&'static str>, RunError> {
+    if index_page::index_order_shape(graph, q)?.is_some() {
+        return Ok(Some(CLAIMED_INDEX_ORDER_PAGE));
+    }
     if count_fast_shape(q).is_some() {
         return Ok(Some(CLAIMED_COUNT));
     }
@@ -25491,6 +28530,9 @@ fn may_claim_as_written(graph: &Graph, q: &SingleQuery) -> Result<Option<&'stati
         Some(CLAIMED_COLUMNAR_AGGREGATE)
     } else if crate::batch::recognises_projection(q) {
         Some(CLAIMED_COLUMNAR_PROJECTION)
+    } else if !crate::draws::lanes_draw_as_written(q) {
+        // As `try_recognisers` (ledger L-2760).
+        None
     } else if crate::pipeline::may_claim_pipeline(graph, q)? {
         Some(CLAIMED_PIPELINE)
     } else if crate::vectorized::recognises_hop_filter_count(q) {
@@ -25534,6 +28576,11 @@ fn try_recognisers(
         counted!(CLAIMED_COUNT);
         return Ok(Some(r));
     }
+    // Every lane below reads all the relationships of a hop's types.
+    if rel_seek::leads(graph, &q.clauses, params)? {
+        counted!("interp.recognisers passed over for a declared index over relationships");
+        return Ok(None);
+    }
     if let Some(r) = try_rel_histogram_fast(graph, q, params) {
         counted!(CLAIMED_REL_HISTOGRAM);
         return Ok(Some(r));
@@ -25551,6 +28598,14 @@ fn try_recognisers(
     // node was read as `n:<id>` (ledger L-2726). Asked once here, for all of
     // them and for what the pipeline makes of the statement and plans again.
     if graph.columnar_scans_enabled() && graph.element_id_declines_query(q) {
+        return Ok(None);
+    }
+    // Nor does any of them take a statement that calls `rand()` or
+    // `randomUUID()` but where it draws once a row whatever they do (ledger
+    // L-2760): a plain item of the last RETURN, a sort key, a SET, a CREATE.
+    // The single-node lanes above decline one expression at a time
+    // (`batch::rewrite`).
+    if !crate::draws::lanes_draw_as_written(q) {
         return Ok(None);
     }
     if let Some(r) = crate::pipeline::plan_and_run_columnar(graph, q, params)? {
@@ -25580,6 +28635,132 @@ fn try_recognisers(
     Ok(None)
 }
 
+/// A MERGE's pattern with each map entry that draws read from the row, and
+/// what the row is to bind for it: a name no statement can spell, and the
+/// expression as written (ledger L-2760). `MERGE (n:L {k: toInteger(rand() *
+/// 5)})` drew once to look for a node and again to create one, and so created
+/// a `k` that was there. `None`, and nothing to bind, where no entry draws.
+fn merge_draws_named(path: &PathPattern) -> (Option<PathPattern>, Vec<(String, Expr)>) {
+    if !path.draws() {
+        return (None, Vec::new());
+    }
+    let mut out = path.clone();
+    let mut drawn: Vec<(String, Expr)> = Vec::new();
+    let mut take = |props: &mut Option<Expr>| {
+        let Some(Expr::Map(entries)) = props else {
+            return;
+        };
+        for (_, e) in entries.iter_mut().filter(|(_, e)| e.draws()) {
+            let name = format!("\u{0}merged{}", drawn.len());
+            let written = std::mem::replace(e, Expr::Var(name.clone()));
+            drawn.push((name, written));
+        }
+    };
+    take(&mut out.start.props);
+    for (rel, node) in &mut out.hops {
+        take(&mut rel.props);
+        take(&mut node.props);
+    }
+    (Some(out), drawn)
+}
+
+/// THE PLACES A DRAW IS READ MORE THAN ONCE, OR ONCE FOR MANY (ledger
+/// L-2760), said another way before anything plans the statement:
+///
+/// - `MATCH (n:L {k: toInteger(rand() * 5)})` is `MATCH (n:L) WHERE n.k =
+///   toInteger(rand() * 5)`, a draw for each candidate. As a map its value
+///   was drawn once to seek by, and drawn again to test what the seek found.
+/// - `SKIP` and `LIMIT` are one number for the clause, drawn here. The top-k
+///   that bounds a stage and the page cut from it each drew their own.
+///
+/// A CREATE's maps draw once a row as they stand, and a MERGE's are
+/// [`merge_draws_named`]'s. A variable-length relationship's and a shortest
+/// path's stay as written, and so does a pattern-shaped subquery's.
+/// `None` where there is nothing to do, which is told without a copy.
+///
+/// `seed` is what the statement is run under. A subquery's body and a CALL's
+/// may be handed the outer row whole, hidden names and all, and a name bound
+/// there would be a node the pattern is held to: a name it binds is passed
+/// over. A hidden name is no column: every `*` leaves it out.
+fn draws_settled(
+    graph: &Graph,
+    q: &SingleQuery,
+    params: &BTreeMap<String, Value>,
+    seed: &[Row],
+) -> Option<SingleQuery> {
+    let pages = |p: &Projection| [&p.skip, &p.limit].into_iter().flatten().any(Expr::draws);
+    if !q.clauses.iter().any(|c| match c {
+        Clause::Match { pattern, .. } => pattern.paths.iter().any(PathPattern::draws),
+        Clause::With { proj, .. } | Clause::Return { proj } => pages(proj),
+        _ => false,
+    }) {
+        return None;
+    }
+    let mut out = q.clone();
+    let mut hidden = 0usize;
+    // The entries of `props` that draw, taken out of it as equalities of
+    // `var`, which is named where the statement left it without a name.
+    let mut take = |var: &mut Option<String>, props: &mut Option<Expr>, into: &mut Vec<Expr>| {
+        let Some(Expr::Map(entries)) = props else {
+            return;
+        };
+        if !entries.iter().any(|(_, e)| e.draws()) {
+            return;
+        }
+        let name = var
+            .get_or_insert_with(|| {
+                loop {
+                    hidden += 1;
+                    let name = format!("\u{0}drawn{hidden}");
+                    if !seed.first().is_some_and(|r| r.contains_key(&name)) {
+                        break name;
+                    }
+                }
+            })
+            .clone();
+        let (drawn, kept): (Vec<_>, Vec<_>) = std::mem::take(entries).into_iter().partition(|(_, e)| e.draws());
+        into.extend(drawn.into_iter().map(|(k, e)| {
+            Expr::Bin(BinOp::Eq, Box::new(Expr::Prop(Box::new(Expr::Var(name.clone())), k)), Box::new(e))
+        }));
+        *props = (!kept.is_empty()).then_some(Expr::Map(kept));
+    };
+    for c in &mut out.clauses {
+        match c {
+            Clause::Match { pattern, where_, .. } => {
+                let mut tests: Vec<Expr> = Vec::new();
+                for path in pattern.paths.iter_mut().filter(|p| p.shortest.is_none()) {
+                    take(&mut path.start.var, &mut path.start.props, &mut tests);
+                    for (rel, node) in &mut path.hops {
+                        if rel.length.is_none() {
+                            take(&mut rel.var, &mut rel.props, &mut tests);
+                        }
+                        take(&mut node.var, &mut node.props, &mut tests);
+                    }
+                }
+                if !tests.is_empty() {
+                    // Behind the WHERE's own.
+                    let mut all: Vec<Expr> = Vec::new();
+                    if let Some(w) = where_.take() {
+                        conjuncts_of(&w, &mut all);
+                    }
+                    all.append(&mut tests);
+                    *where_ = Expr::join(all, Expr::And);
+                }
+            }
+            Clause::With { proj, .. } | Clause::Return { proj } if pages(proj) => {
+                for (e, what) in [(&mut proj.skip, "SKIP"), (&mut proj.limit, "LIMIT")] {
+                    // One that is no count is left, and refused where it was.
+                    if let Ok(Some(n)) = eval_count(graph, e.as_ref(), params, what) {
+                        *e = Some(Expr::Int(n as i64));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
 /// Fuse runs of consecutive plain (non-OPTIONAL, non-shortest) MATCH
 /// clauses into one multi-path MATCH, for the recogniser cascade only —
 /// see the call site in `run_single` for why this is semantics-preserving
@@ -25591,8 +28772,11 @@ fn fuse_consecutive_matches(q: &SingleQuery) -> Option<SingleQuery> {
             Clause::Match {
                 optional: false,
                 pattern,
-                ..
+                where_,
             } if pattern.paths.iter().all(|p| p.shortest.is_none())
+                // `MATCH (a) WHERE rand() < 0.1 MATCH (b)` draws for an `a`,
+                // not for a pair of them (ledger L-2760).
+                && !where_.as_ref().is_some_and(Expr::draws)
         )
     }
     if !q
@@ -25604,7 +28788,7 @@ fn fuse_consecutive_matches(q: &SingleQuery) -> Option<SingleQuery> {
     }
     let mut out: Vec<Clause> = Vec::with_capacity(q.clauses.len());
     for c in &q.clauses {
-        if fusable(c) {
+        if fusable(c) && out.last().is_some_and(fusable) {
             if let Some(Clause::Match {
                 optional: false,
                 pattern: prev_p,
@@ -25629,6 +28813,12 @@ fn fuse_consecutive_matches(q: &SingleQuery) -> Option<SingleQuery> {
     Some(SingleQuery { clauses: out })
 }
 
+/// Whether a stage may run `q` whole.
+///
+/// THE ONE GATE OF THE STREAM. What stands behind it reads a clause as a MATCH, an
+/// UNWIND, a WITH, a RETURN or the CALL before the last, and passes any other by without
+/// a word. A clause let in here has each of those places to be taught first: `streamable`
+/// is asked with one of every kind by `match_paths`' own tests.
 fn streamable(q: &SingleQuery) -> bool {
     // A READ-ONLY `CALL {}` IMMEDIATELY BEFORE THE FINAL `RETURN` DOES NOT
     // COST THE WHOLE QUERY ITS STREAMING.
@@ -25648,16 +28838,12 @@ fn streamable(q: &SingleQuery) -> bool {
     // Allowing only the tail position needs none of that, because nothing
     // plans after it.
     let call_ok = |i: usize, c: &Clause| match c {
-        Clause::CallSubquery {
-            query,
-            in_transactions,
-            ..
-        } => {
+        Clause::CallSubquery { query, batches, .. } => {
             // a writing body, or `IN TRANSACTIONS` (its own commit
             // semantics), stays on the interpreter loop — and so does a body
             // that reads a namespace, whose CALL alone knows what it imports
             // (`federation::call`)
-            !*in_transactions
+            batches.is_none()
                 && !query.may_write()
                 && i + 2 == q.clauses.len()
                 && !crate::federation::begins_with_use(query)
@@ -25977,10 +29163,21 @@ fn lift_rel_predicates(q: &SingleQuery) -> Option<SingleQuery> {
             // (:T {n: e.n}) }` read `a` unbound on the edge and pruned edges
             // the WHERE keeps. A name a subquery introduces counts, as it may
             // be one the row binds.
+            // One that draws would be drawn on the walk and by the WHERE
+            // again (ledger L-2760).
+            // One that asks for an embedding would send the text of every
+            // relationship walked, ahead of the conjuncts before it.
+            if filter.asks_a_provider() {
+                continue;
+            }
+            if filter.draws() {
+                continue;
+            }
             let mut free = Vec::new();
             if expr_mentions(filter, &mut free).is_none()
                 || free.iter().any(|v| v.as_str() != var.as_str())
             {
+                // `has_subquery`: which of them is counted.
                 if filter.has_subquery() {
                     counted!("interp.an all() over a hop with a subquery read another name: not lifted");
                 }
@@ -26123,7 +29320,12 @@ fn push_with_filter_before_projection(q: &SingleQuery) -> Option<SingleQuery> {
         // One whose subquery cannot be read stays.
         let (movable, stays): (Vec<Expr>, Vec<Expr>) = conjs.into_iter().partition(|c| {
             let mut read = Vec::new();
-            expr_mentions(c, &mut read).is_some() && !read.iter().any(invents)
+            // Nor does one that draws move (ledger L-2760): `WITH c WHERE
+            // rand() < 0.5` names nothing the projection invents, and in the
+            // MATCH it was judged ahead of the scan, once.
+            // Nor one that asks for an embedding: moved ahead of a conjunct
+            // that stays, it would send the text of a row that one drops.
+            expr_mentions(c, &mut read).is_some() && !read.iter().any(invents) && !c.draws() && !c.asks_a_provider()
         });
         let conjoin = |cs: Vec<Expr>| Expr::join(cs, Expr::And);
         let Some(pred) = conjoin(movable) else {
@@ -26489,6 +29691,8 @@ fn heavy_projection(
     let mut rewritten = proj.clone();
     let mut pre = Vec::new();
     for (i, it) in rewritten.items.iter_mut().enumerate() {
+        // `has_subquery`: which items are a walk a row. Each is asked once a
+        // row, here as there.
         if !it.expr.has_subquery()
             || calls_nondeterministic(&it.expr)
             || (it.alias.is_none() && it.text.is_none())
@@ -26510,6 +29714,7 @@ fn heavy_projection(
 /// Whether a clause inside a stage evaluates a pattern comprehension or a
 /// subquery for every row that reaches it: a walk per row.
 fn clause_walks_per_row(c: &Clause) -> bool {
+    // `has_subquery`: what a row costs, and nothing is asked by it.
     match c {
         Clause::With { proj, where_ } => {
             proj.items.iter().any(|it| it.expr.has_subquery())
@@ -27214,6 +30419,9 @@ fn stream_stage(
     // `None` where they are not known (`WITH *`, the statement's first stage).
     names_in: Option<&[String]>,
 ) -> Result<QueryResult, RunError> {
+    // A stage is planned from every clause after it, before any row is asked
+    // for: a cancelled statement stops between two.
+    crate::cancel::check()?;
     // DROP CARRIED VALUES THIS STAGE NEVER READS, BEFORE ANYTHING MULTIPLIES
     // THE ROWS.
     //
@@ -27479,6 +30687,7 @@ fn stream_stage(
                     &mut |r| collector.push(r),
                 )?,
             }
+            hold_what_was_not_found(graph, clauses, split, &plan, &input_names, params);
             Ok(collector.finish_boxed()?.into_result())
         }
         Some(Clause::With { proj, where_ }) => {
@@ -27634,7 +30843,7 @@ fn stream_stage(
             // from membership, every label from the record.
             let mut labels_after: BTreeMap<String, VarDemand> = BTreeMap::new();
             if let (Some(names), Some(m)) = (after.as_deref(), props_after.as_mut()) {
-                let carried_on = demands_after(&rest[1..]);
+                let carried_on = demands_or_stop(&rest[1..])?;
                 if !carried_on.contains_key(DEMAND_EVERYTHING) {
                     for name in names {
                         if m.contains_key(name) {
@@ -27846,6 +31055,7 @@ fn stream_stage(
                     &mut |r| collector.push(r),
                 )?;
             }
+            hold_what_was_not_found(graph, clauses, split, &plan, &input_names, params);
             let mut rows = collector.finish_boxed()?.into_rows()?;
             if let Some(w) = where_ {
                 rows = filter_rows(graph, rows, w, params)?;
@@ -28025,6 +31235,7 @@ fn coarse_for_a_join(v: &Value) -> Value {
         | Value::Float(_)
         | Value::Date(_)
         | Value::LocalTime(_)
+        | Value::Point(_)
         | Value::LocalDateTime { .. } => v.clone(),
         Value::Int(i) => Value::Float(*i as f64),
         Value::DateTime {
@@ -28121,6 +31332,7 @@ fn indexable_equalities(where_: Option<&Expr>, var: &str) -> Vec<(String, Expr)>
             if let Expr::Prop(base, key) = side.as_ref() {
                 if matches!(base.as_ref(), Expr::Var(v) if v == var)
                     && !conjunct_reads_var(other, var)
+                    && !other.calls_nondeterministic()
                 {
                     out.push((key.clone(), (**other).clone()));
                     break;
@@ -28145,8 +31357,13 @@ fn conjunct_reads_var(e: &Expr, var: &str) -> bool {
 /// comprehension too (ledger L-2433): a start map `{n: COUNT { (p)-->() }}`
 /// reads the row's `p`, and taken as reading nothing it was judged once and
 /// its candidates replayed for every row. A conjunct the walk cannot see
-/// through reads more than `var`.
+/// through reads more than `var`. So does one that calls `rand()` (ledger
+/// L-2760): it names nothing, and was taken as reading `var` alone, so that
+/// the seed's filter drew for a member and the WHERE drew for it again.
 fn conjunct_only_on(c: &Expr, var: &str) -> bool {
+    if c.draws() {
+        return false;
+    }
     let mut out = Vec::new();
     expr_mentions(c, &mut out).is_some() && out.iter().all(|v| v == var)
 }
@@ -28183,6 +31400,9 @@ fn independent_single_node<'a>(pattern: &'a Pattern, row: &Row) -> Option<MemoSc
     // A map that reads the scan variable itself (`{x: w.y}`) stays out.
     let mut correlated: Option<&[(String, Expr)]> = None;
     if let Some(props) = &path.start.props {
+        if props.draws() {
+            return None; // each candidate's own draw
+        }
         if !conjunct_only_on(props, var) {
             let Expr::Map(entries) = props else {
                 return None; // a parameter map or an expression: not indexable
@@ -28277,6 +31497,11 @@ fn constant_count_stage(
     if own.iter().any(|v| input_names.iter().any(|n| n == v)) {
         return Ok(None);
     }
+    // Nor is the count the same for every row where the match draws (ledger
+    // L-2760).
+    if path.draws() || match_where.as_ref().is_some_and(Expr::draws) {
+        return Ok(None);
+    }
     let mut reads: Vec<String> = Vec::new();
     if let Some(w) = match_where {
         free_vars_of(w, &mut reads);
@@ -28368,6 +31593,10 @@ fn constant_count_stage(
             let members = graph.members_all(&path.start.labels)?.to_arc_vec();
             graph.note_node_reads(&members);
         }
+        // The recognisers left the statement to an index over relationships: so does this one.
+        if rel_seek::leads(graph, &q.clauses, params)? {
+            return Ok(None);
+        }
         match crate::batch::try_columnar_aggregate(graph, &q, params)? {
             Some(res) => match res.rows.first().and_then(|r| r.first()) {
                 Some(Value::Int(c)) => {
@@ -28382,6 +31611,13 @@ fn constant_count_stage(
             None => return Ok(None),
         }
     };
+    // Counted, not streamed: none is what a stage that streams would have found
+    // ([`hold_what_was_not_found`]).
+    if let (0, false, true, Some(w)) = (n, input.is_empty(), graph.records_hop_reads(), match_where) {
+        wheres_asked(graph, pattern, w, &[], &|v| input_names.iter().any(|name| name == v), params)
+            .iter()
+            .for_each(|a| a.hold(graph, None));
+    }
     // Rows reaching the WITH per input row: |L| matches, or the one null
     // row an OPTIONAL match keeps when |L| is 0.
     let per_input_rows: i64 = if n == 0 && *optional { 1 } else { n };
@@ -28421,6 +31657,16 @@ fn constant_count_stage(
     }
     counted!("interp.bare count stages");
     Ok(Some(rows))
+}
+
+/// What a `*` carries of `row`: every name but those the engine gave, which
+/// no statement can spell (ledger L-2760), as `project()` leaves them out.
+fn row_for_a_star(row: &Row) -> Row {
+    let mut next = row.clone();
+    for name in row.keys().filter(|k| k.starts_with('\u{0}')) {
+        next.remove(name);
+    }
+    next
 }
 
 /// Push one row through a chain of reading clauses into the sink.
@@ -28487,335 +31733,27 @@ fn drive(
                     return Ok(());
                 }
             }
-            // ── The independent-scan memo ────────────────────────────
-            // One path that reads nothing from the incoming row scans the
-            // same candidates for every row of this stage: scan once,
-            // replay per row. Correlated prefilters and the full WHERE
-            // still run per row, so answers are byte-identical — only the
-            // per-row record decodes disappear.
-            if let (Some((var, corr_map)), Some(slot)) = (
-                independent_single_node(pattern, &row),
-                caches.get(clause_ix),
-            ) {
-                let seed0 = clause_seeds.first().unwrap_or(&Seed::AllNodes);
-                // A correlated map is applied per row, never at build: the
-                // build scans the map-STRIPPED path from the label (an
-                // index-equality seed on the map's key has no row to probe
-                // with, so its label fallback drives the build instead).
-                let stripped: Option<PathPattern> = corr_map.map(|_| {
-                    let mut p = pattern.paths[0].clone();
-                    p.start.props = None;
-                    p
-                });
-                let fallback: Seed;
-                let build_seed: &Seed = match (corr_map.is_some(), seed0) {
-                    (
-                        true,
-                        Seed::IndexEq {
-                            label_fallback: Some(ix),
-                            ..
-                        },
-                    ) => {
-                        fallback = Seed::Label(*ix);
-                        &fallback
-                    }
-                    (
-                        true,
-                        Seed::IndexEq {
-                            label_fallback: None,
-                            ..
-                        },
-                    ) => {
-                        fallback = Seed::AllNodes;
-                        &fallback
-                    }
-                    (_, s) => s,
-                };
-                let build_path: &PathPattern = stripped.as_ref().unwrap_or(&pattern.paths[0]);
-                // The map's equalities, as the WHERE form would have written
-                // them: re-checked per candidate through the evaluator, so
-                // Null, NaN and cross-type cases keep Cypher's `=`.
-                let map_tests: Vec<Expr> = corr_map
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .map(|(k, e)| {
-                                Expr::Bin(
-                                    engram_cypher::BinOp::Eq,
-                                    Box::new(Expr::Prop(
-                                        Box::new(Expr::Var(var.to_string())),
-                                        k.clone(),
-                                    )),
-                                    Box::new(e.clone()),
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let state = {
-                    let mut b = slot.borrow_mut();
-                    match &*b {
-                        MemoSlot::Untouched => {
-                            *b = MemoSlot::SeenOnce;
-                            None // first row: stream, build nothing
-                        }
-                        MemoSlot::SeenOnce => Some(None),
-                        MemoSlot::Built(rc) => Some(Some(std::sync::Arc::clone(rc))),
-                    }
-                };
-                // A correlated map whose key has a DECLARED index for a label
-                // the pattern requires is a per-row SEEK, not a memo: the memo
-                // would scan the whole label ONCE to answer every row from an
-                // equality index, and on a wide label that once is the whole
-                // statement — `UNWIND o.watchlist AS ticker OPTIONAL MATCH
-                // (c:Company {chestnutEbb: ticker})` built its memo over
-                // every Company for 31 tickers: 34.7 s against Neo4j's 2.6 ms.
-                // The declaration is the operator saying which key to seek;
-                // an undeclared key keeps the memo (one scan beats a scan per
-                // row, and no build the operator never asked for).
-                let declared_correlated = match corr_map {
-                    Some(entries) => {
-                        let labels = &pattern.paths[0].start.labels;
-                        let mut any = false;
-                        for (k, _) in entries {
-                            if graph.declared_scope_for(labels, k)?.is_some() {
-                                any = true;
-                                break;
-                            }
-                        }
-                        if any {
-                            counted!(
-                                "interp.clause scan memo declined for a declared correlated key"
-                            );
-                        } else if served_by_markers(graph, labels, entries.iter().map(|(k, _)| k.as_str()))? {
-                            // A uniqueness or key constraint's markers serve
-                            // the map's keys as a declared index does (ledger
-                            // L-2661): every row is sought by them, as the
-                            // first is, and the label is not read whole.
-                            counted!("interp.clause scan memo declined for a correlated key a constraint's markers serve");
-                            any = true;
-                        }
-                        any
-                    }
-                    None => false,
-                };
-                if let (Some(existing), false) = (
-                    state,
-                    declared_correlated
-                        || matches!(
-                            build_seed,
-                            Seed::Bound
-                                | Seed::Rels
-                                | Seed::ById(_)
-                                | Seed::ByIdsIn(_)
-                                | Seed::PropEq { .. }
-                                | Seed::ExistsProbe { .. }
-                        ),
-                ) {
-                    let cached = {
-                        match existing {
-                            Some(c) => {
-                                sometimes!("interp.clause scan memo reused", true);
-                                c
-                            }
-                            None => {
-                                // Build-time prefilters, taken from the FULL
-                                // WHERE rather than the pushdown plan: the
-                                // planner deliberately leaves a conjunct
-                                // placeable only at the LAST path unpushed
-                                // ("the full WHERE already runs there"), and
-                                // for a single-path clause that is every
-                                // conjunct. The memo changes the economics —
-                                // a var-only conjunct applied ONCE per
-                                // candidate at build shrinks every later
-                                // row's loop. Sound for the same reason all
-                                // prefilters are: it drops only a definite
-                                // non-True, which the full WHERE (still run
-                                // per row, unchanged) could never keep.
-                                let mut build_filters: Vec<Expr> = Vec::new();
-                                if let Some(w) = where_ {
-                                    let mut conj = Vec::new();
-                                    conjuncts_of(w, &mut conj);
-                                    for c in conj {
-                                        if !contains_opaque(&c) && conjunct_only_on(&c, var) {
-                                            build_filters.push(c);
-                                        }
-                                    }
-                                }
-                                let mut cands: Vec<Value> = Vec::new();
-                                let mut held = crate::stmt_memory::Charge::new();
-                                let build_row = Row::new();
-                                if corr_map.is_some() {
-                                    sometimes!(
-                                        "interp.clause scan memo built without its correlated map",
-                                        true
-                                    );
-                                }
-                                match_path_stream_demanding(
-                                    graph,
-                                    build_path,
-                                    build_seed,
-                                    plan,
-                                    &build_row,
-                                    params,
-                                    where_.as_ref(),
-                                    &pattern.paths[0].start.props,
-                                    &mut |mut r| {
-                                        if !prefilter_row(graph, &build_filters, &r, params)? {
-                                            return Ok(());
-                                        }
-                                        held_check(graph, &mut held, cands.len() + 1, || {
-                                            cands.last().map_or(0, crate::stmt_memory::value_bytes)
-                                        })?;
-                                        cands
-                                            .push(r.remove(var).expect("path binds its start var"));
-                                        Ok(())
-                                    },
-                                )?;
-                                counted!("interp.clause scan memos built");
-                                let eq = {
-                                    let mut keys = indexable_equalities(where_.as_ref(), var);
-                                    if let Some(entries) = corr_map {
-                                        for (k, e) in entries {
-                                            keys.push((k.clone(), e.clone()));
-                                        }
-                                    }
-                                    if keys.is_empty() {
-                                        None
-                                    } else {
-                                        let mut buckets: BTreeMap<Vec<u8>, Vec<u32>> =
-                                            BTreeMap::new();
-                                        let mut nonce = 0u64;
-                                        for (i, cand) in cands.iter().enumerate() {
-                                            let props = match cand {
-                                                Value::Node { props, .. }
-                                                | Value::Rel { props, .. } => Some(props),
-                                                _ => None,
-                                            };
-                                            let tuple: Vec<Value> = keys
-                                                .iter()
-                                                .map(|(k, _)| {
-                                                    props
-                                                        .and_then(|p| p.get(k))
-                                                        .map_or(Value::Null, coarse_for_a_join)
-                                                })
-                                                .collect();
-                                            buckets
-                                                .entry(agg_key_of(&tuple, &mut nonce))
-                                                .or_default()
-                                                .push(i as u32);
-                                        }
-                                        counted!("interp.clause scan memo indexed");
-                                        Some(EqIndex { keys, buckets })
-                                    }
-                                };
-                                let rc = std::sync::Arc::new(CachedScan { cands, eq });
-                                *slot.borrow_mut() = MemoSlot::Built(std::sync::Arc::clone(&rc));
-                                rc
-                            }
-                        }
-                    };
-                    let keep = if *optional { Some(row.clone()) } else { None };
-                    let mut any = false;
-                    // One working row per OUTER row: candidates overwrite
-                    // the scan variable in place, and only rows the
-                    // correlated prefilters and the WHERE both keep pay a
-                    // real clone. Cloning first was 69M copies of the fat
-                    // outer bindings on the production statement, nearly
-                    // all of them for rows the very next line dropped.
-                    let mut work = row.clone();
-                    // The equality index picks which candidates this row
-                    // must even look at; a two-pointer merge of the two
-                    // scan-ordered index lists keeps emission order
-                    // byte-identical to the plain walk.
-                    let survivors = match &cached.eq {
-                        Some(ix) => ix.survivors(graph, &row, params)?,
-                        None => EqSurvivors::All,
-                    };
-                    // Index lists were built in scan order, so iterating one directly
-                    // preserves the plain walk's emission order exactly.
-                    let all: Vec<u32>;
-                    let indices: &[u32] = match survivors {
-                        EqSurvivors::All => {
-                            all = (0..cached.cands.len() as u32).collect();
-                            &all
-                        }
-                        EqSurvivors::Bucket(b) => {
-                            sometimes!("interp.clause scan answered from the equality index", true);
-                            b
-                        }
-                    };
-                    for &ci in indices {
-                        let cand = &cached.cands[ci as usize];
-                        work.insert(var.to_string(), cand.clone());
-                        let mut pruned = false;
-                        if let Some(pf) = pushed {
-                            if let Some(after) = pf.after_path.first() {
-                                // Those on the scan variable alone were the
-                                // memo's build's to judge.
-                                let correlated = after.iter().filter(|c| !conjunct_only_on(c, var));
-                                if !prefilter_row(graph, correlated, &work, params)? {
-                                    pruned = true;
-                                }
-                            }
-                        }
-                        if pruned {
-                            continue;
-                        }
-                        // The correlated map, per candidate: the bucket found
-                        // it by its coarse key; `=` decides it.
-                        let mut map_ok = true;
-                        for t in &map_tests {
-                            let v = eval_expr(graph, t, &work, params)?;
-                            if !matches!(v.truth(), Some(Truth::True)) {
-                                map_ok = false;
-                                break;
-                            }
-                        }
-                        if !map_ok {
-                            continue;
-                        }
-                        if !map_tests.is_empty() {
-                            sometimes!("interp.clause scan memo joined by its map", true);
-                        }
-                        // The WHERE, with its exact legacy semantics.
-                        if let Some(w) = where_ {
-                            let v = eval_expr_semi(graph, w, &work, params, semi)?;
-                            match v.truth() {
-                                Some(Truth::True) => {}
-                                Some(_) => continue,
-                                None => {
-                                    return Err(RunError::Semantic(format!(
-                                        "WHERE takes a boolean, got {}",
-                                        v.type_name()
-                                    )));
-                                }
-                            }
-                        }
-                        any = true;
-                        drive(
-                            graph,
-                            rest,
-                            rest_seeds,
-                            plan,
-                            caches,
-                            work.clone(),
-                            params,
-                            sink,
-                        )?;
-                    }
-                    if !any && *optional {
-                        sometimes!("interp.optional match produced a null row", true);
-                        let mut r = keep.expect("cloned for optional");
-                        for path in &pattern.paths {
-                            for v in path_vars(path) {
-                                r.entry(v).or_insert(Value::Null);
-                            }
-                        }
-                        drive(graph, rest, rest_seeds, plan, caches, r, params, sink)?;
-                    }
-                    return Ok(());
-                }
+            if let Some(looks) = &plan.looks {
+                Looks::note(&looks.ran, clause_ix);
+            }
+            if driven_from_the_memo(
+                graph,
+                pattern,
+                *optional,
+                where_,
+                semi,
+                pushed,
+                clause_ix,
+                clause_seeds,
+                rest,
+                rest_seeds,
+                plan,
+                caches,
+                &row,
+                params,
+                &mut *sink,
+            )? {
+                return Ok(());
             }
             let keep = if *optional { Some(row.clone()) } else { None };
             let mut any = false;
@@ -28831,6 +31769,9 @@ fn drive(
                 params,
                 &mut |r| {
                     any = true;
+                    if let Some(looks) = &plan.looks {
+                        Looks::note(&looks.found, clause_ix);
+                    }
                     drive(graph, rest, rest_seeds, plan, caches, r, params, sink)
                 },
             )?;
@@ -28846,7 +31787,7 @@ fn drive(
             }
             Ok(())
         }
-        Clause::CallSubquery { query, imports, .. } => {
+        Clause::CallSubquery { query, imports, optional, .. } => {
             // Same join the interpreter loop performs, one row at a time so
             // the caller streams: the subquery runs seeded by this row, and
             // each of its rows is that row plus the subquery's columns. A
@@ -28856,7 +31797,13 @@ fn drive(
                 .call_out
                 .get(&clause_ix)
                 .map(|d| CallOutputDemand::set(query, d.clone()));
-            let sub = run_query_seeded(graph, query, imports, params, &row)?;
+            // Its body writes nothing: nothing is looked for in what it holds.
+            let sub = run_query_seeded(graph, query, imports, params, &row, &PlainNames::default())?;
+            if *optional && sub.rows.is_empty() {
+                let mut row = row;
+                row_with_nulls_for(&mut row, &sub.columns, query);
+                return drive(graph, rest, rest_seeds, plan, caches, row, params, sink);
+            }
             if sub.columns.is_empty() {
                 return drive(graph, rest, rest_seeds, plan, caches, row, params, sink);
             }
@@ -28909,14 +31856,17 @@ fn drive(
         Clause::With { proj, where_ } => {
             // A PURE With (the breaker split guarantees it): project the row
             // in place — star carries existing bindings, items rebind.
-            let mut next = if proj.star { row.clone() } else { Row::new() };
+            let mut next = if proj.star { row_for_a_star(&row) } else { Row::new() };
+            // What its items made is held until the clauses after it are done
+            // with the row: rows that stream are sized nowhere else.
+            let mut made = crate::stmt_memory::Made::default();
             for (i, item) in proj.items.iter().enumerate() {
                 let name = item
                     .alias
                     .clone()
                     .or_else(|| item.text.clone())
                     .unwrap_or_else(|| column_name(&item.expr, i));
-                let v = eval_expr(graph, &item.expr, &row, params)?;
+                let v = made.keep(|| eval_expr(graph, &item.expr, &row, params))?;
                 next.insert(name, v);
             }
             if let Some(w) = where_ {
@@ -28937,6 +31887,364 @@ fn drive(
         _ => unreachable!("streamable() admits only reading clauses here"),
     }
 }
+
+/// The MATCH at `clause_ix`, answered for `row` from the scan the stage keeps of it:
+/// whether it was, all of its rows driven on.
+///
+/// One path that reads nothing from the incoming row scans the
+/// same candidates for every row of this stage: scan once,
+/// replay per row. Correlated prefilters and the full WHERE
+/// still run per row, so answers are byte-identical — only the
+/// per-row record decodes disappear.
+#[allow(clippy::too_many_arguments)]
+fn driven_from_the_memo(
+    graph: &Graph,
+    pattern: &Pattern,
+    optional: bool,
+    where_: &Option<Expr>,
+    semi: Option<&SemiTable>,
+    pushed: Option<&PushedFilters>,
+    clause_ix: usize,
+    clause_seeds: &[Seed],
+    rest: &[Clause],
+    rest_seeds: &[Vec<Seed>],
+    plan: &StagePlan,
+    caches: &ClauseScanCache,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    sink: RowSink,
+) -> Result<bool, RunError> {
+    if let (Some((var, corr_map)), Some(slot)) = (
+        independent_single_node(pattern, row),
+        caches.get(clause_ix),
+    ) {
+        let seed0 = clause_seeds.first().unwrap_or(&Seed::AllNodes);
+        // A correlated map is applied per row, never at build: the
+        // build scans the map-STRIPPED path from the label (an
+        // index-equality seed on the map's key has no row to probe
+        // with, so its label fallback drives the build instead).
+        let stripped: Option<PathPattern> = corr_map.map(|_| {
+            let mut p = pattern.paths[0].clone();
+            p.start.props = None;
+            p
+        });
+        let fallback: Seed;
+        let build_seed: &Seed = match (corr_map.is_some(), seed0) {
+            (
+                true,
+                Seed::IndexEq {
+                    label_fallback: Some(ix),
+                    ..
+                },
+            ) => {
+                fallback = Seed::Label(*ix);
+                &fallback
+            }
+            (
+                true,
+                Seed::IndexEq {
+                    label_fallback: None,
+                    ..
+                },
+            ) => {
+                fallback = Seed::AllNodes;
+                &fallback
+            }
+            (_, s) => s,
+        };
+        let build_path: &PathPattern = stripped.as_ref().unwrap_or(&pattern.paths[0]);
+        // The map's equalities, as the WHERE form would have written
+        // them: re-checked per candidate through the evaluator, so
+        // Null, NaN and cross-type cases keep Cypher's `=`.
+        let map_tests: Vec<Expr> = corr_map
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(k, e)| {
+                        Expr::Bin(
+                            engram_cypher::BinOp::Eq,
+                            Box::new(Expr::Prop(
+                                Box::new(Expr::Var(var.to_string())),
+                                k.clone(),
+                            )),
+                            Box::new(e.clone()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let state = {
+            let mut b = slot.borrow_mut();
+            match &*b {
+                MemoSlot::Untouched => {
+                    *b = MemoSlot::SeenOnce;
+                    None // first row: stream, build nothing
+                }
+                MemoSlot::SeenOnce => Some(None),
+                MemoSlot::Built(rc) => Some(Some(std::sync::Arc::clone(rc))),
+            }
+        };
+        // A correlated map whose key has a DECLARED index for a label
+        // the pattern requires is a per-row SEEK, not a memo: the memo
+        // would scan the whole label ONCE to answer every row from an
+        // equality index, and on a wide label that once is the whole
+        // statement — `UNWIND o.watchlist AS ticker OPTIONAL MATCH
+        // (c:Company {chestnutEbb: ticker})` built its memo over
+        // every Company for 31 tickers: 34.7 s against Neo4j's 2.6 ms.
+        // The declaration is the operator saying which key to seek;
+        // an undeclared key keeps the memo (one scan beats a scan per
+        // row, and no build the operator never asked for).
+        let declared_correlated = match corr_map {
+            Some(entries) => {
+                let labels = &pattern.paths[0].start.labels;
+                let mut any = false;
+                for (k, _) in entries {
+                    if graph.declared_scope_for(labels, k)?.is_some() {
+                        any = true;
+                        break;
+                    }
+                }
+                if any {
+                    counted!(
+                        "interp.clause scan memo declined for a declared correlated key"
+                    );
+                } else if served_by_markers(graph, labels, entries.iter().map(|(k, _)| k.as_str()))? {
+                    // A uniqueness or key constraint's markers serve
+                    // the map's keys as a declared index does (ledger
+                    // L-2661): every row is sought by them, as the
+                    // first is, and the label is not read whole.
+                    counted!("interp.clause scan memo declined for a correlated key a constraint's markers serve");
+                    any = true;
+                }
+                any
+            }
+            None => false,
+        };
+        if let (Some(existing), false) = (
+            state,
+            declared_correlated
+                || matches!(
+                    build_seed,
+                    Seed::Bound
+                        | Seed::Rels
+                        | Seed::ById(_)
+                        | Seed::ByIdsIn(_)
+                        | Seed::PropEq { .. }
+                        | Seed::ExistsProbe { .. }
+                ),
+        ) {
+            let cached = {
+                match existing {
+                    Some(c) => {
+                        sometimes!("interp.clause scan memo reused", true);
+                        c
+                    }
+                    None => {
+                        // Build-time prefilters, taken from the FULL
+                        // WHERE rather than the pushdown plan: the
+                        // planner deliberately leaves a conjunct
+                        // placeable only at the LAST path unpushed
+                        // ("the full WHERE already runs there"), and
+                        // for a single-path clause that is every
+                        // conjunct. The memo changes the economics —
+                        // a var-only conjunct applied ONCE per
+                        // candidate at build shrinks every later
+                        // row's loop. Sound for the same reason all
+                        // prefilters are: it drops only a definite
+                        // non-True, which the full WHERE (still run
+                        // per row, unchanged) could never keep.
+                        let mut build_filters: Vec<Expr> = Vec::new();
+                        if let Some(w) = where_ {
+                            let mut conj = Vec::new();
+                            conjuncts_of(w, &mut conj);
+                            for c in conj {
+                                if !contains_opaque(&c) && conjunct_only_on(&c, var) {
+                                    build_filters.push(c);
+                                }
+                            }
+                        }
+                        let mut cands: Vec<Value> = Vec::new();
+                        let mut held = crate::stmt_memory::Charge::new();
+                        let build_row = Row::new();
+                        if corr_map.is_some() {
+                            sometimes!(
+                                "interp.clause scan memo built without its correlated map",
+                                true
+                            );
+                        }
+                        match_path_stream_demanding(
+                            graph,
+                            build_path,
+                            build_seed,
+                            plan,
+                            &build_row,
+                            params,
+                            where_.as_ref(),
+                            &pattern.paths[0].start.props,
+                            &mut |mut r| {
+                                if !prefilter_row(graph, &build_filters, &r, params)? {
+                                    return Ok(());
+                                }
+                                held_check(graph, &mut held, cands.len() + 1, || {
+                                    cands.last().map_or(0, crate::stmt_memory::value_bytes)
+                                })?;
+                                cands
+                                    .push(r.remove(var).expect("path binds its start var"));
+                                Ok(())
+                            },
+                        )?;
+                        counted!("interp.clause scan memos built");
+                        let eq = {
+                            let mut keys = indexable_equalities(where_.as_ref(), var);
+                            if let Some(entries) = corr_map {
+                                for (k, e) in entries {
+                                    keys.push((k.clone(), e.clone()));
+                                }
+                            }
+                            if keys.is_empty() {
+                                None
+                            } else {
+                                let mut buckets: BTreeMap<Vec<u8>, Vec<u32>> =
+                                    BTreeMap::new();
+                                let mut nonce = 0u64;
+                                for (i, cand) in cands.iter().enumerate() {
+                                    let props = match cand {
+                                        Value::Node { props, .. }
+                                        | Value::Rel { props, .. } => Some(props),
+                                        _ => None,
+                                    };
+                                    let tuple: Vec<Value> = keys
+                                        .iter()
+                                        .map(|(k, _)| {
+                                            props
+                                                .and_then(|p| p.get(k))
+                                                .map_or(Value::Null, coarse_for_a_join)
+                                        })
+                                        .collect();
+                                    buckets
+                                        .entry(agg_key_of(&tuple, &mut nonce))
+                                        .or_default()
+                                        .push(i as u32);
+                                }
+                                counted!("interp.clause scan memo indexed");
+                                Some(EqIndex { keys, buckets })
+                            }
+                        };
+                        let rc = std::sync::Arc::new(CachedScan { cands, eq });
+                        *slot.borrow_mut() = MemoSlot::Built(std::sync::Arc::clone(&rc));
+                        rc
+                    }
+                }
+            };
+            let keep = if optional { Some(row.clone()) } else { None };
+            let mut any = false;
+            // One working row per OUTER row: candidates overwrite
+            // the scan variable in place, and only rows the
+            // correlated prefilters and the WHERE both keep pay a
+            // real clone. Cloning first was 69M copies of the fat
+            // outer bindings on the production statement, nearly
+            // all of them for rows the very next line dropped.
+            let mut work = row.clone();
+            // The equality index picks which candidates this row
+            // must even look at; a two-pointer merge of the two
+            // scan-ordered index lists keeps emission order
+            // byte-identical to the plain walk.
+            let survivors = match &cached.eq {
+                Some(ix) => ix.survivors(graph, row, params)?,
+                None => EqSurvivors::All,
+            };
+            // Index lists were built in scan order, so iterating one directly
+            // preserves the plain walk's emission order exactly.
+            let all: Vec<u32>;
+            let indices: &[u32] = match survivors {
+                EqSurvivors::All => {
+                    all = (0..cached.cands.len() as u32).collect();
+                    &all
+                }
+                EqSurvivors::Bucket(b) => {
+                    sometimes!("interp.clause scan answered from the equality index", true);
+                    b
+                }
+            };
+            for &ci in indices {
+                let cand = &cached.cands[ci as usize];
+                work.insert(var.to_string(), cand.clone());
+                let mut pruned = false;
+                if let Some(pf) = pushed {
+                    if let Some(after) = pf.after_path.first() {
+                        // Those on the scan variable alone were the
+                        // memo's build's to judge.
+                        let correlated = after.iter().filter(|c| !conjunct_only_on(c, var));
+                        if !prefilter_row(graph, correlated, &work, params)? {
+                            pruned = true;
+                        }
+                    }
+                }
+                if pruned {
+                    continue;
+                }
+                // The correlated map, per candidate: the bucket found
+                // it by its coarse key; `=` decides it.
+                let mut map_ok = true;
+                for t in &map_tests {
+                    let v = eval_expr(graph, t, &work, params)?;
+                    if !matches!(v.truth(), Some(Truth::True)) {
+                        map_ok = false;
+                        break;
+                    }
+                }
+                if !map_ok {
+                    continue;
+                }
+                if !map_tests.is_empty() {
+                    sometimes!("interp.clause scan memo joined by its map", true);
+                }
+                // The WHERE, with its exact legacy semantics.
+                if let Some(w) = where_ {
+                    let v = eval_expr_semi(graph, w, &work, params, semi)?;
+                    match v.truth() {
+                        Some(Truth::True) => {}
+                        Some(_) => continue,
+                        None => {
+                            return Err(RunError::Semantic(format!(
+                                "WHERE takes a boolean, got {}",
+                                v.type_name()
+                            )));
+                        }
+                    }
+                }
+                any = true;
+                if let Some(looks) = &plan.looks {
+                    Looks::note(&looks.found, clause_ix);
+                }
+                drive(
+                    graph,
+                    rest,
+                    rest_seeds,
+                    plan,
+                    caches,
+                    work.clone(),
+                    params,
+                    sink,
+                )?;
+            }
+            if !any && optional {
+                sometimes!("interp.optional match produced a null row", true);
+                let mut r = keep.expect("cloned for optional");
+                for path in &pattern.paths {
+                    for v in path_vars(path) {
+                        r.entry(v).or_insert(Value::Null);
+                    }
+                }
+                drive(graph, rest, rest_seeds, plan, caches, r, params, sink)?;
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+
 
 /// A single hop whose START is unbound and whose END is bound in the row
 /// runs REVERSED — driven from the bound node's adjacency, O(degree),
@@ -29267,7 +32575,7 @@ fn comprehension_start_ids(
             if key.as_ref().is_some_and(|prev| *prev != k) {
                 return None; // two branches pin DIFFERENT keys
             }
-            if e.has_subquery() {
+            if contains_opaque(e) || e.calls_nondeterministic() {
                 continue;
             }
             let mut fv = Vec::new();
@@ -29330,7 +32638,8 @@ fn comprehension_start_ids(
 /// A subtree is lifted only when it is built entirely from kinds whose value
 /// depends on nothing but the variables it names — literals, parameters,
 /// variables, property access, indexing, the operators, and calls other than
-/// `rand()` / `randomUUID()` — and none of those variables is one the pattern
+/// `rand()`, `randomUUID()` and `ai.text.embed`, which is asked for a match
+/// only where the filter comes to it — and none of those variables is one the pattern
 /// binds. Everything else (CASE, comprehensions, quantifiers, label tests,
 /// pattern predicates, subqueries) is left exactly as written, and so are its
 /// children: `free_vars_of` does not descend into subqueries, and a rule
@@ -29390,7 +32699,7 @@ fn hoistable_kind(e: &Expr) -> bool {
             name, star, args, ..
         } => {
             !*star
-                && !matches!(name.as_str(), "rand" | "randomuuid")
+                && !matches!(name.as_str(), "rand" | "randomuuid" | "ai.text.embed")
                 && !AGG_FNS.contains(&name.as_str())
                 && args.iter().all(hoistable_kind)
         }
@@ -29480,6 +32789,10 @@ const MIDDLE_JOIN_BUILD_ROWS: usize = 262_144;
 /// One end's far half, grouped by the id of the middle node each row reaches.
 type MiddleGroups = std::collections::BTreeMap<u64, Vec<Row>>;
 
+/// What a group of a far half holds beside its rows: its place in the map,
+/// in leaves from half full to full.
+const MIDDLE_GROUP_BYTES: u64 = 2 * std::mem::size_of::<(u64, Vec<Row>)>() as u64;
+
 /// (era, (the path's site, end id) -> slot): see `MIDDLE_JOIN`.
 type MiddleMemo = (u64, std::collections::BTreeMap<(crate::site::SiteKey, u64), MiddleSlot>);
 
@@ -29490,17 +32803,16 @@ enum MiddleSlot {
     /// repeats pays nothing, and one that repeats is built once its walks
     /// have paid for the far half.
     Seen(u32, u128),
-    Built(std::sync::Arc<MiddleGroups>),
-    /// Built once and over [`MIDDLE_JOIN_BUILD_ROWS`]: walk as before.
+    /// Built, and what it holds, shared with the row that reads it: on the
+    /// statement's meter until it is given up, and then on the server's total
+    /// until that row is done.
+    Built {
+        groups: std::sync::Arc<MiddleGroups>,
+        held: SharedHeld,
+    },
+    /// Built once and over [`MIDDLE_JOIN_BUILD_ROWS`], or more than its
+    /// statement's share has room for: walk as before.
     TooBig,
-}
-
-thread_local! {
-    /// (era, (site, end id) -> slot). Per thread, so a parallel stage's
-    /// workers build their own and share nothing; cleared as the run's era
-    /// changes ([`Run::era`]) and capped.
-    static MIDDLE_JOIN: std::cell::RefCell<MiddleMemo> =
-        const { std::cell::RefCell::new((0, std::collections::BTreeMap::new())) };
 }
 
 /// A BOTH-BOUND PATH WHOSE END REPEATS ACROSS ROWS, answered as a join at its
@@ -29591,7 +32903,9 @@ fn join_at_middle(
     // no value.
     let reads_the_row = |e: &Option<Expr>| {
         let mut read = Vec::new();
-        e.as_ref().is_some_and(|e| expr_mentions(e, &mut read).is_none() || !read.is_empty())
+        // Nor what asks for an embedding: the far half is every such path, also
+        // one no row comes to.
+        e.as_ref().is_some_and(|e| expr_mentions(e, &mut read).is_none() || !read.is_empty() || e.asks_a_provider())
     };
     if path.hops[1..].iter().any(|(r, n)| {
         r.var.as_ref().is_some_and(|v| seed.contains_key(v)) || reads_the_row(&r.props) || reads_the_row(&n.props)
@@ -29679,7 +32993,7 @@ fn join_at_middle(
     enum Act {
         Walk,
         Build,
-        Use(std::sync::Arc<MiddleGroups>),
+        Use(std::sync::Arc<MiddleGroups>, SharedHeld),
     }
     let act = MIDDLE_JOIN.with(|m| {
         let mut m = m.borrow_mut();
@@ -29703,15 +33017,15 @@ fn join_at_middle(
                 }
                 if build { Act::Build } else { Act::Walk }
             }
-            MiddleSlot::Built(memo) => Act::Use(std::sync::Arc::clone(memo)),
+            MiddleSlot::Built { groups, held } => Act::Use(std::sync::Arc::clone(groups), held.clone()),
             MiddleSlot::TooBig => Act::Walk,
         }
     });
     let mid_pat = &path.hops[0].1;
-    let mid_var: String = mid_pat.var.clone().unwrap_or_else(|| "__mid".to_string());
-    let memo = match act {
+    let mid_var: String = mid_pat.var.clone().unwrap_or_else(|| "\u{0}mid".to_string());
+    let (memo, _reads) = match act {
         Act::Walk => return Ok(false),
-        Act::Use(memo) => memo,
+        Act::Use(memo, held) => (memo, held),
         Act::Build => {
             let mut sub = PathPattern {
                 var: None,
@@ -29724,33 +33038,45 @@ fn join_at_middle(
             let mut build_seed = Row::new();
             build_seed.insert(end_var.clone(), end_val.clone());
             let mut groups: MiddleGroups = MiddleGroups::new();
+            let mut on_meter = MemoHeld::new();
             let mut held = 0usize;
-            let built = match_path_stream_demanding(
-                graph,
-                &far_path,
-                &Seed::Bound,
-                plan,
-                &build_seed,
-                params,
-                None,
-                &far_path.start.props,
-                &mut |mut r| {
-                    held += 1;
-                    if held > MIDDLE_JOIN_BUILD_ROWS {
-                        return Err(RunError::Saturated);
-                    }
-                    let Some(Value::Node { id, .. }) = r.get(&mid_var) else {
-                        return Ok(());
-                    };
-                    let id = *id;
-                    r.remove(end_var);
-                    groups.entry(id).or_default().push(r);
-                    Ok(())
-                },
-            );
-            match built {
+            // Where the statement's share refuses what the build itself reads,
+            // the build gives up and the path is walked.
+            let (built, given_up) = crate::stmt_memory::give_up_at_share(|| {
+                match_path_stream_demanding(
+                    graph,
+                    &far_path,
+                    &Seed::Bound,
+                    plan,
+                    &build_seed,
+                    params,
+                    None,
+                    &far_path.start.props,
+                    &mut |mut r| {
+                        held += 1;
+                        if held > MIDDLE_JOIN_BUILD_ROWS {
+                            return Err(RunError::Saturated);
+                        }
+                        let Some(Value::Node { id, .. }) = r.get(&mid_var) else {
+                            return Ok(());
+                        };
+                        let id = *id;
+                        r.remove(end_var);
+                        let bytes = || crate::stmt_memory::row_bytes(&r).saturating_add(MIDDLE_GROUP_BYTES);
+                        if on_meter.counting() && !on_meter.more(bytes()) {
+                            return Err(RunError::Saturated);
+                        }
+                        groups.entry(id).or_default().push(r);
+                        Ok(())
+                    },
+                )
+            });
+            match built.map_err(RunError::lifted) {
                 Ok(()) => {}
-                Err(RunError::Saturated) => {
+                Err(e)
+                    if matches!(e, RunError::Saturated)
+                        || (given_up.is_some() && matches!(e, RunError::StatementMemory { .. })) =>
+                {
                     counted!("interp.middle join declined: its far half is too large");
                     MIDDLE_JOIN.with(|m| {
                         m.borrow_mut().1.insert((site, end_id), MiddleSlot::TooBig);
@@ -29761,12 +33087,13 @@ fn join_at_middle(
             }
             counted!("interp.middle join built its far half once for a repeated end");
             let memo = std::sync::Arc::new(groups);
-            MIDDLE_JOIN.with(|m| {
-                m.borrow_mut()
-                    .1
-                    .insert((site, end_id), MiddleSlot::Built(std::sync::Arc::clone(&memo)));
-            });
-            memo
+            let on_meter = SharedHeld::new(on_meter);
+            let kept = MiddleSlot::Built {
+                groups: std::sync::Arc::clone(&memo),
+                held: on_meter.clone(),
+            };
+            MIDDLE_JOIN.with(|m| m.borrow_mut().1.insert((site, end_id), kept));
+            (memo, on_meter)
         }
     };
     counted!("interp.middle join answered a row from its far half");
@@ -30097,10 +33424,11 @@ fn reverse_to_selective_end(
     // `(c:C)-->(d:D {n: COUNT { (c)-->(:S) }})` turned valued the COUNT with
     // `c` unbound, over every node, and sought a value no row has. A name
     // the map's own subquery introduces is not in the row either and keeps
-    // the direction too, on purpose: that costs a turn, never an answer.
+    // the direction too, on purpose: that costs a turn, never an answer. So
+    // does a map that asks for an embedding, which is asked where it stands.
     if let Some(p) = &last.props {
         let mut read = Vec::new();
-        if expr_mentions(p, &mut read).is_none() || read.iter().any(|v| !row.contains_key(v)) {
+        if expr_mentions(p, &mut read).is_none() || read.iter().any(|v| !row.contains_key(v)) || p.asks_a_provider() {
             counted!("interp.a far end's map read a name the path binds: the path kept its direction");
             return None;
         }
@@ -30165,7 +33493,7 @@ fn walks_alike_from_either_end(graph: &Graph, path: &PathPattern, row: &Row) -> 
     }
     let mut read = Vec::new();
     for p in path.hops.iter().flat_map(|(rel, node)| [rel.props.as_ref(), node.props.as_ref()]).flatten() {
-        if expr_mentions(p, &mut read).is_none() {
+        if expr_mentions(p, &mut read).is_none() || p.asks_a_provider() {
             return false;
         }
     }
@@ -30432,6 +33760,12 @@ fn hop_driver(graph: &Graph, path: &PathPattern, binds: &dyn Fn(&str) -> bool, i
     if rel.types.is_empty() || bound(&last.var) {
         return HopDriver::AsPlanned;
     }
+    // A start left alone, and none of its labels known: the relationships drive
+    // it whatever they number. Not counted where the graph's counts are not
+    // there yet, which would read every key of the graph.
+    if implied.is_none() && a_hop_from_a_start_left_alone(path) && !few_far_ends::counts_are_held(graph) {
+        return HopDriver::AsPlanned;
+    }
     // The start's seek stands where the partition's index holds its key.
     let start_key = inline_index_key(&path.start);
     if start_key.as_deref().is_some_and(|k| graph.partition_index_held(k)) {
@@ -30534,7 +33868,19 @@ pub(crate) fn probe_undeclared(
     cap: Option<usize>,
     labels: &[String],
 ) -> Result<Option<Vec<u64>>, GraphError> {
-    match label_for_an_undeclared_seek(graph, key, labels) {
+    probe_undeclared_at(graph, key, v, cap, label_for_an_undeclared_seek(graph, key, labels))
+}
+
+/// [`probe_undeclared`] of the index already chosen: `scope`'s, or the
+/// partition's.
+fn probe_undeclared_at(
+    graph: &Graph,
+    key: &str,
+    v: &Value,
+    cap: Option<usize>,
+    scope: Option<&String>,
+) -> Result<Option<Vec<u64>>, GraphError> {
+    match scope {
         Some(l) => {
             counted!("interp.undeclared seek probed its smallest label's index");
             graph.index_probe_eq_scoped(key, v, cap, Some(l.as_str()))
@@ -30737,7 +34083,7 @@ fn end_set_from_membership(
         if !matches!(needle.as_ref(), Expr::Var(v) if v == var) {
             continue;
         }
-        if haystack.has_subquery() {
+        if contains_opaque(haystack) || haystack.calls_nondeterministic() {
             continue;
         }
         // evaluated against the seed, so every name it reads must already be
@@ -30799,7 +34145,12 @@ fn match_path_stream_demanding(
     // end to enumerate from.
     if let Some(id) = sought_rel_id(graph, path, clause_where, seed, params) {
         counted!("interp.relationship sought by its id");
-        return rel_driven_stream(graph, path, plan, seed, params, Some(id), sink);
+        return rel_driven_stream(graph, path, plan, seed, params, Some(&[id]), sink);
+    }
+    // THOSE A DECLARED INDEX NAMES for a value or a range of it (`rel_seek`) are
+    // offered alike.
+    if let Some(ids) = rel_seek::sought_rels(graph, path, clause_where, seed, params)? {
+        return rel_driven_stream(graph, path, plan, seed, params, Some(&ids), sink);
     }
     // Reverse a bound-end single hop FIRST — before the relationship-driven
     // seed, which for `(parent)-[:WHISTLES_TO]->(n)` with n bound would
@@ -30811,253 +34162,22 @@ fn match_path_stream_demanding(
         .var
         .as_ref()
         .is_some_and(|v| seed.contains_key(v));
-    // BOTH ENDS BOUND: the direction still decides the cost, and until this
-    // nothing chose it.
-    //
-    // `reverse_bound_end_path` below fires only when the start is UNBOUND — a
-    // bound start already drives from something concrete, so it looks settled.
-    // But SNB BI bi11 closes a triangle with `(c)-[k3:KNOWS]-(a)`, both bound,
-    // and walking `c`'s ~47 KNOWS edges per row to look for one `a` is the
-    // whole query: decomposed at SF3, the first two legs cost 8 s warm, adding
-    // the third took it to 182 s, and adding this closure took it past the
-    // 300 s ceiling — against Neo4j's 6 s for all of it.
-    //
-    // Same rule as the comprehension form: choose on MEASURED fan-out, and
-    // decline when either side cannot be probed. One reversal is terminal —
-    // the reversed path drives from the smaller side, so the check cannot fire
-    // again on it.
-    if start_pre_bound && graph.hop_reversal_enabled() {
-        // The statement's first-hop WHERE memo keeps its precedence: it is
-        // tuned for the legs it answers (SNB BI bi16's), and a middle join
-        // there would replace it. Where it has nothing to say, an end that
-        // repeats across rows is answered by its far half once, then lookups.
-        let side = memo_orientation(graph, path, clause_where, seed, params);
-        if matches!(side, MemoSide::Neither)
-            && join_at_middle(graph, path, plan, seed, params, clause_where, &mut *sink)?
-        {
-            return Ok(());
-        }
-        let turned = match side {
-            MemoSide::Here => None,
-            MemoSide::There(rev) => Some(rev),
-            MemoSide::Neither => reverse_both_bound_path(graph, path, seed),
-        };
-        if let Some(rev) = turned {
-            sometimes!("interp.hop reversed to its cheaper bound end", true);
-            return match_path_stream_demanding(
-                graph,
-                &rev,
-                &Seed::Bound,
-                plan,
-                seed,
-                params,
-                clause_where,
-                &rev.start.props,
-                sink,
-            );
-        }
+    if start_pre_bound
+        && graph.hop_reversal_enabled()
+        && walked_from_its_cheaper_end(graph, path, plan, seed, params, clause_where, &mut *sink)?
+    {
+        return Ok(());
     }
-    if !start_pre_bound && graph.hop_reversal_enabled() {
-        // A parallel aggregation worker whose stage turns its first path
-        // round never takes its share, and would drive the whole stage for
-        // nothing: stop it here, and its driver drives the stage serially.
-        // `parallel_aggregate_stage` asks these same questions first, so
-        // this only fires if the two ever disagree.
-        let pending_share = || SEED_SHARE.with(|r| r.borrow().is_some());
-        let split = split_at_bound_interior(path, seed);
-        if pending_share()
-            && (split.is_some()
-                || reverse_bound_end_path(path, seed).is_some()
-                || reverse_to_selective_end(graph, path, seed, params).is_some()
-                || reverse_to_the_end_named_by_id(graph, path, seed_plan, clause_where, seed, params).is_some())
-        {
-            counted!("interp.parallel aggregation worker stopped: its path was turned round");
-            return Err(RunError::Semantic(
-                "a parallel aggregation share was not taken".into(),
-            ));
-        }
-        // A BOUND NODE INSIDE THE PATH drives it, as a bound end does.
-        //
-        // `reverse_bound_end_path` turns a path round when its END is bound;
-        // one bound in the MIDDLE was seeded from the unbound start by a label
-        // scan, with the bound node only pinning a hop's far end. SNB BI bi17
-        // binds `message1` from the tag and then matches `(person1:Person)
-        // <-[:HAS_CREATOR]-(message1)-[:REPLY_OF*0..]->(post1)<-[:CONTAINER_OF]
-        // -(forum1)`: every Person scanned per message, 12.5M edge probes and
-        // 78 s at SF3 for 4,250 rows that each have one creator and one post.
-        // Walked from the bound node both ways — the prefix reversed, then the
-        // suffix as written — it is the rows' own degree.
-        if let Some((prefix, suffix)) = split {
-            counted!("interp.path driven both ways from its bound interior node");
-            return match_path_stream_demanding(
-                graph,
-                &prefix,
-                &Seed::Bound,
-                plan,
-                seed,
-                params,
-                clause_where,
-                &prefix.start.props,
-                &mut |r| {
-                    match_path_stream_demanding(
-                        graph,
-                        &suffix,
-                        &Seed::Bound,
-                        plan,
-                        &r,
-                        params,
-                        clause_where,
-                        &suffix.start.props,
-                        sink,
-                    )
-                },
-            );
-        }
-        if pending_share()
-            && (reverse_bound_end_path(path, seed).is_some()
-                || reverse_to_selective_end(graph, path, seed, params).is_some())
-        {
-            counted!("interp.parallel aggregation worker stopped: its path was turned round");
-            return Err(RunError::Semantic(
-                "a parallel aggregation share was not taken".into(),
-            ));
-        }
-        if let Some(rev) = reverse_bound_end_path(path, seed) {
-            sometimes!("interp.hop driven from its bound end", true);
-            // A COUNT as well as the coverage event. `sometimes!` records an
-            // event tag and not a count, so this planner decision was invisible
-            // to every counter-based check — a test asking "did this path run
-            // reversed?" read zero whether it did or not.
-            counted!("interp.hop driven from its bound end");
-            if reversal_needs_restore(path) {
-                // The reversed walk emits its trail and any variable-length
-                // relationship list in reverse order; turn each row round
-                // before it reaches the sink, so nothing downstream can tell
-                // which end the walk started from.
-                let mut restoring = |mut r: Row| {
-                    restore_reversed_bindings(&mut r, path);
-                    sink(r)
-                };
-                return match_path_stream_demanding(
-                    graph,
-                    &rev,
-                    &Seed::Bound,
-                    plan,
-                    seed,
-                    params,
-                    clause_where,
-                    &rev.start.props,
-                    &mut restoring,
-                );
-            }
-            return match_path_stream_demanding(
-                graph,
-                &rev,
-                &Seed::Bound,
-                plan,
-                seed,
-                params,
-                clause_where,
-                &rev.start.props,
-                sink,
-            );
-        }
-        // Then the same reversal for an INDEX-SERVABLE far end — the case where
-        // neither endpoint is bound but one of them names a row the range index
-        // can find. Runs after the bound-end check because a bound endpoint is
-        // strictly more selective than an indexed one, and its `Seed::Bound` is
-        // cheaper than any probe.
-        //
-        // The new seed is computed from the REVERSED start, not inherited: the
-        // incoming `seed_plan` describes the original start, and reusing it
-        // would seed the new plan from the wrong node's predicate.
-        if let Some(rev) = reverse_to_selective_end(graph, path, seed, params) {
-            let label_fallback = if rev.start.labels.is_empty() {
-                None
-            } else {
-                // Smallest label, matching the seed plan's own tie-break: the
-                // fallback only runs when the probe loses, and it should then
-                // scan the cheapest label the pattern allows.
-                let mut best = 0usize;
-                let mut best_n = u64::MAX;
-                for (i, l) in rev.start.labels.iter().enumerate() {
-                    let n = graph.count_label_nodes(l);
-                    if n < best_n {
-                        best_n = n;
-                        best = i;
-                    }
-                }
-                Some(best)
-            };
-            // The new start offers its map's key to the index; or it is the
-            // labelled end a start with no label is reached from (ledger
-            // L-2236), which offers none and is walked by its label.
-            let rev_seed = match (inline_index_key(&rev.start), label_fallback) {
-                (Some(key), label_fallback) => Seed::IndexEq {
-                    key,
-                    label_fallback,
-                },
-                (None, Some(smallest)) => {
-                    counted!("interp.a start with no label was reached from its labelled end");
-                    Seed::Label(smallest)
-                }
-                (None, None) => unreachable!("a path is turned to an end that offers a map or carries a label"),
-            };
-            return match_path_stream_demanding(
-                graph,
-                &rev,
-                &rev_seed,
-                plan,
-                seed,
-                params,
-                clause_where,
-                &rev.start.props,
-                sink,
-            );
-        }
-        // The end the WHERE names by id: a read for each id, and its hops.
-        if let Some((rev, rev_seed)) =
-            reverse_to_the_end_named_by_id(graph, path, seed_plan, clause_where, seed, params)
-        {
-            counted!("interp.path driven from the end its WHERE names by id");
-            let mut in_written_order = |mut r: Row| {
-                restore_reversed_bindings(&mut r, path);
-                sink(r)
-            };
-            return match_path_stream_demanding(
-                graph,
-                &rev,
-                &rev_seed,
-                plan,
-                seed,
-                params,
-                clause_where,
-                &rev.start.props,
-                &mut in_written_order,
-            );
-        }
-        // And under a plain LIMIT, a path with a name or a hop of variable
-        // length, whose order each row is given back before anything reads it.
-        if let Some((rev, rev_seed)) =
-            reverse_limited_path_to_its_sought_end(graph, path, seed_plan, plan, seed, params)
-        {
-            counted!("interp.path under a limit driven from its sought end");
-            let mut as_written = |mut r: Row| {
-                restore_reversed_bindings(&mut r, path);
-                sink(r)
-            };
-            return match_path_stream_demanding(
-                graph,
-                &rev,
-                &rev_seed,
-                plan,
-                seed,
-                params,
-                clause_where,
-                &rev.start.props,
-                &mut as_written,
-            );
-        }
+    if !start_pre_bound
+        && graph.hop_reversal_enabled()
+        && walked_from_another_node(graph, path, seed_plan, plan, seed, params, clause_where, &mut *sink)?
+    {
+        return Ok(());
+    }
+    // A start left alone, its far end a few nodes: begun at those, where they
+    // cost less than the walk below.
+    if few_far_ends::matched_from_them(graph, path, seed_plan, plan, clause_where, seed, params, &mut *sink)? {
+        return Ok(());
     }
     if matches!(seed_plan, Seed::Rels) {
         SeedWon::Rels.count();
@@ -31201,7 +34321,7 @@ fn match_path_stream_demanding(
                 _ => None,
             })
             .flatten();
-        let mut constant_end = false;
+        let mut ends_from = EndsFrom::Row;
         let resolved = if let Some(id) = seed_bound_end {
             counted!("interp.hop end pinned to the id the seed already carries");
             Some((
@@ -31210,7 +34330,7 @@ fn match_path_stream_demanding(
             ))
         } else if !want_trail && node_pat.var.as_ref().is_none_or(|v| !seed.contains_key(v)) {
             resolve_constant_end(graph, node_pat, params)?
-                .inspect(|_| constant_end = true)
+                .inspect(|_| ends_from = EndsFrom::Constant)
                 // A HOP END CONSTRAINED BY `x IN <list of nodes>` IS A
                 // RESOLVED END SET TOO.
                 //
@@ -31233,6 +34353,13 @@ fn match_path_stream_demanding(
                 // the `MATCH` — which is why that rewrite, measured as no win
                 // on its own, is a prerequisite rather than dead weight.
                 .or_else(|| end_set_from_membership(graph, node_pat, clause_where, seed, params))
+                .map_or_else(
+                    || {
+                        end_named_by_a_unique_key(graph, path, clause_where, seed, params)
+                            .map(|ids| ids.inspect(|_| ends_from = EndsFrom::UniqueKey))
+                    },
+                    |ids| Ok(Some(ids)),
+                )?
                 .map(|ids| {
                     (
                         ids,
@@ -31242,7 +34369,7 @@ fn match_path_stream_demanding(
         } else {
             None
         };
-        hop_lean.push((rel_lean, resolved, constant_end));
+        hop_lean.push((rel_lean, resolved, ends_from));
     }
     // A hop's known ends carried back to the hop before it (ledger L-2316).
     if !want_trail && path.var.is_none() && path.shortest.is_none() {
@@ -31251,7 +34378,7 @@ fn match_path_stream_demanding(
                 continue;
             }
             let carried = match hop_lean[i].1.as_ref().map(|(ids, _)| std::sync::Arc::clone(ids)) {
-                Some(ends) if hop_lean[i].2 => near_ends_of_the_hop_before(graph, path, i, &ends, seed)?,
+                Some(ends) if hop_lean[i].2 == EndsFrom::Constant => near_ends_of_the_hop_before(graph, path, i, &ends, seed)?,
                 Some(_) => None,
                 // Hop 0's end waits for the statement's memo of its WHERE
                 // survivors, below (ledger L-2319).
@@ -31270,11 +34397,16 @@ fn match_path_stream_demanding(
     } else {
         Vec::new()
     };
+    // Asked of a hop's relationships before their rows (ledger L-2777).
+    let rel_where = clause_where.filter(|_| graph.rel_predicate_pushdown_enabled());
     // The first hop's WHERE survivors, remembered for the statement.
     let mut memo_key = None;
+    // Held for as long as the survivors read here are.
+    let mut _reads: Option<SharedHeld> = None;
     if let Some(key) = hop0_memo_key(graph, path, clause_where, seed, &early, &hop_lean, params) {
         match hop0_memo_lookup(&key) {
-            Some(ids) => {
+            Some((ids, held)) => {
+                _reads = Some(held);
                 counted!("interp.hop end served from the statement's memo of its WHERE survivors");
                 let (_, node_pat) = &path.hops[0];
                 hop_lean[0].1 = Some((
@@ -31327,6 +34459,7 @@ fn match_path_stream_demanding(
             &hop_sets,
             &hop_lean,
             &early,
+            rel_where,
             rec.as_ref(),
             want_trail,
             bare_trail,
@@ -31388,513 +34521,451 @@ fn match_path_stream_demanding(
             path.start.var.as_deref().unwrap_or("?"),
             other.type_name()
         ))),
-        None => {
-            // A NULL IN THE START'S MAP matches nothing, as the materialising
-            // seed answers it: no label is read (ledger L-2195). The column
-            // filter's seek answered it empty, but only past the seek's label
-            // floor and with the columnar lane on; below it the label was
-            // walked to keep none of it.
-            if start_map_holds_a_null(graph, path, seed, params) {
-                SeedWon::Empty.count();
-                return Ok(());
+        None => driven_from_its_seed(
+            graph,
+            path,
+            seed_plan,
+            plan,
+            seed,
+            params,
+            clause_where,
+            start_set.as_ref(),
+            lean_set.as_ref(),
+            &extra_labels,
+            &presence_only,
+            &handle_start,
+            sink,
+        ),
+    }
+}
+
+/// A path whose start the row binds, walked from the end that is cheaper: whether it
+/// was, all of its rows handed to `sink`.
+///
+/// BOTH ENDS BOUND: the direction still decides the cost, and until this
+/// nothing chose it.
+///
+/// `reverse_bound_end_path` below fires only when the start is UNBOUND — a
+/// bound start already drives from something concrete, so it looks settled.
+/// But SNB BI bi11 closes a triangle with `(c)-[k3:KNOWS]-(a)`, both bound,
+/// and walking `c`'s ~47 KNOWS edges per row to look for one `a` is the
+/// whole query: decomposed at SF3, the first two legs cost 8 s warm, adding
+/// the third took it to 182 s, and adding this closure took it past the
+/// 300 s ceiling — against Neo4j's 6 s for all of it.
+///
+/// Same rule as the comprehension form: choose on MEASURED fan-out, and
+/// decline when either side cannot be probed. One reversal is terminal —
+/// the reversed path drives from the smaller side, so the check cannot fire
+/// again on it.
+fn walked_from_its_cheaper_end(
+    graph: &Graph,
+    path: &PathPattern,
+    plan: &StagePlan,
+    seed: &Row,
+    params: &BTreeMap<String, Value>,
+    clause_where: Option<&Expr>,
+    sink: RowSink,
+) -> Result<bool, RunError> {
+    // The statement's first-hop WHERE memo keeps its precedence: it is
+    // tuned for the legs it answers (SNB BI bi16's), and a middle join
+    // there would replace it. Where it has nothing to say, an end that
+    // repeats across rows is answered by its far half once, then lookups.
+    let side = memo_orientation(graph, path, clause_where, seed, params);
+    if matches!(side, MemoSide::Neither)
+        && join_at_middle(graph, path, plan, seed, params, clause_where, &mut *sink)?
+    {
+        return Ok(true);
+    }
+    let turned = match side {
+        MemoSide::Here => None,
+        MemoSide::There(rev) => Some(rev),
+        MemoSide::Neither => reverse_both_bound_path(graph, path, seed),
+    };
+    if let Some(rev) = turned {
+        sometimes!("interp.hop reversed to its cheaper bound end", true);
+        return match_path_stream_demanding(
+            graph,
+            &rev,
+            &Seed::Bound,
+            plan,
+            seed,
+            params,
+            clause_where,
+            &rev.start.props,
+            sink,
+        ).map(|()| true);
+    }
+    Ok(false)
+}
+
+/// A path whose start the row does not bind, turned to begin at a node that is bound,
+/// or sought for less: whether it was, all of its rows handed to `sink`.
+#[allow(clippy::too_many_arguments)]
+fn walked_from_another_node(
+    graph: &Graph,
+    path: &PathPattern,
+    seed_plan: &Seed,
+    plan: &StagePlan,
+    seed: &Row,
+    params: &BTreeMap<String, Value>,
+    clause_where: Option<&Expr>,
+    sink: RowSink,
+) -> Result<bool, RunError> {
+    // A parallel aggregation worker whose stage turns its first path
+    // round never takes its share, and would drive the whole stage for
+    // nothing: stop it here, and its driver drives the stage serially.
+    // `parallel_aggregate_stage` asks these same questions first, so
+    // this only fires if the two ever disagree.
+    let pending_share = || SEED_SHARE.with(|r| r.borrow().is_some());
+    let split = split_at_bound_interior(path, seed);
+    if pending_share()
+        && (split.is_some()
+            || reverse_bound_end_path(path, seed).is_some()
+            || reverse_to_selective_end(graph, path, seed, params).is_some()
+            || reverse_to_the_end_named_by_id(graph, path, seed_plan, clause_where, seed, params).is_some())
+    {
+        counted!("interp.parallel aggregation worker stopped: its path was turned round");
+        return Err(RunError::Semantic(
+            "a parallel aggregation share was not taken".into(),
+        ));
+    }
+    // A BOUND NODE INSIDE THE PATH drives it, as a bound end does.
+    //
+    // `reverse_bound_end_path` turns a path round when its END is bound;
+    // one bound in the MIDDLE was seeded from the unbound start by a label
+    // scan, with the bound node only pinning a hop's far end. SNB BI bi17
+    // binds `message1` from the tag and then matches `(person1:Person)
+    // <-[:HAS_CREATOR]-(message1)-[:REPLY_OF*0..]->(post1)<-[:CONTAINER_OF]
+    // -(forum1)`: every Person scanned per message, 12.5M edge probes and
+    // 78 s at SF3 for 4,250 rows that each have one creator and one post.
+    // Walked from the bound node both ways — the prefix reversed, then the
+    // suffix as written — it is the rows' own degree.
+    if let Some((prefix, suffix)) = split {
+        counted!("interp.path driven both ways from its bound interior node");
+        return match_path_stream_demanding(
+            graph,
+            &prefix,
+            &Seed::Bound,
+            plan,
+            seed,
+            params,
+            clause_where,
+            &prefix.start.props,
+            &mut |r| {
+                match_path_stream_demanding(
+                    graph,
+                    &suffix,
+                    &Seed::Bound,
+                    plan,
+                    &r,
+                    params,
+                    clause_where,
+                    &suffix.start.props,
+                    sink,
+                )
+            },
+        ).map(|()| true);
+    }
+    if pending_share()
+        && (reverse_bound_end_path(path, seed).is_some()
+            || reverse_to_selective_end(graph, path, seed, params).is_some())
+    {
+        counted!("interp.parallel aggregation worker stopped: its path was turned round");
+        return Err(RunError::Semantic(
+            "a parallel aggregation share was not taken".into(),
+        ));
+    }
+    if let Some(rev) = reverse_bound_end_path(path, seed) {
+        sometimes!("interp.hop driven from its bound end", true);
+        // A COUNT as well as the coverage event. `sometimes!` records an
+        // event tag and not a count, so this planner decision was invisible
+        // to every counter-based check — a test asking "did this path run
+        // reversed?" read zero whether it did or not.
+        counted!("interp.hop driven from its bound end");
+        if reversal_needs_restore(path) {
+            // The reversed walk emits its trail and any variable-length
+            // relationship list in reverse order; turn each row round
+            // before it reaches the sink, so nothing downstream can tell
+            // which end the walk started from.
+            let mut restoring = |mut r: Row| {
+                restore_reversed_bindings(&mut r, path);
+                sink(r)
+            };
+            return match_path_stream_demanding(
+                graph,
+                &rev,
+                &Seed::Bound,
+                plan,
+                seed,
+                params,
+                clause_where,
+                &rev.start.props,
+                &mut restoring,
+            ).map(|()| true);
+        }
+        return match_path_stream_demanding(
+            graph,
+            &rev,
+            &Seed::Bound,
+            plan,
+            seed,
+            params,
+            clause_where,
+            &rev.start.props,
+            sink,
+        ).map(|()| true);
+    }
+    // Then the same reversal for an INDEX-SERVABLE far end — the case where
+    // neither endpoint is bound but one of them names a row the range index
+    // can find. Runs after the bound-end check because a bound endpoint is
+    // strictly more selective than an indexed one, and its `Seed::Bound` is
+    // cheaper than any probe.
+    //
+    // The new seed is computed from the REVERSED start, not inherited: the
+    // incoming `seed_plan` describes the original start, and reusing it
+    // would seed the new plan from the wrong node's predicate.
+    if let Some(rev) = reverse_to_selective_end(graph, path, seed, params) {
+        note_a_turned_start(graph, &rev, seed, params)?;
+        let label_fallback = if rev.start.labels.is_empty() {
+            None
+        } else {
+            // Smallest label, matching the seed plan's own tie-break: the
+            // fallback only runs when the probe loses, and it should then
+            // scan the cheapest label the pattern allows.
+            let mut best = 0usize;
+            let mut best_n = u64::MAX;
+            for (i, l) in rev.start.labels.iter().enumerate() {
+                let n = graph.count_label_nodes(l);
+                if n < best_n {
+                    best_n = n;
+                    best = i;
+                }
             }
-            // The identity seek: one get, then the pattern's own tests.
-            if let Seed::ById(e) = seed_plan {
-                let v = eval_expr(graph, e, seed, params)?;
-                let id = match &v {
+            Some(best)
+        };
+        // The new start offers its map's key to the index; or it is the
+        // labelled end a start with no label is reached from (ledger
+        // L-2236), which offers none and is walked by its label.
+        let rev_seed = match (inline_index_key(&rev.start), label_fallback) {
+            (Some(key), label_fallback) => Seed::IndexEq {
+                key,
+                label_fallback,
+            },
+            (None, Some(smallest)) => {
+                counted!("interp.a start with no label was reached from its labelled end");
+                Seed::Label(smallest)
+            }
+            (None, None) => unreachable!("a path is turned to an end that offers a map or carries a label"),
+        };
+        return match_path_stream_demanding(
+            graph,
+            &rev,
+            &rev_seed,
+            plan,
+            seed,
+            params,
+            clause_where,
+            &rev.start.props,
+            sink,
+        ).map(|()| true);
+    }
+    // The end the WHERE names by id: a read for each id, and its hops.
+    if let Some((rev, rev_seed)) =
+        reverse_to_the_end_named_by_id(graph, path, seed_plan, clause_where, seed, params)
+    {
+        counted!("interp.path driven from the end its WHERE names by id");
+        let mut in_written_order = |mut r: Row| {
+            restore_reversed_bindings(&mut r, path);
+            sink(r)
+        };
+        return match_path_stream_demanding(
+            graph,
+            &rev,
+            &rev_seed,
+            plan,
+            seed,
+            params,
+            clause_where,
+            &rev.start.props,
+            &mut in_written_order,
+        ).map(|()| true);
+    }
+    // And under a plain LIMIT, a path with a name or a hop of variable
+    // length, whose order each row is given back before anything reads it.
+    if let Some((rev, rev_seed)) =
+        reverse_limited_path_to_its_sought_end(graph, path, seed_plan, plan, seed, params)
+    {
+        counted!("interp.path under a limit driven from its sought end");
+        let mut as_written = |mut r: Row| {
+            restore_reversed_bindings(&mut r, path);
+            sink(r)
+        };
+        return match_path_stream_demanding(
+            graph,
+            &rev,
+            &rev_seed,
+            plan,
+            seed,
+            params,
+            clause_where,
+            &rev.start.props,
+            &mut as_written,
+        ).map(|()| true);
+    }
+    Ok(false)
+}
+
+/// A walk of `path` driven from the starts its seed names, the row `seed` binding none:
+/// each is handed to `handle_start`. By itself, so that a MATCH whose start is bound,
+/// as each after the first of one node is, holds nothing of this while the clauses
+/// after it run inside it.
+#[allow(clippy::too_many_arguments)]
+fn driven_from_its_seed(
+    graph: &Graph,
+    path: &PathPattern,
+    seed_plan: &Seed,
+    plan: &StagePlan,
+    seed: &Row,
+    params: &BTreeMap<String, Value>,
+    clause_where: Option<&Expr>,
+    start_set: Option<&std::collections::BTreeSet<String>>,
+    lean_set: Option<&std::collections::BTreeSet<String>>,
+    extra_labels: &[String],
+    presence_only: &std::collections::BTreeSet<String>,
+    handle_start: &(impl Fn(Value, RowSink) -> Result<(), RunError> + Sync),
+    sink: RowSink,
+) -> Result<(), RunError> {
+    // A NULL IN THE START'S MAP matches nothing, as the materialising
+    // seed answers it: no label is read (ledger L-2195). The column
+    // filter's seek answered it empty, but only past the seek's label
+    // floor and with the columnar lane on; below it the label was
+    // walked to keep none of it.
+    if start_map_holds_a_null(graph, path, seed, params) {
+        SeedWon::Empty.count();
+        return Ok(());
+    }
+    // The identity seek: one get, then the pattern's own tests.
+    if let Seed::ById(e) = seed_plan {
+        let v = eval_expr(graph, e, seed, params)?;
+        let id = match &v {
+            Value::Int(i) if *i >= 0 => Some(*i as u64),
+            // A float that is a whole number IS equal to the id of
+            // that value (`id(n) = 5.0` holds of node 5), and this
+            // seed has no scan to fall back on: taken as nothing it
+            // answered no rows where the scan answers one. Below
+            // 2^53, where each whole float is one integer.
+            Value::Float(f) if f.fract() == 0.0 && (0.0..9_007_199_254_740_992.0).contains(f) => {
+                Some(*f as u64)
+            }
+            Value::Str(t) => match graph.own_id('n', t) {
+                Some(id) => Some(id),
+                // An imported identity (ledger L-2348): the node that
+                // adopted it, found through its forward row.
+                None => graph.node_by_identity(t)?,
+            },
+            _ => None,
+        };
+        sometimes!("interp.seed looked a node up by its id", true);
+        SeedWon::ById.count();
+        if let Some(id) = id {
+            if let Some(n) = mat_node(graph, id, start_set)? {
+                handle_start(n, sink)?;
+            }
+        }
+        return Ok(());
+    }
+    // The identity seek over a list (ledger L-2348): one get an
+    // element, native ids and imported identities alike, each node
+    // once; the pattern's own tests run over every one.
+    if let Seed::ByIdsIn(e) = seed_plan {
+        // A literal that is no list, refused as the WHERE refuses it,
+        // whether or not a node has that id.
+        if let Some(refused) = engram_cypher::eval::refuse_a_literal_that_is_no_list(e) {
+            return Err(RunError::Eval(refused));
+        }
+        let listed = eval_expr(graph, e, seed, params)?;
+        // A right side that is no list is a list of that one value
+        // (ledger L-2644), as the WHERE takes it: `id(n) IN 5` looks
+        // node 5 up.
+        let one: [Value; 1];
+        let items: &[Value] = match &listed {
+            Value::List(items) => &items[..],
+            // `x IN null` is null: the WHERE keeps no row.
+            Value::Null => &[],
+            other => {
+                one = [other.clone()];
+                &one
+            }
+        };
+        let ids: Vec<u64> = {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut ids = Vec::new();
+            for v in items.iter() {
+                let id = match v {
                     Value::Int(i) if *i >= 0 => Some(*i as u64),
-                    // A float that is a whole number IS equal to the id of
-                    // that value (`id(n) = 5.0` holds of node 5), and this
-                    // seed has no scan to fall back on: taken as nothing it
-                    // answered no rows where the scan answers one. Below
-                    // 2^53, where each whole float is one integer.
                     Value::Float(f) if f.fract() == 0.0 && (0.0..9_007_199_254_740_992.0).contains(f) => {
                         Some(*f as u64)
                     }
-                    Value::Str(t) => match t.strip_prefix("n:").and_then(|d| d.parse::<u64>().ok()) {
+                    Value::Str(t) => match graph.own_id('n', t) {
                         Some(id) => Some(id),
-                        // An imported identity (ledger L-2348): the node that
-                        // adopted it, found through its forward row.
                         None => graph.node_by_identity(t)?,
                     },
                     _ => None,
                 };
-                sometimes!("interp.seed looked a node up by its id", true);
-                SeedWon::ById.count();
-                if let Some(id) = id {
-                    if let Some(n) = mat_node(graph, id, start_set.as_ref())? {
-                        handle_start(n, sink)?;
-                    }
-                }
-                return Ok(());
-            }
-            // The identity seek over a list (ledger L-2348): one get an
-            // element, native ids and imported identities alike, each node
-            // once; the pattern's own tests run over every one.
-            if let Seed::ByIdsIn(e) = seed_plan {
-                // A literal that is no list, refused as the WHERE refuses it,
-                // whether or not a node has that id.
-                if let Some(refused) = engram_cypher::eval::refuse_a_literal_that_is_no_list(e) {
-                    return Err(RunError::Eval(refused));
-                }
-                let listed = eval_expr(graph, e, seed, params)?;
-                // A right side that is no list is a list of that one value
-                // (ledger L-2644), as the WHERE takes it: `id(n) IN 5` looks
-                // node 5 up.
-                let one: [Value; 1];
-                let items: &[Value] = match &listed {
-                    Value::List(items) => &items[..],
-                    // `x IN null` is null: the WHERE keeps no row.
-                    Value::Null => &[],
-                    other => {
-                        one = [other.clone()];
-                        &one
-                    }
-                };
-                let ids: Vec<u64> = {
-                    let mut seen = std::collections::BTreeSet::new();
-                    let mut ids = Vec::new();
-                    for v in items.iter() {
-                        let id = match v {
-                            Value::Int(i) if *i >= 0 => Some(*i as u64),
-                            Value::Float(f) if f.fract() == 0.0 && (0.0..9_007_199_254_740_992.0).contains(f) => {
-                                Some(*f as u64)
-                            }
-                            Value::Str(t) => match t.strip_prefix("n:").and_then(|d| d.parse::<u64>().ok()) {
-                                Some(id) => Some(id),
-                                None => graph.node_by_identity(t)?,
-                            },
-                            _ => None,
-                        };
-                        if let Some(id) = id.filter(|id| seen.insert(*id)) {
-                            ids.push(id);
-                        }
-                    }
-                    ids
-                };
-                sometimes!("interp.seed looked nodes up by a list of ids", true);
-                SeedWon::ById.count();
-                for id in ids {
-                    if let Some(n) = mat_node(graph, id, start_set.as_ref())? {
-                        handle_start(n, sink)?;
-                    }
-                }
-                return Ok(());
-            }
-            // The property-equality SEEK: probe the range index, and take it
-            // only when it beats the label scan (as `IndexEq` does). The
-            // probe returns ids across all labels carrying the value, so the
-            // pattern's labels/props/WHERE still run per candidate.
-            // A TEXT seek, when a trigram index is declared and answers fewer
-            // ids than the label holds. The candidates are a SUPERSET and the
-            // clause's WHERE re-checks each one, so a wrong answer here is
-            // impossible in the direction that matters — the index can only
-            // cost time, never correctness.
-            if let Seed::TextMatch {
-                prop,
-                query,
-                label,
-                label_fallback,
-            } = seed_plan
-            {
-                let fallback =
-                    label_fallback.and_then(|ix| path.start.labels.get(ix).map(String::as_str));
-                if let Some(ids) = graph.trigram_probe_scoped(
-                    prop,
-                    query,
-                    Some(crate::PROPERTY_SEEK_MAX_PROBE),
-                    label,
-                ) {
-                    if graph.property_seek_wins(fallback, ids.len()) {
-                        // COUNTED, NOT `sometimes!`. The columnar lane serves
-                        // the shapes the sweep issues, so the INTERPRETER's
-                        // seed winning is not a state that workload reaches;
-                        // `the_index_actually_answers_rather_than_quietly_declining`
-                        // proves the probe reachable on both lanes.
-                        counted!("interp.seed sought a trigram index");
-                        SeedWon::Trigram.count();
-                        match lean_starts_from_columns(
-                            graph,
-                            &ids,
-                            &path.start,
-                            lean_set.as_ref(),
-                            &extra_labels,
-                            &presence_only,
-                            params,
-                        )? {
-                            Some(starts) => {
-                                for n in starts {
-                                    handle_start(n, sink)?;
-                                }
-                            }
-                            None => {
-                                for id in ids {
-                                    if let Some(n) = mat_node(graph, id, start_set.as_ref())? {
-                                        handle_start(n, sink)?;
-                                    }
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                }
-                // Declined, or the label scan is smaller: fall through to it.
-            }
-            // A start with no label the WHERE implies one of several labels
-            // of (ledger L-2216): those labels' declared seeks of what the
-            // start offers, or their members, and never every node.
-            if let Seed::AnyLabel(any_of) = seed_plan {
-                let offered = seek_candidates(graph, path, clause_where, seed, params)?;
-                let ids = implied_label_ids(graph, any_of, &offered)?;
-                for id in ids {
-                    if let Some(n) = mat_node(graph, id, start_set.as_ref())? {
-                        handle_start(n, sink)?;
-                    }
-                }
-                return Ok(());
-            }
-            if let Seed::PropEq {
-                prop,
-                values,
-                label_fallback,
-                markers_by_row,
-            } = seed_plan
-            {
-                let label =
-                    label_fallback.and_then(|ix| path.start.labels.get(ix).map(String::as_str));
-                // UNDER THE SEEK'S FLOOR, A CONSTRAINT'S KEY BY ITS
-                // MARKERS (ledger L-2691): see `small_label_sought_by_its_key`.
-                if !graph.property_seek_worth_probing(label) {
-                    if let Some(ids) = small_label_sought_by_its_key(graph, path, clause_where, seed, params)? {
-                        SeedWon::Marker.count();
-                        for id in ids {
-                            if let Some(n) = mat_node(graph, id, start_set.as_ref())? {
-                                handle_start(n, sink)?;
-                            }
-                        }
-                        return Ok(());
-                    }
-                }
-                let evaluated = if graph.property_seek_worth_probing(label) {
-                    match values.evaluated(|e| eval_expr(graph, e, seed, params)) {
-                        Ok(vs) => {
-                            if vs.is_some() && values.reads_a_variable() {
-                                counted!("interp.seed sought a declared key by its row's value");
-                            }
-                            vs
-                        }
-                        // A value the row gives that does not evaluate is
-                        // left to the WHERE, which raises what it raises over
-                        // the label's walk, or nothing over an empty label
-                        // (ledger L-2219).
-                        Err(_) if values.reads_a_variable() => None,
-                        // So is a value that raises an error of value,
-                        // whatever it reads (ledger L-2289): a conjunct that
-                        // is False of a row hides it there.
-                        Err(RunError::Eval(e)) if e.is_of_a_value() => {
-                            counted!("interp.a sought value that raised was left to the WHERE");
-                            None
-                        }
-                        Err(e) => return Err(e),
-                    }
-                } else {
-                    None
-                };
-                // A NULL EQUALS NOTHING: the seed's conjunct is `k = v` or
-                // `k IN vs`, on the WHERE's AND spine, so with every value
-                // null, or the list empty, no node passes it. Answered empty,
-                // as a null in the start's map is: a row whose value was null
-                // walked the label to keep none of it. A disjunction's union
-                // (ledger L-2379) likewise: every arm holds `k = v` or `k IN
-                // vs` among its own conjuncts, so with no value left no arm,
-                // and so no row, is true.
-                let evaluated = match evaluated {
-                    Some(mut vs) => {
-                        vs.retain(|v| !matches!(v, Value::Null));
-                        if vs.is_empty() {
-                            SeedWon::Empty.count();
-                            return Ok(());
-                        }
-                        Some(vs)
-                    }
-                    None => None,
-                };
-                // A DISJUNCTION'S UNION IS SOUGHT WITH ALL ITS PREDICATES OR NOT
-                // AT ALL (ledger L-2379): what it registers is one predicate a
-                // value (`disjunction_seek_taken`), and a transaction holds a
-                // bounded number, so a union of more values than it may still
-                // register walks the label, whose read of every member is the
-                // wider record, as a writing start's list does (ledger L-2303).
-                // What it registers is kept to register once the seek is taken.
-                let disjunction = matches!(values, SeekValues::Union { .. });
-                let evaluated = match evaluated {
-                    Some(vs) if disjunction && vs.len() > graph.restrictions_left() => {
-                        counted!(DISJUNCTION_UNREGISTERED);
-                        None
-                    }
-                    other => other,
-                };
-                let registers: Option<Vec<Value>> = if disjunction { evaluated.clone() } else { None };
-                let probed = if let Some(vs) = evaluated {
-                    // The seed's own equality FIRST — it keeps the unscoped
-                    // probe it always had when undeclared — then every OTHER
-                    // key the start offers (the inline map's entries, the
-                    // WHERE's other equalities), each only when DECLARED for
-                    // a label this pattern requires; the most selective wins
-                    // (`best_declared_seek`). The first conjunct is where the
-                    // author put it, not the most selective one: the email
-                    // listing's WHERE led with `classified = true` (a boolean
-                    // no index orders) and its map held the 10-row `userId`.
-                    let mut cands: Vec<(String, Vec<Value>)> = vec![(prop.clone(), vs)];
-                    let offered = seek_candidates(graph, path, clause_where, seed, params)?;
-                    // A uniqueness constraint's keys, which no declared index
-                    // need cover, answered from its markers (ledger L-2167).
-                    let mut all = cands.clone();
-                    all.extend(offered.iter().filter(|(k, _)| k != prop).cloned());
-                    // A ROW'S VALUE ON A CONSTRAINT'S KEY, whatever the order
-                    // the WHERE wrote it in (ledger L-2670): `WHERE e.s IN [..]
-                    // AND e.k = id` seeded on the declared `s`, whose candidates
-                    // leave out a value only the row gives, and read the range
-                    // of `s` a row where the markers name one node. Only where
-                    // the seed, as it was chosen, found a constraint covering
-                    // such a key: no other row evaluates its candidates twice.
-                    if let (true, Some(var)) = (*markers_by_row, path.start.var.as_deref()) {
-                        let bound: Vec<String> = seed.keys().filter(|k| k.as_str() != var).cloned().collect();
-                        for (k, v) in seek_candidates_reading(graph, path, clause_where, seed, params, &bound)? {
-                            if !all.iter().any(|(have, _)| *have == k) {
-                                all.push((k, v));
-                            }
-                        }
-                    }
-                    match marker_seek(graph, &path.start.labels, &all)? {
-                        Some((w, ids)) => Some((w, ids, SeedWon::Marker)),
-                        None => {
-                            for (k, v) in offered {
-                                if k != *prop && graph.declared_scope_for(&path.start.labels, &k)?.is_some() {
-                                    cands.push((k, v));
-                                }
-                            }
-                            best_declared_seek_kind(graph, &path.start.labels, &cands, crate::PROPERTY_SEEK_MAX_PROBE)?
-                        }
-                    }
-                } else {
-                    None
-                };
-                if let Some((winner, ids, won)) = probed {
-                    let use_index = graph.property_seek_wins(label, ids.len());
-                    if use_index {
-                        if let Some(vs) = &registers {
-                            disjunction_seek_taken(graph, &path.start.labels, prop, vs);
-                        }
-                        seed_chose_later(winner);
-                        sometimes!("interp.seed sought a property index", true);
-                        won.count();
-                        match lean_starts_from_columns(
-                            graph,
-                            &ids,
-                            &path.start,
-                            lean_set.as_ref(),
-                            &extra_labels,
-                            &presence_only,
-                            params,
-                        )? {
-                            Some(starts) => {
-                                for n in starts {
-                                    handle_start(n, sink)?;
-                                }
-                            }
-                            None => {
-                                for id in ids {
-                                    if let Some(n) = mat_node(graph, id, start_set.as_ref())? {
-                                        handle_start(n, sink)?;
-                                    }
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                }
-                // The probe declined (non-indexable value) or the label is
-                // smaller: fall through to the label scan below.
-            }
-            // An index-served point lookup, when the probe answers AND beats
-            // the label scan; the label path is the always-correct fallback.
-            if let Seed::IndexEq {
-                key,
-                label_fallback,
-            } = seed_plan
-            {
-                // Every key the start offers — the map's entries (the plan's
-                // `key` is the first of them) and the WHERE's equalities —
-                // kept when it IS the plan's key or is DECLARED for a label
-                // this pattern requires: the most selective under the seek
-                // cap wins (`best_declared_seek`). The map's first key used to
-                // be the ONLY probe, and on `{nodeType: 'email', userId: $u}`
-                // it answered 38k of the label's 38.5k ids, "won", and every
-                // shape on that start materialised 38k email records.
-                let offered = seek_candidates(graph, path, clause_where, seed, params)?;
-                let mut declared_offered = false;
-                for (k, _) in &offered {
-                    if graph.declared_scope_for(&path.start.labels, k)?.is_some() {
-                        declared_offered = true;
-                        break;
-                    }
-                }
-                // A uniqueness constraint's keys, which no declared index
-                // need cover, answered from its markers (ledger L-2167).
-                let mut probed: Option<(usize, Vec<u64>, SeedWon)> = marker_seek(graph, &path.start.labels, &offered)?
-                    .map(|(w, ids)| (w, ids, SeedWon::Marker));
-                if probed.is_none() {
-                    let cands: Vec<(String, Vec<Value>)> = {
-                        let mut c = Vec::new();
-                        for (k, v) in offered {
-                            if k == *key || graph.declared_scope_for(&path.start.labels, &k)?.is_some() {
-                                c.push((k, v));
-                            }
-                        }
-                        c
-                    };
-                    probed = best_declared_seek_kind(graph, &path.start.labels, &cands, crate::PROPERTY_SEEK_MAX_PROBE)?;
-                }
-                // An undeclared first key is not probed beside a declared one
-                // (ledger L-2206): its index is one nobody declared.
-                let key_declared = graph.declared_scope_for(&path.start.labels, key)?.is_some();
-                if probed.is_none() && (key_declared || !declared_offered) {
-                    // Nothing under the cap: the map's first key exactly as
-                    // before — uncapped, scoped when declared — so a wide
-                    // single-key map keeps the probe-vs-label decision it had.
-                    let probe_value = match &path.start.props {
-                        Some(Expr::Map(entries)) => entries
-                            .iter()
-                            .find(|(k, _)| k == key)
-                            .map(|(_, e)| eval_expr(graph, e, seed, params))
-                            .transpose()?,
-                        _ => None,
-                    };
-                    if let Some(v) = probe_value {
-                        // Fix 71: an UNDECLARED key's probe walks the
-                        // PARTITION-WIDE index, and its answer only wins when
-                        // it is no wider than the label (`use_index` below)
-                        // — so it is capped at the label's size + 1: over
-                        // that it would lose anyway, and every id it
-                        // extracted would be dropped. `MATCH (n:Rapids
-                        // {userId: $u}) …` — no index on either engine — pulled
-                        // the user's ~20k ids across every label out of the
-                        // `userId` index to keep none of them for an
-                        // 834-member label (1.8 ms against Neo4j's 0.5 for
-                        // 0 rows).
-                        let fallback_cap: Option<usize> = label_fallback
-                            .and_then(|ix| path.start.labels.get(ix))
-                            .map(|l| graph.count_label_nodes(l) as usize + 1);
-                        let declared_at = graph.declared_scope_for(&path.start.labels, key)?;
-                        let won = if declared_at.is_some() { SeedWon::Declared } else { SeedWon::Undeclared };
-                        probed = match declared_at.as_deref() {
-                            Some(l) => {
-                                counted!("interp.seed probed a declared scoped index");
-                                graph.index_probe_eq_scoped(key, &v, None, Some(l))?
-                            }
-                            None => {
-                                let r = probe_undeclared(graph, key, &v, fallback_cap, &path.start.labels)?;
-                                if r.is_none() && fallback_cap.is_some() {
-                                    counted!("interp.seed undeclared probe capped at the label");
-                                }
-                                r
-                            }
-                        }
-                        .map(|ids| (0, ids, won));
-                    }
-                }
-                if let Some((winner, ids, won)) = probed {
-                    let label =
-                        label_fallback.and_then(|ix| path.start.labels.get(ix).map(String::as_str));
-                    let use_index = match label {
-                        Some(l) => graph.count_label_nodes(l) >= ids.len() as u64,
-                        None => true,
-                    };
-                    if use_index {
-                        seed_chose_later(winner);
-                        sometimes!("interp.seed probed a range index", true);
-                        won.count();
-                        match lean_starts_from_columns(
-                            graph,
-                            &ids,
-                            &path.start,
-                            lean_set.as_ref(),
-                            &extra_labels,
-                            &presence_only,
-                            params,
-                        )? {
-                            Some(starts) => {
-                                for n in starts {
-                                    handle_start(n, sink)?;
-                                }
-                            }
-                            None => {
-                                for id in ids {
-                                    if let Some(n) = mat_node(graph, id, start_set.as_ref())? {
-                                        handle_start(n, sink)?;
-                                    }
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
+                if let Some(id) = id.filter(|id| seen.insert(*id)) {
+                    ids.push(id);
                 }
             }
-            // Fix 49: the existence probe's constant end names the starts —
-            // walk the reversed path once (its start seeks; `w` is its last
-            // node), keep the label's members, and start from those ids in
-            // id order, exactly the order the label scan would have visited
-            // them in. The conjunct itself still runs per candidate.
-            if let Seed::ExistsProbe { path: rp, .. } = seed_plan {
-                let sv = path
-                    .start
-                    .var
-                    .as_deref()
-                    .expect("an existence probe names its start");
-                // Fix 68: only the IDS of `sv` are read from the probe's
-                // rows, so every node of the reversed path binds to an
-                // EMPTY demand (labels and map keys alone — a bare end is
-                // built from its adjacency, no record read) and no
-                // relationship record is fetched. The walk that seeded the
-                // KM listing decoded all 197 items and their 197
-                // FORAGES_IN records in full to keep 197 ids.
-                let mut lean: BTreeMap<String, VarDemand> = BTreeMap::new();
-                for v in path_vars(rp) {
-                    lean.insert(v, VarDemand::Props(Default::default()));
-                }
-                counted!("interp.seed probe walked its path lean");
-                // The probe is the predicate's only read: its conjunct is
-                // pruned from the WHERE (`strip_conjunct`), and no start it
-                // did not name is tested. So its start, the predicate's
-                // constant end, registers by its map as any start with no
-                // WHERE does (ledger L-2451): an end made meanwhile and joined
-                // to a start the probe never reached refuses the commit, and
-                // a start joined to an end it walked refuses on that end's
-                // range (ledger L-2285).
-                let probe_rows = match_path_with(graph, rp, seed, params, false, Some(&lean), StartWhere::NoWhere)?;
-                let mut ids: Vec<u64> = probe_rows
-                    .iter()
-                    .filter_map(|r| match r.get(sv) {
-                        Some(Value::Node { id, .. }) => Some(*id),
-                        _ => None,
-                    })
-                    .collect();
-                ids.sort_unstable();
-                ids.dedup();
-                if !path.start.labels.is_empty() {
-                    let members = graph.members_all(&path.start.labels)?;
-                    ids.retain(|id| graph.members_contains(&members, *id));
-                }
-                counted!("interp.seed driven from an existence probe's constant end");
-                SeedWon::ExistsEnd.count();
+            ids
+        };
+        sometimes!("interp.seed looked nodes up by a list of ids", true);
+        SeedWon::ById.count();
+        for id in ids {
+            if let Some(n) = mat_node(graph, id, start_set)? {
+                handle_start(n, sink)?;
+            }
+        }
+        return Ok(());
+    }
+    // The property-equality SEEK: probe the range index, and take it
+    // only when it beats the label scan (as `IndexEq` does). The
+    // probe returns ids across all labels carrying the value, so the
+    // pattern's labels/props/WHERE still run per candidate.
+    // A TEXT seek, when a trigram index is declared and answers fewer
+    // ids than the label holds. The candidates are a SUPERSET and the
+    // clause's WHERE re-checks each one, so a wrong answer here is
+    // impossible in the direction that matters — the index can only
+    // cost time, never correctness.
+    if let Seed::TextMatch {
+        prop,
+        query,
+        label,
+        label_fallback,
+    } = seed_plan
+    {
+        let fallback =
+            label_fallback.and_then(|ix| path.start.labels.get(ix).map(String::as_str));
+        if let Some(ids) = graph.trigram_probe_scoped(
+            prop,
+            query,
+            Some(crate::PROPERTY_SEEK_MAX_PROBE),
+            label,
+        ) {
+            if graph.property_seek_wins(fallback, ids.len()) {
+                // COUNTED, NOT `sometimes!`. The columnar lane serves
+                // the shapes the sweep issues, so the INTERPRETER's
+                // seed winning is not a state that workload reaches;
+                // `the_index_actually_answers_rather_than_quietly_declining`
+                // proves the probe reachable on both lanes.
+                counted!("interp.seed sought a trigram index");
+                SeedWon::Trigram.count();
                 match lean_starts_from_columns(
                     graph,
                     &ids,
                     &path.start,
-                    lean_set.as_ref(),
-                    &extra_labels,
-                    &presence_only,
+                    lean_set,
+                    extra_labels,
+                    presence_only,
                     params,
                 )? {
                     Some(starts) => {
@@ -31904,7 +34975,7 @@ fn match_path_stream_demanding(
                     }
                     None => {
                         for id in ids {
-                            if let Some(n) = mat_node(graph, id, start_set.as_ref())? {
+                            if let Some(n) = mat_node(graph, id, start_set)? {
                                 handle_start(n, sink)?;
                             }
                         }
@@ -31912,305 +34983,678 @@ fn match_path_stream_demanding(
                 }
                 return Ok(());
             }
-            let label = match seed_plan {
-                Seed::Label(ix) => path.start.labels.get(*ix).map(String::as_str),
-                Seed::IndexEq {
-                    label_fallback: Some(ix),
-                    ..
-                }
-                | Seed::PropEq {
-                    label_fallback: Some(ix),
-                    ..
-                }
-                | Seed::ExistsProbe {
-                    label_fallback: Some(ix),
-                    ..
-                } => path.start.labels.get(*ix).map(String::as_str),
-                _ => path.start.labels.first().map(String::as_str),
-            };
-            // A PARALLEL AGGREGATION WORKER'S SHARE of this scan
-            // (`parallel_aggregate_stage`): the ids its driver cut from this
-            // label's members, in their order. Taken once — by this, the
-            // stage's first scan — and only when it is THIS label's: a scan
-            // of another (a path turned around) leaves it for the driver to
-            // find unused, and the stage is driven serially instead.
-            let share: Option<std::sync::Arc<Vec<u64>>> = SEED_SHARE.with(|r| {
-                let mut r = r.borrow_mut();
-                let mine = matches!((r.as_ref(), label), (Some((l, _)), Some(this)) if l == this);
-                if mine { r.take().map(|(_, ids)| ids) } else { None }
-            });
-            if share.is_some() {
-                counted!("interp.seed scan took a parallel aggregation's share");
+        }
+        // Declined, or the label scan is smaller: fall through to it.
+    }
+    // A start with no label the WHERE implies one of several labels
+    // of (ledger L-2216): those labels' declared seeks of what the
+    // start offers, or their members, and never every node.
+    if let Seed::AnyLabel(any_of) = seed_plan {
+        let offered = seek_candidates(graph, path, clause_where, seed, params)?;
+        let ids = implied_label_ids(graph, any_of, &offered)?;
+        for id in ids {
+            if let Some(n) = mat_node(graph, id, start_set)? {
+                handle_start(n, sink)?;
             }
-            // The column-filtered seed: the WHERE conjuncts reading only the
-            // start variable are evaluated from columns first, and only the
-            // survivors are materialised (sound prefilter — the full WHERE
-            // still runs at its position). The start's INLINE MAP joins the
-            // conjuncts, entry by entry, when its values read no variable:
-            // `(t:Lily {userId: $u})` with no index on the key reached
-            // this scan and materialised the whole label in full (517 records
-            // per statement on the mirror) for `node_satisfies` to test the
-            // map, where the WHERE form of the same test read one cached
-            // column. The map is still tested per candidate afterwards.
-            // Set when a LIMIT bounds the stage and the seed's filter reads
-            // columns too wide to hold: the seed is then driven a member at a
-            // time, each judged by the WHERE as it is read, and the projector
-            // stops it at the limit (ledger L-2126).
-            let mut streamed = false;
-            // Set when the seed's filter walk gave up at its share (ledger
-            // L-2404): what it kept, or the label, is then driven a member at
-            // a time by a stage that holds skip + limit rows, unjudged — the
-            // window that judged the walk narrow was wrong.
-            let mut gave_up = false;
-            if let Some(sv) = path.start.var.as_deref() {
-                let mut conj = Vec::new();
-                if let Some(w) = clause_where {
-                    conjuncts_of(w, &mut conj);
-                }
-                if let Some(Expr::Map(entries)) = &path.start.props {
-                    for (k, e) in entries {
-                        let mut fv = Vec::new();
-                        free_vars(e, &mut Vec::new(), &mut fv);
-                        if fv.is_empty() {
-                            counted!("interp.seed column filter took the pattern map");
-                            conj.push(Expr::Bin(
-                                engram_cypher::BinOp::Eq,
-                                Box::new(Expr::Prop(
-                                    Box::new(Expr::Var(sv.to_string())),
-                                    k.clone(),
-                                )),
-                                Box::new(e.clone()),
-                            ));
-                        }
-                    }
-                }
-                let own: Vec<Expr> = conj
-                    .into_iter()
-                    .filter(|c| !contains_opaque(c) && conjunct_only_on(c, sv))
-                    .collect();
-                // The filter is made of the conjuncts the column evaluator
-                // takes; the others are left to the WHERE (ledger L-2284).
-                let (own, left_out) = conjuncts_the_filter_takes(graph, own, sv);
-                if !own.is_empty() {
-                    // One conjunct per WHERE term and per key of the inline
-                    // map — as many as the statement wrote, joined shallow.
-                    let pred = Expr::join(own, Expr::And).expect("non-empty");
-                    let mut won = SeedWon::Label;
-                    if let Some(ids) = crate::batch::filter_ids(
-                        graph,
-                        &path.start.labels,
-                        sv,
-                        &pred,
-                        params,
-                        plan.limit_bounded.then_some(&mut streamed),
-                        Some(&mut won),
-                        left_out,
-                        &mut gave_up,
-                    )? {
-                        won.count();
-                        let ids = match &share {
-                            Some(share) => std::sync::Arc::new(
-                                ids.iter()
-                                    .copied()
-                                    .filter(|id| share.binary_search(id).is_ok())
-                                    .collect::<Vec<u64>>(),
-                            ),
-                            None => ids,
-                        };
-                        // WHAT THE FILTER KEPT IS READ A MEMBER AT A TIME where
-                        // a LIMIT bounds the stage and the starts' columns
-                        // are too wide to hold (ledgers L-2126, L-2284). The
-                        // rule the walk of a label has below, which this
-                        // road did not: a filter that keeps most of a label
-                        // of large texts bound them all from columns, whole,
-                        // for a stage that wants one row. Each start is
-                        // judged by the WHERE as it is read and the
-                        // projector stops the drive at the limit. A top-k's
-                        // projector holds skip + limit rows as it reads every
-                        // start (ledger L-2404).
-                        if (plan.limit_bounded || plan.top_k_bounded) && graph.seed_filter_by_conjunct_enabled() {
-                            if let Some(set) = lean_set.as_ref() {
-                                let props: Vec<String> =
-                                    set.iter().filter(|p| !p.starts_with("__")).cloned().collect();
-                                if gave_up
-                                    || (!plan.top_k_holds_all(graph, params, ids.len())
-                                        && crate::batch::columns_too_wide_to_hold(
-                                            graph,
-                                            &path.start.labels,
-                                            &props,
-                                            &ids,
-                                        )?)
-                                {
-                                    counted!(
-                                        "interp.seed driven a member at a time over what its filter kept: its starts' columns are too wide to hold"
-                                    );
-                                    if plan.top_k_bounded {
-                                        counted!(
-                                            "interp.seed of a top-k driven a member at a time: its starts' columns are too wide to hold"
-                                        );
-                                    }
-                                    // In id order, each start once: the
-                                    // order a walk of the label drives, and
-                                    // what binding them from columns gave.
-                                    // A probe of one key answers so already
-                                    // (each sorts what it gathers); a
-                                    // composite's, inside a transaction
-                                    // that has written, puts that
-                                    // transaction's nodes after its own.
-                                    // The drive is held to the one order
-                                    // whatever sought its ids.
-                                    let mut ids: Vec<u64> = ids.to_vec();
-                                    ids.sort_unstable();
-                                    ids.dedup();
-                                    return drive_seed_ids(
-                                        graph,
-                                        plan,
-                                        &ids,
-                                        start_set.as_ref(),
-                                        path.hops.len() >= 2,
-                                        true,
-                                        &handle_start,
-                                        sink,
-                                    );
-                                }
-                            }
-                        }
-                        match lean_starts_from_columns(
-                            graph,
-                            &ids,
-                            &path.start,
-                            lean_set.as_ref(),
-                            &extra_labels,
-                            &presence_only,
-                            params,
-                        )? {
-                            Some(starts) => {
-                                for n in starts {
-                                    handle_start(n, sink)?;
-                                }
-                            }
-                            None => {
-                                for id in ids.iter() {
-                                    if let Some(n) = mat_node(graph, *id, start_set.as_ref())? {
-                                        handle_start(n, sink)?;
-                                    }
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            // Past every seek: the start walks its label, or every node.
-            if label.is_some() {
-                SeedWon::Label.count();
-            } else {
-                SeedWon::AllNodes.count();
-            }
-            // Fix 52: a plain limit over a lone label scan needs only its
-            // first `cap` members — the batch path below would assemble the
-            // WHOLE label's columns first, and the column-bound start below
-            // would read whole columns for a handful of rows.
-            let seed_cap = if matches!(seed_plan, Seed::Label(_)) {
-                plan.seed_cap(graph, params)?
-            } else {
-                None
-            };
-            if let Some(cap) = seed_cap {
-                // The seed's ids on its statement's meter for as long as the
-                // loop below holds them (the re-review of ledger L-2068):
-                // a plain limit is no bound, and its ids were held on none.
-                let ids: crate::HeldIds = match (&share, label) {
-                    // A share: the ids its driver cut from this label's
-                    // members, in their order, the first `cap` of them
-                    // driven. The share itself is charged, not a copy beside
-                    // it: the driver hands each worker its own.
-                    (Some(share), _) => crate::HeldIds::of_statement(std::sync::Arc::clone(share))?,
-                    // The first `cap` of every node's id, from the kept
-                    // membership of every node (ledger L-2081): a copy the
-                    // seed holds alone.
-                    (None, None) => crate::HeldIds::of_statement(std::sync::Arc::new(
-                        graph.every_node_id()?.iter().copied().take(cap).collect(),
-                    ))?,
-                    // The label's first `cap`, its walk stopped there (ledger
-                    // L-2068).
-                    (None, Some(l)) => graph.label_ids_first(l, cap)?,
-                };
-                counted!("interp.seed scan cut at the plain limit");
-                for id in ids.iter().take(cap) {
-                    if let Some(n) = mat_node(graph, *id, start_set.as_ref())? {
+        }
+        return Ok(());
+    }
+    if let Seed::PropEq {
+        prop,
+        values,
+        label_fallback,
+        markers_by_row,
+    } = seed_plan
+    {
+        let label =
+            label_fallback.and_then(|ix| path.start.labels.get(ix).map(String::as_str));
+        // UNDER THE SEEK'S FLOOR, A CONSTRAINT'S KEY BY ITS
+        // MARKERS (ledger L-2691): see `small_label_sought_by_its_key`.
+        if !graph.property_seek_worth_probing(label) {
+            if let Some(ids) = small_label_sought_by_its_key(graph, path, clause_where, seed, params)? {
+                SeedWon::Marker.count();
+                for id in ids {
+                    if let Some(n) = mat_node(graph, id, start_set)? {
                         handle_start(n, sink)?;
                     }
                 }
                 return Ok(());
             }
-            // Fix 61: the "candidate batch" path that stood here — one
-            // PARTITION-WIDE column scan per demanded property plus the
-            // label-set column, filtered to the label's members — is
-            // retired. Its share gate (the label must be a quarter of all
-            // nodes) admitted the 15k-member Anvil label on the paged
-            // mirror, and the moment fix 56 gave the visibility listing's
-            // `w` a property demand, its seed walked the whole 5M-record
-            // store six times: 341k block misses, 96 s against Neo4j's 112
-            // ms, +9 GB. `lean_starts_from_columns` below is the same intent
-            // done right — the label's own columns, span-bounded and
-            // byte-budgeted, gathered by member otherwise, and kept in the
-            // property-column cache for the next statement.
-            // The nodes of no label are the kept membership of every node, not
-            // a walk of their records, and what the stage holds of them is on
-            // its statement's meter until it lets them go (ledger L-2081).
-            // A label's ids, and a share's copy, on the statement's meter
-            // while the stage holds them (ledger L-2068).
-            let ids: crate::HeldIds = match (&share, label) {
-                // The share itself, not a copy beside it: the driver hands
-                // each worker its own, and keeps none.
-                (Some(share), _) => crate::HeldIds::of_statement(std::sync::Arc::clone(share))?,
-                (None, None) => graph.every_node_id()?,
-                (None, Some(l)) => graph.label_ids_held(l)?,
-            };
-            // A seed whose path runs on for several hops is EXPENSIVE: SNB BI
-            // bi4's prefix walks each of its 111 countries out to ~45k
-            // memberships, one core for the whole stage, because 111 seeds sat
-            // under the split floor that keeps cheap seed sets serial.
-            let heavy_seeds = path.hops.len() >= 2;
-            // A seed a LIMIT bounds whose starts' columns are too wide to
-            // hold reads no column whole either: its members' records are
-            // read one at a time below, each judged as it is read, and the
-            // projector stops at the limit (ledger L-2126).
-            // A top-k's too (ledger L-2404).
-            if (plan.limit_bounded || plan.top_k_bounded) && !streamed {
-                if let Some(set) = lean_set.as_ref() {
-                    let props: Vec<String> = set.iter().filter(|p| !p.starts_with("__")).cloned().collect();
-                    streamed = gave_up
-                        || (!plan.top_k_holds_all(graph, params, ids.len())
-                            && crate::batch::columns_too_wide_to_hold(graph, &path.start.labels, &props, &ids)?);
+        }
+        let evaluated = if graph.property_seek_worth_probing(label) {
+            match values.evaluated(|e| eval_expr(graph, e, seed, params)) {
+                Ok(vs) => {
+                    if vs.is_some() && values.reads_a_variable() {
+                        counted!("interp.seed sought a declared key by its row's value");
+                    }
+                    vs
+                }
+                // A value the row gives that does not evaluate is
+                // left to the WHERE, which raises what it raises over
+                // the label's walk, or nothing over an empty label
+                // (ledger L-2219).
+                Err(_) if values.reads_a_variable() => None,
+                // So is a value that raises an error of value,
+                // whatever it reads (ledger L-2289): a conjunct that
+                // is False of a row hides it there.
+                Err(RunError::Eval(e)) if e.is_of_a_value() => {
+                    counted!("interp.a sought value that raised was left to the WHERE");
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        // A NULL EQUALS NOTHING: the seed's conjunct is `k = v` or
+        // `k IN vs`, on the WHERE's AND spine, so with every value
+        // null, or the list empty, no node passes it. Answered empty,
+        // as a null in the start's map is: a row whose value was null
+        // walked the label to keep none of it. A disjunction's union
+        // (ledger L-2379) likewise: every arm holds `k = v` or `k IN
+        // vs` among its own conjuncts, so with no value left no arm,
+        // and so no row, is true.
+        let evaluated = match evaluated {
+            Some(mut vs) => {
+                vs.retain(|v| !matches!(v, Value::Null));
+                if vs.is_empty() {
+                    SeedWon::Empty.count();
+                    return Ok(());
+                }
+                Some(vs)
+            }
+            None => None,
+        };
+        // A DISJUNCTION'S UNION IS SOUGHT WITH ALL ITS PREDICATES OR NOT
+        // AT ALL (ledger L-2379): what it registers is one predicate a
+        // value (`disjunction_seek_taken`), and a transaction holds a
+        // bounded number, so a union of more values than it may still
+        // register walks the label, whose read of every member is the
+        // wider record, as a writing start's list does (ledger L-2303).
+        // What it registers is kept to register once the seek is taken.
+        let disjunction = matches!(values, SeekValues::Union { .. });
+        let evaluated = match evaluated {
+            Some(vs) if disjunction && vs.len() > graph.restrictions_left() => {
+                counted!(DISJUNCTION_UNREGISTERED);
+                None
+            }
+            other => other,
+        };
+        let registers: Option<Vec<Value>> = if disjunction { evaluated.clone() } else { None };
+        let probed = if let Some(vs) = evaluated {
+            // The seed's own equality FIRST — it keeps the unscoped
+            // probe it always had when undeclared — then every OTHER
+            // key the start offers (the inline map's entries, the
+            // WHERE's other equalities), each only when DECLARED for
+            // a label this pattern requires; the most selective wins
+            // (`best_declared_seek`). The first conjunct is where the
+            // author put it, not the most selective one: the email
+            // listing's WHERE led with `classified = true` (a boolean
+            // no index orders) and its map held the 10-row `userId`.
+            let mut cands: Vec<(String, Vec<Value>)> = vec![(prop.clone(), vs)];
+            let offered = seek_candidates(graph, path, clause_where, seed, params)?;
+            // A uniqueness constraint's keys, which no declared index
+            // need cover, answered from its markers (ledger L-2167).
+            let mut all = cands.clone();
+            all.extend(offered.iter().filter(|(k, _)| k != prop).cloned());
+            // A ROW'S VALUE ON A CONSTRAINT'S KEY, whatever the order
+            // the WHERE wrote it in (ledger L-2670): `WHERE e.s IN [..]
+            // AND e.k = id` seeded on the declared `s`, whose candidates
+            // leave out a value only the row gives, and read the range
+            // of `s` a row where the markers name one node. Only where
+            // the seed, as it was chosen, found a constraint covering
+            // such a key: no other row evaluates its candidates twice.
+            if let (true, Some(var)) = (*markers_by_row, path.start.var.as_deref()) {
+                let bound: Vec<String> = seed.keys().filter(|k| k.as_str() != var).cloned().collect();
+                for (k, v) in seek_candidates_reading(graph, path, clause_where, seed, params, &bound)? {
+                    if !all.iter().any(|(have, _)| *have == k) {
+                        all.push((k, v));
+                    }
                 }
             }
-            let lean = if streamed {
-                counted!("interp.seed driven a member at a time: its filter's columns are too wide to hold");
-                if plan.top_k_bounded {
-                    counted!("interp.seed of a top-k driven a member at a time: its starts' columns are too wide to hold");
+            match marker_seek(graph, &path.start.labels, &all)? {
+                Some((w, ids)) => Some((w, ids, SeedWon::Marker)),
+                None => {
+                    for (k, v) in offered {
+                        if k != *prop && graph.declared_scope_for(&path.start.labels, &k)?.is_some() {
+                            cands.push((k, v));
+                        }
+                    }
+                    best_declared_seek_kind(graph, &path.start.labels, &cands, crate::PROPERTY_SEEK_MAX_PROBE)?
                 }
-                None
-            } else {
-                lean_starts_from_columns(graph, &ids, &path.start, lean_set.as_ref(), &extra_labels, &presence_only, params)?
-            };
-            match lean {
-                Some(starts) => {
-                    drive_seeds(graph, plan, starts, heavy_seeds, &handle_start, sink)
+            }
+        } else {
+            None
+        };
+        if let Some((winner, ids, won)) = probed {
+            let use_index = graph.property_seek_wins(label, ids.len());
+            if use_index {
+                if let Some(vs) = &registers {
+                    disjunction_seek_taken(graph, &path.start.labels, prop, vs);
                 }
-                None => drive_seed_ids(
+                seed_chose_later(winner);
+                sometimes!("interp.seed sought a property index", true);
+                won.count();
+                match lean_starts_from_columns(
                     graph,
-                    plan,
                     &ids,
-                    start_set.as_ref(),
-                    heavy_seeds,
-                    streamed,
-                    &handle_start,
-                    sink,
-                ),
+                    &path.start,
+                    lean_set,
+                    extra_labels,
+                    presence_only,
+                    params,
+                )? {
+                    Some(starts) => {
+                        for n in starts {
+                            handle_start(n, sink)?;
+                        }
+                    }
+                    None => {
+                        for id in ids {
+                            if let Some(n) = mat_node(graph, id, start_set)? {
+                                handle_start(n, sink)?;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
             }
         }
+        // The probe declined (non-indexable value) or the label is
+        // smaller: fall through to the label scan below.
+    }
+    // An index-served point lookup, when the probe answers AND beats
+    // the label scan; the label path is the always-correct fallback.
+    if let Seed::IndexEq {
+        key,
+        label_fallback,
+    } = seed_plan
+    {
+        // Every key the start offers — the map's entries (the plan's
+        // `key` is the first of them) and the WHERE's equalities —
+        // kept when it IS the plan's key or is DECLARED for a label
+        // this pattern requires: the most selective under the seek
+        // cap wins (`best_declared_seek`). The map's first key used to
+        // be the ONLY probe, and on `{nodeType: 'email', userId: $u}`
+        // it answered 38k of the label's 38.5k ids, "won", and every
+        // shape on that start materialised 38k email records.
+        let offered = seek_candidates(graph, path, clause_where, seed, params)?;
+        let mut declared_offered = false;
+        for (k, _) in &offered {
+            if graph.declared_scope_for(&path.start.labels, k)?.is_some() {
+                declared_offered = true;
+                break;
+            }
+        }
+        // A uniqueness constraint's keys, which no declared index
+        // need cover, answered from its markers (ledger L-2167).
+        let mut probed: Option<(usize, Vec<u64>, SeedWon)> = marker_seek(graph, &path.start.labels, &offered)?
+            .map(|(w, ids)| (w, ids, SeedWon::Marker));
+        if probed.is_none() {
+            let cands: Vec<(String, Vec<Value>)> = {
+                let mut c = Vec::new();
+                for (k, v) in offered {
+                    if k == *key || graph.declared_scope_for(&path.start.labels, &k)?.is_some() {
+                        c.push((k, v));
+                    }
+                }
+                c
+            };
+            probed = best_declared_seek_kind(graph, &path.start.labels, &cands, crate::PROPERTY_SEEK_MAX_PROBE)?;
+        }
+        // An undeclared first key is not probed beside a declared one
+        // (ledger L-2206): its index is one nobody declared.
+        let key_declared = graph.declared_scope_for(&path.start.labels, key)?.is_some();
+        if probed.is_none() && (key_declared || !declared_offered) {
+            // Nothing under the cap: the map's first key exactly as
+            // before — uncapped, scoped when declared — so a wide
+            // single-key map keeps the probe-vs-label decision it had.
+            let probe_value = match &path.start.props {
+                Some(Expr::Map(entries)) => entries
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, e)| eval_expr(graph, e, seed, params))
+                    .transpose()?,
+                _ => None,
+            };
+            if let Some(v) = probe_value {
+                // Fix 71: an UNDECLARED key's probe walks the
+                // PARTITION-WIDE index, and its answer only wins when
+                // it is no wider than the label (`use_index` below)
+                // — so it is capped at the label's size + 1: over
+                // that it would lose anyway, and every id it
+                // extracted would be dropped. `MATCH (n:Rapids
+                // {userId: $u}) …` — no index on either engine — pulled
+                // the user's ~20k ids across every label out of the
+                // `userId` index to keep none of them for an
+                // 834-member label (1.8 ms against Neo4j's 0.5 for
+                // 0 rows).
+                let fallback_cap: Option<usize> = label_fallback
+                    .and_then(|ix| path.start.labels.get(ix))
+                    .map(|l| graph.count_label_nodes(l) as usize + 1);
+                let declared_at = graph.declared_scope_for(&path.start.labels, key)?;
+                let won = if declared_at.is_some() { SeedWon::Declared } else { SeedWon::Undeclared };
+                probed = match declared_at.as_deref() {
+                    Some(l) => {
+                        counted!("interp.seed probed a declared scoped index");
+                        graph.index_probe_eq_scoped(key, &v, None, Some(l))?
+                    }
+                    None => {
+                        let r = probe_undeclared(graph, key, &v, fallback_cap, &path.start.labels)?;
+                        if r.is_none() && fallback_cap.is_some() {
+                            counted!("interp.seed undeclared probe capped at the label");
+                        }
+                        r
+                    }
+                }
+                .map(|ids| (0, ids, won));
+            }
+        }
+        if let Some((winner, ids, won)) = probed {
+            let label =
+                label_fallback.and_then(|ix| path.start.labels.get(ix).map(String::as_str));
+            let use_index = match label {
+                Some(l) => graph.count_label_nodes(l) >= ids.len() as u64,
+                None => true,
+            };
+            if use_index {
+                seed_chose_later(winner);
+                sometimes!("interp.seed probed a range index", true);
+                won.count();
+                match lean_starts_from_columns(
+                    graph,
+                    &ids,
+                    &path.start,
+                    lean_set,
+                    extra_labels,
+                    presence_only,
+                    params,
+                )? {
+                    Some(starts) => {
+                        for n in starts {
+                            handle_start(n, sink)?;
+                        }
+                    }
+                    None => {
+                        for id in ids {
+                            if let Some(n) = mat_node(graph, id, start_set)? {
+                                handle_start(n, sink)?;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    // Fix 49: the existence probe's constant end names the starts —
+    // walk the reversed path once (its start seeks; `w` is its last
+    // node), keep the label's members, and start from those ids in
+    // id order, exactly the order the label scan would have visited
+    // them in. The conjunct itself still runs per candidate.
+    if let Seed::ExistsProbe { path: rp, .. } = seed_plan {
+        let sv = path
+            .start
+            .var
+            .as_deref()
+            .expect("an existence probe names its start");
+        // Fix 68: only the IDS of `sv` are read from the probe's
+        // rows, so every node of the reversed path binds to an
+        // EMPTY demand (labels and map keys alone — a bare end is
+        // built from its adjacency, no record read) and no
+        // relationship record is fetched. The walk that seeded the
+        // KM listing decoded all 197 items and their 197
+        // FORAGES_IN records in full to keep 197 ids.
+        let mut lean: BTreeMap<String, VarDemand> = BTreeMap::new();
+        for v in path_vars(rp) {
+            lean.insert(v, VarDemand::Props(Default::default()));
+        }
+        counted!("interp.seed probe walked its path lean");
+        // The probe is the predicate's only read: its conjunct is
+        // pruned from the WHERE (`strip_conjunct`), and no start it
+        // did not name is tested. So its start, the predicate's
+        // constant end, registers by its map as any start with no
+        // WHERE does (ledger L-2451): an end made meanwhile and joined
+        // to a start the probe never reached refuses the commit, and
+        // a start joined to an end it walked refuses on that end's
+        // range (ledger L-2285).
+        let probe_rows = match_path_with(graph, rp, seed, params, false, Some(&lean), StartWhere::NoWhere)?;
+        let mut ids: Vec<u64> = probe_rows
+            .iter()
+            .filter_map(|r| match r.get(sv) {
+                Some(Value::Node { id, .. }) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if !path.start.labels.is_empty() {
+            let members = graph.members_all(&path.start.labels)?;
+            ids.retain(|id| graph.members_contains(&members, *id));
+        }
+        counted!("interp.seed driven from an existence probe's constant end");
+        SeedWon::ExistsEnd.count();
+        match lean_starts_from_columns(
+            graph,
+            &ids,
+            &path.start,
+            lean_set,
+            extra_labels,
+            presence_only,
+            params,
+        )? {
+            Some(starts) => {
+                for n in starts {
+                    handle_start(n, sink)?;
+                }
+            }
+            None => {
+                for id in ids {
+                    if let Some(n) = mat_node(graph, id, start_set)? {
+                        handle_start(n, sink)?;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    let label = match seed_plan {
+        Seed::Label(ix) => path.start.labels.get(*ix).map(String::as_str),
+        Seed::IndexEq {
+            label_fallback: Some(ix),
+            ..
+        }
+        | Seed::PropEq {
+            label_fallback: Some(ix),
+            ..
+        }
+        | Seed::ExistsProbe {
+            label_fallback: Some(ix),
+            ..
+        } => path.start.labels.get(*ix).map(String::as_str),
+        _ => path.start.labels.first().map(String::as_str),
+    };
+    // A PARALLEL AGGREGATION WORKER'S SHARE of this scan
+    // (`parallel_aggregate_stage`): the ids its driver cut from this
+    // label's members, in their order. Taken once — by this, the
+    // stage's first scan — and only when it is THIS label's: a scan
+    // of another (a path turned around) leaves it for the driver to
+    // find unused, and the stage is driven serially instead.
+    let share: Option<std::sync::Arc<Vec<u64>>> = SEED_SHARE.with(|r| {
+        let mut r = r.borrow_mut();
+        let mine = matches!((r.as_ref(), label), (Some((l, _)), Some(this)) if l == this);
+        if mine { r.take().map(|(_, ids)| ids) } else { None }
+    });
+    if share.is_some() {
+        counted!("interp.seed scan took a parallel aggregation's share");
+    }
+    // The column-filtered seed: the WHERE conjuncts reading only the
+    // start variable are evaluated from columns first, and only the
+    // survivors are materialised (sound prefilter — the full WHERE
+    // still runs at its position). The start's INLINE MAP joins the
+    // conjuncts, entry by entry, when its values read no variable:
+    // `(t:Lily {userId: $u})` with no index on the key reached
+    // this scan and materialised the whole label in full (517 records
+    // per statement on the mirror) for `node_satisfies` to test the
+    // map, where the WHERE form of the same test read one cached
+    // column. The map is still tested per candidate afterwards.
+    // Set when a LIMIT bounds the stage and the seed's filter reads
+    // columns too wide to hold: the seed is then driven a member at a
+    // time, each judged by the WHERE as it is read, and the projector
+    // stops it at the limit (ledger L-2126).
+    let mut streamed = false;
+    // Set when the seed's filter walk gave up at its share (ledger
+    // L-2404): what it kept, or the label, is then driven a member at
+    // a time by a stage that holds skip + limit rows, unjudged — the
+    // window that judged the walk narrow was wrong.
+    let mut gave_up = false;
+    if let Some(sv) = path.start.var.as_deref() {
+        let mut conj = Vec::new();
+        if let Some(w) = clause_where {
+            conjuncts_of(w, &mut conj);
+        }
+        if let Some(Expr::Map(entries)) = &path.start.props {
+            for (k, e) in entries {
+                let mut fv = Vec::new();
+                free_vars(e, &mut Vec::new(), &mut fv);
+                if fv.is_empty() {
+                    counted!("interp.seed column filter took the pattern map");
+                    conj.push(Expr::Bin(
+                        engram_cypher::BinOp::Eq,
+                        Box::new(Expr::Prop(
+                            Box::new(Expr::Var(sv.to_string())),
+                            k.clone(),
+                        )),
+                        Box::new(e.clone()),
+                    ));
+                }
+            }
+        }
+        let own: Vec<Expr> = conj
+            .into_iter()
+            .filter(|c| !contains_opaque(c) && conjunct_only_on(c, sv))
+            .collect();
+        // The filter is made of the conjuncts the column evaluator
+        // takes; the others are left to the WHERE (ledger L-2284).
+        let (own, left_out) = conjuncts_the_filter_takes(graph, own, sv);
+        if !own.is_empty() {
+            // One conjunct per WHERE term and per key of the inline
+            // map — as many as the statement wrote, joined shallow.
+            let pred = Expr::join(own, Expr::And).expect("non-empty");
+            let mut won = SeedWon::Label;
+            if let Some(ids) = crate::batch::filter_ids(
+                graph,
+                &path.start.labels,
+                sv,
+                &pred,
+                params,
+                plan.limit_bounded.then_some(&mut streamed),
+                Some(&mut won),
+                left_out,
+                &mut gave_up,
+            )? {
+                won.count();
+                let ids = match &share {
+                    Some(share) => std::sync::Arc::new(
+                        ids.iter()
+                            .copied()
+                            .filter(|id| share.binary_search(id).is_ok())
+                            .collect::<Vec<u64>>(),
+                    ),
+                    None => ids,
+                };
+                // WHAT THE FILTER KEPT IS READ A MEMBER AT A TIME where
+                // a LIMIT bounds the stage and the starts' columns
+                // are too wide to hold (ledgers L-2126, L-2284). The
+                // rule the walk of a label has below, which this
+                // road did not: a filter that keeps most of a label
+                // of large texts bound them all from columns, whole,
+                // for a stage that wants one row. Each start is
+                // judged by the WHERE as it is read and the
+                // projector stops the drive at the limit. A top-k's
+                // projector holds skip + limit rows as it reads every
+                // start (ledger L-2404).
+                if (plan.limit_bounded || plan.top_k_bounded) && graph.seed_filter_by_conjunct_enabled() {
+                    if let Some(set) = lean_set {
+                        let props: Vec<String> =
+                            set.iter().filter(|p| !p.starts_with("__")).cloned().collect();
+                        if gave_up
+                            || (!plan.top_k_holds_all(graph, params, ids.len())
+                                && crate::batch::columns_too_wide_to_hold(
+                                    graph,
+                                    &path.start.labels,
+                                    &props,
+                                    &ids,
+                                )?)
+                        {
+                            counted!(
+                                "interp.seed driven a member at a time over what its filter kept: its starts' columns are too wide to hold"
+                            );
+                            if plan.top_k_bounded {
+                                counted!(
+                                    "interp.seed of a top-k driven a member at a time: its starts' columns are too wide to hold"
+                                );
+                            }
+                            // In id order, each start once: the
+                            // order a walk of the label drives, and
+                            // what binding them from columns gave.
+                            // A probe of one key answers so already
+                            // (each sorts what it gathers); a
+                            // composite's, inside a transaction
+                            // that has written, puts that
+                            // transaction's nodes after its own.
+                            // The drive is held to the one order
+                            // whatever sought its ids.
+                            let mut ids: Vec<u64> = ids.to_vec();
+                            ids.sort_unstable();
+                            ids.dedup();
+                            return drive_seed_ids(
+                                graph,
+                                plan,
+                                &ids,
+                                start_set,
+                                path.hops.len() >= 2,
+                                true,
+                                handle_start,
+                                sink,
+                            );
+                        }
+                    }
+                }
+                match lean_starts_from_columns(
+                    graph,
+                    &ids,
+                    &path.start,
+                    lean_set,
+                    extra_labels,
+                    presence_only,
+                    params,
+                )? {
+                    Some(starts) => {
+                        for n in starts {
+                            handle_start(n, sink)?;
+                        }
+                    }
+                    None => {
+                        for id in ids.iter() {
+                            if let Some(n) = mat_node(graph, *id, start_set)? {
+                                handle_start(n, sink)?;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    // Past every seek: the start walks its label, or every node.
+    if label.is_some() {
+        SeedWon::Label.count();
+    } else {
+        SeedWon::AllNodes.count();
+    }
+    // Fix 52: a plain limit over a lone label scan needs only its
+    // first `cap` members — the batch path below would assemble the
+    // WHOLE label's columns first, and the column-bound start below
+    // would read whole columns for a handful of rows.
+    let seed_cap = if matches!(seed_plan, Seed::Label(_)) {
+        plan.seed_cap(graph, params)?
+    } else {
+        None
+    };
+    if let Some(cap) = seed_cap {
+        // The seed's ids on its statement's meter for as long as the
+        // loop below holds them (the re-review of ledger L-2068):
+        // a plain limit is no bound, and its ids were held on none.
+        let ids: crate::HeldIds = match (&share, label) {
+            // A share: the ids its driver cut from this label's
+            // members, in their order, the first `cap` of them
+            // driven. The share itself is charged, not a copy beside
+            // it: the driver hands each worker its own.
+            (Some(share), _) => crate::HeldIds::of_statement(std::sync::Arc::clone(share))?,
+            // The first `cap` of every node's id, from the kept
+            // membership of every node (ledger L-2081): a copy the
+            // seed holds alone.
+            (None, None) => crate::HeldIds::of_statement(std::sync::Arc::new(
+                graph.every_node_id()?.iter().copied().take(cap).collect(),
+            ))?,
+            // The label's first `cap`, its walk stopped there (ledger
+            // L-2068).
+            (None, Some(l)) => graph.label_ids_first(l, cap)?,
+        };
+        counted!("interp.seed scan cut at the plain limit");
+        for id in ids.iter().take(cap) {
+            if let Some(n) = mat_node(graph, *id, start_set)? {
+                handle_start(n, sink)?;
+            }
+        }
+        return Ok(());
+    }
+    // Fix 61: the "candidate batch" path that stood here — one
+    // PARTITION-WIDE column scan per demanded property plus the
+    // label-set column, filtered to the label's members — is
+    // retired. Its share gate (the label must be a quarter of all
+    // nodes) admitted the 15k-member Anvil label on the paged
+    // mirror, and the moment fix 56 gave the visibility listing's
+    // `w` a property demand, its seed walked the whole 5M-record
+    // store six times: 341k block misses, 96 s against Neo4j's 112
+    // ms, +9 GB. `lean_starts_from_columns` below is the same intent
+    // done right — the label's own columns, span-bounded and
+    // byte-budgeted, gathered by member otherwise, and kept in the
+    // property-column cache for the next statement.
+    // The nodes of no label are the kept membership of every node, not
+    // a walk of their records, and what the stage holds of them is on
+    // its statement's meter until it lets them go (ledger L-2081).
+    // A label's ids, and a share's copy, on the statement's meter
+    // while the stage holds them (ledger L-2068).
+    let ids: crate::HeldIds = match (&share, label) {
+        // The share itself, not a copy beside it: the driver hands
+        // each worker its own, and keeps none.
+        (Some(share), _) => crate::HeldIds::of_statement(std::sync::Arc::clone(share))?,
+        (None, None) => graph.every_node_id()?,
+        (None, Some(l)) => graph.label_ids_held(l)?,
+    };
+    // A seed whose path runs on for several hops is EXPENSIVE: SNB BI
+    // bi4's prefix walks each of its 111 countries out to ~45k
+    // memberships, one core for the whole stage, because 111 seeds sat
+    // under the split floor that keeps cheap seed sets serial.
+    let heavy_seeds = path.hops.len() >= 2;
+    // A seed a LIMIT bounds whose starts' columns are too wide to
+    // hold reads no column whole either: its members' records are
+    // read one at a time below, each judged as it is read, and the
+    // projector stops at the limit (ledger L-2126).
+    // A top-k's too (ledger L-2404).
+    if (plan.limit_bounded || plan.top_k_bounded) && !streamed {
+        if let Some(set) = lean_set {
+            let props: Vec<String> = set.iter().filter(|p| !p.starts_with("__")).cloned().collect();
+            streamed = gave_up
+                || (!plan.top_k_holds_all(graph, params, ids.len())
+                    && crate::batch::columns_too_wide_to_hold(graph, &path.start.labels, &props, &ids)?);
+        }
+    }
+    let lean = if streamed {
+        counted!("interp.seed driven a member at a time: its filter's columns are too wide to hold");
+        if plan.top_k_bounded {
+            counted!("interp.seed of a top-k driven a member at a time: its starts' columns are too wide to hold");
+        }
+        None
+    } else {
+        lean_starts_from_columns(graph, &ids, &path.start, lean_set, extra_labels, presence_only, params)?
+    };
+    match lean {
+        Some(starts) => {
+            drive_seeds(graph, plan, starts, heavy_seeds, handle_start, sink)
+        }
+        None => drive_seed_ids(
+            graph,
+            plan,
+            &ids,
+            start_set,
+            heavy_seeds,
+            streamed,
+            handle_start,
+            sink,
+        ),
     }
 }
 
@@ -32402,7 +35846,7 @@ fn creator_date_page_stage<'a>(
             };
             let mut fv = Vec::new();
             free_vars_of(e, &mut fv);
-            if !fv.is_empty() || e.has_subquery() {
+            if !fv.is_empty() || contains_opaque(e) {
                 return Ok(false);
             }
             let v = eval_expr(graph, e, &input[0], params)?;
@@ -33022,6 +36466,17 @@ impl<'a> RelHop<'a> {
                 continue;
             }
             let mut row = seed.clone();
+            // AN END THE PATTERN TESTS, BESIDE A START IT DOESN'T, IS TESTED
+            // FIRST: a start is read for no relationship that leads elsewhere.
+            let mut b = None;
+            if self.end_constrained && !self.start_constrained {
+                let read = mat_node(graph, b_id, self.end_set.as_ref())?.ok_or(GraphError::Missing("node", b_id))?;
+                if !node_satisfies(graph, &read, end_pat, seed, params)? {
+                    counted!("interp.a relationship's start was not read: its end is not the pattern's");
+                    continue;
+                }
+                b = Some(read);
+            }
             // The start is read when the pattern tests it or binds it. (A scan
             // drives only a start the pattern leaves unconstrained and unbound;
             // a relationship looked up by its id is held to whatever the
@@ -33039,11 +36494,16 @@ impl<'a> RelHop<'a> {
                 }
             }
             if self.end_constrained || end_pat.var.is_some() {
-                let b = mat_node(graph, b_id, self.end_set.as_ref())?
-                    .ok_or(GraphError::Missing("node", b_id))?;
-                if !node_satisfies(graph, &b, end_pat, seed, params)? {
-                    continue;
-                }
+                let b = match b {
+                    Some(tested) => tested,
+                    None => {
+                        let read = mat_node(graph, b_id, self.end_set.as_ref())?.ok_or(GraphError::Missing("node", b_id))?;
+                        if !node_satisfies(graph, &read, end_pat, seed, params)? {
+                            continue;
+                        }
+                        read
+                    }
+                };
                 if let Some(v) = &end_pat.var {
                     if self.end_bound.is_none() {
                         row.insert(v.clone(), b);
@@ -33131,7 +36591,7 @@ fn sought_rel_id(
     }
     match eval_expr(graph, &other, row, params).ok()? {
         Value::Int(i) if i >= 0 => Some(i as u64),
-        Value::Str(t) => t.strip_prefix("r:").and_then(|d| d.parse::<u64>().ok()),
+        Value::Str(t) => graph.own_id('r', &t),
         _ => None,
     }
 }
@@ -33145,14 +36605,15 @@ fn sought_rel_id(
 /// start the pattern leaves unconstrained and unbound) — unless the hop is
 /// pinned to ONE, by the id the WHERE names (`sought`, see
 /// [`sought_rel_id`]) or by a relationship variable the row already binds,
-/// and then that one is looked up and nothing is scanned.
+/// or to those a declared index names (`sought` too, [`rel_seek`]): then they
+/// are looked up and nothing is scanned.
 fn rel_driven_stream(
     graph: &Graph,
     path: &PathPattern,
     plan: &StagePlan,
     seed: &Row,
     params: &BTreeMap<String, Value>,
-    sought: Option<u64>,
+    sought: Option<&[u64]>,
     sink: RowSink,
 ) -> Result<(), RunError> {
     let (rel_pat, end_pat) = &path.hops[0];
@@ -33173,17 +36634,22 @@ fn rel_driven_stream(
         counted!("interp.streamed hop to an end that is no node matched nothing");
         return Ok(());
     }
-    // PINNED TO ONE RELATIONSHIP: one get, and the scan below never starts.
-    // (A relationship variable bound to something that is not a relationship
-    // — a null carried out of an OPTIONAL MATCH — matches nothing.)
-    let pinned: Option<Option<u64>> = match sought {
-        Some(id) => Some(Some(id)),
-        None => hop.rel_bound,
-    };
-    if let Some(id) = pinned {
-        if sought.is_none() {
-            counted!("interp.hop pinned to a bound relationship read it by its id");
+    // PINNED TO SOME RELATIONSHIPS: a get for each, and the scan below never
+    // starts. (A relationship variable bound to something that is not a
+    // relationship — a null carried out of an OPTIONAL MATCH — matches nothing.)
+    if let Some(ids) = sought {
+        for (i, &id) in ids.iter().enumerate() {
+            if crate::cancel::every(i as u32) {
+                crate::cancel::check()?;
+            }
+            if let Some(rel) = hop.lookup(id)? {
+                hop.offer(rel, &mut *sink)?;
+            }
         }
+        return Ok(());
+    }
+    if let Some(id) = hop.rel_bound {
+        counted!("interp.hop pinned to a bound relationship read it by its id");
         if let Some(rel) = id.map(|id| hop.lookup(id)).transpose()?.flatten() {
             hop.offer(rel, sink)?;
         }
@@ -33228,9 +36694,8 @@ type HopLeanPlan = (
         std::sync::Arc<Vec<u64>>,
         Option<std::collections::BTreeSet<String>>,
     )>,
-    // Ledger L-2313: the resolved set is `resolve_constant_end`'s, the same
-    // for every row; not a seed's pinned end nor a membership list.
-    bool,
+    // Where the resolved set came from.
+    EndsFrom,
 );
 
 /// Which end of a both-ends-bound leg the statement's first-hop memo already
@@ -33426,21 +36891,35 @@ fn hop0_memo_key(
     // row brings a fresh allocation, and an address can also be REUSED by a
     // different pattern (§27's bug, ledger L-2428). The conjuncts name the
     // row's variables whose values follow.
-    let site = crate::site::site_of(graph, Said::Hop(path, conds), params)?;
+    //
+    // And with what was asked of the hop's relationships (ledger L-2777): an end
+    // reached only through one refused there is not among the survivors, so they
+    // answer for a clause that asks the same of them and for no other.
+    let asked: Vec<&Expr> = match (rel_pat.var.as_deref(), clause_where) {
+        (Some(v), Some(w)) if graph.rel_predicate_pushdown_enabled() => conditions_on_the_relationship(w, v),
+        _ => Vec::new(),
+    };
+    let with_asked: Vec<Expr>;
+    let said: &[Expr] = if asked.is_empty() {
+        conds
+    } else {
+        with_asked = conds.iter().chain(asked).cloned().collect();
+        &with_asked
+    };
+    let site = crate::site::site_of(graph, Said::Hop(path, said), params)?;
     Some((site.key(), start, row_key))
 }
 
-thread_local! {
-    static HOP0_MEMO: std::cell::RefCell<Vec<(Hop0Key, std::sync::Arc<Vec<u64>>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
+/// The survivors kept, by key (`HOP0_MEMO`), and what they hold, shared with
+/// the rows that read them as a far half's is ([`MiddleSlot::Built`]).
+type Hop0Memo = Vec<(Hop0Key, std::sync::Arc<Vec<u64>>, SharedHeld)>;
 
-fn hop0_memo_lookup(key: &Hop0Key) -> Option<std::sync::Arc<Vec<u64>>> {
+fn hop0_memo_lookup(key: &Hop0Key) -> Option<(std::sync::Arc<Vec<u64>>, SharedHeld)> {
     HOP0_MEMO.with(|m| {
         m.borrow()
             .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| std::sync::Arc::clone(v))
+            .find(|(k, ..)| k == key)
+            .map(|(_, v, held)| (std::sync::Arc::clone(v), held.clone()))
     })
 }
 
@@ -33448,11 +36927,16 @@ fn hop0_memo_store(key: Hop0Key, ids: std::sync::Arc<Vec<u64>>) {
     HOP0_MEMO.with(|m| {
         let mut m = m.borrow_mut();
         // entries from an older era can never match again
-        m.retain(|(k, _)| k.0.era() == key.0.era());
+        m.retain(|(k, ..)| k.0.era() == key.0.era());
         if m.len() >= 64 {
             m.clear();
         }
-        m.push((key, ids));
+        let bytes = ids.capacity() * std::mem::size_of::<u64>() + key.2.capacity() + std::mem::size_of::<Hop0Key>();
+        let Some(held) = MemoHeld::of(bytes as u64) else {
+            counted!("interp.hop end survivors were not kept: their statement's share is for its rows");
+            return;
+        };
+        m.push((key, ids, SharedHeld::new(held)));
     });
 }
 
@@ -33500,7 +36984,7 @@ fn early_hop_filters(path: &PathPattern, clause_where: Option<&Expr>, seed: &Row
     let mut out: Vec<Vec<Expr>> = vec![Vec::new(); k];
     let mut any = false;
     for c in parts {
-        if c.has_subquery() || calls_nondeterministic(&c) {
+        if contains_opaque(&c) || calls_nondeterministic(&c) {
             continue;
         }
         let mut fv = Vec::new();
@@ -33539,6 +37023,9 @@ fn hops_stream(
     hop_sets: &[Option<std::collections::BTreeSet<String>>],
     hop_lean: &[HopLeanPlan],
     early: &[Vec<Expr>],
+    // The clause's WHERE, for what it says of a hop's relationship alone
+    // (`expand_var_length`'s `rel_where`).
+    rel_where: Option<&Expr>,
     recorder: Option<&std::cell::RefCell<Vec<u64>>>,
     want_trail: bool,
     // The trail's nodes are bound bare (`bare_trail_paths`).
@@ -33617,6 +37104,7 @@ fn hops_stream(
                     hop_sets,
                     hop_lean,
                     early,
+                    rel_where,
                     recorder,
                     want_trail,
                     bare_trail,
@@ -33629,9 +37117,9 @@ fn hops_stream(
             },
         );
     }
-    let (rel_lean, resolved, constant_ends) = match hop_lean.get(hop) {
-        Some((lean, r, constant)) => (lean.as_ref(), r.as_ref(), *constant),
-        None => (None, None, false),
+    let (rel_lean, resolved, ends_from) = match hop_lean.get(hop) {
+        Some((lean, r, from)) => (lean.as_ref(), r.as_ref(), *from),
+        None => (None, None, EndsFrom::Row),
     };
     expand_var_length(
         graph,
@@ -33647,9 +37135,10 @@ fn hops_stream(
         bare_trail,
         hop_sets.get(hop).and_then(|o| o.as_ref()),
         rel_lean,
+        rel_where,
         resolved.map(|(ids, _)| ids.as_slice()),
         resolved.and_then(|(_, props)| props.as_ref()),
-        constant_ends,
+        ends_from,
         None,
         &mut |p2| {
             hops_stream(
@@ -33658,6 +37147,7 @@ fn hops_stream(
                 hop_sets,
                 hop_lean,
                 early,
+                rel_where,
                 recorder,
                 want_trail,
                 bare_trail,
@@ -33684,6 +37174,14 @@ struct StreamProjector<'a> {
     items: Option<Vec<(String, Expr)>>,
     columns: Vec<String>,
     aggregating: bool,
+    /// The grouping keys that draw, each under a name no statement can spell
+    /// (ledger L-2760): `RETURN toInteger(rand() * 3) AS k, count(*)` is
+    /// drawn once a row, bound in the row, and grouped by and output under
+    /// that name. Read as written, a group's key was drawn again from its
+    /// first row as it was output: groups of one key, and counts under
+    /// another's. Boxed: most projections draw no key, and a projector's size
+    /// is its makers' frames' (the assertion after this struct).
+    drawn_keys: Option<Box<DrawnKeys>>,
     // Non-aggregating state.
     buf: Box<RowBuf>,
     /// Early drop bound for plain LIMIT (no order, no distinct): rows past
@@ -33791,6 +37289,18 @@ struct StreamProjector<'a> {
     /// values or every mebibyte ([`crate::stmt_memory::KeptCharge`]): a
     /// collect inside one group grew past every row bound uncounted.
     kept: crate::stmt_memory::KeptCharge,
+}
+
+/// A projector's grouping keys that draw, each with its hidden name
+/// ([`StreamProjector::drawn_keys`], ledger L-2760).
+#[derive(Default)]
+struct DrawnKeys(Vec<(String, Expr)>);
+
+impl StreamProjector<'_> {
+    /// The grouping keys that draw, each with its hidden name.
+    fn keys_drawn(&self) -> &[(String, Expr)] {
+        self.drawn_keys.as_ref().map_or(&[], |k| k.0.as_slice())
+    }
 }
 
 /// A projector's size is a frame's: an unoptimised build gives every
@@ -33960,6 +37470,9 @@ pub(crate) enum AggState {
         int: i64,
         float: f64,
         any_float: bool,
+        /// Whether any value has come: a fold that has seen none may turn out
+        /// to be one of durations.
+        any: bool,
         /// The least and greatest running integer total this fold has held
         /// (0 before the first value): what a partial fold of a LATER share
         /// needs to say whether the serial order would have overflowed
@@ -33978,6 +37491,13 @@ pub(crate) enum AggState {
         n: u64,
         /// As `Sum`'s `floats`: a partial fold's addends, in arrival order.
         addends: Option<Vec<f64>>,
+    },
+    /// What a `Sum` or an `Avg` (`mean`) becomes at its first value, where
+    /// that is a duration. Inline, and no wider than a `Sum` (asserted
+    /// below), so that what a group is charged for its accumulators covers it.
+    Durations {
+        mean: bool,
+        total: engram_cypher::DurationTotal,
     },
     Min(Option<Value>),
     Max(Option<Value>),
@@ -34085,9 +37605,25 @@ impl SiteAcc {
     /// `lo` and `hi`: an earlier total `P` and a later partial whose totals
     /// spanned `[lo, hi]` put the serial order's in `[P + lo, P + hi]` for
     /// that stretch, both ends reached, so the check is exact); and float
-    /// sums that were ADDED rather than deferred, which do not associate.
+    /// sums that were ADDED rather than deferred, which do not associate; and
+    /// one that came to durations, which the serial fold adds, or refuses
+    /// beside a number, in its own order.
     pub(crate) fn merge_in_order(&mut self, later: SiteAcc) -> Result<bool, RunError> {
         match (self, later) {
+            (
+                SiteAcc::Stream {
+                    state: AggState::Durations { .. },
+                    ..
+                },
+                _,
+            )
+            | (
+                _,
+                SiteAcc::Stream {
+                    state: AggState::Durations { .. },
+                    ..
+                },
+            ) => Ok(false),
             (
                 SiteAcc::Stream {
                     distinct: None,
@@ -34096,6 +37632,7 @@ impl SiteAcc {
                             int,
                             float,
                             any_float,
+                            any,
                             lo,
                             hi,
                             floats,
@@ -34108,6 +37645,7 @@ impl SiteAcc {
                             int: b,
                             float: fb,
                             any_float: xb,
+                            any: any_later,
                             lo: lb,
                             hi: hb,
                             floats: later_floats,
@@ -34136,6 +37674,7 @@ impl SiteAcc {
                 *hi = (*hi).max(high as i64);
                 *int = (base + i128::from(b)) as i64;
                 *any_float |= xb;
+                *any |= any_later;
                 Ok(true)
             }
             (
@@ -34409,7 +37948,7 @@ impl SiteAcc {
     pub(crate) fn finish(self, site: &AggSite) -> Result<Value, RunError> {
         Ok(match self {
             SiteAcc::CountStar(n) | SiteAcc::CountMembers { n, .. } => Value::Int(n),
-            SiteAcc::Stream { state, .. } => state.finish(),
+            SiteAcc::Stream { state, .. } => state.finish()?,
             SiteAcc::Values(vals) => fold_aggregate_values(&site.name, site.distinct, vals)?,
         })
     }
@@ -34501,6 +38040,7 @@ impl SiteAcc {
                 int: 0,
                 float: 0.0,
                 any_float: false,
+                any: false,
                 lo: 0,
                 hi: 0,
                 floats: None,
@@ -34524,6 +38064,16 @@ impl SiteAcc {
         }
     }
 }
+
+// A group is charged for its accumulators by their size, once, before a value
+// is folded: the state one of them becomes may hold nothing beside it.
+// Held to what it was before there were durations: 64 bytes, or a least or
+// greatest value and its tag, where that is more.
+const _: () = {
+    let of_a_value = std::mem::size_of::<Option<Value>>() + 8;
+    let held = if of_a_value > 64 { of_a_value } else { 64 };
+    assert!(std::mem::size_of::<AggState>() <= held);
+};
 
 // A member count rides in every group's accumulators: it must not widen
 // them. Its fields are smaller than the DISTINCT set a Stream carries.
@@ -34550,18 +38100,39 @@ impl AggState {
     /// Fold one non-null value in — the same arithmetic, error messages
     /// and tie rules as `fold_aggregate_values`, applied per row.
     fn push(&mut self, v: Value) -> Result<(), RunError> {
+        if matches!(v, Value::Duration { .. }) {
+            let mean = match self {
+                AggState::Sum { any: false, .. } => Some(false),
+                AggState::Avg { n: 0, .. } => Some(true),
+                _ => None,
+            };
+            if let Some(mean) = mean {
+                *self = AggState::Durations {
+                    mean,
+                    total: engram_cypher::DurationTotal::default(),
+                };
+            }
+        }
         match self {
+            AggState::Durations { mean, total } => {
+                if !total.add(&v)? {
+                    let name = if *mean { "avg" } else { "sum" };
+                    return Err(not_added(name, &v, true));
+                }
+            }
             AggState::Count(n) => *n += 1,
             AggState::Collect(vals) => crate::stmt_memory::push_growing(vals, v)?,
             AggState::Sum {
                 int,
                 float,
                 any_float,
+                any,
                 lo,
                 hi,
                 floats,
             } => match v {
                 Value::Int(i) => {
+                    *any = true;
                     *int = int
                         .checked_add(i)
                         .ok_or(RunError::Eval(EvalError::Overflow("sum")))?;
@@ -34569,6 +38140,7 @@ impl AggState {
                     *hi = (*hi).max(*int);
                 }
                 Value::Float(f) => {
+                    *any = true;
                     *any_float = true;
                     match floats {
                         Some(kept) => kept.push(f),
@@ -34576,10 +38148,7 @@ impl AggState {
                     }
                 }
                 other => {
-                    return Err(RunError::Semantic(format!(
-                        "sum() over a {}",
-                        other.type_name()
-                    )));
+                    return Err(not_added("sum", &other, false));
                 }
             },
             AggState::Avg { total, n, addends } => {
@@ -34587,10 +38156,7 @@ impl AggState {
                     Value::Int(i) => i as f64,
                     Value::Float(f) => f,
                     other => {
-                        return Err(RunError::Semantic(format!(
-                            "avg() over a {}",
-                            other.type_name()
-                        )));
+                        return Err(not_added("avg", &other, false));
                     }
                 };
                 match addends {
@@ -34623,8 +38189,10 @@ impl AggState {
 
     /// The final value — empty-input behaviour identical to the fold:
     /// count 0, collect [], sum Int(0), avg/min/max Null.
-    fn finish(self) -> Value {
-        match self {
+    fn finish(self) -> Result<Value, RunError> {
+        Ok(match self {
+            AggState::Durations { mean: false, total } => total.sum(),
+            AggState::Durations { mean: true, total } => total.mean()?,
             AggState::Count(n) => Value::Int(n),
             AggState::Collect(vals) => Value::List((vals).into()),
             AggState::Sum {
@@ -34651,8 +38219,19 @@ impl AggState {
                 }
             }
             AggState::Min(best) | AggState::Max(best) => best.unwrap_or(Value::Null),
-        }
+        })
     }
+}
+
+/// A value `name()` can't add to what came before it: neither a number nor a
+/// duration, or one of the two among the other.
+fn not_added(name: &str, v: &Value, durations: bool) -> RunError {
+    let of = v.type_name();
+    RunError::Semantic(match v {
+        Value::Duration { .. } => format!("{name}() over numbers and a {of}"),
+        _ if durations => format!("{name}() over durations and a {of}"),
+        _ => format!("{name}() over a {of}"),
+    })
 }
 
 /// Names PROVEN to hold the same value for every row reaching `clauses[at]`.
@@ -34681,6 +38260,7 @@ impl AggState {
 /// cases returned 4 rows where 1 was expected. Conservative by construction —
 /// any clause shape not modelled here answers TRUE.
 fn clause_may_hide_reads(c: &Clause) -> bool {
+    // `has_subquery`, here and below: a question of names, which a body hides.
     fn proj_has(p: &engram_cypher::stmt::Projection) -> bool {
         p.items.iter().any(|it| it.expr.has_subquery())
             || p.order.iter().any(|o| o.expr.has_subquery())
@@ -34825,6 +38405,7 @@ impl<'a> StreamProjector<'a> {
             items: None,
             columns: Vec::new(),
             aggregating,
+            drawn_keys: None,
             const_vars,
             const_key: Vec::new(),
             buf: Box::default(),
@@ -35058,6 +38639,13 @@ impl<'a> StreamProjector<'a> {
         }
         self.columns = items.iter().map(|(n, _)| n.clone()).collect();
         if self.aggregating {
+            for (i, (_, e)) in items.iter_mut().enumerate() {
+                if !contains_aggregate(e) && e.draws() {
+                    let name = format!("\u{0}drawnkey{i}");
+                    let written = std::mem::replace(e, Expr::Var(name.clone()));
+                    self.drawn_keys.get_or_insert_default().0.push((name, written));
+                }
+            }
             for (_, e) in &items {
                 if contains_aggregate(e) {
                     let start = self.sites.len();
@@ -35096,7 +38684,8 @@ impl<'a> StreamProjector<'a> {
             // The node memo's precondition (see `key_node_var`): every KEYED
             // grouping item reads one and the same variable, calls nothing
             // nondeterministic, and holds no subquery (`free_vars` does not
-            // see into one, so a variable it reads could vary unseen).
+            // see into one, so a variable it reads could vary unseen). A key
+            // that asks for an embedding may be kept: it is asked less.
             let mut one: Option<String> = None;
             let mut fits = true;
             let mut ki = 0usize;
@@ -35225,7 +38814,7 @@ impl<'a> StreamProjector<'a> {
         let order = &self.proj.order;
         let mut keys_of: Vec<Key<'_>> = Vec::with_capacity(order.len());
         for (oi, o) in order.iter().enumerate() {
-            if matches!(self.order_agg.get(oi), Some(Some(_))) || o.expr.has_subquery() {
+            if matches!(self.order_agg.get(oi), Some(Some(_))) || contains_opaque(&o.expr) {
                 return Ok(None);
             }
             // an output column by name: a grouping item's template value, or
@@ -35238,7 +38827,7 @@ impl<'a> StreamProjector<'a> {
                             rewritten,
                             site_range,
                         } if site_range.len() == 1
-                            && matches!(rewritten, Expr::Param(p) if *p == format!("__agg{}", site_range.start)) =>
+                            && matches!(rewritten, Expr::Param(p) if *p == format!("\u{0}agg{}", site_range.start)) =>
                         {
                             keys_of.push(Key::Site(site_range.start));
                         }
@@ -35468,6 +39057,7 @@ impl<'a> StreamProjector<'a> {
                                 &self.proj.order,
                                 row.clone(),
                                 self.params,
+                                &mut crate::stmt_memory::Made::default(),
                             )?;
                             k
                         }
@@ -35515,6 +39105,7 @@ impl<'a> StreamProjector<'a> {
                 self.hydrate_late_full(&mut row)?;
             }
             let items = self.items.as_ref().expect("resolved");
+            let mut made = crate::stmt_memory::Made::default();
             let (out, key) = project_row_values(
                 self.graph,
                 items,
@@ -35522,7 +39113,12 @@ impl<'a> StreamProjector<'a> {
                 &self.proj.order,
                 row,
                 self.params,
+                &mut made,
             )?;
+            // Handed over: the row is sized whole just below, where it is kept,
+            // and nothing is allocated between. Held through that sizing, one
+            // large row would count twice, and be refused at half the share.
+            drop(made);
             if let Some(cap) = self.topk_cap {
                 // Bounded by (sort key, arrival): the heap holds the stable
                 // sort's first `cap` rows at all times (fix 43 — `topk_push`).
@@ -35573,6 +39169,10 @@ impl<'a> StreamProjector<'a> {
             return Err(RunError::Semantic(
                 "internal: a grouping merged without its index was given another row".into(),
             ));
+        }
+        for (name, e) in self.keys_drawn() {
+            let v = eval_expr(self.graph, e, &row, self.params)?;
+            row.insert(name.clone(), v);
         }
         // Aggregating: the row's group, then each site's argument folded in.
         //
@@ -35759,6 +39359,7 @@ impl<'a> StreamProjector<'a> {
                     }
                     let mut out_rows = Vec::with_capacity(late.len());
                     let mut order_keys = Vec::with_capacity(late.len());
+                    let mut made = crate::stmt_memory::Made::default();
                     for (k, _, (mut row, _)) in late {
                         self.hydrate_deferred(&mut row)?;
                         self.hydrate_late_full(&mut row)?;
@@ -35771,11 +39372,12 @@ impl<'a> StreamProjector<'a> {
                             &[],
                             row,
                             self.params,
+                            &mut made,
                         )?;
                         out_rows.push(out);
                         order_keys.push(k);
                     }
-                    return project_tail(
+                    let projected = project_tail(
                         self.graph,
                         self.proj,
                         self.params,
@@ -35783,6 +39385,8 @@ impl<'a> StreamProjector<'a> {
                         out_rows,
                         order_keys,
                     );
+                    drop(made);
+                    return projected;
                 }
                 // Sorted (key, arrival) here — the tail re-sorts (stable,
                 // same order) and applies SKIP/LIMIT exactly.
@@ -35823,7 +39427,7 @@ impl<'a> StreamProjector<'a> {
         {
             let accs = self.sites.iter().map(SiteAcc::for_site).collect();
             self.groups.push(AggGroup {
-                template: Row::new(),
+                template: from_around::row(self.graph)?,
                 accs,
             });
         }
@@ -35949,7 +39553,10 @@ impl<'a> StreamProjector<'a> {
             .enumerate()
             .map(|(oi, o)| {
                 !matches!(self.order_agg.get(oi), Some(Some(_)))
+                    // `has_subquery`: a question of names
                     && !o.expr.has_subquery()
+                    // a drawn key's own expression is that key's value
+                    && !self.keys_drawn().iter().any(|(_, x)| *x == o.expr)
                     && key_fvs[oi].iter().all(|fv| {
                         match self.columns.iter().position(|c| c == fv) {
                             None => false,
@@ -35968,7 +39575,12 @@ impl<'a> StreamProjector<'a> {
             .collect();
         let key_item: Vec<Option<usize>> = order
             .iter()
-            .map(|o| items.iter().position(|(_, e)| *e == o.expr))
+            .map(|o| {
+                items.iter().position(|(_, e)| {
+                    *e == o.expr
+                        || matches!(e, Expr::Var(v) if self.keys_drawn().iter().any(|(n, x)| n == v && *x == o.expr))
+                })
+            })
             .collect();
         let key_rw: Vec<Expr> = order
             .iter()
@@ -36026,7 +39638,7 @@ impl<'a> StreamProjector<'a> {
                     rewritten,
                     site_range,
                 } if site_range.len() == 1
-                    && matches!(rewritten, Expr::Param(p) if *p == format!("__agg{}", site_range.start)) =>
+                    && matches!(rewritten, Expr::Param(p) if *p == format!("\u{0}agg{}", site_range.start)) =>
                 {
                     Some(site_range.start)
                 }
@@ -36035,7 +39647,7 @@ impl<'a> StreamProjector<'a> {
             .collect();
         // the rest read `$__aggN` holes: ONE parameter map, its holes
         // overwritten per group, where each item cloned the whole map
-        let agg_names: Vec<String> = (0..self.sites.len()).map(|g| format!("__agg{g}")).collect();
+        let agg_names: Vec<String> = (0..self.sites.len()).map(|g| format!("\u{0}agg{g}")).collect();
         let mut agg_params: Option<BTreeMap<String, Value>> = None;
         let fill = |params: &mut Option<BTreeMap<String, Value>>,
                     range: std::ops::Range<usize>,
@@ -36060,7 +39672,7 @@ impl<'a> StreamProjector<'a> {
             for (site, acc) in self.sites.iter().zip(g.accs) {
                 computed.push(match acc {
                     SiteAcc::CountStar(n) | SiteAcc::CountMembers { n, .. } => Value::Int(n),
-                    SiteAcc::Stream { state, .. } => state.finish(),
+                    SiteAcc::Stream { state, .. } => state.finish()?,
                     SiteAcc::Values(vals) => fold_site(self.graph, site, vals, self.params)?,
                 });
             }
@@ -36520,9 +40132,11 @@ fn run_on_one_binding(items: &[SetItem], row: &Row, i: usize) -> usize {
 /// whose plan reads `cache[n.c]` in one SetProperties operator and may hold
 /// the value from before it; it waits for a Neo4j that may be written to.
 ///
-/// Not read again, as before: a binding inside a list, a map or a path; one
-/// whose entity is gone, which keeps what it held; and what a MERGE's own
-/// pattern or a FOREACH's list reads of its row.
+/// WHAT A LIST, A MAP OR A PATH HOLDS is read again as a binding is
+/// ([`Inside`]), in both places: before what reads it, and at the clause's
+/// end. So is what a MERGE's own pattern and a FOREACH's list read of a row.
+///
+/// Not read again: a binding whose entity is gone, which keeps what it held.
 ///
 /// THE RECORD IS THE OUTERMOST STATEMENT'S. It begins where a statement
 /// begins outside any other (`run_query`), so a planner's probe that
@@ -36545,7 +40159,16 @@ struct StatementWrites {
     /// when last charged.
     charge: Option<crate::stmt_memory::Charge>,
     sized_at: usize,
+    /// The writes from `ordered_from` on in their order, once something asks
+    /// for them ([`StatementWrites::since`]), and no more than
+    /// [`WRITES_IN_ORDER`].
+    order: Option<Vec<(bool, u64)>>,
+    ordered_from: u64,
 }
+
+/// The most writes kept in their order: past them the order begins anew, and
+/// what asks for those before it looks at every entity it holds.
+const WRITES_IN_ORDER: usize = 1 << 16;
 
 /// The most entities a statement's writes are kept for one by one. Past it
 /// what is held is let go and every entity is taken as written by then
@@ -36570,6 +40193,13 @@ impl StatementWrites {
                 c.set(0)?;
             }
         }
+        if let Some(order) = &mut self.order {
+            if order.len() >= WRITES_IN_ORDER {
+                order.clear();
+                self.ordered_from = self.seq;
+            }
+            order.push(k);
+        }
         self.seq += 1;
         self.last.insert(k, self.seq);
         if labels {
@@ -36592,6 +40222,24 @@ impl StatementWrites {
     fn labels_written(&self, id: u64) -> bool {
         self.folded_at > 0 || self.labels.contains(&id)
     }
+
+    /// From here on the writes are kept in their order.
+    fn keep_order(&mut self) {
+        if self.order.is_none() {
+            self.order = Some(Vec::new());
+            self.ordered_from = self.seq;
+        }
+    }
+
+    /// What was written after the write `at`; `None` where it is not known
+    /// one by one.
+    fn since(&self, at: u64) -> Option<Vec<(bool, u64)>> {
+        if at < self.ordered_from || at < self.folded_at {
+            return None;
+        }
+        let from = usize::try_from(at - self.ordered_from).ok()?;
+        self.order.as_ref()?.get(from..).map(<[_]>::to_vec)
+    }
 }
 
 thread_local! {
@@ -36603,8 +40251,9 @@ thread_local! {
 }
 
 /// The outermost statement on this thread has ended: what it wrote is let
-/// go of, and its charge given back.
+/// go of, and its charge given back, and which entities it deleted.
 fn let_go_of_statement_writes() {
+    drop(DELETED_ENTITIES.with(|d| std::mem::take(&mut *d.borrow_mut())));
     STATEMENT_WRITES.with(|w| {
         let mut w = w.borrow_mut();
         if w.seq != 0 {
@@ -36637,12 +40286,18 @@ fn entity_key(v: &Value) -> Option<(bool, u64)> {
 }
 
 /// The entity as the statement has left it; `None` of one that is gone,
-/// whose bindings keep what they held.
+/// whose bindings keep what they held. And of one the session no longer
+/// sees: it was matched where it did, and another's commit has changed its
+/// labels since. Its values as they stand now are not the session's to read.
 fn materialise(graph: &Graph, k: (bool, u64)) -> Result<Option<Value>, RunError> {
-    Ok(if k.0 {
+    let now = if k.0 {
         graph.node(k.1)?
     } else {
         graph.rel(k.1)?.map(|r| r.to_value())
+    };
+    Ok(match now {
+        Some(v) if still_seen(graph, &v)? => Some(v),
+        _ => None,
     })
 }
 
@@ -36686,6 +40341,25 @@ impl Reads {
         Reads::of(&demand)
     }
 
+    /// Whether it reads more of `name` than its identity.
+    fn of_name(&self, name: &str) -> bool {
+        match self {
+            Reads::Everything => true,
+            Reads::Names(names) => names.iter().any(|n| n == name),
+        }
+    }
+
+    /// What a MERGE's own pattern reads of its row: the values its maps ask.
+    fn of_pattern(path: &PathPattern) -> Reads {
+        let mut demand = BTreeMap::new();
+        let maps = std::iter::once(&path.start.props)
+            .chain(path.hops.iter().flat_map(|(rel, node)| [&rel.props, &node.props]));
+        for map in maps.flatten() {
+            collect_demand(map, &mut Vec::new(), &mut demand);
+        }
+        Reads::of(&demand)
+    }
+
     /// What a SET item reads: its value, a target that is not the binding
     /// itself, and for `SET n = …` the properties it replaces.
     fn of_item(item: &SetItem) -> Reads {
@@ -36714,6 +40388,10 @@ struct RowReads {
     /// The statement's write count when the row's turn began.
     began: u64,
     read_at: Vec<((bool, u64), u64)>,
+    /// The names whose lists, maps and paths were found to hold nothing
+    /// written since, and the write count then: not looked through again
+    /// before the next write.
+    as_they_are: Vec<(String, u64)>,
 }
 
 impl RowReads {
@@ -36721,6 +40399,7 @@ impl RowReads {
         RowReads {
             began: writes_so_far(),
             read_at: Vec::new(),
+            as_they_are: Vec::new(),
         }
     }
 }
@@ -36775,6 +40454,1051 @@ fn read_before(graph: &Graph, row: &mut Row, reads: &Reads, start: u64, at: &mut
     Ok(())
 }
 
+/// Whether `ON ERROR CONTINUE` and `BREAK` go on past `e`, and if they do its
+/// kind in a word: the faults of a batch's own data, and what another session
+/// did to it. `limited`: the session may not read or write some part of the
+/// graph.
+///
+/// A LIST OF THOSE THAT MAY, AND EVERY OTHER NAMED: a new kind of error is
+/// decided by whoever adds it. Not passed over are
+/// - a denial: a statement would try a thousand names and read off which are
+///   refused, with one entry on the audit trail;
+/// - a stop, and every refusal for memory: to go on is the opposite of what
+///   they ask, `StoppedTooOften`'s among them, which says when to come back;
+/// - what is not the batch's: a key's custodian that does not answer, a store
+///   or a log that failed (whether the batch stands is then unknown, and no
+///   status may say it does not), the graph's schema or columns moved;
+/// - a fault of the statement's own text, the same in every batch;
+/// - of a session whose reach is limited, an entity gone, a conflict, a
+///   constraint violated and a node still connected: a row at a time they
+///   would tell of what it cannot see.
+fn kind_passed_over(e: &RunError, limited: bool) -> Option<&'static str> {
+    let unlimited = |kind: &'static str| (!limited).then_some(kind);
+    match e {
+        RunError::Eval(e) => match e {
+            EvalError::Type { .. } => Some("type error"),
+            EvalError::Overflow(_) => Some("overflow"),
+            EvalError::DivisionByZero => Some("division by zero"),
+            EvalError::Regex { .. } => Some("regular expression"),
+            EvalError::Function { .. } => Some("function argument"),
+            EvalError::DeletedEntity => Some("deleted entity"),
+            EvalError::Gone { .. } => unlimited("entity gone"),
+            EvalError::UnknownParam(_)
+            | EvalError::UnknownVar(_)
+            | EvalError::UnknownFunction(_)
+            | EvalError::AggregateInScalarContext(_)
+            | EvalError::GraphDependent(_)
+            | EvalError::Unavailable { .. }
+            | EvalError::Cancelled
+            | EvalError::ListBudget { .. }
+            | EvalError::Nesting { .. }
+            | EvalError::StatementMemory { .. }
+            | EvalError::Forbidden(_) => None,
+        },
+        RunError::Graph(e) => match e {
+            GraphError::BadPropertyValue(_) | GraphError::NotStorable(_) => Some("property value"),
+            GraphError::Missing(..) => unlimited("entity gone"),
+            GraphError::TxnConflict => unlimited("conflict"),
+            GraphError::ConstraintViolation(_) => unlimited("constraint violated"),
+            GraphError::StillConnected(_) => unlimited("still connected"),
+            GraphError::Corrupt(_)
+            | GraphError::Store(_)
+            | GraphError::SchemaConflict(_)
+            | GraphError::SchemaRefused(_)
+            | GraphError::Txn(_)
+            | GraphError::TransactionType(_)
+            | GraphError::Unavailable(_)
+            | GraphError::Unsettled(_)
+            | GraphError::Forbidden(_)
+            | GraphError::Cancelled
+            | GraphError::StatementMemory { .. }
+            | GraphError::SnapshotViewsHeld(_)
+            | GraphError::TooManyWait
+            | GraphError::LogRewritten
+            | GraphError::ColumnsChanged => None,
+        },
+        RunError::Unsupported(_)
+        | RunError::NoProcedure(_)
+        | RunError::NoFunction(_)
+        | RunError::Semantic(_)
+        | RunError::Forbidden(_)
+        | RunError::Cancelled
+        | RunError::MemoryPressure { .. }
+        | RunError::StatementMemory { .. }
+        | RunError::StoppedForMemory { .. }
+        | RunError::StoppedTooOften
+        | RunError::HintRefused(_)
+        | RunError::Saturated => None,
+    }
+}
+
+/// The most characters of an error a batch's status holds.
+const ERROR_TOLD_CHARS: usize = 1_000;
+
+/// What a batch's status says of `e`, an error of `kind`: what the session
+/// would be sent of it, or its kind alone where the graph has an encrypted
+/// property or the body reads another namespace. An error's text can hold a
+/// value, and a status is a value the statement may store: one computed from
+/// an encrypted property would come to lie in an ordinary one, in the clear.
+/// Whether the statement reads one is not asked: what cannot be told would
+/// have to count as read.
+fn told_of(graph: &Graph, body: &Query, e: &RunError, kind: &'static str) -> String {
+    if !graph.columns.load().is_empty() || crate::federation::mentions_elsewhere(graph, body) {
+        return kind.to_string();
+    }
+    e.to_string().chars().take(ERROR_TOLD_CHARS).collect()
+}
+
+/// `REPORT STATUS`: a batch by its place among the statement's, and why it
+/// failed if it did; `None` for the rows no batch was begun for. The place is
+/// the statement's own count and not the store's commit, which every graph of
+/// the store moves.
+fn status_of(batch: Option<(u64, Option<String>)>) -> Value {
+    let (started, committed, id, why) = match batch {
+        None => (false, false, Value::Null, Value::Null),
+        Some((n, why)) => {
+            let id = Value::Str(format!("engram-batch-{n}"));
+            (true, why.is_none(), id, why.map_or(Value::Null, Value::Str))
+        }
+    };
+    Value::Map(BTreeMap::from([
+        ("started".to_string(), Value::Bool(started)),
+        ("committed".to_string(), Value::Bool(committed)),
+        ("transactionId".to_string(), id),
+        ("errorMessage".to_string(), why),
+    ]))
+}
+
+/// `row` as it goes on where no batch stands behind it: null for each of the
+/// names the body returns, and its status.
+fn row_of_no_batch(row: &Row, returned: &[String], status: Option<&String>, of: &Value) -> Row {
+    let mut row = row.clone();
+    for name in returned {
+        row.insert(name.clone(), Value::Null);
+    }
+    if let Some(name) = status {
+        row.insert(name.clone(), of.clone());
+    }
+    row
+}
+
+/// The names a CALL's body adds to `row` and its like: none for one that
+/// returns nothing, whose rows go on as they came.
+fn names_a_body_returns(body: &Query, imports: &[String], row: &Row) -> Vec<String> {
+    let outer: BTreeSet<String> = row.keys().cloned().collect();
+    let every: Vec<String>;
+    let imports: &[String] = if imports.iter().any(|i| i == "*") {
+        every = outer.iter().cloned().collect();
+        &every
+    } else {
+        imports
+    };
+    returned_names(body, imports, &outer).into_iter().filter(|n| !outer.contains(n)).collect()
+}
+
+/// How many rows a batch of the statement's `i`th clause takes, a `CALL { .. }
+/// IN TRANSACTIONS`; or its refusal, wherever it can be told without a row.
+fn rows_a_batch(
+    graph: &Graph,
+    q: &SingleQuery,
+    i: usize,
+    batches: &engram_cypher::stmt::Batches,
+    params: &BTreeMap<String, Value>,
+) -> Result<usize, RunError> {
+    // A follower replay's statement (ledger L-2378) is in an explicit
+    // transaction, the replay's, and runs the clause as one `CALL { … }` of
+    // it: the batches its primary committed one by one commit there with the
+    // replay's seq, all or nothing. Any other explicit transaction refuses it.
+    if graph.in_explicit_txn() && !crate::follower::in_replay() {
+        return Err(RunError::Semantic(
+            "A query with 'CALL { ... } IN TRANSACTIONS' can only be executed in an implicit transaction, but \
+             tried to execute in an explicit transaction."
+                .into(),
+        ));
+    }
+    // Its batches are transactions of their own, and a write before it would
+    // be the outer statement's, in none of them: Neo4j refuses it, and so
+    // does this. Not one whose writes are its own batches', committed before
+    // this clause begins.
+    let outer = |c: &Clause| c.may_write() && !matches!(c, Clause::CallSubquery { batches: Some(_), .. });
+    if q.clauses[..i].iter().any(outer) {
+        return Err(RunError::Semantic("CALL { ... } IN TRANSACTIONS after a write clause is not supported".into()));
+    }
+    let rows = match &batches.rows {
+        None => 1_000,
+        Some(e) => match eval_expr(graph, e, &Row::new(), params)? {
+            Value::Int(n) if n > 0 => usize::try_from(n).unwrap_or(usize::MAX),
+            other => return Err(not_a_count(&other, "Must be a positive integer.")),
+        },
+    };
+    // AT MOST so many at once, and they run one after another: within what is
+    // asked, whatever the number says. One below zero is taken, as Neo4j takes
+    // it; zero is none at all.
+    if let Some(e) = &batches.at_once {
+        match eval_expr(graph, e, &Row::new(), params)? {
+            Value::Int(n) if n != 0 => {}
+            other => return Err(not_a_count(&other, "Must be an integer other than zero.")),
+        }
+    }
+    let Clause::CallSubquery { query, imports, .. } = &q.clauses[i] else {
+        return Ok(rows);
+    };
+    if let Some(name) = &batches.status {
+        let mut bound = BTreeSet::new();
+        q.clauses[..i].iter().for_each(|c| bind_clause(c, &mut bound));
+        if bound.contains(name) || returned_names(query, imports, &bound).contains(name) {
+            return Err(RunError::Semantic(format!("Variable `{name}` already declared")));
+        }
+    }
+    if batches.on_error != OnError::Fail {
+        // A replay has no batch of its own to undo, and is not told which one
+        // failed on its primary.
+        if graph.in_explicit_txn() {
+            return Err(RunError::Semantic(
+                "CALL { ... } IN TRANSACTIONS ON ERROR CONTINUE or BREAK cannot be replayed: which batches failed \
+                 where it ran is not known here"
+                    .into(),
+            ));
+        }
+        // Nor has a statement that publishes each write as it runs.
+        if !graph.in_txn() {
+            return Err(RunError::Unsupported(
+                "CALL { ... } IN TRANSACTIONS ON ERROR CONTINUE or BREAK where the statement has no transaction to \
+                 undo: each of its writes is published as it runs"
+                    .into(),
+            ));
+        }
+        if crate::federation::query_elsewhere(graph, query) {
+            return Err(RunError::Unsupported(
+                "CALL { ... } IN TRANSACTIONS ON ERROR CONTINUE or BREAK over a body that reads another namespace".into(),
+            ));
+        }
+    }
+    Ok(rows)
+}
+
+/// The milliseconds a statement's `ON ERROR RETRY` has, or its refusal; `None`
+/// without one.
+fn time_to_retry(
+    graph: &Graph,
+    batches: &engram_cypher::stmt::Batches,
+    params: &BTreeMap<String, Value>,
+) -> Result<Option<u64>, RunError> {
+    if !batches.retries {
+        return Ok(None);
+    }
+    let given = batches.retry_for.as_ref().map(|e| eval_expr(graph, e, &Row::new(), params)).transpose()?;
+    crate::batch_retry::asked_ms(given.as_ref()).map(Some)
+}
+
+/// EVERY `CALL { .. } IN TRANSACTIONS` OF A STATEMENT IS ASKED BEFORE THE FIRST
+/// RUNS. A form that can never succeed is refused with nothing done: asked
+/// where its own clause begins, a second such CALL was refused, for a number
+/// or for a write before it, once the batches of the first were committed,
+/// and no failure takes those back.
+///
+/// The statement with each number put in as it came out, so that the clause
+/// takes the number that was asked and not another of `toInteger(rand() * 9)`;
+/// `None` where there is none to put in.
+fn batches_settled(
+    graph: &Graph,
+    q: &SingleQuery,
+    params: &BTreeMap<String, Value>,
+) -> Result<Option<SingleQuery>, RunError> {
+    let mut settled: Option<SingleQuery> = None;
+    for (i, c) in q.clauses.iter().enumerate() {
+        let Clause::CallSubquery { batches: Some(asked), .. } = c else {
+            continue;
+        };
+        let rows = rows_a_batch(graph, q, i, asked, params)?;
+        let retry_ms = time_to_retry(graph, asked, params)?;
+        if asked.exprs().next().is_none() {
+            continue;
+        }
+        let out = settled.get_or_insert_with(|| q.clone());
+        if let Clause::CallSubquery { batches: Some(batches), .. } = &mut out.clauses[i] {
+            batches.at_once = None;
+            batches.rows = Some(Expr::Int(i64::try_from(rows).unwrap_or(i64::MAX)));
+            batches.retry_for = retry_ms.map(|ms| Expr::Float(ms as f64 / 1_000.0));
+        }
+    }
+    Ok(settled)
+}
+
+/// A number of `CALL { .. } IN TRANSACTIONS` that is none, in Neo4j's words.
+fn not_a_count(given: &Value, must: &str) -> RunError {
+    let said = match given {
+        Value::Int(n) => n.to_string(),
+        Value::Str(s) => s.clone(),
+        v => v.type_name().to_string(),
+    };
+    RunError::Semantic(format!("Invalid input. '{said}' is not a valid value. {must}"))
+}
+
+/// A BATCH OF `CALL { .. } IN TRANSACTIONS` READS ITS ROW'S ENTITIES ITSELF, those its body
+/// reads more of than their identity. The row was matched in a transaction that ended before
+/// the first batch, and what it holds of them stands on that one's reads, which no commit
+/// checks any more: `CALL (n) { SET n.x = n.x + 1 }` would write over what another committed
+/// between, and a batch run again after a conflict on `n` would do so for certain. Read
+/// here, they are this transaction's reads, so its commit is refused where one moves. One
+/// that is gone is what [`in_its_batch`] says.
+fn read_in_its_batch(graph: &Graph, row: &mut Row, body: &[Reads]) -> Result<(), RunError> {
+    let mut fresh: Vec<((bool, u64), Option<Value>)> = Vec::new();
+    for (name, v) in row.iter() {
+        let Some(k) = entity_key(v).filter(|_| reads_name(body, name)) else {
+            continue;
+        };
+        if !fresh.iter().any(|(e, _)| *e == k) {
+            fresh.push((k, in_its_batch(graph, k, v)?));
+        }
+    }
+    for v in row.values_mut() {
+        let Some(k) = entity_key(v) else { continue };
+        if let Some((_, Some(now))) = fresh.iter().find(|(e, _)| *e == k) {
+            *v = now.clone();
+        }
+    }
+    Ok(())
+}
+
+/// Whether one of a CALL's arms reads more of `name` than its identity.
+fn reads_name(body: &[Reads], name: &str) -> bool {
+    body.iter().any(|reads| match reads {
+        Reads::Everything => true,
+        Reads::Names(names) => names.iter().any(|n| n == name),
+    })
+}
+
+/// An entity of a row, `held` as the row holds it, as its batch's transaction finds it. `None`
+/// for one the statement deleted itself, by its own name or with a node it was joined to: what
+/// the row held is kept, as in the clauses of one transaction.
+///
+/// ONE THAT ANOTHER'S COMMIT TOOK IS AN ERROR, the conflict it is answered as
+/// ([`taken_by_another`]), and not what the row held: a body that writes elsewhere what it
+/// reads of it would write what no longer stands. One the session no longer sees, its labels
+/// changed since it was matched, is answered as one that is gone, in the same words: read
+/// again as it stands, it would show more than the row did.
+fn in_its_batch(graph: &Graph, k: (bool, u64), held: &Value) -> Result<Option<Value>, RunError> {
+    let deleted = is_deleted_entity(k.1, !k.0)
+        || matches!(held, Value::Rel { src, dst, .. } if is_deleted_entity(*src, false) || is_deleted_entity(*dst, false));
+    if deleted {
+        return Ok(None);
+    }
+    counted!("interp.a batch read an entity of its row in its own transaction");
+    if let Some(now) = materialise(graph, k)? {
+        return Ok(Some(now));
+    }
+    counted!("interp.a batch found an entity of its row gone, or no longer the session's to see");
+    Err(RunError::Graph(GraphError::Missing(if k.0 { "node" } else { "relationship" }, k.1)))
+}
+
+/// Whether the running statement's scope shows an entity it reads by id: a node by the labels
+/// it carries now, a relationship by those of its two ends. And one the statement's own
+/// transaction wrote, whatever the write left: its record is what the session wrote over what
+/// it saw. A node may lose the last label that showed it, and is still read as it was left.
+fn still_seen(graph: &Graph, v: &Value) -> Result<bool, RunError> {
+    if !crate::access::rows_restricted_now() {
+        return Ok(true);
+    }
+    let anothers = match v {
+        Value::Rel { id, .. } => graph.not_its_own("relationship", *id),
+        Value::Node { id, .. } => graph.not_its_own("node", *id),
+        _ => false,
+    };
+    if !anothers {
+        return Ok(true);
+    }
+    let node_seen = |v: &Value| matches!(v, Value::Node { labels, .. } if crate::access::sees_node(labels));
+    Ok(match v {
+        Value::Rel { src, dst, .. } => {
+            graph.node(*src)?.is_some_and(|n| node_seen(&n)) && graph.node(*dst)?.is_some_and(|n| node_seen(&n))
+        }
+        v => node_seen(v),
+    })
+}
+
+/// What a batch's body reads of its row beyond the identity of what it binds, a list, a map or
+/// a path as what lies inside it. Beside [`demands_after`]:
+///
+/// A list, or a slice of one, that is only unwound to have its entities deleted, joined or
+/// written is read for their identity alone, so the whole of a list is not read in every batch
+/// that deletes a slice of it. And a node whose pattern says its labels again has them read.
+fn reads_in_a_batch(clauses: &[Clause]) -> Reads {
+    let mut kept = clauses.to_vec();
+    for at in 0..kept.len() {
+        let (source, alias) = match &kept[at] {
+            Clause::Unwind { expr, alias } => (expr, alias),
+            Clause::Foreach { var, source, updates } if only_deletes(var, updates) => (source, var),
+            _ => continue,
+        };
+        let mut bounds = Vec::new();
+        let read = matches!(kept[at], Clause::Unwind { .. }) && reads_name(&[named_and_restated(&kept[at + 1..])], alias);
+        if !read && slices_a_name(source, &mut bounds) {
+            let alias = alias.clone();
+            kept[at] = Clause::Unwind { expr: Expr::List(bounds), alias };
+        }
+    }
+    named_and_restated(&kept)
+}
+
+/// What `clauses` read of the names they find bound, the nodes whose labels they say again
+/// among them.
+fn named_and_restated(clauses: &[Clause]) -> Reads {
+    let mut names = match Reads::of(&demands_after(clauses)) {
+        Reads::Everything => return Reads::Everything,
+        Reads::Names(names) => names,
+    };
+    // What a name of the clauses was called where they began; `None` for one of their own.
+    let mut called: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    let mut projected = false;
+    for c in clauses {
+        match c {
+            Clause::Match { pattern, .. } => {
+                for path in &pattern.paths {
+                    for node in std::iter::once(&path.start).chain(path.hops.iter().map(|(_, n)| n)) {
+                        let Some(var) = node.var.as_deref().filter(|_| !node.labels.is_empty()) else {
+                            continue;
+                        };
+                        let first = called.get(var).copied().unwrap_or((!projected).then_some(var));
+                        if let Some(first) = first.filter(|f| !names.iter().any(|n| n == f)) {
+                            names.push(first.to_string());
+                        }
+                    }
+                }
+            }
+            Clause::Unwind { alias, .. } => {
+                called.insert(alias, None);
+            }
+            Clause::With { proj, .. } => {
+                let mut next = if proj.star { called.clone() } else { BTreeMap::new() };
+                for item in &proj.items {
+                    let (from, bare) = match &item.expr {
+                        Expr::Var(v) => (called.get(v.as_str()).copied().unwrap_or((!projected).then_some(v.as_str())), Some(v)),
+                        _ => (None, None),
+                    };
+                    if let Some(name) = item.alias.as_ref().or(bare) {
+                        next.insert(name, from);
+                    }
+                }
+                called = next;
+                projected |= !proj.star;
+            }
+            _ => {}
+        }
+    }
+    Reads::Names(names)
+}
+
+/// Whether a FOREACH's clauses do nothing but delete what it goes over.
+fn only_deletes(var: &str, updates: &[Clause]) -> bool {
+    updates.iter().all(|c| match c {
+        Clause::Delete { exprs, .. } => exprs.iter().all(|e| matches!(e, Expr::Var(v) if v == var)),
+        _ => false,
+    })
+}
+
+/// Whether `e` is a name's list, a path's nodes or relationships, or a slice of one: what
+/// lies in it, handed on as it is. `bounds`: what the slices read.
+fn slices_a_name(e: &Expr, bounds: &mut Vec<Expr>) -> bool {
+    match e {
+        Expr::Var(_) => true,
+        Expr::Slice { of, from, to } => {
+            bounds.extend([from, to].into_iter().flatten().map(|b| (**b).clone()));
+            slices_a_name(of, bounds)
+        }
+        Expr::Call { name, args, .. } if name == "nodes" || name == "relationships" => {
+            matches!(args.as_slice(), [of] if slices_a_name(of, bounds))
+        }
+        _ => false,
+    }
+}
+
+/// The names of `rows` that hold a node or a relationship inside a list, a map or a path, of
+/// those the body reads. Asked once for all of the rows: a value the rows share is looked at
+/// where it first comes, and one that holds none costs no batch anything.
+fn names_that_hold_entities(rows: &[Row], body: &[Reads]) -> Result<Vec<String>, RunError> {
+    let mut found: Vec<String> = Vec::new();
+    if body.is_empty() {
+        return Ok(found);
+    }
+    let one = |a: &Value, b: &Value| match (a, b) {
+        (Value::List(a), Value::List(b)) | (Value::Path(a), Value::Path(b)) => std::sync::Arc::ptr_eq(a, b),
+        _ => false,
+    };
+    let mut before: BTreeMap<&str, &Value> = BTreeMap::new();
+    let mut looks = 0usize;
+    for row in rows {
+        crate::cancel::check()?;
+        for (name, v) in row.iter() {
+            let holds = matches!(v, Value::List(_) | Value::Path(_) | Value::Map(_));
+            if !holds || found.contains(name) || !reads_name(body, name) {
+                continue;
+            }
+            let looked_at = before.insert(name, v).is_some_and(|last| one(last, v));
+            if !looked_at && holds_an_entity(v, &mut looks)? {
+                found.push(name.clone());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// How many of a value's items are gone through between two looks at the
+/// statement's flag, which its deadline and its client set.
+const ITEMS_BETWEEN_LOOKS: usize = 4_096;
+
+/// Whether a node or a relationship lies in `v`, stopped with its statement
+/// inside a long list. `looks`: the items gone through so far.
+fn holds_an_entity(v: &Value, looks: &mut usize) -> Result<bool, RunError> {
+    *looks += 1;
+    if looks.is_multiple_of(ITEMS_BETWEEN_LOOKS) {
+        crate::cancel::check()?;
+    }
+    match v {
+        Value::Node { .. } | Value::Rel { .. } => return Ok(true),
+        Value::List(items) | Value::Path(items) => {
+            for v in items.iter() {
+                if holds_an_entity(v, looks)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Value::Map(m) => {
+            for v in m.values() {
+                if holds_an_entity(v, looks)? {
+                    return Ok(true);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+/// WHAT LIES INSIDE THE LISTS, MAPS AND PATHS OF A BATCH'S ROWS, read in the batch's own
+/// transaction as a binding of the row is ([`read_in_its_batch`]). An entity is read once a
+/// batch however many rows hold it, and again where the statement wrote it since; the rows of
+/// one batch each have a list of their own made of what was read, for as long as their body
+/// runs. On the statement's meter.
+struct ReadInside {
+    /// Each entity as it was read, and how many writes the statement had made by then.
+    read: BTreeMap<(bool, u64), (u64, Option<Value>)>,
+    bytes: u64,
+    held: crate::stmt_memory::Charge,
+}
+
+impl ReadInside {
+    fn new() -> ReadInside {
+        ReadInside { read: BTreeMap::new(), bytes: 0, held: crate::stmt_memory::Charge::new() }
+    }
+
+    /// `row` with what its names `holding` hold read again.
+    fn of_row(&mut self, graph: &Graph, row: &Row, holding: &[String]) -> Result<Row, RunError> {
+        let mut renewed = row.clone();
+        for name in holding {
+            if let Some(v) = renewed.get_mut(name) {
+                *v = self.of_value(graph, v)?;
+            }
+        }
+        self.held.set(self.bytes.saturating_add(crate::stmt_memory::row_bytes(&renewed)))?;
+        Ok(renewed)
+    }
+
+    fn of_value(&mut self, graph: &Graph, v: &Value) -> Result<Value, RunError> {
+        Ok(match v {
+            Value::Node { .. } | Value::Rel { .. } => self.of_entity(graph, v)?,
+            Value::List(items) => Value::List(self.of_items(graph, items)?.into()),
+            Value::Path(items) => Value::Path(self.of_items(graph, items)?.into()),
+            Value::Map(m) => {
+                let mut now = BTreeMap::new();
+                for (key, v) in m {
+                    now.insert(key.clone(), self.of_value(graph, v)?);
+                }
+                Value::Map(now)
+            }
+            v => v.clone(),
+        })
+    }
+
+    fn of_items(&mut self, graph: &Graph, items: &[Value]) -> Result<Vec<Value>, RunError> {
+        crate::cancel::check()?;
+        let mut now = Vec::with_capacity(items.len());
+        for (i, v) in items.iter().enumerate() {
+            if i % ITEMS_BETWEEN_LOOKS == ITEMS_BETWEEN_LOOKS - 1 {
+                crate::cancel::check()?;
+            }
+            now.push(self.of_value(graph, v)?);
+        }
+        Ok(now)
+    }
+
+    fn of_entity(&mut self, graph: &Graph, held: &Value) -> Result<Value, RunError> {
+        let Some(k) = entity_key(held) else {
+            return Ok(held.clone());
+        };
+        let written = STATEMENT_WRITES.with(|w| w.borrow().last_write(k));
+        if let Some((_, now)) = self.read.get(&k).filter(|(at, _)| *at >= written) {
+            return Ok(now.as_ref().unwrap_or(held).clone());
+        }
+        let now = in_its_batch(graph, k, held)?;
+        let bytes = 64 + now.as_ref().map_or(0, crate::stmt_memory::value_bytes);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.held.set(self.bytes)?;
+        let answer = now.as_ref().unwrap_or(held).clone();
+        self.read.insert(k, (writes_so_far(), now));
+        Ok(answer)
+    }
+}
+
+/// The lists a clause keeps read again at once: past them it begins anew.
+const LISTS_READ_AGAIN: usize = 64;
+
+/// WHAT THE LISTS, MAPS AND PATHS OF A CLAUSE'S ROWS HOLD, as the statement
+/// has left it.
+///
+/// `collect(n)`, `{it: n}` and a path hold their nodes as a binding does, as
+/// they were when they were read, and `ns[0].x` reads that. A clause that
+/// gets a node out of one and writes it from its own value wrote over what an
+/// earlier clause, row or item of the statement had written: `WITH collect(n)
+/// AS ns UNWIND ns AS a SET a.x = a.x + 1 WITH ns UNWIND ns AS b SET b.x =
+/// b.x + 1` left 1. So what is demanded of such a value is read again where a
+/// binding is: before a SET item, a MERGE's pattern or items, a FOREACH's
+/// list and body or a CALL's body reads it, and for the clauses after, at
+/// the writing clause's end.
+///
+/// THE PRICE IS THE WRITES' AND NOT THE LIST'S. Nothing is looked at while
+/// nothing was written. A list the rows share is gone through once a clause;
+/// from then on it is known where in it each entity lies, and a row reads
+/// again what was written since the row before it. The rows are left with the
+/// list they came with: what is read again is lent to one of them at a time,
+/// so its list is written in place and not copied for each.
+struct Inside {
+    /// The statement's write count as the clause began: what its rows hold
+    /// is as the statement had left it by then.
+    since: u64,
+    /// By the address of the list the rows hold, which the entry holds too:
+    /// no other list can come to lie there.
+    lists: BTreeMap<usize, SharedList>,
+    bytes: u64,
+    held: crate::stmt_memory::Charge,
+    /// The names nothing is looked for in ([`names_without_entities`]).
+    plain: PlainNames,
+}
+
+/// The names of a clause's rows whose values hold no node and no
+/// relationship, known by how they were made ([`names_without_entities`]).
+type PlainNames = std::rc::Rc<[String]>;
+
+/// For each of `clauses`, the names its rows come with that hold no entity.
+///
+/// `UNWIND $rows AS row MERGE (n:L {id: row.id}) SET n.a = row.a` binds a map
+/// a row, with whatever a client put into it, and nothing the statement wrote
+/// can lie in one: it is not looked through for that, a list of a thousand
+/// numbers in it least of all. Told from the clauses and not from the values:
+/// what is made of literals, of a client's parameters and of names that hold
+/// none holds none. A name of any other making is looked through.
+///
+/// Nothing of a statement that does not write.
+fn names_without_entities(clauses: &[Clause], seeds: PlainNames) -> Vec<PlainNames> {
+    let makes_names = |c: &Clause| matches!(c, Clause::Unwind { .. } | Clause::With { .. });
+    if !clauses.iter().any(Clause::may_write) || (seeds.is_empty() && !clauses.iter().any(makes_names)) {
+        return Vec::new();
+    }
+    let mut now = seeds;
+    let mut at = Vec::with_capacity(clauses.len());
+    for c in clauses {
+        at.push(std::rc::Rc::clone(&now));
+        match c {
+            Clause::Unwind { expr, alias } => {
+                let plain = holds_no_entity(expr, &now);
+                let mut names: Vec<String> = now.iter().filter(|n| *n != alias).cloned().collect();
+                if plain {
+                    names.push(alias.clone());
+                }
+                now = names.into();
+            }
+            Clause::With { proj, .. } => {
+                let mut names: Vec<String> = if proj.star { now.to_vec() } else { Vec::new() };
+                for item in &proj.items {
+                    let bare = match &item.expr {
+                        Expr::Var(v) => Some(v),
+                        _ => None,
+                    };
+                    let Some(name) = item.alias.as_ref().or(bare) else { continue };
+                    names.retain(|n| n != name);
+                    if holds_no_entity(&item.expr, &now) {
+                        names.push(name.clone());
+                    }
+                }
+                now = names.into();
+            }
+            _ => {}
+        }
+    }
+    at
+}
+
+/// Whether nothing `e` can answer holds a node or a relationship, `plain`
+/// being the names that hold none. What is not known to is not.
+fn holds_no_entity(e: &Expr, plain: &[String]) -> bool {
+    let none = |e: &Expr| holds_no_entity(e, plain);
+    match e {
+        Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Str(_) => true,
+        // The engine's own begin with a NUL, and may hold what a clause made.
+        Expr::Param(p) => crate::params_are_a_clients() && !p.starts_with('\u{0}'),
+        Expr::Var(v) => plain.contains(v),
+        Expr::List(items) => items.iter().all(none),
+        Expr::Map(entries) => entries.iter().all(|(_, e)| none(e)),
+        Expr::Prop(of, _) | Expr::Index(of, _) | Expr::Slice { of, .. } => none(of),
+        Expr::Bin(_, a, b) => none(a) && none(b),
+        // The functions a row of parameters is made ready with. Each answers
+        // what its arguments hold, or a value of its own.
+        Expr::Call { name, args, .. } => {
+            matches!(
+                name.as_str(),
+                "coalesce" | "head" | "last" | "tail" | "reverse" | "range" | "split" | "trim" | "size" | "tolower"
+                    | "toupper" | "tostring" | "tointeger" | "tofloat" | "toboolean" | "date" | "datetime" | "timestamp"
+                    | "randomuuid" | "collect"
+            ) && args.iter().all(none)
+        }
+        _ => false,
+    }
+}
+
+/// A list or a path the rows share ([`Inside`]).
+struct SharedList {
+    was: std::sync::Arc<Vec<Value>>,
+    /// The same with what was written by `at` read again; `was` itself while
+    /// that is nothing.
+    now: std::sync::Arc<Vec<Value>>,
+    at: u64,
+    /// Where each entity lies, in the order of the entities: made as it is
+    /// asked for a second time.
+    places: Option<Vec<((bool, u64), usize)>>,
+    /// Whether any entity lies in it.
+    holds: bool,
+    bytes: u64,
+}
+
+/// A row with what lies inside its values read again, and whose they are.
+struct RenewedRow {
+    row: Row,
+    names: Vec<String>,
+}
+
+impl RenewedRow {
+    /// `r`, made from the renewed row `of`, with `row`'s own lists in their
+    /// place.
+    fn give_back(of: Option<&RenewedRow>, r: &mut Row, row: &Row) {
+        for name in of.iter().flat_map(|f| &f.names) {
+            if let Some(v) = row.get(name) {
+                r.insert(name.clone(), v.clone());
+            }
+        }
+    }
+}
+
+fn holds_others(v: &Value) -> bool {
+    matches!(v, Value::List(_) | Value::Path(_) | Value::Map(_))
+}
+
+/// A look at the statement's flag every so many items. `looks`: those gone
+/// through so far.
+fn look_between_items(looks: &mut usize) -> Result<(), RunError> {
+    *looks += 1;
+    if *looks > 0 && looks.is_multiple_of(ITEMS_BETWEEN_LOOKS) {
+        crate::cancel::check()?;
+    }
+    Ok(())
+}
+
+/// Every entity in `v`, `found` told of each until it answers `true`.
+fn any_entity(v: &Value, looks: &mut usize, found: &mut dyn FnMut((bool, u64)) -> bool) -> Result<bool, RunError> {
+    look_between_items(looks)?;
+    if let Some(k) = entity_key(v) {
+        return Ok(found(k));
+    }
+    match v {
+        Value::List(items) | Value::Path(items) => {
+            for v in items.iter() {
+                if any_entity(v, looks, found)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Value::Map(m) => {
+            for v in m.values() {
+                if any_entity(v, looks, found)? {
+                    return Ok(true);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+/// Whether the statement wrote something in `v` after the write `at`.
+fn written_inside(v: &Value, at: u64, looks: &mut usize) -> Result<bool, RunError> {
+    any_entity(v, looks, &mut |k| STATEMENT_WRITES.with(|w| w.borrow().last_write(k)) > at)
+}
+
+/// `v` with each entity in it that was written after the write `at` read
+/// again; `None` where that is none.
+fn read_again_inside(graph: &Graph, v: &Value, at: u64, looks: &mut usize) -> Result<Option<Value>, RunError> {
+    if let Some(k) = entity_key(v) {
+        if STATEMENT_WRITES.with(|w| w.borrow().last_write(k)) <= at {
+            return Ok(None);
+        }
+        counted!("interp.an entity inside a value was read again for what the statement wrote");
+        return materialise(graph, k);
+    }
+    if !holds_others(v) || !written_inside(v, at, looks)? {
+        return Ok(None);
+    }
+    let mut of_items = |items: &[Value]| -> Result<std::sync::Arc<Vec<Value>>, RunError> {
+        let mut now = Vec::with_capacity(items.len());
+        for v in items {
+            now.push(read_again_inside(graph, v, at, looks)?.unwrap_or_else(|| v.clone()));
+        }
+        Ok(now.into())
+    };
+    Ok(Some(match v {
+        Value::List(items) => Value::List(of_items(items)?),
+        Value::Path(items) => Value::Path(of_items(items)?),
+        Value::Map(m) => {
+            let mut now = m.clone();
+            for v in now.values_mut() {
+                if let Some(fresh) = read_again_inside(graph, v, at, looks)? {
+                    *v = fresh;
+                }
+            }
+            Value::Map(now)
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// A copy of `items`, stopped with its statement.
+fn copied(items: &[Value]) -> Result<Vec<Value>, RunError> {
+    let mut out = Vec::with_capacity(items.len());
+    for some in items.chunks(ITEMS_BETWEEN_LOOKS) {
+        crate::cancel::check()?;
+        out.extend_from_slice(some);
+    }
+    Ok(out)
+}
+
+impl SharedList {
+    /// The list as the rows hold it, each entity in it as it was left by the
+    /// write `since`.
+    fn of(was: &std::sync::Arc<Vec<Value>>, since: u64) -> Result<SharedList, RunError> {
+        let (mut holds, mut looks) = (false, 0usize);
+        for v in was.iter() {
+            if any_entity(v, &mut looks, &mut |_| true)? {
+                holds = true;
+                break;
+            }
+        }
+        Ok(SharedList {
+            was: std::sync::Arc::clone(was),
+            now: std::sync::Arc::clone(was),
+            at: since,
+            places: None,
+            holds,
+            bytes: 0,
+        })
+    }
+
+    /// Where the entities written since `self.at` lie. The first time the
+    /// list is gone through; after it, only what was written is looked for.
+    fn stale(&mut self, first: bool) -> Result<Vec<usize>, RunError> {
+        let mut looks = 0usize;
+        let written = if first { None } else { STATEMENT_WRITES.with(|w| w.borrow().since(self.at)) };
+        let Some(written) = written else {
+            counted!("interp.a list was gone through for what its statement wrote");
+            let mut stale = Vec::new();
+            for (i, v) in self.now.iter().enumerate() {
+                if written_inside(v, self.at, &mut looks)? {
+                    stale.push(i);
+                }
+            }
+            return Ok(stale);
+        };
+        if self.places.is_none() {
+            let mut places = Vec::with_capacity(self.now.len());
+            for (i, v) in self.now.iter().enumerate() {
+                any_entity(v, &mut looks, &mut |k| {
+                    places.push((k, i));
+                    false
+                })?;
+            }
+            places.sort_unstable();
+            self.places = Some(places);
+        }
+        let places = self.places.as_deref().unwrap_or(&[]);
+        let mut stale: Vec<usize> = Vec::new();
+        for k in written {
+            let from = places.partition_point(|(e, _)| *e < k);
+            stale.extend(places[from..].iter().take_while(|(e, _)| *e == k).map(|(_, i)| *i));
+        }
+        stale.sort_unstable();
+        stale.dedup();
+        Ok(stale)
+    }
+
+    /// The bytes of what is held beside the rows' own list.
+    fn size(&self) -> u64 {
+        let copy = if std::sync::Arc::ptr_eq(&self.was, &self.now) {
+            0
+        } else {
+            crate::stmt_memory::value_bytes(&Value::List(std::sync::Arc::clone(&self.now)))
+        };
+        let places = self.places.as_ref().map_or(0, |p| std::mem::size_of_val(p.as_slice()) as u64);
+        copy.saturating_add(places)
+    }
+}
+
+impl Inside {
+    /// For a clause that began at the statement's write count `since`. Boxed:
+    /// a body's clauses stand on the stack inside their CALL's.
+    /// `plain`: the names of its rows that hold no entity.
+    fn since(since: u64, plain: &PlainNames) -> Box<Inside> {
+        Box::new(Inside {
+            since,
+            lists: BTreeMap::new(),
+            bytes: 0,
+            held: crate::stmt_memory::Charge::new(),
+            plain: std::rc::Rc::clone(plain),
+        })
+    }
+
+    /// `v` with what lies inside it read again; `None` where it is as the
+    /// statement has left it. `once`: a row's value is asked for no second
+    /// time, so a list of that row alone needs no entry.
+    fn renewed(&mut self, graph: &Graph, v: &Value, once: bool) -> Result<Option<Value>, RunError> {
+        if writes_so_far() == self.since {
+            return Ok(None);
+        }
+        let shared = |items: &std::sync::Arc<Vec<Value>>| !once || std::sync::Arc::strong_count(items) > 1;
+        Ok(match v {
+            Value::List(items) if shared(items) => self.renewed_list(graph, items)?.map(Value::List),
+            Value::Path(items) if shared(items) => self.renewed_list(graph, items)?.map(Value::Path),
+            Value::Map(m) => {
+                let mut fresh: Vec<(&String, Value)> = Vec::new();
+                for (key, v) in m {
+                    if let Some(now) = self.renewed(graph, v, once)? {
+                        fresh.push((key, now));
+                    }
+                }
+                if fresh.is_empty() {
+                    None
+                } else {
+                    let mut now = m.clone();
+                    for (key, v) in fresh {
+                        now.insert(key.clone(), v);
+                    }
+                    Some(Value::Map(now))
+                }
+            }
+            v => read_again_inside(graph, v, self.since, &mut 0)?,
+        })
+    }
+
+    fn renewed_list(
+        &mut self,
+        graph: &Graph,
+        items: &std::sync::Arc<Vec<Value>>,
+    ) -> Result<Option<std::sync::Arc<Vec<Value>>>, RunError> {
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let by = std::sync::Arc::as_ptr(items) as usize;
+        let first = !self.lists.contains_key(&by);
+        if first {
+            if self.lists.len() >= LISTS_READ_AGAIN {
+                self.lists.clear();
+                self.bytes = 0;
+            }
+            STATEMENT_WRITES.with(|w| w.borrow_mut().keep_order());
+            self.lists.insert(by, SharedList::of(items, self.since)?);
+        }
+        let now = writes_so_far();
+        let Some(list) = self.lists.get_mut(&by) else {
+            return Ok(None);
+        };
+        if list.holds && list.at < now {
+            let stale = list.stale(first)?;
+            if !stale.is_empty() {
+                if std::sync::Arc::get_mut(&mut list.now).is_none() {
+                    // Charged before it is made.
+                    let copy = crate::stmt_memory::value_bytes(&Value::List(std::sync::Arc::clone(&list.now)));
+                    self.held.set(self.bytes.saturating_add(copy))?;
+                    counted!("interp.a list was copied for what its statement wrote");
+                    list.now = std::sync::Arc::new(copied(&list.now)?);
+                }
+                if let Some(items) = std::sync::Arc::get_mut(&mut list.now) {
+                    let mut looks = 0usize;
+                    for i in stale {
+                        if let Some(fresh) = read_again_inside(graph, &items[i], list.at, &mut looks)? {
+                            items[i] = fresh;
+                        }
+                        look_between_items(&mut looks)?;
+                    }
+                }
+            }
+            list.at = now;
+            let size = list.size();
+            self.bytes = self.bytes.saturating_sub(list.bytes).saturating_add(size);
+            list.bytes = size;
+            self.held.set(self.bytes)?;
+        }
+        let same = std::sync::Arc::ptr_eq(&list.was, &list.now);
+        Ok((!same).then(|| std::sync::Arc::clone(&list.now)))
+    }
+
+    /// `row` for something that reads `reads` of it, with what lies inside
+    /// its lists, maps and paths read again; `None` where the row serves as
+    /// it is. Beside [`read_before`], which reads its bindings again.
+    fn row(
+        &mut self,
+        graph: &Graph,
+        row: &Row,
+        reads: &[Reads],
+        at: &mut RowReads,
+    ) -> Result<Option<RenewedRow>, RunError> {
+        let now = writes_so_far();
+        if now == self.since {
+            return Ok(None);
+        }
+        let mut out: Option<RenewedRow> = None;
+        for (name, v) in row.iter() {
+            if self.plain.contains(name) {
+                continue;
+            }
+            if !holds_others(v) || !reads.iter().any(|r| r.of_name(name)) {
+                continue;
+            }
+            if at.as_they_are.iter().any(|(n, when)| n == name && *when == now) {
+                continue;
+            }
+            counted!("interp.a value was looked through for what its statement wrote");
+            match self.renewed(graph, v, false)? {
+                Some(fresh) => {
+                    let out = out.get_or_insert_with(|| RenewedRow { row: row.clone(), names: Vec::new() });
+                    out.row.insert(name.clone(), fresh);
+                    out.names.push(name.clone());
+                }
+                None => match at.as_they_are.iter_mut().find(|(n, _)| n == name) {
+                    Some(seen) => seen.1 = now,
+                    None => at.as_they_are.push((name.clone(), now)),
+                },
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Whether `demand`, what some clauses read (`demands_after`), reads more of
 /// the binding `name` than its identity. `labels`: the node's labels were
 /// written, which any use of it may read.
@@ -36791,11 +41515,18 @@ fn reads_more_than_identity(demand: &BTreeMap<String, VarDemand>, name: &str, la
 /// A writing clause that began at `start` is done: each entity written since
 /// is read once, into every binding of it that `rest`, the clauses after,
 /// read more of than its identity.
-fn read_what_was_written(graph: &Graph, rows: &mut [Row], start: u64, rest: &[Clause]) -> Result<(), RunError> {
+/// `plain`: the names that hold no entity ([`names_without_entities`]).
+fn read_what_was_written(
+    graph: &Graph,
+    rows: &mut [Row],
+    start: u64,
+    rest: &[Clause],
+    plain: &PlainNames,
+) -> Result<(), RunError> {
     if writes_so_far() == start || rows.is_empty() {
         return Ok(());
     }
-    let demand = demands_after(rest);
+    let demand = demands_or_stop(rest)?;
     if demand.is_empty() {
         counted!("interp.a writing clause's bindings are read by nothing after it");
         return Ok(());
@@ -36837,6 +41568,33 @@ fn read_what_was_written(graph: &Graph, rows: &mut [Row], start: u64, rest: &[Cl
             }
         }
     }
+    // And what their lists, maps and paths hold of it.
+    let mut inside = Inside::since(start, plain);
+    let mut asked: Vec<(String, bool)> = Vec::new();
+    let mut now: Vec<(String, Value)> = Vec::new();
+    for row in rows.iter_mut() {
+        for (name, v) in row.iter().filter(|(name, v)| holds_others(v) && !plain.contains(name)) {
+            let read = match asked.iter().find(|(n, _)| n == name) {
+                Some((_, read)) => *read,
+                None => {
+                    let read = reads_more_than_identity(&demand, name, false);
+                    asked.push((name.clone(), read));
+                    read
+                }
+            };
+            if read {
+                counted!("interp.a value was looked through for what its statement wrote");
+                if let Some(fresh) = inside.renewed(graph, v, true)? {
+                    now.push((name.clone(), fresh));
+                }
+            }
+        }
+        for (name, fresh) in now.drain(..) {
+            if let Some(slot) = row.get_mut(&name) {
+                *slot = fresh;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -36849,9 +41607,10 @@ fn apply_set_items(
     reads_all: &[Reads],
     row: &mut Row,
     params: &BTreeMap<String, Value>,
-    began: u64,
+    inside: &mut Inside,
 ) -> Result<(), RunError> {
     let reads = reads_all;
+    let began = inside.since;
     let mut at = RowReads::begin();
     // Items a run took with the one before them.
     let mut taken = 0usize;
@@ -36873,11 +41632,13 @@ fn apply_set_items(
             let mut target = Value::Null;
             for (item, reads) in items.iter().zip(reads_all).skip(i).take(run) {
                 read_before(graph, row, reads, began, &mut at)?;
+                let renewed = inside.row(graph, row, std::slice::from_ref(reads), &mut at)?;
+                let seen: &Row = renewed.as_ref().map_or(&*row, |f| &f.row);
                 if let SetItem::Prop { base, key, value } = item {
                     if values.is_empty() {
-                        target = eval_expr(graph, base, row, params)?;
+                        target = eval_expr(graph, base, seen, params)?;
                     }
-                    values.push((key.as_str(), eval_expr(graph, value, row, params)?));
+                    values.push((key.as_str(), eval_expr(graph, value, seen, params)?));
                 }
             }
             set_entity_props(graph, &target, &values)?;
@@ -36885,6 +41646,8 @@ fn apply_set_items(
             continue;
         }
         read_before(graph, row, reads, began, &mut at)?;
+        let renewed = inside.row(graph, row, std::slice::from_ref(reads), &mut at)?;
+        let row: &Row = renewed.as_ref().map_or(&*row, |f| &f.row);
         match item {
             SetItem::Prop { base, key, value } => {
                 let target = eval_expr(graph, base, row, params)?;
@@ -37080,6 +41843,7 @@ mod a_statements_writes_are_the_outermost_statements_and_held_to_a_bound {
     /// entries at a time, and its charge is given back with it.
     #[test]
     fn the_record_is_on_its_statements_meter_until_the_statement_ends() {
+        let _alone = crate::stmt_memory::alone();
         let meter = crate::stmt_memory::test_meter(34);
         let entries = WRITES_CHARGED_EVERY as u64 * 3;
         let held = crate::stmt_memory::with_meter(Some(Arc::clone(&meter)), || {
@@ -37140,8 +41904,8 @@ const AGG_FNS: &[&str] = &[
 
 /// A projection/order expression simple enough to stand as a grouping-key
 /// operand inside an aggregating expression: a bare variable, a property chain
-/// on one, or a constant. Anything compound is ambiguous when mixed with an
-/// aggregate.
+/// on one, or what reads no name at all ([`reads_no_name`]). Anything else
+/// compound is ambiguous when mixed with an aggregate.
 fn is_simple_group_key(e: &Expr) -> bool {
     match e {
         Expr::Var(_)
@@ -37160,15 +41924,41 @@ fn is_simple_group_key(e: &Expr) -> bool {
         // A long arithmetic chain is written as a call (`Expr::as_fold`), and
         // is the arithmetic combination this exists to refuse, not a wrapper
         // over its operands.
-        Expr::Call { .. } if e.as_fold().is_some() => false,
+        // `a || b` is one too.
+        Expr::Call { .. } if e.as_fold().is_some() || e.as_concat().is_some() => reads_no_name(e),
         Expr::Call { args, .. } => args.iter().all(is_simple_group_key),
-        _ => false,
+        _ => reads_no_name(e),
     }
 }
 
+/// Whether `e` reads no name of the statement's, so that it is one value for every row and nothing to group by: `-1`,
+/// `1 - 2`, `$n + 1`, `$l[0]`, `size([y IN [1, 2] | y])`, whose `y` is its own.
+///
+/// `false` too of what the walk of the names doesn't see into, which is judged by its shape: a subquery, a pattern, a
+/// map projection (`y {m}` reads `m`) and a label test. And of a compound that draws (`rand() + 1`): it reads nothing,
+/// but is another value each time.
+fn reads_no_name(e: &Expr) -> bool {
+    fn unseen(e: &Expr) -> bool {
+        let mut found = match e {
+            Expr::MapProjection { .. } | Expr::HasLabels { .. } => true,
+            // `for_each_child` gives none of a predicate's parts.
+            Expr::ListPredicate { source, filter, .. } => unseen(source) || unseen(filter),
+            _ => false,
+        };
+        for_each_child(e, &mut |c| found = found || unseen(c));
+        found
+    }
+    if e.has_subquery() || e.draws() || unseen(e) {
+        return false;
+    }
+    let mut read = Vec::new();
+    free_vars_of(e, &mut read);
+    read.is_empty()
+}
+
 /// AmbiguousAggregationExpression: within an expression that aggregates, every
-/// NON-aggregate operand must be a simple grouping key. `me.age + count(*)` is
-/// fine; `me.age + you.age + count(*)` combines a COMPOUND key with the
+/// NON-aggregate operand must be a simple grouping key. `me.age, me.age + count(*)`
+/// is fine ([`check_grouped_by_what_it_reads`]); `me.age + you.age + count(*)` combines a COMPOUND key with the
 /// aggregate, which is ambiguous — even when that compound is returned separately.
 fn check_agg_ambiguity(e: &Expr) -> Result<(), RunError> {
     let ambiguous = || {
@@ -37188,10 +41978,10 @@ fn check_agg_ambiguity(e: &Expr) -> Result<(), RunError> {
     // is judged as the tree a short one is: `o0 + o1 + o2 + ...` is
     // `((o0 + o1) + o2) + ...`, the left side of each node the chain so far.
     // So the operands BEFORE the first one that aggregates are a chain of
-    // their own (a compound, unless there is exactly one of them), and every
-    // operand from there on is judged alone.
-    if let Some(fold) = e.as_fold() {
-        let operands = fold.operands();
+    // their own (a compound, unless there is exactly one of them or they read
+    // no name), and every operand from there on is judged alone.
+    // `a || b || …` is a chain of the same kind, however short.
+    if let Some(operands) = e.as_fold().map(|f| f.operands()).or_else(|| e.as_concat()) {
         let first_aggregating = operands
             .iter()
             .position(contains_aggregate)
@@ -37199,6 +41989,7 @@ fn check_agg_ambiguity(e: &Expr) -> Result<(), RunError> {
         match first_aggregating {
             0 => {}
             1 => check_agg_ambiguity(&operands[0])?,
+            n if operands[..n].iter().all(reads_no_name) => {}
             _ => return Err(ambiguous()),
         }
         return operands[first_aggregating..]
@@ -37229,6 +42020,61 @@ fn check_agg_ambiguity(e: &Expr) -> Result<(), RunError> {
         // TCK cases are all arithmetic Bin-shaped).
         _ => Ok(()),
     }
+}
+
+/// AmbiguousAggregationExpression too: what an aggregating item `e` reads
+/// outside its aggregates has to be what `proj` groups by, an item of its own,
+/// a variable or a variable's property: `RETURN n.a, n.a + count(*)`, and not
+/// `RETURN n.a + count(*)`. Taken, it had a value where a row was there to
+/// read it from and failed where none was, by the data. A `*` groups by every
+/// variable there is.
+///
+/// `one`: the names a body has from around, each one value for all its rows, and
+/// no column's to group by. Neo4j refuses them as any other.
+///
+/// A subquery and a pattern in it are not looked into, and are judged as they
+/// run.
+fn check_grouped_by_what_it_reads(proj: &Projection, e: &Expr, one: &from_around::OneValue) -> Result<(), RunError> {
+    if proj.star {
+        return Ok(());
+    }
+    let grouped = |x: &Expr| proj.items.iter().any(|it| it.expr == *x);
+    let settled = |x: &Expr| match x {
+        Expr::Call { name, star, .. } => *star || AGG_FNS.contains(&name.as_str()),
+        Expr::Var(v) => one.contains_key(v) || grouped(x),
+        Expr::Prop(of, _) => matches!(of.as_ref(), Expr::Var(_)) && grouped(x),
+        _ => false,
+    };
+    let mut free = Vec::new();
+    free_vars_but(e, &settled, &mut Vec::new(), &mut free);
+    // A name of the engine's own is no reader's.
+    match free.iter().find(|v| !v.starts_with('\u{0}')) {
+        None => Ok(()),
+        Some(v) => Err(RunError::Semantic(format!(
+            "`{v}` stands beside an aggregate in one column, and what is read of it is no column of its own: return it \
+             too, or work the column out in a WITH before (AmbiguousAggregationExpression)"
+        ))),
+    }
+}
+
+/// [`check_agg_ambiguity`] and [`check_grouped_by_what_it_reads`] of each column
+/// of the body `q` that aggregates, and of no query inside it. `around`: the
+/// names it has from around. A column that reads one of them is held to the
+/// second alone: a compound of what is one value is one value.
+fn columns_group_by_what_they_read(q: &SingleQuery, around: &BTreeSet<String>) -> Result<(), RunError> {
+    let mut one = from_around::as_it_begins(around);
+    for clause in &q.clauses {
+        if let Clause::Return { proj } | Clause::With { proj, .. } = clause {
+            for it in proj.items.iter().filter(|it| contains_aggregate(&it.expr)) {
+                if !from_around::reads_one(&it.expr, &one) {
+                    check_agg_ambiguity(&it.expr)?;
+                }
+                check_grouped_by_what_it_reads(proj, &it.expr, &one)?;
+            }
+        }
+        one = from_around::after(clause, &one);
+    }
+    Ok(())
 }
 
 /// Whether `e` calls a NON-DETERMINISTic function (`rand`, `randomUUID`)
@@ -37360,6 +42206,9 @@ pub(crate) fn render_expr(e: &Expr) -> Option<String> {
         BinOp::Contains => "CONTAINS",
         BinOp::Regex => "=~",
     };
+    if let Some(path) = e.as_shortest_path() {
+        return Some(crate::explain::shortest_path_text(path));
+    }
     let s = match e {
         Expr::Null => "null".to_string(),
         Expr::Bool(b) => b.to_string(),
@@ -37385,6 +42234,8 @@ pub(crate) fn render_expr(e: &Expr) -> Option<String> {
             to.as_deref().map(&r).unwrap_or_default()
         ),
         Expr::Bin(op, l, rr) => format!("{} {} {}", r(l), operator(*op), r(rr)),
+        // `a || b`, which the parser writes as a call no statement can name.
+        Expr::Call { args, .. } if e.as_concat().is_some() => args.iter().map(&r).collect::<Vec<_>>().join(" || "),
         // A long arithmetic chain, which the parser builds flat: rendered as
         // the chain it is, operand by operand, exactly as the tree renders,
         // and not as a call of the function it is folded by, which no
@@ -37508,6 +42359,7 @@ pub(crate) fn render_expr(e: &Expr) -> Option<String> {
         Expr::PatternPredicate(_)
         | Expr::ExistsSub(_)
         | Expr::CountSub(_)
+        | Expr::RowsSub(_)
         | Expr::PatternComp { .. } => return None,
     };
     Some(s)
@@ -37648,6 +42500,10 @@ fn project(
     // Keys for ORDER BY evaluated in the POST-projection scope (aliases
     // visible), falling back to the pre-projection row for un-projected vars.
     let mut order_keys: Vec<Vec<Value>> = Vec::new();
+    // What the rows' items make, held until the clause that takes the rows
+    // charges them: every row is made before it does.
+    let mut made = crate::stmt_memory::Made::default();
+    let mut ahead: Vec<crate::stmt_memory::Made> = Vec::new();
 
     if aggregating {
         // Implicit grouping: the non-aggregate items are the key.
@@ -37670,6 +42526,10 @@ fn project(
             .filter(|(_, e)| !contains_aggregate(e))
             .map(|(_, e)| e)
             .collect();
+        // The key each group was found by, where one of its items draws: the
+        // group is output under it, not under another draw (ledger L-2760).
+        let drawn = key_items.iter().any(|e| e.draws());
+        let mut drawn_keys: Vec<Vec<Value>> = Vec::new();
         let mut groups: Vec<Vec<Row>> = Vec::new();
         let mut group_of: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
         let mut nan_nonce = 0u64;
@@ -37683,6 +42543,9 @@ fn project(
                 std::collections::btree_map::Entry::Occupied(at) => groups[*at.get()].push(row),
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert(groups.len());
+                    if drawn {
+                        drawn_keys.push(key.clone());
+                    }
                     groups.push(vec![row]);
                 }
             }
@@ -37693,14 +42556,18 @@ fn project(
         if groups.is_empty() && items.iter().all(|(_, e)| contains_aggregate(e)) {
             groups.push(Vec::new());
         }
-        for group in groups {
+        for (gi, group) in groups.into_iter().enumerate() {
+            let mut group_key = drawn_keys.get_mut(gi).map(std::mem::take).unwrap_or_default().into_iter();
             let mut out = Vec::with_capacity(items.len());
             let template = group.first().cloned().unwrap_or_default();
             for (_, e) in &items {
                 if contains_aggregate(e) {
-                    out.push(eval_aggregate(graph, e, &group, params)?);
+                    out.push(made.keep(|| eval_aggregate(graph, e, &group, params))?);
                 } else {
-                    out.push(eval_expr(graph, e, &template, params)?);
+                    out.push(match group_key.next() {
+                        Some(v) => v,
+                        None => made.keep(|| eval_expr(graph, e, &template, params))?,
+                    });
                 }
             }
             // ORDER BY in aggregated projections reads the projected values.
@@ -37726,15 +42593,25 @@ fn project(
         }
     } else {
         let mut rows = rows;
-        heavy_items_in_parallel(graph, &mut items, &mut rows, params)?;
+        ahead = heavy_items_in_parallel(graph, &mut items, &mut rows, params)?;
         for row in rows {
-            let (out, key) = project_row_values(graph, &items, &columns, &proj.order, row, params)?;
+            let (out, key) = project_row_values(graph, &items, &columns, &proj.order, row, params, &mut made)?;
             order_keys.push(key);
             out_rows.push(out);
         }
     }
 
-    project_tail(graph, proj, params, columns, out_rows, order_keys)
+    let projected = project_tail(graph, proj, params, columns, out_rows, order_keys);
+    drop((made, ahead));
+    projected
+}
+
+/// What one share of [`heavy_items_in_parallel`]'s rows had made for it: each
+/// row's values, and their charge.
+#[derive(Default)]
+struct MadeAhead {
+    values: Vec<Vec<Value>>,
+    made: crate::stmt_memory::Made,
 }
 
 /// A materialised projection's HEAVY items — a pattern comprehension, a
@@ -37748,28 +42625,34 @@ fn project(
 /// pinned walk of ~20 ms — ran one row after another on a 40-core server:
 /// ~1.8 s against Neo4j's 1.3. A transaction's overlays and read set are
 /// thread-local, so one keeps the loop.
+///
+/// Returns what each share of the rows made, still charged, for the caller to
+/// hold for as long as the values stand in rows nothing has sized.
 fn heavy_items_in_parallel(
     graph: &Graph,
     items: &mut [(String, Expr)],
     rows: &mut [Row],
     params: &BTreeMap<String, Value>,
-) -> Result<(), RunError> {
+) -> Result<Vec<crate::stmt_memory::Made>, RunError> {
     if rows.len() < 2 || graph.in_txn() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let Some(exec) = graph.exec().filter(|e| e.width() > 1) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let heavy: Vec<usize> = items
         .iter()
         .enumerate()
+        // `has_subquery`: which items are a walk a row. Each is asked once a
+        // row, here as there.
         .filter(|(_, (_, e))| e.has_subquery() && !calls_nondeterministic(e))
         .map(|(i, _)| i)
         .collect();
     if heavy.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     counted!("interp.projection evaluated its heavy items on the morsel executor");
+    let mut ahead: Vec<crate::stmt_memory::Made> = Vec::new();
     let exprs: Vec<Expr> = heavy.iter().map(|&i| items[i].1.clone()).collect();
     let evaluated: Vec<Vec<Value>> = {
         let view: &[Row] = rows;
@@ -37778,17 +42661,19 @@ fn heavy_items_in_parallel(
             .div_ceil(exec.width() * MORSELS_PER_WORKER)
             .max(1);
         let morsels: Vec<&[Row]> = view.chunks(per).collect();
-        let slots: Vec<std::sync::Mutex<Result<Vec<Vec<Value>>, RunError>>> = morsels
+        let slots: Vec<std::sync::Mutex<Result<MadeAhead, RunError>>> = morsels
             .iter()
-            .map(|_| std::sync::Mutex::new(Ok(Vec::new())))
+            .map(|_| std::sync::Mutex::new(Ok(MadeAhead::default())))
             .collect();
         exec.for_each(morsels.len(), &|m| {
             let mut out: Vec<Vec<Value>> = Vec::with_capacity(morsels[m].len());
+            // On the statement's meter, which a worker runs under too.
+            let mut made = crate::stmt_memory::Made::default();
             let mut err: Option<RunError> = None;
             'rows: for row in morsels[m] {
                 let mut vals = Vec::with_capacity(exprs.len());
                 for e in &exprs {
-                    match eval_expr(graph, e, row, params) {
+                    match made.keep(|| eval_expr(graph, e, row, params)) {
                         Ok(v) => vals.push(v),
                         Err(e) => {
                             err = Some(e);
@@ -37801,13 +42686,15 @@ fn heavy_items_in_parallel(
             let mut slot = slots[m].lock().unwrap_or_else(|e| e.into_inner());
             *slot = match err {
                 Some(e) => Err(e),
-                None => Ok(out),
+                None => Ok(MadeAhead { values: out, made }),
             };
         });
         // in morsel order — so the first error in row order is the one raised
         let mut all = Vec::with_capacity(view.len());
         for slot in slots {
-            all.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner())?);
+            let share = slot.into_inner().unwrap_or_else(|e| e.into_inner())?;
+            ahead.push(share.made);
+            all.extend(share.values);
         }
         all
     };
@@ -37819,11 +42706,16 @@ fn heavy_items_in_parallel(
     for &i in &heavy {
         items[i].1 = Expr::Var(format!("\u{0}pre{i}"));
     }
-    Ok(())
+    Ok(ahead)
 }
 
 /// Evaluate one row's projected values and ORDER BY key — shared by the
-/// materialising loop and the streaming collector.
+/// materialising loop and the streaming collector. What the items and keys
+/// make stays charged on `made`: for a caller that makes all its rows before
+/// anything sizes them, one for all of them; for one that sizes each row as
+/// it comes, one for the row, whose items are held together while the next is
+/// made.
+#[allow(clippy::too_many_arguments)]
 fn project_row_values(
     graph: &Graph,
     items: &[(String, Expr)],
@@ -37831,6 +42723,7 @@ fn project_row_values(
     order: &[engram_cypher::stmt::OrderItem],
     row: Row,
     params: &BTreeMap<String, Value>,
+    made: &mut crate::stmt_memory::Made,
 ) -> Result<(Vec<Value>, Vec<Value>), RunError> {
     // Fix 105: ORDER BY keys that read the row alone (fix 91's rule: every
     // free variable is a non-column, or a column whose item is the variable
@@ -37845,7 +42738,7 @@ fn project_row_values(
     let mut key = Vec::with_capacity(order.len());
     if keys_direct {
         for o in order {
-            key.push(eval_expr(graph, &o.expr, &row, params)?);
+            key.push(made.keep(|| eval_expr(graph, &o.expr, &row, params))?);
         }
         counted!("interp.projection ordered by keys read from its row");
     }
@@ -37881,7 +42774,7 @@ fn project_row_values(
                 None => {}
             }
         }
-        out.push(eval_expr(graph, &items[i].1, &row, params)?);
+        out.push(made.keep(|| eval_expr(graph, &items[i].1, &row, params))?);
     }
     if keys_done {
         return Ok((out, key));
@@ -37903,7 +42796,7 @@ fn project_row_values(
         }
     }
     for o in order {
-        key.push(eval_expr(graph, &o.expr, &scope_row, params)?);
+        key.push(made.keep(|| eval_expr(graph, &o.expr, &scope_row, params))?);
     }
     Ok((out, key))
 }
@@ -37922,6 +42815,7 @@ fn order_expr_reads_the_row(
     row: &Row,
     columns_only: bool,
 ) -> bool {
+    // `has_subquery`: a question of names, which a body hides.
     if expr.has_subquery() {
         return false;
     }
@@ -37962,6 +42856,7 @@ fn takeable_var<'a>(
         other => (properties_of_var(other)?, true),
     };
     let reads = |x: &Expr| {
+        // `has_subquery`: a question of names, which a body hides.
         if x.has_subquery() {
             return true;
         }
@@ -38225,6 +43120,7 @@ pub(crate) fn project_rows_tail(
 
     let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
     let mut order_keys: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+    let mut made = crate::stmt_memory::Made::default();
     for ids in rows {
         let mut row = Row::new();
         for (j, var) in vars.iter().enumerate() {
@@ -38238,11 +43134,13 @@ pub(crate) fn project_rows_tail(
             // `node_of`.
             row.insert(var.clone(), value_of(graph, kinds[j], ids[j])?);
         }
-        let (out, key) = project_row_values(graph, &items, &columns, &proj.order, row, params)?;
+        let (out, key) = project_row_values(graph, &items, &columns, &proj.order, row, params, &mut made)?;
         out_rows.push(out);
         order_keys.push(key);
     }
-    Ok(project_tail(graph, proj, params, columns, out_rows, order_keys)?.into_result())
+    let projected = project_tail(graph, proj, params, columns, out_rows, order_keys)?.into_result();
+    drop(made);
+    Ok(projected)
 }
 
 /// Plan an aggregating projection into its aggregate SITES and a per-item plan
@@ -38452,7 +43350,7 @@ fn group_key_prop_only(e: &Expr, var: &str, props: &mut BTreeSet<String>) -> boo
         // The opaque pattern shapes own scopes `free_vars` cannot see into;
         // decline the whole projection to the materialising fallback
         // whenever one appears — correctness first.
-        Expr::PatternPredicate(_) | Expr::PatternComp { .. } => false,
+        Expr::PatternPredicate(_) | Expr::PatternComp { .. } | Expr::RowsSub(_) => false,
     }
 }
 
@@ -38666,6 +43564,9 @@ fn project_agg_groups(
     gkc: &crate::pipeline::GroupKeyCols,
     groups: Vec<(Vec<u64>, Vec<SiteAcc>)>,
     later: &[&Expr],
+    // The clauses after a WITH, by which its groups are chosen where the aggregates alone
+    // say which they keep ([`groups_kept`]).
+    after: Option<groups_kept::After<'_>>,
 ) -> Result<Projected, RunError> {
     // Resolve items exactly as `StreamProjector::resolve_items` — alias, else the
     // positional column name. The recognizer declines `*`, so there is none.
@@ -38727,6 +43628,18 @@ fn project_agg_groups(
     if survivors.is_some() {
         counted!("interp.agg top-k selected before projection");
     }
+    // A WITH has no page of its own: which of its groups are answered with is
+    // said by the clauses after it.
+    let survivors = match after {
+        Some(after) if survivors.is_none() && !proj.distinct && graph.agg_topk_before_project() => {
+            let kept = groups_kept::chosen(graph, after, params, &items, agg_items, &finished)?;
+            if kept.is_some() {
+                counted!("interp.agg groups chosen by the clauses after their WITH before their properties were read");
+            }
+            kept
+        }
+        _ => survivors,
+    };
 
     // Gather the group-key PROPERTIES the projection reads instead of
     // materialising each group-key entity in full — the waste this
@@ -38806,7 +43719,7 @@ fn project_agg_groups(
                 } => {
                     let mut p = params.clone();
                     for global in site_range.clone() {
-                        p.insert(format!("__agg{global}"), computed[global].clone());
+                        p.insert(format!("\u{0}agg{global}"), computed[global].clone());
                     }
                     out.push(eval_expr(graph, rewritten, &template, &p)?);
                 }
@@ -38869,7 +43782,7 @@ fn agg_topk_survivors(
                 rewritten,
                 site_range,
             } if site_range.len() == 1
-                && matches!(rewritten, Expr::Param(p) if *p == format!("__agg{}", site_range.start)) =>
+                && matches!(rewritten, Expr::Param(p) if *p == format!("\u{0}agg{}", site_range.start)) =>
             {
                 key_sites.push(site_range.start);
             }
@@ -38929,6 +43842,7 @@ pub(crate) fn run_agg_return(
         gkc,
         groups,
         &[],
+        None,
     )?
     .into_result())
 }
@@ -39034,6 +43948,7 @@ pub(crate) fn run_agg_with(
         gkc,
         groups,
         &later,
+        Some(groups_kept::After { where_: post_where, returns: return_proj }),
     )?;
     let with_cols = projected.columns.clone();
     let mut rows = projected.into_rows()?;
@@ -39209,19 +44124,20 @@ fn order_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
             Value::DateTime { .. } => 6,
             Value::LocalDateTime { .. } => 7,
             Value::Duration { .. } => 8,
-            // A VECTOR sorts between the temporals and the paths — Neo4j's
-            // type order, read in this order's direction.
-            Value::Vector(_) => 9,
+            // A POINT, then a VECTOR, sort between the temporals and the
+            // paths — Neo4j's type order, read in this order's direction.
+            Value::Point(_) => 9,
+            Value::Vector(_) => 10,
             // A MATRIX and a SPARSE (Engram's) sort beside the vectors.
-            Value::Matrix(_) => 10,
-            Value::Sparse(_) => 11,
+            Value::Matrix(_) => 11,
+            Value::Sparse(_) => 12,
             // A PATH sorts among the lists (it is a node/rel trail); sharing
             // List's rank keeps ORDER BY total without a bespoke path order.
-            Value::List(_) | Value::Path(_) => 12,
-            Value::Map(_) => 13,
-            Value::Node { .. } | Value::Peer { .. } => 14,
-            Value::Rel { .. } => 15,
-            Value::Null => 16,
+            Value::List(_) | Value::Path(_) => 13,
+            Value::Map(_) => 14,
+            Value::Node { .. } | Value::Peer { .. } => 15,
+            Value::Rel { .. } => 16,
+            Value::Null => 17,
         }
     }
     let (ra, rb) = (rank(a), rank(b));
@@ -39235,6 +44151,9 @@ fn order_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         return x.order(y);
     }
     if let (Value::Sparse(x), Value::Sparse(y)) = (a, b) {
+        return x.order(y);
+    }
+    if let (Value::Point(x), Value::Point(y)) = (a, b) {
         return x.order(y);
     }
     // Two LISTS (or PATHS — node/rel trails) get a TOTAL order — element-wise by
@@ -39286,16 +44205,17 @@ fn minmax_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
             Value::Matrix(_) => 4,
             Value::Sparse(_) => 5,
             Value::Vector(_) => 6,
-            Value::Duration { .. } => 7,
-            Value::Date(_) => 8,
-            Value::LocalTime(_) => 9,
-            Value::Time { .. } => 10,
-            Value::LocalDateTime { .. } => 11,
-            Value::DateTime { .. } => 12,
-            Value::Str(_) => 13,
-            Value::Bool(_) => 14,
-            Value::Int(_) | Value::Float(_) => 15,
-            Value::Null => 16,
+            Value::Point(_) => 7,
+            Value::Duration { .. } => 8,
+            Value::Date(_) => 9,
+            Value::LocalTime(_) => 10,
+            Value::Time { .. } => 11,
+            Value::LocalDateTime { .. } => 12,
+            Value::DateTime { .. } => 13,
+            Value::Str(_) => 14,
+            Value::Bool(_) => 15,
+            Value::Int(_) | Value::Float(_) => 16,
+            Value::Null => 17,
         }
     }
     let (ra, rb) = (rank(a), rank(b));
@@ -39309,6 +44229,9 @@ fn minmax_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         return x.order(y);
     }
     if let (Value::Sparse(x), Value::Sparse(y)) = (a, b) {
+        return x.order(y);
+    }
+    if let (Value::Point(x), Value::Point(y)) = (a, b) {
         return x.order(y);
     }
     if let (Value::List(la) | Value::Path(la), Value::List(lb) | Value::Path(lb)) = (a, b) {
@@ -39388,9 +44311,12 @@ fn eval_aggregate(
             group,
             params,
         )?;
-        p.insert(format!("__agg{i}"), v);
+        p.insert(format!("\u{0}agg{i}"), v);
     }
-    let template = group.first().cloned().unwrap_or_default();
+    let template = match group.first() {
+        Some(row) => row.clone(),
+        None => from_around::row(graph)?,
+    };
     eval_expr(graph, &rewritten, &template, &p)
 }
 
@@ -39421,7 +44347,7 @@ pub(crate) fn extract_aggregates(e: &Expr, sites: &mut Vec<AggSite>) -> Expr {
                 args: args.clone(),
                 star: *star,
             });
-            return Expr::Param(format!("__agg{idx}"));
+            return Expr::Param(format!("\u{0}agg{idx}"));
         }
     }
     // Structural recursion for the shapes contains_aggregate walks.
@@ -39665,6 +44591,11 @@ fn agg_key(v: &Value, nan_nonce: &mut u64, out: &mut Vec<u8>) {
                 out.extend_from_slice(&t.to_be_bytes());
                 out.extend_from_slice(&w.to_bits().to_be_bytes());
             }
+        }
+        // A POINT keys by its system and coordinates.
+        Value::Point(p) => {
+            out.push(20);
+            p.key_into(out);
         }
         // A MATRIX keys by its code type, shape and codes.
         Value::Matrix(m) => {
@@ -40016,6 +44947,10 @@ pub(crate) fn identity_key(v: &Value, out: &mut Vec<u8>) {
             count(s.weights.len(), out);
             s.weights.iter().for_each(|w| out.extend_from_slice(&w.to_bits().to_be_bytes()));
         }
+        Value::Point(p) => {
+            out.push(20);
+            p.key_into(out);
+        }
     }
 }
 
@@ -40028,6 +44963,15 @@ fn fold_aggregate_values(
         let mut nonce = 0u64;
         let mut seen = std::collections::BTreeSet::new();
         values.retain(|v| seen.insert(agg_key_of(std::slice::from_ref(v), &mut nonce)));
+    }
+    if matches!(name, "sum" | "avg") && matches!(values.first(), Some(Value::Duration { .. })) {
+        let mut total = engram_cypher::DurationTotal::default();
+        for v in &values {
+            if !total.add(v)? {
+                return Err(not_added(name, v, true));
+            }
+        }
+        return if name == "sum" { Ok(total.sum()) } else { total.mean().map_err(RunError::from) };
     }
     Ok(match name {
         "count" => Value::Int(values.len() as i64),
@@ -40048,10 +44992,7 @@ fn fold_aggregate_values(
                         float_sum += f;
                     }
                     other => {
-                        return Err(RunError::Semantic(format!(
-                            "sum() over a {}",
-                            other.type_name()
-                        )));
+                        return Err(not_added("sum", other, false));
                     }
                 }
             }
@@ -40071,10 +45012,7 @@ fn fold_aggregate_values(
                         Value::Int(i) => total += *i as f64,
                         Value::Float(f) => total += f,
                         other => {
-                            return Err(RunError::Semantic(format!(
-                                "avg() over a {}",
-                                other.type_name()
-                            )));
+                            return Err(not_added("avg", other, false));
                         }
                     }
                 }
@@ -40278,14 +45216,14 @@ fn procedure_result_columns(
     }
     // THE UNKNOWN-NAME CHECK COMES FIRST, and the order is load-bearing.
     //
-    // A driver switches on the error VARIANT: `Unsupported` maps to
-    // `Neo.ClientError.Statement.NotSupported` and tells it to fall back,
+    // A driver switches on the error VARIANT: `NoProcedure` maps to
+    // `Neo.ClientError.Procedure.ProcedureNotFound` and tells it to fall back,
     // where a semantic error does not. Refusing `CALL db.nosuchthing() RETURN 1`
     // for its missing YIELD would report the wrong one of its two problems and
     // change the status code a client sees, so the name is settled before the
     // clause position is.
     let Some(sig) = engram_proc::lookup(name) else {
-        // `call_procedure` produces the `Unsupported` this deserves. Returning
+        // `call_procedure` produces the `NoProcedure` this deserves. Returning
         // no columns rather than a second, differently-worded refusal keeps ONE
         // diagnostic for one mistake.
         return Ok(Vec::new());
@@ -40323,10 +45261,10 @@ fn call_procedure(
         sometimes!("interp.refused an unsupported construct", true);
         counted!("interp.procedure refused: unknown name");
         // The variant matters as much as the message: drivers switch on
-        // `Unsupported` to decide whether to fall back, so an unknown
-        // procedure must keep saying "unsupported" and not become a new
-        // "unknown" the callers have never seen.
-        return Err(RunError::Unsupported(format!("procedure `{name}`")));
+        // Neo4j's code for a procedure nobody has to decide whether to fall
+        // back, so it is a kind of its own and no other refusal's.
+        let instead = engram_cypher::instead_of_an_apoc_name(name).map(|i| format!(": use {i}")).unwrap_or_default();
+        return Err(RunError::NoProcedure(format!("procedure `{name}`{instead}")));
     };
     call_signature(graph, sig, args, yields, where_, rows, params)
 }
@@ -40367,10 +45305,18 @@ fn call_signature(
         counted!("interp.procedure yielded its default signature");
     }
     match sig.name {
-        "db.labels" | "db.relationshiptypes" | "db.propertykeys" | "dbms.components" => {
+        "db.labels" | "db.relationshiptypes" | "db.propertykeys" | "dbms.components" | "db.info" => {
             introspect_procedure(graph, sig, &bindings, where_, &rows, params)
         }
+        "db.schema.nodetypeproperties" | "db.schema.reltypeproperties" => {
+            crate::schema_properties::run(graph, sig, &bindings, where_, &rows, params)
+        }
+        "db.schema.visualization" => crate::schema_visualization::run(graph, &bindings, where_, &rows, params),
+        "db.awaitindex" => crate::await_index::run(graph, sig, args, rows, params),
         "db.awaitindexes" => await_indexes_procedure(graph, &bindings, where_, &rows, params),
+        "db.index.fulltext.listavailableanalyzers" => {
+            crate::fulltext_analyzers::list(graph, &bindings, where_, &rows, params)
+        }
         "db.cdc.current" | "db.cdc.earliest" | "db.cdc.query" => {
             cdc_procedure(graph, sig, args, &bindings, where_, &rows, params)
         }
@@ -40379,9 +45325,11 @@ fn call_signature(
         "engram.export.nodes" | "engram.export.relationships" | "engram.export.file" => {
             export_procedure(graph, sig, args, &bindings, where_, &rows, params)
         }
+        "engram.load.csv" => crate::load_csv::run(graph, args, &bindings, where_, &rows, params),
         "db.index.vector.querynodes"
         | "db.index.vector.queryrelationships"
-        | "db.index.fulltext.querynodes" => {
+        | "db.index.fulltext.querynodes"
+        | "db.index.fulltext.queryrelationships" => {
             index_query_procedure(graph, sig, args, &bindings, where_, &rows, params)
         }
         "engram.vector.search" | "engram.fulltext.search" => {
@@ -40408,7 +45356,7 @@ fn call_signature(
             snapshot_procedure(graph, sig, args, &bindings, where_, &rows, params)
         }
         n if n.starts_with("engram.algo.") => {
-            algo_procedure(graph, sig, args, &bindings, where_, &rows, params)
+            crate::algo::calls::call(graph, sig, args, &bindings, where_, &rows, params)
         }
         // UNREACHABLE BY CONSTRUCTION — a catalogue entry with no body here is
         // a mistake made at compile time, and the sortedness test enumerates
@@ -40439,6 +45387,8 @@ fn index_query_procedure(
 ) -> Result<Vec<Row>, RunError> {
     let is_vector = sig.name == "db.index.vector.querynodes";
     let is_rel_vector = sig.name == "db.index.vector.queryrelationships";
+    let is_rel_fulltext = sig.name == "db.index.fulltext.queryrelationships";
+    let entity = if is_rel_fulltext { "relationship" } else { "node" };
     emit_procedure_rows(graph, rows, bindings, where_, params, |row| {
         // The index it names is the one it reads (remediation plan M10), and
         // the definition held is the one the query is answered over: a
@@ -40452,7 +45402,9 @@ fn index_query_procedure(
             let Some(k) = whole_number(&eval_expr(graph, &args[1], row, params)?) else {
                 return Err(RunError::Semantic("k must be an integer (a float only when its value is whole)".into()));
             };
-            let q = query_vector(eval_expr(graph, &args[2], row, params)?)?;
+            let q = query_vector(crate::embed_spaces::query(graph, &index, &|| Ok(def.clone()), &args[2], params, || {
+                eval_expr(graph, &args[2], row, params)
+            })?)?;
             return Ok(graph
                 .vector_query_relationships_over(&index, def, k.max(0) as usize, &q)?
                 .0
@@ -40467,7 +45419,9 @@ fn index_query_procedure(
             let Some(k) = whole_number(&eval_expr(graph, &args[1], row, params)?) else {
                 return Err(RunError::Semantic("k must be an integer (a float only when its value is whole)".into()));
             };
-            let q = query_vector(eval_expr(graph, &args[2], row, params)?)?;
+            let q = query_vector(crate::embed_spaces::query(graph, &index, &|| Ok(def.clone()), &args[2], params, || {
+                eval_expr(graph, &args[2], row, params)
+            })?)?;
             graph.vector_query_over(&index, def, k.max(0) as usize, &q)?.0
         } else {
             let Value::Str(index) = index else {
@@ -40480,11 +45434,12 @@ fn index_query_procedure(
                 None => crate::schema::FulltextWindow::default(),
                 Some(e) => fulltext_window(&eval_expr(graph, e, row, params)?)?,
             };
-            graph.fulltext_query_over(&index, def, &q, window)?
+            crate::fulltext_ask::within_word_limit(&q, window.asks_by(def.as_ref()), sig.display)?;
+            graph.fulltext_question(&index, def, &q, window, sig.display, is_rel_fulltext)?
         };
         Ok(hits
             .into_iter()
-            .map(|(node, score)| ProcRow(vec![("node", node), ("score", Value::Float(score))]))
+            .map(|(hit, score)| ProcRow(vec![(entity, hit), ("score", Value::Float(score))]))
             .collect())
     })
 }
@@ -40532,37 +45487,6 @@ fn exec_search(
 }
 
 /// One input row's hits for a SEARCH, best first: `(node, score)`.
-/// A SEARCH `FOR ai.text.embed(…, {space: 'x'})` over an index that declares
-/// another `engram.space` is refused before the provider is called: the
-/// query would be embedded by one model and compared with the vectors of
-/// another, a confident score with no meaning.
-fn search_space_agrees(graph: &Graph, s: &engram_cypher::stmt::Search) -> Result<(), RunError> {
-    let Expr::Call { name, args, .. } = &s.query else {
-        return Ok(());
-    };
-    if name != "ai.text.embed" {
-        return Ok(());
-    }
-    let Some(Expr::Map(entries)) = args.get(2) else {
-        return Ok(());
-    };
-    let Some((_, Expr::Str(asked))) = entries.iter().find(|(k, _)| k == "space") else {
-        return Ok(());
-    };
-    if let Some(crate::schema::IndexDef::Vector { config, .. }) = graph.index_def(&s.index)? {
-        if let Some(held) = &config.space {
-            if held != asked {
-                return Err(RunError::Semantic(format!(
-                    "the index `{}` holds vectors of space `{held}`, and the query is embedded \
-                     in `{asked}`: their scores are not comparable",
-                    s.index
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn search_hits(
     graph: &Graph,
     s: &engram_cypher::stmt::Search,
@@ -40579,10 +45503,13 @@ fn search_hits(
         }
     };
     let limit = count(&s.limit, "LIMIT")?;
-    if s.kind == SearchKind::Vector {
-        search_space_agrees(graph, s)?;
-    }
-    let query = eval_expr(graph, &s.query, row, params)?;
+    let found = || eval_expr(graph, &s.query, row, params);
+    let query = match s.kind {
+        SearchKind::Vector => {
+            crate::embed_spaces::query(graph, &s.index, &|| Ok(graph.index_def(&s.index)?), &s.query, params, found)?
+        }
+        SearchKind::Fulltext => found()?,
+    };
     // Neo4j: a null FOR is an empty search, not an error.
     if query == Value::Null {
         return Ok(Vec::new());
@@ -40590,6 +45517,10 @@ fn search_hits(
     match s.kind {
         SearchKind::Vector => {
             let q = query_vector(query)?;
+            // It has no filter: the parser takes none.
+            if s.on_relationships {
+                return Ok(graph.vector_query_relationships(&s.index, limit, &q)?.0);
+            }
             let mut filters = Vec::with_capacity(s.filters.len());
             for f in &s.filters {
                 filters.push(crate::vector_index::VectorFilter {
@@ -40614,8 +45545,11 @@ fn search_hits(
             let window = crate::schema::FulltextWindow {
                 skip,
                 limit: Some(limit),
+                analyzer: None,
             };
-            Ok(graph.fulltext_query(&s.index, &q, window)?)
+            let def = graph.index_def(&s.index)?;
+            crate::fulltext_ask::within_word_limit(&q, window.asks_by(def.as_ref()), "a FULLTEXT SEARCH")?;
+            graph.fulltext_question(&s.index, def, &q, window, "a FULLTEXT SEARCH", s.on_relationships)
         }
     }
 }
@@ -40661,7 +45595,7 @@ fn export_procedure(
                 .map(|r| {
                     ProcRow(vec![
                         ("id", Value::Int(r.id as i64)),
-                        ("elementId", Value::Str(format!("r:{}", r.id))),
+                        ("elementId", Value::Str(graph.own_element_id('r', r.id))),
                         ("type", Value::Str(r.rel_type)),
                         ("startId", Value::Int(r.src as i64)),
                         ("endId", Value::Int(r.dst as i64)),
@@ -40677,7 +45611,7 @@ fn export_procedure(
                 .map(|(id, labels, props)| {
                     ProcRow(vec![
                         ("id", Value::Int(id as i64)),
-                        ("elementId", Value::Str(graph.node_element_id(id).unwrap_or_else(|_| format!("n:{id}")))),
+                        ("elementId", Value::Str(graph.node_element_id(id).unwrap_or_else(|_| graph.own_element_id('n', id)))),
                         ("labels", Value::List(labels.into_iter().map(Value::Str).collect::<Vec<_>>().into())),
                         ("properties", Value::Map(props)),
                     ])
@@ -41005,6 +45939,7 @@ fn embed_batch_procedure(
                 detail,
             }),
             crate::embed::EmbedFailure::Invalid(why) => refuse(why),
+            crate::embed::EmbedFailure::Ended(e) => e,
         })?;
         Ok(at
             .into_iter()
@@ -41361,6 +46296,8 @@ fn hybrid_procedure(
 ) -> Result<Vec<Row>, RunError> {
     let refuse = |why: String| RunError::Semantic(format!("engram.search.hybrid: {why}"));
     emit_procedure_rows(graph, rows, bindings, where_, params, |row| {
+        // The spec's texts are embedded as it is evaluated.
+        crate::embed_spaces::sources_ahead(graph, &args[0], params, &|index| crate::access::hold_index(graph, sig, index))?;
         let Value::Map(spec) = eval_expr(graph, &args[0], row, params)? else {
             return Err(refuse("the spec must be a map".into()));
         };
@@ -41442,7 +46379,9 @@ fn hybrid_procedure(
                         if let Some(crate::schema::IndexDef::Vector { config, .. }) = &def {
                             spaces.insert(config.space.clone());
                         }
-                        let q = query_vector(m.get("query").cloned().unwrap_or(Value::Null))?;
+                        let q = m.get("query").cloned().unwrap_or(Value::Null);
+                        crate::embed_spaces::came_from(&index, &|| Ok(def.clone()), &q)?;
+                        let q = query_vector(q)?;
                         let opts = vector_search_options(&match m.get("filter") {
                             None => Value::Null,
                             Some(f) => Value::Map(BTreeMap::from([("filter".to_string(), f.clone())])),
@@ -41483,6 +46422,7 @@ fn hybrid_procedure(
                     let window = crate::schema::FulltextWindow {
                         skip: 0,
                         limit: Some(count(m, "fulltext")?),
+                        analyzer: None,
                     };
                     let mut ids = Vec::new();
                     for (node, _) in graph.fulltext_query_over(&index, def, q, window)? {
@@ -41809,7 +46749,10 @@ fn search_procedure(
                     )));
                 }
             };
-            let q = match eval_expr(graph, &args[2], row, params)? {
+            let q = crate::embed_spaces::query(graph, &index, &|| Ok(def.clone()), &args[2], params, || {
+                eval_expr(graph, &args[2], row, params)
+            })?;
+            let q = match q {
                 Value::Null => return Ok(Vec::new()),
                 v => query_vector(v)?,
             };
@@ -41836,7 +46779,7 @@ fn search_procedure(
                     ProcRow(vec![
                         ("node", node.unwrap_or(Value::Null)),
                         ("id", Value::Int(id as i64)),
-                        ("elementId", Value::Str(graph.node_element_id(id).unwrap_or_else(|_| format!("n:{id}")))),
+                        ("elementId", Value::Str(graph.node_element_id(id).unwrap_or_else(|_| graph.own_element_id('n', id)))),
                         ("score", Value::Float(score)),
                     ])
                 })
@@ -41864,7 +46807,7 @@ fn search_procedure(
                 let (id, element_id) = match &node {
                     Value::Node { id, .. } => (
                         Value::Int(*id as i64),
-                        Value::Str(graph.node_element_id(*id).unwrap_or_else(|_| format!("n:{id}"))),
+                        Value::Str(graph.node_element_id(*id).unwrap_or_else(|_| graph.own_element_id('n', *id))),
                     ),
                     _ => (Value::Null, Value::Null),
                 };
@@ -41956,7 +46899,8 @@ struct VectorSearchOptions {
 /// * `ids` — the only nodes that may be answered, as node ids or nodes: the
 ///   index's metric ranking a candidate set the caller has already matched;
 /// * `space` — the embedding space the caller's query vector belongs to;
-/// * `ownWrites` — search the transaction's own writes too.
+/// * `ownWrites` — search the transaction's own writes too;
+/// * `exact` and `efSearch` — how hard it looks: `crate::search_effort`.
 ///
 /// Any other key is refused by name.
 fn vector_search_options(v: &Value) -> Result<VectorSearchOptions, RunError> {
@@ -41978,6 +46922,9 @@ fn vector_search_options(v: &Value) -> Result<VectorSearchOptions, RunError> {
     let mut filter: Vec<crate::vector_index::VectorFilter> = Vec::new();
     let mut any_of: Option<Vec<Vec<crate::vector_index::VectorFilter>>> = None;
     for (k, v) in m.iter() {
+        if opts.restriction.look.take(k, v)? {
+            continue;
+        }
         match (k.as_str(), v) {
             ("filter", v) => filter = search_filter_arg("vector", v)?,
             ("anyOf", Value::List(items)) => {
@@ -42034,7 +46981,7 @@ fn vector_search_options(v: &Value) -> Result<VectorSearchOptions, RunError> {
             }
             (other, _) => {
                 return Err(RunError::Semantic(format!(
-                    "`{other}` is not a vector search option (filter, anyOf, ids, space, ownWrites)"
+                    "`{other}` is not a vector search option (filter, anyOf, ids, space, ownWrites, exact, efSearch)"
                 )));
             }
         }
@@ -42077,12 +47024,13 @@ fn check_vector_space(def: Option<&crate::schema::IndexDef>, index: &str, space:
 /// A count a procedure takes, as an integer: the `k` of `db.index.vector.queryNodes` and `queryRelationships`, and a
 /// full-text query's `skip` and `limit` (ledger L-2454); and engram's own procedures' counts, `engram.vector.search`'s,
 /// `engram.sparse.search`'s and `engram.rerank.maxsim`'s `k`, `engram.search.hybrid`'s `limit` and each source's `k`,
-/// `engram.snapshot.pin`'s `ttlSeconds` and `engram.follower.advance`'s `appliedThrough` (ledger L-2458). An INTEGER,
+/// `engram.snapshot.pin`'s `ttlSeconds`, `engram.follower.advance`'s `appliedThrough` (ledger L-2458) and the
+/// `efSearch` of `engram.vector.search`. An INTEGER,
 /// or a FLOAT whose value is whole: the reference answers a query whose `k` is `10.0`, and a driver whose numbers are
 /// all floats, as JavaScript's are, sends `10` as one. A fraction, an infinity, NaN or a float past the integers is
 /// `None`, as anything else is. Neo4j's own syntax keeps its rule, an integer: `SKIP` and `LIMIT`, `SEARCH`'s
 /// `LIMIT`, a function's argument and an index option.
-fn whole_number(v: &Value) -> Option<i64> {
+pub(crate) fn whole_number(v: &Value) -> Option<i64> {
     match v {
         Value::Int(n) => Some(*n),
         Value::Float(f) if f.fract() == 0.0 && *f >= -(2f64.powi(63)) && *f < 2f64.powi(63) => Some(*f as i64),
@@ -42092,12 +47040,11 @@ fn whole_number(v: &Value) -> Option<i64> {
 
 /// `db.index.fulltext.queryNodes`' third argument, Neo4j's `options` map:
 /// `skip` and `limit`, each a non-negative integer, or a float whose value is
-/// whole ([`whole_number`]).
+/// whole ([`whole_number`]), and `analyzer`, the name of the one the question's
+/// text is read by ([`crate::fulltext_analyzers`]).
 ///
-/// `analyzer` (a query-time analyzer) is refused rather than ignored: this
-/// engine has one analyzer, and answering with it while the caller asked for
-/// another would match a different set of documents. Any other key is refused
-/// by name, because an ignored misspelling of `limit` returns every match.
+/// Any other key is refused by name, because an ignored misspelling of `limit`
+/// returns every match.
 fn fulltext_window(v: &Value) -> Result<crate::schema::FulltextWindow, RunError> {
     let mut window = crate::schema::FulltextWindow::default();
     let m = match v {
@@ -42120,15 +47067,10 @@ fn fulltext_window(v: &Value) -> Result<crate::schema::FulltextWindow, RunError>
         match k.as_str() {
             "skip" => window.skip = count()?,
             "limit" => window.limit = Some(count()?),
-            "analyzer" => {
-                return Err(RunError::Unsupported(format!(
-                    "a query-time fulltext analyzer: every index here uses `{}`",
-                    crate::schema::FULLTEXT_ANALYZER
-                )));
-            }
+            "analyzer" => window.analyzer = Some(crate::fulltext_analyzers::of_option(v)?),
             other => {
                 return Err(RunError::Semantic(format!(
-                    "`{other}` is not a fulltext query option (skip, limit)"
+                    "`{other}` is not a fulltext query option (skip, limit, analyzer)"
                 )));
             }
         }
@@ -42173,13 +47115,12 @@ fn checkpoint_procedure(
 
 /// `CALL db.awaitIndexes()` — returns true, immediately.
 ///
-/// A driver calls this on connect and expects to block until index builds
-/// finish. **HERE THERE IS NOTHING TO AWAIT**: an index is built single-flight
-/// on the read path that first needs it, not by a background job, so no build
-/// is ever outstanding between statements. Answering `true` is therefore
-/// honest rather than a stub — and the timeout argument is accepted and
-/// ignored for the same reason, which the catalogue's description says out
-/// loud so nobody reads the `true` as a promise that a job completed.
+/// A driver calls this on connect. **IT DOES NOT WAIT**: every index that is
+/// declared can be used, its first reader waiting for its build or building
+/// it. After a start the full-text indexes are built once the server listens,
+/// and `true` is answered meanwhile too: it is no promise that they are built,
+/// which the catalogue's description says. `db.awaitIndex` waits for one
+/// (`await_index.rs`). The timeout argument is accepted and ignored.
 fn await_indexes_procedure(
     graph: &Graph,
     bindings: &[Binding],
@@ -42229,6 +47170,13 @@ fn introspect_procedure(
             .into_iter()
             .map(|k| ProcRow(vec![("propertyKey", Value::Str(k))]))
             .collect(),
+        "db.info" => {
+            let (id, name, created) = match graph.database_info() {
+                Some(d) => (Value::Str(d.id.clone()), d.name.clone(), Value::Str(d.created.clone())),
+                None => (Value::Null, crate::database_info::HOME_DATABASE.to_string(), Value::Null),
+            };
+            vec![ProcRow(vec![("id", id), ("name", Value::Str(name)), ("creationDate", created)])]
+        }
         _ => vec![ProcRow(vec![
             ("name", Value::Str("Engram".into())),
             (
@@ -42299,81 +47247,6 @@ fn to_store_query(
         Q::And(qs) => S::And(qs.iter().map(to_store_query).collect()),
         Q::Or(qs) => S::Or(qs.iter().map(to_store_query).collect()),
     }
-}
-
-/// `engram.algo.*` — the graph algorithm surface.
-///
-/// The rows are produced ONCE and replayed per input row. An algorithm is not
-/// a per-row lookup: running PageRank once for every row of a preceding MATCH
-/// would compute the same answer over and over, and the cost is measured in
-/// seconds rather than microseconds.
-fn algo_procedure(
-    graph: &Graph,
-    sig: &engram_proc::ProcedureSignature,
-    args: &[Expr],
-    bindings: &[Binding],
-    where_: Option<&Expr>,
-    rows: &[Row],
-    params: &BTreeMap<String, Value>,
-) -> Result<Vec<Row>, RunError> {
-    // What the statement actually binds. A stream row carries the vertex's
-    // whole node, which costs a store get and a full record decode per vertex
-    // — 24,328 of them on the SF3 friendship graph — and `YIELD depth RETURN
-    // count(*)` never reads one.
-    let wants_node = bindings.iter().any(|b| b.field == "node");
-
-    // THE CONFIGURATION IS EVALUATED PER ROW, AND THE RUN SHARED PER DISTINCT
-    // CONFIGURATION.
-    //
-    // It used to be evaluated against the FIRST row only and that one result
-    // replayed for every row — correct for a constant config, and a silent
-    // wrong answer for `CALL engram.algo.sssp.stream({sourceNode: id(p)})`
-    // after a MATCH binding several `p`: every source was answered with the
-    // first one's distances. SNB BI19 at SF3 returned no rows because its
-    // first source was an isolated person, so every source "reached" only
-    // itself. Keying the shared run on the evaluated configuration keeps the
-    // property the replay existed for — a constant config runs once — and
-    // gives a row-dependent one its own run.
-    // ONE slot, not a map: a row-dependent config (a source per row) would
-    // otherwise hold every source's whole-graph result at once.
-    let mut last: Option<(Option<Value>, std::rc::Rc<Vec<_>>)> = None;
-    emit_procedure_rows(graph, rows, bindings, where_, params, |row| {
-        let config = match args.first() {
-            Some(e) => Some(eval_expr(graph, e, row, params)?),
-            None => None,
-        };
-        // The properties it names are the ones it reads (remediation plan
-        // M10): held on the value evaluated, the one the run is given.
-        if let Some(c) = &config {
-            crate::access::hold_call(graph, sig, &[c])?;
-        }
-        let produced = match &last {
-            Some((c, p)) if *c == config => {
-                counted!("interp.algorithm run shared by rows with the same configuration");
-                std::rc::Rc::clone(p)
-            }
-            _ => {
-                let p = std::rc::Rc::new(
-                    graph.algo_procedure(sig.name, config.as_ref(), wants_node).map_err(|e| match e {
-                        // Stopped, not failed: the run's own refusal of it
-                        // is the cancellation's.
-                        _ if crate::cancel::cancel_requested() => RunError::Cancelled,
-                        crate::algo::proc::CallError::Semantic(m) => RunError::Semantic(m),
-                        crate::algo::proc::CallError::Forbidden(m) => RunError::Forbidden(m),
-                        crate::algo::proc::CallError::StatementMemory { held_mb } => {
-                            RunError::StatementMemory { held_mb }
-                        }
-                    })?,
-                );
-                last = Some((config, std::rc::Rc::clone(&p)));
-                p
-            }
-        };
-        Ok(produced
-            .iter()
-            .map(|r| ProcRow(r.clone()))
-            .collect::<Vec<_>>())
-    })
 }
 
 #[cfg(test)]
@@ -42687,6 +47560,7 @@ mod statement_memo_tests {
     /// statement, still on its meter.
     #[test]
     fn a_workers_first_hop_memo_serves_every_part_of_its_statement_it_runs() {
+        let _alone = crate::stmt_memory::alone();
         let meter = crate::stmt_memory::test_meter(31);
         crate::stmt_memory::with_meter(Some(Arc::clone(&meter)), || {
             EXISTS_REMAINDER_MEMO.with(|m| m.borrow_mut().insert((crate::site::SiteKey::unasked(1), 2), true));
@@ -42714,6 +47588,7 @@ mod statement_memo_tests {
     /// them; a part of the first finds its own.
     #[test]
     fn no_other_statements_part_reads_a_workers_first_hop_memo() {
+        let _alone = crate::stmt_memory::alone();
         let first = crate::stmt_memory::test_meter(34);
         crate::stmt_memory::with_meter(Some(Arc::clone(&first)), || {
             EXISTS_REMAINDER_MEMO.with(|m| m.borrow_mut().insert((crate::site::SiteKey::unasked(1), 2), true));
@@ -42758,6 +47633,7 @@ mod plain_limit_seed_tests {
         let g = Graph::new(Store::new(), Realm(1), Namespace(1));
         let q = engram_cypher::parse_statement("UNWIND range(1, 20000) AS i CREATE (:Seeded {k: i})").expect("parse");
         run_query(&g, &q, BTreeMap::new()).expect("the fixture's nodes");
+        let _alone = crate::stmt_memory::alone();
         let meter = crate::stmt_memory::test_meter(33);
         let (len, held) = crate::stmt_memory::with_meter(Some(Arc::clone(&meter)), || {
             let ids = g.label_ids_first("Seeded", usize::MAX).expect("the seed's ids");
@@ -43485,6 +48361,15 @@ mod range_candidates_tests {
         let w = "MATCH (a:Pair) WHERE (a.rung > 5 OR a.rung < 3) AND NOT (a.rung >= 9) AND a.rung < a.k RETURN 1";
         assert!(bounds(w, "a").is_empty(), "{:?}", bounds(w, "a"));
     }
+
+    /// A value that draws is no bound (ledger L-2760): the seek would draw it
+    /// once and the WHERE again for each node found. Every caller declines such
+    /// a WHERE as it rewrites it (`batch::rewrite`); this holds without them.
+    #[test]
+    fn a_seek_takes_no_bound_that_is_drawn() {
+        let w = "MATCH (a:Pair) WHERE a.rung >= toInteger(rand() * 10) AND a.rung < 9 AND rand() > a.rung RETURN 1";
+        assert_eq!(bounds(w, "a"), vec![("rung".to_string(), BinOp::Lt)], "a drawn value was taken for a bound");
+    }
 }
 
 #[cfg(test)]
@@ -43536,6 +48421,7 @@ mod growing_buffer_tests {
         let g = graph();
         let proj = returned("UNWIND [] AS x RETURN 0 AS g, collect(x) AS l");
         let params = BTreeMap::new();
+        let _alone = crate::stmt_memory::alone();
         let h = crate::stmt_memory::test_meter(9_101);
         let (held, answer) = crate::stmt_memory::with_meter(Some(Arc::clone(&h)), || {
             let mut first = StreamProjector::new(&g, &proj, &params, BTreeMap::new(), Vec::new()).expect("a projector");
@@ -43569,6 +48455,7 @@ mod growing_buffer_tests {
         let g = graph();
         let proj = returned("UNWIND [] AS x RETURN percentileCont(x, 0.5) AS p");
         let params = BTreeMap::new();
+        let _alone = crate::stmt_memory::alone();
         let h = crate::stmt_memory::test_meter(9_102);
         let grew = crate::stmt_memory::with_meter(Some(Arc::clone(&h)), || {
             let mut p = StreamProjector::new(&g, &proj, &params, BTreeMap::new(), Vec::new()).expect("a projector");
@@ -43593,6 +48480,7 @@ mod growing_buffer_tests {
         let g = graph();
         let proj = returned("UNWIND [] AS x RETURN x AS v ORDER BY v");
         let params = BTreeMap::new();
+        let _alone = crate::stmt_memory::alone();
         let h = crate::stmt_memory::test_meter(9_103);
         let grew = crate::stmt_memory::with_meter(Some(Arc::clone(&h)), || {
             let mut p = StreamProjector::new(&g, &proj, &params, BTreeMap::new(), Vec::new()).expect("a projector");
@@ -43688,6 +48576,7 @@ mod growing_buffer_tests {
         }];
         let keys: Vec<Vec<Value>> = (0..n).map(|i| vec![Value::Int((n - i) as i64)]).collect();
         let mut rows: Vec<Vec<Value>> = (0..n).map(|i| vec![Value::Int(i as i64)]).collect();
+        let _alone = crate::stmt_memory::alone();
         let h = crate::stmt_memory::test_meter(9_104);
         crate::stmt_memory::with_meter(Some(Arc::clone(&h)), || order_in_place(&order, &mut rows, &keys))
             .expect("ordered");
@@ -43698,5 +48587,134 @@ mod growing_buffer_tests {
             "ORDER BY's index was not charged: its statement held {} bytes at the most, the index and its scratch {index}",
             h.peak()
         );
+    }
+}
+
+#[cfg(test)]
+#[path = "suffix_demands_tests.rs"]
+mod suffix_demands_tests;
+
+#[cfg(test)]
+mod long_list_tests {
+    use super::*;
+
+    /// A long list of a row is looked through no further than its statement
+    /// runs: its flag is asked inside it, and not only once a row.
+    #[test]
+    fn a_long_list_is_left_where_its_statement_is_stopped() {
+        let list = |n: i64| Value::List((0..n).map(Value::Int).collect::<Vec<_>>().into());
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let looked = crate::with_cancel(Some(flag), || holds_an_entity(&list(3 * ITEMS_BETWEEN_LOOKS as i64), &mut 0));
+        assert!(matches!(looked, Err(RunError::Cancelled)), "a long list was looked through to its end: {looked:?}");
+        assert!(matches!(holds_an_entity(&list(3 * ITEMS_BETWEEN_LOOKS as i64), &mut 0), Ok(false)));
+    }
+}
+
+#[cfg(test)]
+mod passed_over_tests {
+    use super::*;
+
+    /// WHAT ON ERROR CONTINUE AND BREAK GO ON PAST, each kind of error once:
+    /// a word of it where they do, for a session whose reach is limited too or
+    /// not; and every other ends the statement.
+    #[test]
+    fn a_failed_batch_is_passed_over_for_its_datas_faults_alone() {
+        let says = |s: &str| s.to_string();
+        let eval = RunError::Eval;
+        let graph = RunError::Graph;
+        let own = [
+            eval(EvalError::Type { what: says("+"), got: says("x") }),
+            eval(EvalError::Overflow("+")),
+            eval(EvalError::DivisionByZero),
+            eval(EvalError::Regex { pattern: says("["), detail: says("x") }),
+            eval(EvalError::Function { name: says("f"), detail: says("x") }),
+            eval(EvalError::DeletedEntity),
+            graph(GraphError::BadPropertyValue(says("x"))),
+            graph(GraphError::NotStorable(says("x"))),
+        ];
+        for e in &own {
+            for limited in [false, true] {
+                assert!(kind_passed_over(e, limited).is_some(), "a batch's own fault ends the statement: {e:?}");
+            }
+        }
+        let tells_of_others = [
+            eval(EvalError::Gone { what: "node", id: 1 }),
+            graph(GraphError::Missing("node", 1)),
+            graph(GraphError::TxnConflict),
+            graph(GraphError::ConstraintViolation(says("x"))),
+            graph(GraphError::StillConnected(1)),
+        ];
+        for e in &tells_of_others {
+            assert!(kind_passed_over(e, false).is_some(), "ends the statement of a session that sees all: {e:?}");
+            assert_eq!(kind_passed_over(e, true), None, "told row by row to a session that does not see all: {e:?}");
+        }
+        let code = crate::schema::SchemaRefusalCode::EquivalentSchemaRuleAlreadyExists;
+        let ends = [
+            eval(EvalError::UnknownParam(says("p"))),
+            eval(EvalError::UnknownVar(says("v"))),
+            eval(EvalError::UnknownFunction(says("f"))),
+            eval(EvalError::AggregateInScalarContext(says("f"))),
+            eval(EvalError::GraphDependent("x")),
+            eval(EvalError::Unavailable { name: says("f"), detail: says("x") }),
+            eval(EvalError::Cancelled),
+            eval(EvalError::ListBudget { what: says("x") }),
+            eval(EvalError::Nesting { what: says("x") }),
+            eval(EvalError::StatementMemory { held_mb: 1 }),
+            eval(EvalError::Forbidden(says("x"))),
+            graph(GraphError::Corrupt(says("x"))),
+            graph(GraphError::Store(engram_store::StoreError::Durability(says("x")))),
+            graph(GraphError::SchemaConflict(says("x"))),
+            graph(GraphError::SchemaRefused(crate::schema::SchemaRefusal { code, message: says("x") })),
+            graph(GraphError::Txn(says("x"))),
+            graph(GraphError::TransactionType("x")),
+            graph(GraphError::Unavailable(says("x"))),
+            graph(GraphError::Unsettled(says("x"))),
+            graph(GraphError::Forbidden(says("x"))),
+            graph(GraphError::Cancelled),
+            graph(GraphError::StatementMemory { held_mb: 1 }),
+            graph(GraphError::SnapshotViewsHeld(1)),
+            graph(GraphError::LogRewritten),
+            graph(GraphError::TooManyWait),
+            graph(GraphError::ColumnsChanged),
+            RunError::Unsupported(says("x")),
+            RunError::NoProcedure(says("x")),
+            RunError::NoFunction(says("x")),
+            RunError::Semantic(says("x")),
+            RunError::Forbidden(says("x")),
+            RunError::Cancelled,
+            RunError::MemoryPressure { retry_after_ms: 1 },
+            RunError::StatementMemory { held_mb: 1 },
+            RunError::StoppedForMemory { held_mb: 1 },
+            RunError::StoppedTooOften,
+            RunError::Saturated,
+        ];
+        for e in &ends {
+            assert_eq!(kind_passed_over(e, false), None, "a statement would go on past what must end it: {e:?}");
+        }
+    }
+
+    /// A long error is told cut short, at a character and not inside one.
+    #[test]
+    fn a_long_error_is_told_cut_short() {
+        let g = Graph::new(engram_store::Store::new(), engram_key::Realm(1), engram_key::Namespace(1));
+        let body = Query::Single(SingleQuery { clauses: Vec::new() });
+        let e = RunError::Graph(GraphError::BadPropertyValue("é".repeat(5_000)));
+        assert_eq!(told_of(&g, &body, &e, "property value").chars().count(), ERROR_TOLD_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod what_was_written_inside_tests {
+    use super::*;
+
+    /// A long list is gone through no further than its statement runs: its
+    /// flag is asked inside the list.
+    #[test]
+    fn a_long_list_is_left_where_its_statement_is_stopped() {
+        let list = Value::List((0..3 * ITEMS_BETWEEN_LOOKS as i64).map(Value::Int).collect::<Vec<_>>().into());
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gone_through = crate::with_cancel(Some(flag), || written_inside(&list, 0, &mut 0));
+        assert!(matches!(gone_through, Err(RunError::Cancelled)), "a long list was gone through to its end: {gone_through:?}");
+        assert!(matches!(written_inside(&list, 0, &mut 0), Ok(false)));
     }
 }

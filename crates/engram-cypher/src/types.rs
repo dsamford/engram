@@ -15,6 +15,8 @@
 
 use crate::value::Value;
 
+pub mod constraint;
+
 /// The internal function a type predicate is left as: `TYPE_PREDICATE(value, 'canonical type')`.
 pub const TYPE_PREDICATE: &str = "__type_predicate";
 
@@ -101,11 +103,24 @@ const SPARSE_VECTOR: Base = Base::Kind(16, "SPARSE VECTOR");
 const MAP: Base = Base::Kind(20, "MAP");
 const PATH: Base = Base::Kind(22, "PATH");
 
+/// How deep a type may stand in others, `LIST<…>` and `ANY<…>` alike: as deep as an expression may
+/// ([`crate::parser::MAX_EXPR_DEPTH`]). The grammar, the canonical text, the test of a value and the drop of a type each
+/// recurse once a level.
+const MAX_TYPE_DEPTH: u32 = 64;
+
 /// A type, its union members separated by `|`.
 pub(crate) fn parse_type<W: Words>(w: &mut W) -> Result<TypeSpec, String> {
+    type_at(w, 0)
+}
+
+/// A type that stands in `depth` others.
+fn type_at<W: Words>(w: &mut W, depth: u32) -> Result<TypeSpec, String> {
+    if depth > MAX_TYPE_DEPTH {
+        return Err(format!("a type nested no more than {MAX_TYPE_DEPTH} deep"));
+    }
     let mut members = Vec::new();
     loop {
-        members.extend(member(w)?);
+        members.extend(member(w, depth)?);
         if !eat_sym(w, '|') {
             break;
         }
@@ -114,11 +129,11 @@ pub(crate) fn parse_type<W: Words>(w: &mut W) -> Result<TypeSpec, String> {
 }
 
 /// One member, or the members of an `ANY<…>` union, with its `NOT NULL`.
-fn member<W: Words>(w: &mut W) -> Result<Vec<Member>, String> {
+fn member<W: Words>(w: &mut W, depth: u32) -> Result<Vec<Member>, String> {
     if is_name(w, 0, "ANY") && w.peek(1) == Some(Word::Sym('<')) {
         w.bump();
         w.bump();
-        let inner = parse_type(w)?;
+        let inner = type_at(w, depth + 1)?;
         if !eat_sym(w, '>') {
             return Err("`>` to close ANY<".into());
         }
@@ -129,7 +144,7 @@ fn member<W: Words>(w: &mut W) -> Result<Vec<Member>, String> {
             .map(|m| Member { not_null: m.not_null || not_null, ..m })
             .collect());
     }
-    let base = base(w)?;
+    let base = base(w, depth)?;
     let not_null = not_null(w);
     Ok(vec![Member { base, not_null }])
 }
@@ -145,7 +160,7 @@ fn not_null<W: Words>(w: &mut W) -> bool {
     }
 }
 
-fn base<W: Words>(w: &mut W) -> Result<Base, String> {
+fn base<W: Words>(w: &mut W, depth: u32) -> Result<Base, String> {
     let Some(Word::Name(first)) = w.peek(0) else {
         return Err("a type after `::`".into());
     };
@@ -242,7 +257,7 @@ fn base<W: Words>(w: &mut W) -> Result<Base, String> {
             if !eat_sym(w, '<') {
                 return Err(format!("`<` after {first}"));
             }
-            let inner = parse_type(w)?;
+            let inner = type_at(w, depth + 1)?;
             if !eat_sym(w, '>') {
                 return Err(format!("`>` to close {first}<"));
             }

@@ -25,8 +25,9 @@
 
 use crate::ast::{Expr, MapProjectionItem};
 use crate::stmt::{
-    Clause, NodePattern, OrderItem, PathPattern, Pattern, ProjItem, Projection, Query, RelPattern, RemoveItem,
-    SchemaCmd, Search, SearchFilter, SetItem, ShowTail, SingleQuery, Stmt, SubqueryBody,
+    Batches, Clause, MatchPaths, NamePlace, NamedClause, NodePattern, OrderItem, PathGroup, PathMatch, PathPattern, PathSelector, PathSight, PathStep,
+    Pattern, ProjItem, Projection, Query, RelPattern, RemoveItem, RowsBody, SchemaCmd, Search, SearchFilter, SetItem,
+    ShowTail, SingleQuery, Stmt, SubqueryBody,
 };
 
 /// The allocator's granule: every allocation is rounded up to it.
@@ -147,14 +148,26 @@ fn clause(c: &Clause) -> usize {
         Clause::Remove { items } => vec(items, remove_item),
         Clause::Delete { detach: _, exprs } => vec(exprs, expr),
         Clause::Foreach { var, source, updates } => owned(var) + expr(source) + vec(updates, clause),
-        Clause::Use { namespace: _ } => 0,
+        Clause::Use { namespace: _ } | Clause::Finish => 0,
         Clause::CallSubquery {
             query: q,
-            in_transactions: _,
-            rows_per_transaction,
+            batches,
             imports,
-        } => boxed(&**q, query) + strings(imports) + rows_per_transaction.as_ref().map_or(0, expr),
+            optional: _,
+        } => {
+            let batches = batches.as_ref().map_or(0, |b| {
+                boxed(&**b, |b| {
+                    let Batches { concurrent: _, at_once, rows, on_error: _, retries: _, retry_for, status } = b;
+                    opt_expr(at_once) + opt_expr(rows) + opt_expr(retry_for) + opt_string(status)
+                })
+            });
+            boxed(&**q, query) + strings(imports) + batches
+        }
         Clause::Search(s) => boxed(&**s, search),
+        Clause::MatchPaths(m) => boxed(&**m, match_paths),
+        Clause::Named(n) => boxed(&**n, |NamedClause { clause: c, places, called: _ }| {
+            clause(c) + vec(places, |NamePlace { at: _, which: _, name, nth: _ }| expr(name))
+        }),
         Clause::CallProcedure {
             name,
             args,
@@ -200,6 +213,52 @@ fn rel(r: &RelPattern) -> usize {
     opt_string(var) + strings(types) + opt_expr(props) + each.as_ref().map_or(0, |(name, e)| owned(name) + expr(e))
 }
 
+fn match_paths(m: &MatchPaths) -> usize {
+    let MatchPaths {
+        optional: _,
+        paths,
+        where_,
+        seen,
+    } = m;
+    let named = |s: &Option<(String, Expr)>| s.as_ref().map_or(0, |(name, e)| owned(name) + expr(e));
+    let sight = seen.as_ref().map_or(0, |s| {
+        let PathSight { node, rel } = s;
+        named(node) + named(rel)
+    });
+    vec(paths, path_match) + opt_expr(where_) + sight
+}
+
+fn path_match(p: &PathMatch) -> usize {
+    let PathMatch {
+        var,
+        selector,
+        mode: _,
+        start,
+        steps,
+        where_,
+    } = p;
+    let count = match selector {
+        Some(PathSelector::Paths(k) | PathSelector::Lengths(k)) => expr(k),
+        None => 0,
+    };
+    let step = |s: &PathStep| match s {
+        PathStep::Hop(r) => rel(r),
+        PathStep::Group(g) => boxed(&**g, path_group),
+    };
+    opt_string(var) + count + node(start) + vec(steps, |(s, n)| step(s) + node(n)) + opt_expr(where_)
+}
+
+fn path_group(g: &PathGroup) -> usize {
+    let PathGroup {
+        start,
+        hops,
+        min: _,
+        max: _,
+        where_,
+    } = g;
+    node(start) + vec(hops, |(r, n)| rel(r) + node(n)) + opt_expr(where_)
+}
+
 fn projection(p: &Projection) -> usize {
     let Projection {
         distinct: _,
@@ -240,6 +299,7 @@ fn remove_item(r: &RemoveItem) -> usize {
 fn search(s: &Search) -> usize {
     let Search {
         optional: _,
+        on_relationships: _,
         var,
         kind: _,
         index,
@@ -260,7 +320,7 @@ fn filter(f: &SearchFilter) -> usize {
 
 fn subquery(b: &SubqueryBody) -> usize {
     match b {
-        SubqueryBody::Pattern { pattern: p, where_ } => pattern(p) + opt_expr(where_),
+        SubqueryBody::Pattern { pattern: p, where_, bare: _ } => pattern(p) + opt_expr(where_),
         SubqueryBody::Query(q) => single(q),
     }
 }
@@ -282,6 +342,7 @@ fn schema(s: &SchemaCmd) -> usize {
             labels,
             props,
             options,
+            on_relationships: _,
         } => owned(name) + strings(labels) + strings(props) + opt_expr(options),
         SchemaCmd::CreateTrigramIndex {
             name,
@@ -304,6 +365,13 @@ fn schema(s: &SchemaCmd) -> usize {
             props,
             on_relationships: _,
         } => opt_string(name) + owned(label) + strings(props),
+        SchemaCmd::CreatePointIndex {
+            name,
+            if_not_exists: _,
+            label,
+            prop,
+            options,
+        } => opt_string(name) + owned(label) + owned(prop) + opt_expr(options),
         SchemaCmd::CreateUnsupportedIndex {
             kind,
             name,
@@ -315,16 +383,31 @@ fn schema(s: &SchemaCmd) -> usize {
             label,
             props,
             kind: _,
+            of_type,
             on_relationships: _,
-        } => opt_string(name) + owned(label) + strings(props),
+        } => {
+            opt_string(name) + owned(label) + strings(props) + of_type.as_ref().map_or(0, |t| t.owned(alloc))
+        }
         SchemaCmd::Show {
             subject,
             kind,
             tail: _,
             then,
         } => owned(subject) + opt_string(kind) + then.as_deref().map_or(0, |t| boxed(t, show_tail)),
+        SchemaCmd::Transactions(cmd) => boxed(&**cmd, on_transactions),
         SchemaCmd::DropIndex { name, if_exists: _ } | SchemaCmd::DropConstraint { name, if_exists: _ } => owned(name),
     }
+}
+
+fn on_transactions(cmd: &crate::clause::TransactionsCmd) -> usize {
+    use crate::clause::{TransactionIds, TransactionsCmd};
+    let TransactionsCmd { terminate: _, ids, yields: _, then } = cmd;
+    let named = match ids {
+        None => 0,
+        Some(TransactionIds::Written(ids)) => strings(ids),
+        Some(TransactionIds::Param(name)) => owned(name),
+    };
+    named + then.as_deref().map_or(0, |t| boxed(t, show_tail))
 }
 
 fn show_tail(t: &ShowTail) -> usize {
@@ -345,7 +428,7 @@ fn show_tail(t: &ShowTail) -> usize {
 }
 
 /// What an expression owns beyond its own size.
-fn expr(e: &Expr) -> usize {
+pub(super) fn expr(e: &Expr) -> usize {
     match e {
         Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) => 0,
         Expr::Str(s) | Expr::Param(s) | Expr::Var(s) => owned(s),
@@ -393,6 +476,7 @@ fn expr(e: &Expr) -> usize {
         } => owned(var) + expr_box(source) + expr_box(filter),
         Expr::MapProjection { of, items } => expr_box(of) + vec(items, map_projection_item),
         Expr::ExistsSub(b) | Expr::CountSub(b) => boxed(&**b, subquery),
+        Expr::RowsSub(b) => boxed(&**b, |RowsBody { gives: _, query: q }| query(q)),
         Expr::PatternComp { path, filter, map } => boxed(&**path, path_pattern) + opt_expr_box(filter) + expr_box(map),
     }
 }
@@ -403,4 +487,9 @@ fn map_projection_item(i: &MapProjectionItem) -> usize {
         MapProjectionItem::AllProperties => 0,
         MapProjectionItem::Entry(k, v) => owned(k) + expr(v),
     }
+}
+
+/// What `q` holds on the heap beyond its own size.
+pub(super) fn of_query(q: &Query) -> usize {
+    query(q)
 }

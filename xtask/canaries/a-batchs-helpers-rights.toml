@@ -1,0 +1,30 @@
+# The helpers that read a seek's records read with the session's rights (ledger
+# L-2779).
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2779-a-batchs-helpers-read-without-the-sessions-rights"
+gate = "D3"
+what = "the helpers that read a seek's records are given neither the session's column reader nor its scope: an encrypted property reads as absent to one that may read it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let exec = if ids.len() < NODES_READ_SPLIT_MIN || gathers_alone() {
+            None
+        } else {
+            self.exec().filter(|e| e.width() > 1)
+        };
+'''
+new = '''
+        let exec = if ids.len() < NODES_READ_SPLIT_MIN || gathers_alone() {
+            None
+        } else {
+            self.exec.borrow().clone().filter(|e| e.width() > 1)
+        };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batchs_helpers_read_with_the_sessions_rights"
+fn = "a_helper_reads_what_its_statements_session_may_read"
+expect = "helpers read with other rights than the statement's session"

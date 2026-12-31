@@ -1,0 +1,130 @@
+# A declared index over several properties holds a node for what it has and for what it lacks.
+
+[[canary]]
+name = "d3-a-composite-leaves-out-a-node-that-lacks-a-key"
+gate = "D3"
+what = "an index over several properties is made of the nodes that have all of them, and an equality on its first two misses those that lack the third"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            parts.extend(maps.iter().map(|m| component_key(m, body)));
+'''
+new = '''
+            parts.extend(maps.iter().map(|m| component_key(m, body)));
+            if parts.iter().any(Option::is_none) {
+                continue;
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composite_holds_every_kind_and_a_missing_value"
+fn = "a_composite_answers_for_every_kind_and_by_its_first_keys"
+expect = "the composite answers otherwise than the label"
+
+[[canary]]
+name = "d3-a-composite-has-one-and-one-point-nought-apart"
+gate = "D3"
+what = "an index over several properties files 1 and 1.0 under two keys, and an equality with the one misses the nodes that hold the other"
+file = "crates/engram-graph/src/composite_key.rs"
+old = '''
+        IndexKey::Float(f) => number(out, whole(*f), *f),
+'''
+new = '''
+        IndexKey::Float(f) => number(out, whole(*f).map(|i| i.wrapping_add(1)), *f),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composite_holds_every_kind_and_a_missing_value"
+fn = "a_composite_answers_for_every_kind_and_by_its_first_keys"
+expect = "the composite answers otherwise than the label"
+
+[[canary]]
+name = "d3-a-write-takes-a-node-that-lacks-a-key-out-of-its-composite"
+gate = "D3"
+what = "a node written after an index over several properties was made is filed only where it has all of them, so a property taken from it hides it from an equality on the others"
+file = "crates/engram-graph/src/composite_key.rs"
+old = '''
+    if !first || !keys.iter().all(held) {
+'''
+new = '''
+    if !keys.iter().all(Option::is_some) || !keys.iter().all(held) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composite_holds_every_kind_and_a_missing_value"
+fn = "a_composite_answers_for_every_kind_and_by_its_first_keys"
+expect = "the composite answers otherwise than the label"
+
+[[canary]]
+name = "d3-a-composite-that-left-a-value-out-is-asked-for-one-by-its-digest"
+gate = "D3"
+what = "an index over several properties, one of whose own indexes left a boolean or a list out, is asked for such a value and may answer that no node holds it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if by_a_digest && idx.unindexable() > 0 {
+'''
+new = '''
+        if by_a_digest && idx.unindexable() == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_composite_holds_every_kind_and_a_missing_value"
+fn = "a_value_under_no_key_hides_nothing"
+expect = "was asked for one by its digest"
+
+[[canary]]
+name = "d3-an-owner-is-sought-by-the-index-the-catalogue-has-first"
+gate = "D3"
+what = "of two indexes over several properties that a seek fits, the one the catalogue has first is sought though it names much of the label, and an owner's few nodes are looked for among them"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                (named.into_iter().flatten().min().unwrap_or(usize::MAX), is_unsure)
+'''
+new = '''
+                (named.into_iter().flatten().min().unwrap_or(usize::MAX).max(usize::MAX), is_unsure)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "owner_lookups_seek_their_declared_composites_across_other_labels_writes"
+fn = "an_owners_nodes_are_sought_by_the_composite_that_names_the_fewest"
+expect = "the owner was sought by a wider composite, measured true"
+
+[[canary]]
+name = "d3-a-flag-is-taken-to-name-as-few-as-a-string"
+gate = "D3"
+what = "where the keys' own indexes don't say yet how many nodes each names, a kind and a flag are sought before an owner and a kind, and an index is made for it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+.any(|(p, n)| n.is_none() && !is_text(p))
+'''
+new = '''
+.any(|(p, n)| n.is_none() && n.is_some() && !is_text(p))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "owner_lookups_seek_their_declared_composites_across_other_labels_writes"
+fn = "an_owners_nodes_are_sought_by_the_composite_that_names_the_fewest"
+expect = "the owner was sought by a wider composite, measured false"
+
+[[canary]]
+name = "d3-the-order-of-the-indexes-counts-hidden-nodes"
+gate = "D3"
+what = "EXPLAIN names the indexes of a seek by how many nodes each value has, those hidden from the session among them, so it tells which of two values more hidden nodes have, and runs nothing"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let is_restricted = access::rows_restricted_now();
+'''
+new = '''
+        let is_restricted = access::rows_restricted_now() && fits.is_empty();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "owner_lookups_seek_their_declared_composites_across_other_labels_writes"
+fn = "the_order_of_the_indexes_says_nothing_of_hidden_nodes"
+expect = "tells of nodes the session may not see"

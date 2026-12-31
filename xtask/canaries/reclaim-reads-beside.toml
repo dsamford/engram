@@ -1,0 +1,101 @@
+# What the memory reclaim reads of the rest of the process, and a test of its sums does not.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-reclaims-sums-are-read-with-its-neighbours-builds"
+gate = "D3"
+what = "a test of what the reclaim gave back is netted with the builds of the tests beside it, and says another sum when one begins"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+        builds: || 0,
+'''
+new = '''
+        builds: held_by_builds,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::at_a_window_of_none_the_whole_log_is_pending_and_each_truncation_gives_back_its_own"
+expect = "the release gives back its own, at the release"
+
+[[canary]]
+name = "d3-a-raises-room-is-read-with-its-neighbours-builds"
+gate = "D3"
+what = "a test of the room a raise has takes out of it what the tests beside it build"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+        landing: || 0,
+'''
+new = '''
+        landing,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::raises_in_the_band_stop_at_the_room_under_the_reclaims_target"
+expect = "no raise at all with room under the target"
+
+[[canary]]
+name = "d3-a-servers-reclaim-reads-nothing-beside-it"
+gate = "D3"
+what = "the reclaimer a server starts reads nothing of what statements, builds and structures let go of hold, nor whether any runs"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+            beside: Beside::PROCESS,
+'''
+new = '''
+            beside: Beside {
+                statements: || 0,
+                builds: || 0,
+                landing: || 0,
+                awaited: |_| 0,
+                borrowed: || 0,
+                works: || false,
+                ..Beside::PROCESS
+            },
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::a_servers_reclaimer_reads_what_the_process_holds"
+expect = "a server's reclaimer does not read what statements hold of the process"
+
+[[canary]]
+name = "d3-a-servers-reclaim-takes-nothing-ended-statements-freed"
+gate = "D3"
+what = "what statements that ended freed is never taken, so it is asked for a second time"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+            beside: Beside::PROCESS,
+'''
+new = '''
+            beside: Beside { freed: || 0, ..Beside::PROCESS },
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::a_servers_reclaimer_reads_what_the_process_holds"
+expect = "a server's reclaimer does not read what ended statements freed of the process"
+
+[[canary]]
+name = "d3-a-servers-reclaim-asks-for-freed-memory-while-others-work"
+gate = "D3"
+what = "the reclaimer a server starts does not see what runs, and has freed memory handed back beside builds and statements"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+            beside: Beside::PROCESS,
+'''
+new = '''
+            beside: Beside { works: || false, ..Beside::PROCESS },
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::a_servers_reclaimer_reads_what_the_process_holds"
+expect = "a server's reclaimer does not read what runs of the process"

@@ -1,0 +1,60 @@
+# The type a constraint asks of a property (`types::constraint`): what may stand
+# in one, its one form, and how deep a type may nest. Its enforcement's plants
+# are in types-enforced.toml.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-list-that-may-hold-null-is-asked-for"
+gate = "D3"
+what = "a constraint asks for LIST<INTEGER>, a list that may hold null, which no property is"
+file = "crates/engram-cypher/src/types/constraint.rs"
+old = '''
+        [one] if !one.not_null => Err(format!(
+'''
+new = '''
+        [one] if one.not_null && inner.members.is_empty() => Err(format!(
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_constraint_asks_for_a_propertys_type"
+fn = "what_no_property_can_be_held_to_is_refused_by_name"
+expect = "a type no constraint takes was let through: `LIST<INTEGER>`"
+
+[[canary]]
+name = "d3-a-types-union-stands-as-written"
+gate = "D3"
+what = "a union's members keep the order they were written in, so one rule has several forms"
+file = "crates/engram-cypher/src/types/constraint.rs"
+old = '''
+        members.sort_by_key(|m| place(&m.base));
+'''
+new = '''
+        members.sort_by_key(|m| place(&m.base).1 > 99);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_constraint_asks_for_a_propertys_type"
+fn = "a_union_is_one_type_in_whatever_order_it_is_written"
+expect = "a union has more than one form: `FLOAT | INTEGER`"
+
+[[canary]]
+name = "d3-a-type-nests-past-the-limit"
+gate = "D3"
+what = "a type nests deeper than an expression may, one stack frame a level and more"
+file = "crates/engram-cypher/src/types.rs"
+old = '''
+const MAX_TYPE_DEPTH: u32 = 64;
+'''
+new = '''
+const MAX_TYPE_DEPTH: u32 = 80;
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_constraint_asks_for_a_propertys_type"
+fn = "a_type_nested_past_the_limit_is_refused"
+expect = "a type 65 deep was read by a predicate"
+

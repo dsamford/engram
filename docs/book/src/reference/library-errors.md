@@ -84,15 +84,16 @@ Rust library returns one.
 | 2002 | `Semantic` | It parses and does not mean anything the engine will run — a variable bound twice, an aggregate where none belongs, the row budget exceeded. |
 | 2003 | `NotSupported` | A construct the engine does not support. |
 | 2004 | `Argument` | A bad argument, or an expression that could not be evaluated. |
-| 2005 | `Type` | A value of a type the statement cannot take there — a node passed as a parameter, for one. |
+| 2005 | `Type` | A value of a type the statement cannot take there: a node passed as a parameter, text where a number belongs, a map stored as a property. |
 | 2006 | `AccessMode` | A write, in a transaction or statement opened for reading. |
 | 2007 | `InvalidUsage` | The request was made in a state that does not take it. |
-| 2008 | `ExecutionFailed` | The graph refused it: a node deleted while it has relationships, a value a property cannot hold. Or it was refused once what it wrote took effect, which running it again would do again; the message says why and what took effect. |
-| 2009 | `ConstraintViolation` | A write a constraint refused. |
+| 2008 | `ExecutionFailed` | The graph refused it: a node, a relationship, an index or a constraint that is not there, or an APOC function or procedure that failed. Or it was refused once what it wrote took effect, which running it again would do again; the message says why and what took effect. |
+| 2009 | `ConstraintViolation` | A write a constraint refused, or the delete of a node that still has relationships. |
 | 2010 | `ConstraintCreationFailed` | A constraint that could not be created over the data as it stands. |
 | 2011 | `RequestInvalid` | The request itself is malformed. |
 | 2012 | `StatementTimedOut` | The statement ran past its timeout — the database's statement timeout, or a shorter one its transaction was given — and was cancelled. Nothing it computed is answered. |
 | 2013 | `IndexNotFound` | A planner hint names an index the graph does not hold, or one the session may not see. The statement was refused and nothing ran; remove the hint or declare the index. |
+| 2014 | `StatementStopped` | The statement was stopped while it ran: from another thread, by `TERMINATE TRANSACTIONS`, or because its graph is no longer served. The message says which. The session goes on, nothing the statement wrote is kept, and a transaction it ran in is rolled back. Batches that a `CALL { … } IN TRANSACTIONS` had committed stand, and the message says how many. |
 
 ## 3xxx: transactions
 
@@ -100,7 +101,7 @@ Rust library returns one.
 |---|---|---|
 | 3001 | `Conflict` | A conflict the statement could not outlast, or a transaction overtaken by a change to what it may do. Nothing was published; run it again. |
 | 3002 | `TransactionStartFailed` | The transaction could not start. |
-| 3003 | `TransactionCommitFailed` | The commit failed. Nothing was published. |
+| 3003 | `TransactionCommitFailed` | The commit failed. Nothing was published. Or, where the message says that the write was not made durable, whether it stands is known only when the database is opened again. |
 | 3004 | `InvalidBookmark` | A bookmark this database did not issue for this graph. |
 | 3005 | `ForbiddenInTransaction` | A statement that cannot run in the kind of transaction it is in. |
 

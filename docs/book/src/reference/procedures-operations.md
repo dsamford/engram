@@ -40,11 +40,32 @@ RETURN name, versions, edition;
 
 ```text
 name     versions     edition
-Engram   ["0.3.1"]    engram
+Engram   ["0.3.2"]    engram
 ```
 
 The version is the one the server was built from. If this call answers, the connection, the parser and the
 procedure layer all work.
+
+### `db.awaitIndex`
+
+```cypher
+CALL db.awaitIndex('notes', 60)
+```
+
+| argument | type | meaning |
+|---|---|---|
+| `indexName` | `String` | the index, as `SHOW INDEXES` names it |
+| `timeOutSeconds` | `Integer`, optional | the longest to wait. 300 by default |
+
+Returns once the index is built, and yields nothing. It is useful after a start: the server then builds its full-text
+indexes one after another while it already answers. Every other index can be used as soon as it is declared.
+
+| refused | code |
+|---|---|
+| no index has that name | `Neo.ClientError.Schema.IndexNotFound` |
+| the time is up, or half of the server's workers are waiting already | `Neo.ClientError.Procedure.ProcedureTimedOut` |
+
+A statement timeout that is shorter ends the call first.
 
 ### `db.awaitIndexes`
 
@@ -52,9 +73,32 @@ procedure layer all work.
 CALL db.awaitIndexes() YIELD ok RETURN ok;
 ```
 
-Returns `true` at once. Drivers call it and expect to wait for index builds. In Engram an index is built by the
-first read that needs it, so no build is waiting between statements. The optional `timeOutSeconds` is accepted
-and ignored.
+Returns `true` at once, even while full-text indexes are being built after a start. To wait for one, use
+[`db.awaitIndex`](#dbawaitindex). The optional `timeOutSeconds` is accepted and ignored.
+
+### `engram.load.csv`
+
+What [`LOAD CSV`](../using/bulk-loading.md#load-csv) calls. Use the clause. It needs the same folder and the same `IMPORT` grant.
+
+### `db.schema`
+
+```cypher
+CALL db.schema.nodeTypeProperties();
+CALL db.schema.relTypeProperties();
+CALL db.schema.visualization();
+```
+
+| procedure | a row for | columns |
+|---|---|---|
+| `db.schema.nodeTypeProperties()` | each property of each set of labels | `nodeType`, `nodeLabels`, `propertyName`, `propertyTypes`, `mandatory` |
+| `db.schema.relTypeProperties()` | each property of each relationship type | `relType`, `propertyName`, `propertyTypes`, `mandatory` |
+| `db.schema.visualization()` | the whole graph, once | `nodes`, one for each label, and `relationships`, one for each way a type runs between two labels |
+
+- `mandatory` is true if every one of them holds the property now. It does not say that a constraint asks for it.
+- **They read every node or every relationship**, so on a large graph they take as long as a full count.
+- They describe only what your session may see.
+- The nodes and relationships of `visualization` are not stored. You can return and read them, but not match from them or
+  write to them.
 
 ## `engram.stats.property`
 

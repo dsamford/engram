@@ -1,0 +1,127 @@
+# The language of full-text questions. The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-and-marks-the-word-after-it-alone"
+gate = "D3"
+what = "`a AND b` requires b and only prefers a, so documents without a are found"
+file = "crates/engram-store/src/fulltext/query.rs"
+old = '''
+                if let Some((occur, _)) = clauses.last_mut().filter(|(o, _)| *o != Occur::Not) {
+'''
+new = '''
+                if let Some((occur, _)) = clauses.last_mut().filter(|(o, _)| *o == Occur::Must) {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_full_text_question_is_read_by_the_grammar_of_lucenes_parser"
+fn = "each_question_of_the_table_asks_what_the_grammar_makes_of_it"
+expect = "by the grammar +(title:rust body:rust)"
+
+[[canary]]
+name = "d3-a-question-of-nothing-but-nots-finds-the-rest"
+gate = "D3"
+what = "a question that only leaves documents out is answered with the others, of those that have one of its words"
+file = "crates/engram-store/src/term/asked.rs"
+old = '''
+                holds = required;
+'''
+new = '''
+                holds = required || clauses.iter().all(|(o, _)| *o == Occur::Not);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_question_in_the_query_language_finds_what_it_asks_for"
+fn = "each_question_finds_its_documents_by_the_index_and_by_the_scan"
+expect = "the index and the scan answer `NOT rust` apart"
+
+[[canary]]
+name = "d3-a-field-the-index-lacks-is-every-field"
+gate = "D3"
+what = "a word asked of a field the index does not have is looked for in all of them"
+file = "crates/engram-store/src/term/asked.rs"
+old = '''
+                    Some(name) => self.names.iter().position(|n| **n == **name).map_or(Fields::None, Fields::One),
+'''
+new = '''
+                    Some(name) => self.names.iter().position(|n| **n == **name).map_or(if self.names.is_empty() { Fields::None } else { Fields::Each }, Fields::One),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_question_in_the_query_language_finds_what_it_asks_for"
+fn = "each_question_finds_its_documents_by_the_index_and_by_the_scan"
+expect = "`nosuch:rust` found other pages"
+
+[[canary]]
+name = "d3-a-phrases-words-stand-in-any-order"
+gate = "D3"
+what = "a field that has all the words of a phrase is taken for one that has the phrase"
+file = "crates/engram-store/src/term/asked.rs"
+old = '''
+                    let times = self.occurrences(phrase, &text)?;
+'''
+new = '''
+                    let times = self.occurrences(phrase, &text)?.max(1);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_question_in_the_query_language_finds_what_it_asks_for"
+fn = "each_question_finds_its_documents_by_the_index_and_by_the_scan"
+expect = "found other pages"
+
+[[canary]]
+name = "d3-a-beginning-is-gathered-untold"
+gate = "D3"
+what = "the postings a beginning gathers are on no meter, so `a*` over a large index holds what no figure counts"
+file = "crates/engram-store/src/term/asked.rs"
+old = '''
+                    pace.holds(2 * std::mem::size_of::<&[u8]>() as u64)?;
+'''
+new = '''
+                    pace.holds(0)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_full_text_beginning_is_told_of_as_it_is_gathered"
+fn = "what_a_beginning_gathers_is_told_and_can_be_ended"
+expect = "bytes and more were gathered"
+
+[[canary]]
+name = "g2-a-question-in-the-query-language-is-asked-of-an-encrypted-property"
+gate = "G2"
+what = "a question with a sign of the query language is answered over an index left on an encrypted property, where one of plain words is refused"
+file = "crates/engram-graph/src/fulltext_asked.rs"
+old = '''
+        if let Some(p) = props.iter().find(|p| self.is_encrypted_property(p)) {
+'''
+new = '''
+        if let Some(p) = props.iter().find(|p| p.is_empty() && self.is_encrypted_property(p)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_question_in_the_query_language_tells_nothing_a_session_may_not_see"
+fn = "an_index_over_an_encrypted_property_is_asked_nothing"
+expect = "late AND parcel"
+
+[[canary]]
+name = "d3-a-view-reads-a-question-as-the-graph-does-not"
+gate = "D3"
+what = "where full-text questions are read as plain words, a read of the graph as it stood reads them in the query language"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        view.fulltext_query_language.set(self.fulltext_query_language.get());
+'''
+new = '''
+        view.fulltext_query_language.set(true);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_question_in_the_query_language_finds_what_it_asks_for"
+fn = "switched_off_every_name_reads_plain_words"
+expect = "`rust NOT (engine)`"

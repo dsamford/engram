@@ -301,7 +301,7 @@ fn typed_graph_operations_do_what_their_statements_do() {
     assert!(found(|f, e| unsafe { engram_graph_relationship_delete(s, wrote, f, e) }).expect("delete"));
     assert!(!found(|f, e| unsafe { engram_graph_relationship_delete(s, wrote, f, e) }).expect("already gone"));
     let attached = found(|f, e| unsafe { engram_graph_node_delete(s, ada, 0, f, e) }).expect_err("it has a relationship");
-    assert_eq!(attached.code, code(ErrorCode::ExecutionFailed));
+    assert_eq!(attached.code, code(ErrorCode::ConstraintViolation));
     assert!(found(|f, e| unsafe { engram_graph_node_delete(s, ada, 1, f, e) }).expect("detached"));
     assert_eq!(count_relationships(s, ""), 0);
     assert!(found(|f, e| unsafe { engram_graph_node_delete(s, odd, 0, f, e) }).expect("delete"));

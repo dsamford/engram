@@ -2,6 +2,8 @@
 
 Released on 24 December 2026.
 
+> **There is a newer release.** [0.3.2](./release-notes-0-3-2.md) fixes security faults and wrong answers, and adds Cypher.
+
 > **0.3.1, 25 December 2026, changes one thing:** the Linux download starts on any x86-64 processor. The download of
 > 0.3.0 needs one with AVX2, about 2013 and later, and ends at its start with an illegal instruction on others, and in a
 > virtual machine that hides AVX2. If 0.3.0 starts for you, you need not update. The rest of this page holds for both.

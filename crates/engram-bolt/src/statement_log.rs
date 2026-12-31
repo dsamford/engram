@@ -315,7 +315,11 @@ fn token_text(k: &TokenKind) -> (String, Piece) {
         }
         // Masked before they get here; a placeholder regardless. A boolean
         // is a literal the lexer spells as a keyword.
-        TokenKind::Str(_) | TokenKind::Int(_) | TokenKind::Float(_) | TokenKind::Keyword("TRUE" | "FALSE") => {
+        TokenKind::Str(_)
+        | TokenKind::Int(_)
+        | TokenKind::LeastInt
+        | TokenKind::Float(_)
+        | TokenKind::Keyword("TRUE" | "FALSE") => {
             p("?", Word)
         }
         // The reserved words that are called like functions — `COUNT(*)`,
@@ -340,6 +344,10 @@ fn token_text(k: &TokenKind) -> (String, Piece) {
         TokenKind::ArrowRight => p("->", Dash),
         TokenKind::ArrowLeft => p("<-", Dash),
         TokenKind::Pipe => p("|", Op),
+        TokenKind::Concat => p("||", Op),
+        TokenKind::Amp => p("&", Op),
+        TokenKind::Bang => p("!", Op),
+        TokenKind::Dollar => p("$", Op),
         TokenKind::Plus => p("+", Op),
         TokenKind::Star => p("*", Op),
         TokenKind::Slash => p("/", Op),

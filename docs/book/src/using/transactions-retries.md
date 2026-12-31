@@ -81,6 +81,39 @@ inside a transaction does not mean that you have the job. Only a successful `COM
 [writes nothing](#what-conflicts), so it locks nothing. Setting the lock property and removing it again in the same
 transaction does count as a write.
 
+## Taking the next job from a queue
+
+```cypher
+MATCH (j:Job) WHERE j.status = 'waiting'
+WITH j ORDER BY j.created LIMIT 1
+SET j.status = 'taken'
+RETURN j.id
+```
+
+Find and take the job in one statement. If you must look first and take later, put the
+condition in `WHERE`, not in a map. A map also covers nodes added later, so each new job
+that matches refuses your commit. Use a map, or one statement, when your decision
+depends on no such node existing.
+
+**Declare an index on the status**, so that fewer changes refuse the statement:
+
+```cypher
+CREATE INDEX job_status FOR (j:Job) ON (j.status)
+```
+
+With a range index on the condition, a label with 512 nodes or more, and at least as many
+jobs waiting as you take, the statement is refused, as a rule, only by:
+
+- another worker that takes or changes the same job
+- a change to another waiting job
+- a new job that would have come first
+
+Otherwise the statement reads every job, and any new waiting job, or any job's change of
+status, refuses it too.
+
+Sent on its own, the server runs it again. In a transaction, your driver's managed
+transactions do.
+
 ## A retry loop
 
 Use your driver's managed transactions if you can. If you call `beginTransaction`
@@ -185,7 +218,7 @@ A statement can match a node that another transaction deletes before the stateme
 | in a transaction that can write | it ends with `Neo.TransientError.Transaction.Outdated`, and a driver's managed transaction runs again |
 
 A node or relationship that never existed, or that the transaction deleted itself, is
-different. It fails with `Neo.ClientError.Statement.ExecutionFailed` and `… does not exist`,
+different. It fails with `Neo.ClientError.Statement.EntityNotFound` and `… does not exist`,
 and a retry does not help.
 
 `engram_commits_refused_target_newer_than_snapshot_total` counts the refused commits.
@@ -198,7 +231,7 @@ and a retry does not help.
 | a write matched a node or relationship [newer than its transaction](#a-write-that-cannot-see-its-node) | the same | yes |
 | the graph already keeps 16 views of its past | `Neo.TransientError.Transaction.MaximumTransactionLimitReached` | yes |
 | the statement or transaction timed out | `Neo.ClientError.Transaction.TransactionTimedOut`, or `…TransactionTimedOutClientConfiguration` for the driver's own timeout | no |
-| a write broke a constraint, on the statement or at `COMMIT` | `Neo.ClientError.Schema.ConstraintValidationFailed` | no |
+| a write broke a constraint: at the statement for a value already taken, at `COMMIT` for a missing property or a wrong type | `Neo.ClientError.Schema.ConstraintValidationFailed` | no |
 | a write in a transaction opened for reading | `Neo.ClientError.Statement.AccessMode` | no |
 | a schema change and a write in one transaction | `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` | no |
 | a new constraint does not fit the data, at `COMMIT` | `Neo.DatabaseError.Schema.ConstraintCreationFailed` | no |

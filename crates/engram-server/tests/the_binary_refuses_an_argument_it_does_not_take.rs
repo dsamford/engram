@@ -370,7 +370,7 @@ fn keyed(d: &Scratch) -> Keyed {
         config,
         chain: d.p("audit"),
         beacons: d.p("conf/beacons"),
-        export: d.p("exports/people.export"),
+        export: d.p("exports/3/1/people.export"),
     }
 }
 

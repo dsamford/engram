@@ -120,13 +120,19 @@ fn a_session_without_decrypt_sees_an_encrypted_column_as_absent_and_cannot_filte
             RunError::Forbidden(m) => assert!(m.contains("`salary`") && m.contains("DECRYPT"), "{q}: {m}"),
             other => panic!("{q}: {other:?}"),
         }
+        // THE CONTROL: the same of a property that is not encrypted.
+        ok(&g, &writer, &q.replace("salary", "name"));
     }
     let mut p = BTreeMap::new();
     p.insert("k".to_string(), s("salary"));
     assert!(
-        matches!(as_session(&g, &writer, "MATCH (n:P) RETURN n[$k]", p), Err(RunError::Forbidden(_))),
+        matches!(
+            as_session(&g, &writer, "MATCH (n:P) RETURN n[$k]", p.clone()),
+            Err(RunError::Forbidden(m)) if m.contains("looked up by a computed name") && m.contains("`salary`")
+        ),
         "a computed property name could be the encrypted one"
     );
+    as_session(&g, &grants(&["salary"], &[]), "MATCH (n:P) RETURN n[$k]", p).expect("THE CONTROL: with DECRYPT on it");
     assert_eq!(ok(&g, &writer, "MATCH (n:P) RETURN n['name'] ORDER BY n.name"), vec![vec![s("ann")], vec![s("bob")]]);
     // Equality on a RANDOMIZED column is the mode's refusal, for anyone.
     for gr in [&writer, &grants(&["salary"], &[])] {
@@ -167,6 +173,8 @@ fn an_encrypted_column_refuses_a_range_predicate_by_name_and_never_falls_back_to
             }
             other => panic!("{q}: {other:?}"),
         }
+        // THE CONTROL: the same of a property that is not encrypted.
+        ok(&g, &all, &q.replace("n.email", "n.name"));
     }
     // What a SEARCHABLE column does answer, for a DECRYPT session.
     assert_eq!(ok(&g, &all, "MATCH (n:P) WHERE n.email = 'ann@example.com' RETURN count(n)"), vec![vec![Value::Int(1)]]);
@@ -218,13 +226,18 @@ fn a_search_grant_finds_by_email_without_returning_any_email() {
         "MATCH (n:P), (m:P) WHERE n.email = m.email RETURN n",
         "MATCH (:P {email: 'ann@example.com'}) RETURN 1",
     ] {
-        assert!(matches!(refused(&g, &support, q), RunError::Forbidden(_)), "{q}");
+        match refused(&g, &support, q) {
+            RunError::Forbidden(m) => assert!(m.contains("`email`") && m.contains("holds no DECRYPT"), "{q}: {m}"),
+            other => panic!("{q}: {other:?}"),
+        }
+        // THE CONTROL: the same of a property that is not encrypted.
+        ok(&g, &support, &q.replace("email:", "name:").replace(".email", ".name"));
     }
     // A session with neither grant is refused the lookup outright.
-    assert!(matches!(
-        refused(&g, &w, "MATCH (n:P {email: 'ann@example.com'}) RETURN n.name"),
-        RunError::Forbidden(_)
-    ));
+    match refused(&g, &w, "MATCH (n:P {email: 'ann@example.com'}) RETURN n.name") {
+        RunError::Forbidden(m) => assert!(m.contains("`email`") && m.contains("holds no DECRYPT"), "{m}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -259,6 +272,7 @@ fn declaring_an_index_or_a_constraint_on_an_encrypted_property_is_refused() {
         "CREATE INDEX FOR (n:P) ON (n.email)",
         "CREATE INDEX FOR (n:P) ON (n.name, n.email)",
         "CREATE CONSTRAINT FOR (n:P) REQUIRE n.email IS UNIQUE",
+        "CREATE CONSTRAINT FOR (n:P) REQUIRE n.email IS :: STRING",
         "CREATE TRIGRAM INDEX tri FOR (n:P) ON (n.email)",
         "CREATE FULLTEXT INDEX ft FOR (n:P) ON EACH [n.email]",
     ] {
@@ -268,6 +282,12 @@ fn declaring_an_index_or_a_constraint_on_an_encrypted_property_is_refused() {
             Err(e) => assert!(e.to_string().contains("`email` is encrypted"), "{q}: {e}"),
             Ok(_) => panic!("{q} was accepted"),
         }
+        // THE CONTROL: the same over a property that is not encrypted.
+        let (g, _, _) = graph(&[("email", Mode::Searchable)]);
+        let plain = q.replace("n.email", "n.nick");
+        let stmt = engram_cypher::parse_any(&plain).unwrap_or_else(|e| panic!("{plain}: {e}"));
+        let r = g.with_columns(&w, || engram_graph::run_stmt(&g, &stmt, BTreeMap::new())).expect("keys").0;
+        r.unwrap_or_else(|e| panic!("{plain}: {e}"));
     }
     let stmt = engram_cypher::parse_any("CREATE INDEX FOR (n:P) ON (n.name)").expect("parses");
     engram_graph::run_stmt(&g, &stmt, BTreeMap::new()).expect("an unencrypted property is indexed as before");
@@ -355,6 +375,8 @@ fn dropping_a_column_key_shreds_that_column_and_leaves_the_row_readable() {
 fn a_statement_reading_a_destroyed_column_key_is_refused_by_name_not_as_unavailable() {
     let (g, st, keys) = graph(&[("salary", Mode::Randomized)]);
     let w = grants(&[], &[]);
+    let (whole, _, _) = graph(&[("salary", Mode::Randomized)]);
+    ok(&whole, &w, "CREATE (:P {name: 'ann', salary: 100})");
     ring(&g, &st).destroy(keys["salary"], 2).expect("destroy the column key");
     match refused(&g, &w, "CREATE (:P {name: 'ann', salary: 100})") {
         RunError::Forbidden(m) => assert!(m.contains("`salary`") && m.contains("destroyed"), "refused by name: {m}"),
@@ -459,6 +481,7 @@ fn a_column_key_whose_row_does_not_authenticate_is_refused_by_name_not_as_unavai
         },
     );
     g.set_columns(cat).expect("columns");
+    g.with_columns(&grants(&["salary"], &[]), || ()).expect("THE CONTROL: with the row as it was made");
     custodian.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
     // Out of the ring, so the next use unwraps it; the realm's own keys
     // still unwrap.
@@ -570,7 +593,10 @@ fn a_relationships_encrypted_property_is_searched_and_withheld_the_same_way() {
         ok(&g, &support, "MATCH (a)-[r:MOORS_AT {iban: 'GB00XX2'}]->(b) RETURN a.n, r.amount"),
         vec![vec![Value::Int(3), Value::Int(7)]]
     );
-    assert!(matches!(refused(&g, &support, "MATCH ()-[r:MOORS_AT]->() RETURN r.iban"), RunError::Forbidden(_)));
+    match refused(&g, &support, "MATCH ()-[r:MOORS_AT]->() RETURN r.iban") {
+        RunError::Forbidden(m) => assert!(m.contains("`iban`") && m.contains("holds no DECRYPT"), "{m}"),
+        other => panic!("{other:?}"),
+    }
     let rows = ok(&g, &grants(&["iban"], &[]), "MATCH ()-[r:MOORS_AT]->() RETURN r.iban ORDER BY r.amount");
     assert_eq!(rows, vec![vec![s("GB00XX1")], vec![s("GB00XX2")]]);
     // A deleted relationship leaves the blind index with it — its row gone
@@ -596,9 +622,13 @@ fn replacing_every_property_is_refused_to_a_session_that_cannot_see_them_all() {
     let w = grants(&[], &[]);
     ok(&g, &w, "CREATE (:P {name: 'ann', salary: 100})");
     match refused(&g, &w, "MATCH (n:P) SET n = {name: 'anne'}") {
-        RunError::Forbidden(m) => assert!(m.contains("`salary`"), "{m}"),
+        RunError::Forbidden(m) => assert!(m.contains("it would remove the encrypted property `salary`"), "{m}"),
         other => panic!("{other:?}"),
     }
+    // THE CONTROL: who sees them all replaces them.
+    let (seen, _, _) = graph(&[("salary", Mode::Randomized)]);
+    ok(&seen, &w, "CREATE (:P {name: 'ann', salary: 100})");
+    ok(&seen, &grants(&["salary"], &[]), "MATCH (n:P) SET n = {name: 'anne'}");
     // Setting by name is a write, and needs no DECRYPT.
     ok(&g, &w, "MATCH (n:P) SET n.salary = 120, n += {name: 'anne'}");
     assert_eq!(ok(&g, &grants(&["salary"], &[]), "MATCH (n:P) RETURN n.name, n.salary"), vec![vec![s("anne"), Value::Int(120)]]);
@@ -770,7 +800,8 @@ fn a_result_weighted_by_a_property_before_it_was_encrypted_is_dropped_by_the_enc
 /// and the result, published after it, was served to a session holding
 /// `DECRYPT`. A mutate weighted by the property, and one over a projection
 /// built from its rows, are each not kept, and counted; one weighted by
-/// another property, across the same ENCRYPT, is kept.
+/// another property, across the same ENCRYPT, is kept. The call that names
+/// the property is refused by its name besides, as the next one is.
 #[test]
 fn a_result_computed_while_its_property_was_encrypted_is_not_kept() {
     const NOT_KEPT: &str = "algo.result not kept: a property it may be computed from was encrypted while it ran";
@@ -804,8 +835,15 @@ fn a_result_computed_while_its_property_was_encrypted_is_not_kept() {
             g.set_columns(cat).expect("encrypt cost");
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         })));
-        let (_, t) = engram_observe::with_trace(|| ok(&g, &none, &q));
+        let (answer, t) = engram_observe::with_trace(|| as_session(&g, &none, &q, BTreeMap::new()));
         engram_graph::set_algo_publish_race_hook_for_test(None);
+        match answer {
+            Ok(r) => assert_ne!(key, "by_cost", "a call that names a property encrypted as it ran was answered: {:?}", r.rows),
+            Err(e) => assert!(
+                key == "by_cost" && matches!(&e, RunError::Semantic(m) if m.contains("the encrypted property `cost`")),
+                "`{key}`: refused otherwise: {e}"
+            ),
+        }
         assert!(landed.load(std::sync::atomic::Ordering::SeqCst), "`{key}`: the premise: the ENCRYPT landed before the publish");
         let stream = format!("CALL engram.algo.result.stream({{mutateKey: '{key}'}}) YIELD value RETURN count(value)");
         let not_kept = t.counters().get(NOT_KEPT).copied().unwrap_or(0);
@@ -819,6 +857,34 @@ fn a_result_computed_while_its_property_was_encrypted_is_not_kept() {
             assert!(matches!(&e, RunError::Semantic(m) if m.contains("no cached result")), "{who}, `{key}`: kept: {e}");
         }
         assert_eq!(not_kept, 1, "`{key}`: not counted as not kept");
+    }
+}
+
+/// A session whose statement began before the `ENCRYPT` is told what holds for
+/// every session, and not that it holds no `DECRYPT`, which it may: in the words
+/// its next call is refused in.
+#[test]
+fn a_weight_encrypted_as_a_call_ran_is_refused_for_a_reason_that_is_true() {
+    let q = "CALL engram.algo.pageRank.mutate({nodeLabels: ['N'], relationshipWeightProperty: 'cost', mutateKey: 'by_cost'}) \
+             YIELD nodeCount RETURN nodeCount";
+    let (holder, none) = (grants(&["cost"], &[]), grants(&[], &[]));
+    for (who, gr) in [("DECRYPT", &holder), ("no DECRYPT", &none)] {
+        let (g, st, _) = graph(&[]);
+        ok(&g, &none, "CREATE (:N)-[:R {cost: 10.0}]->(:N)");
+        let keys = ring(&g, &st);
+        engram_graph::set_algo_publish_race_hook_for_test(Some(Box::new(move |g: &Graph| {
+            let mut cat = g.column_catalog();
+            let k = keys.create_column_key(Realm(7), 1).expect("column key");
+            cat.columns.insert("cost".into(), ColumnDef { mode: Mode::Randomized, keys: vec![k], audit_reads: false, state: ColumnPhase::Active });
+            g.set_columns(cat).expect("encrypt cost");
+        })));
+        let told = refused(&g, gr, q).to_string();
+        engram_graph::set_algo_publish_race_hook_for_test(None);
+        assert!(
+            told.contains("is refused to every session") && !told.contains("holds no DECRYPT"),
+            "{who}: the reason is not one that holds for every session: {told}"
+        );
+        assert_eq!(refused(&g, &holder, q).to_string(), told, "{who}: the next call is refused in other words");
     }
 }
 
@@ -1329,6 +1395,32 @@ fn escaped(g: &Graph, gr: &ColumnGrants, cases: &[(&str, String)], want: impl Fn
         .collect()
 }
 
+/// The cases of `cases` of the kinds `kinds` that are refused with a plain value where the encrypted one stood: what is
+/// refused there is not the encrypted value, so that its refusal shows nothing.
+fn refused_of_a_plain_value_too(g: &Graph, gr: &ColumnGrants, cases: &[(&str, String)], kinds: &[&str]) -> Vec<String> {
+    let mut asked = 0;
+    let mut out = Vec::new();
+    for (kind, q) in cases.iter().filter(|(kind, _)| kinds.contains(kind)) {
+        // A number for the salary, a text for the email, and the name where a property is named.
+        let plain = q.replace("n.salary", "size(n.name)").replace("n.email", "n.name").replace("salary", "name");
+        // Of `apoc.any.properties` with names, each entry is held to be computed from the whole node, whatever it is.
+        let whole = plain.contains("apoc.any.properties(n, ");
+        if whole || plain == *q || plain.contains("score") || plain.contains("email") {
+            continue;
+        }
+        asked += 1;
+        // An error of the function's own, met as it ran, is none of the check's.
+        let of_the_check = |e: &RunError| ["encrypted", "`salary`", "`email`", "`score`"].iter().any(|word| e.to_string().contains(word));
+        if let Err(e) = as_session(g, gr, &plain, BTreeMap::new())
+            && of_the_check(&e)
+        {
+            out.push(format!("{kind}: {plain}\n    -> {e:?}"));
+        }
+    }
+    assert!(asked > 3, "{asked} of {kinds:?} asked of a plain value");
+    out
+}
+
 /// An order over a value computed from an encrypted property is an order over
 /// the property: the engine has no order-preserving form of either mode, so it
 /// is refused to every session, DECRYPT included, by name, however far from
@@ -1355,6 +1447,14 @@ fn an_encrypted_column_refuses_order_hidden_behind_an_expression() {
         ("function", "MATCH (n:P) WHERE toString(n.email) STARTS WITH 'a' RETURN n.name".into()),
         ("function", "MATCH (n:P) RETURN max(n.salary * 1) AS top".into()),
         ("function", "MATCH (n:P) RETURN apoc.coll.min(collect(n.salary)) AS low".into()),
+        ("function", "MATCH (n:P) RETURN apoc.coll.max(collect(n.salary)) AS top".into()),
+        ("function", "MATCH (n:P) RETURN apoc.coll.sort(collect(n.salary)) AS ss".into()),
+        ("function", "MATCH (n:P) RETURN n.name ORDER BY apoc.coll.sum([n.salary])".into()),
+        ("pattern", "MATCH (n:P) RETURN 'ann@x' =~ n.email AS m".into()),
+        ("pattern", "MATCH (n:P) RETURN apoc.text.replace('ann@x', n.email, '') AS m".into()),
+        ("pattern", "MATCH (n:P) RETURN apoc.text.split('ann@x', n.email) AS m".into()),
+        ("pattern", "MATCH (n:P) RETURN apoc.text.regexGroups('ann@x', toLower(n.email)) AS m".into()),
+        ("function", "MATCH (n:P) RETURN n.name ORDER BY apoc.map.setKey({}, 's', n.salary).s".into()),
         ("function", "MATCH (n:P) RETURN percentileDisc(n.salary, 0.5) AS median".into()),
         ("function", "MATCH (n:P) RETURN n.name ORDER BY properties(n)".into()),
         ("alias", "MATCH (n:P) WITH n.email AS e RETURN e ORDER BY e".into()),
@@ -1464,6 +1564,8 @@ fn an_encrypted_column_refuses_order_hidden_behind_an_expression() {
         ),
     ];
     let spelled_from = escaped(&g, &pay, &computed, spelled);
+    let plain = refused_of_a_plain_value_too(&g, &pay, &cases, &["function", "pattern"]);
+    assert!(plain.is_empty(), "refused of a plain value too:\n{}", plain.join("\n"));
     assert!(
         answered.is_empty() && spelled_from.is_empty(),
         "an order over an encrypted property was answered:\n{}\na decrypted value spelled a nested statement:\n{}",
@@ -1688,6 +1790,29 @@ fn a_value_computed_from_an_encrypted_property_is_not_written_into_a_plaintext_o
             "copy",
             "CALL engram.export.nodes('P', {properties: ['salary']}) YIELD properties CREATE (:C {copy: properties.salary})".into(),
         ),
+        ("apoc.create.node", "copy", "MATCH (n:P) CALL apoc.create.node(['C'], {copy: n.salary}) YIELD node RETURN node".into()),
+        ("apoc.merge.node", "copy", "MATCH (n:P) CALL apoc.merge.node(['C'], {name: n.name}, {copy: n.salary}) YIELD node RETURN node".into()),
+        ("apoc.merge.node", "copy", "MATCH (n:P) CALL apoc.merge.node(['C'], {copy: n.email}) YIELD node RETURN node".into()),
+        (
+            "apoc.create.relationship",
+            "copy",
+            "MATCH (n:P) CALL apoc.create.relationship(n, 'R', {copy: n.salary}, n) YIELD rel RETURN rel".into(),
+        ),
+        // A column with no name of its own is still computed from what it is:
+        // read out of the row by its text, or written with the row whole.
+        (
+            "YIELD",
+            "copy",
+            format!("CALL engram.snapshot.run('eg:{pt}', 'MATCH (n:P) RETURN n.salary') YIELD value CREATE (:C {{copy: value.`n.salary`}})"),
+        ),
+        (
+            "YIELD",
+            "n.salary",
+            format!("CALL engram.snapshot.run('eg:{pt}', 'MATCH (n:P) RETURN n.name AS nm, n.salary') YIELD value CREATE (c:C) SET c += value"),
+        ),
+        ("COLLECT", "copy", "MATCH (n:P) SET n.copy = COLLECT { MATCH (m:P) RETURN m.salary }".into()),
+        ("COLLECT", "copy", "MATCH (n:P) SET n.copy = COLLECT { MATCH (m:P) RETURN m.salary + 1 }[0]".into()),
+        ("COLLECT", "copy", "MATCH (n:P) SET n.copy = COLLECT { RETURN 1 UNION ALL RETURN 1 }[0] + COLLECT { WITH n RETURN n.salary }[0]".into()),
         // A value that may be a map rather than a node, or a node a value
         // computed from an encrypted property chose, turned into a map: which
         // entries it holds, and what each is computed from, the check cannot
@@ -1815,8 +1940,51 @@ fn a_randomized_column_answers_only_projection_and_is_null_through_any_expressio
         ("presence", "MATCH (n:P) RETURN size([i IN range(0, 300) WHERE range(0, n.salary)[i] IS NULL]) AS c".into()),
         // Two deduplications compare the values they keep apart.
         ("UNION", "MATCH (n:P) RETURN n.salary AS s UNION MATCH (n:P) WHERE false RETURN n.salary AS s".into()),
+        ("OPTIONAL CALL", "MATCH (n:P) OPTIONAL CALL (n) { RETURN n.salary AS s } WITH s WHERE s = 100 RETURN s".into()),
+        ("UNION", "MATCH (n:P) RETURN n.salary UNION MATCH (n:P) RETURN n.salary".into()),
+        ("UNION", "MATCH (n:P) RETURN n.name, n.salary + 0 UNION MATCH (n:P) RETURN n.name, n.salary + 0".into()),
+        ("UNION", "MATCH (n:P) RETURN COUNT { RETURN n.salary UNION RETURN n.salary } AS c".into()),
         ("toSet", "MATCH (n:P) RETURN apoc.coll.toSet(collect(n.salary)) AS s".into()),
         ("toSet", "MATCH (n:P) RETURN size(apoc.coll.toSet(collect(n.salary))) AS c".into()),
+        // The other functions that put values beside one another, in either argument.
+        ("APOC", "MATCH (n:P) RETURN apoc.coll.contains(collect(n.salary), 100) AS c".into()),
+        ("APOC", "MATCH (n:P) RETURN apoc.coll.contains([100], n.salary) AS c".into()),
+        ("APOC", "MATCH (n:P) RETURN apoc.coll.indexOf([100], n.salary) AS c".into()),
+        ("APOC", "MATCH (n:P) RETURN apoc.coll.union(collect(n.salary), [100]) AS c".into()),
+        ("APOC", "MATCH (n:P) RETURN apoc.coll.union([100], collect(n.salary)) AS c".into()),
+        ("APOC", "MATCH (n:P) RETURN apoc.coll.intersection([100], [n.salary]) AS c".into()),
+        ("APOC", "MATCH (n:P) RETURN apoc.coll.subtract([100], [n.salary]) AS c".into()),
+        ("APOC", "MATCH (n:P) RETURN apoc.coll.frequencies(collect(n.salary)) AS c".into()),
+        ("APOC", "MATCH (n:P) RETURN apoc.map.groupBy(collect({s: n.salary}), 's') AS c".into()),
+        ("APOC", "MATCH (n:P) RETURN apoc.map.fromPairs(collect([n.salary, 1])) AS c".into()),
+        ("APOC", "MATCH (n:P) RETURN apoc.map.fromLists(collect(n.salary), [1, 2, 3]) AS c".into()),
+        // What only carries a value carries what it is.
+        ("APOC", "MATCH (n:P) WITH apoc.map.setKey({}, 's', n.salary) AS m WHERE m.s = 100 RETURN m".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.map.merge({}, {s: n.salary}).s AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.map.submap({s: n.salary}, ['s']).s AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.map.values({s: n.salary}, ['s'])[0] AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.map.fromLists(['s'], [n.salary]).s AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.map.mergeList([{s: n.salary}]).s AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.map.removeKey({s: n.salary, t: 1}, 't').s AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.map.removeKeys({s: n.salary, t: 1}, ['t']).s AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.coll.flatten([[n.salary]])[0] AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.coll.zip([n.salary], [1])[0][0] AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.coll.pairs([n.salary, 1])[0][0] AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.coll.avg([n.salary]) AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.text.join([toString(n.salary)], '') AS s WHERE s = '100' RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.text.replace(toString(n.salary), '0', '') AS s WHERE s = '1' RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.text.split(toString(n.salary), '0')[0] AS s WHERE s = '1' RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.text.regexGroups(toString(n.salary), '1')[0][0] AS s WHERE s = '1' RETURN s".into()),
+        ("normal form", "MATCH (n:P) WITH normalize(toString(n.salary)) AS s WHERE s = '100' RETURN s".into()),
+        ("normal form", "MATCH (n:P) WITH toString(n.salary) IS NORMALIZED AS s WHERE s = true RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.any.properties(n) AS m WHERE m.salary = 100 RETURN m".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.any.properties(n, ['salary']).salary AS s WHERE s = 100 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.number.format(n.salary) AS s WHERE s = '100' RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.date.format(n.salary) AS s WHERE s = 'x' RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.date.parse(toString(n.salary), 'ms', 'yyy') AS s WHERE s = 1 RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.util.sha256([n.salary]) AS s WHERE s = 'x' RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.text.clean(toString(n.salary)) AS s WHERE s = '100' RETURN s".into()),
+        ("APOC", "MATCH (n:P) WITH apoc.text.capitalize(toString(n.salary)) AS s WHERE s = '100' RETURN s".into()),
         // A procedure that reads the properties itself yields them decrypted.
         ("YIELD", "CALL engram.export.nodes('P', {properties: ['salary']}) YIELD properties RETURN DISTINCT properties".into()),
         (
@@ -1849,6 +2017,8 @@ fn a_randomized_column_answers_only_projection_and_is_null_through_any_expressio
     };
     let escaped = escaped(&g, &pay, &cases, mode_refused);
     assert!(escaped.is_empty(), "a RANDOMIZED value was compared:\n{}", escaped.join("\n"));
+    let plain = refused_of_a_plain_value_too(&g, &pay, &cases, &["APOC", "UNION", "OPTIONAL CALL", "toSet", "normal form"]);
+    assert!(plain.is_empty(), "refused of a plain value too:\n{}", plain.join("\n"));
     assert!(ok(&g, &pay, "MATCH (p:Pay) RETURN p").is_empty(), "no refused MERGE wrote");
     // The control: projection and IS NULL, through the same carriers.
     assert_eq!(
@@ -1857,6 +2027,16 @@ fn a_randomized_column_answers_only_projection_and_is_null_through_any_expressio
     );
     assert_eq!(ok(&g, &pay, "MATCH (n:P) WHERE n.salary IS NULL RETURN count(n)"), vec![vec![Value::Int(0)]]);
     assert_eq!(ok(&g, &pay, "MATCH (n:P) RETURN count(n.salary) AS c"), vec![vec![Value::Int(3)]]);
+    assert_eq!(
+        ok(&g, &pay, "MATCH (n:P {name: 'ann'}) RETURN apoc.map.fromLists(['s'], [n.salary]).s, apoc.coll.sum([n.salary])"),
+        vec![vec![Value::Int(100), Value::Float(100.0)]],
+        "a function that only carries the value, or adds it, projects it"
+    );
+    assert_eq!(
+        ok(&g, &pay, "MATCH (n:P {name: 'ann'}) RETURN size(apoc.coll.union([n.email], [n.email]))"),
+        vec![vec![Value::Int(1)]],
+        "a SEARCHABLE column is told apart for a session holding DECRYPT"
+    );
     assert_eq!(
         ok(&g, &pay, "MATCH (n:P) RETURN n.name ORDER BY n.salary IS NULL, n.name"),
         vec![vec![s("ann")], vec![s("bob")], vec![s("cat")]],

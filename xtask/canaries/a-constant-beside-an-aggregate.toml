@@ -1,0 +1,55 @@
+# What reads no name, beside an aggregate. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-constant-beside-an-aggregate-is-a-compound-key"
+gate = "D3"
+what = "a minus, an operator over constants and every other shape is a compound key, though it reads no name: `coalesce(max(x), -1)` is refused"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        _ => reads_no_name(e),
+'''
+new = '''
+        _ => false,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_constant_beside_an_aggregate_is_no_grouping_key"
+fn = "what_reads_no_name_stands_beside_an_aggregate"
+expect = "beside an aggregate, Streamed: `RETURN coalesce(max(m.weight), -1) AS v`"
+
+[[canary]]
+name = "d3-constants-before-an-aggregate-in-a-chain-are-a-compound-key"
+gate = "D3"
+what = "the constants before the first aggregate of a chain built flat are a compound key"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            n if operands[..n].iter().all(reads_no_name) => {}
+'''
+new = '''
+            n if operands[..n].iter().all(|o| reads_no_name(o) && o.names_a_variable()) => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_constant_beside_an_aggregate_is_no_grouping_key"
+fn = "a_chain_of_what_reads_no_name_stands_beside_an_aggregate"
+expect = "beside an aggregate, Streamed: `RETURN 'a' || 'b'"
+
+[[canary]]
+name = "d3-a-name-in-a-map-projection-is-not-seen-beside-an-aggregate"
+gate = "D3"
+what = "a name read only as an entry of a map projection passes for none: a column with a value a row is answered from some row"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if e.has_subquery() || e.draws() || unseen(e) {
+'''
+new = '''
+    if e.has_subquery() || e.draws() || (unseen(e) && !e.names_a_variable()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_constant_beside_an_aggregate_is_no_grouping_key"
+fn = "a_compound_that_reads_a_name_is_refused"
+expect = "a compound that reads was not refused, RETURN: `size([y IN [{b: 1}] | y {m}])"

@@ -1,0 +1,19 @@
+# A count of a pattern that has nothing to repeat. The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-index-is-asked-for-letters-a-pattern-does-not-need"
+gate = "D3"
+what = "an index reads `a{2}{2}` as four letters where the match takes two, so rows that match are never looked at"
+file = "crates/engram-cypher/src/regex/prefilter.rs"
+old = '''
+    regex_syntax::parse(&super::without_empty_counts(pattern)).map_err(|e| super::RegexError::Syntax {
+'''
+new = '''
+    regex_syntax::parse(pattern).map_err(|e| super::RegexError::Syntax {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_hostile_regex_is_refused_or_bounded_never_trusted"
+fn = "a_count_with_nothing_to_repeat_is_passed_over"
+expect = "an index is asked for other letters"

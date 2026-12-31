@@ -28,18 +28,19 @@ fn the_catalogue_is_sorted_by_name() {
 /// Neo4j's VOID procedures: called for their effect, declaring no columns
 /// there either, so producing nothing IS their behaviour. Named one by one,
 /// so a column-less entry cannot slip in by accident.
-const VOID: &[&str] = &[
-    "db.create.setnodevectorproperty",
-    "db.create.setrelationshipvectorproperty",
+const VOID: &[(&str, ProcMode)] = &[
+    ("db.awaitindex", ProcMode::Read),
+    ("db.create.setnodevectorproperty", ProcMode::Write),
+    ("db.create.setrelationshipvectorproperty", ProcMode::Write),
 ];
 
 #[test]
 fn every_procedure_declares_at_least_one_output_column() {
     for s in CATALOG {
-        if VOID.contains(&s.name) {
+        if let Some((_, mode)) = VOID.iter().find(|(name, _)| *name == s.name) {
             assert!(
-                s.outputs.is_empty() && s.mode == engram_proc::ProcMode::Write,
-                "`{}` is listed as VOID: it declares no columns and writes",
+                s.outputs.is_empty() && s.mode == *mode,
+                "`{}` is listed as VOID: it declares no columns, and its mode is {mode:?}",
                 s.name
             );
             continue;
@@ -189,6 +190,7 @@ fn every_procedure_declares_the_properties_it_reads() {
     // The data procedures read through their index.
     for name in [
         "db.index.fulltext.querynodes",
+        "db.index.fulltext.queryrelationships",
         "db.index.vector.querynodes",
         "db.index.vector.queryrelationships",
         "engram.fulltext.search",
@@ -219,9 +221,20 @@ fn every_procedure_declares_the_properties_it_reads() {
     }
     // And none but them: an entry declaring it is let past the refusal of
     // procedures to a session that sees only some rows, on its word that its
-    // body holds each entity to the scope — which only the exports' does.
+    // body holds each entity to the scope — which only the exports' does, and
+    // that of the three that tell of the schema.
     let held: Vec<&str> = CATALOG.iter().filter(|s| s.properties == PropertyReads::AsReturned).map(|s| s.name).collect();
-    assert_eq!(held, ["engram.export.file", "engram.export.nodes", "engram.export.relationships"]);
+    assert_eq!(
+        held,
+        [
+            "db.schema.nodetypeproperties",
+            "db.schema.reltypeproperties",
+            "db.schema.visualization",
+            "engram.export.file",
+            "engram.export.nodes",
+            "engram.export.relationships"
+        ]
+    );
     // The one that runs a statement text holds it as that statement, and the
     // text is a string argument it declares.
     assert_eq!(lookup("engram.snapshot.run").map(|s| s.properties), Some(PropertyReads::InnerStatement(1)));

@@ -676,7 +676,7 @@ fn the_working_sets_rebuild_stops_a_columns_gather_past_the_budget() {
     let mut params = BTreeMap::new();
     params.insert("v".to_string(), Value::Str("v".repeat(100)));
     run_with(&g, "UNWIND range(1, 100000) AS i CREATE (:W {v: $v, w: i})", params).expect("the label");
-    // A megabyte: the column of `v` holds some fourteen.
+    // A megabyte: the column of `v` holds some eighteen.
     g.set_prop_column_budget(1 << 20);
     let want = vec![
         ("W".to_string(), "v".to_string(), false),
@@ -685,13 +685,13 @@ fn the_working_sets_rebuild_stops_a_columns_gather_past_the_budget() {
     let (kept, trace) = engram_observe::with_trace(|| g.warm_prop_columns(&want));
     let counted = |name: &str| trace.counters().get(name).copied().unwrap_or(0);
     let gathered = counted("graph.column entries gathered");
-    assert_eq!(kept, 0, "neither column fits a megabyte: `w` holds 100,000 integers of 40 bytes and more");
+    assert_eq!(kept, 0, "neither column fits a megabyte: `w` holds 100,000 integers of 80 bytes and more");
     assert!(
         gathered <= 50_000,
         "the rebuild gathered {gathered} entries for two columns past a budget of a megabyte: it gathered each \
          column whole before it asked whether it fits"
     );
     // A budget `w` fits: the warm goes on past `v` and keeps it.
-    g.set_prop_column_budget(8 << 20);
+    g.set_prop_column_budget(16 << 20);
     assert_eq!(g.warm_prop_columns(&want), 1, "the next column, which fits, is kept");
 }

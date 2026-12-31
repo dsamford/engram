@@ -159,7 +159,7 @@ RETURN name, versions, edition
 
 ```text
 name     versions     edition
-Engram   ["0.3.1"]    engram
+Engram   ["0.3.2"]    engram
 ```
 
 ## 5. Write something and restart

@@ -10,11 +10,15 @@
 //! once a group as a scalar. Found on a loaded server by asking it that question of
 //! its own data.
 //!
+//! A lane still takes no second aggregation. It is offered the first by itself, and
+//! the second runs on the rows it leaves, as any aggregation over rows (ledger
+//! L-2777).
+//!
 //! Held here: the statement answers, on the lane over one label and on the
 //! lane over a hop; it answers what the same statement answers with a clause
-//! between the two that the columnar lanes do not take; and a RETURN that
-//! only projects the first aggregation's columns is still the columnar
-//! lane's.
+//! between the two that the columnar lanes do not take, and with the lanes off;
+//! and a RETURN that only projects the first aggregation's columns is still the
+//! columnar lane's, whole.
 
 use std::collections::BTreeMap;
 
@@ -24,6 +28,7 @@ use engram_key::{Namespace, Realm};
 use engram_store::Store;
 
 const COLUMNAR: &str = "interp.columnar aggregate scans";
+const APART: &str = "interp.the first aggregate of several was answered apart from what follows it";
 
 type Rows = Vec<Vec<Value>>;
 type Counters = BTreeMap<String, u64>;
@@ -72,8 +77,16 @@ fn an_aggregation_over_an_aggregations_rows_is_answered() {
         // And what the general path answers: a clause between the two that
         // no columnar lane takes.
         let general = src.replace(" RETURN ", " WITH * WHERE true RETURN ");
-        assert_eq!(run(&g, &general), got, "{general}");
-        assert_eq!(c.get(COLUMNAR).copied().unwrap_or(0), 0, "{src}: the columnar lane kept a second aggregation: {c:#?}");
+        let (over_star, general_counts) = try_run(&g, &general);
+        assert_eq!(over_star.unwrap_or_else(|e| panic!("run {general}: {e:?}")), got, "{general}");
+        assert_eq!(general_counts.get(APART), None, "the premise: {general} was taken apart: {general_counts:#?}");
+        g.set_columnar_scans(false);
+        assert_eq!(run(&g, src), got, "with the lanes off: {src}");
+        g.set_columnar_scans(true);
+        // The lane had the first aggregation alone; none where the first passes its
+        // nodes on, which a lane would read whole.
+        let apart = u64::from(!src.contains(" WITH c, "));
+        assert_eq!(c.get(APART).copied().unwrap_or(0), apart, "{src}: the columnar lane kept a second aggregation: {c:#?}");
     }
 }
 
@@ -86,6 +99,7 @@ fn a_projection_of_the_first_aggregations_columns_is_the_columnar_lanes_still() 
     let (got, c) = try_run(&g, "MATCH (c:C) WITH c.r AS r, count(*) AS n RETURN r, n * 2 AS twice ORDER BY r LIMIT 2");
     assert_eq!(got.expect("answered"), [vec![Value::Int(0), Value::Int(20)], vec![Value::Int(1), Value::Int(20)]]);
     assert_eq!(c.get(COLUMNAR).copied().unwrap_or(0), 1, "{c:#?}");
+    assert_eq!(c.get(APART), None, "one aggregation was taken for two: {c:#?}");
     let (got, _) = try_run(&g, "MATCH (c:C) WITH c.b AS b, count(*) AS n RETURN b ORDER BY max(n) DESC, b");
     match got {
         // One group a key, so its own count is its maximum: 34, then 33, 33.

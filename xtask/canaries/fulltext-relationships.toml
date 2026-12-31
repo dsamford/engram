@@ -1,0 +1,336 @@
+# A full-text index over relationships: what it counts as a document, what
+# empties it, who reads its log, and who may know of it.
+
+[[canary]]
+name = "g2-an-encrypt-leaves-the-words-of-relationships-in-memory"
+gate = "G2"
+what = "an ENCRYPT empties the full-text indexes over nodes and not those over relationships, so the words of the property stay in memory in the clear"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        self.rel_term_cache.borrow_mut().retain(|(_, _, props), _| !props.iter().any(|p| p == prop));
+'''
+new = '''
+        self.rel_term_cache.borrow_mut().retain(|(_, _, props), _| !props.is_empty() || !prop.is_empty());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_over_relationships_keeps_no_word_of_an_encrypted_property"
+fn = "an_encrypt_finds_the_index_that_no_declaration_names_any_more"
+expect = "a dropped index a question had put back: an index still holds the words of `note`"
+
+[[canary]]
+name = "g2-a-drop-leaves-the-words-of-relationships-in-memory"
+gate = "G2"
+what = "DROP INDEX forgets a full-text index over nodes and not one over relationships, so its words stay in memory after it is gone"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+        self.rel_term_cache.borrow_mut().retain(|(n, _, _), _| n != name);
+'''
+new = '''
+        self.rel_term_cache.borrow_mut().retain(|(n, _, _), _| n != name || !n.is_empty());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_over_relationships_keeps_no_word_of_an_encrypted_property"
+fn = "a_drop_and_a_shred_leave_nothing_of_it"
+expect = "a DROP INDEX: an index still holds the words of `note`"
+
+[[canary]]
+name = "g2-a-shred-leaves-the-words-of-relationships-in-memory"
+gate = "G2"
+what = "the shred of a realm empties every structure in memory but the full-text indexes over relationships"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        self.rel_term_cache.borrow_mut().clear();
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_over_relationships_keeps_no_word_of_an_encrypted_property"
+fn = "a_drop_and_a_shred_leave_nothing_of_it"
+expect = "a shred of its realm: an index still holds the words of `note`"
+
+[[canary]]
+name = "g2-a-build-an-encrypt-landed-in-is-kept"
+gate = "G2"
+what = "a full-text index over relationships whose build read a property in the clear before its ENCRYPT is kept in memory after it"
+file = "crates/engram-graph/src/fulltext_rel.rs"
+old = '''
+        if !self.may_keep_build_over(prop_tokens.iter().copied()) {
+'''
+new = '''
+        if !self.may_keep_build_over(prop_tokens.iter().copied().take(0)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_over_relationships_keeps_no_word_of_an_encrypted_property"
+fn = "an_encrypt_that_lands_in_a_build_leaves_no_index"
+expect = "a build the ENCRYPT landed in: an index still holds the words of `note`"
+
+[[canary]]
+name = "d3-a-relationship-without-a-word-is-counted"
+gate = "D3"
+what = "a relationship written without a word in a covered property is carried into the index as a document, so every score moves with it and is not what a build gives"
+file = "crates/engram-graph/src/fulltext_rel.rs"
+old = '''
+    if change.fields.iter().any(words) { change } else { no_document() }
+'''
+new = '''
+    if change.fields.iter().any(words) || !change.gone { change } else { no_document() }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_over_relationships_answers_as_a_scan_of_them"
+fn = "a_relationship_without_a_word_moves_no_score"
+expect = "a relationship without a word moved a score"
+
+[[canary]]
+name = "d3-the-relationship-log-is-pruned-past-its-text-reader"
+gate = "D3"
+what = "the log of a relationship property is pruned to where its vector indexes stand, whatever a full-text index has yet to read of it"
+file = "crates/engram-graph/src/fulltext_rel.rs"
+old = '''
+        texts.chain(self.rel_vector_log_floor(token)).min()
+'''
+new = '''
+        let texts = texts.min();
+        self.rel_vector_log_floor(token).or(texts)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_over_relationships_answers_as_a_scan_of_them"
+fn = "a_vector_index_over_the_same_property_takes_nothing_the_text_has_yet_to_read"
+expect = "the log was pruned of what the full-text index had yet to read"
+
+[[canary]]
+name = "d3-a-transaction-finds-none-of-its-own-relationships"
+gate = "D3"
+what = "a full-text question over relationships is answered from what is committed alone, inside a transaction that has written some"
+file = "crates/engram-graph/src/fulltext_rel.rs"
+old = '''
+            touched.extend(self.txn_touched_rel_ids(t));
+'''
+new = '''
+            touched.extend(self.txn_touched_rel_ids(t).into_iter().take(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_over_relationships_answers_as_a_scan_of_them"
+fn = "a_transaction_finds_its_own_writes_and_nobody_else_does_before_the_commit"
+expect = "a transaction misses its own writes"
+
+[[canary]]
+name = "g2-a-relationship-text-index-is-judged-by-labels"
+gate = "G2"
+what = "a full-text index over relationships is shown by the labels a session sees and not by the types, so one over a hidden type is listed"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+        crate::IndexDef::Fulltext { labels, props, on_relationships, .. } => (*on_relationships, labels, props.clone()),
+'''
+new = '''
+        crate::IndexDef::Fulltext { labels, props, on_relationships, .. } => (*on_relationships && labels.is_empty(), labels, props.clone()),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hidden_relationship_is_answered_as_a_missing_one_by_full_text"
+fn = "an_index_is_shown_and_declared_by_the_types_a_session_sees"
+expect = "an index over a hidden type is listed"
+
+[[canary]]
+name = "g2-the-relationship-text-question-is-not-held"
+gate = "G2"
+what = "db.index.fulltext.queryRelationships takes its index's definition without holding it to the scope, so a session denied a covered property is answered over it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            graph.fulltext_question(&index, def, &q, window, sig.display, is_rel_fulltext)?
+'''
+new = '''
+            graph.fulltext_question(&index, graph.index_def(&index)?.or(def), &q, window, sig.display, is_rel_fulltext)?
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hidden_relationship_is_answered_as_a_missing_one_by_full_text"
+fn = "four_scopes_are_answered_alike_with_and_without_what_they_hide"
+expect = "under a denied property, `CALL db.index.fulltext.queryRelationships('prices', 'late')"
+
+[[canary]]
+name = "g2-a-relationship-text-question-may-be-computed-from-an-encrypted-property"
+gate = "G2"
+what = "the question of db.index.fulltext.queryRelationships goes by a name the column check doesn't know as one, so its ranking orders by an encrypted property"
+file = "crates/engram-proc/src/lib.rs"
+old = '''
+        display: "db.index.fulltext.queryRelationships",
+        args: &[
+            a("indexName", ProcType::Str),
+            a("queryString", ProcType::Str),
+'''
+new = '''
+        display: "db.index.fulltext.queryRelationships",
+        args: &[
+            a("indexName", ProcType::Str),
+            a("asked", ProcType::Str),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_over_relationships_keeps_no_word_of_an_encrypted_property"
+fn = "no_question_is_computed_from_an_encrypted_property_of_either_mode"
+expect = "ranked by an encrypted question: `MATCH (d:Desk) CALL db.index.fulltext.queryRelationships"
+
+[[canary]]
+name = "g2-a-text-question-over-nodes-may-be-computed-from-an-encrypted-property"
+gate = "G2"
+what = "the question of db.index.fulltext.queryNodes goes by a name the column check doesn't know as one, so its ranking orders by an encrypted property"
+file = "crates/engram-proc/src/lib.rs"
+old = '''
+        display: "db.index.fulltext.queryNodes",
+        args: &[
+            a("indexName", ProcType::Str),
+            a("queryString", ProcType::Str),
+'''
+new = '''
+        display: "db.index.fulltext.queryNodes",
+        args: &[
+            a("indexName", ProcType::Str),
+            a("asked", ProcType::Str),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_over_relationships_keeps_no_word_of_an_encrypted_property"
+fn = "no_question_is_computed_from_an_encrypted_property_of_either_mode"
+expect = "ranked by an encrypted question: `MATCH (d:Desk) CALL db.index.fulltext.queryNodes"
+
+[[canary]]
+name = "d3-the-first-relationship-of-a-type-is-lost-to-a-build-beside-it"
+gate = "D3"
+what = "a full-text index over relationships asks which of its types exist before the point it reads the store at, so the first relationship of a type written between the two is missing for good"
+file = "crates/engram-graph/src/fulltext_rel.rs"
+old = '''
+        self.index_build_seam();
+        let slot = self.rel_term_slot(term_key(index, types, props, analyzer));
+'''
+new = '''
+        let known: Vec<String> =
+            types.iter().filter(|t| self.token_peek("typ:", &self.types, t).is_some()).cloned().collect();
+        self.index_build_seam();
+        let slot = self.rel_term_slot(term_key(index, types, props, analyzer));
+        let types = &known[..];
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_over_relationships_answers_as_a_scan_of_them"
+fn = "the_first_relationship_of_a_type_made_beside_a_build_is_in_it"
+expect = "the first relationship of a type made beside a build is missing"
+
+[[canary]]
+name = "d3-a-forced-decrypt-tells-no-log-of-a-relationship"
+gate = "D3"
+what = "a relationship's value a forced decrypt puts back is told to no log, so an index built while it was sealed is judged current without it"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                        self.note_rel_prop_change(t, *id, 0);
+'''
+new = '''
+                        let _ = id;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_property_put_back_by_a_forced_decrypt_is_in_its_indexes"
+fn = "a_full_text_index_finds_each_relationship_as_it_is_put_back"
+expect = "what a batch put back is not in the index built before it"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_property_put_back_by_a_forced_decrypt_is_in_its_indexes"
+fn = "a_vector_index_finds_each_relationship_as_it_is_put_back"
+expect = "what a batch put back is not in the index built before it"
+
+[[canary]]
+name = "d3-an-index-built-under-a-forced-decrypt-is-kept"
+gate = "D3"
+what = "what was built of a property while a forced decrypt ran is kept past its end, since the catalogue names the property no more"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        self.forget_what_goes_by_name(property);
+'''
+new = '''
+        let _ = property;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_property_put_back_by_a_forced_decrypt_is_in_its_indexes"
+fn = "an_index_built_as_the_rewrite_ran_is_let_go_of_at_its_end"
+expect = "an index built under a forced decrypt outlived it"
+
+[[canary]]
+name = "d3-a-view-builds-the-relationships-text-index-again"
+gate = "D3"
+what = "each transaction's view of its snapshot builds the full-text index over relationships its graph holds"
+file = "crates/engram-graph/src/fulltext_rel.rs"
+old = '''
+        if let Some(idx) = self.view_seeded(|graph, ts| graph.rel_term_index_at_view_point(&key, ts, self)) {
+'''
+new = '''
+        if let Some(idx) = self
+            .view_seeded(|graph, ts| graph.rel_term_index_at_view_point(&key, ts, self))
+            .filter(|_| types.is_empty())
+        {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "a_transactions_view_goes_by_the_analyzer_of_its_graphs_index"
+expect = "the view built a relationship term index of its own"
+
+[[canary]]
+name = "d3-a-log-is-pruned-of-what-a-view-has-yet-to-carry"
+gate = "D3"
+what = "a relationship property's log is pruned past an open transaction's snapshot, whose view then builds its index anew"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            log.prune_below(held.map_or(floor, |at| at.min(floor)));
+'''
+new = '''
+            let _ = held;
+            log.prune_below(floor);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "a_transactions_view_goes_by_the_analyzer_of_its_graphs_index"
+expect = "the view built a relationship term index of its own"
+
+[[canary]]
+name = "d3-each-document-gone-walks-them-all"
+gate = "D3"
+what = "a term index carried on walks its whole table of documents for each one that is gone"
+file = "crates/engram-store/src/term.rs"
+old = '''
+                    leaving.push(body);
+'''
+new = '''
+                    leaving.push(body);
+                    counted!("store.term index documents walked for those gone");
+                    docs.retain(|d| &d.body != body);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_carried_term_index_walks_its_documents_once_for_all_that_are_gone"
+fn = "many_documents_gone_are_one_walk"
+expect = "the documents were walked once for each that is gone"

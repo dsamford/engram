@@ -850,13 +850,16 @@ fn a_keystore_made_with_an_empty_passphrase_opens_only_to_change_its_unlock() {
     let good = conf.join("good");
     write(&good, "correct horse battery staple");
     let src = UnlockSource::Passphrase(SecretRef::File(good));
-    ks.change_unlock(&src, None, rng(47).as_ref(), cheap()).expect("moved to a real passphrase");
+    let options = CreateOptions { kdf: KdfParams::FLOOR, ..cheap() };
+    ks.change_unlock(&src, None, rng(47).as_ref(), options).expect("moved to a real passphrase");
     let floor = KdfParams::INSECURE_FOR_TESTS;
     let moved = Keystore::open_with_floor(&path, &src, None, floor).expect("it opens with the new passphrase");
     assert_eq!(moved.root_epochs(), vec![1], "a change of unlock touched the roots");
     assert!(opens(&moved, &table, &env), "a key its roots wrapped no longer unwraps");
-    assert!(
-        Keystore::open_with_floor(&path, &empty, None, floor).is_err(),
+    // Asked as the change of unlock asks, which alone takes an empty passphrase.
+    assert_eq!(
+        Keystore::open_to_change_unlock(&path, &empty, None).err(),
+        Some(KeystoreError::WrongUnlockKey),
         "the empty passphrase still opens it"
     );
 }
@@ -1665,6 +1668,7 @@ fn a_tampered_keystore_opens_under_no_unlock_material() {
     let path = state.join("keystore");
     Keystore::create(&path, &src, None, rng(22).as_ref(), cheap()).expect("create");
     let good = std::fs::read(&path).expect("read");
+    Keystore::open(&path, &src, None).expect("the control: as it was written");
     for i in 0..good.len() {
         let mut bad = good.clone();
         bad[i] ^= 0x01;

@@ -292,19 +292,19 @@ fn call_subquery_and_in_transactions() {
     let clauses = single("CALL { MATCH (n) RETURN n } IN TRANSACTIONS OF 100 ROWS");
     let Clause::CallSubquery {
         query,
-        in_transactions,
+        batches: Some(batches),
         ..
     } = &clauses[0]
     else {
         panic!()
     };
-    assert!(in_transactions);
+    assert_eq!((batches.concurrent, &batches.at_once, &batches.rows), (false, &None, &Some(Expr::Int(100))));
     assert!(matches!(**query, Query::Single(_)));
     let clauses = single("CALL { CREATE (:Log) }");
     assert!(matches!(
         &clauses[0],
         Clause::CallSubquery {
-            in_transactions: false,
+            batches: None,
             ..
         }
     ));

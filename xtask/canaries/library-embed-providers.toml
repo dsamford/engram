@@ -1,0 +1,268 @@
+# Embedding services outside the process, for a server and for a program that
+# embeds the database, by one road: where the texts go, what is said of a
+# service's answer, whose vector a text is given, that a statement asks for one
+# text once, and that the vector of an encrypted text is held to what the text
+# is. Under gates of ServerSeam's and GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-embedding-services-redirect-is-followed"
+gate = "D3"
+what = "the question after a statement's texts goes where a service points to, and another host answers for it"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+        .max_redirects(0);
+'''
+new = '''
+        .max_redirects(10);
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_embedded_database_asks_an_external_embedding_service"
+fn = "what_a_service_gets_wrong_fails_the_statement_by_name_and_is_repeated_nowhere"
+expect = "away: "
+
+[[canary]]
+name = "d3-a-text-for-this-machine-goes-by-a-proxy"
+gate = "D3"
+what = "a text for a service on this machine, and its key, go in clear to the proxy the environment names"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+    if at.is_this_machine() {
+        config = config.proxy(None);
+'''
+new = '''
+    if at.is_this_machine() && s.name.is_empty() {
+        config = config.proxy(None);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "what_is_asked_on_this_machine_goes_by_no_proxy"
+fn = "what_is_asked_on_this_machine_goes_by_no_proxy"
+expect = "a text for this machine goes by a proxy"
+
+[[canary]]
+name = "d3-a-key-given-for-its-file-is-repeated"
+gate = "D3"
+what = "a credential written where the name of its file belongs stands in the refusal, and so in a log"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+                        "ca" => format!("`{k}={path}`: {e}"),
+'''
+new = '''
+                        "ca" | "bearer" => format!("`{k}={path}`: {e}"),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "embed::tests::a_key_given_for_its_file_is_not_repeated"
+expect = "a key given for its file stood in the refusal"
+
+[[canary]]
+name = "d3-an-answer-of-no-number-is-given-a-text"
+gate = "D3"
+what = "answers numbered by something else than whole numbers are taken in the order they came, and a text is given the vector of another"
+file = "crates/engram-server/src/embed_answer.rs"
+old = '''
+    fn visit_unit<E: Error>(self) -> Result<Option<u64>, E> {
+'''
+new = '''
+    fn visit_f64<E: Error>(self, _: f64) -> Result<Option<u64>, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<Option<u64>, E> {
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_embedded_database_asks_an_external_embedding_service"
+fn = "what_a_service_gets_wrong_fails_the_statement_by_name_and_is_repeated_nowhere"
+expect = "it fails"
+
+[[canary]]
+name = "d3-what-an-embedding-service-said-is-logged"
+gate = "D3"
+what = "what a service answered to a request it failed, which may repeat the text it was sent, is written to the log"
+file = "crates/engram-server/src/embed_answer.rs"
+old = '''
+    match std::io::copy(&mut answer.take(MOST_OF_A_FAILURE + 1), &mut std::io::sink()) {
+'''
+new = '''
+    let mut said = Vec::new();
+    let read = std::io::copy(&mut answer.take(MOST_OF_A_FAILURE + 1), &mut said);
+    if !said.is_empty() {
+        return format!("{} byte(s) {}", said.len(), String::from_utf8_lossy(&said));
+    }
+    match read {
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_embedded_database_asks_an_external_embedding_service"
+fn = "what_a_service_gets_wrong_fails_the_statement_by_name_and_is_repeated_nowhere"
+expect = "was passed on"
+
+[[canary]]
+name = "d3-one-texts-vector-is-taken-for-anothers"
+gate = "D3"
+what = "a service that numbers its answers wrongly is believed, and a text is given the vector of another"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+if rows.iter().enumerate().any(|(i, r)| r.0 != i) {'''
+new = '''
+if rows.iter().enumerate().any(|(i, r)| r.0 != i && rows.is_empty()) {'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_embedded_database_asks_an_external_embedding_service"
+fn = "what_a_service_gets_wrong_fails_the_statement_by_name_and_is_repeated_nowhere"
+expect = "it fails"
+
+[[canary]]
+name = "d3-a-trial-that-decides-nothing-closes-the-circuit"
+gate = "D3"
+what = "the one trial call of an open circuit is held back or refused, and no call is let through again"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+    pub fn undecided(&mut self) {
+        self.trial = false;
+'''
+new = '''
+    pub fn undecided(&mut self) {
+        self.trial &= self.open_until.is_some();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "embed::tests::a_trial_that_decides_nothing_leaves_the_next_call_to_be_one"
+expect = "a trial that decided nothing closed the circuit to every later call"
+
+[[canary]]
+name = "d3-a-key-handed-over-is-in-a-debug"
+gate = "D3"
+what = "a credential a program hands over stands in the Debug of what holds it"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+        f.write_str(match self.0 {
+            Handed::Bearer(_) => "ProviderKey::bearer(..)",
+'''
+new = '''
+        f.write_str(match self.0 {
+            Handed::Bearer(ref key) => key.as_str(),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "embed::tests::a_key_handed_over_is_in_no_debug_and_no_refusal"
+expect = "a key reached a Debug"
+
+[[canary]]
+name = "d3-lost-calls-hold-what-they-like"
+gate = "D3"
+what = "calls no statement waits for any more hold memory that is on no meter, without a bound"
+file = "crates/engram-server/src/own_embedder.rs"
+old = '''
+            if state.lost_bytes >= MOST_LOST_BYTES {
+'''
+new = '''
+            if state.lost_bytes >= MOST_LOST_BYTES << 8 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "own_embedder::tests::past_so_many_bytes_of_lost_calls_a_function_is_not_called"
+expect = "a call past what lost ones may hold"
+
+[[canary]]
+name = "d3-a-statement-run-again-sends-its-text-again"
+gate = "D3"
+what = "a statement that lost a race and is run again asks an embedding service again for what it was answered"
+file = "crates/engram-graph/src/embed_answers.rs"
+old = '''
+        if AGAIN.with(Cell::get) {
+            if let Some(answers) = ANSWERS.with(|a| a.borrow().clone()) {
+                answers.run_ends();
+'''
+new = '''
+        if AGAIN.with(Cell::get) && RUNS.with(Cell::get) > 0 {
+            if let Some(answers) = ANSWERS.with(|a| a.borrow().clone()) {
+                answers.run_ends();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_statement_asks_for_one_texts_vector_once_however_often_it_runs"
+fn = "a_statement_run_again_is_answered_what_it_was_and_the_next_asks_again"
+expect = "a run again was answered another vector"
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_embedded_database_asks_an_external_embedding_service"
+fn = "a_statement_that_lost_a_race_sends_its_text_once"
+expect = "a statement run again sent its text again"
+
+[[canary]]
+name = "d3-what-a-statement-was-answered-outlives-it"
+gate = "D3"
+what = "what an embedding service answered one statement is answered to the next, another session's perhaps"
+file = "crates/engram-graph/src/embed_answers.rs"
+old = '''
+        AGAIN.with(|a| a.set(false));
+        drop(ANSWERS.with(|a| a.borrow_mut().take()));
+'''
+new = '''
+        AGAIN.with(|a| a.set(false));
+        drop(ANSWERS.with(|a| a.borrow().clone()));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_statement_asks_for_one_texts_vector_once_however_often_it_runs"
+fn = "a_statement_run_again_is_answered_what_it_was_and_the_next_asks_again"
+expect = "what one statement was answered outlived it"
+
+[[canary]]
+name = "d3-the-vector-of-an-encrypted-text-is-a-plain-value"
+gate = "D3"
+what = "the vector ai.text.embed makes of an encrypted property is taken for a value of its own, and may be stored in the clear and searched by"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                    _ => Flow { kind: Holds::Unknown, ..Flow::of_parts(&flows) },
+'''
+new = '''
+                    "ai.text.embed" => Flow::of(Holds::Value),
+                    _ => Flow { kind: Holds::Unknown, ..Flow::of_parts(&flows) },
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_vector_of_an_encrypted_text_is_held_to_what_the_text_is"
+fn = "the_vector_of_an_encrypted_text_goes_nowhere_the_text_may_not"
+expect = "stored where the text may not be"
+
+[[canary]]
+name = "d3-what-embedbatch-yields-of-an-encrypted-text-is-plain"
+gate = "D3"
+what = "what ai.text.embedBatch yields for an encrypted property is taken for values of their own, and may be stored in the clear and searched by"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                    let mut handed = Flow { kind: Holds::Unknown, ..Flow::of_parts(&flows) };
+'''
+new = '''
+                    let kept = if name.as_str() == "ai.text.embedbatch" { &[][..] } else { &flows[..] };
+                    let mut handed = Flow { kind: Holds::Unknown, ..Flow::of_parts(kept) };
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_vector_of_an_encrypted_text_is_held_to_what_the_text_is"
+fn = "the_vector_of_an_encrypted_text_goes_nowhere_the_text_may_not"
+expect = "stored where the text may not be"

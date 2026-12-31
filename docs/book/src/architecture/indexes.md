@@ -9,7 +9,7 @@ explains one. [Schema, indexes and constraints](../using/schema.md) shows the st
 | Index | Answers | Declared with | Kept across a restart |
 |---|---|---|---|
 | [Range](./indexes-range.md) | `=`, `IN`, `<`, `>`, `STARTS WITH`, ordering | `CREATE INDEX` on one property | yes, in paged mode |
-| [Composite](./indexes-range.md#composite-indexes) | `=` on several string properties at once | `CREATE INDEX` on two or more | no, joined again from the range indexes |
+| [Composite](./indexes-range.md#composite-indexes) | `=` on its first two properties or more, and the first page of an `ORDER BY` | `CREATE INDEX` on two or more | no, joined again from the range indexes |
 | [Vector](./indexes-vector.md) | nearest neighbours of an embedding | `CREATE VECTOR INDEX` | yes, in paged mode |
 | [Full-text](./indexes-text.md#full-text-indexes) | words, ranked by relevance | `CREATE FULLTEXT INDEX` | no |
 | [Trigram](./indexes-text.md#trigram-indexes) | `CONTAINS`, `ENDS WITH`, `=~` | `CREATE TRIGRAM INDEX` | no |
@@ -103,15 +103,13 @@ nobody opens.
 
 ## What does not exist
 
-- **No composite index over two labels**, and none over values that are not strings. A node with another type
-  in one of the properties is left out of the composite.
+- **No composite index over two labels.**
 - **No partial index**, that is, an index over only the rows that match a condition. A vector index's
   [filter properties](./indexes-vector.md#filtered-search) limit a search and not what the index holds.
 - **Hints do not force a plan.** A hint is checked and never changes the plan. A hint that names an index the
   graph does not have is refused.
 - **No build when an index is created.** `CREATE INDEX` does not wait for one.
-- **No choice of full-text analyzer**, and no setting for BM25's parameters.
-- **No full-text index over relationships.** Vector indexes over relationships do exist.
+- **No setting for BM25's parameters**, and no analyzers for languages other than English.
 
 See [Roadmap](../roadmap.md).
 

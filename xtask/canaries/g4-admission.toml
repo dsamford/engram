@@ -58,10 +58,11 @@ new = '''
             Some(tenants) => (share_of(self.on_duty(), tenants), false),
 '''
 
-# Phase (i): realm 2's statement waits past the test's patience for a
-# worker, not the phase's words, which its p99 bound shares.
+# Phase (i): realm 2's statement, the first it asks or the one after it, waits
+# past the test's patience for a worker, not the phase's words, which its p99
+# bound shares.
 [[canary.must_fail]]
 package = "engram-server"
 test = "no_tenant_can_stall_or_lock_out_another"
 fn = "no_tenant_can_stall_or_lock_out_another_while_realms_outnumber_the_workers"
-expect = "realm 2's RETURN 1: no answer within 10s — its worker is held"
+expect = "no answer within 10s — its worker is held"

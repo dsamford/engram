@@ -76,11 +76,14 @@
 //! A session, a result, a reader, a writer and an options object are one
 //! conversation each. Any thread may use one, but one call at a time: a
 //! second call that arrives while the first is running is refused at once
-//! with `ENGRAM_ERR_BUSY`. It never waits, and it never races.
+//! with `ENGRAM_ERR_BUSY`. It never waits, and it never races. One call is
+//! made for just that moment: `engram_session_stop`.
 //!
 //! Statements run on the database's own threads, each with a stack of its
-//! own. Your thread only carries the bytes in and out, so the library needs
-//! no particular stack size from it.
+//! own. Yours carries the bytes in and out, and what it makes of them on the
+//! way takes stack: give a thread that calls the library at least 512 KiB.
+//! What takes the most is a parameter nested as deep as one may be, 62 lists
+//! or maps in one another; a deeper one is refused.
 //!
 //! # Text and bytes
 //!
@@ -280,7 +283,7 @@ mod exports_write;
 #[cfg(test)]
 mod a_panic_inside_a_call_returns_a_code_and_breaks_only_its_object;
 
-pub use callback::EngramLogCallback;
+pub use callback::{EngramEmbedCallback, EngramLogCallback};
 pub use exports_database::*;
 pub use exports_errors::*;
 pub use exports_graph::*;

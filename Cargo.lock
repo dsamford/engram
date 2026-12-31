@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "engram"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "engram-audit",
  "engram-authz",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "engram-audit"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "engram-crypto",
  "engram-key",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "engram-authz"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "argon2",
  "engram-crypto",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "engram-bao"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "engram-crypto",
@@ -570,13 +570,14 @@ dependencies = [
 
 [[package]]
 name = "engram-bench"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "engram",
  "engram-authz",
  "engram-bolt",
  "engram-crypto",
  "engram-cypher",
+ "engram-embed",
  "engram-graph",
  "engram-key",
  "engram-log",
@@ -590,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "engram-blob"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "blake3",
  "engram-crypto",
@@ -602,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "engram-bolt"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "blake3",
  "engram-audit",
@@ -620,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "engram-capi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arc-swap",
  "cc",
@@ -633,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "engram-crypto"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -648,20 +649,32 @@ dependencies = [
 
 [[package]]
 name = "engram-cypher"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "engram-observe",
  "engram-proc",
  "getrandom 0.2.17",
  "regex",
  "regex-syntax",
+ "ring",
  "tz-rs",
  "tzdb",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "engram-embed"
+version = "0.3.2"
+dependencies = [
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
 name = "engram-exec"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "engram-key",
  "engram-observe",
@@ -671,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "engram-graph"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -690,14 +703,14 @@ dependencies = [
 
 [[package]]
 name = "engram-key"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "engram-observe",
 ]
 
 [[package]]
 name = "engram-keystore"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "argon2",
  "blahaj",
@@ -714,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "engram-log"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "blake3",
  "engram-key",
@@ -723,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "engram-objstore"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "blake3",
  "engram-crypto",
@@ -734,11 +747,11 @@ dependencies = [
 
 [[package]]
 name = "engram-observe"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "engram-oidc"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "engram-authz",
@@ -759,11 +772,11 @@ dependencies = [
 
 [[package]]
 name = "engram-proc"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "engram-runtime"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "engram-observe",
  "tokio",
@@ -771,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "engram-server"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arc-swap",
  "arrow-array",
@@ -785,6 +798,7 @@ dependencies = [
  "engram-bolt",
  "engram-crypto",
  "engram-cypher",
+ "engram-embed",
  "engram-graph",
  "engram-key",
  "engram-keystore",
@@ -819,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "engram-sim"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "engram-audit",
  "engram-authz",
@@ -840,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "engram-store"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -855,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "engram-tck"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "engram-bolt",
  "engram-cypher",
@@ -866,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "engram-test-tls"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "engram-bolt",
  "rcgen",
@@ -1927,6 +1941,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tls_codec"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2050,6 +2070,15 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "untrusted"
@@ -2374,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "yasna"

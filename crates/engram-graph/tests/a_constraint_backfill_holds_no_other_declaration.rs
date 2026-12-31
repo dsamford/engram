@@ -57,5 +57,6 @@ fn a_declaration_on_the_graph_does_not_wait_for_a_constraints_backfill() {
     assert_eq!(got.1, Ok("DROP INDEX"), "a DROP INDEX waited for a constraint's backfill");
     // And the constraint was built, and holds.
     let dup = parse_any("CREATE (:Person {k: 7})").expect("parses");
-    assert!(run_stmt(&g, &dup, BTreeMap::new()).is_err(), "the constraint holds");
+    let refused = run_stmt(&g, &dup, BTreeMap::new()).expect_err("the constraint holds").to_string();
+    assert!(refused.contains("a value already exists"), "refused as something else than a duplicate: {refused}");
 }

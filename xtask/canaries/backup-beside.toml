@@ -1,0 +1,81 @@
+# A backup is taken beside its store and its log, and never into the directory of
+# either. Under a gate of ServerSeam's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-backup-beside-a-neighbour-is-taken-for-the-log"
+gate = "D3"
+what = "a store whose log lies beside its directory, in the folder that holds both, can't be backed up into that folder: every neighbour is taken for a part of the log"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    place.starts_with(&paged) || (place.starts_with(&log) && !paged.starts_with(&log))
+'''
+new = '''
+    place.starts_with(&paged) || (place.starts_with(&log) && !paged.as_os_str().is_empty())
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_is_taken_beside_its_store_and_never_into_it"
+fn = "store_log_and_backup_lie_side_by_side_in_one_folder"
+expect = "a backup beside its store is refused"
+
+[[canary]]
+name = "d3-backup-beside-one-in-the-logs-own-directory-is-taken"
+gate = "D3"
+what = "a backup is written into the directory the log has to itself"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    place.starts_with(&paged) || (place.starts_with(&log) && !paged.starts_with(&log))
+'''
+new = '''
+    place.starts_with(&paged) || (place.starts_with(&log) && paged.as_os_str().is_empty())
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_is_taken_beside_its_store_and_never_into_it"
+fn = "a_backup_inside_the_logs_own_directory_is_refused"
+expect = "log/backup: a backup was taken inside its own store or log"
+
+[[canary]]
+name = "d3-backup-beside-a-place-that-holds-the-store-is-only-called-full"
+gate = "D3"
+what = "a backup asked for over the folder that holds the store isn't told that the store is in it"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    if within(opts.paged_dir, dest) || within(wal_dir, dest) {
+'''
+new = '''
+    if (within(opts.paged_dir, dest) || within(wal_dir, dest)) && dest.as_os_str().is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_is_taken_beside_its_store_and_never_into_it"
+fn = "a_target_that_holds_the_store_or_its_log_is_refused"
+expect = "already holds a log; restore into an empty directory"
+
+[[canary]]
+name = "d3-backup-beside-a-way-back-out-of-nothing-is-taken-by-its-name"
+gate = "D3"
+what = "a backup named by a way through a directory that isn't there and back out is written into the store"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+            Component::ParentDir => {
+                at.pop();
+            }
+'''
+new = '''
+            Component::ParentDir if at.exists() => {
+                at.pop();
+            }
+            Component::ParentDir => at.push(part),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_is_taken_beside_its_store_and_never_into_it"
+fn = "a_backup_inside_the_stores_directory_is_refused"
+expect = "led into the store"

@@ -21,11 +21,15 @@
 //! eviction under the memory budget makes the next read an ERROR NAMING THE
 //! LEVER rather than an empty answer, because an empty answer would read as
 //! "the algorithm found nothing".
+//!
+//! A result its `mutate` asked to keep has a file too (`super::kept`): it may go
+//! from memory for want of room and is read again.
 
 use std::collections::BTreeMap;
 
 use engram_observe::counted;
 
+use super::kept::{KeptFiles, may_hold};
 use super::modes::{AlgoResult, ComputedFrom};
 
 /// How many bytes of cached results to keep.
@@ -38,6 +42,21 @@ pub struct Cached {
     pub result: std::sync::Arc<AlgoResult>,
     /// Its size, for the budget.
     pub bytes: usize,
+    /// When a statement last read it, as the memory reclaim reckons
+    /// (`crate::reclaim::stamped`).
+    hot: u64,
+}
+
+/// What is said of a result, whether it is in memory or in its file alone.
+#[derive(Debug)]
+pub(super) struct Known<'a> {
+    pub(super) algorithm: &'a str,
+    pub(super) as_of: u64,
+    pub(super) nodes: u64,
+    pub(super) bytes: u64,
+    pub(super) from: &'a ComputedFrom,
+    /// Whether it stays over a restart.
+    pub(super) kept: bool,
 }
 
 /// The cache: user-chosen key to result.
@@ -52,6 +71,8 @@ pub struct ResultCache {
     forgotten: BTreeMap<String, u64>,
     /// The same, when every result was ([`ResultCache::forget_all`]).
     forgotten_all: u64,
+    /// The results that have a file, by the same keys.
+    pub(super) files: KeptFiles,
 }
 
 impl ResultCache {
@@ -71,24 +92,21 @@ impl ResultCache {
         result: std::sync::Arc<AlgoResult>,
         budget: usize,
     ) -> Result<Vec<String>, String> {
+        ResultCache::takes(&result, budget)?;
         let bytes = result.bytes();
-        if bytes > budget {
-            return Err(format!(
-                "this result is {bytes} bytes, over the whole cache budget of {budget}. \
-                 Raise ENGRAM_ALGO_CACHE_BYTES, or use `stream` rather than `mutate`."
-            ));
-        }
         if let Some(old) = self.entries.remove(key) {
             self.bytes -= old.bytes;
         }
         let mut evicted = Vec::new();
-        // Evict in ascending vintage, then key — a deterministic order, so a
-        // trace of which keys went is reproducible.
+        // Evict what a file gives again before what would be lost, then in
+        // ascending vintage, then key — a deterministic order, so a trace of
+        // which keys went is reproducible. A result of an earlier run is the
+        // oldest there is: its `as_of` is the largest number, and one more is 0.
         while self.bytes + bytes > budget {
             let Some(victim) = self
                 .entries
                 .iter()
-                .min_by_key(|(k, c)| (c.result.as_of, (*k).clone()))
+                .min_by_key(|(k, c)| (!self.files.holds(k), c.result.as_of.wrapping_add(1), (*k).clone()))
                 .map(|(k, _)| k.clone())
             else {
                 break;
@@ -101,17 +119,66 @@ impl ResultCache {
         }
         self.bytes += bytes;
         self.entries
-            .insert(key.to_string(), Cached { result, bytes });
+            .insert(key.to_string(), Cached { result, bytes, hot: read_now(0) });
         counted!("algo.result published");
         Ok(evicted)
     }
 
-    /// The result under `key`.
-    #[must_use]
-    pub fn get(&self, key: &str) -> Option<std::sync::Arc<AlgoResult>> {
+    /// Refuse a `result` larger than the whole budget: asked before anything
+    /// goes for it.
+    pub(super) fn takes(result: &AlgoResult, budget: usize) -> Result<(), String> {
+        let bytes = result.bytes();
+        if bytes <= budget {
+            return Ok(());
+        }
+        Err(format!(
+            "this result is {bytes} bytes, over the whole cache budget of {budget}. \
+             Raise ENGRAM_ALGO_CACHE_BYTES, or use `stream` rather than `mutate`."
+        ))
+    }
+
+    /// Hold `result`, just read from its file, in memory again: only in room
+    /// that is free or that other results with a file give, so that a read
+    /// loses nobody a result.
+    pub(super) fn hold_again(&mut self, key: &str, result: &std::sync::Arc<AlgoResult>, budget: usize) {
+        let read_again: usize = self.entries.iter().filter(|(k, _)| self.files.holds(k)).map(|(_, c)| c.bytes).sum();
+        if self.bytes - read_again + result.bytes() > budget {
+            counted!("algo.kept result not held in memory: no room but what results without a file hold");
+            return;
+        }
+        let _ = self.publish(key, std::sync::Arc::clone(result), budget);
+    }
+
+    /// The result held in memory under `key`, for a statement that reads it.
+    pub(super) fn read(&mut self, key: &str) -> Option<std::sync::Arc<AlgoResult>> {
+        let c = self.entries.get_mut(key)?;
+        c.hot = read_now(c.hot);
+        Some(std::sync::Arc::clone(&c.result))
+    }
+
+    /// What the result under `key` was computed from, in memory or in its
+    /// file alone.
+    pub(super) fn source(&self, key: &str) -> Option<&ComputedFrom> {
+        match self.entries.get(key) {
+            Some(c) => Some(&c.result.computed_from),
+            None => self.files.get(key).map(|f| &f.header.from),
+        }
+    }
+
+    /// The results held in memory that a file gives again and nothing else
+    /// holds: each one's key, bytes, and when it was last read. What the
+    /// memory reclaim may take; a result without a file is not among them,
+    /// since it would be lost.
+    pub(crate) fn read_again(&self) -> impl Iterator<Item = (&String, u64, u64)> {
         self.entries
-            .get(key)
-            .map(|c| std::sync::Arc::clone(&c.result))
+            .iter()
+            .filter(|(k, c)| self.files.holds(k) && std::sync::Arc::strong_count(&c.result) == 1)
+            .map(|(k, c)| (k, c.bytes as u64, c.hot))
+    }
+
+    /// How many results are held in memory, and their bytes.
+    pub(crate) fn held(&self) -> (usize, usize) {
+        (self.entries.len(), self.bytes)
     }
 
     /// Remove `key`, reporting whether it was there.
@@ -139,10 +206,7 @@ impl ResultCache {
         let before = self.entries.len();
         let mut freed = 0;
         self.entries.retain(|_, c| {
-            let from = match &c.result.computed_from {
-                ComputedFrom::Properties(ps) => ps.iter().any(|p| p == name),
-                ComputedFrom::RowsReadingAllBut(unread) => !unread.contains(name),
-            };
+            let from = may_hold(&c.result.computed_from, name);
             if from {
                 freed += c.bytes;
             }
@@ -155,8 +219,9 @@ impl ResultCache {
     /// Remove every result: the graph's realm was shredded, and its
     /// plaintext must not stay in memory. `begun` as for
     /// [`ResultCache::drop_computed_from`]: a statement already running is
-    /// not published after it.
+    /// not published after it, and nothing is kept on disk again.
     pub fn forget_all(&mut self, begun: u64) {
+        self.files.close();
         self.entries.clear();
         self.bytes = 0;
         self.forgotten_all = begun;
@@ -183,8 +248,38 @@ impl ResultCache {
             }
     }
 
-    /// Every cached result, in key order.
-    pub fn list(&self) -> impl Iterator<Item = (&String, &Cached)> {
-        self.entries.iter()
+    /// Every result, in memory or in its file alone, in key order.
+    pub(super) fn known(&self) -> BTreeMap<&String, Known<'_>> {
+        let mut all: BTreeMap<&String, Known<'_>> = self
+            .files
+            .all()
+            .map(|(k, f)| {
+                let known = Known {
+                    algorithm: &f.header.algorithm,
+                    as_of: f.as_of,
+                    nodes: f.header.nodes,
+                    bytes: f.header.bytes(),
+                    from: &f.header.from,
+                    kept: true,
+                };
+                (k, known)
+            })
+            .collect();
+        for (k, c) in &self.entries {
+            all.entry(k).or_insert_with(|| Known {
+                algorithm: &c.result.algorithm,
+                as_of: c.result.as_of,
+                nodes: c.result.ids.len() as u64,
+                bytes: c.bytes as u64,
+                from: &c.result.computed_from,
+                kept: false,
+            });
+        }
+        all
     }
+}
+
+/// `old` as a read now leaves it: unchanged outside a statement.
+fn read_now(old: u64) -> u64 {
+    if crate::stmt_memory::in_statement() { crate::reclaim::stamped(old) } else { old }
 }

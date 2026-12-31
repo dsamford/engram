@@ -259,6 +259,7 @@ fn build(o: &Options, dead: u64, unmerged: usize, dir: &Path) -> Result<Built, S
     let t = Instant::now();
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    engram_graph::Graph::give_the_store_its_keys();
     let (store, cache) = Store::open_paged_dir(dir, o.cache_mb << 20).map_err(|e| format!("open paged: {e}"))?;
     let g = Arc::new(Graph::new(store.clone(), Realm(1), Namespace(1)));
     let s = g.follower_stream(ISSUER, SUBJECT, STREAM).map_err(graph_err("the stream"))?;

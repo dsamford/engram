@@ -465,7 +465,12 @@ fn every_algorithm_is_reachable_in_every_mode() {
         };
         // The path and cache procedures are not algorithm/mode pairs: they
         // have their own files, and `result.*` has no projection at all.
-        if rest.starts_with("result.") || rest.starts_with("kshortestpaths") {
+        if rest.starts_with("result.") || rest.starts_with("kshortestpaths") || rest.starts_with("astar") {
+            continue;
+        }
+        // It compares nodes by their properties and takes no relationship type:
+        // called in every mode in a file of its own.
+        if rest.starts_with("knn.") {
             continue;
         }
         let Some((alg, mode)) = rest.rsplit_once('.') else {
@@ -478,6 +483,8 @@ fn every_algorithm_is_reachable_in_every_mode() {
         // "reachable" would be the same defect one layer along.
         let extra = match mode {
             "mutate" => format!(", mutateKey: 'k_{alg}'"),
+            // Its answer is pairs, kept on relationships of a type it is given.
+            "write" if alg == "nodesimilarity" => ", writeRelationshipType: 'P', writeProperty: 'p'".to_string(),
             "write" => format!(", writeProperty: 'p_{alg}'"),
             _ => String::new(),
         };

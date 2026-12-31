@@ -99,11 +99,16 @@ const COUNT: &str = "MATCH (e:Ev) WHERE e.eventId STARTS WITH 'edgar-8k-' AND e.
 const COUNT_PARAM: &str =
     "MATCH (e:Ev) WHERE e.eventId STARTS WITH $pre AND e.sev >= 0.5 RETURN count(e) AS n";
 const PROJECT: &str = "MATCH (e:Ev) WHERE e.eventId STARTS WITH 'edgar-8k-00' RETURN e.eventId AS id ORDER BY id LIMIT 5";
+/// As [`PROJECT`], of the texts that come last in the index.
+const PROJECT_LAST: &str = "MATCH (e:Ev) WHERE e.eventId STARTS WITH 'other-0039' RETURN e.eventId AS id ORDER BY id LIMIT 5";
+const PAGE: &str = "interp.recogniser claimed: a page in its index's order";
+const PAGE_READ: &str = "interp.records read for a page in its index's order";
 
 #[test]
 fn a_declared_key_seeks_the_prefix_and_agrees() {
     let g = corpus(true, 4);
-    for src in [COUNT, COUNT_PARAM, PROJECT] {
+    g.set_index_order_page(false);
+    for src in [COUNT, COUNT_PARAM, PROJECT, PROJECT_LAST] {
         let (on, off) = both(&g, src);
         assert_eq!(on, off, "seek vs walk disagree on `{src}`");
         assert!(
@@ -111,6 +116,16 @@ fn a_declared_key_seeks_the_prefix_and_agrees() {
             "`{src}` must probe the declared prefix"
         );
         assert!(counter(&g, src, PROBES) > 0);
+    }
+    // A PAGE BY THE KEY ITSELF is read in the index's order, from where the prefix begins: the page's
+    // rows and nothing else. Without that road the prefix is probed, as above.
+    g.set_index_order_page(true);
+    for src in [PROJECT, PROJECT_LAST] {
+        assert_eq!((counter(&g, src, PAGE), counter(&g, src, PAGE_READ)), (1, 5), "a page of a prefix reads more than its rows: `{src}`");
+        let page = rows(&g, src);
+        g.set_index_order_page(false);
+        assert_eq!(page, both(&g, src).1, "page vs walk disagree on `{src}`");
+        g.set_index_order_page(true);
     }
     // Fixture sanity: i % 4 == 0, i % 7 != 0, day >= 20 → i % 28 >= 19.
     let expect = (0..4000i64)

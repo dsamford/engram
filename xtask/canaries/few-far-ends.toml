@@ -1,0 +1,92 @@
+# A hop to a few ends from a start its pattern leaves alone begins at the ends (interp/few_far_ends.rs).
+
+[[canary]]
+name = "d3-a-hop-to-a-few-ends-reads-every-relationship"
+gate = "D3"
+what = "a hop to ten nodes of a small label, its start left alone, reads every relationship of the graph to find the few that end there"
+file = "crates/engram-graph/src/interp/few_far_ends.rs"
+old = '''
+    if !matches!(seed_plan, Seed::Rels | Seed::AnyLabel(_)) {
+'''
+new = '''
+    if !matches!(seed_plan, Seed::AnyLabel(_)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_to_a_few_ends_begins_at_them"
+fn = "a_few_ends_relationships_are_read_and_no_others"
+expect = "every relationship of the graph was read for a few ends"
+
+[[canary]]
+name = "d3-the-few-ends-relationships-come-in-their-own-order"
+gate = "D3"
+what = "the relationships of a hop's few far ends are handed on an end at a time, so that a page without an order of its own shows other rows than the walk's"
+file = "crates/engram-graph/src/interp/few_far_ends.rs"
+old = '''
+        found.sort_unstable_by_key(|f| f.rel);
+'''
+new = '''
+        found.sort_unstable_by_key(|f| (f.dst, f.rel));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_to_a_few_ends_begins_at_them"
+fn = "the_rows_and_their_order_are_the_walks"
+expect = "other rows, or in another order, than the walk's"
+
+[[canary]]
+name = "d3-a-relationship-between-two-of-the-few-is-met-twice"
+gate = "D3"
+what = "in a hop without a direction a relationship between two of its few far ends is met at both, and its rows are given twice"
+file = "crates/engram-graph/src/interp/few_far_ends.rs"
+old = '''
+    found.dedup_by_key(|f| f.rel);
+'''
+new = '''
+    found.dedup_by(|_, _| false);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_to_a_few_ends_begins_at_them"
+fn = "the_rows_and_their_order_are_the_walks"
+expect = "other rows, or in another order, than the walk's"
+
+[[canary]]
+name = "d3-ends-with-many-relationships-are-few"
+gate = "D3"
+what = "one node most of the graph's relationships lead to is a few ends, and each of them is read by its key and its records where the walk reads them in one pass"
+file = "crates/engram-graph/src/interp/few_far_ends.rs"
+old = '''
+                    is_past = true;
+                    return false;
+'''
+new = '''
+                    is_past = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_to_a_few_ends_begins_at_them"
+fn = "what_is_not_a_few_is_walked_as_ever"
+expect = "begun at ends that are not a few"
+
+[[canary]]
+name = "d3-the-key-of-the-far-end-is-not-asked"
+gate = "D3"
+what = "a hop to the one node a key in the WHERE names, among a few of its label, reads the relationships of the others too, and gives up over one that has many"
+file = "crates/engram-graph/src/interp/few_far_ends.rs"
+old = '''
+        if asked.iter().all(is_one) {
+'''
+new = '''
+        if asked.iter().all(is_one) || !asked.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_to_a_few_ends_begins_at_them"
+fn = "a_key_in_the_where_names_the_end"
+expect = "the end's key was not asked"

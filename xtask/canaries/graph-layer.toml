@@ -102,11 +102,11 @@ gate = "D3"
 what = "a call to a procedure the catalogue does not hold answers no rows instead of refusing by name, so a driver cannot tell an unsupported procedure from an empty answer"
 file = "crates/engram-graph/src/interp.rs"
 old = '''
-        return Err(RunError::Unsupported(format!("procedure `{name}`")));
+        return Err(RunError::NoProcedure(format!("procedure `{name}`{instead}")));
     };
 '''
 new = '''
-        let _ = (&rows, name);
+        let _ = (&rows, name, instead);
         return Ok(Vec::new());
     };
 '''
@@ -179,7 +179,9 @@ old = '''
 '''
 new = '''
                 let post = self.decode_props(columns::Row::node(id), &rec, &[P_LABELS])?;
-                let _ = &labels;
+                if id == u64::MAX {
+                    self.enforce_constraints_naming(id, &labels, &post, key)?;
+                }
                 // Enforcement placed the post-tuple's marker; drop the
 '''
 

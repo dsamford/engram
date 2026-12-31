@@ -30,7 +30,8 @@ these.
 **The scoring is fixed when the index is created** and stored with its definition. Two servers with different
 flags, or a rolling upgrade, therefore never rank one index in two ways. An index whose definition names no
 scoring uses plain term frequency. One that names a scoring this build does not know is skipped.
-`SHOW INDEXES` says `FULLTEXT` for both, so it does not show which one an index uses.
+`SHOW INDEXES` says `FULLTEXT` for both. Which one an index uses is `engram.scoring` under `options.indexConfig`,
+`BM25` or `TF`.
 
 | Flag | Effect |
 |---|---|
@@ -75,13 +76,14 @@ large but must never be too small.
 How it differs from the other indexes:
 
 - **One label and one property.** Nodes only.
+- **A search text given as a parameter** does not use it.
 - **One value that is not a string turns the index off.** The set of candidates would lack that row, so the
   engine scans instead.
 - **At most 16 are held** (`TRIGRAM_CACHE_MAX`), because each is much larger than a range index over the same
   property.
 - **Queries fold it.** Past 4,096 overlay entries the next query that finds it behind rebuilds the base. One
   changed value adds an entry for each of its pieces, so that can come after a few dozen writes.
-- A change in the label's members causes a rebuild. A change in a value does not.
+- A change in the label's members causes a rebuild, and so does every new node of the label. A change in a value does not.
 
 When it cannot help, the query scans the label. `--no-trigram-indexes` makes it always scan, for comparison.
 [Trigram index](../reference/trigram-index.md) has the thresholds, and every case in which it declines.

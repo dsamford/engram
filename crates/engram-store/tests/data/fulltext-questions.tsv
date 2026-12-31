@@ -1,0 +1,350 @@
+# A question, a tab, and what it asks of the fields title and body: worked out from the grammar of Lucene's classic parser, in the notation Lucene prints a query in.
+# <TAB> in a question is a tab. REFUSED: it is not in the language, or a regular expression. NOTHING: it asks for nothing.
+rust	title:rust body:rust
+rust lang	(title:rust body:rust) (title:lang body:lang)
+rust AND lang	+(title:rust body:rust) +(title:lang body:lang)
+rust OR lang	(title:rust body:rust) (title:lang body:lang)
+a b AND c	(title:a body:a) +(title:b body:b) +(title:c body:c)
+a AND b c	+(title:a body:a) +(title:b body:b) (title:c body:c)
+a OR b AND c	(title:a body:a) +(title:b body:b) +(title:c body:c)
+a AND b OR c	+(title:a body:a) +(title:b body:b) (title:c body:c)
+a AND b AND c	+(title:a body:a) +(title:b body:b) +(title:c body:c)
+a OR b OR c	(title:a body:a) (title:b body:b) (title:c body:c)
+a && b	+(title:a body:a) +(title:b body:b)
+a || b	(title:a body:a) (title:b body:b)
+a&&b	(title:a body:a) (title:b body:b)
+a||b	(title:a body:a) (title:b body:b)
+a & b	(title:a body:a) (title:b body:b)
+a 	title:a body:a
+ b	title:b body:b
+&& a	REFUSED
+NOT a	-(title:a body:a)
+a NOT b	(title:a body:a) -(title:b body:b)
+a AND NOT b	+(title:a body:a) -(title:b body:b)
+a OR NOT b	(title:a body:a) -(title:b body:b)
+NOT a AND b	-(title:a body:a) +(title:b body:b)
+NOT a NOT b	-(title:a body:a) -(title:b body:b)
+!a	-(title:a body:a)
+a !b	(title:a body:a) -(title:b body:b)
+! a	(title:a body:a)
+a AND !b	+(title:a body:a) -(title:b body:b)
+a && !b	+(title:a body:a) -(title:b body:b)
+NOT NOT a	REFUSED
+!!a	REFUSED
+NOT	REFUSED
+AND	REFUSED
+OR	REFUSED
+a AND	REFUSED
+a OR	REFUSED
+AND a	REFUSED
+OR a	REFUSED
+a AND AND b	REFUSED
+a OR OR b	REFUSED
+a AND OR b	REFUSED
++a	+(title:a body:a)
+-a	-(title:a body:a)
++a b	+(title:a body:a) (title:b body:b)
+a +b	(title:a body:a) +(title:b body:b)
++a +b	+(title:a body:a) +(title:b body:b)
++a -b	+(title:a body:a) -(title:b body:b)
+a -b	(title:a body:a) -(title:b body:b)
+- a	(title:a body:a)
+a - b	(title:a body:a) (title:b body:b)
++ a	(title:a body:a)
+a + b	(title:a body:a) (title:b body:b)
++-a	REFUSED
+-+a	REFUSED
+a-b	(title:a body:a) (title:b body:b)
+a+b	(title:a body:a) (title:b body:b)
+a -	REFUSED
+a +	REFUSED
+a -b AND c	(title:a body:a) -(title:b body:b) +(title:c body:c)
+a AND -b	+(title:a body:a) -(title:b body:b)
+a AND +b	+(title:a body:a) +(title:b body:b)
+a OR +b	(title:a body:a) +(title:b body:b)
+a OR -b	(title:a body:a) -(title:b body:b)
++a OR b	+(title:a body:a) (title:b body:b)
+-a AND b	-(title:a body:a) +(title:b body:b)
+-a OR b	-(title:a body:a) (title:b body:b)
+semi-final	(title:semi body:semi) (title:final body:final)
+c++	title:c body:c
+c++ rust	(title:c body:c) (title:rust body:rust)
+c#	title:c body:c
+(a)	title:a body:a
+(a b)	(title:a body:a) (title:b body:b)
+(a b) c	((title:a body:a) (title:b body:b)) (title:c body:c)
+a (b c)	(title:a body:a) ((title:b body:b) (title:c body:c))
+(a AND b) OR c	(+(title:a body:a) +(title:b body:b)) (title:c body:c)
+(a OR b) AND c	+((title:a body:a) (title:b body:b)) +(title:c body:c)
++(a b) c	+((title:a body:a) (title:b body:b)) (title:c body:c)
+-(a b) c	-((title:a body:a) (title:b body:b)) (title:c body:c)
+a AND (b OR c)	+(title:a body:a) +((title:b body:b) (title:c body:c))
+NOT (a b)	-((title:a body:a) (title:b body:b))
+a NOT (b AND c)	(title:a body:a) -(+(title:b body:b) +(title:c body:c))
+((a))	title:a body:a
+((a b) c)	((title:a body:a) (title:b body:b)) (title:c body:c)
+()	REFUSED
+( )	REFUSED
+(a	REFUSED
+a)	REFUSED
+(a b	REFUSED
+a b)	REFUSED
+)(	REFUSED
+(a)(b)	(title:a body:a) (title:b body:b)
+(a)b	(title:a body:a) (title:b body:b)
+a(b)	(title:a body:a) (title:b body:b)
+(-a) b	(-(title:a body:a)) (title:b body:b)
+(-a)	-(title:a body:a)
+(NOT a) OR b	(-(title:a body:a)) (title:b body:b)
+title:a	title:a
+title:a b	title:a (title:b body:b)
+title:(a b)	title:a title:b
+title:(a AND b)	+title:a +title:b
+title:a AND body:b	+title:a +body:b
+title: a	title:a
+title : a	title:a
+title:	REFUSED
+:a	REFUSED
+title:a:b	REFUSED
+title:-a	REFUSED
+title:- a	(title:a body:a)
+-title:a	-title:a
++title:a b	+title:a (title:b body:b)
+title:(a body:b)	title:a body:b
+title:(body:(a) b)	body:a title:b
+other:a	other:a
+TITLE:a	TITLE:a
+title:"a b"	title:"a b"
+ti\:tle:a	ti:tle:a
+title:(a)^2	(title:a)^2.0
+*:a	*:a
+*:*	*:*
+*:* a	*:* (title:a body:a)
+*:* -a	*:* -(title:a body:a)
+a *:*	(title:a body:a) *:*
+*:(*)	*:*
+\*:*	*:*
+title:*	title:*
+title:AND	REFUSED
+AND:a	REFUSED
+not:a	not:a
+a^2	(title:a body:a)^2.0
+a^2.5	(title:a body:a)^2.5
+a^0	(title:a body:a)^0.0
+a^2 b	(title:a body:a)^2.0 (title:b body:b)
+a b^2	(title:a body:a) (title:b body:b)^2.0
+a^ 2	REFUSED
+a ^2	(title:a body:a)^2.0
+a^	REFUSED
+a^x	REFUSED
+a^-1	REFUSED
+a^.5	REFUSED
+a^2.	(title:a body:a)^2.0
+a^2x	(title:a body:a)^2.0 (title:x body:x)
+a^2^3	REFUSED
+(a b)^2	((title:a body:a) (title:b body:b))^2.0
+(a^2)^3	((title:a body:a)^2.0)^3.0
+(a b)^2 c	((title:a body:a) (title:b body:b))^2.0 (title:c body:c)
++a^2 b	+(title:a body:a)^2.0 (title:b body:b)
+a^2 AND b^3	+(title:a body:a)^2.0 +(title:b body:b)^3.0
+"a b"^2	(title:"a b" body:"a b")^2.0
+title:a^2	(title:a)^2.0
+^2	REFUSED
+$^2	NOTHING
+(a)^2	(title:a body:a)^2.0
+(a AND b)^0.5	(+(title:a body:a) +(title:b body:b))^0.5
+"a b"	title:"a b" body:"a b"
+"a"	title:a body:a
+"a b" c	(title:"a b" body:"a b") (title:c body:c)
+"a b" AND c	+(title:"a b" body:"a b") +(title:c body:c)
++"a b" -"c d"	+(title:"a b" body:"a b") -(title:"c d" body:"c d")
+""	NOTHING
+" "	NOTHING
+"$"	NOTHING
+"a	REFUSED
+a"	REFUSED
+"a \" b"	title:"a b" body:"a b"
+"a b"~3	title:"a b"~3 body:"a b"~3
+"a b"~	title:"a b" body:"a b"
+"a b"~3^2	(title:"a b"~3 body:"a b"~3)^2.0
+"a b"^2~3	(title:"a b"~3 body:"a b"~3)^2.0
+"a b"~0	title:"a b" body:"a b"
+"a b"~1.9	title:"a b"~1 body:"a b"~1
+"a b" ~3	title:"a b"~3 body:"a b"~3
+"a"~3	title:a body:a
+"a b"~-1	REFUSED
+"a b"~x	title:"a b" body:"a b"
+"AND"	title:and body:and
+"a AND b"	title:"a and b" body:"a and b"
+"a, b"	title:"a b" body:"a b"
+"a-b"	title:"a b" body:"a b"
+"(a) b"	title:"a b" body:"a b"
+a"b c"d	(title:a body:a) (title:"b c" body:"b c") (title:d body:d)
+"a b""c d"	(title:"a b" body:"a b") (title:"c d" body:"c d")
+lat*	title:lat* body:lat*
+lat* a	(title:lat* body:lat*) (title:a body:a)
+LAT*	title:lat* body:lat*
+lat**	title:lat** body:lat**
+la*t	title:la*t body:la*t
+l?te	title:l?te body:l?te
+*ate	title:*ate body:*ate
+?ate	title:?ate body:?ate
+*	title:* body:*
+?	title:? body:?
+**	title:** body:**
+*a*	title:*a* body:*a*
+title:lat*	title:lat*
+lat*^2	(title:lat* body:lat*)^2.0
+lat*~	title:lat* body:lat*
+lat*~2	title:lat* body:lat*
++lat* -l?te	+(title:lat* body:lat*) -(title:l?te body:l?te)
+lat\*	title:lat body:lat
+l\*t*	title:l*t* body:l*t*
+lat* AND a	+(title:lat* body:lat*) +(title:a body:a)
+semi-f*	title:semi-f* body:semi-f*
+(lat* a) AND b	+((title:lat* body:lat*) (title:a body:a)) +(title:b body:b)
+L?TE	title:l?te body:l?te
+l\?t?	title:l\?t? body:l\?t?
+\L?te	title:\L?te body:\L?te
+a* b*	(title:a* body:a*) (title:b* body:b*)
+late~	title:late~2 body:late~2
+late~1	title:late~1 body:late~1
+late~2	title:late~2 body:late~2
+late~3	title:late~2 body:late~2
+late~0	title:late~0 body:late~0
+late~0.5	title:late~2 body:late~2
+late~0.8	title:late~0 body:late~0
+late~1.5	REFUSED
+late~-1	REFUSED
+late~x	title:late~2 body:late~2
+late ~1	title:late~1 body:late~1
+late~1^2	(title:late~1 body:late~1)^2.0
+late^2~1	(title:late~1 body:late~1)^2.0
+LATE~1	title:late~1 body:late~1
+~	REFUSED
+~1	REFUSED
+a~0.5	title:a~0 body:a~0
+title:late~1	title:late~1
+late~ AND a	+(title:late~2 body:late~2) +(title:a body:a)
+[a TO b]	title:[a TO b] body:[a TO b]
+{a TO b}	title:{a TO b} body:{a TO b}
+[a TO b}	title:[a TO b} body:[a TO b}
+{a TO b]	title:{a TO b] body:{a TO b]
+[* TO b]	title:[* TO b] body:[* TO b]
+[a TO *]	title:[a TO *] body:[a TO *]
+[* TO *]	title:[* TO *] body:[* TO *]
+["a b" TO c]	title:[a b TO c] body:[a b TO c]
+[a TO "b c"]	title:[a TO b c] body:[a TO b c]
+["*" TO b]	title:[* TO b] body:[* TO b]
+title:[a TO b]	title:[a TO b]
+[a TO b]^2	(title:[a TO b] body:[a TO b])^2.0
+[a b]	REFUSED
+[a TO]	REFUSED
+[TO TO TO]	title:[to TO to] body:[to TO to]
+[a TO b	REFUSED
+a TO b	(title:a body:a) (title:to body:to) (title:b body:b)
+[A TO B]	title:[a TO b] body:[a TO b]
+[ a TO b ]	title:[a TO b] body:[a TO b]
+a [b TO c] d	(title:a body:a) (title:[b TO c] body:[b TO c]) (title:d body:d)
+]	REFUSED
+}	REFUSED
+a]	REFUSED
++[a TO b] c	+(title:[a TO b] body:[a TO b]) (title:c body:c)
+[a to b]	REFUSED
+a\:b	(title:a body:a) (title:b body:b)
+a\-b	(title:a body:a) (title:b body:b)
+\+a	title:a body:a
+\-a	title:a body:a
+\(a\)	title:a body:a
+\"a b\"	(title:a body:a) (title:b body:b)
+a\ b	(title:a body:a) (title:b body:b)
+\AND	title:and body:and
+a \AND b	(title:a body:a) (title:and body:and) (title:b body:b)
+\NOT a	(title:not body:not) (title:a body:a)
+a\\b	(title:a body:a) (title:b body:b)
+a\|\\|\|	title:a body:a
+\u0061	title:a body:a
+\u00e9t\u00e9	title:été body:été
+\u006	REFUSED
+\u00zz	REFUSED
+\ud83d\ude00 a	(title:a body:a)
+a\/b	(title:a body:a) (title:b body:b)
+\/a\/	title:a body:a
+a\&\&b	(title:a body:a) (title:b body:b)
+a \&& b	(title:a body:a) (title:b body:b)
+\!a	title:a body:a
+a\^2	(title:a body:a) (title:2 body:2)
+a\~	title:a body:a
+\{a\}	title:a body:a
+\[a\]	title:a body:a
+\*	NOTHING
+\?	NOTHING
+a\u0020b	(title:a body:a) (title:b body:b)
+/a/	REFUSED
+/a.*b/	REFUSED
+a/b	REFUSED
+a / b	REFUSED
+/	REFUSED
+and/or	REFUSED
+title:/a/	REFUSED
+http://example.org	REFUSED
+http\:\/\/example.org	(title:http body:http) (title:example body:example) (title:org body:org)
+10:30	10:30
+file.txt	(title:file body:file) (title:txt body:txt)
+3.14	(title:3 body:3) (title:14 body:14)
+user@example.org	(title:user body:user) (title:example body:example) (title:org body:org)
+who wrote it?	(title:who body:who) (title:wrote body:wrote) (title:it? body:it?)
+what is this?	(title:what body:what) (title:is body:is) (title:this? body:this?)
+really!	REFUSED
+really! yes	(title:really body:really) (title:yes body:yes)
+50%	title:50 body:50
+a,b	(title:a body:a) (title:b body:b)
+a;b	(title:a body:a) (title:b body:b)
+a.b	(title:a body:a) (title:b body:b)
+a=b	(title:a body:a) (title:b body:b)
+a<b	(title:a body:a) (title:b body:b)
+don't	(title:don body:don) (title:t body:t)
+a_b	(title:a body:a) (title:b body:b)
+title:a_b	title:a title:b
+a_b AND c	+((title:a body:a) (title:b body:b)) +(title:c body:c)
+-a_b c	-((title:a body:a) (title:b body:b)) (title:c body:c)
+a_b^2	((title:a body:a) (title:b body:b))^2.0
+C:\temp	C:temp
+$	NOTHING
+$ a	(title:a body:a)
+a $	title:a body:a
+a $ AND b	+(title:a body:a) +(title:b body:b)
+a AND $	title:a body:a
+a AND $ AND b	+(title:a body:a) +(title:b body:b)
+$ AND a	+(title:a body:a)
++$ a	(title:a body:a)
+-$ a	(title:a body:a)
+a -$ AND b	+(title:a body:a) +(title:b body:b)
+$ $	NOTHING
+($)	NOTHING
+($) a	(title:a body:a)
+a OR $	title:a body:a
+a AND ($) b	+(title:a body:a) (title:b body:b)
+- AND a	+(title:a body:a)
+a AND - b	+(title:a body:a) (title:b body:b)
+été	title:été body:été
+ÉTÉ AND a	+(title:été body:été) +(title:a body:a)
+日本 語	(title:日本 body:日本) (title:語 body:語)
+日本* AND a	+(title:日本* body:日本*) +(title:a body:a)
+a　AND　b	+(title:a body:a) +(title:b body:b)
+a<TAB>AND<TAB>b	+(title:a body:a) +(title:b body:b)
+and a	(title:and body:and) (title:a body:a)
+a and b	(title:a body:a) (title:and body:and) (title:b body:b)
+or	title:or body:or
+not a	(title:not body:not) (title:a body:a)
+And a	(title:and body:and) (title:a body:a)
+android AND a	+(title:android body:android) +(title:a body:a)
+NOTa	title:nota body:nota
+ANDa b	(title:anda body:anda) (title:b body:b)
+a ANDb	(title:a body:a) (title:andb body:andb)
+1 AND 2	+(title:1 body:1) +(title:2 body:2)
+-1	-(title:1 body:1)
++1	+(title:1 body:1)
+1-2	(title:1 body:1) (title:2 body:2)
+2026-12-28	(title:2026 body:2026) (title:12 body:12) (title:28 body:28)
+a^2 (b OR c)^3 -d "e f"~2 title:g*	(title:a body:a)^2.0 ((title:b body:b) (title:c body:c))^3.0 -(title:d body:d) (title:"e f"~2 body:"e f"~2) title:g*

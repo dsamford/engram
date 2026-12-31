@@ -13,7 +13,7 @@ interface from [The C API](./c-api.md) first. The header, `engram.h`, has the fu
 
 ## Functions
 
-There are 113. To keep the tables readable:
+There are 124. To keep the tables readable:
 
 - `*` marks an argument the function writes to.
 - An input or output pointer stands for the pointer and its length. In C you pass both.
@@ -57,6 +57,8 @@ See [the option keys](#options).
 |---|---|---|
 | `engram_options_new` | `options_out*` | new options: in memory, no authentication, every setting at its default |
 | `engram_options_set` | `options, key, value` | sets one key. An unknown key or a bad value is refused here |
+| `engram_options_add_embed_provider` | `options, spec, key_kind, key` | names an [embedding service](./c-api.md#turn-text-into-vectors) whose key you hold in memory. `key_kind` is an `ENGRAM_EMBED_KEY_*` |
+| `engram_options_set_embedder` | `options, name, space, dimension, callback, user` | gives `ai.text.embed` a function of yours |
 | `engram_options_free` | `options` | frees them. Opening a database does not |
 
 ### Databases
@@ -67,6 +69,7 @@ See [the option keys](#options).
 | `engram_database_close` | `database, grace_ms` | closes it, waiting up to `grace_ms` for running statements |
 | `engram_database_health` | `database, health*` | `ENGRAM_HEALTH_*`. Never waits |
 | `engram_database_report` | `database, name, result_out*` | a [report](#reports), as a result |
+| `engram_database_backup` | `database, directory, result_out*` | [backs up](./rust-api.md#back-up-a-running-database) a paged database while it runs |
 | `engram_database_seal` | `database` | seals recent writes into a segment |
 | `engram_database_sync` | `database` | makes the log durable now |
 | `engram_database_compact` | `database` | merges segments. Refused with `ENGRAM_ERR_NOT_OFFERED` on a paged database |
@@ -82,6 +85,9 @@ See [the option keys](#options).
 | `engram_session_close` | `session` | closes it. An open transaction is rolled back |
 | `engram_session_run` | `session, statement, params, flags, result_out*` | runs one statement. `flags`: `ENGRAM_RUN_READ_ONLY`, or 0. In a transaction it must be 0 |
 | `engram_session_begin` | `session, flags, as_of_bookmark` | begins a transaction. `flags`: `ENGRAM_TX_READ_ONLY`. A bookmark opens a point-in-time one |
+| `engram_session_begin_after` | `session, flags, bookmarks` | begins a transaction that sees at least what `bookmarks`, an encoded list, name |
+| `engram_session_set_timeout` | `session, milliseconds` | the longest each later call may run. 0 takes it away |
+| `engram_session_stop` | `session, stopped*` | stops what the session runs. The one call that may be made while another runs on it |
 | `engram_session_commit` | `session, bookmark*` | publishes the transaction. The bookmark may be null if you do not need it |
 | `engram_session_rollback` | `session` | discards it, or ends one that a failed statement rolled back |
 | `engram_session_in_transaction` | `session, in_transaction*` | 1 while a commit or rollback is owed |
@@ -94,6 +100,7 @@ See [the option keys](#options).
 | `engram_result_column_count` | `result, count*` | how many columns |
 | `engram_result_column_name` | `result, index, name*` | one column's name, counting from 0 |
 | `engram_result_row_count` | `result, count*` | how many rows in all |
+| `engram_result_change` | `result, which, value*` | one `ENGRAM_CHANGE_*`: how many nodes, relationships, properties, labels, indexes or constraints the statement changed |
 | `engram_result_set_encoding` | `result, encoding` | `ENGRAM_ENC_FULL` or `ENGRAM_ENC_COMPAT`. Before the first row only |
 | `engram_result_next_row` | `result, has_row*` | moves to the next row, for `engram_read_*` |
 | `engram_result_fetch` | `result, max_rows, max_bytes, chunk*, rows*` | the next rows as one encoded chunk, up to `max_rows` and `max_bytes` (0: no limit) |
@@ -190,18 +197,28 @@ See [Serving an embedded database](./serving.md).
 
 ### Offline tools
 
-On a directory no database has open. See [the Rust tools](./rust-api.md#offline-tools) for the rules.
+The reports of these functions have columns that 0.3.1 had not: a backup and its check end with `sealed`, `authenticated` and
+`keys_unasked` (how many of its keys could not be had, so that what is under them was not checked), and a restore with the last
+two. Read columns by name.
+
+On a directory no database has open, except `engram_backup` and `engram_backup_with`. The `_with` forms take the keys from the
+`security` options. See [the Rust tools](./rust-api.md#offline-tools) for the rules.
 
 | function | arguments | what it does |
 |---|---|---|
 | `engram_backup` | `data_dir, out, result_out*` | backs up a durable database to a file |
 | `engram_verify_backup` | `backup, result_out*` | checks a backup |
 | `engram_restore` | `backup, data_dir, has_as_of, as_of, result_out*` | restores into an empty directory. With `has_as_of` 1, up to that commit timestamp |
+| `engram_restore_paged` | `options, backup, paged_dir, wal_dir, has_as_of, as_of, accept_unproved, result_out*` | restores a paged database's backup |
+| `engram_backup_with` | `options, data_dir, out, result_out*` | `engram_backup` for an encrypted database |
+| `engram_verify_backup_with` | `options, backup, result_out*` | `engram_verify_backup`, proving the backup with the keys |
+| `engram_restore_with` | `options, backup, data_dir, has_as_of, as_of, accept_unproved, result_out*` | `engram_restore` for an encrypted database. `accept_unproved` 1 takes an unencrypted backup |
 | `engram_export` | `data_dir, out, label, properties, has_as_of, as_of, format, result_out*` | writes a label's nodes to a file. `format` is an `ENGRAM_FORMAT_*`, and `properties` an encoded list or no bytes |
 | `engram_import` | `data_dir, input, label, plaintext, result_out*` | loads such a file as nodes |
 | `engram_export_with` | `options, data_dir, out, label, properties, has_as_of, as_of, format, result_out*` | `engram_export` for an encrypted directory. Reads only the `security` keys of `options` |
 | `engram_import_with` | `options, data_dir, input, label, plaintext, result_out*` | `engram_import` for an encrypted directory |
 | `engram_hash_password` | `password, verifier*, capacity, verifier_len*` | a local account's verifier, written into **your** buffer. If it is too small, `verifier_len` says how much is needed |
+
 ## Options
 
 Set these with `engram_options_set`. Keys and values are text.
@@ -215,6 +232,8 @@ Set these with `engram_options_set`. Keys and values are text.
 | `security.file` | the configuration file, for `security = file` | none |
 | `security.toml` | the configuration's text, for `security = toml` | none |
 | `default_graph.realm`, `default_graph.namespace` | the graph of a session that names none | `1`, `1` |
+| `embed_provider` | an [embedding service](../reference/cli.md#embedding-providers), as `--embed-provider` takes it | none |
+| `embed_builtin`, or `embed_builtin_own` with `embed_builtin_length` | a folder with a model for the [built-in embedder](../using/operations-built-in-embedder.md) | none |
 | `on_fatal` | `poison`, or `abort` to end the process when the disk fails | `poison` |
 | `handoff_spin` | how often a call looks for its reply before its thread sleeps | 4,000 |
 | any engine setting, such as `workers` or `row_budget` | its value | the engine's |
@@ -231,6 +250,7 @@ with `ENGRAM_ERR_BAD_OPTION_VALUE`, before anything is opened. A key set twice k
 |---|---|
 | `settings` | `name`, `value`, `asked`: every setting in force, and what you asked for, or null |
 | `counters` | `name`, `value`: counters without labels |
+| `metrics` | `text`: every counter as one Prometheus text |
 | `store` | `segments`, `tail_versions`, `durable_seq` |
 | `memory` | `adjacency_tables`, `adjacency_bytes`, `memberships`, `membership_bytes`, `range_indexes`, `range_index_bytes`, `prop_columns`, `prop_column_bytes`, `builds_in_flight`, `build_bytes_reserved` |
 | `threads` | `name` |
@@ -282,7 +302,7 @@ reaches it with `ENGRAM_ERR_NOT_SUPPORTED`, and the next call continues after it
 
 ## Stability
 
-The ABI has a version of its own, `ENGRAM_ABI_MAJOR.ENGRAM_ABI_MINOR`, now 0.1. Compare the major number of
+The ABI has a version of its own, `ENGRAM_ABI_MAJOR.ENGRAM_ABI_MINOR`, now 0.2. Compare the major number of
 `engram_abi_version()` with your header's before you call anything else, and check that the library's minor
 number is at least your header's.
 

@@ -55,7 +55,7 @@ fn a_drop_index_of_a_constraints_own_index_is_refused_as_belonging_to_it() {
     }
     assert_eq!(index_names(&g), vec![Value::Str("person_key".into())], "still listed");
     ok(&g, "CREATE (:Person {k: 1})");
-    assert!(run(&g, "CREATE (:Person {k: 1})").is_err(), "the constraint still holds");
+    assert!(refused(&g, "CREATE (:Person {k: 1})").contains("a value already exists"), "the constraint still holds");
     ok(&g, "DROP CONSTRAINT person_key");
     assert_eq!(index_names(&g), Vec::<Value>::new(), "gone with its constraint");
     // A name nothing holds is answered as before.
@@ -107,7 +107,7 @@ fn a_constraint_over_a_schema_another_index_covers_is_refused_as_neo4j_refuses_i
     ok(&g, "MATCH (b:Book {isbn: '1'}) WITH b SKIP 1 DELETE b");
     ok(&g, "DROP INDEX book_isbn_idx");
     ok(&g, "CREATE CONSTRAINT book_isbn FOR (b:Book) REQUIRE b.isbn IS UNIQUE");
-    assert!(run(&g, "CREATE (:Book {isbn: '2'})").is_err(), "the constraint holds");
+    assert!(refused(&g, "CREATE (:Book {isbn: '2'})").contains("a value already exists"), "the constraint holds");
 }
 
 /// The relationship form is refused alike, its schema written as Neo4j writes
@@ -119,4 +119,5 @@ fn a_relationship_constraint_over_an_indexed_schema_is_refused_alike() {
     let why = refused(&g, "CREATE CONSTRAINT knows_since_unique FOR ()-[r:KNOWS]-() REQUIRE r.since IS UNIQUE");
     assert!(why.contains("There already exists an index ()-[:KNOWS {since}]-()."), "{why}");
     assert!(ok(&g, "SHOW CONSTRAINTS").is_empty());
+    ok(&g, "CREATE CONSTRAINT knows_id_unique FOR ()-[r:KNOWS]-() REQUIRE r.id IS UNIQUE");
 }

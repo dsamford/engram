@@ -65,10 +65,16 @@ fn a_statement_with_an_interior_nul_runs_as_written() {
     assert_eq!(bytes, b"x\0y\0\0", "the text, and then its terminator");
     free_result(result);
 
-    // A column's name is text too.
-    let result = run(s, "RETURN 1 AS `a\0b`").expect("a result");
-    assert_eq!(columns(result), ["a\0b"]);
+    // A column's name is text too: one with no alias is named by its source, the
+    // quotes with it.
+    let result = run(s, "RETURN 'a\0b'").expect("a result");
+    assert_eq!(columns(result), ["'a\0b'"]);
     free_result(result);
+    // An alias may not hold one, and is refused for it and not cut at it: `a` alone
+    // would be an alias like any other.
+    let refused = run(s, "RETURN 1 AS `a\0b`").expect_err("an alias with a NUL in it");
+    assert_eq!(refused.neo4j, "Neo.ClientError.Statement.SyntaxError", "{}", refused.message);
+    assert!(refused.message.contains("without the characters U+0000 and U+0001"), "{}", refused.message);
 
     assert_eq!(close_session(s), 0);
     close(db).expect("the database closes");

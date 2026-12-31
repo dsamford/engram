@@ -289,6 +289,17 @@ fn a_value_computed_from_an_encrypted_column_is_not_written_into_a_plaintext_one
     let rows = wendy.run(q, ()).map_err(failed(q))?.into_result_set();
     assert_eq!(rows.get(0, 0).and_then(|v| v.as_int()), Some(110), "the key holder reads the salary written back");
     assert_eq!(rows.get(0, 1).and_then(|v| v.as_str()), Some("u1@example.com"), "and the email copied");
+    // THE CONTROL: the same writes, of what is computed from no encrypted property.
+    for q in [
+        "MATCH (p:P) SET p.copy = p.i",
+        "MATCH (p:P) SET p.copy = p.i * 2",
+        "MATCH (p:P) SET p += {domain: split('a@' + toString(p.i), '@')[1]}",
+        "MATCH (p:P) SET p.cost = p.i",
+        "MATCH (p:P) CREATE (:Plain {copy: p.i})",
+        "MATCH (p:P) MERGE (:Plain {copy: p.i})",
+    ] {
+        wendy.run(q, ()).map_err(failed(q))?;
+    }
     let mut sam = db.authenticate(who("sam", "paper clip"), Some((1, 1))).map_err(failed("sam's logon"))?;
     let e = sam.run("MATCH (q:Q) RETURN q.email", ()).expect_err("the copy is encrypted for a session without DECRYPT");
     assert_eq!(e.code(), ErrorCode::Forbidden, "{e}");

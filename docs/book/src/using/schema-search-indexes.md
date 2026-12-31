@@ -125,14 +125,56 @@ YIELD node, score
 RETURN node.title AS title, score
 ```
 
-It covers one or more labels, `FOR (n:Article|Doc)`, and one or more properties.
-It covers nodes only.
+It covers one or more labels, `FOR (n:Article|Doc)`, and one or more properties. What a query may say is under
+[Full-text queries](./cypher-support-search.md#full-text-queries).
 
-**Words.** Text is split at every character that is not a letter or a digit, and
-lowercased. There is no stemming, no stop-word list, no synonyms, and no phrase,
-fuzzy or proximity search. The analyzer cannot be changed.
+### Analyzers
 
-**Scores.** An index made today uses Okapi BM25 with Lucene's parameters,
+An analyzer takes a text apart into the words it is found by. Name one when you create the index:
+
+```cypher
+CREATE FULLTEXT INDEX pages FOR (n:Page) ON EACH [n.title, n.body]
+OPTIONS {indexConfig: {`fulltext.analyzer`: 'english'}}
+```
+
+A search for `running` then finds `run`, `runs` and `running`.
+
+| name | the words of `The dog's a_b 3.14 Route66` | stop words, such as `the` |
+|---|---|---|
+| `standard-no-stop-words`, the default | `the`, `dog`, `s`, `a`, `b`, `3`, `14`, `route66` | kept |
+| `standard` | `dog's`, `a_b`, `3.14`, `route66` | left out |
+| `english` | `dog`, `a_b`, `3.14`, `route66`, each cut to its stem | left out |
+| `simple` | `the`, `dog`, `s`, `a`, `b`, `route` | kept |
+| `stop` | `dog`, `s`, `b`, `route` | left out |
+| `whitespace` | `The`, `dog's`, `a_b`, `3.14`, `Route66` | kept |
+| `keyword` | the whole text as one word | kept |
+
+- `CALL db.index.fulltext.listAvailableAnalyzers()` lists them. `SHOW INDEXES` names the default `engram-alnum-lowercase`.
+- To change an index's analyzer, drop the index and create it again.
+- **One query can use another**: `{analyzer: 'english'}` in the options of a search procedure. The index's words stay as they
+  are, so name one that makes words the index can hold.
+- With `keyword`, ask for a text in quotes: `"Red Fox"`.
+- A stop word in a phrase stands for any one word: `"lord of rings"` finds `lord in rings`.
+- **Only English has stems.** There are no analyzers for other languages, no synonyms, and no stop-word list of your own.
+
+### Full-text over relationships
+
+```cypher
+CREATE FULLTEXT INDEX notes FOR ()-[r:SENT|LENT]-() ON EACH [r.note, r.reason]
+```
+
+```cypher
+CALL db.index.fulltext.queryRelationships('notes', 'late parcel', {limit: 10})
+YIELD relationship, score
+RETURN type(relationship) AS type, relationship.note AS note, score
+```
+
+The options and scores are those of an index over nodes. `queryNodes`, `engram.fulltext.search` and hybrid search refuse such
+an index, and `queryRelationships` refuses one over nodes.
+
+### Scores and options
+
+An index made today uses Okapi BM25 with Lucene's parameters,
 `k1 = 1.2` and `b = 0.75`, which cannot be changed. The choice is stored with the
 index when it is made and never changes after that. An index whose stored
 definition names no scoring uses term frequency. To see which one an index uses:
@@ -146,10 +188,8 @@ with `--no-bm25-by-default` makes new indexes with term frequency.
 `--no-bm25` changes no score. It computes the same BM25 scores by a scan, for
 comparing costs.
 
-**Options.** For statements written for Neo4j, `OPTIONS` accepts
-`fulltext.analyzer: 'standard-no-stop-words'`, the nearest Lucene analyzer, and
-`fulltext.eventually_consistent` as either boolean. Any other analyzer is refused.
-The index is always brought up to date before a query answers, so it is never
+**Options.** Besides `fulltext.analyzer`, `OPTIONS` accepts `fulltext.eventually_consistent` as either boolean, for
+statements written for Neo4j. The index is always brought up to date before a query answers, so it is never
 eventually consistent. It is not saved to disk.
 
 ## Sparse indexes
@@ -187,10 +227,14 @@ to disk. `SHOW INDEXES` lists it, but `SHOW SPARSE INDEXES` is refused.
 
 ## Keeping up with writes
 
-All three catch up from the writes since they were last read. No statement
-rebuilds them. The first search after many writes does the catching up. A server
+A search takes in what changed since the last one. If very many changes came since, it
+builds the index again first, on its own thread. A server
 start builds vector and sparse indexes before it accepts connections, and full-text
 indexes just after. A search that needs one sooner waits until it is whole.
+
+**Over millions of texts, beside steady writes, that can take minutes.** When more than 4,096 texts of an index have changed since the last search, the next search rebuilds the index first. With steady writes that can be every search.
+Search often enough that fewer change in between, load in batches while nobody searches, or keep the texts that change in an index of their own. A
+[trigram index](../reference/trigram-index.md) is built again after each new node of its label.
 
 ## In the source
 

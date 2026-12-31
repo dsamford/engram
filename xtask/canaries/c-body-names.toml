@@ -1,0 +1,37 @@
+# The names EXISTS, COUNT and COLLECT make. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-bodys-new-name-hides-an-outer-one"
+gate = "D3"
+what = "a name a subquery makes anew hides one of the statement around it, without a word"
+file = "crates/engram-graph/src/interp/body_names.rs"
+old = '''
+    if let Some(name) = made.iter().find(|n| !n.starts_with('\0') && outer.contains(*n)) {
+'''
+new = '''
+    if let Some(name) = made.iter().find(|n| n.is_empty() && outer.contains(*n)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_name_a_subquery_makes_is_new_there"
+fn = "one_made_anew_under_an_outer_name_is_refused"
+expect = "answered"
+
+[[canary]]
+name = "d3-a-bodys-match-of-an-outer-name-is-refused"
+gate = "D3"
+what = "a MATCH in a subquery that uses a node of the statement around it is refused, as if it made one"
+file = "crates/engram-graph/src/interp/body_names.rs"
+old = '''
+    made.extend(elements.filter(|v| !bound.contains(*v)).cloned());
+'''
+new = '''
+    made.extend(elements.filter(|v| !v.is_empty() || !bound.contains(*v)).cloned());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_name_a_subquery_makes_is_new_there"
+fn = "one_that_uses_the_outer_name_is_what_it_was"
+expect = "shadowing"

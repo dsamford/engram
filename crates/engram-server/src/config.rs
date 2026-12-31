@@ -61,6 +61,17 @@ struct FileRoot {
     limits: FileLimits,
     #[serde(default)]
     export: FileExportDir,
+    #[serde(default)]
+    load_csv: FileLoadCsv,
+}
+
+/// `[load_csv]`: the folder `LOAD CSV` reads from. With no `dir` the clause is
+/// refused and the server opens no file for a statement.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FileLoadCsv {
+    dir: Option<String>,
+    without_authentication: bool,
 }
 
 /// `[export]`: where `engram.export.file` writes (the security plan's
@@ -93,6 +104,10 @@ struct FileLimits {
     realm_connection_percent: u8,
     unpulled_results_mb: u64,
     expired_stream_drain_secs: u64,
+    snapshot_pin_max_secs: u64,
+    databases_per_namespace: usize,
+    database_drops_per_day: usize,
+    dropped_databases_purge_minutes: u64,
     list_values: Option<usize>,
     #[serde(rename = "realm")]
     realms: Vec<FileRealmLimits>,
@@ -129,6 +144,10 @@ impl Default for FileLimits {
             realm_connection_percent: d.realm_connection_percent,
             unpulled_results_mb: d.unpulled_results_mb,
             expired_stream_drain_secs: d.expired_stream_drain_secs,
+            snapshot_pin_max_secs: d.snapshot_pin_max_secs,
+            databases_per_namespace: d.databases_per_namespace,
+            database_drops_per_day: d.database_drops_per_day,
+            dropped_databases_purge_minutes: d.dropped_databases_purge_minutes,
             list_values: d.list_values,
             realms: Vec::new(),
         }
@@ -469,6 +488,7 @@ struct FileAudit {
     export: Vec<FileExport>,
     #[serde(default = "default_export_outage_secs")]
     export_outage_secs: u64,
+    export_unsent_max_mb: Option<u64>,
     #[serde(default = "default_rotation_interval_secs")]
     rotation_interval_secs: u64,
     #[serde(default = "default_subjects_per_tenant")]
@@ -541,6 +561,10 @@ pub const MAX_EXPORT_OUTAGE_SECS: u64 = 86_400;
 fn default_export_outage_secs() -> u64 {
     DEFAULT_EXPORT_OUTAGE_SECS
 }
+
+/// The most `export_unsent_max_mb` takes, in MiB: a tebibyte. The chain is
+/// held in memory as well as on the disk.
+pub const MAX_EXPORT_UNSENT_MB: u64 = 1 << 20;
 
 /// How often the trail drops the records past their retention, unless
 /// `[audit] rotation_interval_secs` says otherwise: an hour.
@@ -661,7 +685,7 @@ pub struct DiagnosticSettings {
     /// (ledger L-2189); `None` for the default, 1,000; `0` names none. Not a
     /// weakened default: the line carries a shape, never a literal.
     pub slow_statement_ms: Option<u64>,
-    /// The statement-wide type check (ledger L-2366): [`TypeCheckMode::Off`] by default. Not a weakened default in
+    /// The statement-wide type check (ledger L-2366): [`TypeCheckMode::Refuse`] by default. Not a weakened default in
     /// report mode: its line names a statement by its digest, never by its text.
     pub type_check: TypeCheckMode,
     /// Switched on by the `ENGRAM_TRACE_*` variables, with no configuration
@@ -673,11 +697,14 @@ pub struct DiagnosticSettings {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TypeCheckMode {
     /// Nothing is checked.
-    #[default]
     Off,
     /// Each statement is given the verdict Neo4j's compiler would give it, and one it would refuse is counted and
     /// named in the log by its digest; nothing a client sees changes.
     Report,
+    /// A statement Neo4j's compiler would refuse is refused before it runs, as a syntax error. So it is where nothing
+    /// is set.
+    #[default]
+    Refuse,
 }
 
 impl DiagnosticSettings {
@@ -1085,7 +1112,8 @@ fn parse_action(s: &str) -> Result<engram_authz::Action, String> {
         "search" => Search,
         "trace" => Trace,
         "export" => Export,
-        _ => return Err("action: it is none of read, write, delete, schema_write, traverse, execute, admin, decrypt, search, trace, export".into()),
+        "import" => Import,
+        _ => return Err("action: it is none of read, write, delete, schema_write, traverse, execute, admin, decrypt, search, trace, export, import".into()),
     })
 }
 
@@ -1410,6 +1438,11 @@ pub struct AuditSettings {
     /// Seconds an export target may fail to deliver before the trail records
     /// the outage (remediation plan M34), from 1 to a day.
     pub export_outage_secs: u64,
+    /// The MiB of the chain that may wait past their retention for an export
+    /// target that was not sent them (ledger L-2766), from 1 to
+    /// [`MAX_EXPORT_UNSENT_MB`]: past it the oldest go, named on the chain.
+    /// `None` is [`crate::auto_unsent_audit_bytes`].
+    pub export_unsent_max_mb: Option<u64>,
     /// Seconds between the trail's rotations, each of which drops the
     /// records past their retention up to the first held by a legal hold,
     /// from 1 to [`MAX_ROTATION_INTERVAL_SECS`].
@@ -1441,6 +1474,7 @@ impl Default for AuditSettings {
             export_subjects: ExportSubjects::Resolved,
             export: Vec::new(),
             export_outage_secs: DEFAULT_EXPORT_OUTAGE_SECS,
+            export_unsent_max_mb: None,
             rotation_interval_secs: DEFAULT_ROTATION_INTERVAL_SECS,
             subjects_per_tenant: engram_audit::DEFAULT_SUBJECTS_PER_TENANT,
         }
@@ -1589,6 +1623,17 @@ impl Held {
 thread_local! {
     /// The slot the configuration being parsed hands its `bao:` references.
     static PARSING_BAO: std::cell::RefCell<Option<BaoSlot>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A place of the server's own ([`SecurityConfig::own_places`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnPlace {
+    /// What it is, for an operator.
+    pub what: &'static str,
+    /// Where.
+    pub at: PathBuf,
+    /// A directory whose every file is the server's, or one file.
+    pub folder: bool,
 }
 
 /// Where a value comes from. A secret is ALWAYS one of these; a literal
@@ -1794,6 +1839,24 @@ pub struct LimitSettings {
     /// the default: the operator may lower it, and `0` stops a stream at the
     /// expiry.
     pub expired_stream_drain_secs: u64,
+    /// The longest `engram.snapshot.pin` may pin a snapshot for, in seconds:
+    /// a pin keeps what is deleted or overwritten since from being purged.
+    /// One that asks for longer is refused by name. `0`: none is pinned.
+    pub snapshot_pin_max_secs: u64,
+    /// How many databases a namespace may have beside its home. For each
+    /// namespace, and none for the server: a bound for all would tell one
+    /// tenant what the others have made. `0`: none is made. One lowered
+    /// under what a namespace has takes none from it.
+    pub databases_per_namespace: usize,
+    /// How many databases a realm may drop in a day, any day's length back
+    /// from now; `CREATE OR REPLACE` over one that exists counts as one. A
+    /// key administrator's drops are neither held nor counted. `0`: a realm
+    /// drops none itself.
+    pub database_drops_per_day: usize,
+    /// The minutes between two purges of what dropped databases held, on a
+    /// store that is not encrypted at rest: one for the whole server, which
+    /// takes every drop since the last. At least 1.
+    pub dropped_databases_purge_minutes: u64,
     /// The most list values one evaluation of an expression may build, set
     /// directly: `None` (the default) is the row budget, never under
     /// `engram_graph::LIST_VALUES_FLOOR`; `Some(0)` is no bound.
@@ -1856,6 +1919,10 @@ impl Default for LimitSettings {
             realm_connection_percent: 50,
             unpulled_results_mb: DEFAULT_UNPULLED_RESULTS_MB,
             expired_stream_drain_secs: DEFAULT_EXPIRED_STREAM_DRAIN_SECS,
+            snapshot_pin_max_secs: engram_graph::DEFAULT_SNAPSHOT_PIN_MAX_SECS,
+            databases_per_namespace: crate::databases::MOST,
+            database_drops_per_day: crate::databases::MOST_DROPS_A_DAY,
+            dropped_databases_purge_minutes: crate::databases::PURGE_MINUTES,
             list_values: None,
         }
     }
@@ -1913,6 +1980,12 @@ pub struct SecurityConfig {
     /// Where `engram.export.file` writes, if anywhere (`[export] dir`): never
     /// the data directory or inside it, which the boot refuses.
     pub export_dir: Option<PathBuf>,
+    /// The folder `LOAD CSV` reads from, if any (`[load_csv] dir`): never one
+    /// of the server's own, which the boot refuses.
+    pub load_csv_dir: Option<PathBuf>,
+    /// Serve it off loopback with authentication off, where any client reads
+    /// its files. A weakened default.
+    pub load_csv_without_authentication: bool,
 }
 
 impl Default for SecurityConfig {
@@ -1938,6 +2011,8 @@ impl Default for SecurityConfig {
             bao_slot: BaoSlot::default(),
             limits: LimitSettings::default(),
             export_dir: None,
+            load_csv_dir: None,
+            load_csv_without_authentication: false,
         }
     }
 }
@@ -2039,7 +2114,7 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "refusing to serve {addr}, which is not a loopback address, with no audit trail: \
                  this server has no data directory to keep one beside, and [audit] names no \
-                 `dir`. Serve a data directory (--data-dir), set `dir` under [audit] and \
+                 `dir`. Serve a data directory (--data-dir, or a database opened on one), set `dir` under [audit] and \
                  configure [keys], bind to 127.0.0.1, or set `allow_unaudited = true` under \
                  [audit] — a weakened default this server will report on every boot"
             ),
@@ -2248,10 +2323,9 @@ impl SecurityConfig {
                     },
                     _ => return Err(bad("bao.auth.method: it is none of token, approle, kubernetes".into())),
                 };
-                if !b.address.starts_with("https://") && !b.address.starts_with("http://") {
-                    return Err(bad("bao.address: it is not an http(s) URL, beginning https:// or http://".into()));
-                }
-                if b.address.starts_with("https://") && b.ca.is_none() {
+                let at = engram_observe::address_of(b.address.trim_end_matches('/'))
+                    .map_err(|why| bad(format!("bao.address: it is {why}")))?;
+                if at.is_https() && b.ca.is_none() {
                     return Err(bad(
                         "bao.ca: an https OpenBao is verified against the authority this names; \
                          none is assumed"
@@ -2342,16 +2416,6 @@ impl SecurityConfig {
                 Some(tls)
             }
         };
-        let web = |u: &str| {
-            u.starts_with("https://")
-                || u
-                    .strip_prefix("http://")
-                    .map(|r| r.split('/').next().unwrap_or(""))
-                    .map(|h| h.rsplit_once(':').map_or(h, |(h, _)| h))
-                    .is_some_and(|h| {
-                        h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
-                    })
-        };
         let mut oidc = Vec::new();
         for (n, i) in root.oidc.issuer.into_iter().enumerate() {
             let at = entry("oidc.issuer", n);
@@ -2359,8 +2423,8 @@ impl SecurityConfig {
                 .chain(i.jwks_uri.iter().map(|u| ("jwks_uri", u)))
                 .chain(i.introspection.iter().map(|x| ("introspection.endpoint", &x.endpoint)))
             {
-                if !web(u) {
-                    return Err(bad(format!("{at}: {field} is neither https nor a loopback http address")));
+                if let Err(why) = engram_observe::address_of(u) {
+                    return Err(bad(format!("{at}: {field} is {why}")));
                 }
             }
             if i.audiences.is_empty() {
@@ -2616,6 +2680,16 @@ impl SecurityConfig {
                             ),
                         });
                     },
+                    export_unsent_max_mb: match a.export_unsent_max_mb {
+                        Some(mb) if !(1..=MAX_EXPORT_UNSENT_MB).contains(&mb) => {
+                            return Err(ConfigError::Invalid {
+                                detail: format!(
+                                    "audit.export_unsent_max_mb = {mb}: between 1 and {MAX_EXPORT_UNSENT_MB} MiB"
+                                ),
+                            });
+                        }
+                        mb => mb,
+                    },
                     rotation_interval_secs: if (1..=MAX_ROTATION_INTERVAL_SECS).contains(&a.rotation_interval_secs) {
                         a.rotation_interval_secs
                     } else {
@@ -2803,6 +2877,27 @@ impl SecurityConfig {
                 l.expired_stream_drain_secs
             )));
         }
+        if l.databases_per_namespace > crate::databases::MOST_A_SETTING_ALLOWS {
+            return Err(bad(format!(
+                "limits.databases_per_namespace = {}: a namespace has at most {} databases beside its home",
+                l.databases_per_namespace,
+                crate::databases::MOST_A_SETTING_ALLOWS
+            )));
+        }
+        if l.database_drops_per_day > crate::databases::MOST_DROPS_A_SETTING_ALLOWS {
+            return Err(bad(format!(
+                "limits.database_drops_per_day = {}: at most {}, since the rows they are counted by are kept for so many",
+                l.database_drops_per_day,
+                crate::databases::MOST_DROPS_A_SETTING_ALLOWS
+            )));
+        }
+        if l.dropped_databases_purge_minutes == 0 {
+            return Err(bad(
+                "limits.dropped_databases_purge_minutes = 0: a purge writes the whole store anew, so at least a \
+                 minute lies between two"
+                    .into(),
+            ));
+        }
         // A realm's own statement timeout, in place of the server's
         // (decision D8). One table a realm, so the bound a realm runs under
         // never depends on which of two tables came last.
@@ -2834,6 +2929,10 @@ impl SecurityConfig {
             realm_connection_percent: l.realm_connection_percent,
             unpulled_results_mb: l.unpulled_results_mb,
             expired_stream_drain_secs: l.expired_stream_drain_secs,
+            snapshot_pin_max_secs: l.snapshot_pin_max_secs,
+            databases_per_namespace: l.databases_per_namespace,
+            database_drops_per_day: l.database_drops_per_day,
+            dropped_databases_purge_minutes: l.dropped_databases_purge_minutes,
             list_values: l.list_values,
         };
         let cfg = SecurityConfig {
@@ -2852,11 +2951,13 @@ impl SecurityConfig {
                 trace_statement_text: root.diagnostics.trace_statement_text,
                 slow_statement_ms: root.diagnostics.slow_statement_ms,
                 type_check: match root.diagnostics.type_check.as_deref() {
-                    None | Some("off") => TypeCheckMode::Off,
+                    None => TypeCheckMode::default(),
+                    Some("off") => TypeCheckMode::Off,
                     Some("report") => TypeCheckMode::Report,
+                    Some("refuse") => TypeCheckMode::Refuse,
                     Some(_) => {
                         return Err(bad(
-                            "diagnostics.type_check is \"off\" or \"report\"".to_string(),
+                            "diagnostics.type_check is \"off\", \"report\" or \"refuse\"".to_string(),
                         ));
                     }
                 },
@@ -2876,6 +2977,13 @@ impl SecurityConfig {
                 }
                 d => d.map(PathBuf::from),
             },
+            load_csv_dir: match root.load_csv.dir {
+                Some(d) if d.trim().is_empty() => {
+                    return Err(bad("load_csv.dir: name a directory, or leave [load_csv] out".into()));
+                }
+                d => d.map(PathBuf::from),
+            },
+            load_csv_without_authentication: root.load_csv.without_authentication,
         };
         cfg.check_profile()?;
         Ok(cfg)
@@ -2902,6 +3010,77 @@ impl SecurityConfig {
             beacons,
             config: self.source.clone(),
         })
+    }
+
+    /// EVERY PLACE OF THE SERVER'S OWN this configuration names: a directory it
+    /// writes to, and a file it keeps or reads a secret from. The one list a
+    /// folder given to statements is held against (`[load_csv] dir`): a setting
+    /// that names a new one joins it here, which
+    /// `tests/load_csv_opens_only_its_graphs_own_files.rs` asks of every field.
+    pub fn own_places(&self) -> Vec<OwnPlace> {
+        let mut out = Vec::new();
+        let mut folder = |what: &'static str, at: Option<&Path>| {
+            out.extend(at.map(|p| OwnPlace { what, at: p.to_path_buf(), folder: true }));
+        };
+        let audit = self.audit_place();
+        folder("the data directory", self.data_dir.as_deref());
+        folder("the audit trail's directory", audit.as_ref().map(|a| a.dir.as_path()).or(self.audit.dir.as_deref()));
+        folder("the export directory", self.export_dir.as_deref());
+        let beside = self.source.as_deref().and_then(Path::parent);
+        folder(
+            "the configuration's directory",
+            beside.map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }),
+        );
+        let mut file = |what: &'static str, at: Option<&Path>| {
+            out.extend(at.map(|p| OwnPlace { what, at: p.to_path_buf(), folder: false }));
+        };
+        file("the audit trail's beacons", audit.as_ref().map(|a| a.beacons.as_path()).or(self.audit.beacons.as_deref()));
+        for t in &self.audit.export {
+            match t {
+                ExportTarget::Jsonl { path } => file("an exported audit trail", path.as_deref()),
+                ExportTarget::Syslog { ca, .. } => file("an audit collector's authority", ca.as_ref().and_then(Reference::watched_file)),
+            }
+        }
+        if let Some(t) = &self.tls {
+            file("the TLS certificate", t.certificate.watched_file());
+            file("the TLS private key", t.private_key.watched_file());
+            for ca in [&t.client_ca, &t.admin_client_ca].into_iter().flatten().chain(&t.crls) {
+                file("a TLS authority or revocation list", ca.watched_file());
+            }
+        }
+        for a in &self.auth.local {
+            file("a local account's verifier", a.verifier.watched_file());
+        }
+        file("the bootstrap token", self.auth.bootstrap_token_file.as_deref());
+        for b in self.bao.iter().chain(self.keys.iter().filter_map(|k| k.bao.as_ref())) {
+            file("OpenBao's authority", b.ca.as_deref());
+            match &b.auth {
+                BaoAuthSetting::Token(t) => file("OpenBao's token", t.watched_file()),
+                BaoAuthSetting::AppRole { secret_id, .. } => file("OpenBao's secret id", secret_id.watched_file()),
+                BaoAuthSetting::Kubernetes { jwt_file, .. } => file("OpenBao's service account token", Some(jwt_file)),
+            }
+        }
+        for i in &self.oidc {
+            file("an identity provider's authority", i.ca.as_deref());
+            file(
+                "an identity provider's client secret",
+                i.introspection.as_ref().and_then(|x| x.client_secret.watched_file()),
+            );
+        }
+        if let Some(k) = &self.keys {
+            file("the keystore", Some(&k.keystore));
+            match &k.unlock {
+                UnlockSetting::File(p) => file("the keystore's unlock file", Some(p)),
+                UnlockSetting::Passphrase(r) => file("the keystore's passphrase", r.watched_file()),
+                UnlockSetting::Shares(all) => {
+                    for r in all {
+                        file("a share of the keystore's unlock key", r.watched_file());
+                    }
+                }
+                UnlockSetting::Env(_) | UnlockSetting::Remote => {}
+            }
+        }
+        out
     }
 
     /// How many days the trail keeps its `privileged` records: the class's
@@ -3199,6 +3378,22 @@ impl SecurityConfig {
                 ),
             });
         }
+        // `allow_off_loopback` says that anyone may run statements. That one
+        // of them reads the machine's files is said by a word of its own.
+        if self.auth.mode == AuthMode::Off
+            && !addr.ip().is_loopback()
+            && self.load_csv_dir.is_some()
+            && !self.load_csv_without_authentication
+        {
+            return Err(ConfigError::Invalid {
+                detail: format!(
+                    "refusing to serve {addr} with [load_csv] dir set and authentication off: any client that \
+                     reaches it could read the files there. Configure [auth], bind to 127.0.0.1, or set \
+                     `without_authentication = true` under [load_csv] — a weakened default this server reports \
+                     on every boot"
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -3283,7 +3478,7 @@ impl SecurityConfig {
                 let phc = String::from_utf8_lossy(&bytes);
                 if let Some(why) = weak_verifier(phc.trim()) {
                     out.push(format!(
-                        "auth.local {:?}: {why} — replace it with one from --hash-password",
+                        "auth.local {:?}: {why} — replace it with one from --hash-password, or the library's `tools::hash_password`",
                         l.subject
                     ));
                 }
@@ -3306,6 +3501,20 @@ impl SecurityConfig {
                  a graph's data there in the clear, outside the store's encryption",
                 dir.display()
             ));
+        }
+        if let Some(dir) = &self.load_csv_dir {
+            if self.auth.mode == AuthMode::Off && !addr.ip().is_loopback() {
+                out.push(format!(
+                    "load_csv.without_authentication = true: any client that reaches {addr} can read the CSV files in {}",
+                    dir.display()
+                ));
+            } else if self.profile == Profile::Production {
+                out.push(format!(
+                    "load_csv.dir {} under profile = \"production\": a session holding IMPORT may read its graph's \
+                     files there, which are outside the store's encryption",
+                    dir.display()
+                ));
+            }
         }
         let l = &self.limits.limits;
         if l.statements_per_sec == 0 {
@@ -3673,6 +3882,10 @@ impl SecurityConfig {
         if let Some(d) = &self.export_dir {
             s.push_str(&format!("export.dir={}\n", d.display()));
         }
+        if let Some(d) = &self.load_csv_dir {
+            s.push_str(&format!("load_csv.dir={}\n", d.display()));
+            s.push_str(&format!("load_csv.without_authentication={}\n", self.load_csv_without_authentication));
+        }
         match &self.tls {
             None => s.push_str("tls=none\n"),
             Some(t) => {
@@ -3741,6 +3954,25 @@ impl SecurityConfig {
             s.push_str(&format!(
                 "limits.expired_stream_drain_secs={}\n",
                 self.limits.expired_stream_drain_secs
+            ));
+        }
+        // Only when it is another number than the default, as above.
+        if self.limits.snapshot_pin_max_secs != engram_graph::DEFAULT_SNAPSHOT_PIN_MAX_SECS {
+            s.push_str(&format!("limits.snapshot_pin_max_secs={}\n", self.limits.snapshot_pin_max_secs));
+        }
+        if self.limits.databases_per_namespace != crate::databases::MOST {
+            s.push_str(&format!(
+                "limits.databases_per_namespace={}\n",
+                self.limits.databases_per_namespace
+            ));
+        }
+        if self.limits.database_drops_per_day != crate::databases::MOST_DROPS_A_DAY {
+            s.push_str(&format!("limits.database_drops_per_day={}\n", self.limits.database_drops_per_day));
+        }
+        if self.limits.dropped_databases_purge_minutes != crate::databases::PURGE_MINUTES {
+            s.push_str(&format!(
+                "limits.dropped_databases_purge_minutes={}\n",
+                self.limits.dropped_databases_purge_minutes
             ));
         }
         // Each only when set, as above.
@@ -3894,6 +4126,9 @@ impl SecurityConfig {
         // Only when set, so a configuration that names none keeps its digest.
         if a.export_outage_secs != DEFAULT_EXPORT_OUTAGE_SECS {
             s.push_str(&format!("audit.export_outage_secs={}\n", a.export_outage_secs));
+        }
+        if let Some(mb) = a.export_unsent_max_mb {
+            s.push_str(&format!("audit.export_unsent_max_mb={mb}\n"));
         }
         if a.beacon_interval_secs != DEFAULT_BEACON_INTERVAL_SECS {
             s.push_str(&format!("audit.beacon_interval_secs={}\n", a.beacon_interval_secs));

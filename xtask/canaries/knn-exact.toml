@@ -1,0 +1,95 @@
+# The nearest nodes by their properties' values, under gates of GraphLayer's.
+
+[[canary]]
+name = "d3-a-lacking-value-is-nothing"
+gate = "D3"
+what = "a node without the property the nearest are found by is compared as if it held 0"
+file = "crates/engram-graph/src/algo/knn.rs"
+old = '''
+                    let Some(mut value) = value.and_then(|v| read(v, c.metric)) else {
+'''
+new = '''
+                    let Some(mut value) = value.and_then(|v| read(v, c.metric)).or(Some(Read::Whole(0))) else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_nearest_nodes_are_exactly_the_nearest"
+fn = "a_node_without_a_value_is_left_out_and_counted"
+expect = "a node without the value is left out"
+
+[[canary]]
+name = "d3-a-lists-length-is-not-priced-when-it-is-known"
+gate = "D3"
+what = "what the nearest nodes by a list cost is not asked with the first list's length but once every list has been read"
+file = "crates/engram-graph/src/algo/knn.rs"
+old = '''
+        self.algo_hold_work(NAME, STEPS, price(cfg, nodes as u64, width, 0))?;
+'''
+new = '''
+        self.algo_hold_work(NAME, STEPS, price(cfg, nodes as u64, width * 0, 0))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_nearest_nodes_are_exactly_the_nearest"
+fn = "a_list_is_priced_before_the_others_are_read"
+expect = "it is priced before the others are read"
+
+[[canary]]
+name = "d3-the-first-list-read-says-what-the-others-are"
+gate = "D3"
+what = "with no metric named, a node whose list is all whole numbers and is read first makes sets of the column, and every node whose list has a fraction is left out without a word"
+file = "crates/engram-graph/src/algo/knn.rs"
+old = '''
+                    if let (Some(Column::Sets { .. }), Read::Vector(xs)) = (&columns[p], &value) {
+'''
+new = '''
+                    if matches!((&columns[p], &value), (Some(Column::Sets { .. }), Read::Vector(_))) {
+                        continue;
+                    }
+                    if let (Some(Column::Sets { .. }), Read::Vector(xs)) = (&columns[p], &value) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_nearest_nodes_are_exactly_the_nearest"
+fn = "what_a_list_is_compared_as_does_not_hang_on_which_node_is_read_first"
+expect = "another answer where the list of node 0 is read first"
+
+[[canary]]
+name = "d3-the-nearest-nodes-are-on-no-meter"
+gate = "D3"
+what = "what the nearest nodes are worked out in, the pairs they keep above all, is held to the byte ceiling and is on no statement's meter, so many calls at once pass the server's share"
+file = "crates/engram-graph/src/algo/knn.rs"
+old = '''
+        held.set(fixed.saturating_add(worker.saturating_mul(workers))).map_err(AlgoError::from_run)?;
+'''
+new = '''
+        held.set(fixed.saturating_add(worker.saturating_mul(workers)) * 0).map_err(AlgoError::from_run)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_algorithms_rows_are_on_its_statements_meter"
+fn = "the_pairs_of_the_nodes_compared_are_on_the_meter"
+expect = "engram.algo.knn holds its pairs on no meter"
+
+[[canary]]
+name = "g2-node-properties-name-no-property"
+gate = "G2"
+what = "the key that names the properties the nearest nodes are found by is not declared to name any, so no call is held to its session by them"
+file = "crates/engram-proc/src/lib.rs"
+old = '''
+    "pointProperty",
+    "nodeProperties",
+'''
+new = '''
+    "pointProperty",
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_nearest_nodes_are_exactly_the_nearest"
+fn = "nobody_is_ranked_by_a_property_the_session_may_not_read"
+expect = "the session's hold let"

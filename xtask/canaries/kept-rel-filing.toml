@@ -1,0 +1,96 @@
+# What a read of relationships' properties holds, and when a column of them is made to be kept.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-kept-rel-filing-a-column-is-made-before-the-budget-is-asked"
+gate = "D3"
+what = "a column of relationships' values is made whole though the budget has no room for it"
+file = "crates/engram-graph/src/rel_prop_filing.rs"
+old = '''
+            if !memo.has_room_for(pt, bytes, budget) {
+'''
+new = '''
+            if !memo.has_room_for(pt, bytes, budget.max(bytes.saturating_mul(2))) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_prop_filing::tests::a_column_past_the_budget_is_never_made"
+expect = "a column was made before it was asked whether it may be kept"
+
+[[canary]]
+name = "d3-kept-rel-filing-a-column-being-made-is-on-no-meter"
+gate = "D3"
+what = "the column being made to be kept is on nobody's meter while it stands beside the answer"
+file = "crates/engram-graph/src/rel_prop_filing.rs"
+old = '''
+        stands.more(bytes)?;
+        let whole = held.whole();
+'''
+new = '''
+        stands.more(bytes / 1_000)?;
+        let whole = held.whole();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_prop_filing::tests::what_stands_as_values_are_kept_is_on_the_meter"
+expect = "an answer and the column kept of it stood at"
+
+[[canary]]
+name = "d3-kept-rel-filing-what-was-gathered-stays-charged"
+gate = "D3"
+what = "what was gathered is charged on though its values are in the answer"
+file = "crates/engram-graph/src/rel_prop_filing.rs"
+old = '''
+                    stands.less(gone)?;
+'''
+new = '''
+                    stands.less(gone.min(1))?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_prop_filing::tests::what_stands_as_values_are_kept_is_on_the_meter"
+expect = "more is told than an answer and the column kept of it"
+
+[[canary]]
+name = "d3-kept-rel-filing-the-statements-room-is-not-asked"
+gate = "D3"
+what = "a statement is held to its share for a column it only keeps for the next one"
+file = "crates/engram-graph/src/rel_prop_filing.rs"
+old = '''
+        if !stands.has_room_for(bytes) {
+'''
+new = '''
+        if !stands.has_room_for(bytes.min(1)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_is_read_of_relationships_is_kept_where_there_is_room"
+fn = "a_statement_with_no_room_beside_it_is_answered_and_keeps_nothing"
+expect = "a statement went another way for a column it need not keep"
+
+[[canary]]
+name = "d3-kept-rel-filing-what-is-kept-is-not-what-was-read"
+gate = "D3"
+what = "a value is kept under the relationship read after its own"
+file = "crates/engram-graph/src/rel_prop_filing.rs"
+old = '''
+        let mut read = self.missing.iter().zip(&self.miss_at).map(|(id, at)| (*id, self.out[*at].clone())).peekable();
+'''
+new = '''
+        let next = self.miss_at.iter().cycle().skip(1);
+        let mut read = self.missing.iter().zip(next).map(|(id, at)| (*id, self.out[*at].clone())).peekable();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_prop_filing::tests::the_values_answered_and_kept_are_their_records"
+expect = "an answer is not its records'"

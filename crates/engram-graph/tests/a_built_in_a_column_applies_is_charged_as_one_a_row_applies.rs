@@ -60,7 +60,7 @@ fn a_list_a_column_would_build_past_the_allowance_is_refused_as_a_rows_is() {
     let wide = s(&"x".repeat(1_000));
     let wider = s(&"x".repeat(200_000));
     let nested = s(&format!("[[{}0]]", "0,".repeat(20_000)));
-    let refused: [(&str, &[(&str, Value)]); 10] = [
+    let refused: [(&str, &[(&str, Value)]); 11] = [
         // The count over cached columns: the shape that was answered.
         ("MATCH (n:Person) WHERE size(range(1, 1000000)) > 0 RETURN count(n)", &[]),
         ("MATCH (n:Person) WHERE n.salary > 0 AND size(range(1, 1000000)) > 0 RETURN count(n)", &[]),
@@ -71,6 +71,8 @@ fn a_list_a_column_would_build_past_the_allowance_is_refused_as_a_rows_is() {
         // split() of a column: 20,001 pieces.
         ("MATCH (d:Doc) WHERE size(split(d.text, ',')) > 0 RETURN count(d)", &[]),
         ("MATCH (d:Doc) RETURN size(split(d.text, ',')) AS s", &[]),
+        // The same at a list of separators.
+        ("MATCH (d:Doc) WHERE size(split(d.text, [';', ','])) > 0 RETURN count(d)", &[]),
         // replace() growing a column: 20,000 commas, each 1,000 bytes, at 64 bytes a value.
         ("MATCH (d:Doc) RETURN size(replace(d.text, ',', $wide)) AS s", &[("wide", wide)]),
         // An empty search matches at each of a name's four places: 800,000 bytes and more.
@@ -108,10 +110,17 @@ fn a_column_and_a_row_are_charged_the_same_at_the_allowance() {
             let past = run(&g, q, &[("n", Value::Int(BUDGET as i64 + 1))]).expect_err("one value past");
             assert!(past.contains("would build more values"), "{q} (columnar {columnar}): {past}");
         }
-        let q = "MATCH (n:Person) WHERE size(split($s, ',')) > 0 RETURN count(n)";
-        assert!(run(&g, q, &[("s", commas(BUDGET - 1))]).is_ok(), "{q} (columnar {columnar}) builds {BUDGET}");
-        let past = run(&g, q, &[("s", commas(BUDGET))]).expect_err("one piece past");
-        assert!(past.contains("would build more values"), "{q} (columnar {columnar}): {past}");
+        // The separators as a parameter: a list written out is built by each row, and charged beside the pieces.
+        let at = || Value::List(vec![s(";"), s(",")].into());
+        for q in [
+            "MATCH (n:Person) WHERE size(split($s, ',')) > 0 RETURN count(n)",
+            "MATCH (n:Person) WHERE size(split($s, $at)) > 0 RETURN count(n)",
+        ] {
+            let within = run(&g, q, &[("s", commas(BUDGET - 1)), ("at", at())]);
+            assert!(within.is_ok(), "{q} (columnar {columnar}) builds {BUDGET}: {within:?}");
+            let past = run(&g, q, &[("s", commas(BUDGET)), ("at", at())]).expect_err("one piece past");
+            assert!(past.contains("would build more values"), "{q} (columnar {columnar}): {past}");
+        }
     }
 }
 

@@ -22,8 +22,9 @@
 //! bound) but one that acts on the whole server (`engram.checkpoint`, the
 //! snapshot list, pin and release), which returns nothing of the graph,
 //! `engram.snapshot.run`, whose statement is held to the scope as it runs, and
-//! the exports, which hold each entity they read to the scope themselves
-//! (`Graph::export_scope`), writes of a label or type the session could not
+//! the exports and the two listings of the properties held, which hold each
+//! entity they read to the scope themselves (`Graph::export_scope`,
+//! `schema_properties`), writes of a label or type the session could not
 //! then see, and an entity passed as a parameter (no pattern bound that
 //! either; see `hold_params`).
 //!
@@ -79,7 +80,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use engram_cypher::ast::{ListPredicateKind, MapProjectionItem};
-use engram_cypher::stmt::{Clause, PathPattern, Pattern, Projection, Query, RemoveItem, SetItem, SingleQuery, SubqueryBody};
+use engram_cypher::stmt::{
+    Clause, MatchPaths, PathPattern, PathSelector, PathSight, PathStep, Pattern, Projection, Query, RemoveItem, SetItem,
+    SingleQuery, SubqueryBody,
+};
 use engram_cypher::{Expr, Value};
 use engram_observe::{Canary, Gate, Registration, Subsystem, counted, sometimes};
 
@@ -1069,8 +1073,10 @@ pub(crate) fn sees_index(def: &crate::IndexDef) -> bool {
             std::slice::from_ref(label),
             std::iter::once(prop).chain(&config.filter_props).cloned().collect(),
         ),
-        crate::IndexDef::Trigram { label, prop } => (false, std::slice::from_ref(label), vec![prop.clone()]),
-        crate::IndexDef::Fulltext { labels, props, .. } => (false, labels, props.clone()),
+        crate::IndexDef::Trigram { label, prop } | crate::IndexDef::Point { label, prop } => {
+            (false, std::slice::from_ref(label), vec![prop.clone()])
+        }
+        crate::IndexDef::Fulltext { labels, props, on_relationships, .. } => (*on_relationships, labels, props.clone()),
         crate::IndexDef::Range { label, props, on_relationships } => {
             (*on_relationships, std::slice::from_ref(label), props.clone())
         }
@@ -1115,15 +1121,23 @@ pub(crate) fn hold_schema(cmd: &engram_cypher::stmt::SchemaCmd) -> Result<(), cr
         S::CreateSparseIndex { label, prop, with, .. } => {
             (false, std::slice::from_ref(label), std::iter::once(prop).chain(with).collect())
         }
-        S::CreateTrigramIndex { label, prop, .. } => (false, std::slice::from_ref(label), vec![prop]),
-        S::CreateFulltextIndex { labels, props, .. } => (false, labels, props.iter().collect()),
+        S::CreateTrigramIndex { label, prop, .. } | S::CreatePointIndex { label, prop, .. } => {
+            (false, std::slice::from_ref(label), vec![prop])
+        }
+        S::CreateFulltextIndex { labels, props, on_relationships, .. } => {
+            (*on_relationships, labels, props.iter().collect())
+        }
         S::CreateRangeIndex { label, props, on_relationships, .. }
         | S::CreateConstraint { label, props, on_relationships, .. } => {
             (*on_relationships, std::slice::from_ref(label), props.iter().collect())
         }
         // An index Engram does not build reads nothing: it is refused by
         // name when it runs.
-        S::Show { .. } | S::DropIndex { .. } | S::DropConstraint { .. } | S::CreateUnsupportedIndex { .. } => {
+        S::Show { .. }
+        | S::Transactions(_)
+        | S::DropIndex { .. }
+        | S::DropConstraint { .. }
+        | S::CreateUnsupportedIndex { .. } => {
             return Ok(());
         }
     };
@@ -1165,6 +1179,13 @@ pub(crate) fn rows_restricted_now() -> bool {
     SCOPE.with(|c| c.borrow().as_ref().is_some_and(|s| s.rows_restricted()))
 }
 
+/// Whether the running statement may not read, or may not write, some part of
+/// its graph: a read scope or a write scope is installed, which only one that
+/// restricts something is.
+pub(crate) fn reach_limited_now() -> bool {
+    SCOPE.with(|c| c.borrow().is_some()) || WRITE.with(|c| c.borrow().is_some())
+}
+
 /// Hold a caller's parameters to the running statement's scope: under one
 /// that restricts rows, none may hold a node, relationship, path or peer, at
 /// any depth.
@@ -1185,7 +1206,10 @@ pub(crate) fn hold_params(params: &BTreeMap<String, Value>) -> Result<(), RunErr
     if !restricted {
         return Ok(());
     }
-    for (name, v) in params {
+    // One of the engine's own, whose name no statement can write, holds what it
+    // was worked out from: the parameter that gave it is the one named.
+    let (own, given): (Vec<_>, Vec<_>) = params.iter().partition(|(name, _)| name.starts_with(char::is_control));
+    for (name, v) in given.into_iter().chain(own) {
         if let Some(kind) = entity_in(v) {
             counted!("access.entity parameters refused");
             sometimes!("access.a shape a restricted session cannot hold was refused", true);
@@ -1205,7 +1229,7 @@ pub(crate) fn entity_in(v: &Value) -> Option<&'static str> {
         Value::Node { .. } => Some("node"),
         Value::Rel { .. } => Some("relationship"),
         Value::Path(_) => Some("path"),
-        Value::Peer { .. } => Some("node or relationship of another namespace"),
+        Value::Peer { .. } => Some("node or relationship that is not of this namespace"),
         Value::List(xs) => xs.iter().find_map(entity_in),
         Value::Map(m) => m.values().find_map(entity_in),
         _ => None,
@@ -1309,16 +1333,32 @@ pub(crate) fn hold_call(
                     continue;
                 };
                 for key in keys {
-                    let named: Vec<&String> = match config.get(*key) {
-                        Some(Value::Str(p)) => vec![p],
-                        Some(Value::List(xs)) => {
-                            xs.iter().filter_map(|x| if let Value::Str(p) = x { Some(p) } else { None }).collect()
-                        }
-                        _ => Vec::new(),
+                    let Some(value) = config.get(*key) else {
+                        continue;
                     };
-                    for p in named {
+                    let named = crate::config_names::Named::of(value);
+                    // It may name any property, and there is one here the call
+                    // may not read. A key the call only writes under is held
+                    // for what a session may not write or open.
+                    if named.unread
+                        && (scope.is_some() || !withheld.is_empty() || crate::columns::config_key_reads(key))
+                    {
+                        return Err(call_refused(format!(
+                            "the `{key}` in the configuration of `{}` is not a property's name, nor a list or a map of \
+                             names, so which properties it names cannot be checked, and the call is refused",
+                            sig.display
+                        )));
+                    }
+                    for p in &named.names {
                         if let Some(shredded) = withheld.get(p) {
                             counted!("access.procedure calls refused for an encrypted property they would read");
+                            // Of one encrypted since the statement began the reason
+                            // is the one every session has.
+                            if !*shredded && graph.encrypted_since_the_statement_began(p) {
+                                if let Some(refused) = crate::columns::config_read_refused(graph, sig.display, key, p) {
+                                    return Err(refused);
+                                }
+                            }
                             return Err(crate::columns::config_read_withheld(sig.display, key, p, *shredded));
                         }
                         if let Some(refused) = crate::columns::config_read_refused(graph, sig.display, key, p) {
@@ -1365,7 +1405,7 @@ pub(crate) fn hold_call(
                     crate::IndexDef::Sparse { prop, config, .. } => {
                         std::iter::once(prop).chain(config.filter_props.iter()).collect()
                     }
-                    crate::IndexDef::Trigram { prop, .. } => vec![prop],
+                    crate::IndexDef::Trigram { prop, .. } | crate::IndexDef::Point { prop, .. } => vec![prop],
                     crate::IndexDef::Fulltext { props, .. } | crate::IndexDef::Range { props, .. } => {
                         props.iter().collect()
                     }
@@ -1433,6 +1473,7 @@ pub(crate) fn hold_call(
         | engram_proc::PropertyReads::PropertyNames
         | engram_proc::PropertyReads::NamedIndexes
         | engram_proc::PropertyReads::NoProperty
+        | engram_proc::PropertyReads::AsItsClause
         | engram_proc::PropertyReads::Undeclared => {}
     }
     Ok(None)
@@ -1809,6 +1850,11 @@ impl Enforcer<'_> {
             maps.push(&mut r.props);
             maps.push(&mut n.props);
         }
+        self.maps_held(maps, position)
+    }
+
+    /// [`Enforcer::path_props`], of the maps it gathers.
+    fn maps_held(&mut self, maps: Vec<&mut Option<Expr>>, position: &str) -> Result<(), RunError> {
         for m in maps.into_iter().flatten() {
             if let Expr::Map(entries) = m {
                 for (k, v) in entries.iter_mut() {
@@ -1826,6 +1872,57 @@ impl Enforcer<'_> {
                 }
                 self.expr(m, Ctx::Value)?;
             }
+        }
+        Ok(())
+    }
+
+    /// A MATCH of repeated paths. Its maps and conditions are held as a `MATCH`'s are.
+    /// What it may walk over is held AS IT WALKS ([`PathSight`]), not on the finished
+    /// paths: a selector chooses among what the session sees, where a test of what it
+    /// chose would drop a path over a hidden node and leave a longer visible one
+    /// untold, and a repeated part's condition is asked of no node the session may not
+    /// see.
+    fn match_paths(&mut self, m: &mut MatchPaths) -> Result<(), RunError> {
+        for p in &mut m.paths {
+            if let Some(PathSelector::Paths(k) | PathSelector::Lengths(k)) = &mut p.selector {
+                self.expr(k, Ctx::Value)?;
+            }
+            let mut maps: Vec<&mut Option<Expr>> = vec![&mut p.start.props];
+            let mut wheres: Vec<&mut Expr> = Vec::new();
+            for (step, node) in &mut p.steps {
+                match step {
+                    PathStep::Hop(r) => {
+                        maps.push(&mut r.props);
+                        wheres.extend(r.each.iter_mut().map(|(_, e)| e));
+                    }
+                    PathStep::Group(g) => {
+                        let g = g.as_mut();
+                        maps.push(&mut g.start.props);
+                        for (r, n) in &mut g.hops {
+                            maps.push(&mut r.props);
+                            maps.push(&mut n.props);
+                            wheres.extend(r.each.iter_mut().map(|(_, e)| e));
+                        }
+                        wheres.extend(g.where_.iter_mut());
+                    }
+                }
+                maps.push(&mut node.props);
+            }
+            wheres.extend(p.where_.iter_mut());
+            self.maps_held(maps, "an inline property map")?;
+            for w in wheres {
+                self.expr(w, Ctx::Value)?;
+            }
+        }
+        if let Some(w) = m.where_.as_mut() {
+            self.expr(w, Ctx::Value)?;
+        }
+        if self.scope.rows_restricted() {
+            sometimes!("access.a pattern was held to the visible entities", true);
+            let (n, r) = (self.fresh("node"), self.fresh("rel"));
+            let node = self.node_visible(&n, &[]).map(|e| (n, e));
+            let rel = self.rel_visible(&r, &[]).map(|e| (r, e));
+            m.seen = Some(PathSight { node, rel });
         }
         Ok(())
     }
@@ -1861,7 +1958,7 @@ impl Enforcer<'_> {
     fn clause(&mut self, c: &mut Clause, final_return: bool) -> Result<(), RunError> {
         let rows = self.scope.rows_restricted();
         match c {
-            Clause::Use { .. } => {}
+            Clause::Use { .. } | Clause::Finish => {}
             Clause::Match { pattern, where_, .. } => {
                 let cond = self.pattern_visible(pattern)?;
                 if let Some(w) = where_.as_mut() {
@@ -1925,7 +2022,35 @@ impl Enforcer<'_> {
                 let ctx = if final_return { Ctx::Final } else { Ctx::Value };
                 self.projection(proj, ctx)?;
             }
-            Clause::CallSubquery { query, .. } => self.query(query, false)?,
+            Clause::MatchPaths(m) => self.match_paths(m)?,
+            // Names from a row: not known here, so what is decided of a name
+            // here is decided against every one it could be. A name from a
+            // parameter stands in its clause by now.
+            Clause::Named(n) => {
+                for p in &mut n.places {
+                    if p.at.is_key() {
+                        if !self.scope.denied_props.is_empty() {
+                            return Err(refuse(
+                                "writing a property named by a row is refused to a session that may not read some \
+                                 properties: it could name one"
+                                    .into(),
+                            ));
+                        }
+                    } else if rows {
+                        return Err(self.row_refused("a label or a type named by a row, which could be one it does not see,"));
+                    }
+                    // A property this session may not read names nothing:
+                    // refused before the row is asked.
+                    self.expr(&mut p.name, Ctx::Value)?;
+                }
+                self.clause(&mut n.clause, false)?;
+            }
+            Clause::CallSubquery { query, batches, .. } => {
+                for e in batches.iter_mut().flat_map(|b| b.exprs_mut()) {
+                    self.expr(e, Ctx::Value)?;
+                }
+                self.query(query, false)?;
+            }
             Clause::Search(s) => {
                 // It binds rows no pattern matched, from an index whose
                 // properties this visitor cannot see from the statement:
@@ -2085,6 +2210,7 @@ impl Enforcer<'_> {
     }
 
     fn expr(&mut self, e: &mut Expr, ctx: Ctx) -> Result<(), RunError> {
+        crate::cancel::check()?;
         let no_denials = self.scope.denied_props.is_empty();
         match e {
             Expr::Prop(base, key) => {
@@ -2159,6 +2285,7 @@ impl Enforcer<'_> {
                     *e = Expr::ExistsSub(Box::new(SubqueryBody::Pattern {
                         pattern: Pattern { paths: vec![path] },
                         where_: Some(cond),
+                        bare: true,
                     }));
                 }
                 Ok(())
@@ -2175,7 +2302,7 @@ impl Enforcer<'_> {
                 self.expr(map, ctx)
             }
             Expr::ExistsSub(body) | Expr::CountSub(body) => match body.as_mut() {
-                SubqueryBody::Pattern { pattern, where_ } => {
+                SubqueryBody::Pattern { pattern, where_, bare: _ } => {
                     let cond = self.pattern_visible(pattern)?;
                     if let Some(w) = where_.as_mut() {
                         self.expr(w, Ctx::Value)?;
@@ -2187,6 +2314,9 @@ impl Enforcer<'_> {
                 }
                 SubqueryBody::Query(q) => self.single(q, false),
             },
+            // Its RETURN is no statement's last, wherever the list goes: what
+            // it may not read is refused, as in a CALL's body.
+            Expr::RowsSub(body) => self.query(&mut body.query, false),
             Expr::ListComp { source, filter, map, .. } => {
                 self.expr(source, Ctx::Value)?;
                 if let Some(f) = filter.as_mut() {

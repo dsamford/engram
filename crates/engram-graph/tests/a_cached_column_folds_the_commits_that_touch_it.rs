@@ -146,15 +146,15 @@ fn every_write_that_moves_a_column_is_folded_and_answers_as_a_walk() {
     assert_eq!(count_of(&c, KEPT), 0, "{c:#?} after {wc:#?}");
 }
 
-/// Past an eighth of the label pending, the column retires and the next read
+/// Past half of the label pending, the column retires and the next read
 /// walks the label again, answering as the oracle does.
 #[test]
-fn a_delta_past_an_eighth_of_the_label_retires_the_column() {
+fn a_delta_past_half_of_the_label_retires_the_column() {
     let g = corpus(true);
     let oracle = corpus(false);
     answers(&g);
     answers(&g);
-    let w = format!("MATCH (a:A) WHERE a.i < {} SET a.p = 9", MEMBERS / 8 + 10);
+    let w = format!("MATCH (a:A) WHERE a.i < {} SET a.p = 9", MEMBERS / 2 + 10);
     let wc = commit(&g, &w);
     commit(&oracle, &w);
     assert!(count_of(&wc, PAST_BOUND) >= 1, "{wc:#?}");

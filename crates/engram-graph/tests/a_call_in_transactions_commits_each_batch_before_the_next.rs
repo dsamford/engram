@@ -201,8 +201,9 @@ fn inside_a_follower_replay_it_is_one_call_of_the_replay() {
 }
 
 /// Inside an explicit transaction it is refused, and after a write clause,
-/// as Neo4j 5.26.33 refuses both; ON ERROR, REPORT STATUS and a size that is
-/// not a positive integer are refused by name.
+/// as Neo4j 5.26.33 refuses both; a RETRY for too long, a REPORT STATUS with no
+/// error to go on past, and a size that is not a positive integer are refused
+/// by name.
 #[test]
 fn what_is_not_modelled_is_refused() {
     let g = graph();
@@ -220,7 +221,7 @@ fn what_is_not_modelled_is_refused() {
             "after a write clause is not supported",
         ),
         ("UNWIND range(1, 3) AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS OF 'ten' ROWS", "positive integer"),
-        ("UNWIND range(1, 3) AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS OF 2 ROWS ON ERROR CONTINUE", "ON ERROR"),
+        ("UNWIND range(1, 3) AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS OF 2 ROWS ON ERROR RETRY 301 SECONDS", "from 0 to 300"),
         ("UNWIND range(1, 3) AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS REPORT STATUS AS s", "REPORT STATUS"),
     ] {
         let (r, _) = autocommit(&g, src, BTreeMap::new());

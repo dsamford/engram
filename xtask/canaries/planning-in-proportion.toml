@@ -1,0 +1,60 @@
+# Planning a statement takes work in proportion to the statement (ledger
+# L-2762).
+#
+# Each change builds without a warning, as CI builds. NONE HANGS: each test
+# asks a small statement first and fails there.
+
+[[canary]]
+name = "d3-l2762-a-place-is-walked-again"
+gate = "D3"
+what = "what the clauses after a place demand is asked again each time it is needed"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        self.kept[from] = Some(std::rc::Rc::clone(&found));
+'''
+new = '''
+        self.kept[from] = None;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::suffix_demands_tests::a_place_is_walked_once"
+expect = "walks over"
+
+[[canary]]
+name = "d3-l2762-a-check-has-no-bound"
+gate = "D3"
+what = "the check of a statement against a graph's encrypted properties goes on past its bound"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        if self.used.get() > self.most {
+'''
+new = '''
+        if self.used.get() > self.most && self.most == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "columns::step_tests::a_statement_past_the_bound_is_refused_by_name"
+expect = "answered"
+
+[[canary]]
+name = "d3-l2762-a-stopped-check-goes-on"
+gate = "D3"
+what = "the check of a stopped statement goes on to its end"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                self.stopped.set(true);
+'''
+new = '''
+                self.stopped.set(false);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "columns::step_tests::a_stopped_statements_check_ends"
+expect = "went on"
+

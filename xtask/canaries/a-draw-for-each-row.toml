@@ -1,0 +1,274 @@
+# `rand()` and `randomUUID()` are drawn where they are written, once for each
+# row that asks (ledger L-2760).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2760-a-condition-that-draws-is-judged-ahead-of-the-scan"
+gate = "D3"
+what = "a condition that names no variable is judged once for the scan it filters, one that draws too"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                        if contains_opaque(&cexpr) || cexpr.calls_nondeterministic() {
+'''
+new = '''
+                        if contains_opaque(&cexpr) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "a_condition_in_a_match_is_drawn_for_each_match"
+expect = "not within"
+
+[[canary]]
+name = "d3-l2760-a-quantifier-that-draws-is-lifted-into-the-walk"
+gate = "D3"
+what = "an all() that draws is asked of the edge on the walk and by the WHERE again"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if filter.draws() {
+'''
+new = '''
+            if filter.has_subquery() && filter.draws() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "a_quantifier_over_a_hop_is_drawn_once_an_edge"
+expect = "not within"
+
+[[canary]]
+name = "d3-l2760-a-map-that-draws-is-sought-by"
+gate = "D3"
+what = "the value of an inline map is drawn to seek by and drawn again to test what was found"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Clause::Match { pattern, .. } => pattern.paths.iter().any(PathPattern::draws),
+'''
+new = '''
+        Clause::Match { .. } => false,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "a_drawn_value_is_no_value_to_seek_by"
+expect = "not within"
+
+[[canary]]
+name = "d3-l2760-a-page-that-draws-is-counted-twice"
+gate = "D3"
+what = "the bound of a top-k and the page cut from it draw a SKIP each"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Clause::With { proj, .. } | Clause::Return { proj } => pages(proj),
+'''
+new = '''
+        Clause::With { proj, .. } | Clause::Return { proj } => pages(proj) && proj.star,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "a_drawn_skip_and_limit_are_one_number"
+expect = "`MATCH (c:L)"
+
+[[canary]]
+name = "d3-l2760-an-exists-that-draws-is-kept-for-the-next-row"
+gate = "D3"
+what = "the draw of an EXISTS is kept for every row that reaches the same node"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if mentions.iter().any(|v| v == start_var) || path.draws() || where_.is_some_and(Expr::draws) {
+'''
+new = '''
+    if mentions.iter().any(|v| v == start_var) || path.draws() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "a_subquerys_draw_is_not_kept_for_another_row"
+expect = "not within"
+
+[[canary]]
+name = "d3-l2760-a-comprehension-that-draws-is-kept-for-the-next-row"
+gate = "D3"
+what = "the draw of a pattern comprehension is kept for every row of the same node"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let comp_site = if path.draws() || filter.is_some_and(Expr::draws) || map.draws() {
+'''
+new = '''
+        let comp_site = if path.draws() || map.draws() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "a_subquerys_draw_is_not_kept_for_another_row"
+expect = "not within"
+
+[[canary]]
+name = "d3-l2760-a-drawn-key-is-drawn-again-as-it-is-output"
+gate = "D3"
+what = "a group of a read is output under another draw than the one it was grouped by"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                if !contains_aggregate(e) && e.draws() {
+'''
+new = '''
+                if !contains_aggregate(e) && e.draws() && self.proj.star {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "a_drawn_grouping_key_is_the_one_its_rows_were_grouped_by"
+expect = "the groups' keys"
+
+[[canary]]
+name = "d3-l2760-a-writers-drawn-key-is-drawn-again-as-it-is-output"
+gate = "D3"
+what = "a group of a statement that writes is output under another draw than the one it was grouped by"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let drawn = key_items.iter().any(|e| e.draws());
+'''
+new = '''
+        let drawn = proj.star && key_items.iter().any(|e| e.draws());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "a_drawn_grouping_key_is_the_one_its_rows_were_grouped_by"
+expect = "the groups' keys"
+
+[[canary]]
+name = "d3-l2760-a-range-is-sought-by-a-draw"
+gate = "D3"
+what = "the bound of a range is drawn to seek by and drawn again for each node found"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        fv.is_empty() && !e.calls_nondeterministic()
+'''
+new = '''
+        fv.is_empty()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::range_candidates_tests::a_seek_takes_no_bound_that_is_drawn"
+expect = "a drawn value was taken for a bound"
+
+[[canary]]
+name = "d3-l2760-a-merge-draws-again-to-create"
+gate = "D3"
+what = "a MERGE draws once to look for a node and again to create one"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if !path.draws() {
+'''
+new = '''
+    if !path.draws() || path.shortest.is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "a_merge_creates_the_value_it_looked_for"
+expect = "merged twice"
+
+[[canary]]
+name = "d3-l2760-a-random-order-leaves-the-columns"
+gate = "D3"
+what = "an ORDER BY rand() with a LIMIT is refused by the column lane"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            e => rewrite_drawn(e, &var, kind, &mut reads)?,
+'''
+new = '''
+            e => rewrite(e, &var, kind, &mut reads)?,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_random_order_keeps_its_road"
+fn = "a_random_order_with_a_limit_is_read_from_the_columns"
+expect = "left its road"
+
+[[canary]]
+name = "d3-l2760-a-drawn-item-leaves-the-pipeline"
+gate = "D3"
+what = "a statement whose last RETURN draws a value for each row is refused by the join lanes"
+file = "crates/engram-graph/src/draws.rs"
+old = '''
+    if proj.distinct || proj.star || proj.items.iter().any(|it| expr_has_aggregate(&it.expr)) {
+'''
+new = '''
+    if proj.distinct || proj.star || !drawn.is_empty() || proj.items.iter().any(|it| expr_has_aggregate(&it.expr)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_random_order_keeps_its_road"
+fn = "a_value_drawn_for_each_row_keeps_the_lane"
+expect = "left its road"
+
+[[canary]]
+name = "d3-l2760-a-hidden-name-is-taken-twice"
+gate = "D3"
+what = "a pattern of a subquery is given a hidden name the outer row binds, and is held to its node"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    if !seed.first().is_some_and(|r| r.contains_key(&name)) {
+'''
+new = '''
+                    if !seed.first().is_some_and(|r| r.contains_key(&name) && r.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "a_hidden_name_is_not_taken_twice"
+expect = "EXISTS"
+
+[[canary]]
+name = "d3-l2760-a-named-random-order-leaves-the-stage"
+gate = "D3"
+what = "a WITH that names a draw and sorts by it is refused by the columnar stage"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            } else if matches!(breaker, Clause::Return { .. }) || !proj.order.is_empty() {
+'''
+new = '''
+            } else if matches!(breaker, Clause::Return { .. }) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_random_order_keeps_its_road"
+fn = "a_named_random_order_stays_in_the_columnar_stage"
+expect = "left its road"
+
+[[canary]]
+name = "d3-l2760-every-thread-draws-from-one-seed"
+gate = "D3"
+what = "each thread starts from the same seed, so the workers of a statement draw alike"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+    static RAND_STATE: std::cell::Cell<u64> = std::cell::Cell::new(fresh_rand_state());
+'''
+new = '''
+    static RAND_STATE: std::cell::Cell<u64> = std::cell::Cell::new(fresh_rand_state() | u64::MAX);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_draw_is_made_for_each_row_that_asks_it"
+fn = "two_threads_do_not_draw_the_same_numbers"
+expect = "threads drew alike"

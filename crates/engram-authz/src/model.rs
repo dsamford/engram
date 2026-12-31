@@ -141,12 +141,16 @@ pub enum Action {
     /// security plan's NEW-11). Streaming an export to the client is a read,
     /// and needs only `READ`.
     Export,
+    /// Read a graph's files in the server's CSV directory (`LOAD CSV`,
+    /// `engram.load.csv`). Never part of `READ` or `WRITE`: what is there is
+    /// the operator's, and no statement's until somebody is given it by name.
+    Import,
 }
 
 impl Action {
     /// Every action, in declaration order — the order a stored grant names
     /// its action by, so a new one is added at the end.
-    pub const ALL: [Action; 11] = [
+    pub const ALL: [Action; 12] = [
         Action::Read,
         Action::Write,
         Action::Delete,
@@ -158,6 +162,7 @@ impl Action {
         Action::Search,
         Action::Trace,
         Action::Export,
+        Action::Import,
     ];
 
     /// The action's word in the administrative statements: `READ`, `SCHEMA`…
@@ -174,6 +179,7 @@ impl Action {
             Action::Search => "SEARCH",
             Action::Trace => "TRACE",
             Action::Export => "EXPORT",
+            Action::Import => "IMPORT",
         }
     }
 
@@ -194,6 +200,7 @@ impl Action {
                 | Action::Decrypt
                 | Action::Search
                 | Action::Export
+                | Action::Import
         )
     }
 }
@@ -317,7 +324,7 @@ pub enum Enforcement {
 /// built-in role's, never a grant's; and a property is kept from a read or a
 /// write by a deny, never granted on its own.
 #[rustfmt::skip]
-pub const ENFORCEMENT: [(Action, [Enforcement; 7]); 11] = {
+pub const ENFORCEMENT: [(Action, [Enforcement; 7]); 12] = {
     // Yes — enforced; Deny — a deny only; No — not enforced; Ref — the
     // model refuses it.
     use Enforcement::{DenyOnly as Deny, Enforced as Yes, NotEnforced as No, Refused as Ref};
@@ -334,6 +341,7 @@ pub const ENFORCEMENT: [(Action, [Enforcement; 7]); 11] = {
         (Action::Search,      [Ref,   Ref,   Ref,   Ref,   Ref,    Yes,     Ref]),
         (Action::Trace,       [Yes,   Ref,   Ref,   Ref,   Ref,    Ref,     Ref]),
         (Action::Export,      [Ref,   Yes,   Yes,   Ref,   Ref,    Ref,     Ref]),
+        (Action::Import,      [Ref,   Yes,   Yes,   Ref,   Ref,    Ref,     Ref]),
     ]
 };
 
@@ -575,7 +583,7 @@ impl std::fmt::Display for GrantError {
                 write!(f, "{a:?} cannot be granted on a procedure; only EXECUTE can")
             }
             GrantError::NotAGraph(a) => {
-                write!(f, "{a:?} is granted on a graph or a realm, whose data an export writes, not on a part of one")
+                write!(f, "{a:?} is granted on a graph or a realm, whose data an export writes and whose files an import reads, not on a part of one")
             }
             GrantError::ConditionTooLarge => write!(
                 f,
@@ -625,7 +633,7 @@ impl Grant {
                 return Err(GrantError::NotAProperty(action));
             }
             (r, Action::Execute) if r.realm().is_some() => return Err(GrantError::NotAProcedure),
-            (r, Action::Export) if !matches!(r, Resource::Realm(_) | Resource::Namespace(..)) => {
+            (r, Action::Export | Action::Import) if !matches!(r, Resource::Realm(_) | Resource::Namespace(..)) => {
                 return Err(GrantError::NotAGraph(action));
             }
             _ => {}
@@ -1062,6 +1070,8 @@ mod tests {
             ((Action::Trace, K::Server), "the trace marker"),
             ((Action::Export, K::Realm), "the statement authorization"),
             ((Action::Export, K::Namespace), "the statement authorization"),
+            ((Action::Import, K::Realm), "the statement authorization"),
+            ((Action::Import, K::Namespace), "the statement authorization"),
         ];
         // A deny bites; an allow would grant nothing.
         let deny_only = [

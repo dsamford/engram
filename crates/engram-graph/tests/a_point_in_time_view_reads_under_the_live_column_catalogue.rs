@@ -55,17 +55,21 @@ fn a_property_encrypted_after_a_pin_is_withheld_through_the_pin() {
     );
     g.set_columns(cat).expect("encrypt");
 
-    // Through the pin — as engram.snapshot.run and BEGIN asOf reach it — and
-    // through a view held from before, refreshed as a transaction's is: the
-    // value is refused by name to a session without DECRYPT, as it is live.
+    // The pin has ended. Through a view held from before, refreshed as a
+    // transaction's is: the value is refused by name to a session without
+    // DECRYPT, as it is live.
     let refused = |v: &Graph, why: &str| match read(v, &none, q) {
         Err(RunError::Forbidden(m)) => assert!(m.contains("`ssn`") && m.contains("DECRYPT"), "{why}: {m}"),
         other => panic!("{why}: read in the clear: {other:?}"),
     };
-    refused(&g.snapshot_graph(ts, 0).expect("pinned view"), "the pinned view");
+    assert!(g.snapshot_graph(ts, 0).is_err_and(|e| e.to_string().contains("has ended")), "the pin is still read");
     refused(&g.view_refreshed(&held).expect("refreshed"), "a view held from before the encryption");
     refused(&g, "the live graph");
-    // A DECRYPT holder still reads the point's value through the pin.
+    // A DECRYPT holder still reads the point's value through that view, and
+    // through a pin taken since.
+    assert_eq!(read(&g.view_refreshed(&held).expect("view"), &hr, q).expect("decrypt"), vec![vec![Value::Int(123)]]);
+    let ts = g.snapshot_pin("since", 600_000, 0).expect("pin");
+    refused(&g.snapshot_graph(ts, 0).expect("pinned view"), "a pin taken since");
     assert_eq!(read(&g.snapshot_graph(ts, 0).expect("view"), &hr, q).expect("decrypt"), vec![vec![Value::Int(123)]]);
     // Unmoved, the pin serves the same view, with the live limits lent again.
     let a = g.snapshot_graph(ts, 0).expect("view");

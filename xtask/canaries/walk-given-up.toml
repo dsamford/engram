@@ -1,0 +1,39 @@
+# A walk of a label's column that would read more than it may hold is not begun.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-walk-that-will-be-given-up-is-begun"
+gate = "D3"
+what = "a label whose records are more than a walk may hold is walked once for each property, up to that much, and then has its records read"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        self.store.a_span_passes_the_walks_bytes(prefix, &lo.to_be_bytes(), hi.as_ref().map(<[u8; 8]>::as_slice)) == Some(true)
+"""
+new = """
+        self.store.a_span_passes_the_walks_bytes(prefix, &lo.to_be_bytes(), hi.as_ref().map(<[u8; 8]>::as_slice)).is_none()
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walk_that_would_be_given_up_is_not_begun"
+fn = "a_label_wider_than_a_walk_may_hold_is_gathered_at_once"
+expect = "a walk was begun that could only be given up"
+
+[[canary]]
+name = "d3-a-walk-within-its-bytes-is-not-begun"
+gate = "D3"
+what = "a label in files has its records read one by one though a walk of it would be served"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        self.store.a_span_passes_the_walks_bytes(prefix, &lo.to_be_bytes(), hi.as_ref().map(<[u8; 8]>::as_slice)) == Some(true)
+"""
+new = """
+        self.store.a_span_passes_the_walks_bytes(prefix, &lo.to_be_bytes(), hi.as_ref().map(<[u8; 8]>::as_slice)).is_some()
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walk_that_would_be_given_up_is_not_begun"
+fn = "a_label_wider_than_a_walk_may_hold_is_gathered_at_once"
+expect = "within its bytes a label is walked"

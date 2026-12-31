@@ -546,11 +546,55 @@ pub struct ChangeEvent {
     pub event: Value,
 }
 
+/// What the log was told of values the feed could not read.
+static UNREADABLE_TOLD: std::sync::Mutex<Told> = std::sync::Mutex::new(Told { last: BTreeMap::new() });
+
+/// How long a line about one property stands before another, in milliseconds.
+const TOLD_EVERY_MS: i64 = 10_000;
+
+/// How many properties are remembered: past it the one told longest ago is
+/// forgotten.
+const TOLD_NAMES: usize = 256;
+
+/// When each property was last told of, by its graph and its name, and how
+/// many of its values were left out since.
+struct Told {
+    last: BTreeMap<(u32, u32, String), (i64, u64)>,
+}
+
+impl Told {
+    /// Whether a value of `of` met at `now` is told of, and with how many left
+    /// out since the last that was.
+    fn tell(&mut self, of: (u32, u32, String), now: i64) -> Option<u64> {
+        if let Some((at, left_out)) = self.last.get_mut(&of) {
+            // A clock set back is no reason to be silent.
+            if (0..TOLD_EVERY_MS).contains(&now.saturating_sub(*at)) {
+                *left_out += 1;
+                return None;
+            }
+            let before = *left_out;
+            (*at, *left_out) = (now, 0);
+            return Some(before);
+        }
+        if self.last.len() >= TOLD_NAMES {
+            let oldest = self.last.iter().min_by_key(|(_, (at, _))| *at).map(|(of, _)| of.clone());
+            if let Some(of) = oldest {
+                self.last.remove(&of);
+            }
+        }
+        self.last.insert(of, (now, 0));
+        Some(0)
+    }
+}
+
 /// A record as the feed sees it.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct EntityState {
     labels: Vec<String>,
     props: BTreeMap<String, Value>,
+    /// The properties whose bytes are no value to this version, with them: two
+    /// states that differ there are two. A session is told their names.
+    unreadable: BTreeMap<String, Vec<u8>>,
     /// A relationship's `(type, start id, end id)`.
     rel: Option<(String, u64, u64)>,
     /// A relationship's start and end element ids, each its node's imported
@@ -2138,15 +2182,20 @@ impl Graph {
         let empty = BTreeMap::new();
         let b = before.as_ref().map_or(&empty, |s| &s.props);
         let a = after.as_ref().map_or(&empty, |s| &s.props);
-        let changed: BTreeSet<String> = b
+        let mut changed: BTreeSet<String> = b
             .keys()
             .chain(a.keys())
             .filter(|k| b.get(*k) != a.get(*k))
             .cloned()
             .collect();
+        // One that is no value to this version is named by its bytes.
+        let none = BTreeMap::new();
+        let b = before.as_ref().map_or(&none, |s| &s.unreadable);
+        let a = after.as_ref().map_or(&none, |s| &s.unreadable);
+        changed.extend(b.keys().chain(a.keys()).filter(|k| b.get(*k) != a.get(*k)).cloned());
         Some(Change {
             is_rel,
-            element_id: if is_rel { format!("r:{id}") } else { self.cdc_node_element_id(id) },
+            element_id: if is_rel { self.own_element_id('r', id) } else { self.cdc_node_element_id(id) },
             operation,
             before,
             after,
@@ -2160,11 +2209,37 @@ impl Graph {
     /// one (ledger L-2348), else `n:<id>`. A read that fails answers the
     /// native form rather than drop the change.
     fn cdc_node_element_id(&self, id: u64) -> String {
-        self.imported_identity_stored(id).ok().flatten().unwrap_or_else(|| format!("n:{id}"))
+        self.imported_identity_stored(id).ok().flatten().unwrap_or_else(|| self.own_element_id('n', id))
+    }
+
+    /// Count a value of property `name` that is none to this version, and log
+    /// it: a line in ten seconds for a name of a graph, with how many it left
+    /// out.
+    fn note_unreadable(&self, name: &str, why: crate::NoValue) {
+        crate::counters::CHANGE_FEED_VALUES_UNREADABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let of = (self.realm().0, self.namespace().0, name.to_string());
+        let told = UNREADABLE_TOLD.lock().unwrap_or_else(|e| e.into_inner()).tell(of, self.wall_ms().unwrap_or(0));
+        if let Some(left_out) = told {
+            engram_observe::log_warn!(
+                "[engram-graph] the change feed gave a change with property `{name}` of realm {} namespace {} as \
+                 unreadable{why} ({left_out} more since the last such line)",
+                self.realm().0,
+                self.namespace().0
+            );
+        }
     }
 
     fn cdc_state(&self, hide: &Withheld, is_rel: bool, id: u64, bytes: &[u8]) -> Option<EntityState> {
         let rec = Record::decode(bytes).ok()?;
+        // A PROPERTY WHOSE BYTES ARE NO VALUE HERE, a newer version's or
+        // damaged, takes neither the change nor the feed with it: the change
+        // is given with the property named as unreadable.
+        let mut unreadable = BTreeMap::new();
+        let mut unread = |name: &str, tagged: &[u8], why: crate::NoValue| {
+            self.note_unreadable(name, why);
+            unreadable.insert(name.to_string(), tagged.to_vec());
+            Ok(())
+        };
         if is_rel {
             let int = |p| match rec.get(p).and_then(crate::decode_prop_opt) {
                 Some(Value::Int(v)) if v >= 0 => Some(v as u64),
@@ -2173,16 +2248,18 @@ impl Graph {
             let (src, dst, ty) = (int(crate::P_SRC)?, int(crate::P_DST)?, int(crate::P_TYPE)?);
             let rel_type = self.token_name("typ:", ty as u32).ok()?;
             let props = self
-                .decode_props_withholding(
+                .decode_props_or(
                     hide,
                     crate::columns::Row::rel(id),
                     &rec,
                     &[crate::P_SRC, crate::P_DST, crate::P_TYPE],
+                    &mut unread,
                 )
                 .ok()?;
             Some(EntityState {
                 labels: Vec::new(),
                 props,
+                unreadable,
                 ends: Some((self.cdc_node_element_id(src), self.cdc_node_element_id(dst))),
                 rel: Some((rel_type, src, dst)),
             })
@@ -2193,11 +2270,12 @@ impl Graph {
             }
             labels.sort();
             let props = self
-                .decode_props_withholding(hide, crate::columns::Row::node(id), &rec, &[crate::P_LABELS])
+                .decode_props_or(hide, crate::columns::Row::node(id), &rec, &[crate::P_LABELS], &mut unread)
                 .ok()?;
             Some(EntityState {
                 labels,
                 props,
+                unreadable,
                 rel: None,
                 ends: None,
             })
@@ -2215,6 +2293,10 @@ impl Change {
             }
             if include_values {
                 m.insert("properties".to_string(), Value::Map(s.props.clone()));
+            }
+            if !s.unreadable.is_empty() {
+                let names: Vec<String> = s.unreadable.keys().cloned().collect();
+                m.insert("unreadable".to_string(), strings(&names));
             }
             Value::Map(m)
         };
@@ -2258,4 +2340,85 @@ fn strings(v: &[String]) -> Value {
 
 fn map<const N: usize>(entries: [(&str, Value); N]) -> Value {
     Value::Map(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+#[cfg(test)]
+mod unreadable_tests {
+    use super::*;
+    use engram_key::{Namespace, Realm};
+    use engram_store::record::PropertyId;
+    use engram_store::StoredValue;
+
+    /// The names under `unreadable` of a change's state `which`, `None` where it has none.
+    fn unreadable(e: &ChangeEvent, which: &str) -> Option<Vec<String>> {
+        let Value::Map(event) = &e.event else { panic!("{:?}", e.event) };
+        let Value::Map(states) = &event["state"] else { panic!("{event:?}") };
+        let Value::Map(state) = &states[which] else { panic!("{states:?}") };
+        let Value::List(names) = state.get("unreadable")? else { panic!("{state:?}") };
+        Some(names.iter().map(|n| if let Value::Str(s) = n { s.clone() } else { panic!("{n:?}") }).collect())
+    }
+
+    /// A CHANGE THIS VERSION CANNOT READ WHOLE IS GIVEN ALL THE SAME, with the property it cannot
+    /// read named and its others as they are, and the feed goes on past it.
+    #[test]
+    fn a_change_with_a_value_a_newer_version_wrote_is_given_and_names_it() {
+        let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+        let start = g.cdc_current().expect("a position");
+        let place = ["Place".to_string()];
+        let props = BTreeMap::from([("at".to_string(), Value::Int(1)), ("k".to_string(), Value::Int(1))]);
+        let id = g.create_node(&place, &props).expect("a node");
+        let token = |name: &str| PropertyId(g.prop_token_peek(name).expect("a token"));
+        // As a newer version leaves it: a list of nothing with a mark behind it.
+        let marked = |mark: u8| vec![0x08, 5, 0, 0, 0, 0, 0, 0, 0, mark];
+        let nodes = g.nodes_prefix();
+        let write = |name: &str, bytes: Vec<u8>| {
+            let (txn, ()) = g.with_txn(g.open_txn(), || {
+                let was = g.shared_store().get_at(&nodes, &id.to_be_bytes(), u64::MAX).expect("the record");
+                let mut rec = Record::decode(&was).expect("decodes");
+                rec.set(token(name), bytes);
+                g.store_put(&nodes, &id.to_be_bytes(), StoredValue::Plain(rec.encode())).expect("put");
+            });
+            g.commit_owned(txn).expect("committed");
+        };
+        let before = crate::counters::CHANGE_FEED_VALUES_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed);
+        write("at", marked(0x90));
+        write("at", marked(0x91));
+        write("k", crate::encode_prop(&Value::Int(2)).expect("encoded"));
+        write("at", crate::encode_prop(&Value::Int(3)).expect("encoded"));
+        g.create_node(&place, &props).expect("another");
+        let events = g.cdc_query(&start, &[], true, 100).expect("the feed goes on");
+        let said: Vec<(String, Vec<String>)> = events
+            .iter()
+            .map(|e| {
+                let Value::Map(m) = &e.event else { panic!("{:?}", e.event) };
+                let (Value::Str(op), Value::List(changed)) = (&m["operation"], &m["changed"]) else { panic!("{m:?}") };
+                (op.clone(), changed.iter().map(|c| if let Value::Str(s) = c { s.clone() } else { panic!("{c:?}") }).collect())
+            })
+            .collect();
+        let named = |op: &str, names: &[&str]| (op.to_string(), names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        let is = [named("c", &["at", "k"]), named("u", &["at"]), named("u", &["at"]), named("u", &["k"]), named("u", &["at"]), named("c", &["at", "k"])];
+        assert_eq!(said, is, "a change with a value this version can't read is lost");
+        let at = || Some(vec!["at".to_string()]);
+        assert_eq!((unreadable(&events[1], "before"), unreadable(&events[1], "after")), (None, at()));
+        assert_eq!((unreadable(&events[2], "before"), unreadable(&events[2], "after")), (at(), at()));
+        assert_eq!((unreadable(&events[4], "before"), unreadable(&events[4], "after")), (at(), None));
+        let after = crate::counters::CHANGE_FEED_VALUES_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after >= before + 3, "counted: {before} to {after}");
+    }
+
+    #[test]
+    fn one_property_is_told_of_once_in_ten_seconds() {
+        let mut told = Told { last: BTreeMap::new() };
+        let of = |ns: u32, name: &str| (1, ns, name.to_string());
+        assert_eq!(told.tell(of(1, "at"), 1_000), Some(0));
+        assert_eq!([told.tell(of(1, "at"), 1_000), told.tell(of(1, "at"), 10_999)], [None, None]);
+        assert_eq!((told.tell(of(1, "to"), 1_001), told.tell(of(2, "at"), 1_002)), (Some(0), Some(0)), "each by itself");
+        assert_eq!(told.tell(of(1, "at"), 11_000), Some(2));
+        assert_eq!(told.tell(of(1, "at"), 500), Some(0), "a clock set back");
+        for i in 0..1_000 {
+            told.tell(of(3, &i.to_string()), 20_000 + i);
+        }
+        assert_eq!(told.last.len(), TOLD_NAMES);
+        assert_eq!(told.tell(of(3, "999"), 21_000), None, "the one told last is forgotten");
+    }
 }

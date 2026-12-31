@@ -315,7 +315,7 @@ expect = "a limit on the list's own row: the roads and the general plan answer a
 [[canary]]
 name = "d3-l2726-friends-of-everybody"
 gate = "D3"
-what = "the friends whose newest messages are merged are not those of the person asked for, where the label is too small for a seek"
+what = "the friends whose newest messages are merged are not those of the person asked for, where the label is too small for a seek and has one node; of a label with more the road is left"
 file = "crates/engram-graph/src/pipeline.rs"
 old = '''
     let anchored: Vec<WherePred> = plan.wheres.iter().filter(|w| w.var == plan.a_var).cloned().collect();
@@ -328,7 +328,7 @@ new = '''
 package = "engram-graph"
 test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
 fn = "the_roads_of_one_schemas_names"
-expect = "the premise: the road takes its own shape"
+expect = "the friends of somebody else were answered with"
 
 [[canary]]
 name = "d3-l2726-one-person-for-all-of-an-id"
@@ -562,7 +562,7 @@ new = '''
 package = "engram-graph"
 test = "a_road_made_for_one_shape_leaves_the_shapes_near_it"
 fn = "a_name_from_a_clause_before"
-expect = "an unwound name, and a column of the collected one's: the roads and the general plan answer apart"
+expect = "a column's name: the roads and the general plan answer apart"
 
 [[canary]]
 name = "d3-l2726-an-order-reads-the-column-that-took-its-name"
@@ -1052,7 +1052,7 @@ new = '''
 package = "engram-graph"
 test = "an_imported_identity_is_the_nodes_element_id"
 fn = "an_imported_node_has_its_own_id_after_a_hop"
-expect = "the end, equal: not by the ids the nodes were imported with, roads true"
+expect = ": not by the ids the nodes were imported with, roads true"
 
 [[canary]]
 name = "d3-l2739-one-name-for-two-ends-is-two-nodes"
@@ -1143,9 +1143,12 @@ old = '''
                 return Ok(());
 '''
 new = '''
-            Some(_) if min == u64::MAX => {
-                counted!("interp.walk of a relationship list that is none matched nothing");
-                return Ok(());
+            Some(_) => {
+                if min == u64::MAX {
+                    counted!("interp.walk of a relationship list that is none matched nothing");
+                    return Ok(());
+                }
+                None
 '''
 
 [[canary.must_fail]]
@@ -1165,6 +1168,7 @@ old = '''
     }
 '''
 new = '''
+    let _ = &no_node;
     if bound(&rel_pat.var).is_some() {
         return Ok(None);
     }

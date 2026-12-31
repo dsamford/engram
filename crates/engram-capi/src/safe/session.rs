@@ -31,7 +31,9 @@
 //! exactly as if the caller had typed the Cypher. Inside a transaction they
 //! run inside it.
 
-use engram::graph::Direction;
+use std::time::Duration;
+
+use engram::graph::{Direction, Graph};
 use engram::{Credentials, Error, ErrorCode, RunOptions, Session, TxOptions};
 use engram_observe::sometimes;
 
@@ -39,7 +41,7 @@ use super::consts;
 use super::errors::{nul_terminated, text_of};
 use super::eve;
 use super::handles::{self, Kind};
-use super::objects::{Latch, Object};
+use super::objects::{Latch, Object, SessionObject};
 use super::results;
 
 /// A session, and the text it has handed out.
@@ -49,15 +51,36 @@ pub(crate) struct SessionState {
     /// the next call that hands one out — which is why the header says a
     /// bookmark's pointer lives until the next call on its session.
     bookmark: Vec<u8>,
+    /// How long each statement, typed operation or transaction begun from now
+    /// on may take ([`set_timeout`]).
+    timeout: Option<Duration>,
+}
+
+impl SessionState {
+    /// The session's typed operations, held to its time. One in a transaction
+    /// is held to the time the transaction was begun with.
+    fn graph(&mut self) -> Result<Graph<'_>, Error> {
+        let timeout = self.timeout;
+        let graph = self.session.graph();
+        match timeout {
+            Some(t) => graph.within(t),
+            None => Ok(graph),
+        }
+    }
 }
 
 fn issue(session: Session) -> Result<u64, Error> {
+    let stopper = session.stopper();
     handles::insert(
         Kind::Session,
-        Object::Session(Latch::new(SessionState {
-            session,
-            bookmark: nul_terminated(""),
-        })),
+        Object::Session(SessionObject {
+            state: Latch::new(SessionState {
+                session,
+                bookmark: nul_terminated(""),
+                timeout: None,
+            }),
+            stopper,
+        }),
     )
 }
 
@@ -66,9 +89,14 @@ fn database(db: u64) -> Result<engram::Database, Error> {
     Ok(entry.object().database()?.db().clone())
 }
 
+/// Run `f` on the session: refused from inside an embedding function of its
+/// database, whatever `f` would do.
 fn with<R>(session: u64, f: impl FnOnce(&mut SessionState) -> Result<R, Error>) -> Result<R, Error> {
     let entry = handles::get(session, &[Kind::Session])?;
-    entry.object().session()?.with(f)
+    entry.object().session()?.with(|state| {
+        state.session.refused_in_its_embedder()?;
+        f(state)
+    })
 }
 
 fn unknown_flags(what: &str, flags: u32, known: u32) -> Result<(), Error> {
@@ -150,6 +178,13 @@ fn credentials<'a>(scheme: &str, principal: &'a str, credential: &'a str) -> Res
 /// Close a session. A transaction still open on it is rolled back.
 pub(crate) fn close(session: u64) -> Result<(), Error> {
     let entry = handles::get_even_if_broken(session, &[Kind::Session])?;
+    // Asked before it is taken: refused, it is still the caller's. One a call
+    // panicked on answers another error, and is freed.
+    if let Err(e) = entry.object().session()?.with(|state| state.session.refused_in_its_embedder()) {
+        if e.code() == ErrorCode::Busy {
+            return Err(e);
+        }
+    }
     let mut state = entry.object().session()?.take()?;
     handles::remove(session, &[Kind::Session])?;
     // A session a call panicked on is asked for nothing more. What the
@@ -186,7 +221,8 @@ pub(crate) fn run(session: u64, text: &str, params: &[u8], flags: u32) -> Result
             }
             state.session.run_in_transaction(text, params)?
         } else {
-            let options = if read_only { RunOptions::read_only() } else { RunOptions::default() };
+            let mut options = if read_only { RunOptions::read_only() } else { RunOptions::default() };
+            options.timeout = state.timeout;
             state.session.run_with(text, params, &options)?.into_result_set()
         };
         results::of_set(set)
@@ -201,7 +237,47 @@ pub(crate) fn begin(session: u64, flags: u32, as_of: &str) -> Result<(), Error> 
     if !as_of.is_empty() {
         options.as_of = Some(as_of.to_string());
     }
-    with(session, |state| state.session.begin_detached(&options))
+    with(session, |state| {
+        options.timeout = state.timeout;
+        state.session.begin_detached(&options)
+    })
+}
+
+/// Begin a transaction on the graph as it is once it has reached each of
+/// `bookmarks`, an encoded list of strings.
+pub(crate) fn begin_after(session: u64, flags: u32, bookmarks: &[u8]) -> Result<(), Error> {
+    unknown_flags("engram_session_begin_after", flags, consts::ENGRAM_TX_READ_ONLY)?;
+    let mut options = TxOptions::default();
+    options.read_only = flags & consts::ENGRAM_TX_READ_ONLY != 0;
+    options.bookmarks = eve::decode_strings("the bookmarks", bookmarks)?;
+    with(session, |state| {
+        options.timeout = state.timeout;
+        state.session.begin_detached(&options)
+    })
+}
+
+/// Hold what is run on the session from now on to `milliseconds`: 0 is no time
+/// of its own.
+pub(crate) fn set_timeout(session: u64, milliseconds: u64) -> Result<(), Error> {
+    with(session, |state| {
+        if state.session.in_detached_transaction() {
+            return Err(Error::new(
+                ErrorCode::TransactionState,
+                "a transaction's time runs from its beginning: set it before engram_session_begin",
+            ));
+        }
+        state.timeout = (milliseconds > 0).then(|| Duration::from_millis(milliseconds));
+        Ok(())
+    })
+}
+
+/// Stop what the session runs, whoever waits for it. The one call on a session
+/// that takes no latch: it would find it held whenever there is something to
+/// stop. The entry it looked up keeps the stopper alive through a free on
+/// another thread, and a stopper whose session has gone stops nothing.
+pub(crate) fn stop(session: u64) -> Result<bool, Error> {
+    let entry = handles::get(session, &[Kind::Session])?;
+    Ok(entry.object().session_stopper()?.stop())
 }
 
 /// Commit the session's transaction, and hand its bookmark to `put` —
@@ -251,14 +327,14 @@ pub(crate) fn node_create(session: u64, labels: &[u8], properties: &[u8]) -> Res
     let labels = eve::decode_strings("the labels", labels)?;
     let properties = eve::decode_map("the properties", properties)?;
     with(session, |state| {
-        state.session.graph().create_node(&label_refs(&labels), properties)
+        state.graph()?.create_node(&label_refs(&labels), properties)
     })
 }
 
 /// The node with this id: a result of one row, or of none.
 pub(crate) fn node_get(session: u64, id: u64) -> Result<u64, Error> {
     with(session, |state| {
-        let found = state.session.graph().node(id)?;
+        let found = state.graph()?.node(id)?;
         results::of_rows(&["n"], found.into_iter().map(|v| vec![v.into_engine()]).collect())
     })
 }
@@ -266,24 +342,24 @@ pub(crate) fn node_get(session: u64, id: u64) -> Result<u64, Error> {
 /// Set properties on a node, keeping the others. Whether there was one.
 pub(crate) fn node_set_properties(session: u64, id: u64, properties: &[u8]) -> Result<bool, Error> {
     let properties = eve::decode_map("the properties", properties)?;
-    with(session, |state| state.session.graph().set_node_properties(id, properties))
+    with(session, |state| state.graph()?.set_node_properties(id, properties))
 }
 
 /// Delete a node. Whether there was one.
 pub(crate) fn node_delete(session: u64, id: u64, detach: bool) -> Result<bool, Error> {
-    with(session, |state| state.session.graph().delete_node(id, detach))
+    with(session, |state| state.graph()?.delete_node(id, detach))
 }
 
 /// Add labels to a node. Whether there was one.
 pub(crate) fn node_add_labels(session: u64, id: u64, labels: &[u8]) -> Result<bool, Error> {
     let labels = eve::decode_strings("the labels", labels)?;
-    with(session, |state| state.session.graph().add_labels(id, &label_refs(&labels)))
+    with(session, |state| state.graph()?.add_labels(id, &label_refs(&labels)))
 }
 
 /// Remove labels from a node. Whether there was one.
 pub(crate) fn node_remove_labels(session: u64, id: u64, labels: &[u8]) -> Result<bool, Error> {
     let labels = eve::decode_strings("the labels", labels)?;
-    with(session, |state| state.session.graph().remove_labels(id, &label_refs(&labels)))
+    with(session, |state| state.graph()?.remove_labels(id, &label_refs(&labels)))
 }
 
 /// Create a relationship. Returns its id.
@@ -296,21 +372,21 @@ pub(crate) fn relationship_create(
 ) -> Result<u64, Error> {
     let properties = eve::decode_map("the properties", properties)?;
     with(session, |state| {
-        state.session.graph().create_relationship(start, rel_type, end, properties)
+        state.graph()?.create_relationship(start, rel_type, end, properties)
     })
 }
 
 /// The relationship with this id: a result of one row, or of none.
 pub(crate) fn relationship_get(session: u64, id: u64) -> Result<u64, Error> {
     with(session, |state| {
-        let found = state.session.graph().relationship(id)?;
+        let found = state.graph()?.relationship(id)?;
         results::of_rows(&["r"], found.into_iter().map(|v| vec![v.into_engine()]).collect())
     })
 }
 
 /// Delete a relationship. Whether there was one.
 pub(crate) fn relationship_delete(session: u64, id: u64) -> Result<bool, Error> {
-    with(session, |state| state.session.graph().delete_relationship(id))
+    with(session, |state| state.graph()?.delete_relationship(id))
 }
 
 /// A node's neighbours: a result of one row a relationship followed.
@@ -330,7 +406,7 @@ pub(crate) fn neighbors(session: u64, id: u64, direction: i32, rel_type: &str) -
         }
     };
     with(session, |state| {
-        results::of_set(state.session.graph().neighbors(id, direction, optional(rel_type))?)
+        results::of_set(state.graph()?.neighbors(id, direction, optional(rel_type))?)
     })
 }
 
@@ -338,36 +414,36 @@ pub(crate) fn neighbors(session: u64, id: u64, direction: i32, rel_type: &str) -
 pub(crate) fn find_nodes(session: u64, label: &str, property: &str, value: &[u8]) -> Result<u64, Error> {
     let value = eve::decode_value("the value", value)?;
     with(session, |state| {
-        results::of_set(state.session.graph().find_nodes(label, property, value)?)
+        results::of_set(state.graph()?.find_nodes(label, property, value)?)
     })
 }
 
 /// How many nodes there are, carrying a label or of any.
 pub(crate) fn count_nodes(session: u64, label: &str) -> Result<u64, Error> {
-    with(session, |state| state.session.graph().count_nodes(optional(label)))
+    with(session, |state| state.graph()?.count_nodes(optional(label)))
 }
 
 /// How many relationships there are, of a type or of any.
 pub(crate) fn count_relationships(session: u64, rel_type: &str) -> Result<u64, Error> {
-    with(session, |state| state.session.graph().count_relationships(optional(rel_type)))
+    with(session, |state| state.graph()?.count_relationships(optional(rel_type)))
 }
 
 /// The nearest nodes in a vector index.
 pub(crate) fn vector_search(session: u64, index: &str, vector: Vec<f32>, k: u32) -> Result<u64, Error> {
     with(session, |state| {
-        results::of_set(state.session.graph().vector_search(index, vector, k)?)
+        results::of_set(state.graph()?.vector_search(index, vector, k)?)
     })
 }
 
 /// The nodes matching a query in a full-text index.
 pub(crate) fn fulltext_search(session: u64, index: &str, query: &str) -> Result<u64, Error> {
     with(session, |state| {
-        results::of_set(state.session.graph().fulltext_search(index, query)?)
+        results::of_set(state.graph()?.fulltext_search(index, query)?)
     })
 }
 
 /// Call a procedure with arguments, in order.
 pub(crate) fn call(session: u64, name: &str, arguments: &[u8]) -> Result<u64, Error> {
     let arguments = eve::decode_list("the arguments", arguments)?;
-    with(session, |state| results::of_set(state.session.graph().call(name, arguments)?))
+    with(session, |state| results::of_set(state.graph()?.call(name, arguments)?))
 }

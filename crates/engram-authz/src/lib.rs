@@ -70,7 +70,7 @@ pub use authn::{
 };
 pub use catalogue::{
     AUTHZ_NS, ApprovalError, CATALOGUE_KINDS, CatalogueError, CatalogueRow, MAX_COLUMN_GENERATIONS, MAX_RESEAL_GENERATIONS,
-    PendingRequest, RequestOp,
+    PendingRequest, RequestOp, is_later_right, passed_over_identity, right_number,
 };
 pub use identity::{AuthMethod, CertSerial, Credentials, OwnedCredentials, PeerCert, Principal, PrincipalParts};
 pub use model::{

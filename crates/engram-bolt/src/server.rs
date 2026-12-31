@@ -130,6 +130,10 @@ pub struct StatementTiming {
     /// waiting for another's build of one, by kind
     /// ([`engram_graph::SPENT_NAMES`], ledger L-2710), in microseconds.
     pub spent_us: [u64; engram_graph::SPENT_KINDS],
+    /// The blocks it read from segment files, its helper threads' with its
+    /// own, and the time inside those reads, summed over the threads (ledger
+    /// L-2782).
+    pub disk: engram_store::DiskReads,
 }
 
 /// How many statement texts a connection remembers the shape digest of
@@ -166,6 +170,8 @@ pub fn run_ended<T>(result: &Result<T, RunError>, stopped: Option<crate::stateme
         Err(RunError::Eval(_)) => "error eval",
         Err(RunError::Graph(_)) => "error graph",
         Err(RunError::Unsupported(_)) => "error unsupported",
+        Err(RunError::NoProcedure(_)) => "error no such procedure",
+        Err(RunError::NoFunction(_)) => "error no such function",
         Err(RunError::Semantic(_)) => "error semantic",
         Err(RunError::Forbidden(_)) => "error forbidden",
         Err(RunError::MemoryPressure { .. }) => "error memory pressure",
@@ -215,6 +221,7 @@ impl StatementTimer {
         self.commit_us.set(0);
         self.attempts.set(0);
         let _ = engram_graph::take_spent();
+        let _ = engram_store::take_disk_reads();
     }
 
     fn parsed(&mut self) {
@@ -281,6 +288,7 @@ impl StatementTimer {
             shape_text,
             ended,
             spent_us: [0; engram_graph::SPENT_KINDS],
+            disk: engram_store::DiskReads::default(),
         });
     }
 
@@ -314,6 +322,7 @@ impl StatementTimer {
             shape_text,
             ended,
             spent_us: engram_graph::take_spent(),
+            disk: engram_store::take_disk_reads(),
         });
     }
 
@@ -687,6 +696,29 @@ pub fn set_wall_clock_probe(probe: Box<dyn Fn() -> u64 + Send + Sync>) {
     let _ = WALL_CLOCK_PROBE.set(probe);
 }
 
+/// The record of one file's openings by the statement `by`, `how` before how they
+/// ended.
+fn import_event(
+    i: engram_graph::load_csv::ImportRecord,
+    how: &str,
+    by: engram_audit::StatementDigest,
+) -> engram_audit::AuditEvent {
+    engram_audit::AuditEvent::Import(Box::new(engram_audit::ImportAccess {
+        graph: engram_audit::SchemaName(format!("{}/{}", i.realm.0, i.ns.0)),
+        file: i.file,
+        openings: i.openings,
+        bytes: i.bytes,
+        records: i.records,
+        left_out: i.left_out,
+        same_headers: i.same_headers,
+        ended: format!("{how}{}", i.ended),
+        statement: by,
+    }))
+}
+
+/// What `LOAD CSV` says in the log, held to a line for each kind in ten seconds.
+static CSV_LINES: engram_graph::csv_source::HeldLines = engram_graph::csv_source::HeldLines::new();
+
 fn wall_ms() -> Option<u64> {
     WALL_CLOCK_PROBE.get().map(|f| f())
 }
@@ -923,6 +955,12 @@ struct TxnSlot {
     /// What it holds between its statements, counted against the server's
     /// memory while a ceiling is governed.
     memory: engram_graph::stmt_memory::TxnCharge,
+    /// Its place among the transactions the server lists, from its BEGIN to
+    /// its end; one on a point-in-time view, which has no `txn`, has one too.
+    listed: Option<crate::statements::listing::OpenTransaction>,
+    /// The graph it was opened on and the coordinate it was opened under,
+    /// from its opening to its end, while a statement of it runs too.
+    on: Option<(std::sync::Arc<Graph>, (Realm, Namespace))>,
 }
 
 impl TxnSlot {
@@ -957,7 +995,8 @@ impl TxnSlot {
         *self.lock() = Some(txn);
     }
 
-    /// Open `txn`, counted against the server's memory for `graph`'s realm
+    /// Open `txn` on `graph`, which it keeps until it ends, under
+    /// `coordinate`: counted against the server's memory for the graph's realm
     /// while a ceiling is governed: a stop while it is idle rolls it back,
     /// and lets go of the view of its snapshot `view` holds with it.
     /// Named on the server's memory lines as `name` says: the connection it
@@ -965,10 +1004,11 @@ impl TxnSlot {
     fn open(
         &mut self,
         txn: GraphTxn,
-        graph: &Graph,
+        (graph, coordinate): (&std::sync::Arc<Graph>, (Realm, Namespace)),
         name: Option<std::sync::Arc<engram_graph::stmt_memory::StatementName>>,
         view: Option<std::sync::Weak<std::sync::Mutex<SnapshotHeld>>>,
     ) {
+        self.on = Some((std::sync::Arc::clone(graph), coordinate));
         self.txn = std::sync::Arc::new(std::sync::Mutex::new(Some(txn)));
         self.memory = engram_graph::stmt_memory::hold_transaction(graph, name);
         if self.memory.counted() {
@@ -1000,11 +1040,19 @@ impl TxnSlot {
         }
     }
 
-    /// End the transaction: taken out, and counted no more.
-    fn end(&mut self) -> Option<GraphTxn> {
+    /// End the transaction: taken out with the graph it was opened on, and
+    /// counted no more.
+    fn end(&mut self) -> Option<OpenTxn> {
         let txn = self.take();
         self.memory = engram_graph::stmt_memory::TxnCharge::none();
-        txn
+        self.listed = None;
+        let on = self.on.take();
+        let (txn, (graph, coordinate)) = (txn?, on?);
+        Some(OpenTxn {
+            graph,
+            coordinate,
+            txn,
+        })
     }
 
     /// Keep it from the memory reclaim while a message of its session runs:
@@ -1033,6 +1081,15 @@ struct Stream {
     /// from the reclaim while the transaction commits, and never dropped
     /// once what it wrote took effect (ledger L-2056's review).
     of_txn: bool,
+    /// The graphs its rows were read from, each asked before a PULL sends
+    /// one. `None` for a statement that administered.
+    on: Option<std::sync::Arc<crate::statements::ends::On>>,
+    /// The name of the database its statement ran on, told by the SUCCESS
+    /// that ends it: the session may stand elsewhere by then.
+    database: String,
+    /// The number its nodes' and relationships' element ids name, where it
+    /// ran on a database that is not a home (`Graph::ids_number`).
+    ids_number: Option<u32>,
     at: usize,
     /// The point its bookmark names: taken as the statement was answered
     /// ([`BoltServer::answered_point`]), not as its last record is pulled.
@@ -1076,6 +1133,11 @@ pub struct TakenResult {
     /// encodes as that node's element id in place of `n:<id>`. Empty on a
     /// graph with none.
     pub node_identities: std::collections::BTreeMap<u64, String>,
+    /// The number the element ids of the result's own nodes and relationships
+    /// name, where it is of a database beside its namespace's home:
+    /// `n:<number>:<id>`. Without it an id given back at home would find
+    /// another node.
+    pub ids_number: Option<u32>,
     /// What the statement changed (ledger L-2371), as a `PULL`'s last
     /// SUCCESS would have said it in `stats`.
     pub counts: engram_graph::StatementCounts,
@@ -1338,21 +1400,13 @@ struct PendingAnswer {
 
 /// The Bolt session, one per connection. Bound to a graph coordinate.
 pub struct BoltServer {
-    /// The graph this session is bound to — the default coordinate until
-    /// HELLO declares a namespace, then re-resolved.
-    graph: std::sync::Arc<Graph>,
-    /// What an authenticating session holds while LOGON has bound it no
-    /// graph: the default graph the server resolved at boot and handed in.
-    /// A session that administers and reads nothing holds it, and LOGOFF
-    /// returns every session to it (remediation plan L4), so a LOGON that
-    /// binds nothing never inherits the graph the principal before it bound.
-    /// No statement runs on it: authorization refuses any that needs a graph
-    /// on a session bound to none.
-    placeholder: std::sync::Arc<Graph>,
-    /// The coordinate the session asked for its graph by — what each
-    /// statement's key view names as its own (remediation plan NEW-1), and
-    /// what the engine then checks the graph it was handed against.
-    coordinate: (Realm, Namespace),
+    /// The graph this session stands on: the one it is bound to, the default
+    /// coordinate's until HELLO or LOGON binds another, or the database its
+    /// transaction or its statement named.
+    at: Standing,
+    /// The way to the databases of the session's namespace
+    /// ([`BoltServer::set_databases`]); `None`: there is the home alone.
+    databases: Option<std::sync::Arc<dyn DatabaseDoor>>,
     resolver: std::sync::Arc<GraphResolver>,
     /// The client certificate the transport verified, if any: shared with
     /// each result the session holds, so the watchdog can let go of them
@@ -1433,6 +1487,11 @@ pub struct BoltServer {
     /// statement and kept: each statement after starts and ends under the
     /// place's own lock alone ([`crate::statements::StatementRegistry::begin_at`]).
     statement_place: Option<std::sync::Arc<crate::statements::StatementHandle>>,
+    /// What a listing of the server's transactions says of this session
+    /// (`transactions.rs`), once a statement of it has run.
+    told: Option<std::sync::Arc<crate::statements::listing::Told>>,
+    /// The graphs the session, and the statement it runs, stand on.
+    stands: ends::Stands,
     /// The id HELLO reports to the driver, when the adapter supplied one. See
     /// [`BoltServer::set_client_connection_id`].
     client_connection_id: Option<String>,
@@ -1474,6 +1533,9 @@ pub struct BoltServer {
     /// write rights are not kept for its transaction's COMMIT, as it writes
     /// nothing.
     describing: bool,
+    /// The procedures the session may call, by the rights the last
+    /// `SHOW PROCEDURES` it sent was authorized with: what that lists.
+    callable: std::cell::RefCell<Option<callable::Names>>,
     /// What the statement running now decrypted of the graph's encrypted
     /// properties — for `AUDIT READS`, written once the statement is done.
     column_report: std::cell::RefCell<engram_graph::ColumnReport>,
@@ -1493,6 +1555,8 @@ pub struct BoltServer {
     /// answered: a refusal a driver retries is then answered as one it does
     /// not ([`TookEffect`], ledger L-1947).
     took_effect: Option<TookEffect>,
+    /// The batches it had committed when its run ended, while it is answered.
+    batches_committed: engram_graph::BatchesCommitted,
     /// The session's last statement text and its digest, for the storm key
     /// ([`BoltServer::storm_key`]): kept for a text of
     /// [`STORM_MEMO_TEXT_BYTES`] or shorter alone.
@@ -1508,6 +1572,9 @@ pub struct BoltServer {
     /// The namespaces a statement may read besides its own graph, resolved
     /// by the server; `None` — a statement reads its own graph only.
     sources: Option<std::sync::Arc<SourceResolver>>,
+    /// What runs a statement on databases for a session that does not log on
+    /// ([`BoltServer::set_open_databases`]).
+    open_databases: Option<std::sync::Arc<dyn OpenDatabases>>,
     /// The running statement's federation, when it reads another namespace.
     statement_federation: Option<std::sync::Arc<engram_graph::Federation>>,
     /// What the running statement may see of its graph, when that is less
@@ -1663,6 +1730,13 @@ enum TookEffect {
     /// The statement's serialisable autocommit committed it: an audited
     /// read's record, and a file export's, are taken once it has.
     Committed,
+    /// Batches of its `CALL { .. } IN TRANSACTIONS` committed, and then it was
+    /// refused: they stand. `alone` where nothing it wrote after them does; a
+    /// failure of the store does not say what became of the last commit.
+    InBatches {
+        /// Whether they alone stand.
+        alone: bool,
+    },
     /// An administrative statement its executor carried out: its result is
     /// charged once it has.
     CarriedOut,
@@ -1675,14 +1749,64 @@ enum TookEffect {
 }
 
 impl TookEffect {
-    /// The refusal of a statement that took effect so, `message` saying why
-    /// it was refused: what took effect, and that running it again does it
+    /// `done`, the batches a statement committed, as it is told of them.
+    fn batches(done: engram_graph::BatchesCommitted) -> String {
+        let some = |n: u64, one: &str, more: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {more}") };
+        format!(
+            "{} of its CALL {{ ... }} IN TRANSACTIONS, of {}",
+            some(done.batches, "batch", "batches"),
+            some(done.rows, "row", "rows")
+        )
+    }
+
+    /// What is said of all it wrote after its batches.
+    fn after_them(alone: bool) -> &'static str {
+        if alone { ", and nothing it wrote after them does" } else { "" }
+    }
+
+    /// What stands of a statement that failed once it had taken effect so,
+    /// `done` the batches it had committed; `None` where its commit is not known
+    /// to have published anything of its own.
+    fn stands(self, done: engram_graph::BatchesCommitted) -> Option<String> {
+        match self {
+            TookEffect::Committed if done.batches == 0 => None,
+            TookEffect::Committed => {
+                Some("What it wrote was committed and stands: run again as it is, it writes it again.".into())
+            }
+            TookEffect::InBatches { alone } => Some(format!(
+                "What {}, had committed by then stands{}: run again as it is, it writes them again.",
+                Self::batches(done),
+                Self::after_them(alone)
+            )),
+            TookEffect::Published => Some(
+                "What it had written by then stands, published as it ran, since serialisable autocommit is off: run \
+                 again as it is, it writes it again."
+                    .into(),
+            ),
+            TookEffect::CarriedOut | TookEffect::Declared => {
+                Some("What it had done by then stands: run again as it is, it finds it done.".into())
+            }
+        }
+    }
+
+    /// The refusal of a statement that took effect so, `done` the batches it
+    /// had committed and `message` saying why it was refused: what took
+    /// effect, and that running it again does it
     /// again. `message` is the transient refusal's, whose advice to retry is
     /// left out ([`without_retry_advice`]): it would tell the client to run
     /// again what the rest says is not one to run again.
-    fn refusal(self, message: &str) -> String {
+    fn refusal(self, message: &str, done: engram_graph::BatchesCommitted) -> String {
         let message = without_retry_advice(message);
+        let batches;
         let (what, again) = match self {
+            TookEffect::InBatches { alone } => {
+                batches = format!(
+                    "what {}, had committed before it was refused stands{}",
+                    Self::batches(done),
+                    Self::after_them(alone)
+                );
+                (batches.as_str(), "it writes them again")
+            }
             TookEffect::Published => (
                 "what it wrote before it was refused was published as it ran: serialisable autocommit is off, as \
                  --bulk-ingest sets it, so no transaction held its writes back",
@@ -1764,7 +1888,13 @@ pub const PANIC_MESSAGE: &str = "the statement ended in an internal error and it
 /// are each listed, which this crate's tests hold to.
 pub const FAILURE_CODES: &[&str] = &[
     "Engram.ClientError.Follower.AlreadyApplied",
+    "Neo.ClientError.Database.DatabaseLimitReached",
     "Neo.ClientError.Database.DatabaseNotFound",
+    "Neo.ClientError.Database.ExistingDatabaseFound",
+    "Neo.ClientError.General.WriteOnReadOnlyAccessDatabase",
+    "Neo.ClientError.Procedure.ProcedureCallFailed",
+    "Neo.ClientError.Procedure.ProcedureNotFound",
+    "Neo.ClientError.Procedure.ProcedureTimedOut",
     "Neo.ClientError.Request.Invalid",
     "Neo.ClientError.Schema.ConstraintAlreadyExists",
     "Neo.ClientError.Schema.ConstraintCreationFailed",
@@ -1780,6 +1910,8 @@ pub const FAILURE_CODES: &[&str] = &[
     "Neo.ClientError.Security.Unauthorized",
     "Neo.ClientError.Statement.AccessMode",
     "Neo.ClientError.Statement.ArgumentError",
+    "Neo.ClientError.Statement.ArithmeticError",
+    "Neo.ClientError.Statement.EntityNotFound",
     "Neo.ClientError.Statement.ExecutionFailed",
     "Neo.ClientError.Statement.InvalidUsage",
     "Neo.ClientError.Statement.NotSupported",
@@ -1796,6 +1928,8 @@ pub const FAILURE_CODES: &[&str] = &[
     "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration",
     "Neo.DatabaseError.General.UnknownError",
     "Neo.DatabaseError.Schema.ConstraintCreationFailed",
+    "Neo.DatabaseError.Schema.ConstraintDropFailed",
+    "Neo.DatabaseError.Schema.IndexDropFailed",
     "Neo.DatabaseError.Statement.ExecutionFailed",
     "Neo.DatabaseError.Transaction.TransactionCommitFailed",
     "Neo.DatabaseError.Transaction.TransactionStartFailed",
@@ -1858,7 +1992,8 @@ const TOOK_EFFECT_CODE: &str = "Neo.ClientError.Statement.ExecutionFailed";
 
 /// Whether a driver's managed transaction runs a statement answered `code`
 /// again: a `TransientError`, but for the statement a closing database
-/// cancelled, which the drivers do not retry. The server decides with it
+/// cancelled, which the drivers do not retry: all take it for a client's
+/// error but .NET's, which does so only below Bolt 5. The server decides with it
 /// which refusals may be answered as ones to run again, and
 /// [`Client::execute_write`](crate::client::Client::execute_write) runs its
 /// work again by it, as a driver's managed transaction does.
@@ -1893,6 +2028,15 @@ pub(crate) fn commit_failure(e: &engram_graph::GraphError) -> (&'static str, &'s
             "Neo.ClientError.Schema.ConstraintValidationFailed",
             "the transaction would break a constraint and nothing was published",
         ),
+        engram_graph::GraphError::Cancelled => (
+            "Neo.ClientError.Transaction.Terminated",
+            "the commit was stopped and nothing was published",
+        ),
+        // Its records may be in the log, where a start finds them.
+        engram_graph::GraphError::Store(engram_store::StoreError::Durability(_)) => (
+            "Neo.DatabaseError.Transaction.TransactionCommitFailed",
+            "the store could not make the transaction durable",
+        ),
         engram_graph::GraphError::Store(_) => (
             "Neo.DatabaseError.Transaction.TransactionCommitFailed",
             "the store could not publish the transaction; nothing was published",
@@ -1920,6 +2064,18 @@ pub(crate) fn schema_commit_failure(e: &engram_graph::GraphError) -> (&'static s
             "a constraint the transaction created could not be built over the graph's data, and nothing of the \
              transaction was published",
         ),
+        engram_graph::GraphError::SchemaRefused(r)
+            if matches!(
+                r.code,
+                engram_graph::SchemaRefusalCode::IndexDropFailed | engram_graph::SchemaRefusalCode::ConstraintDropFailed
+            ) =>
+        {
+            (
+                r.code.status(),
+                "a schema statement of the transaction drops an index or a constraint that is not there, and nothing \
+                 of the transaction was published",
+            )
+        }
         engram_graph::GraphError::SchemaRefused(r) => (
             r.code.status(),
             "a schema statement of the transaction found its rule, an equivalent one or its name made by another \
@@ -2005,6 +2161,9 @@ pub fn statement_failure_code(e: &RunError, parsed: &engram_cypher::Stmt) -> &'s
         // once they stand still it is answered (ledger L-1803).
         // No key was asked for either.
         RunError::Graph(engram_graph::GraphError::ColumnsChanged) => "Neo.TransientError.Transaction.Outdated",
+        // A batch's conflict it was not given the wait to try again
+        // after: a conflict all the same.
+        RunError::Graph(engram_graph::GraphError::TooManyWait) => "Neo.TransientError.Transaction.Outdated",
         // Neo4j's code for a statement whose kind its explicit
         // transaction's type forbids (ledger L-2370): a schema
         // statement and one that may write never share one.
@@ -2033,15 +2192,19 @@ pub fn statement_failure_code(e: &RunError, parsed: &engram_cypher::Stmt) -> &'s
             "Neo.TransientError.General.ProviderUnavailable"
         }
         RunError::Unsupported(_) => "Neo.ClientError.Statement.NotSupported",
+        RunError::NoProcedure(_) => "Neo.ClientError.Procedure.ProcedureNotFound",
+        // Neo4j's front end reports it, as a statement it cannot read.
+        RunError::NoFunction(_) => "Neo.ClientError.Statement.SyntaxError",
         RunError::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
         RunError::Forbidden(_) => "Neo.ClientError.Security.Forbidden",
-        RunError::Eval(_) => "Neo.ClientError.Statement.ArgumentError",
-        RunError::Graph(_) => "Neo.ClientError.Statement.ExecutionFailed",
+        RunError::Eval(e) => codes::of_eval(e),
+        RunError::Graph(e) => codes::of_graph(e),
         // The saturation marker is stage-internal control flow;
         // one leaking here is an engine bug, reported as such.
         RunError::Saturated => "Neo.DatabaseError.Statement.ExecutionFailed",
-        // The handler answers these two first: a stop with why it was
-        // stopped, and the ceiling with the time to retry after.
+        // The handler answers these two first, and a kind stopped too often:
+        // a stop with why it was stopped, and the others with the time to
+        // retry after.
         RunError::Cancelled => "Neo.ClientError.Transaction.Terminated",
         RunError::MemoryPressure { .. } => "Neo.TransientError.General.MemoryPoolOutOfMemoryError",
         // Refused past its share of what the server allows
@@ -2052,9 +2215,11 @@ pub fn statement_failure_code(e: &RunError, parsed: &engram_cypher::Stmt) -> &'s
             sometimes!("bolt.a statement refused or stopped for memory was answered as retryable", true);
             "Neo.TransientError.General.MemoryPoolOutOfMemoryError"
         }
-        // Its kind was stopped three times in a minute: not one
-        // a driver's retry loop runs again at once.
-        RunError::StoppedTooOften => "Neo.ClientError.Statement.ExecutionFailed",
+        // Its kind was stopped three times in a minute, and is refused for a
+        // while: the server's want of memory and not the statement's fault, so
+        // a driver runs it again. The handler answers it first, with a wait
+        // that outlasts the refusal.
+        RunError::StoppedTooOften => "Neo.TransientError.General.MemoryPoolOutOfMemoryError",
         // Neo4j's codes for a hint it refuses (ledger L-2124): a
         // label its variable does not carry, or no such index.
         RunError::HintRefused(h) if !h.on_pattern => "Neo.ClientError.Statement.SyntaxError",
@@ -2092,6 +2257,8 @@ mod statement_failure_code_tests {
             RunError::Eval(_)
             | RunError::Graph(_)
             | RunError::Unsupported(_)
+            | RunError::NoProcedure(_)
+            | RunError::NoFunction(_)
             | RunError::Semantic(_)
             | RunError::Forbidden(_)
             | RunError::Cancelled
@@ -2128,6 +2295,13 @@ mod statement_failure_code_tests {
                 "Neo.TransientError.Transaction.MaximumTransactionLimitReached",
             ),
             (RunError::Graph(GraphError::LogRewritten), write, "Neo.TransientError.Transaction.Outdated"),
+            // Not known to stand or not: no driver runs it again.
+            (
+                RunError::Graph(GraphError::Store(engram_store::StoreError::Durability("x".into()))),
+                write,
+                "Neo.ClientError.Statement.ExecutionFailed",
+            ),
+            (RunError::Graph(GraphError::TooManyWait), write, "Neo.TransientError.Transaction.Outdated"),
             (RunError::Graph(GraphError::ColumnsChanged), write, "Neo.TransientError.Transaction.Outdated"),
             (
                 RunError::Graph(GraphError::TransactionType("a schema statement after a write")),
@@ -2173,9 +2347,52 @@ mod statement_failure_code_tests {
             (RunError::Unsupported("a point index".into()), schema, "Neo.ClientError.Statement.NotSupported"),
             (RunError::Semantic("a null in a MERGE".into()), write, "Neo.ClientError.Statement.SemanticError"),
             (RunError::Forbidden("a denied property".into()), write, "Neo.ClientError.Security.Forbidden"),
-            (RunError::Eval(EvalError::DivisionByZero), write, "Neo.ClientError.Statement.ArgumentError"),
-            (RunError::Graph(GraphError::StillConnected(1)), write, "Neo.ClientError.Statement.ExecutionFailed"),
-            (RunError::Graph(GraphError::Missing("node", 1)), write, "Neo.ClientError.Statement.ExecutionFailed"),
+            (RunError::Eval(EvalError::DivisionByZero), write, "Neo.ClientError.Statement.ArithmeticError"),
+            (RunError::Eval(EvalError::Overflow("+")), write, "Neo.ClientError.Statement.ArithmeticError"),
+            (RunError::Eval(EvalError::UnknownVar("n".into())), write, "Neo.ClientError.Statement.ArgumentError"),
+            (
+                RunError::Eval(EvalError::Function { name: "apoc.text.join".into(), detail: "no list".into() }),
+                write,
+                "Neo.ClientError.Procedure.ProcedureCallFailed",
+            ),
+            (
+                RunError::Eval(EvalError::Type { what: "+".into(), got: "boolean".into() }),
+                write,
+                "Neo.ClientError.Statement.TypeError",
+            ),
+            (RunError::Eval(EvalError::DeletedEntity), write, "Neo.ClientError.Statement.EntityNotFound"),
+            (
+                RunError::Eval(EvalError::UnknownFunction("f".into())),
+                write,
+                "Neo.ClientError.Statement.SyntaxError",
+            ),
+            (
+                RunError::Eval(EvalError::Regex { pattern: "[".into(), detail: "open".into() }),
+                write,
+                "Neo.ClientError.Statement.SemanticError",
+            ),
+            (RunError::NoFunction("f".into()), write, "Neo.ClientError.Statement.SyntaxError"),
+            (RunError::NoProcedure("p".into()), write, "Neo.ClientError.Procedure.ProcedureNotFound"),
+            (refused(SchemaRefusalCode::IndexDropFailed), schema, "Neo.DatabaseError.Schema.IndexDropFailed"),
+            (refused(SchemaRefusalCode::IndexNotFound), write, "Neo.ClientError.Schema.IndexNotFound"),
+            (refused(SchemaRefusalCode::ProcedureTimedOut), write, "Neo.ClientError.Procedure.ProcedureTimedOut"),
+            (
+                refused(SchemaRefusalCode::ConstraintDropFailed),
+                schema,
+                "Neo.DatabaseError.Schema.ConstraintDropFailed",
+            ),
+            (RunError::Graph(GraphError::NotStorable("a map".into())), write, "Neo.ClientError.Statement.TypeError"),
+            (
+                RunError::Graph(GraphError::BadPropertyValue("a filter".into())),
+                write,
+                "Neo.ClientError.Statement.ExecutionFailed",
+            ),
+            (
+                RunError::Graph(GraphError::StillConnected(1)),
+                write,
+                "Neo.ClientError.Schema.ConstraintValidationFailed",
+            ),
+            (RunError::Graph(GraphError::Missing("node", 1)), write, "Neo.ClientError.Statement.EntityNotFound"),
             (RunError::Saturated, write, "Neo.DatabaseError.Statement.ExecutionFailed"),
             (RunError::Cancelled, write, "Neo.ClientError.Transaction.Terminated"),
             (
@@ -2193,7 +2410,7 @@ mod statement_failure_code_tests {
                 write,
                 "Neo.TransientError.General.MemoryPoolOutOfMemoryError",
             ),
-            (RunError::StoppedTooOften, write, "Neo.ClientError.Statement.ExecutionFailed"),
+            (RunError::StoppedTooOften, write, "Neo.TransientError.General.MemoryPoolOutOfMemoryError"),
             (RunError::HintRefused(hint(false)), write, "Neo.ClientError.Statement.SyntaxError"),
             (RunError::HintRefused(hint(true)), write, "Neo.ClientError.Schema.IndexNotFound"),
         ]
@@ -2534,6 +2751,9 @@ const FOLLOWER_AT_AHEAD_MS: i64 = 5 * 60 * 1000;
 /// its statements see, if it names one ([`follower_named`]).
 type FollowerNamed = (String, u64, Option<i64>);
 
+/// What a commit came to: an error, and for a conflict what conflicted.
+type Committed = Result<(), (engram_graph::GraphError, Option<engram_store::ConflictInfo>)>;
+
 /// The `engram.follower` a BEGIN names, `{stream: STRING, seq: INTEGER, at:
 /// INTEGER}`, `at` optional, as [`as_of_named`] reads `engram.asOf`: at the
 /// top of the extras or in `tx_metadata`, named in both refused. `at` is the
@@ -2684,20 +2904,35 @@ pub const DEFAULT_SERVER_AGENT: &str = concat!("engram/", env!("CARGO_PKG_VERSIO
 /// (remediation plan L2).
 const UNVERSIONED_SERVER_AGENT: &str = "engram";
 
-/// The one database name a session answers to: its own graph, whichever
-/// coordinate it is bound to. BEGIN, RUN and ROUTE report it as the home
-/// database, and a driver may name it back in a `db` extra; any other name is
-/// refused rather than run on this graph (remediation plan M4).
+/// The name of a session's own graph, whichever coordinate it is bound to:
+/// its home database. BEGIN, RUN and ROUTE report it where no other is in
+/// use, and a driver may name it back in a `db` extra.
 const HOME_DB: &str = "neo4j";
+
+mod callable;
+mod codes;
+mod databases;
+mod ends;
+mod transactions;
+pub use databases::{ALL_PORTIONS_ARE_IN, OpenDatabases, reachable as databases_are_served};
+#[cfg(any(test, feature = "databases-for-test"))]
+pub use databases::serve_databases_for_test;
+mod standing;
+pub use standing::{DatabaseDoor, NamedDatabase, may_open, may_see};
+use standing::{OpenTxn, Standing};
 
 /// Whether an administrative statement only reads the catalogue. Named by
 /// the variants that read, so one added later counts as a change until it is
 /// listed here: a read transaction refuses it.
 fn admin_reads_only(cmd: &engram_cypher::AdminCmd) -> bool {
     use engram_cypher::AdminCmd;
+    if let AdminCmd::OnDatabase { of, .. } = cmd {
+        return admin_reads_only(of);
+    }
     matches!(
         cmd,
         AdminCmd::ShowNamespaces
+            | AdminCmd::Database(engram_cypher::admin::databases::DatabaseCmd::Show(_))
             | AdminCmd::ShowRoles
             | AdminCmd::ShowPrivileges { .. }
             | AdminCmd::ShowRequests
@@ -2761,7 +2996,20 @@ fn plan_summary(plan: &engram_graph::explain::Plan, profiled: bool) -> BTreeMap<
 /// `args.Ran` names the decisions engram made there, the root's
 /// `args.Claimed` the recogniser that claimed the query, and an anchor's
 /// `args.Won` how often each kind of seek or scan answered.
+///
+/// It goes a level down for each operator below another, at most
+/// `PLAN_LEVELS_MAX` and a few: what an operator's own map takes is made in
+/// [`operator_value`], whose frame is gone before the next level's.
 fn plan_value(op: &engram_graph::explain::PlanOperator, root: bool) -> Value {
+    let mut children = Vec::with_capacity(op.children.len());
+    for child in &op.children {
+        children.push(plan_value(child, false));
+    }
+    operator_value(op, root, children)
+}
+
+/// [`plan_value`]'s map of `op` over its `children`, made already.
+fn operator_value(op: &engram_graph::explain::PlanOperator, root: bool, children: Vec<Value>) -> Value {
     let mut args = BTreeMap::new();
     if root {
         let version = Value::Str(env!("CARGO_PKG_VERSION").to_string());
@@ -2783,10 +3031,7 @@ fn plan_value(op: &engram_graph::explain::PlanOperator, root: bool) -> Value {
         "identifiers".to_string(),
         Value::List(op.identifiers.iter().cloned().map(Value::Str).collect::<Vec<_>>().into()),
     );
-    m.insert(
-        "children".to_string(),
-        Value::List(op.children.iter().map(|c| plan_value(c, false)).collect::<Vec<_>>().into()),
-    );
+    m.insert("children".to_string(), Value::List(children.into()));
     if let Some(ran) = &op.ran {
         let int = |n: u64| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
         if !ran.decisions.is_empty() {
@@ -2941,9 +3186,11 @@ impl BoltServer {
         default_graph: std::sync::Arc<Graph>,
     ) -> BoltServer {
         BoltServer {
-            coordinate: default_graph.coordinate(),
-            placeholder: std::sync::Arc::clone(&default_graph),
-            graph: default_graph,
+            at: Standing::new(default_graph),
+            stands: ends::Stands::default(),
+            databases: None,
+            told: None,
+            callable: Default::default(),
             resolver,
             peer: None,
             certificate_standing: None,
@@ -2992,10 +3239,12 @@ impl BoltServer {
             scopes: Default::default(),
             retry_after_ms: None,
             took_effect: None,
+            batches_committed: Default::default(),
             storm_digest: None,
             statement_text: None,
             refusal: None,
             sources: None,
+            open_databases: None,
             statement_federation: None,
             statement_access: None,
             statement_write: None,
@@ -3190,9 +3439,10 @@ impl BoltServer {
     }
 
     /// Give each statement this session runs the verdict Neo4j's compiler would give it, and count and name in the
-    /// log one it would refuse (ledger L-2366, `[diagnostics] type_check = "report"`). Report only: the statement runs
-    /// and answers as it would without it. Shared by every session for the log's rate alone: each keeps its own
-    /// verdicts. Unset, nothing is checked.
+    /// log one it would refuse (ledger L-2366, `[diagnostics] type_check = "report"`), or refuse it before it runs
+    /// (`"refuse"`, [`crate::type_check::TypeCheck::refusing`]). Reported, the statement runs and answers as it would
+    /// without it. Shared by every session for the log's rate alone: each keeps its own verdicts. Unset, nothing is
+    /// checked.
     pub fn set_type_check(&mut self, check: Option<std::sync::Arc<crate::type_check::TypeCheck>>) {
         self.type_check = check;
         self.verdicts.clear();
@@ -3539,6 +3789,12 @@ impl BoltServer {
         self.logged_on.take()
     }
 
+    /// Whether the client has sent bytes this session has not read: what it
+    /// stopped before at a LOGON ([`BoltServer::set_place_at_logon`]).
+    pub fn has_unread(&self) -> bool {
+        !self.inbox.is_empty()
+    }
+
     /// Hold the record of this session's opening, which happened at `at_ms`
     /// and is filed under `realm`, until the session's first record of its
     /// own, and write it just before that one, charged to the share it takes
@@ -3578,7 +3834,7 @@ impl BoltServer {
     /// (decision D8): the one it acts in, as for every other share it is
     /// held to, and before LOGON the realm of its graph.
     fn statement_realm(&self) -> Realm {
-        self.auth.acts_in.unwrap_or_else(|| self.graph.realm())
+        self.auth.acts_in.unwrap_or_else(|| self.at.graph().realm())
     }
 
     /// Whether this session may replay a follower's writes into `realm`
@@ -3593,8 +3849,8 @@ impl BoltServer {
     /// follower role of its graph's realm (ledger L-2349): at its BEGIN, or,
     /// the role taken since, at its COMMIT.
     fn audit_follower_replay_refused(&mut self) {
-        let realm = self.graph.realm();
-        let on = format!("{}/{}", realm.0, self.graph.namespace().0);
+        let realm = self.at.graph().realm();
+        let on = format!("{}/{}", realm.0, self.at.graph().namespace().0);
         self.audit_refusal(
             true,
             engram_audit::AuditEvent::denied(
@@ -3615,8 +3871,8 @@ impl BoltServer {
         &self,
         f: impl FnOnce() -> Result<R, engram_graph::GraphError>,
     ) -> Result<R, engram_graph::GraphError> {
-        let view = engram_store::KeyView::statement(self.coordinate, &[]);
-        if let Some(at_rest) = self.graph.at_rest() {
+        let view = engram_store::KeyView::statement(self.at.coordinate(), &[]);
+        if let Some(at_rest) = self.at.graph().at_rest() {
             if let Err(e) = at_rest.resolve(&view) {
                 return Err(engram_graph::GraphError::Store(engram_store::StoreError::ReadRefused(e)));
             }
@@ -3650,7 +3906,7 @@ impl BoltServer {
                 "`engram.follower`: a follower replay writes: begin it in write access mode".into(),
             ));
         }
-        let realm = self.graph.realm();
+        let realm = self.at.graph().realm();
         let Some((issuer, subject)) = self.principal().map(|p| (p.issuer().to_string(), p.subject().to_string()))
         else {
             sometimes!("bolt.a follower replay without an identity was refused", true);
@@ -3676,7 +3932,7 @@ impl BoltServer {
         // under the session's statement view, as the record's check and write are: outside one, a store that requires
         // key views refuses to open that key, and did, for the first replay after every boot (until some keyed work
         // happened to open it first).
-        self.under_the_session_view(|| self.graph.follower_stream(&issuer, &subject, stream)).map_err(|e| match e {
+        self.under_the_session_view(|| self.at.graph().follower_stream(&issuer, &subject, stream)).map_err(|e| match e {
             engram_graph::GraphError::BadPropertyValue(why) => {
                 ("Neo.ClientError.Request.Invalid", format!("`engram.follower`: {why}"))
             }
@@ -3835,8 +4091,39 @@ impl BoltServer {
             Err((_, Some(_))) => "error conflict",
             Err((_, None)) => "error graph",
         };
-        self.timer.committed(from, wrote, self.coordinate, ended);
+        self.timer.committed(from, wrote, self.at.coordinate(), ended);
         r
+    }
+
+    /// [`Self::commit_resolved`] of a COMMIT, registered as a running statement
+    /// is, so that the watchdog and the connection's reader end one that walks
+    /// the store or waits for its turn to (ledger L-2773): its result, and why
+    /// it was stopped if it was. One that wrote nothing validates nothing, and
+    /// is not registered. A stop that comes too late changes nothing: a commit
+    /// that published is answered as one.
+    fn commit_stoppable(
+        &mut self,
+        graph: &Graph,
+        txn: GraphTxn,
+        wrote: bool,
+        tx_deadline: Option<crate::statements::Deadline>,
+    ) -> (Committed, Option<crate::statements::StopReason>) {
+        let realm = self.statement_realm();
+        let running = self.statements.as_ref().filter(|_| wrote).map(|r| {
+            r.begin_at(
+                &mut self.statement_place,
+                crate::statements::StatementStart {
+                    connection: self.connection_id,
+                    realm,
+                    standing: self.auth.policy.as_ref().map(|p| std::sync::Arc::clone(p.standing())),
+                    tx_deadline,
+                    resets_handled: self.resets_handled,
+                },
+            )
+        });
+        let flag = running.as_ref().map(crate::statements::RunningStatement::flag);
+        let committed = engram_graph::with_cancel(flag, || self.commit_resolved(graph, txn));
+        (committed, running.and_then(crate::statements::RunningStatement::end))
     }
 
     /// Prepare `txn`'s schema statements for its COMMIT
@@ -3845,7 +4132,7 @@ impl BoltServer {
     /// [`Self::commit_resolved`] commits: the constraints it builds read and
     /// seal what the commit would. On a refusal nothing it built stands.
     fn prepare_resolved(&self, graph: &Graph, txn: GraphTxn) -> Result<GraphTxn, engram_graph::GraphError> {
-        let view = engram_store::KeyView::statement(self.coordinate, &[]);
+        let view = engram_store::KeyView::statement(self.at.coordinate(), &[]);
         if let Some(at_rest) = graph.at_rest() {
             if let Err(e) = at_rest.resolve(&view) {
                 graph.rollback_owned(txn);
@@ -3860,7 +4147,7 @@ impl BoltServer {
         graph: &Graph,
         txn: GraphTxn,
     ) -> Result<(), (engram_graph::GraphError, Option<engram_store::ConflictInfo>)> {
-        let view = engram_store::KeyView::statement(self.coordinate, &[]);
+        let view = engram_store::KeyView::statement(self.at.coordinate(), &[]);
         // Through the graph's loan, not a clone of the store's handle: a
         // count every worker's commits would write (ledger L-1461).
         if let Some(at_rest) = graph.at_rest() {
@@ -3941,6 +4228,39 @@ impl BoltServer {
         graph.with_txn(txn, || self.run_traced(&view, parsed, params, trace, query))
     }
 
+    /// [`BoltServer::describe_scoped`], registered as a running statement is,
+    /// so that the watchdog and the connection's reader end a description
+    /// too: `Err` with why it was stopped. A PROFILE is registered again as it
+    /// runs.
+    fn describe_stoppable(
+        &mut self,
+        parsed: &engram_cypher::Stmt,
+        query: &str,
+        params: &BTreeMap<String, Value>,
+        tx_deadline: Option<crate::statements::Deadline>,
+    ) -> Result<Result<engram_graph::explain::Plan, RunError>, crate::statements::StopReason> {
+        let realm = self.statement_realm();
+        let describing = self.statements.as_ref().map(|r| {
+            r.begin_at(
+                &mut self.statement_place,
+                crate::statements::StatementStart {
+                    connection: self.connection_id,
+                    realm,
+                    standing: self.auth.policy.as_ref().map(|p| std::sync::Arc::clone(p.standing())),
+                    tx_deadline,
+                    resets_handled: self.resets_handled,
+                },
+            )
+        });
+        self.say_what_runs(describing.as_ref(), query);
+        let flag = describing.as_ref().map(crate::statements::RunningStatement::flag);
+        let described = engram_graph::with_cancel(flag, || self.describe_scoped(parsed, params));
+        match describing.and_then(crate::statements::RunningStatement::end) {
+            Some(why) => Err(why),
+            None => Ok(described),
+        }
+    }
+
     /// Run one statement under the session's column grants and the
     /// namespaces it may read, keeping what it decrypted for the audit trail.
     ///
@@ -3959,13 +4279,13 @@ impl BoltServer {
         parsed: &engram_cypher::Stmt,
         params: &BTreeMap<String, Value>,
     ) -> Result<engram_graph::explain::Plan, RunError> {
-        let graph = std::sync::Arc::clone(&self.graph);
+        let graph = std::sync::Arc::clone(self.at.graph());
         let on: &Graph = self.as_of.as_deref().unwrap_or(&graph);
         let sources: Vec<(Realm, Namespace)> = match self.statement_federation.as_deref().map(|f| f.view()) {
             Some(engram_graph::FederationView::Overlay { system, .. }) => system.to_vec(),
             _ => Vec::new(),
         };
-        let view = engram_store::KeyView::statement(self.coordinate, &sources);
+        let view = engram_store::KeyView::statement(self.at.coordinate(), &sources);
         if let Some(at_rest) = on.at_rest() {
             if let Err(e) = at_rest.resolve(&view) {
                 return Err(RunError::Graph(engram_graph::GraphError::Store(
@@ -3994,7 +4314,7 @@ impl BoltServer {
             Some(engram_graph::FederationView::Overlay { system, .. }) => system.to_vec(),
             _ => Vec::new(),
         };
-        let view = engram_store::KeyView::statement(self.coordinate, &sources);
+        let view = engram_store::KeyView::statement(self.at.coordinate(), &sources);
         // Its keys, resolved now — before it touches the store, with no store
         // latch held — and carried in the view (remediation plan M26): under
         // a remote custodian this is where the statement waits on it, and
@@ -4064,7 +4384,10 @@ impl BoltServer {
             engram_graph::with_access(self.statement_access.clone(), || {
                 engram_graph::with_write_scope(self.statement_write.clone(), || {
                     engram_graph::with_federation(self.statement_federation.clone(), || {
-                        let ran = self.run_traced_columns(graph, parsed, params, trace, query);
+                        let callable = self.callable.borrow().clone();
+                        let ran = engram_graph::with_callable(callable, || {
+                            self.run_traced_columns(graph, parsed, params, trace, query)
+                        });
                         // Its nodes' imported identities, read here, under
                         // its own view (ledger L-2348).
                         if let Ok(result) = &ran {
@@ -4106,16 +4429,13 @@ impl BoltServer {
         // rather than reading as absent (ledger L-1899). On a store that does
         // not seal, nothing is ever encrypted, and nothing is installed.
         let grants = self.column_grants(graph).unwrap_or_default();
-        match graph.with_columns(&grants, || self.run_traced_inner(graph, parsed, params, trace, query)) {
-            Ok((r, report)) => {
-                let mut kept = self.column_report.borrow_mut();
-                for (k, n) in report.decrypted {
-                    *kept.decrypted.entry(k).or_default() += n;
-                }
-                r
-            }
-            Err(e) => Err(RunError::Graph(e)),
-        }
+        // Every parameter is a client's, which cannot send an entity
+        // (`decode_client_value`).
+        let run = || engram_graph::with_a_clients_params(|| self.run_traced_inner(graph, parsed, params, trace, query));
+        let mut report = engram_graph::ColumnReport::default();
+        let ran = graph.with_columns_in(&grants, None, &mut report, run);
+        self.column_report.borrow_mut().add(report);
+        ran.unwrap_or_else(|e| Err(RunError::Graph(e)))
     }
 
     /// What this session may see and write of `graph` below the statement,
@@ -4199,7 +4519,7 @@ impl BoltServer {
         let engram_cypher::Stmt::Query(q) = parsed else {
             return Ok(Some(None));
         };
-        let own = self.graph.namespace();
+        let own = self.at.graph().namespace();
         let named: Vec<u32> = q.namespaces_used().into_iter().filter(|n| *n != own.0).collect();
         if named.is_empty() {
             return Ok(Some(None));
@@ -4216,7 +4536,7 @@ impl BoltServer {
             )?;
             return Ok(None);
         }
-        let realm = self.graph.realm();
+        let realm = self.at.graph().realm();
         let mut sources = Vec::new();
         let mut system = Vec::new();
         // A file export inside an arm that reads another namespace runs on
@@ -4231,6 +4551,10 @@ impl BoltServer {
         let writes_file = |s: &engram_cypher::Stmt| s.effects().procedures.contains("engram.export.file");
         let exports_file = writes_file(parsed)
             || inner_statements(parsed, params).is_ok_and(|inner| inner.iter().any(|(s, _)| writes_file(s)));
+        // And LOAD CSV in such an arm reads that namespace's files: its IMPORT.
+        let reads_csv = |s: &engram_cypher::Stmt| s.effects().procedures.contains("engram.load.csv");
+        let loads_csv = reads_csv(parsed)
+            || inner_statements(parsed, params).is_ok_and(|inner| inner.iter().any(|(s, _)| reads_csv(s)));
         for ns in named {
             let resolved = match self.sources.as_ref() {
                 Some(resolve) => resolve(realm, Namespace(ns)).ok(),
@@ -4267,6 +4591,26 @@ impl BoltServer {
                 }
                 // Named: the session may read this namespace, so that it
                 // exists is already its to know.
+                if loads_csv && !p.may(engram_authz::Action::Import, &engram_authz::Resource::Namespace(r, n)) {
+                    counted!("bolt.CSV files of another namespace refused for want of IMPORT");
+                    self.audit_refusal(
+                        true,
+                        engram_audit::AuditEvent::denied(
+                            "IMPORT",
+                            engram_audit::SchemaName(format!("{}/{}", r.0, n.0)),
+                            engram_audit::StatementDigest(crate::session::statement_digest(query)),
+                        ),
+                    );
+                    self.fail(
+                        out,
+                        "Neo.ClientError.Security.Forbidden",
+                        &format!(
+                            "this session is not permitted to use LOAD CSV in a statement that reads namespace {ns}: \
+                             there it reads that graph's files on the server, which needs the IMPORT grant on it"
+                        ),
+                    )?;
+                    return Ok(None);
+                }
                 if exports_file && !p.may(engram_authz::Action::Export, &engram_authz::Resource::Namespace(r, n)) {
                     counted!("bolt.file exports of another namespace refused for want of EXPORT");
                     self.audit_refusal(
@@ -4320,7 +4664,7 @@ impl BoltServer {
                 continue;
             };
             for (property, rows) in report.decrypted {
-                if catalog.columns.get(&property).is_some_and(|c| c.audit_reads) {
+                if report.audited.contains(&property) || catalog.columns.get(&property).is_some_and(|c| c.audit_reads) {
                     counted!("bolt.audited encrypted column reads recorded");
                     taken &= self.audit(
                         true,
@@ -4400,6 +4744,84 @@ impl BoltServer {
         taken
     }
 
+    /// Every CSV file the statement opened or was refused (`LOAD CSV`): one
+    /// record each, a data access naming the graph and the file, how much was
+    /// read of it and how that ended. `false`: the trail refused one.
+    ///
+    /// What a file held beyond its headers is left out of the rows, as in
+    /// Neo4j, and no client is told: the log says it, a line for each kind and
+    /// statement, with a count and a line's number and nothing of the file.
+    fn audit_imports(&mut self, query: &str) -> bool {
+        let made = engram_graph::load_csv::take_imports();
+        made.is_empty() || self.record_imports(made, engram_audit::StatementDigest(crate::session::statement_digest(query)))
+    }
+
+    fn record_imports(&mut self, made: Vec<engram_graph::load_csv::ImportRecord>, by: engram_audit::StatementDigest) -> bool {
+        let (mut taken, mut left_out, mut first, mut same_headers) = (true, 0u64, None, 0u64);
+        for i in made {
+            left_out = left_out.saturating_add(i.left_out);
+            same_headers = same_headers.max(i.same_headers);
+            if i.left_out > 0 {
+                first = first.or(Some(i.left_out_first));
+            }
+            counted!("bolt.CSV files opened or refused recorded");
+            taken &= self.audit(
+                true,
+                import_event(i, "", by),
+            );
+        }
+        let now = wall_ms().unwrap_or(0);
+        if let Some(line) = first {
+            if let Some(before) = CSV_LINES.has_a_line("left out", now) {
+                engram_observe::log_line!(
+                    "[load_csv] {left_out} records have more fields than the headers; what is beyond is left out, the \
+                     first at line {line} ({before} more statements so since the last such line)"
+                );
+            }
+        }
+        if same_headers > 0 {
+            if let Some(before) = CSV_LINES.has_a_line("same headers", now) {
+                engram_observe::log_line!(
+                    "[load_csv] {same_headers} headers are the same as a later one; the last of them holds the field \
+                     ({before} more statements so since the last such line)"
+                );
+            }
+        }
+        taken
+    }
+
+    /// Record the files a statement before this one on this thread opened and
+    /// did not live to record. The thread is shared, so whose statement it was
+    /// isn't known, and this session's principal is most likely another's: the
+    /// record names nobody and no connection, stands under the realm whose file
+    /// it was, and is charged as the server's own records are, to no tenant's
+    /// share. A trail that refuses it refuses this session nothing.
+    fn record_imports_left_behind(&self, left: Vec<engram_graph::load_csv::ImportRecord>) {
+        let (files, mut refused) = (left.len(), 0usize);
+        if let Some(sec) = self.security.as_deref() {
+            for i in left {
+                counted!("bolt.CSV files a statement left unrecorded were recorded by the next");
+                let realm = i.realm;
+                let event = import_event(
+                    i,
+                    "left by a statement that did not come to its end: ",
+                    engram_audit::StatementDigest([0; 32]),
+                );
+                let charge = crate::session::Charge::once(crate::session::AuditShare::Realm(engram_authz::SYSTEM_REALM));
+                if sec.audit.record_charged(crate::session::NO_CONNECTION, realm, None, charge, event).is_err() {
+                    refused += 1;
+                }
+            }
+        }
+        if let Some(before) = CSV_LINES.has_a_line("left unrecorded", wall_ms().unwrap_or(0)) {
+            engram_observe::log_line!(
+                "[load_csv] {files} files were opened by a statement that did not come to its end: they are recorded \
+                 now, without who opened them, and the audit trail refused {refused} of them ({before} more statements \
+                 so since the last such line)"
+            );
+        }
+    }
+
     /// `AUDIT READS`: one record per audited column the statement returned
     /// decrypted, with how many values it opened. `false` — the trail
     /// refused one.
@@ -4408,11 +4830,11 @@ impl BoltServer {
         if report.decrypted.is_empty() {
             return true;
         }
-        let catalog = self.graph.column_catalog();
-        let at = format!("{}/{}", self.graph.realm().0, self.graph.namespace().0);
+        let catalog = self.at.graph().column_catalog();
+        let at = format!("{}/{}", self.at.graph().realm().0, self.at.graph().namespace().0);
         let mut taken = true;
         for (property, rows) in report.decrypted {
-            if catalog.columns.get(&property).is_some_and(|c| c.audit_reads) {
+            if report.audited.contains(&property) || catalog.columns.get(&property).is_some_and(|c| c.audit_reads) {
                 counted!("bolt.audited encrypted column reads recorded");
                 taken &= self.audit(
                     true,
@@ -4518,9 +4940,11 @@ impl BoltServer {
     pub fn shared(graph: std::sync::Arc<Graph>) -> BoltServer {
         let constant = std::sync::Arc::clone(&graph);
         BoltServer {
-            coordinate: graph.coordinate(),
-            placeholder: std::sync::Arc::clone(&graph),
-            graph,
+            at: Standing::new(graph),
+            stands: ends::Stands::default(),
+            databases: None,
+            told: None,
+            callable: Default::default(),
             resolver: std::sync::Arc::new(move |_, _| Ok(std::sync::Arc::clone(&constant))),
             peer: None,
             certificate_standing: None,
@@ -4569,10 +4993,12 @@ impl BoltServer {
             scopes: Default::default(),
             retry_after_ms: None,
             took_effect: None,
+            batches_committed: Default::default(),
             storm_digest: None,
             statement_text: None,
             refusal: None,
             sources: None,
+            open_databases: None,
             statement_federation: None,
             statement_access: None,
             statement_write: None,
@@ -4625,7 +5051,7 @@ impl BoltServer {
     /// The graph this session runs against — the adapter injects the wall
     /// clock through it.
     pub fn graph(&self) -> &Graph {
-        &self.graph
+        self.at.graph()
     }
 
     /// Feed bytes from the peer; returns bytes to send back.
@@ -4995,6 +5421,11 @@ impl BoltServer {
             self.send(out, MSG_IGNORED, vec![])?;
             return Ok(());
         }
+        // Outside a transaction the session stands at home: what the last
+        // statement or transaction named ended with it, however it ended.
+        if !self.transaction_is_open() {
+            self.at.leave();
+        }
         // AN OPEN TRANSACTION IS OUT OF THE MEMORY RECLAIM'S REACH WHILE A
         // MESSAGE OF ITS SESSION RUNS (ledger L-2056's review): its statement
         // running is the holder a stop takes then, and its commit is never
@@ -5033,11 +5464,10 @@ impl BoltServer {
                         }
                     };
                     if let Some(ns) = coord("namespace") {
-                        let realm = coord("realm").unwrap_or(self.graph.realm().0);
+                        let realm = coord("realm").unwrap_or(self.at.graph().realm().0);
                         match (self.resolver)(Realm(realm), Namespace(ns)) {
                             Ok(g) => {
-                                self.graph = g;
-                                self.coordinate = (Realm(realm), Namespace(ns));
+                                self.at.bind(g, (Realm(realm), Namespace(ns)));
                                 counted!("bolt.session routed to a namespace");
                             }
                             Err(e) => {
@@ -5094,7 +5524,7 @@ impl BoltServer {
                 self.state = if self.version >= (5, 1) {
                     State::AwaitingLogon
                 } else {
-                    self.auth.acts_in = Some(self.coordinate.0);
+                    self.auth.acts_in = Some(self.at.coordinate().0);
                     self.logged_on = self.auth.acts_in;
                     State::Ready
                 };
@@ -5109,7 +5539,7 @@ impl BoltServer {
                 // never read: no principal is bound, the session is not
                 // authenticated, nothing is recorded under the name it gives,
                 // and every administrative statement is refused.
-                self.auth.acts_in = Some(self.coordinate.0);
+                self.auth.acts_in = Some(self.at.coordinate().0);
                 self.logged_on = self.auth.acts_in;
                 self.state = State::Ready;
                 self.send(
@@ -5135,8 +5565,8 @@ impl BoltServer {
                 // principal bound, which the next principal must not read.
                 self.as_of = None;
                 self.txn_snapshot = None;
-                if let Some(txn) = self.txn.end() {
-                    self.graph.rollback_owned(txn);
+                if let Some(open) = self.txn.end() {
+                    open.roll_back();
                     sometimes!("bolt.logoff rolled back an open transaction", true);
                 }
                 // The principal ends with it: the next LOGON binds afresh.
@@ -5159,8 +5589,7 @@ impl BoltServer {
                 // graph. Without authentication HELLO bound the graph, and
                 // re-authenticating keeps it.
                 if self.security.is_some() {
-                    self.coordinate = self.placeholder.coordinate();
-                    self.graph = std::sync::Arc::clone(&self.placeholder);
+                    self.at.unbind();
                 }
                 self.state = State::AwaitingLogon;
                 self.send(
@@ -5183,8 +5612,8 @@ impl BoltServer {
                 // RESET aborts any in-flight transaction — its buffered writes
                 // are discarded (never published), and the next BEGIN starts
                 // clean rather than tripping "a transaction is already open".
-                if let Some(txn) = self.txn.end() {
-                    self.graph.rollback_owned(txn);
+                if let Some(open) = self.txn.end() {
+                    open.roll_back();
                 }
                 self.send(
                     out,
@@ -5199,6 +5628,16 @@ impl BoltServer {
                 if !self.statement_boundary(out)? {
                     return Ok(());
                 }
+                // Before anything the message says is read: the database it
+                // names, and a point in the past, are of the transaction it
+                // opens, and never of one that is open.
+                if self.transaction_is_open() {
+                    return self.fail(
+                        out,
+                        "Neo.ClientError.Transaction.TransactionStartFailed",
+                        "a transaction is already open on this session",
+                    );
+                }
                 let mut read_only = false;
                 let mut tx_timeout = None;
                 let mut as_of = None;
@@ -5208,6 +5647,9 @@ impl BoltServer {
                     match self.extras_admit(extra, None, out)? {
                         Some(read) => read_only = read,
                         None => return Ok(()),
+                    }
+                    if !self.serve_database(extra, "BEGIN", out)? {
+                        return Ok(());
                     }
                     if let Err(refused) = self.bookmarks_open(extra) {
                         return self.refuse_bookmarks(out, refused);
@@ -5226,20 +5668,13 @@ impl BoltServer {
                             Err((code, why)) => return self.fail(out, code, &why),
                         },
                     }
-                    match follower_named(extra, self.graph.wall_ms()) {
+                    match follower_named(extra, self.at.graph().wall_ms()) {
                         Err(why) => return self.fail(out, "Neo.ClientError.Request.Invalid", &why),
                         Ok(named) => {
                             clock_at = named.as_ref().and_then(|(_, _, at)| *at);
                             follower = named.map(|(stream, seq, _)| (stream, seq));
                         }
                     }
-                }
-                if self.txn.is_some() || self.as_of.is_some() {
-                    return self.fail(
-                        out,
-                        "Neo.ClientError.Transaction.TransactionStartFailed",
-                        "a transaction is already open on this session",
-                    );
                 }
                 // A follower replay (ledger L-2349): who may name one, and its
                 // stream, decided before anything of the transaction is set.
@@ -5265,6 +5700,10 @@ impl BoltServer {
                     self.in_explicit_tx = true;
                     self.read_only_tx = true;
                     self.as_of = Some(view);
+                    self.list_the_open_transaction();
+                    if self.its_graph_goes(out)? {
+                        return Ok(());
+                    }
                     sometimes!("bolt.a point-in-time transaction opened", true);
                     let mut meta = BTreeMap::new();
                     self.home_db(&mut meta);
@@ -5278,7 +5717,8 @@ impl BoltServer {
                 self.txn_writes = TxnWrites::default();
                 // Its statements read its snapshot while it has written
                 // nothing (L-1088), and name the snapshot's point.
-                let (txn, at) = self.graph.open_txn_at();
+                let graph = std::sync::Arc::clone(self.at.graph());
+                let (txn, at) = graph.open_txn_at();
                 // One in read access mode can write nothing, so it records
                 // nothing to validate (ledger L-2321).
                 let txn = if read_only { txn.reading_only() } else { txn };
@@ -5290,13 +5730,12 @@ impl BoltServer {
                 let txn = match &follower {
                     None => txn,
                     Some((s, seq)) => {
-                        let (txn, applied) = self
-                            .graph
-                            .with_txn(txn, || self.under_the_session_view(|| self.graph.follower_seq_applied(s, *seq)));
+                        let (txn, applied) =
+                            graph.with_txn(txn, || self.under_the_session_view(|| graph.follower_seq_applied(s, *seq)));
                         match applied {
                             Ok(false) => txn,
                             Ok(true) => {
-                                self.graph.rollback_owned(txn);
+                                graph.rollback_owned(txn);
                                 self.in_explicit_tx = false;
                                 self.read_only_tx = false;
                                 self.tx_deadline = None;
@@ -5309,7 +5748,7 @@ impl BoltServer {
                                 );
                             }
                             Err(e) => {
-                                self.graph.rollback_owned(txn);
+                                graph.rollback_owned(txn);
                                 self.in_explicit_tx = false;
                                 self.read_only_tx = false;
                                 self.tx_deadline = None;
@@ -5329,14 +5768,21 @@ impl BoltServer {
                 snapshot.clock_at = clock_at;
                 // Its view of its snapshot let go of with it by a stop for
                 // memory (ledger L-2071).
-                self.txn.open(txn, &self.graph, name, Some(std::sync::Arc::downgrade(&snapshot.held)));
+                self.txn.open(txn, (&graph, self.at.coordinate()), name, Some(std::sync::Arc::downgrade(&snapshot.held)));
                 self.txn_snapshot = Some(snapshot);
+                self.list_the_open_transaction();
+                if self.its_graph_goes(out)? {
+                    return Ok(());
+                }
                 sometimes!("bolt.explicit transaction opened", true);
                 let mut meta = BTreeMap::new();
                 self.home_db(&mut meta);
                 self.send(out, MSG_SUCCESS, vec![Pack::Value(Value::Map(meta))])
             }
             (State::Ready, MSG_COMMIT) => {
+                if self.its_graph_goes(out)? {
+                    return Ok(());
+                }
                 // COMMIT is a statement boundary, as RUN and BEGIN are
                 // (remediation plan M1): it is where the buffered writes are
                 // published, so a principal whose token expired, whose
@@ -5346,8 +5792,8 @@ impl BoltServer {
                 // back, whatever refused it — and the boundary put an ended
                 // authority on the record.
                 if !self.statement_boundary(out)? {
-                    if let Some(txn) = self.txn.end() {
-                        self.graph.rollback_owned(txn);
+                    if let Some(open) = self.txn.end() {
+                        open.roll_back();
                         sometimes!("bolt.a refused commit rolled its transaction back", true);
                     }
                     self.in_explicit_tx = false;
@@ -5359,12 +5805,18 @@ impl BoltServer {
                 }
                 // A transaction past its client's `tx_timeout` publishes
                 // nothing: it is rolled back, as one stopped mid-statement is.
-                if self.tx_expired(out)? {
+                // So is one that was terminated.
+                if self.tx_ended_before_its_commit(out)? {
+                    return Ok(());
+                }
+                if self.its_database_is_gone(out)? || self.its_database_was_closed_to_writes(out)? {
                     return Ok(());
                 }
                 self.in_explicit_tx = false;
                 self.read_only_tx = false;
-                self.tx_deadline = None;
+                let tx_deadline = self.tx_deadline.take();
+                // Listed as the transaction it is until it has committed.
+                let _closing = self.txn.listed.take();
                 // A point-in-time transaction read the past, and has nothing
                 // to publish. It names no point either: a driver keeps the
                 // bookmark it holds when a COMMIT hands back none, and the
@@ -5378,7 +5830,21 @@ impl BoltServer {
                 // Its bookmark names what it read — unless it publishes, and
                 // then the commit it published.
                 let mut point = self.txn_point;
-                if let Some(txn) = self.txn.end() {
+                if let Some(open) = self.txn.end() {
+                    // Never so: nothing moves the session while its
+                    // transaction is open. Were it so, its commit would be
+                    // made under another graph's key view and its record name
+                    // another graph, so it is not made.
+                    if !open.is_at(&self.at) {
+                        open.roll_back();
+                        return self.fail(
+                            out,
+                            "Neo.DatabaseError.General.UnknownError",
+                            "the session no longer stands on its transaction's graph: nothing the transaction wrote \
+                             took effect",
+                        );
+                    }
+                    let OpenTxn { graph, txn, .. } = open;
                     // ITS SCHEMA STATEMENTS ARE APPLIED HERE (ledger L-2370).
                     // The rights they were made under are decided again
                     // first, before any constraint is built. Then the
@@ -5398,14 +5864,14 @@ impl BoltServer {
                         let txn = match &follower {
                             None => txn,
                             Some((s, seq)) => {
-                                let (probe, applied) = self.graph.with_txn(self.graph.open_txn(), || {
-                                    self.under_the_session_view(|| self.graph.follower_seq_applied(s, *seq))
+                                let (probe, applied) = graph.with_txn(graph.open_txn(), || {
+                                    self.under_the_session_view(|| graph.follower_seq_applied(s, *seq))
                                 });
-                                self.graph.rollback_owned(probe);
+                                graph.rollback_owned(probe);
                                 match applied {
                                     Ok(false) => txn,
                                     Ok(true) => {
-                                        self.graph.rollback_owned(txn);
+                                        graph.rollback_owned(txn);
                                         crate::counters::FOLLOWER_REPLAYS_ALREADY_APPLIED
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         return self.fail(
@@ -5415,19 +5881,19 @@ impl BoltServer {
                                         );
                                     }
                                     Err(e) => {
-                                        self.graph.rollback_owned(txn);
+                                        graph.rollback_owned(txn);
                                         let (code, what) = commit_failure(&e);
                                         return self.fail(out, code, &format!("{what}: {e}"));
                                     }
                                 }
                             }
                         };
-                        match self.writes_refused(&writes, &txn, false) {
+                        match self.writes_refused(&graph, &writes, &txn, false) {
                             Ok(None) => {}
                             Ok(Some((code, action, message))) => {
-                                self.graph.rollback_owned(txn);
+                                graph.rollback_owned(txn);
                                 counted!("bolt.a commit whose schema statements lost the right they were made under was refused");
-                                let on = format!("{}/{}", self.graph.realm().0, self.graph.namespace().0);
+                                let on = format!("{}/{}", graph.realm().0, graph.namespace().0);
                                 self.audit_refusal(
                                     true,
                                     engram_audit::AuditEvent::denied(
@@ -5439,7 +5905,7 @@ impl BoltServer {
                                 return self.fail(out, code, &message);
                             }
                             Err(e) => {
-                                self.graph.rollback_owned(txn);
+                                graph.rollback_owned(txn);
                                 if keys_unavailable(&e) {
                                     return self.refuse_keys_unavailable_inside(out, &e.to_string());
                                 }
@@ -5447,7 +5913,7 @@ impl BoltServer {
                                 return self.fail(out, code, &format!("{what}: {e}"));
                             }
                         }
-                        match self.prepare_resolved(&self.graph, txn) {
+                        match self.prepare_resolved(&graph, txn) {
                             Ok(txn) => txn,
                             // Nothing it built stands: the prepare dropped it.
                             Err(e) => {
@@ -5479,10 +5945,10 @@ impl BoltServer {
                             // taken from it ends the session at the boundary
                             // above first. An [auth] reload or a token refresh
                             // would make it reachable.
-                            if !self.may_replay(self.graph.realm()) {
-                                self.graph.rollback_owned(txn);
+                            if !self.may_replay(graph.realm()) {
+                                graph.rollback_owned(txn);
                                 self.audit_follower_replay_refused();
-                                let realm = self.graph.realm().0;
+                                let realm = graph.realm().0;
                                 return self.fail(
                                     out,
                                     "Neo.ClientError.Security.Forbidden",
@@ -5496,13 +5962,12 @@ impl BoltServer {
                             // seq's row: read again here, recorded, so its
                             // commit is validated against another copy's.
                             let txn = if schema {
-                                let (txn, applied) = self
-                                    .graph
-                                    .with_txn(txn, || self.under_the_session_view(|| self.graph.follower_seq_applied(s, *seq)));
+                                let (txn, applied) = graph
+                                    .with_txn(txn, || self.under_the_session_view(|| graph.follower_seq_applied(s, *seq)));
                                 match applied {
                                     Ok(false) => txn,
                                     Ok(true) => {
-                                        self.graph.rollback_owned(txn);
+                                        graph.rollback_owned(txn);
                                         crate::counters::FOLLOWER_REPLAYS_ALREADY_APPLIED
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         counted!("bolt.a follower replay of schema found its seq applied at its commit");
@@ -5513,7 +5978,7 @@ impl BoltServer {
                                         );
                                     }
                                     Err(e) => {
-                                        self.graph.rollback_owned(txn);
+                                        graph.rollback_owned(txn);
                                         let (code, what) = commit_failure(&e);
                                         return self.fail(out, code, &format!("{what}: {e}"));
                                     }
@@ -5521,11 +5986,10 @@ impl BoltServer {
                             } else {
                                 txn
                             };
-                            let (txn, noted) = self
-                                .graph
-                                .with_txn(txn, || self.under_the_session_view(|| self.graph.follower_note_applied(s, *seq)));
+                            let (txn, noted) = graph
+                                .with_txn(txn, || self.under_the_session_view(|| graph.follower_note_applied(s, *seq)));
                             if let Err(e) = noted {
-                                self.graph.rollback_owned(txn);
+                                graph.rollback_owned(txn);
                                 let (code, what) = commit_failure(&e);
                                 return self.fail(out, code, &format!("{what}: {e}"));
                             }
@@ -5539,12 +6003,12 @@ impl BoltServer {
                     // again, under the policy the boundary just compiled: a
                     // grant revoked, denied or expired since a statement
                     // wrote publishes nothing either.
-                    let refused = match self.writes_refused(&writes, &txn, wrote) {
+                    let refused = match self.writes_refused(&graph, &writes, &txn, wrote) {
                         Ok(refused) => refused,
                         // The keys to decide them under could not be
                         // produced: refused as the commit itself would be.
                         Err(e) => {
-                            self.graph.rollback_owned(txn);
+                            graph.rollback_owned(txn);
                             if keys_unavailable(&e) {
                                 return self.refuse_keys_unavailable_inside(out, &e.to_string());
                             }
@@ -5553,9 +6017,9 @@ impl BoltServer {
                         }
                     };
                     if let Some((code, action, message)) = refused {
-                        self.graph.rollback_owned(txn);
+                        graph.rollback_owned(txn);
                         sometimes!("bolt.a commit whose writes lost a right they were made under was refused", true);
-                        let on = format!("{}/{}", self.graph.realm().0, self.graph.namespace().0);
+                        let on = format!("{}/{}", graph.realm().0, graph.namespace().0);
                         self.audit_refusal(
                             true,
                             engram_audit::AuditEvent::denied(
@@ -5577,7 +6041,7 @@ impl BoltServer {
                     // nothing, and is told so.
                     if wrote {
                         if let Some(held) = self.hold_streams_for_commit() {
-                            self.graph.rollback_owned(txn);
+                            graph.rollback_owned(txn);
                             sometimes!("bolt.a commit whose unread result was dropped for memory committed nothing", true);
                             return self.fail(
                                 out,
@@ -5590,9 +6054,21 @@ impl BoltServer {
                             );
                         }
                     }
-                    if let Err((e, _)) = self.commit_resolved(&self.graph, txn) {
+                    let (committed, stopped) = self.commit_stoppable(&graph, txn, wrote, tx_deadline);
+                    if let Err((e, _)) = committed {
                         if wrote {
                             self.streams_of_txn(engram_graph::stmt_memory::ResultCharge::commit_refused);
+                        }
+                        // Refused, or stopped, since its graph goes.
+                        if graph.mark().goes() {
+                            let (code, message) = crate::statements::StopReason::GraphGone.failure();
+                            return self.fail(out, code, message);
+                        }
+                        // Stopped as it walked the store (ledger L-2773): told
+                        // by whom, as a statement stopped is.
+                        if let (engram_graph::GraphError::Cancelled, Some(why)) = (&e, stopped) {
+                            let (code, message) = why.failure();
+                            return self.fail(out, code, message);
                         }
                         // The writes are sealed as they commit, so this is
                         // where a key first needed at COMMIT is refused —
@@ -5606,7 +6082,7 @@ impl BoltServer {
                     }
                     if wrote {
                         self.streams_of_txn(engram_graph::stmt_memory::ResultCharge::took_effect);
-                        point = self.graph.commit_point();
+                        point = graph.commit_point();
                     }
                     if follower.is_some() {
                         crate::counters::FOLLOWER_REPLAYS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5628,8 +6104,8 @@ impl BoltServer {
                 self.tx_deadline = None;
                 self.as_of = None;
                 self.txn_snapshot = None;
-                if let Some(txn) = self.txn.end() {
-                    self.graph.rollback_owned(txn);
+                if let Some(open) = self.txn.end() {
+                    open.roll_back();
                     sometimes!("bolt.rolled back a transaction", true);
                 }
                 self.send(
@@ -5648,16 +6124,22 @@ impl BoltServer {
                 }
                 // ROUTE's extras name the database and the user to route for:
                 // decided as a transaction's are, so a driver configured to
-                // impersonate learns it cannot before its first statement.
+                // impersonate, or to use a database it may not open, learns
+                // it before its first statement.
+                let mut database = self.database_in_use();
                 if let Some(Pack::Value(Value::Map(extra))) = fields.get(2) {
                     if self.extras_admit(extra, None, out)?.is_none() {
                         return Ok(());
+                    }
+                    match self.routed_database(extra, out)? {
+                        Some(named) => database = named,
+                        None => return Ok(()),
                     }
                 }
                 // The single-server stub: self is router, reader and writer.
                 let mut rt = BTreeMap::new();
                 rt.insert("ttl".to_string(), Value::Int(300));
-                rt.insert("db".to_string(), Value::Str(HOME_DB.to_string()));
+                rt.insert("db".to_string(), Value::Str(database));
                 let server = |role: &str| {
                     let mut m = BTreeMap::new();
                     m.insert(
@@ -5700,6 +6182,9 @@ impl BoltServer {
         self.pending_counts.set(None);
         #[cfg(any(test, feature = "stall-seam-for-test"))]
         stall_seam_for_test(self.statement_realm(), Stall::Statement);
+        if self.its_graph_goes(out)? {
+            return Ok(());
+        }
         if !self.statement_boundary(out)? {
             return Ok(());
         }
@@ -5708,11 +6193,28 @@ impl BoltServer {
         if self.tx_expired(out)? {
             return Ok(());
         }
+        // Nor one whose transaction's database is gone.
+        if self.its_database_is_gone(out)? {
+            return Ok(());
+        }
         // Held to reading by its own `mode` or its transaction's.
         let mut read_only = self.read_only_tx;
         // An autocommit statement's own `tx_timeout`: its transaction is the
         // statement. Inside an explicit transaction the bound is BEGIN's.
         let mut tx_deadline = self.tx_deadline;
+        // The databases the statement's own text names, read before one is
+        // chosen: everything below is of the graph it runs on.
+        let used = match fields.first() {
+            Some(Pack::Value(Value::Str(q))) => {
+                let after = engram_cypher::plan_prefix(q).map_or(q.as_str(), |(_, rest)| rest);
+                engram_cypher::use_database::databases_named(after)
+            }
+            _ => Ok(None),
+        };
+        let used = match used {
+            Ok(used) => used,
+            Err(why) => return self.fail(out, "Neo.ClientError.Statement.SyntaxError", &why),
+        };
         // Read in place: the extras are a map of the message itself.
         if let Some(Pack::Value(Value::Map(extra))) = fields.get(2) {
             let query = match fields.first() {
@@ -5722,6 +6224,9 @@ impl BoltServer {
             match self.extras_admit(extra, query, out)? {
                 Some(read) => read_only |= read,
                 None => return Ok(()),
+            }
+            if !self.serve_database(extra, "RUN", out)? || !self.serve_used(used.as_ref(), out)? {
+                return Ok(());
             }
             // A session without security accepts any bookmark.
             if let Err(refused) = self.bookmarks_open(extra) {
@@ -5743,6 +6248,8 @@ impl BoltServer {
                     "`engram.asOf` opens a transaction: name it on BEGIN, and run the statements inside it",
                 );
             }
+        } else if !self.serve_used(used.as_ref(), out)? {
+            return Ok(());
         }
         let mut it = fields.into_iter();
         let query = match it.next().map(|p| p.into_value()) {
@@ -5762,6 +6269,8 @@ impl BoltServer {
             Some((mode, rest)) => (Some(mode), rest.to_string()),
             None => (None, query),
         };
+        // Without the names it runs as itself, wherever that is.
+        let query = used.map_or(query, |used| used.text);
         // PROFILE is the client's own trace: the marker's is not taken too.
         let marked = plan_mode.is_none() && query.trim_start().starts_with(TRACE_MARKER);
         // Authenticated, the marker is a PRIVILEGE: honoured only for a
@@ -5805,7 +6314,7 @@ impl BoltServer {
         }
         let trace_this = (self.trace_counters || (marked && trace_permitted)) && plan_mode.is_none();
         let t_entry = if trace_this {
-            self.trace_now_us(&self.graph)
+            self.trace_now_us(self.at.graph())
         } else {
             None
         };
@@ -5820,7 +6329,7 @@ impl BoltServer {
             }
         };
         if trace_this {
-            let t_decoded = self.trace_now_us(&self.graph);
+            let t_decoded = self.trace_now_us(self.at.graph());
             self.trace_entry_us.set(t_entry);
             self.trace_decode_us.set(match (t_entry, t_decoded) {
                 (Some(a), Some(b)) => Some(b.saturating_sub(a)),
@@ -5861,7 +6370,7 @@ impl BoltServer {
         // ran 0.11 ms inside `run_stmt` and 1.4–2.2 ms end to end on the
         // mirror (Neo4j 0.4–1.0), and nothing said where the rest went.
         let t_parse = if trace_this {
-            self.trace_now_us(&self.graph)
+            self.trace_now_us(self.at.graph())
         } else {
             None
         };
@@ -5872,7 +6381,7 @@ impl BoltServer {
         // open after it put each text it sent, literals included, back
         // under that scope, to stay for as long as the cache kept it (ledger
         // L-1576). Asked of the policy this statement's boundary revalidated.
-        let (realm, ns) = (self.graph.realm(), self.graph.namespace());
+        let (realm, ns) = (self.at.graph().realm(), self.at.graph().namespace());
         let uncached = self.auth.policy.as_ref().is_some_and(|p| p.keys_destroyed(realm, ns));
         let parsed = match self.statement_cache.as_ref().filter(|_| !uncached) {
             // Scoped to this session's (realm, namespace): a statement another
@@ -5897,11 +6406,17 @@ impl BoltServer {
         let (parsed, hints) = match parsed {
             Ok(q) => q,
             Err(e) => {
-                return self.fail(out, "Neo.ClientError.Statement.SyntaxError", &e.to_string());
+                // What an option before the statement may be is no matter of its syntax, in Neo4j's codes.
+                let code = match e {
+                    engram_cypher::ParseError::Option { .. } => "Neo.ClientError.Statement.ArgumentError",
+                    _ => "Neo.ClientError.Statement.SyntaxError",
+                };
+                return self.fail(out, code, &e.to_string());
             }
         };
-        // The type check's report mode (ledger L-2366): the verdict Neo4j's compiler would give this statement with
-        // these parameters' types, counted and logged by digest when it would refuse. Nothing here changes what runs.
+        // The type check (ledger L-2366): the verdict Neo4j's compiler would give this statement with these
+        // parameters' types. In report mode it is counted and logged by digest when it would refuse, and nothing here
+        // changes what runs.
         // The verdict is this connection's own, reached under this principal, and kept nowhere for a namespace whose
         // keys are destroyed, as the statement cache keeps nothing there.
         if let Some(check) = self.type_check.as_ref() {
@@ -5912,14 +6427,33 @@ impl BoltServer {
                 u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
             };
             let whose = self.auth.principal.as_ref().map(|p| (p.issuer(), p.subject()));
-            check.report(&mut self.verdicts, whose, !uncached, &query, &parsed, &params, digest, elapsed_us());
+            if check.refuses() {
+                // In refusing mode the verdict is the answer, before anything of the statement runs, and with the
+                // code Neo4j's compiler gives it. It is of the text and the parameters' types alone.
+                let refused =
+                    check.refusal(&mut self.verdicts, whose, !uncached, &query, &parsed, &params, digest, elapsed_us());
+                if let Some(why) = refused {
+                    return self.fail(out, "Neo.ClientError.Statement.SyntaxError", &why);
+                }
+            } else {
+                check.report(&mut self.verdicts, whose, !uncached, &query, &parsed, &params, digest, elapsed_us());
+            }
+        }
+        // What the server runs, listed or stopped: this session's own
+        // identity's, and what its rights reach. No graph is asked.
+        if let engram_cypher::Stmt::Schema(engram_cypher::SchemaCmd::Transactions(cmd)) = &*parsed {
+            return self.run_transactions(cmd, &parsed, plan_mode.is_some(), (query.as_str(), &params), tx_deadline, out);
         }
         // Read access mode writes nothing (remediation plan M4): refused
         // before authorization, as the client's own choice and not a
         // permission it lacks, so it is not a denial on the record.
         // An EXPLAIN runs nothing, so it writes nothing in read access mode
         // either, as Neo4j answers it.
-        if read_only && plan_mode != Some(engram_cypher::PlanMode::Explain) && writes_anything(&parsed) {
+        let explained = plan_mode == Some(engram_cypher::PlanMode::Explain);
+        if !self.its_database_takes(&parsed, explained, out)? {
+            return Ok(());
+        }
+        if read_only && !explained && writes_anything(&parsed) {
             sometimes!("bolt.a write in read access mode was refused", true);
             return self.fail(
                 out,
@@ -5941,7 +6475,7 @@ impl BoltServer {
             let Some(ticket) = self.admit_statement(out)? else {
                 return Ok(());
             };
-            let r = self.run_admin(cmd, &query, tx_deadline, out);
+            let r = self.run_admin(cmd, &query, (&params, tx_deadline), out);
             self.finish_admitted(ticket, 0);
             return r;
         }
@@ -6003,7 +6537,7 @@ impl BoltServer {
         };
         // What it may see of its own graph — labels, types, properties —
         // resolved once, for the whole statement.
-        let graph_now = std::sync::Arc::clone(&self.graph);
+        let graph_now = std::sync::Arc::clone(self.at.graph());
         self.statement_access = self.access_scope(&graph_now);
         self.statement_write = self.write_scope(&graph_now);
         // A planner hint naming an index this graph does not hold is refused
@@ -6056,13 +6590,23 @@ impl BoltServer {
         // with the plan it would answer, described before it runs.
         let profile_plan = match plan_mode {
             None => None,
-            Some(mode) => match self.describe_scoped(&parsed, &params) {
+            Some(mode) => match self.describe_stoppable(&parsed, &query, &params, tx_deadline) {
+                // Stopped: whatever came back is not its plan, and nothing of
+                // it is kept or run.
+                Err(why) => {
+                    self.finish_admitted(ticket, 0);
+                    self.statement_federation = None;
+                    self.statement_access = None;
+                    self.statement_write = None;
+                    let (code, message) = why.failure();
+                    return self.fail(out, code, message);
+                }
                 // Under a scope that hides anything, PROFILE says no store
                 // or block figure and no decision (`explain::profile`).
-                Ok(plan) if mode == engram_cypher::PlanMode::Profile => {
+                Ok(Ok(plan)) if mode == engram_cypher::PlanMode::Profile => {
                     Some((plan, self.statement_access.as_ref().is_some_and(|s| !s.is_unrestricted())))
                 }
-                described => {
+                Ok(described) => {
                     // EXPLAIN's answer, or a description that failed: nothing
                     // runs, and its place under the limits goes back now.
                     self.finish_admitted(ticket, 0);
@@ -6085,11 +6629,11 @@ impl BoltServer {
             },
         };
         // PROFILE's clock: the server's statement clock, in microseconds.
-        let profile_from = profile_plan.as_ref().and_then(|_| profile_clock_us(&self.graph));
+        let profile_from = profile_plan.as_ref().and_then(|_| profile_clock_us(self.at.graph()));
         let parse_us: Option<i64> = match (
             t_parse,
             if trace_this {
-                self.trace_now_us(&self.graph)
+                self.trace_now_us(self.at.graph())
             } else {
                 None
             },
@@ -6115,13 +6659,14 @@ impl BoltServer {
                 },
             )
         });
+        self.say_what_runs(running.as_ref(), &query);
         self.timer.parsed();
         let flag = running.as_ref().map(crate::statements::RunningStatement::flag);
         // Inside an explicit transaction, install the session's transaction for
         // exactly this statement's execution so its writes buffer into it (and
         // read-your-writes holds); otherwise the statement autocommits. The
         // transaction is carried back into the session for the next message.
-        let graph = std::sync::Arc::clone(&self.graph);
+        let graph = std::sync::Arc::clone(self.at.graph());
         // A point-in-time transaction's statement: on the view, with no
         // transaction — the view is one point, and writes nothing. Read
         // under the live column catalogue: a property encrypted since the
@@ -6178,7 +6723,7 @@ impl BoltServer {
                 let on_points = procedures.iter().any(|p| {
                     p.starts_with("engram.snapshot.") || p.starts_with("db.cdc.") || p.starts_with("engram.algo.result.")
                 });
-                let once = procedures.contains("engram.export.file");
+                let once = procedures.contains("engram.export.file") || procedures.contains("engram.load.csv");
                 (!on_points).then_some((snap.at, once))
             }
             _ => None,
@@ -6211,10 +6756,21 @@ impl BoltServer {
         // An export a statement before this one recorded and left behind is
         // not this one's to put on the record.
         drop(engram_graph::export::take_exports());
+        // A file one before it opened is not one this is held to find as it
+        // was. And every statement's end records its own: one still here was
+        // left by a statement that did not come to its end, and is recorded
+        // now, as nobody's: this session's principal opened none of them.
+        let left = engram_graph::load_csv::take_imports();
+        if !left.is_empty() {
+            self.record_imports_left_behind(left);
+        }
         // What the storm rule keys it by (ledger L-2056): its principal and
         // its text's digest, hashed, so a kind stopped for memory three
         // times in a minute is refused in its realm alone.
         let storm_key = self.storm_key(&query);
+        // Its own batches alone are counted: a statement that ended in a panic
+        // on this thread took none of its count.
+        let _ = engram_graph::take_batches_committed();
         // What the server's memory lines name it by while it runs (ledger
         // L-2072): this connection, its text, and when it began.
         let name = self.statement_name(&query);
@@ -6267,14 +6823,21 @@ impl BoltServer {
             const ESCALATED_LOSS_BOUND: u32 = 32;
             let mut attempt = 0u32;
             let mut escalated_losses = 0u32;
+            // What an embedding provider answered one attempt, the next is.
+            let _answers = engram_graph::embed::across_runs();
             // The escalation lane (W2.2): the sorted union of write-set keys
             // the conflicts have named, and the FIFO guards held across
             // re-runs. Advisory — OCC validation stays the sole correctness
             // authority; the queue only ORDERS the losers so they stop
             // burning full re-executions against each other.
             let mut locked: Vec<Vec<u8>> = Vec::new();
-            let mut guards: Vec<engram_store::LockGuard> = Vec::new();
+            let mut guards = crate::held_locks::HeldLocks::default();
             loop {
+                // An attempt's own, not one's before it.
+                let _ = engram_graph::take_batches_committed();
+                // Asked before the attempt: one that asks an embedding provider
+                // gives its locks back, and lost its turn all the same.
+                let queued = !guards.is_empty();
                 let txn = graph.open_txn();
                 // AUTOCOMMIT, marked as such: this wrapper exists to make ONE
                 // statement's write durable, so it is not the "enclosing
@@ -6283,11 +6846,17 @@ impl BoltServer {
                 // Bolt at all — see `Graph::in_explicit_txn`. Whether the
                 // attempt published anything as it ran is noted: one that
                 // did is never run again (ledger L-2630).
-                let ((txn, r), published) = engram_graph::noting_publishes(|| {
-                    graph.with_autocommit_txn(txn, || {
-                        self.run_traced(&graph, &parsed, params.clone(), trace_this, &query)
+                let (((txn, r), published), waited) = engram_graph::noting_waits_to_retry(|| {
+                    engram_graph::noting_publishes(|| {
+                        graph.with_autocommit_txn(txn, || {
+                            guards.over(|| self.run_traced(&graph, &parsed, params.clone(), trace_this, &query))
+                        })
                     })
                 });
+                // Nor is one whose batch waited to be tried again: ON ERROR
+                // RETRY's time is the statement's, and each run here would give
+                // it that time once more.
+                let published = published || waited;
                 // Its result is charged BEFORE its commit (remediation plan
                 // M40): a result refused once its writes were published would
                 // be a failure whose writes landed, and its driver's retry
@@ -6334,7 +6903,7 @@ impl BoltServer {
                             if let Some(k) = info.as_ref().and_then(|i| i.conflicting.first()) {
                                 crate::counters::record_conflict_class(k);
                             }
-                            if !guards.is_empty() {
+                            if queued {
                                 escalated_losses += 1;
                                 crate::counters::ESCALATED_LOSSES
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6346,7 +6915,10 @@ impl BoltServer {
                             // ESCALATE when the conflict is on a key this
                             // statement itself WRITES — only a write-write
                             // conflict can be queued behind.
+                            // Not for one whose batches may wait to be tried
+                            // again: it would wait with the locks held.
                             let escalate = graph.conflict_escalation_enabled()
+                                && !parsed.retries_its_batches()
                                 && escalated_losses <= ESCALATED_LOSS_BOUND
                                 && info.as_ref().is_some_and(|i| {
                                     i.conflicting.iter().any(|k| i.write_set.contains(k))
@@ -6379,6 +6951,9 @@ impl BoltServer {
                             }
                             continue;
                         }
+                        // Stopped as its commit walked the store (ledger
+                        // L-2773): answered as one stopped while it ran.
+                        Err((engram_graph::GraphError::Cancelled, _)) => break Err(engram_graph::RunError::Cancelled),
                         Err((e, _)) => break Err(engram_graph::RunError::Graph(e)),
                     },
                     // A conflict met as it ran (ledger L-2630): a write found
@@ -6431,14 +7006,22 @@ impl BoltServer {
         } else {
             ((run(), false), None)
         };
-        let profile_ns = match (profile_from, profile_plan.as_ref().and_then(|_| profile_clock_us(&self.graph))) {
+        let profile_ns = match (profile_from, profile_plan.as_ref().and_then(|_| profile_clock_us(self.at.graph()))) {
             (Some(a), Some(b)) => b.saturating_sub(a).saturating_mul(1000),
             _ => 0,
         };
+        let batches = engram_graph::take_batches_committed();
+        // Its last commit is not made where its run failed, or where its
+        // principal's allowance refused its result.
+        let refused = run_result.is_err() || matches!(self.auth.result_hold, Some(Err(_)));
         let took_effect = took.then_some(if declares {
             TookEffect::Declared
         } else if publishes_as_it_runs {
             TookEffect::Published
+        } else if refused && batches.batches > 0 {
+            TookEffect::InBatches {
+                alone: !matches!(run_result, Err(RunError::Graph(engram_graph::GraphError::Store(_)))),
+            }
         } else {
             TookEffect::Committed
         });
@@ -6450,10 +7033,12 @@ impl BoltServer {
             None => self.answered_point(),
         };
         let stopped = running.and_then(crate::statements::RunningStatement::end);
+        // Nothing is answered from a graph that goes, whatever it computed.
+        let (run_result, stopped) = self.ended_on_its_graph(run_result, stopped);
         // How its run ended, for both its end lines to say (ledger L-2438).
         let ended = run_ended(&run_result, stopped);
         // Where its time went (ledger L-2189), answered or refused alike.
-        self.timer.finish(autocommits_a_write || declares || parsed.may_write(), self.coordinate, &query, ended);
+        self.timer.finish(autocommits_a_write || declares || parsed.may_write(), self.at.coordinate(), &query, ended);
         // What a failed statement was charged goes with it.
         if run_result.is_err() {
             self.auth.result_hold = None;
@@ -6500,12 +7085,15 @@ impl BoltServer {
         // either way (the security plan's NEW-11) — and is removed when its
         // record is refused.
         recorded &= self.audit_exports(&query);
+        // So is every CSV file it opened, or was refused.
+        recorded &= self.audit_imports(&query);
         self.statement_access = None;
         self.statement_write = None;
         self.finish_admitted(ticket, run_result.as_ref().map_or(0, |r| r.rows.len() as u64));
         // Whatever it is answered with below, a refusal a driver retries is
         // answered as one it does not once the statement took effect.
         self.took_effect = took_effect;
+        self.batches_committed = batches;
         let answered = match run_result {
             // Not one value of the column leaves off the record: the result
             // is dropped whole, and the statement fails as the trail's
@@ -6536,6 +7124,7 @@ impl BoltServer {
             Err(e) => self.answer_statement_error(e, &parsed, &query, stopped, took_effect, out),
         };
         self.took_effect = None;
+        self.batches_committed = Default::default();
         answered
     }
 
@@ -6584,6 +7173,15 @@ impl BoltServer {
                     crate::statements::StopReason::failure,
                 );
                 sometimes!("bolt.a cancelled statement was answered with why", true);
+                // What it had committed by then stands, and it is told so.
+                let done = std::mem::take(&mut self.batches_committed);
+                let stands = took_effect.and_then(|took| took.stands(done));
+                if let Some(stands) = stands {
+                    let why = stopped.unwrap_or(crate::statements::StopReason::Terminated);
+                    counted!("bolt.stopped statements answered with what of them stands");
+                    let (code, message) = why.failure_where_some_stands(&stands);
+                    return self.fail(out, code, &message);
+                }
                 self.fail(out, code, message)
             }
             // Refused at the memory ceiling, never parked: a transient error a
@@ -6591,6 +7189,14 @@ impl BoltServer {
             RunError::MemoryPressure { retry_after_ms } => {
                 self.retry_after_ms = Some(retry_after_ms);
                 let told = RunError::MemoryPressure { retry_after_ms }.to_string();
+                self.fail(out, "Neo.TransientError.General.MemoryPoolOutOfMemoryError", &told)
+            }
+            // Its kind stopped too often: refused before anything ran, and
+            // told to wait as long as the refusal stands. The server itself
+            // runs no statement again for it, no more than for the ceiling.
+            RunError::StoppedTooOften => {
+                self.retry_after_ms = Some(engram_graph::stmt_memory::STORM_REFUSED_MS);
+                let told = RunError::StoppedTooOften.to_string();
                 self.fail(out, "Neo.TransientError.General.MemoryPoolOutOfMemoryError", &told)
             }
             RunError::Graph(engram_graph::GraphError::Store(engram_store::StoreError::OutsideView { .. })) => {
@@ -6611,6 +7217,8 @@ impl BoltServer {
                 if took_effect == Some(TookEffect::Published) =>
             {
                 counted!("bolt.statements refused once their writes were published");
+                // Said below of all it wrote, its batches among it.
+                self.batches_committed = Default::default();
                 self.fail(
                     out,
                     "Neo.ClientError.Statement.ExecutionFailed",
@@ -6646,8 +7254,8 @@ impl BoltServer {
                             class,
                             engram_audit::SchemaName(format!(
                                 "{}/{}",
-                                self.graph.realm().0,
-                                self.graph.namespace().0
+                                self.at.graph().realm().0,
+                                self.at.graph().namespace().0
                             )),
                             engram_audit::StatementDigest(crate::session::statement_digest(query)),
                         ),
@@ -6850,7 +7458,7 @@ impl BoltServer {
         // statement that made it, so a stop that drops it says whose it was.
         let memory = if engram_graph::interp::MEMORY_MAX_MB.load(std::sync::atomic::Ordering::Relaxed) > 0 {
             let bytes = sized.unwrap_or_else(|| crate::results::result_bytes(&result));
-            engram_graph::stmt_memory::hold_result(&self.graph, bytes as u64, self.took_effect.is_none(), name)
+            engram_graph::stmt_memory::hold_result(self.at.graph(), bytes as u64, self.took_effect.is_none(), name)
         } else {
             engram_graph::stmt_memory::ResultCharge::none()
         };
@@ -6874,6 +7482,7 @@ impl BoltServer {
             hold.keep(&rows);
         }
         let of_txn = self.txn.is_some();
+        let on = self.waits_unread(&rows);
         self.streams.insert(
             qid,
             Stream {
@@ -6881,6 +7490,9 @@ impl BoltServer {
                 rows,
                 memory,
                 of_txn,
+                on,
+                database: self.database_in_use(),
+                ids_number: self.at.graph().ids_number(),
                 at: 0,
                 point,
                 traced_entry_us: self.trace_entry_us.take(),
@@ -6910,16 +7522,32 @@ impl BoltServer {
         &mut self,
         cmd: &engram_cypher::AdminCmd,
         query: &str,
-        tx_deadline: Option<crate::statements::Deadline>,
+        (params, tx_deadline): (&BTreeMap<String, Value>, Option<crate::statements::Deadline>),
         out: &mut Vec<u8>,
     ) -> Result<(), WireError> {
         const FORBIDDEN: &str = "Neo.ClientError.Security.Forbidden";
+        if matches!(cmd, engram_cypher::AdminCmd::Database(_)) && !databases::reachable() {
+            return self.fail(
+                out,
+                "Neo.ClientError.Statement.NotSupported",
+                "this build serves a namespace's own database and no other: a statement on databases is not run",
+            );
+        }
+        if let Some(answered) = self.run_open_databases(cmd, query, (params, tx_deadline), out) {
+            return answered;
+        }
+        // A listing of the databases its own session may open administers
+        // nothing: any session may ask it, with whatever it logged on by.
+        let administers = !matches!(
+            cmd,
+            engram_cypher::AdminCmd::Database(engram_cypher::admin::databases::DatabaseCmd::Show(_))
+        );
         let Some(sec) = self.security.clone() else {
             sometimes!("bolt.an administrative statement was refused before its executor", true);
             return self.fail(
                 out,
                 FORBIDDEN,
-                "administrative statements need a server that authenticates its sessions",
+                "administrative statements need a database that authenticates its sessions",
             );
         };
         let digest = crate::session::statement_digest(query);
@@ -6934,7 +7562,7 @@ impl BoltServer {
                 "Neo.ClientError.Transaction.ForbiddenDueToTransactionType",
                 "administrative statements run on their own, outside an explicit transaction",
             ))
-        } else if !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) {
+        } else if administers && !(self.auth.tls || (self.auth.loopback && self.auth.loopback_administers)) {
             // Loopback confers nothing unless the server says it may
             // (decision D11): a same-host proxy makes remote traffic loopback.
             Some((
@@ -6948,7 +7576,7 @@ impl BoltServer {
             ))
         } else if bootstrap && !self.auth.loopback {
             Some((FORBIDDEN, "the bootstrap session administers over loopback only"))
-        } else if sec.admin_step_up && !bootstrap && !strong {
+        } else if administers && sec.admin_step_up && !bootstrap && !strong {
             Some((
                 FORBIDDEN,
                 "administrative statements need a stepped-up authentication: a second factor, or a \
@@ -6998,6 +7626,7 @@ impl BoltServer {
                 },
             )
         });
+        self.say_what_administers(running.as_ref(), query);
         if let Some(why) = running.as_ref().and_then(crate::statements::RunningStatement::stopped) {
             drop(running);
             let (code, message) = why.failure();
@@ -7032,9 +7661,11 @@ impl BoltServer {
                 realm: self.audit_realm(),
                 share,
             };
-            let mut cx = crate::session::AdminContext::new(caller, sec.audit.as_ref(), &mut admin_tickets);
-            engram_graph::with_cancel(flag, || exec.execute(&mut cx, cmd))
+            let mut cx = crate::session::AdminContext::new(caller, sec.audit.as_ref(), &mut admin_tickets)
+                .at_home(self.auth.bound.then_some(self.at.home()));
+            engram_graph::with_cancel(flag.clone(), || exec.execute(&mut cx, cmd))
         });
+        let outcome = engram_graph::with_cancel(flag, || self.with_its_tail(cmd, params, outcome));
         self.auth.tickets.extend(admin_tickets.into_iter().map(|answer| crate::session::HeldTicket {
             kind: crate::session::TicketKind::Admin,
             answer,
@@ -7220,6 +7851,9 @@ impl BoltServer {
             }
             return self.fail(out, "Neo.ClientError.Security.TokenExpired", told);
         }
+        if self.its_rows_graph_goes(qid, out)? {
+            return Ok(());
+        }
         let Some(stream) = self.streams.get(&qid) else {
             return self.fail(
                 out,
@@ -7248,6 +7882,7 @@ impl BoltServer {
             return self.fail(out, "Neo.TransientError.General.MemoryPoolOutOfMemoryError", &told);
         }
         let (open, at, point) = (std::sync::Arc::clone(&stream.rows), stream.at, stream.point);
+        let stream_number = stream.ids_number;
         let mut rows = open.rows();
         let Some(result) = rows.as_mut() else {
             // Released by the result ledger's sweep: the session ended —
@@ -7283,6 +7918,7 @@ impl BoltServer {
         // A node goes out under its imported identity where the statement's
         // graph gave it one (ledger L-2348), as the statement read it under
         // its own view; nothing is installed on a result that names none.
+        let _numbered = crate::packstream::OwnNumber::install(stream_number.filter(|_| emit));
         let _identities = crate::packstream::NodeIdentities::install(open.identities().filter(|_| emit).map(|named| {
             Box::new(move |id| named.get(&id).cloned()) as crate::packstream::NodeIdentityResolver
         }));
@@ -7317,6 +7953,14 @@ impl BoltServer {
                 Self::frame_in_place(out, start);
                 counted!("bolt.records streamed");
             }
+        }
+        // Asked again once they are encoded: a graph that went meanwhile sends none of them,
+        // so what a PULL answers was whole before the graph's keys went.
+        if emit && self.reads_a_gone_graph(qid) {
+            drop(rows);
+            out.truncate(out_start);
+            counted!("bolt.records encoded as their graph went were not sent");
+            return self.ends_and_says_so(out);
         }
         let done = at + take == result.rows.len();
         if let Some(stream) = self.streams.get_mut(&qid).filter(|_| take > 0) {
@@ -7395,6 +8039,7 @@ impl BoltServer {
                     let t_last = now.saturating_sub(opened) / 1000;
                     meta.insert("t_last".to_string(), Value::Int(i64::try_from(t_last).unwrap_or(i64::MAX)));
                 }
+                meta.insert("db".to_string(), Value::Str(std::mem::take(&mut ended.database)));
                 let stats = ended.counts.and_then(|c| c.neo4j_stats());
                 self.end_stream(ended);
                 if let Some(summary) = summary {
@@ -7469,8 +8114,15 @@ impl BoltServer {
         // the session's credential expired, or its sessions were revoked —
         // are not there to take.
         let (taken, at, point) = (stream.rows.rows().take(), stream.at, stream.point);
+        // Nor are those of a graph that goes, asked once they are in hand, as a PULL asks.
+        let (taken, why) = if stream.on.as_ref().is_some_and(|on| on.goes()) {
+            (None, Some(crate::statements::StopReason::GraphGone.failure()))
+        } else {
+            (taken, why)
+        };
         let counts = stream.counts.unwrap_or_default();
         let named = stream.rows.identities();
+        let ids_number = stream.ids_number;
         self.end_stream(stream);
         let Some(mut result) = taken else {
             let (status, message) = why.unwrap_or((
@@ -7495,6 +8147,7 @@ impl BoltServer {
             rows: result.rows,
             bookmark,
             node_identities,
+            ids_number,
             counts,
         }))
     }
@@ -7511,7 +8164,7 @@ impl BoltServer {
         if self.as_of.is_some() {
             None
         } else {
-            Some(self.graph.visible_point())
+            Some(self.at.graph().visible_point())
         }
     }
 
@@ -7565,7 +8218,7 @@ impl BoltServer {
             return Some(String::new());
         }
         Some(match sec.bookmarks.held(&mut self.auth.bookmarks) {
-            Some(cipher) => crate::session::seal_bookmark(cipher, self.graph.realm(), ts),
+            Some(cipher) => crate::session::seal_bookmark(cipher, self.at.graph().realm(), ts),
             // The key cannot be produced right now: a bookmark the client
             // cannot use is better than one that leaks the clock.
             None => String::new(),
@@ -7583,7 +8236,7 @@ impl BoltServer {
                 .open_point(token)
                 .map_err(|_| crate::session::BookmarkKeyError::Unknown);
         };
-        let realm = self.graph.realm();
+        let realm = self.at.graph().realm();
         let current = sec.bookmarks.held(&mut self.auth.bookmarks);
         sec.bookmarks.open_with(current, realm, token)
     }
@@ -7630,8 +8283,8 @@ impl BoltServer {
                 ));
             }
         };
-        let now_ms = self.graph.wall_ms().unwrap_or(0);
-        match self.graph.snapshot_graph(ts, now_ms) {
+        let now_ms = self.at.graph().wall_ms().unwrap_or(0);
+        match self.at.graph().snapshot_graph(ts, now_ms) {
             Ok(view) => Ok(view),
             // Every place the graph keeps for views of its past is held — its
             // transactions', its pins', its reads at a point: nothing was
@@ -7646,6 +8299,10 @@ impl BoltServer {
                  have been reclaimed. Take a newer bookmark, or have one pinned (engram.snapshot.pin)"
                     .into(),
             )),
+            // The pin at this point was ended: the graph's own words.
+            Err(engram_graph::GraphError::SchemaConflict(why)) => {
+                Err(("Neo.ClientError.Transaction.TransactionStartFailed", format!("`engram.asOf`: {why}")))
+            }
             Err(_) => Err((
                 "Neo.DatabaseError.Transaction.TransactionStartFailed",
                 "`engram.asOf`: the point-in-time view could not be opened".into(),
@@ -7668,7 +8325,7 @@ impl BoltServer {
         else {
             return Ok(());
         };
-        let realm = self.graph.realm();
+        let realm = self.at.graph().realm();
         let current = sec.bookmarks.held(&mut self.auth.bookmarks);
         let mut unavailable = None;
         let mut unproduced = BTreeSet::new();
@@ -7765,8 +8422,8 @@ impl BoltServer {
     ///   impersonating a user ran with its own rights rather than the user's.
     ///   Refused on the record, whoever the session is, and charged to the
     ///   principal's statement rate as a denied statement is.
-    /// - `db`: a session serves one graph, the one it is bound to, by the name
-    ///   [`HOME_DB`]. A statement naming another ran on this one.
+    /// - `db` is not decided here: [`BoltServer::serve_database`] does, once
+    ///   it is known whether a transaction is open.
     /// - `mode`: `"r"` holds the transaction or the statement to reading, as
     ///   a driver's read access mode means; `"w"`, or none, does not.
     ///   Anything else is refused, not taken for either.
@@ -7788,7 +8445,7 @@ impl BoltServer {
                 None => return Ok(None),
                 Some(ticket) => self.finish_admitted(ticket, 0),
             }
-            let on = format!("{}/{}", self.graph.realm().0, self.graph.namespace().0);
+            let on = format!("{}/{}", self.at.graph().realm().0, self.at.graph().namespace().0);
             self.audit_refusal(
                 true,
                 engram_audit::AuditEvent::denied(
@@ -7804,20 +8461,6 @@ impl BoltServer {
                  but the identity that logged on",
             )?;
             return Ok(None);
-        }
-        match given("db") {
-            None => {}
-            Some(Value::Str(db)) if db.eq_ignore_ascii_case(HOME_DB) => {}
-            Some(_) => {
-                sometimes!("bolt.a db extra naming another database was refused", true);
-                self.fail(
-                    out,
-                    "Neo.ClientError.Database.DatabaseNotFound",
-                    "the `db` extra names a database this session does not serve: a session serves the one \
-                     graph it is bound to, `neo4j`",
-                )?;
-                return Ok(None);
-            }
         }
         match given("mode") {
             None => Ok(Some(false)),
@@ -7864,8 +8507,8 @@ impl BoltServer {
     /// streams end, and nothing it wrote took effect.
     fn txn_rolled_back_for_memory(&mut self, held: u64, out: &mut Vec<u8>) -> Result<(), WireError> {
         counted!("bolt.a transaction rolled back for memory was answered with what it held");
-        if let Some(txn) = self.txn.end() {
-            self.graph.rollback_owned(txn);
+        if let Some(open) = self.txn.end() {
+            open.roll_back();
         }
         self.end_streams();
         self.in_explicit_tx = false;
@@ -7884,19 +8527,24 @@ impl BoltServer {
         )
     }
 
-    /// Whether the open transaction has run past its client's `tx_timeout`:
-    /// then it is rolled back and refused, as a statement stopped by the
-    /// bound would be, and `true`.
+    /// Whether the open transaction has run past its client's `tx_timeout`, or
+    /// was terminated between two of its statements: then it is rolled back
+    /// and refused, as a statement stopped so would be, and `true`.
     fn tx_expired(&mut self, out: &mut Vec<u8>) -> Result<bool, WireError> {
-        let (Some(deadline), Some(registry)) = (self.tx_deadline, self.statements.as_ref()) else {
-            return Ok(false);
+        let why = if self.txn.listed.as_ref().is_some_and(crate::statements::listing::OpenTransaction::terminated) {
+            crate::statements::StopReason::Terminated
+        } else {
+            let (Some(deadline), Some(registry)) = (self.tx_deadline, self.statements.as_ref()) else {
+                return Ok(false);
+            };
+            if registry.now_ms() < deadline.at_ms {
+                return Ok(false);
+            }
+            sometimes!("bolt.a transaction past its tx_timeout was rolled back", true);
+            deadline.why
         };
-        if registry.now_ms() < deadline.at_ms {
-            return Ok(false);
-        }
-        sometimes!("bolt.a transaction past its tx_timeout was rolled back", true);
-        if let Some(txn) = self.txn.end() {
-            self.graph.rollback_owned(txn);
+        if let Some(open) = self.txn.end() {
+            open.roll_back();
         }
         self.in_explicit_tx = false;
         self.read_only_tx = false;
@@ -7905,7 +8553,7 @@ impl BoltServer {
         // nothing to roll back.
         self.as_of = None;
         self.txn_snapshot = None;
-        let (code, message) = deadline.why.failure();
+        let (code, message) = why.failure();
         self.fail(out, code, message)?;
         Ok(true)
     }
@@ -8009,7 +8657,7 @@ impl BoltServer {
     /// files the session's close there too.
     pub fn audit_realm(&self) -> Realm {
         if self.auth.bound {
-            self.coordinate.0
+            self.at.coordinate().0
         } else {
             engram_authz::SYSTEM_REALM
         }
@@ -8440,10 +9088,7 @@ impl BoltServer {
         // write on it or below it, or a delete.
         let proven = realm.filter(|r| {
             realms.contains(r)
-                && (policy.may_read_ns(*r, ns)
-                    || policy.may(Action::Write, &Resource::Namespace(*r, ns))
-                    || policy.write_scope(*r, ns).writes_anything()
-                    || policy.may(Action::Delete, &Resource::Namespace(*r, ns)))
+                && may_open(&policy, *r, ns)
         });
         // A principal that administers and reads nothing — a key or security
         // administrator, the bootstrap session — binds no graph: it asked for
@@ -8574,16 +9219,14 @@ impl BoltServer {
         match proven {
             Some(realm) => match (self.resolver)(realm, ns) {
                 Ok(g) => {
-                    self.graph = g;
-                    self.coordinate = (realm, ns);
+                    self.at.bind(g, (realm, ns));
                 }
                 Err(e) => {
                     return self.refuse_logon(out, "Neo.ClientError.Database.DatabaseNotFound", &e.to_string());
                 }
             },
             None => {
-                self.coordinate = self.placeholder.coordinate();
-                self.graph = std::sync::Arc::clone(&self.placeholder);
+                self.at.unbind();
             }
         }
         if req_realm.is_some() || req_ns.is_some() {
@@ -8668,8 +9311,8 @@ impl BoltServer {
         let end = |me: &mut Self, out: &mut Vec<u8>, code: &str, msg: &str, why: &'static str| {
             // An open transaction is rolled back: holding a write set for a
             // principal whose authority ended is what expiry exists to stop.
-            if let Some(txn) = me.txn.end() {
-                me.graph.rollback_owned(txn);
+            if let Some(open) = me.txn.end() {
+                open.roll_back();
             }
             // And the results it left unpulled go (remediation plan M40).
             me.end_streams();
@@ -8732,7 +9375,7 @@ impl BoltServer {
         // re-read at every recompile: an organisation unbound, or bound
         // elsewhere, ends its members' open sessions here, at their next
         // statement (remediation plan M5), as a revocation does.
-        let realm = self.coordinate.0;
+        let realm = self.at.coordinate().0;
         if self.auth.bound && self.auth.policy.as_ref().is_some_and(|p| !p.realms().contains(&realm)) {
             sometimes!("bolt.a session whose realm its organisation left was refused at a statement boundary", true);
             end(
@@ -8750,7 +9393,7 @@ impl BoltServer {
         // the custodian said is on the server's log under that reference.
         let prepare = self.security.as_deref().and_then(|sec| sec.prepare.as_ref());
         if let (Some(prepare), true) = (prepare, self.auth.bound) {
-            if let Err(refused) = prepare(self.graph.realm()) {
+            if let Err(refused) = prepare(self.at.graph().realm()) {
                 self.refuse_keys_unavailable(out, Some(refused))?;
                 return Ok(false);
             }
@@ -8838,8 +9481,8 @@ impl BoltServer {
         let Some(refused) = self.certificate_refusal() else {
             return Ok(true);
         };
-        if let Some(txn) = self.txn.end() {
-            self.graph.rollback_owned(txn);
+        if let Some(open) = self.txn.end() {
+            open.roll_back();
         }
         self.end_streams();
         self.in_explicit_tx = false;
@@ -8905,6 +9548,7 @@ impl BoltServer {
     /// a write admitted.
     fn writes_refused(
         &self,
+        graph: &Graph,
         writes: &TxnWrites,
         txn: &engram_graph::GraphTxn,
         wrote: bool,
@@ -8920,7 +9564,7 @@ impl BoltServer {
             return Ok(None);
         }
         counted!("bolt.commits rechecked after a policy change");
-        let (realm, ns) = (self.graph.realm(), self.graph.namespace());
+        let (realm, ns) = (graph.realm(), graph.namespace());
         if let Some(lost) = writes.needs.iter().find(|need| !need.holds(policy, realm, ns)) {
             return Ok(Some((
                 "Neo.ClientError.Security.Forbidden",
@@ -8937,13 +9581,13 @@ impl BoltServer {
         let Some(now) = Some(policy.write_scope(realm, ns)).filter(|w| !w.is_whole()).map(engine_write_scope) else {
             return Ok(None);
         };
-        let view = engram_store::KeyView::statement(self.coordinate, &[]);
-        if let Some(at_rest) = self.graph.at_rest() {
+        let view = engram_store::KeyView::statement(self.at.coordinate(), &[]);
+        if let Some(at_rest) = graph.at_rest() {
             at_rest
                 .resolve(&view)
                 .map_err(|e| engram_graph::GraphError::Store(engram_store::StoreError::ReadRefused(e)))?;
         }
-        let what = match engram_store::with_key_view(view, || self.graph.recheck_writes(txn, Some(&now))) {
+        let what = match engram_store::with_key_view(view, || graph.recheck_writes(txn, Some(&now))) {
             Ok(()) => return Ok(None),
             Err(engram_graph::GraphError::Forbidden(what)) => what,
             Err(other) => return Err(other),
@@ -8969,7 +9613,7 @@ impl BoltServer {
         let message = match refused {
             Some(r) => {
                 if r.first {
-                    let realm = self.graph.realm();
+                    let realm = self.at.graph().realm();
                     self.audit(true, engram_audit::AuditEvent::keys_unavailable(realm, r.reference));
                 }
                 format!("keys unavailable (reference {r}); retry, or quote the reference to the operator")
@@ -8984,7 +9628,7 @@ impl BoltServer {
     /// column key met on first use, a write sealed at COMMIT. `cause` — the
     /// custodian's answer — goes to the server, which returns the reference.
     fn refuse_keys_unavailable_inside(&mut self, out: &mut Vec<u8>, cause: &str) -> Result<(), WireError> {
-        let realm = self.graph.realm();
+        let realm = self.at.graph().realm();
         let refused = self
             .security
             .as_ref()
@@ -9065,7 +9709,7 @@ impl BoltServer {
         match inner_statements(parsed, params) {
             Err(why) => {
                 sometimes!("bolt.a statement text a call runs could not be checked, and was refused", true);
-                let (realm, ns) = (self.graph.realm(), self.graph.namespace());
+                let (realm, ns) = (self.at.graph().realm(), self.at.graph().namespace());
                 self.audit_refusal(
                     true,
                     engram_audit::AuditEvent::denied(
@@ -9088,7 +9732,7 @@ impl BoltServer {
         let Some(policy) = self.auth.policy.as_ref() else {
             return Ok(true);
         };
-        let (realm, ns) = (self.graph.realm(), self.graph.namespace());
+        let (realm, ns) = (self.at.graph().realm(), self.at.graph().namespace());
         let graph = Resource::Namespace(realm, ns);
         let reads = || policy.may(Action::Read, &graph) || policy.may_read_ns(realm, ns);
         let has = |need: WriteNeed| need.holds(policy, realm, ns);
@@ -9106,8 +9750,12 @@ impl BoltServer {
         // which a lone call of it needs bound all the same.
         let mut on_its_graph: Option<&str> = None;
         match parsed {
-            engram_cypher::Stmt::Schema(engram_cypher::SchemaCmd::Show { .. }) => {
+            engram_cypher::Stmt::Schema(engram_cypher::SchemaCmd::Show { subject, .. }) => {
                 needs.push(("READ", on_graph("read"), reads()));
+                // One a call runs comes here too, before it does.
+                if ["PROCEDURES", "FUNCTIONS"].iter().any(|s| subject.eq_ignore_ascii_case(s)) {
+                    *self.callable.borrow_mut() = Some(callable::named(policy, realm, ns));
+                }
             }
             engram_cypher::Stmt::Schema(_) => {
                 // Applied at an explicit transaction's COMMIT, which decides
@@ -9123,6 +9771,7 @@ impl BoltServer {
                     let Some(sig) = engram_proc::lookup(name) else {
                         continue;
                     };
+                    let asked = needs.len();
                     if policy.denied_by(Action::Execute, &Resource::Procedure(name.clone())).is_some() {
                         sometimes!("bolt.a procedure denied EXECUTE was refused", true);
                         needs.push((
@@ -9157,6 +9806,19 @@ impl BoltServer {
                                 sig.display
                             ),
                             policy.may(Action::Export, &graph),
+                        ));
+                    }
+                    // Asked here, before anything of the statement runs: a
+                    // session without it learns nothing of a file, not even
+                    // that its name is none.
+                    if sig.name == "engram.load.csv" {
+                        graph_need = true;
+                        needs.push((
+                            "IMPORT",
+                            "this session is not permitted to use LOAD CSV: it reads this graph's files on the server, \
+                             which needs the IMPORT grant on the graph"
+                                .to_string(),
+                            policy.may(Action::Import, &graph),
                         ));
                     }
                     // An imported identity is an authority (ledger L-2348):
@@ -9229,6 +9891,16 @@ impl BoltServer {
                                 on_its_graph = Some(sig.display);
                             }
                         }
+                        // Read as a CREATE, a MERGE or a SET, which the write
+                        // scope holds to its part of the graph: what one of
+                        // those needs, and no more.
+                        (engram_proc::Scope::Graph, engram_proc::ProcMode::Write)
+                            if sig.properties == engram_proc::PropertyReads::AsItsClause =>
+                        {
+                            graph_need = true;
+                            write_needs.push(WriteNeed::Write);
+                            needs.push(("WRITE", on_graph("write to"), has(WriteNeed::Write)));
+                        }
                         (engram_proc::Scope::Graph, engram_proc::ProcMode::Write) => {
                             // WRITE on the whole graph, not a grant below it:
                             // a `mutate` publishes into, and `result.drop`
@@ -9275,6 +9947,30 @@ impl BoltServer {
                             ));
                         }
                     }
+                    // What SHOW PROCEDURES tells of it is what is decided here.
+                    debug_assert_eq!(
+                        callable::may_call(policy, realm, ns, sig),
+                        needs[asked..].iter().all(|(_, _, holds)| *holds),
+                        "`{}` is listed to a session by other rights than a call of it asks",
+                        sig.display
+                    );
+                }
+                // The one function that does what a procedure does, the text
+                // sent to the same provider: who is denied the one is denied
+                // the other.
+                if effects.functions.contains(callable::EMBED)
+                    && policy
+                        .denied_by(Action::Execute, &Resource::Procedure(callable::EMBED_BATCH.to_string()))
+                        .is_some()
+                {
+                    sometimes!("bolt.a procedure denied EXECUTE was refused", true);
+                    needs.push((
+                        "EXECUTE",
+                        "this session is not permitted to call `ai.text.embed`: EXECUTE on `ai.text.embedBatch`, \
+                         which it is one text of, is denied to a role it holds"
+                            .to_string(),
+                        false,
+                    ));
                 }
                 if effects.writes {
                     graph_need = true;
@@ -9412,13 +10108,12 @@ impl BoltServer {
         }
     }
 
-    /// 5.8+: BEGIN and autocommit RUN report the resolved home database when
-    /// the client named none. This server has one database, so the answer is
-    /// constant; what a driver does with it (server-side routing's home-db
-    /// cache) needs the key present, not the value interesting.
+    /// 5.8+: BEGIN and autocommit RUN report the home database where the
+    /// client named none, which is what a driver keeps of it for a session
+    /// that names none. Whoever named one is not told it back.
     fn home_db(&self, meta: &mut BTreeMap<String, Value>) {
-        if self.version >= (5, 8) {
-            meta.insert("db".to_string(), Value::Str(HOME_DB.to_string()));
+        if self.version >= (5, 8) && !self.at.asked() {
+            meta.insert("db".to_string(), Value::Str(self.database_in_use()));
         }
     }
 
@@ -9467,14 +10162,25 @@ impl BoltServer {
         // driver's managed transaction would, and do it twice. Answered with
         // a code no driver retries, saying what took effect — and, for a
         // refusal whose record the trail refused, still nothing more of why.
+        // And one whose batches committed is told that they stand whatever its
+        // code, which stays what it is: with a client's error too they are
+        // written again by whoever mends the statement and runs it whole.
+        let done = std::mem::take(&mut self.batches_committed);
         let told;
         let (code, message) = match self.took_effect.take() {
             Some(took) if a_driver_retries(code) => {
                 counted!("bolt.statements refused once their writes were published");
                 self.retry_after_ms = None;
-                told = took.refusal(message);
+                told = took.refusal(message, done);
                 (TOOK_EFFECT_CODE, told.as_str())
             }
+            Some(took) if done.batches > 0 => match took.stands(done) {
+                Some(stands) => {
+                    told = format!("{}. {stands}", message.trim_end_matches('.'));
+                    (code, told.as_str())
+                }
+                None => (code, message),
+            },
             _ => (code, message),
         };
         let meta = failure_meta(self.version, code, message, self.retry_after_ms.take());
@@ -9630,8 +10336,14 @@ mod took_effect_tests {
         for (transient, why) in cases {
             assert_eq!(without_retry_advice(&transient), why, "from {transient:?}");
             assert!(!why.contains("retry") && !why.contains("again") && !why.is_empty(), "the premise: {why:?}");
-            for took in [TookEffect::Published, TookEffect::Committed, TookEffect::CarriedOut, TookEffect::Declared] {
-                let said = took.refusal(&transient);
+            for took in [
+                TookEffect::Published,
+                TookEffect::Committed,
+                TookEffect::InBatches { alone: true },
+                TookEffect::CarriedOut,
+                TookEffect::Declared,
+            ] {
+                let said = took.refusal(&transient, engram_graph::BatchesCommitted { batches: 2, rows: 20 });
                 assert!(
                     !said.contains("retry") && !said.contains("run the query again"),
                     "{took:?} still advises running it again: {said}"
@@ -9778,6 +10490,101 @@ mod lift_then_judge_tests {
 }
 
 #[cfg(test)]
+mod stopped_too_often_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use engram_graph::stmt_memory::{STORM_REFUSALS, STORM_REFUSED_MS, set_stormed};
+
+    const TRANSIENT: &str = "Neo.TransientError.General.MemoryPoolOutOfMemoryError";
+
+    fn msg(tag: u8, fields: Vec<Pack>) -> Vec<u8> {
+        let mut payload = Vec::new();
+        encode_struct(tag, &fields, &mut payload).expect("encodes");
+        let mut out = (payload.len() as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    fn map(entries: &[(&str, Value)]) -> Pack {
+        Pack::Value(Value::Map(entries.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()))
+    }
+
+    /// The ceiling and the refused kinds are the process's: put back as this drops.
+    struct Governed(u64);
+
+    impl Drop for Governed {
+        fn drop(&mut self) {
+            set_stormed(std::collections::BTreeSet::new());
+            engram_graph::interp::MEMORY_MAX_MB.store(self.0, SeqCst);
+        }
+    }
+
+    /// A KIND STOPPED TOO OFTEN IS TOLD TO COME BACK, as a statement refused at the ceiling is,
+    /// with a longer wait: the refusal's own length. The server asks once, and leaves the
+    /// asking again to the client.
+    #[test]
+    fn a_kind_stopped_too_often_is_told_when_to_come_back() {
+        const WRITE: &str = "CREATE (:Storm {k: 1})";
+        let graph = std::sync::Arc::new(Graph::new(engram_store::Store::new(), Realm(8_117), Namespace(1)));
+        let mut s = BoltServer::shared(std::sync::Arc::clone(&graph));
+        s.feed(&[0x60, 0x60, 0xB0, 0x17, 0, 0, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).expect("handshake");
+        for tag in [MSG_HELLO, MSG_LOGON] {
+            s.feed(&msg(tag, vec![map(&[])])).expect("fed");
+        }
+        // A ceiling nothing here comes near.
+        let _governed = Governed(engram_graph::interp::MEMORY_MAX_MB.swap(1 << 30, SeqCst));
+        let key = s.storm_key(WRITE);
+        set_stormed([(8_117, key)].into_iter().collect());
+        let before = STORM_REFUSALS.load(SeqCst);
+        let out = s.feed(&msg(MSG_RUN, vec![Pack::Value(Value::Str(WRITE.into())), map(&[]), map(&[])])).expect("fed");
+        assert_eq!(STORM_REFUSALS.load(SeqCst) - before, 1, "the server ran a statement again that it refuses for a while");
+        let size = usize::from(u16::from_be_bytes([out[0], out[1]]));
+        let Ok(Pack::Struct { tag, fields }) = crate::packstream::Decoder::new(&out[2..2 + size]).decode() else {
+            panic!("a reply that is not a structure: {out:?}");
+        };
+        assert_eq!(tag, MSG_FAILURE);
+        let Some(Ok(Value::Map(m))) = fields.into_iter().next().map(Pack::into_value) else {
+            panic!("a FAILURE with no metadata");
+        };
+        let code = match m.get("code") {
+            Some(Value::Str(code)) => code.as_str(),
+            other => panic!("a FAILURE's code: {other:?}"),
+        };
+        assert_eq!(code, TRANSIENT, "a kind stopped too often was told that it is at fault: {m:?}");
+        assert!(a_driver_retries(code), "a managed transaction's client gives it up at once");
+        assert_eq!(m.get("retry_after_ms"), Some(&Value::Int(STORM_REFUSED_MS as i64)), "told no wait, or another: {m:?}");
+        assert!(
+            STORM_REFUSED_MS > engram_graph::interp::MEMORY_RETRY_AFTER_MS.load(SeqCst),
+            "its wait is no longer than any statement's at the ceiling"
+        );
+        assert!(
+            matches!(m.get("message"), Some(Value::Str(why)) if why.contains("three times in a minute") && why.contains("10 s")),
+            "{m:?}"
+        );
+    }
+
+    /// A MANAGED TRANSACTION OUTLASTS THE REFUSAL, with the drivers' own waits and none named to
+    /// them: 1 s, then twice as long each time, a fifth more or less, and no retry begun past
+    /// 30 s. One begins past the refusal, and another behind it.
+    #[test]
+    fn a_drivers_retries_outlast_the_refusal() {
+        for tenths in [8u64, 10, 12] {
+            let (mut at, mut wait) = (0u64, 1_000u64);
+            let mut tries = vec![at];
+            while at <= 30_000 {
+                at += wait * tenths / 10;
+                wait *= 2;
+                tries.push(at);
+            }
+            let past = tries.iter().filter(|at| **at >= STORM_REFUSED_MS).count();
+            assert!(past >= 2, "a driver's retries end within the refusal: {tries:?} ms");
+        }
+    }
+}
+
+#[cfg(test)]
 mod commit_failure_tests {
     use super::*;
     use engram_graph::GraphError;
@@ -9791,7 +10598,8 @@ mod commit_failure_tests {
         assert!(what.contains("nothing was published") && what.contains("retry"));
         // The database's own failure, not the client's.
         let durability = GraphError::Store(engram_store::StoreError::Durability("disk full".into()));
-        let (code, _) = commit_failure(&durability);
+        let (code, what) = commit_failure(&durability);
+        assert!(!what.contains("nothing was published"), "a start may find it: {what}");
         assert_eq!(code, "Neo.DatabaseError.Transaction.TransactionCommitFailed");
         assert_eq!(gql_of(code).2, "DATABASE_ERROR");
         // A misuse of the transaction stays the client's.
@@ -9914,6 +10722,8 @@ mod growth_report_tests {
             StopReason::ReadTimeout,
             StopReason::CertificateRevoked,
             StopReason::CertificateExpired,
+            StopReason::Terminated,
+            StopReason::GraphGone,
         ] {
             let said = why.ended();
             assert!(said.starts_with("stopped: ") && !said.chars().any(char::is_control), "{why:?}: {said:?}");
@@ -10166,7 +10976,12 @@ mod paging_tests {
     /// A session of `realm`'s graph, logged on, with `rows` rows of text
     /// open on its stream.
     fn opened(realm: u32, rows: usize) -> BoltServer {
-        let mut s = BoltServer::new(Graph::new(engram_store::Store::new(), Realm(realm), Namespace(1)));
+        opened_in(&engram_store::Store::new(), realm, rows)
+    }
+
+    /// [`opened`], its graph in `store`.
+    fn opened_in(store: &engram_store::Store, realm: u32, rows: usize) -> BoltServer {
+        let mut s = BoltServer::new(Graph::new(store.clone(), Realm(realm), Namespace(1)));
         s.feed(&[0x60, 0x60, 0xB0, 0x17, 0, 0, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).expect("handshake");
         s.feed(&msg(MSG_HELLO, vec![Pack::Value(Value::Map(BTreeMap::new()))])).expect("hello");
         let none = [("scheme".to_string(), Value::Str("none".into()))].into_iter().collect();
@@ -10178,6 +10993,37 @@ mod paging_tests {
         ];
         s.feed(&msg(MSG_RUN, run)).expect("run");
         s
+    }
+
+    /// A graph that goes while a PULL encodes its rows sends none of them, and its rows are
+    /// not taken in-process either.
+    #[test]
+    fn rows_whose_graph_went_while_they_were_encoded_are_not_sent() {
+        use engram_graph::going::{What, begins};
+        let store = engram_store::Store::new();
+        let what = |realm| What::Graph(Realm(realm), Namespace(1));
+
+        let mut s = opened_in(&store, 1, 10);
+        let out = s.feed(&msg(MSG_PULL, n(4))).expect("pull");
+        assert_eq!(first_reply(&out).0, MSG_RECORD, "the premise: a graph that stands is read");
+        let of = store.clone();
+        WHILE_READING.with(|w| {
+            *w.borrow_mut() = Some(Box::new(move || {
+                let _going = begins(&of, what(1));
+            }));
+        });
+        let out = s.feed(&msg(MSG_PULL, n(4))).expect("pull");
+        assert_eq!(first_reply(&out).0, MSG_FAILURE, "records encoded as their graph went were sent");
+        assert!(s.streams.is_empty(), "a result of a graph that went is still held");
+
+        let mut s = opened_in(&store, 2, 10);
+        assert!(matches!(s.take_result_or_why(None), Some(Taken::Result(_))), "the premise: a result is taken");
+        let mut s = opened_in(&store, 3, 10);
+        let _going = begins(&store, what(3));
+        match s.take_result_or_why(None) {
+            Some(Taken::Released { status, .. }) => assert_eq!(status, "Neo.ClientError.Transaction.Terminated"),
+            other => panic!("rows of a graph that went were taken in-process: {other:?}"),
+        }
     }
 
     /// The held result of `realm`'s session, as the memory reclaim weighs it.

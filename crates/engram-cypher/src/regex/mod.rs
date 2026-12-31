@@ -54,7 +54,8 @@ pub mod prefilter;
 
 use std::sync::Arc;
 
-pub use cache::{compile_cached, set_compile_cache};
+pub(crate) use cache::search_cached;
+pub use cache::{compile_cached, let_go_of_outdated_patterns, outdate_patterns, set_compile_cache};
 
 /// What a pattern could not be given, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +121,7 @@ impl Regex {
     /// Compile `pattern` under Cypher's semantics, or say why it cannot be.
     pub fn compile(pattern: &str) -> Result<Regex, RegexError> {
         refuse_unsupported(pattern)?;
+        let pattern = &*without_empty_counts(pattern);
         // THE PATTERN IS VALIDATED ALONE, BEFORE IT IS WRAPPED.
         //
         // Wrapping puts the user's text inside a group this engine opened, so
@@ -139,8 +141,18 @@ impl Regex {
         // `\A(?:…)\z` is what makes this a full match rather than a search.
         // The non-capturing group is load-bearing: without it, `a|b` would
         // anchor only its first branch and `'b' =~ 'a|b'` would be false.
-        let anchored = format!("\\A(?:{pattern})\\z");
-        let inner = regex::RegexBuilder::new(&anchored)
+        Regex::built(&format!("\\A(?:{pattern})\\z"))
+    }
+
+    /// Compile `pattern` to be SEARCHED for ([`Regex::captures_from`]), under the same refusals and the same bounds.
+    /// It is not wrapped: a match may stand anywhere.
+    pub(crate) fn compile_search(pattern: &str) -> Result<Regex, RegexError> {
+        refuse_unsupported(pattern)?;
+        Regex::built(&without_empty_counts(pattern))
+    }
+
+    fn built(program: &str) -> Result<Regex, RegexError> {
+        let inner = regex::RegexBuilder::new(program)
             .size_limit(SIZE_LIMIT)
             .dfa_size_limit(DFA_SIZE_LIMIT)
             .build()
@@ -150,6 +162,23 @@ impl Regex {
         Ok(Regex {
             inner: Arc::new(inner),
         })
+    }
+
+    /// The first match in `text` from byte `from` on, with its groups. What stands before `from` is seen by `^` and
+    /// `\b`. Of a pattern compiled to be searched for.
+    pub(crate) fn captures_from<'t>(&self, text: &'t str, from: usize) -> Option<regex::Captures<'t>> {
+        engram_observe::counted!("cypher.regex evaluations");
+        self.inner.captures_at(text, from)
+    }
+
+    /// How many groups the pattern has, the whole match among them.
+    pub(crate) fn groups(&self) -> usize {
+        self.inner.captures_len()
+    }
+
+    /// The number of the group of this name.
+    pub(crate) fn group_named(&self, name: &str) -> Option<usize> {
+        self.inner.capture_names().position(|n| n == Some(name))
     }
 
     /// Whether `text` matches the pattern **in its entirety**.
@@ -215,6 +244,113 @@ fn closes_repeat(b: &[char], escaped: &[bool], at: usize) -> bool {
         }
     }
     false
+}
+
+/// Where a count `{n}`, `{n,}` or `{n,m}` at `at` ends, past its `}`: `None`
+/// where there is none, or one whose ends are the wrong way round or past what
+/// Java counts to, which is left for the engine to refuse.
+fn count_at(b: &[char], at: usize) -> Option<usize> {
+    let number = |from: usize| {
+        let digits = b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let text: String = b[from..from + digits].iter().collect();
+        (from + digits, text.parse::<i32>().ok())
+    };
+    if b.get(at) != Some(&'{') {
+        return None;
+    }
+    let (mut i, least) = number(at + 1);
+    let least = least?;
+    if b.get(i) == Some(&',') {
+        let (past, most) = number(i + 1);
+        if past > i + 1 && most? < least {
+            return None;
+        }
+        i = past;
+    }
+    (b.get(i) == Some(&'}')).then_some(i + 1)
+}
+
+/// `pattern` without the counts that repeat nothing: one after another
+/// quantifier (`a{2}{2}`, `a*{3}`), and one with nothing before it (`{2}`,
+/// `(|{2})`). Java reads each as repeating the empty text, so `a{2}{2}` is
+/// `a{2}`; read as a count of the count before it, it would be `a{4}`. A count
+/// that is taken away can make no automaton larger.
+///
+/// Read after [`refuse_unsupported`], which has refused what this does not know.
+fn without_empty_counts(pattern: &str) -> std::borrow::Cow<'_, str> {
+    #[derive(PartialEq)]
+    enum Last {
+        Nothing,
+        Repeatable,
+        Repeated,
+    }
+    let b: Vec<char> = pattern.chars().collect();
+    let mut out: Option<String> = None;
+    let mut last = Last::Nothing;
+    let mut i = 0;
+    while i < b.len() {
+        let from = i;
+        match b[i] {
+            '\\' => {
+                i = (i + 2).min(b.len());
+                // `\p{L}` and `\x{1F600}`: these braces count nothing.
+                if matches!(b.get(from + 1), Some('p' | 'P' | 'x' | 'u')) && b.get(i) == Some(&'{') {
+                    i += b[i..].iter().position(|c| *c == '}').map_or(0, |n| n + 1);
+                }
+                last = Last::Repeatable;
+            }
+            '[' => {
+                let mut depth = 1;
+                i += 1;
+                while i < b.len() && depth > 0 {
+                    match b[i] {
+                        '\\' => i += 1,
+                        '[' => depth += 1,
+                        // In the first place, or right after a `^` there, it
+                        // is a letter and closes nothing.
+                        ']' if i > from + 1 + usize::from(b[from + 1] == '^') => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                i = i.min(b.len());
+                last = Last::Repeatable;
+            }
+            '(' if b.get(i + 1) == Some(&'?') => {
+                let ends = b[i..].iter().position(|c| matches!(c, ':' | '>' | ')'));
+                i += ends.map_or(b.len() - i, |n| n + 1);
+                // Flags alone, `(?i)`, are nothing to repeat.
+                last = Last::Nothing;
+            }
+            '(' | '|' => {
+                i += 1;
+                last = Last::Nothing;
+            }
+            c @ ('*' | '+' | '?' | '{') => {
+                let past = if c == '{' { count_at(&b, i) } else { Some(i + 1) };
+                match past {
+                    Some(past) => {
+                        // A `?` after it chooses among matches, and changes no answer.
+                        i = past + usize::from(b.get(past) == Some(&'?'));
+                        if c == '{' && last != Last::Repeatable {
+                            out.get_or_insert_with(|| b[..from].iter().collect());
+                            continue;
+                        }
+                        last = Last::Repeated;
+                    }
+                    None => i += 1,
+                }
+            }
+            _ => {
+                i += 1;
+                last = Last::Repeatable;
+            }
+        }
+        if let Some(out) = &mut out {
+            out.extend(&b[from..i]);
+        }
+    }
+    out.map_or(std::borrow::Cow::Borrowed(pattern), std::borrow::Cow::Owned)
 }
 
 /// Refuse, by name, the constructs Java accepts and this engine cannot run.
@@ -297,9 +433,9 @@ fn refuse_unsupported(pattern: &str) -> Result<(), RegexError> {
             if c == '[' {
                 class_depth += 1;
             } else if c == ']' {
-                // A `]` in the FIRST position of a class is a literal `]` in
-                // most engines, so it does not close anything.
-                if i != class_start + 1 {
+                // A `]` in the FIRST position of a class, or right after its
+                // `^`, is a literal `]`, so it does not close anything.
+                if i != class_start + 1 && !(i == class_start + 2 && b[class_start + 1] == '^') {
                     class_depth -= 1;
                 }
             }

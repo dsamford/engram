@@ -1,0 +1,207 @@
+# Required properties, asked at the commit of the state a transaction leaves (`owed_at_commit`):
+# each write that leaves one missing is noted, every noted entity is looked at before anything is
+# published, a look that could not read refuses, and what a refusal names is what every writer saw.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-label-given-notes-nothing"
+gate = "D3"
+what = "a label given to a node that lacks a property the label's rule requires is not noted for the commit: the rule is broken and nothing says so"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            self.enforce_constraints(id, &post_labels, &props)?;
+'''
+new = '''
+            if labels.is_empty() {
+                self.enforce_constraints(id, &post_labels, &props)?;
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_required_property_is_asked_of_the_state_at_the_commit"
+fn = "a_statement_may_give_a_required_property_after_it_made_what_needs_it"
+expect = "a statement that leaves a required property missing stood: `CREATE (n {k: 1}) SET n:Person`"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_required_property_is_asked_of_the_state_at_the_commit"
+fn = "random_transactions_stand_exactly_where_their_end_keeps_every_rule"
+expect = "a broken rule was let through"
+
+[[canary]]
+name = "d3-a-commit-asks-nothing-it-owes"
+gate = "D3"
+what = "a commit publishes without looking at the entities its writes left short of a required property"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if let Err(e) = self.settle_what_is_owed(&txn) {
+'''
+new = '''
+        if let (Err(e), true) = (self.settle_what_is_owed(&txn), txn.touched.owed.held_bytes() == 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_required_property_is_asked_of_the_state_at_the_commit"
+fn = "a_batch_is_asked_at_its_own_commit"
+expect = "a batch that leaves a required property missing is the one undone"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_required_property_may_come_later_in_its_transaction"
+fn = "a_commit_that_leaves_a_required_property_missing_is_refused_whole"
+expect = "the COMMIT must fail"
+
+[[canary]]
+name = "d3-a-required-property-is-refused-where-it-is-written"
+gate = "D3"
+what = "a write that leaves a required property missing is refused at once inside a transaction whose next write would give it"
+file = "crates/engram-graph/src/owed_at_commit.rs"
+old = '''
+        let noted = self.in_txn()
+'''
+new = '''
+        let noted = !self.in_txn()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_required_property_is_asked_of_the_state_at_the_commit"
+fn = "a_statement_may_give_a_required_property_after_it_made_what_needs_it"
+expect = "a rule its statement keeps in the end refused it"
+
+[[canary]]
+name = "d3-what-a-commit-could-not-read-owes-nothing"
+gate = "D3"
+what = "a noted row the thread's key view does not admit reads as deleted, and the commit goes on"
+file = "crates/engram-graph/src/owed_at_commit.rs"
+old = '''
+        if let Some(e) = crate::statement_view::view_refusal() {
+'''
+new = '''
+        if let Some(e) = crate::statement_view::view_refusal().filter(|_| settled.is_err()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_required_property_is_asked_of_the_state_at_the_commit"
+fn = "a_commit_that_cannot_read_what_it_owes_is_refused"
+expect = "a commit that could not read what it owed was not refused for it"
+
+[[canary]]
+name = "d3-the-look-at-a-commit-hears-no-stop"
+gate = "D3"
+what = "a commit looks at every entity its transaction noted, however many, with no look at its stop"
+file = "crates/engram-graph/src/owed_at_commit.rs"
+old = '''
+const LOOKS_PER_STOP: usize = 1_024;
+'''
+new = '''
+const LOOKS_PER_STOP: usize = 1_048_576;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_required_property_is_asked_of_the_state_at_the_commit"
+fn = "the_look_at_the_commit_hears_a_stop"
+expect = "a stopped look went on to its commit"
+
+[[canary]]
+name = "d3-a-build-puts-its-misfits-off"
+gate = "D3"
+what = "a constraint's build notes a member that lacks the property for its batch's commit, whose refusal does not say that an existing entity breaks the rule"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            self.enforce_one(c, id, c.def.on_relationships, &props)
+'''
+new = '''
+            self.enforce_or_owe(&std::sync::Arc::new(vec![c.clone()]), c, id, c.def.on_relationships, &props)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_required_property_is_asked_of_the_state_at_the_commit"
+fn = "a_constraint_is_still_refused_over_data_that_breaks_it"
+expect = "the declaration: []"
+
+[[canary]]
+name = "d3-what-a-transaction-owes-is-not-in-its-total"
+gate = "D3"
+what = "the entities a transaction noted are left out of what it is said to hold, which the memory reclaim weighs it by"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            + t.owed.held_bytes()
+'''
+new = '''
+            + t.owed.held_bytes().min(1)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_required_property_is_asked_of_the_state_at_the_commit"
+fn = "what_a_transaction_owes_is_counted_with_what_it_holds"
+expect = "a thousand noted nodes are not counted"
+
+[[canary]]
+name = "d3-a-statements-notes-are-on-no-meter"
+gate = "D3"
+what = "what a statement notes for its commit is not charged to it with the writes it buffers"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                .put(prefix, body, value)
+                .map(|()| Err(txn.held_bytes().saturating_add(owed_at_commit::held_here()))),
+'''
+new = '''
+                .put(prefix, body, value)
+                .map(|()| Err(txn.held_bytes().saturating_add(owed_at_commit::held_here().min(1)))),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_statement_leaves_for_its_commit_is_on_its_meter"
+fn = "a_statement_is_charged_for_the_nodes_its_commit_will_ask_again"
+expect = "60,000 noted nodes are on no meter"
+
+[[canary]]
+name = "g2-a-commit-names-a-rule-its-writer-was-not-shown"
+gate = "G2"
+what = "a commit's refusal is worded under the commit's own scope, which is none and sees everything, so it names a label and properties the writer's listing leaves out"
+file = "crates/engram-graph/src/owed_at_commit.rs"
+old = '''
+        access::with_access(blind.cloned().flatten(), || required_missing(def))
+'''
+new = '''
+        access::with_access(blind.cloned().flatten().filter(|_| self.noted.is_empty()), || required_missing(def))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_refused_commit_names_a_rule_only_under_the_scopes_that_saw_it"
+fn = "a_commit_says_no_more_than_the_listing_said_to_its_writer"
+expect = "a COMMIT, its writes under"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_commit_a_constraint_refuses_tells_a_session_only_what_it_is_shown"
+expect = "props, a statement on its own, was told otherwise than it is shown"
+
+[[canary]]
+name = "g2-a-commit-names-a-rule-its-last-writer-saw"
+gate = "G2"
+what = "only the last scope a transaction noted under is kept, so a rule broken under a narrower one before it is named"
+file = "crates/engram-graph/src/owed_at_commit.rs"
+old = '''
+                self.scopes.push(scope);
+'''
+new = '''
+                self.scopes = vec![scope];
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_refused_commit_names_a_rule_only_under_the_scopes_that_saw_it"
+fn = "a_rule_is_named_only_where_every_scope_it_was_broken_under_saw_it"
+expect = "the writes:"

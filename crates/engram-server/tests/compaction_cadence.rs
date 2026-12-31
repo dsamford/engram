@@ -660,8 +660,7 @@ fn no_paged_compaction_starts_during_the_boots_warm_and_one_starts_after_it() {
         security: security(),
         workers: 1,
         compact_after_segments: 2,
-        // A store that writes nothing has a storage pass only by the floor:
-        // overdue at every tick.
+        // Overdue at every tick, beside a segment count that is past too.
         compact_max_interval: Some(Duration::from_millis(1)),
         maintenance_tick: Duration::from_millis(10),
         paged_dir: Some(paged),
@@ -693,4 +692,72 @@ fn no_paged_compaction_starts_during_the_boots_warm_and_one_starts_after_it() {
         "a paged compaction started while the boot's warm held it, past a segment count of 2"
     );
     assert!(after > 0, "no paged compaction started once the warm was over, with the segment count past its trigger");
+}
+
+/// THE SEGMENT COUNT REACHES A STORE THAT NEVER WRITES, with no floor set: what
+/// a load left is merged though nothing is written after it.
+///
+/// Twelve segments made without a server, then served and only left alone. With
+/// `compact_after` 8 they are merged; with none to reach they are as they were,
+/// so it is the count that asked. And merged ones are left alone: one
+/// compaction, not one a tick.
+#[test]
+fn the_segment_count_reaches_a_store_that_never_writes() {
+    let _serial = serial();
+    const LEFT: usize = 12;
+
+    /// How many segments a store of twelve comes to under `compact_after`, and
+    /// how many compactions it took.
+    fn left_alone(tag: &str, compact_after: usize) -> (usize, u64) {
+        let dir = scratch(tag);
+        let paged = dir.join("paged");
+        std::fs::create_dir_all(&paged).expect("paged dir");
+        {
+            let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+            for round in 0..LEFT {
+                let q = engram_cypher::parse_statement(&format!("UNWIND range(1, 50) AS i CREATE (:C {{k: {round} * 100 + i}})"))
+                    .expect("parse");
+                engram_graph::run_query(&g, &q, Default::default()).expect("create");
+                g.shared_store().seal().expect("seal");
+            }
+            let cache = engram_store::paged::BlockCache::new(8 << 20);
+            g.shared_store().spill_sealed_into(&paged, &cache).expect("spill");
+        }
+        let (store, cache) = Store::open_paged_dir(&paged, 8 << 20).expect("open paged dir");
+        assert_eq!(store.segment_count(), LEFT, "the segments the load left");
+        let cfg = ServerConfig {
+            security: security(),
+            workers: 1,
+            compact_after_segments: compact_after,
+            tombstone_ratio: 1.0,
+            maintenance_tick: Duration::from_millis(25),
+            compact_max_interval: None,
+            paged_dir: Some(paged),
+            paged_spill_cache: Some(cache),
+            ..ServerConfig::default()
+        };
+        let before = PAGED_COMPACTIONS.load(Ordering::Relaxed);
+        let seen = store.clone();
+        let server = Served::start(store, cfg);
+        let began = Instant::now();
+        while seen.segment_count() == LEFT && compact_after <= LEFT && began.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Long enough for many ticks more.
+        std::thread::sleep(Duration::from_millis(1_000));
+        let segments = seen.segment_count();
+        let compactions = PAGED_COMPACTIONS.load(Ordering::Relaxed) - before;
+        drop(server);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+        (segments, compactions)
+    }
+
+    // A start may commit of its own, and its small tail be sealed beside what
+    // the load left: one segment more, in either arm.
+    let (segments, compactions) = left_alone("count-off", usize::MAX);
+    assert!(segments >= LEFT && compactions == 0, "the control: with no count to reach nothing is merged");
+    let (segments, compactions) = left_alone("count-on", 8);
+    assert!(segments <= 2, "a store that is only read kept the segments its load left: {segments}");
+    assert_eq!(compactions, 1, "a merged store that is only read was merged again");
 }

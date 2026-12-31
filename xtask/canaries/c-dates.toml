@@ -1,0 +1,96 @@
+# A date no calendar has, and a time no clock has, is refused wherever a
+# statement builds one (`temporal::fields`, ledger L-2273), and a field taken
+# from a base is shortened to the month. Each change below takes one rule
+# away, and Neo4j's measured answers say which statement shows it.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-given-day-is-held-to-no-month"
+gate = "D3"
+what = "a day given beside a month is held to 31, not to the month: 30 February is carried into March again"
+file = "crates/engram-cypher/src/temporal/fields.rs"
+old = '''
+                Some(d) => within("day", d, 1, i64::from(length))? as u32,
+'''
+new = '''
+                Some(d) => within("day", d, 1, 31)? as u32,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_date_that_no_calendar_has_is_refused"
+fn = "a_field_the_calendar_has_not_is_refused_and_not_carried"
+expect = "a field out of its range was carried"
+
+[[canary]]
+name = "d3-a-texts-day-is-held-to-no-month"
+gate = "D3"
+what = "a text's day is held to 31, not to its month: date('2026-02-29') is 1 March again"
+file = "crates/engram-cypher/src/temporal/fields.rs"
+old = '''
+    let there = is_a_year(y) && (1..=12).contains(&m) && d >= 1 && d <= month_length(y, m);
+'''
+new = '''
+    let there = is_a_year(y) && (1..=12).contains(&m) && d >= 1 && d <= month_length(y, 1);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_date_that_no_calendar_has_is_refused"
+fn = "a_text_of_a_day_the_calendar_has_not_is_no_date"
+expect = "a text was read as a day the calendar has not: 2026-02-29"
+
+[[canary]]
+name = "d3-a-text-names-a-week-its-year-has-not"
+gate = "D3"
+what = "a text names week 53 of a year of 52 weeks, and is read as the first week of the next"
+file = "crates/engram-cypher/src/temporal/fields.rs"
+old = '''
+    (week_year_of(monday) == y).then(|| monday + i64::from(day_of_week - 1))
+'''
+new = '''
+    (week_year_of(monday) >= y).then(|| monday + i64::from(day_of_week - 1))
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_date_that_no_calendar_has_is_refused"
+fn = "a_text_of_a_day_the_calendar_has_not_is_no_date"
+expect = "a text was read as a day the calendar has not: 2025-W53-1"
+
+[[canary]]
+name = "d3-a-bases-day-is-not-shortened-to-the-month"
+gate = "D3"
+what = "a day taken from a base is not shortened to the month asked for: 31 January with month 2 is 3 March"
+file = "crates/engram-cypher/src/temporal/fields.rs"
+old = '''
+                None => base_day.min(length),
+'''
+new = '''
+                None => base_day,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_date_that_no_calendar_has_is_refused"
+fn = "a_map_of_fields_the_calendar_has_is_what_neo4j_makes_of_it"
+expect = "a date from fields: date({date: date('2026-01-31'), month: 2})"
+
+[[canary]]
+name = "d3-a-truncated-time-loses-its-millisecond"
+gate = "D3"
+what = "a time truncated to the millisecond loses it when its map sets the nanosecond"
+file = "crates/engram-cypher/src/temporal/fields.rs"
+old = '''
+        "millisecond" => us || ns,
+'''
+new = '''
+        "millisecond" => us && ns,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_date_that_no_calendar_has_is_refused"
+fn = "a_map_of_fields_the_calendar_has_is_what_neo4j_makes_of_it"
+expect = "a date from fields: localtime.truncate('millisecond', localtime('10:30:05.645876123'), {nanosecond: 2})"

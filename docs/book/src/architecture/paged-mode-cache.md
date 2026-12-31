@@ -6,7 +6,7 @@ is a detail page of [paged mode](./paged-mode.md).
 
 ## The setting
 
-`--paged-cache-mb` sets the budget: 4,096 MiB by default. One cache serves every segment of a store, including
+`--paged-cache-mb` sets the budget: by default a quarter of the memory, at most 4,096 MiB. One cache serves every segment of a store, including
 those spilled later, so the budget holds for the life of the process.
 
 ## How to size it

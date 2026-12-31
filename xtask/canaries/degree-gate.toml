@@ -1,0 +1,116 @@
+# A table of every node's degree is built once the direct answers of its direction and types
+# have read what its build walks (degree_rent.rs), under a gate of GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-degree-table-is-bought-by-questions-and-not-by-rows"
+gate = "D3"
+what = "a degree table is built as soon as enough questions were asked of anything, so four nodes' degrees walk every relationship of the graph"
+file = "crates/engram-graph/src/degree_rent.rs"
+old = '''
+        if asked >= after && rent.due(|| self.degree_table_rows(dir)) {
+'''
+new = '''
+        if asked >= after && (rent.due(|| self.degree_table_rows(dir)) || asked > 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_degree_table_is_built_once_the_direct_answers_have_paid_for_it"
+fn = "four_nodes_read_their_own_rows_however_many_questions_came_before"
+expect = "the four's own rows are what is read"
+
+[[canary]]
+name = "d3-the-direct-answers-pay-nothing"
+gate = "D3"
+what = "what the direct answers of a degree read is not counted, so many questions never come to a table"
+file = "crates/engram-graph/src/degree_rent.rs"
+old = '''
+        self.read.fetch_add(rows, Relaxed);
+'''
+new = '''
+        self.read.fetch_add(rows.min(0), Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_degree_table_is_built_once_the_direct_answers_have_paid_for_it"
+fn = "the_table_is_built_when_the_direct_answers_have_paid_for_it"
+expect = "many questions never came to a table"
+
+[[canary]]
+name = "d3-a-statement-over-few-nodes-builds-for-all"
+gate = "D3"
+what = "a statement that says how many nodes it asks the degree of builds the table whatever their own rows would cost"
+file = "crates/engram-graph/src/degree_rent.rs"
+old = '''
+        if direct < price {
+'''
+new = '''
+        if direct < price.min(1) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_degree_table_is_built_once_the_direct_answers_have_paid_for_it"
+fn = "a_statement_that_asks_of_every_node_builds_at_once_and_one_of_few_does_not"
+expect = "a statement over few nodes built for all"
+
+[[canary]]
+name = "d3-two-build-one-degree-table"
+gate = "D3"
+what = "every asker that finds the account full builds the degree table beside the one that builds it"
+file = "crates/engram-graph/src/degree_rent.rs"
+old = '''
+        if self.building.compare_exchange(false, true, AcqRel, Acquire).is_err() {
+'''
+new = '''
+        if self.building.compare_exchange(false, true, AcqRel, Acquire).is_err() && !self.paid() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "degree_rent::tests::a_build_is_claimed_by_one_and_the_account_begins_again_when_it_ends"
+expect = "two build at once"
+
+[[canary]]
+name = "d3-a-degree-table-is-bought-at-a-price-long-past"
+gate = "D3"
+what = "a full account is not asked its price again, so a type asked while the graph was small buys a walk of the large one"
+file = "crates/engram-graph/src/degree_rent.rs"
+old = '''
+        self.price.store(price().unwrap_or(u64::MAX), Relaxed);
+        self.paid()
+'''
+new = '''
+        self.price.fetch_min(price().unwrap_or(u64::MAX), Relaxed);
+        self.paid()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_degree_table_is_built_once_the_direct_answers_have_paid_for_it"
+fn = "a_type_asked_while_the_graph_was_small_does_not_buy_when_it_is_large"
+expect = "a table was bought at the price of a smaller graph"
+
+[[canary]]
+name = "d3-a-hops-count-by-direct-answers-hears-no-stop"
+gate = "D3"
+what = "the count of a hop that asks each node's own rows runs on after its statement was stopped"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                if cancel::every(at as u32) && cancel::cancel_requested() {
+                    return Err(GraphError::Cancelled);
+'''
+new = '''
+                if cancel::every(at as u32) && cancel::cancel_requested() && at > iter.len() {
+                    return Err(GraphError::Cancelled);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_degree_table_is_built_once_the_direct_answers_have_paid_for_it"
+fn = "a_hops_count_by_direct_answers_hears_a_stop"
+expect = "a stopped count asked every node"

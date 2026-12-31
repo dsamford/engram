@@ -140,6 +140,7 @@ no token. A server that cannot write the file says why and mints none.
 | `SHOW NAMESPACES` | `server_admin`, `security_admin`, `auditor` | no | [Tenants and namespaces](./administration-tenants.md#declaring-a-namespace) |
 | `DROP NAMESPACE`, `DROP REALM`, `DESTROY KEYS` | `key_admin` | yes | [Tenants and namespaces](./administration-tenants.md#destroying-a-tenant-or-a-namespace) |
 | `BACKUP STORE`, `SHOW BACKUP` | `server_admin` | no | [Tenants and namespaces](./administration-tenants.md#backups) |
+| `SHOW TRANSACTIONS`, `TERMINATE TRANSACTIONS` | nobody for one's own; `tenant_admin:r` for its realm; `server_admin` for all | no | [Running transactions](./administration-tenants.md#running-transactions) |
 | `SET LEGAL HOLD` | `security_admin` | no | [Legal holds and erasure](./administration-legal-holds.md) |
 | `RELEASE LEGAL HOLD`, `ERASE SUBJECT` | `security_admin` | yes | [Legal holds and erasure](./administration-legal-holds.md) |
 | `SHOW LEGAL HOLDS` | `security_admin`, `auditor` | no | [Legal holds and erasure](./administration-legal-holds.md) |

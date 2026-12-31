@@ -1,0 +1,24 @@
+# A relationship's values and its ends are read apart, and joined by its id
+# (batch.rs, try_columnar_hop_aggregate).
+
+[[canary]]
+name = "d3-a-hops-values-are-joined-to-its-ends-by-place"
+gate = "D3"
+what = "a relationship's ends are given the values in the same place of a second reading: once a commit has deleted one between the two, each past it has the next one's values"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        while r_walk.members.get(at).is_some_and(|read| *read < rel_id) {
+            at += 1;
+        }
+        let Some(&read) = r_walk.members.get(at).filter(|read| **read == rel_id) else {
+'''
+new = '''
+        at = rel_ids.partition_point(|id| *id < rel_id);
+        let Some(&read) = r_walk.members.get(at) else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "batch::a_hops_relationship_stands_beside_its_own_ends::whatever_a_commit_deletes_and_makes_between_the_two_readings"
+expect = "a link's values beside another's ends"

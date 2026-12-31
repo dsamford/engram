@@ -1,0 +1,105 @@
+# What a transaction older than the commit window, or past what it holds one by
+# one, may not do to the others (ledger L-2770, L-2773), under one gate of
+# GraphSeam's.
+#
+# The changes build without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2773-a-commit-past-its-last-round-is-let-through"
+gate = "D3"
+what = "a commit beside more in each of its four rounds than the window keeps commits after the last, with what came during it untested, rather than being refused (ledger L-2773)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            drop(lg);
+            if rounds == PRECISION_ROUNDS_MAX {
+'''
+new = '''
+            if rounds == PRECISION_ROUNDS_MAX {
+                break (lg, None);
+            }
+            drop(lg);
+            if rounds > PRECISION_ROUNDS_MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_transaction_older_than_the_window_is_tested_too"
+fn = "a_writer_faster_than_the_walk_refuses_it"
+expect = "it committed with what the last walk missed untested"
+
+[[canary]]
+name = "d3-l2773-a-walk-holds-the-commit-latch"
+gate = "D3"
+what = "a commit walks the store with the commit latch held, so every tenant's commits wait as long as it reads (ledger L-2773)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            Self::walk(&self.store, guard.as_ref(), self.held_from, self.tested_to, &self.writes, &mut self.walked)?;
+'''
+new = '''
+            let latch = self.store.log_mut();
+            Self::walk(&self.store, guard.as_ref(), self.held_from, self.tested_to, &self.writes, &mut self.walked)?;
+            drop(latch);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_commit_that_walks_holds_up_nobody"
+fn = "another_tenant_commits_in_every_part_of_the_walk"
+expect = "another tenant's commit waited for the walk"
+
+[[canary]]
+name = "d3-l2770-a-name-without-a-token-is-joined-first"
+gate = "D3"
+what = "past the cap a node's print joins the property that had no token when it was asked for before the others, the key's after them, so a MERGE by both makes a second node of a key another made meanwhile (ledger L-2770)"
+file = "crates/engram-graph/src/precision.rs"
+old = '''
+                props.extend(g.pending_props.iter().map(|p| names.name_ref(graph, Family::Prop, p)));
+                PendingPrinted { labels, props, prints: Arc::clone(&g.prints) }
+'''
+new = '''
+                props.extend(g.pending_props.iter().map(|p| names.name_ref(graph, Family::Prop, p)));
+                props.rotate_left(g.props.len());
+                PendingPrinted { labels, props, prints: Arc::clone(&g.prints) }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_large_merge_in_an_old_transaction_doubles_no_key"
+fn = "a_key_with_a_name_never_written_is_held_past_the_cap"
+expect = "MERGE (:Left {key: 1000, zone: 2000})"
+
+[[canary]]
+name = "d3-l2773-an-old-commit-is-validated-twice"
+gate = "D3"
+what = "a commit older than the window walks the store after its first hold of the commit latch and not before it, so it looks at every key it read twice while every writer waits, and tells its graph it publishes for as long as it walks (ledger L-2773)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        inner.walk_ahead().map_err(refused_commit)?;
+'''
+new = '''
+        let _ = &mut inner;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_old_commit_is_validated_once"
+fn = "a_transaction_older_than_the_window_takes_the_latch_to_validate_once"
+expect = "holds of the commit latch to validate"
+
+[[canary]]
+name = "d3-l2774-what-is-compared-ahead-is-held-uncounted"
+gate = "D3"
+what = "a transaction holds a key and a line for each read it compared before its commit, and does not count them in what it holds (ledger L-2774)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+                self.held = self.held.saturating_add(key.len() as u64 + TXN_ENTRY_BYTES + COMPARED_BYTES);
+'''
+new = '''
+                self.held = self.held.saturating_add(COMPARED_BYTES.min(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "an_old_transactions_reads_are_compared_within_the_latchs_budget"
+fn = "what_is_compared_ahead_is_counted_as_held"
+expect = "200 comparisons held in"

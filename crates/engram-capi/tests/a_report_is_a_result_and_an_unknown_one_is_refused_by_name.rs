@@ -51,7 +51,7 @@ fn a_report_is_a_result_and_an_unknown_one_is_refused_by_name() {
     // A name that is none: refused, with the list.
     let refused = report(db, "setting").expect_err("no such report");
     assert_eq!(refused.code, code(ErrorCode::InvalidArgument));
-    for name in ["settings", "counters", "store", "memory", "threads", "graphs", "open_report"] {
+    for name in ["settings", "counters", "metrics", "store", "memory", "threads", "graphs", "open_report"] {
         assert!(
             refused.message.contains(name),
             "the refusal lists `{name}`: {}",
@@ -119,6 +119,15 @@ fn a_report_is_a_result_and_an_unknown_one_is_refused_by_name() {
     assert_eq!(cols, ["name", "value"]);
     assert!(counters.len() > 10, "{}", counters.len());
     assert!(counters.iter().all(|row| matches!((&row[0], &row[1]), (Value::Str(_), Value::Float(_)))));
+
+    // metrics: one text of all of them, a labelled one among them.
+    let (cols, metrics) = table(db, "metrics");
+    assert_eq!(cols, ["text"]);
+    let [row] = metrics.as_slice() else { panic!("one row: {}", metrics.len()) };
+    let Value::Str(all) = &row[0] else { panic!("a text: {row:?}") };
+    let Value::Str(one) = &counters[0][0] else { panic!("a name: {counters:?}") };
+    assert!(all.lines().any(|l| l.starts_with(one.as_str())), "the text lacks `{one}`");
+    assert!(all.lines().any(|l| !l.starts_with('#') && l.contains('{')), "no labelled counter is in the text");
 
     // open_report: what the open said, each line with its kind.
     let (cols, opened) = table(db, "open_report");

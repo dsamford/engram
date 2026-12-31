@@ -288,14 +288,14 @@ fn a_presence_column_is_kept_in_step_too() {
 /// always was kept: the next statement walks, and answers as the twin.
 #[test]
 fn a_step_the_gather_cannot_follow_leaves_the_column_behind() {
-    // More nodes than a fold is worth, an eighth of the label, written to
+    // More nodes than a fold is worth, half of the label, written to
     // `p`: its column is left behind, and the presence column of `q`, which
     // the commit did not touch, is carried. Written a value no node holds
     // (`p` is `i % 5` or null), so that every one of them changes: a SET of
     // the value a node holds writes nothing (ledger L-2397).
-    let wide = format!("UNWIND range(100, {}) AS k MATCH (a:A {{i: k}}) SET a.p = 7", 100 + MEMBERS / 8 + 50);
+    let wide = format!("UNWIND range(100, {}) AS k MATCH (a:A {{i: k}}) SET a.p = 7", 100 + MEMBERS / 2 + 50);
     for (what, writes, fold, in_step, walked) in [
-        ("more nodes than an eighth of the label", vec![wide.as_str()], true, 1, 1),
+        ("more nodes than half of the label", vec![wide.as_str()], true, 1, 1),
         ("the fold off", vec!["MATCH (b:B {i: 3}) SET b.z = 1"], false, 0, 2),
     ] {
         let g = corpus(true, false);
@@ -330,6 +330,21 @@ fn a_step_the_gather_cannot_follow_leaves_the_column_behind() {
     assert_eq!(count, run(&twin, COUNT), "a write outside a transaction");
     assert_eq!(count_of(&c, KEPT), 2, "a write outside a transaction: the label was not walked again: {c:#?}");
     assert_eq!(run(&g, SUM), run(&twin, SUM), "a write outside a transaction");
+}
+
+/// A commit of a quarter of the label, each node with the value written,
+/// beside the gather is noted, and the next read folds it and walks nothing.
+#[test]
+fn a_gather_takes_as_many_carried_values_as_a_kept_column() {
+    let what = "a quarter of the label written beside its gather";
+    let write = format!("UNWIND range(100, {}) AS k MATCH (a:A {{i: k}}) SET a.p = 7", 99 + MEMBERS / 4);
+    let (g, twin) = (corpus(true, false), corpus(false, false));
+    let _ = land(&g, true, &[write.as_str()]);
+    let (_, c) = traced(&g, COUNT);
+    commit(&twin, &write);
+    assert_eq!(count_of(&c, IN_STEP), 2, "{what}: not kept in step: {c:#?}");
+    let c = served_as(&g, &twin, what);
+    assert!(count_of(&c, FOLDED) >= 1, "{what}: {c:#?}");
 }
 
 /// A column of an indexed property is judged by its label's and its

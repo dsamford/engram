@@ -1,0 +1,107 @@
+[[canary]]
+name = "d3-the-first-rows-behind-the-first-part-alone"
+gate = "D3"
+what = "the first rows behind a set of nodes are those behind its first part, and what stands behind the rest is on no page"
+file = "crates/engram-graph/src/pipeline/newest_k.rs"
+old = '''
+    while at < live {
+'''
+new = '''
+    while at < live && at == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_of_nodes"
+fn = "a_set_of_many_nodes_is_gathered_a_part_at_a_time"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-first-rows-over-a-relationship-twice"
+gate = "D3"
+what = "the last hop of a pattern forgets by which relationships its sources were reached, and goes back over one"
+file = "crates/engram-graph/src/pipeline/newest_k.rs"
+old = '''
+        if !sources.used_rels.is_empty() {
+'''
+new = '''
+        if sources.used_rels.len() > live.saturating_add(usize::MAX / 2) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_of_nodes"
+fn = "the_last_hop_goes_over_no_relationship_twice"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-first-rows-with-a-condition-that-is-not-told"
+gate = "D3"
+what = "an end whose condition is neither true nor false, for it lacks the property, is on the page"
+file = "crates/engram-graph/src/pipeline/newest_k.rs"
+old = '''
+                    Some(is) => passes.push(matches!(is, Truth::True)),
+'''
+new = '''
+                    Some(is) => passes.push(!matches!(is, Truth::False)),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_of_nodes"
+fn = "an_end_is_read_once_for_its_condition_and_its_order"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-first-rows-cut-by-their-first-key"
+gate = "D3"
+what = "a row whose first key is that of the page's last is past the page, though its second key comes before"
+file = "crates/engram-graph/src/pipeline/newest_k.rs"
+old = '''
+            if cmp_order_keys(&order[..1], std::slice::from_ref(&first), &last[..1]) == std::cmp::Ordering::Greater {
+'''
+new = '''
+            if cmp_order_keys(&order[..1], std::slice::from_ref(&first), &last[..1]) != std::cmp::Ordering::Less {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_of_nodes"
+fn = "a_set_of_many_nodes_is_gathered_a_part_at_a_time"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-first-rows-read-twice"
+gate = "D3"
+what = "the records of the ends are read for the condition, and those of the ones that pass again for the order"
+file = "crates/engram-graph/src/pipeline/newest_k.rs"
+old = '''
+    let at_once = !ask.of_the_end.is_empty() && !asks_the_columns(graph, ask, hop, ids.len());
+'''
+new = '''
+    let at_once = !ask.of_the_end.is_empty() && !asks_the_columns(graph, ask, hop, usize::MAX);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_of_nodes"
+fn = "an_end_is_read_once_for_its_condition_and_its_order"
+expect = "the records of the ends were read more than once"
+
+[[canary]]
+name = "d3-the-first-rows-sorted-again-and-again"
+gate = "D3"
+what = "a page of fifty thousand is sorted again for every two hundred and fifty-six rows that come"
+file = "crates/engram-graph/src/pipeline/newest_k.rs"
+old = '''
+        if self.waiting.len() >= self.best.cap.max(ROWS_AT_ONCE) {
+'''
+new = '''
+        if self.waiting.len() >= self.best.cap.min(ROWS_AT_ONCE) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_of_nodes"
+fn = "a_long_page_is_sorted_a_page_at_a_time"
+expect = "a long page was sorted again and again"

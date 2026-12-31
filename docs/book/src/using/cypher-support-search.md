@@ -97,11 +97,11 @@ Rules for the `WHERE` inside:
 
 Rules for the clause:
 
-- The `MATCH` is one node, and its variable is new.
+- The `MATCH` is one node, or [one relationship](#search-over-relationships), and its variable is new.
 - `LIMIT` is required. A full-text search also takes `SKIP` or `OFFSET` before it.
 - `FOR` may read earlier variables: `FOR other.emb`. If it is null the search
   finds nothing, and `OPTIONAL MATCH` then gives its one null row.
-- A query-time analyzer is refused.
+- A query-time analyzer is refused. Use `db.index.fulltext.queryNodes` for one.
 
 ```cypher
 MATCH (d:Doc)
@@ -117,6 +117,21 @@ Difference engines
 
 Use the clause rather than a procedure when you need `OPTIONAL MATCH`'s null row,
 or when your access rules allow clauses and not procedures.
+
+### SEARCH over relationships
+
+One relationship may stand where one node may. The index is then one over relationships:
+
+```cypher
+MATCH ()-[r:SENT]->()
+  SEARCH r IN (FULLTEXT INDEX notes FOR 'late' LIMIT 5) SCORE AS score
+RETURN startNode(r).name AS sender, r.note AS note, score
+```
+
+- Leave the nodes empty: `()`. For a name, a label or a property of theirs, write a `MATCH` after the search:
+  `MATCH ()-[r]->() SEARCH r IN (…) MATCH (a:Depot)-[r]->(b) RETURN a, b`.
+- Each hit is one row, whatever direction the pattern has.
+- A `WHERE` inside the parentheses is refused, because an index over relationships declares no properties to filter on.
 
 ## The procedures
 
@@ -144,6 +159,57 @@ RETURN node.title AS title, score
 (`ids`), try several filters (`anyOf`), and see your transaction's own writes
 (`ownWrites`). Every argument is in
 [Cypher procedures](../reference/procedures-search.md#which-one-to-use).
+
+### In a transaction
+
+**A vector search does not see what its own transaction has stored and not yet
+committed**, as in Neo4j. This holds for `SEARCH … VECTOR INDEX`,
+`db.index.vector.queryNodes` and `db.index.vector.queryRelationships`. Commit first, or
+use `engram.vector.search` with `{ownWrites: true}`.
+
+## Full-text queries
+
+`SEARCH … IN (FULLTEXT INDEX …)`, `db.index.fulltext.queryNodes` and `db.index.fulltext.queryRelationships` read a small
+query language, which follows the grammar of Lucene's classic query parser:
+
+```cypher
+CALL db.index.fulltext.queryNodes('pages', 'title:storage AND (engine OR "query plan") NOT draft')
+YIELD node, score
+RETURN node.title, score
+```
+
+| you write | finds |
+|---|---|
+| `storage engine` | either word. Both together score higher |
+| `storage AND engine`, `+storage +engine` | both words |
+| `storage NOT draft`, `storage -draft` | the first without the second |
+| `(a OR b) AND c` | parentheses group |
+| `"storage engine"` | the words side by side, in one property |
+| `title:storage`, `title:(a b)` | in that property of the index |
+| `stor*` | words that begin so |
+| `storage^2 engine` | the first counts double |
+| `*:*` | everything the index covers |
+
+**Escape what people type.** `who wrote it?` is refused, because `?` has a meaning, and `10:30` looks for `30` in a property
+called `10`. There are three ways:
+
+- Call `engram.fulltext.search`, which always reads plain words.
+- Write a backslash before each of `+ - ! ( ) : ^ [ ] " { } ~ * ? \ /`.
+- Start the server with `--fulltext-plain-words`. Every query is then read as plain words.
+
+Details:
+
+- **`AND` and `OR` have no precedence.** `a OR b AND c` requires `b` and `c`. Write the parentheses. The three operators are
+  in capitals.
+- A query of nothing but `NOT` finds nothing. Write `*:* NOT draft`.
+- A property the index does not cover finds nothing, and is no error.
+- **At most 1,024 different words.** A longer query is refused. Send whole passages to `engram.fulltext.search` or
+  `engram.search.hybrid`, which take any length.
+- Refused by name: `?`, a `*` before or inside a word, `word~`, ranges, a number after a phrase's `~`, and regular
+  expressions.
+- An index scored by term frequency, made under `--no-bm25-by-default`, reads plain words.
+
+Which words a text holds is decided by the index's [analyzer](./schema-search-indexes.md#analyzers).
 
 ## What the scores mean
 
@@ -260,7 +326,8 @@ rows. `toString` gives `engram.matrix(3 x 128, FLOAT16)`.
 ## Embedding text in a statement
 
 `ai.text.embed` calls an embedding **provider** that the server has configured
-([Operations](operations-embedding-providers.md#embedding-providers)):
+([Operations](operations-embedding-providers.md#embedding-providers)), or the
+[built-in embedder](./operations-built-in-embedder.md) under the name `builtin`:
 
 ```cypher
 MATCH (d:Doc) WHERE d.embedding IS NULL
@@ -283,6 +350,9 @@ MATCH (d:Doc)
 SEARCH d IN (VECTOR INDEX docs FOR ai.text.embed($q, 'embedder', {space: 'bgem3@1'}) LIMIT 10)
 RETURN d.title
 ```
+
+In a `WHERE`, write the cheap conditions first: a text is sent only for a row that the conditions before the call have not
+decided. `WHERE n.lang = 'en' AND …ai.text.embed(n.text, 'docs')…` sends only the English texts.
 
 If the index declares another `engram.space`, the search is refused before the
 provider is called, because vectors from two models cannot be compared.

@@ -342,7 +342,7 @@ fn a_backfill_stops_when_its_property_is_decrypted_meanwhile() {
         .collect();
     assert_eq!(everyone.len(), N, "every value reads in the clear, as DECRYPT FORCE promised");
     let e = r.expect_err("the backfill stopped rather than report success over a property it no longer encrypts");
-    assert!(e.to_string().contains("`salary`"), "{e}");
+    assert!(e.to_string().contains("`salary`") && e.to_string().contains("so the rewrite stopped"), "{e}");
 }
 
 #[test]
@@ -364,7 +364,7 @@ fn a_forced_decrypt_stops_when_its_property_is_encrypted_again_meanwhile() {
     assert_withheld(&g, "encrypted again");
     assert_eq!(salaries(&g).len(), N, "and every value opens for DECRYPT");
     let e = r.expect_err("the forced decrypt stopped");
-    assert!(e.to_string().contains("`salary`"), "{e}");
+    assert!(e.to_string().contains("`salary`") && e.to_string().contains("so the rewrite stopped"), "{e}");
 }
 
 #[test]
@@ -395,7 +395,7 @@ fn a_backfill_follows_a_rotation_and_stops_for_a_key_of_its_own() {
         g.set_columns(salary(fresh, ColumnPhase::Pending)).expect("encrypted afresh");
     })));
     let e = g.encrypt_existing("salary").expect_err("the backfill of a column that is gone stopped");
-    assert!(e.to_string().contains("`salary`"), "{e}");
+    assert!(e.to_string().contains("`salary`") && e.to_string().contains("so the rewrite stopped"), "{e}");
     assert_eq!(g.column_catalog().columns["salary"].state, ColumnPhase::Pending, "not marked active");
     assert_withheld(&g, "encrypted afresh");
     g.encrypt_existing("salary").expect("the new column's own backfill");
@@ -698,6 +698,7 @@ fn a_shredded_property_refuses_a_write_through_every_path_and_reads_as_absent() 
     g.set_columns(shredded).expect("columns");
     let payroll = grants(&["salary"]);
     let named = |e: &str| e.contains("`salary`") && e.contains("destroyed");
+    let (plain, _, _) = populated(5);
     for q in [
         "CREATE (:P {id: 50, salary: 'salarymarker-after'})",
         "MATCH (n:P {id: 1}) SET n.salary = 'salarymarker-after'",
@@ -708,6 +709,8 @@ fn a_shredded_property_refuses_a_write_through_every_path_and_reads_as_absent() 
             Err(e) => assert!(named(&e.to_string()), "{q}: refused, but not by name: {e}"),
             Ok(r) => panic!("{q} was answered: {:?}", r.rows),
         }
+        // THE CONTROL: the same where the property is not encrypted.
+        ok(&plain, &payroll, q);
     }
     let mut params = BTreeMap::new();
     params.insert(
@@ -750,6 +753,7 @@ fn a_write_to_a_property_whose_interrupted_drop_is_unfinished_is_refused_as_shre
     ring(&s).destroy(k, 2).expect("destroy the column key");
     let payroll = grants(&["salary"]);
     let named = |e: &str| e.contains("`salary`") && e.contains("destroyed") && !e.starts_with("unavailable");
+    let (plain, _, _) = populated(5);
     for q in [
         "CREATE (:P {id: 50, salary: 'salarymarker-after'})",
         "MATCH (n:P {id: 1}) SET n.salary = 'salarymarker-after'",
@@ -760,6 +764,8 @@ fn a_write_to_a_property_whose_interrupted_drop_is_unfinished_is_refused_as_shre
             Err(e) => assert!(named(&e.to_string()), "{q}: refused, but not as a shredded property: {e}"),
             Ok(r) => panic!("{q} was answered: {:?}", r.rows),
         }
+        // THE CONTROL: the same where the property is not encrypted.
+        ok(&plain, &payroll, q);
     }
     let id = g.nodes_by_label(Some("P")).expect("ids")[0];
     match g.set_prop(true, id, "salary", &Value::Str("salarymarker-after".into())) {

@@ -53,12 +53,13 @@
 //! still a behaviour change, so it ships behind `set_precision_locking`,
 //! default off, and flips only after a full TCK pass and a soak on both arms.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use engram_cypher::stmt::NodePattern;
-use engram_cypher::{Expr, Truth, Value};
+use engram_cypher::stmt::{NodePattern, OrderItem};
+use engram_cypher::{BinOp, Expr, Truth, Value};
 use engram_observe::counted;
-use engram_store::{ChangeGuard, PropertyId, RangeFilter, ReadDemand, Record, Store};
+use engram_store::{ChangeGuard, PropertyId, RangeFilter, ReadDemand, Record, Store, StoreError};
 
 use crate::{Graph, GraphError, P_LABELS, decode_label_set, decode_prop_at};
 
@@ -91,9 +92,116 @@ pub(crate) struct Restriction {
     /// node whole, or the whole record where that was not known. Not part of
     /// what the restriction is: one held twice holds both demands.
     demand: ReadDemand,
+    /// What else the statement asked of the node alone, each a condition no
+    /// match fails ([`Plain`]). Fewer than it asked is wider and misses nothing.
+    also: Arc<[Plain<String>]>,
+}
+
+/// A CONDITION ON A NODE ALONE that its record answers: a property against a
+/// value, a property's absence, a label, and these under NOT, AND and OR. `P` is
+/// what names a property or a label: its name as it is registered, its token in
+/// a guard, `None` there for a name with no token yet.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Plain<P> {
+    Compares(P, BinOp, Value),
+    In(P, Vec<Value>),
+    Null(P),
+    Label(P),
+    Not(Box<Plain<P>>),
+    And(Vec<Plain<P>>),
+    Or(Vec<Plain<P>>),
+    /// Comes before `last`, by `order` over `props`: the end of a full page. One
+    /// that comes after it, or stands level with it, is not on the page.
+    Before { props: Vec<P>, order: Vec<OrderItem>, last: Vec<Value> },
+}
+
+impl Plain<String> {
+    /// Its names by their tokens.
+    fn resolved(&self, graph: &Graph) -> Plain<Option<u32>> {
+        let prop = |p: &String| graph.prop_token_peek(p);
+        let each = |xs: &[Plain<String>]| -> Vec<Plain<Option<u32>>> { xs.iter().map(|x| x.resolved(graph)).collect() };
+        match self {
+            Plain::Compares(p, op, v) => Plain::Compares(prop(p), *op, v.clone()),
+            Plain::In(p, vs) => Plain::In(prop(p), vs.clone()),
+            Plain::Null(p) => Plain::Null(prop(p)),
+            Plain::Label(l) => Plain::Label(Family::Label.peek(graph, l)),
+            Plain::Not(x) => Plain::Not(Box::new(x.resolved(graph))),
+            Plain::And(xs) => Plain::And(each(xs)),
+            Plain::Or(xs) => Plain::Or(each(xs)),
+            Plain::Before { props, order, last } => {
+                Plain::Before { props: props.iter().map(prop).collect(), order: order.clone(), last: last.clone() }
+            }
+        }
+    }
+}
+
+/// Conditions as a guard asks them, their names by their tokens.
+type Asked = Arc<[Plain<Option<u32>>]>;
+
+impl Plain<Option<u32>> {
+    /// What it is of node `id`, whose labels are `have`: `None` where the record
+    /// can't tell, for a name with no token when the guard was built, which a row
+    /// committed since may carry, or a value that does not open.
+    fn of(&self, have: &[u32], id: u64, rec: &Record) -> Option<Truth> {
+        let value = |p: &Option<u32>| match rec.get(PropertyId((*p)?)) {
+            None => Some(Value::Null),
+            Some(tagged) => decode_prop_at(crate::columns::Row::node(id), tagged),
+        };
+        let is = |b: bool| if b { Truth::True } else { Truth::False };
+        match self {
+            Plain::Compares(p, op, want) => engram_cypher::eval::comparison(*op, &value(p)?, want)?.truth(),
+            Plain::In(p, wants) => {
+                let v = value(p)?;
+                Some(wants.iter().fold(Truth::False, |t, want| t.or(v.eq3(want))))
+            }
+            Plain::Null(p) => Some(is(matches!(value(p)?, Value::Null))),
+            Plain::Label(l) => l.map(|l| is(have.contains(&l))),
+            Plain::Not(x) => x.of(have, id, rec).map(|t| !t),
+            Plain::And(xs) => {
+                let of: Vec<Option<Truth>> = xs.iter().map(|x| x.of(have, id, rec)).collect();
+                if of.contains(&Some(Truth::False)) {
+                    return Some(Truth::False);
+                }
+                of.into_iter().try_fold(Truth::True, |t, x| Some(t.and(x?)))
+            }
+            Plain::Or(xs) => {
+                let of: Vec<Option<Truth>> = xs.iter().map(|x| x.of(have, id, rec)).collect();
+                if of.contains(&Some(Truth::True)) {
+                    return Some(Truth::True);
+                }
+                of.into_iter().try_fold(Truth::False, |t, x| Some(t.or(x?)))
+            }
+            Plain::Before { props, order, last } => {
+                let at: Option<Vec<Value>> = props.iter().map(value).collect();
+                Some(is(crate::interp::cmp_order_keys(order, &at?, last) == std::cmp::Ordering::Less))
+            }
+        }
+    }
+}
+
+/// Whether node `id` fails none of `also`: a condition the record can't answer
+/// fails nothing.
+fn passes(also: &[Plain<Option<u32>>], have: &[u32], id: u64, rec: &Record) -> bool {
+    also.iter().all(|c| c.of(have, id, rec).is_none_or(|t| t == Truth::True))
 }
 
 impl Restriction {
+    /// The restriction of a start a WHERE says more of: `labels`, the equality
+    /// `equal`, and `also`, for a statement that reads `demand` of the node, the
+    /// WHERE's own reads among it. `None` for a null equality.
+    pub(crate) fn of_where(
+        graph: &Graph,
+        labels: &[String],
+        equal: (String, Value),
+        also: Vec<Plain<String>>,
+        demand: ReadDemand,
+    ) -> Option<Restriction> {
+        let mut r = Restriction::of_names(graph, labels, vec![equal])?;
+        r.also = also.into();
+        r.demand = demand;
+        Some(r)
+    }
+
     /// The restriction `pat` imposes, or `None` when this module cannot
     /// represent it exactly.
     ///
@@ -155,6 +263,7 @@ impl Restriction {
             pending_labels: Vec::new(),
             pending_props: Vec::new(),
             demand: ReadDemand::WHOLE,
+            also: Arc::default(),
         };
         for l in labels {
             match graph.token_peek("lbl:", &graph.labels, l) {
@@ -217,6 +326,7 @@ impl Restriction {
             && self.props == other.props
             && self.pending_labels == other.pending_labels
             && self.pending_props == other.pending_props
+            && self.also == other.also
     }
 
     /// A print of this restriction's content: two that are equal share it.
@@ -247,6 +357,7 @@ impl Restriction {
             name.hash(&mut h);
             value(v, &mut h);
         }
+        self.also.len().hash(&mut h);
         h.finish()
     }
 
@@ -281,14 +392,35 @@ impl Restriction {
             let Some(tagged) = rec.get(PropertyId(*token)) else {
                 return false; // absent property: `Null eq3 v` is never True
             };
-            let Some(v) = decode_prop_at(crate::columns::Row::node(id), tagged) else {
-                return false;
-            };
-            if v.eq3(want) != Truth::True {
-                return false;
+            match held(id, tagged) {
+                Held::Value(v) if v.eq3(want) == Truth::True => {}
+                Held::Unreadable => {}
+                Held::Value(_) | Held::Hidden => return false,
             }
         }
         true
+    }
+}
+
+/// What a changed row holds of a property a restriction asks for.
+enum Held {
+    Value(Value),
+    /// Encrypted, and not opened here: no equality is held with it.
+    Hidden,
+    /// Bytes that are no value to this version. IT IS TAKEN FOR WHAT WAS ASKED,
+    /// so the commit is refused and tried again: whoever committed the row may
+    /// have written it over a value it could not read itself, as a rewrite of
+    /// another column does, or have got it from a newer version, by a log
+    /// applied or a copy restored, and nobody can say that it is not equal.
+    Unreadable,
+}
+
+/// Property value `tagged` of node `id`'s record, as a restriction asks it.
+fn held(id: u64, tagged: &[u8]) -> Held {
+    match crate::decode_visible(crate::columns::Row::node(id), tagged) {
+        Ok(Some(v)) => Held::Value(v),
+        Ok(None) => Held::Hidden,
+        Err(_) => Held::Unreadable,
     }
 }
 
@@ -359,20 +491,30 @@ pub(crate) enum NameRef {
 ///
 /// ONE LATCH HOLD. That answer is true for the hold it was read under, and no
 /// longer: the next commit may mint the name. It is read at the first consult
-/// that needs it and kept for the rest of that commit. That is sound because
-/// a guard or filter holding it is built for one commit of one store
-/// transaction, which the commit consumes (`Transaction::commit_reporting_noting`
-/// takes it by value), and is consulted only under that commit's latch. A
-/// re-run builds new ones. Nothing may keep one past its commit, or ask it
-/// outside the latch.
+/// that needs it and kept for the rest of that hold. A guard or filter holding
+/// it is built for one commit of one store transaction, which the commit
+/// consumes (`Transaction::commit_reporting_noting` takes it by value). A
+/// commit beside many others consults them in rounds before its latch, and
+/// takes the latch more than once (ledger L-2770): it says so before each
+/// ([`PendingNames::in_hold`]), and the names are looked up again. What a round
+/// answers is of the rows it tests, each committed before it, so its name was
+/// minted before too; what is minted after is on a row committed after, which
+/// a later hold tests. A re-run builds new ones. Nothing may keep one past its
+/// commit.
 pub(crate) struct PendingNames {
     /// The namespace's dictionary.
     kv: engram_key::KeyPrefix,
     /// Each name's dictionary row. `None` where the dictionary had not chosen
     /// its form when the guard was built: nothing was minted in the namespace.
     rows: Vec<Option<Vec<u8>>>,
-    resolved: std::sync::OnceLock<Resolution>,
+    /// The answer of each hold and round, by its number.
+    resolved: [std::sync::OnceLock<Resolution>; HOLDS],
+    hold: std::sync::atomic::AtomicUsize,
 }
+
+/// The times one commit can ask for its names: each round before the latch,
+/// and each hold of it.
+const HOLDS: usize = 2 * engram_store::PRECISION_ROUNDS_MAX as usize + 2;
 
 /// What [`PendingNames`] found under the latch.
 enum Resolution {
@@ -386,9 +528,19 @@ enum Resolution {
 }
 
 impl PendingNames {
-    /// The names' tokens under the latch, read on the first ask.
+    /// The names are asked for from here on in hold `n` of the commit.
+    fn in_hold(&self, n: usize) {
+        self.hold.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The names' tokens under the latch, read on the hold's first ask.
     fn resolve(&self, store: &Store) -> &Resolution {
-        self.resolved.get_or_init(|| {
+        static PAST_EVERY_HOLD: Resolution = Resolution::Refuse;
+        let hold = self.hold.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(resolved) = self.resolved.get(hold) else {
+            return &PAST_EVERY_HOLD;
+        };
+        resolved.get_or_init(|| {
             let mut tokens = Vec::with_capacity(self.rows.len());
             for row in &self.rows {
                 let Some(body) = row else {
@@ -453,7 +605,8 @@ impl PendingNamesBuilder {
         Ok(PendingNames {
             kv: graph.kv,
             rows,
-            resolved: std::sync::OnceLock::new(),
+            resolved: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            hold: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 }
@@ -493,6 +646,7 @@ fn refused_unkeyed() -> bool {
 struct PendingRestrictions {
     names: PendingNames,
     groups: Vec<PendingGroup>,
+    printed: Vec<PendingPrinted>,
     rest: Vec<PendingRest>,
 }
 
@@ -507,9 +661,31 @@ struct PendingRest {
     props: Vec<(NameRef, Value)>,
 }
 
+/// A [`PrintedGroup`] with a name that had no token when it was read.
+struct PendingPrinted {
+    labels: Vec<NameRef>,
+    /// In the order its prints were joined.
+    props: Vec<NameRef>,
+    prints: Arc<BTreeSet<u64>>,
+}
+
 impl PendingRestrictions {
-    fn build(graph: &Graph, pending: &[&Restriction]) -> Result<PendingRestrictions, GraphError> {
+    fn build(
+        graph: &Graph,
+        pending: &[&Restriction],
+        past: &[&PrintedGroup],
+    ) -> Result<PendingRestrictions, GraphError> {
         let mut names = PendingNamesBuilder::default();
+        let printed = past
+            .iter()
+            .map(|g| {
+                let mut labels: Vec<NameRef> = g.labels.iter().map(|t| NameRef::Token(*t)).collect();
+                labels.extend(g.pending_labels.iter().map(|l| names.name_ref(graph, Family::Label, l)));
+                let mut props: Vec<NameRef> = g.props.iter().map(|t| NameRef::Token(*t)).collect();
+                props.extend(g.pending_props.iter().map(|p| names.name_ref(graph, Family::Prop, p)));
+                PendingPrinted { labels, props, prints: Arc::clone(&g.prints) }
+            })
+            .collect();
         let mut groups: Vec<PendingGroup> = Vec::new();
         let mut at: BTreeMap<(Vec<NameRef>, NameRef), usize> = BTreeMap::new();
         let mut rest = Vec::new();
@@ -551,6 +727,7 @@ impl PendingRestrictions {
         Ok(PendingRestrictions {
             names: names.build(graph)?,
             groups,
+            printed,
             rest,
         })
     }
@@ -566,17 +743,22 @@ impl PendingRestrictions {
             NameRef::Pending(i) => tokens.get(i).copied().flatten(),
         };
         let carries = |labels: &[NameRef]| labels.iter().all(|l| token(l).is_some_and(|t| have.contains(&t)));
-        // An absent property, or one that does not decode, is no match:
-        // `Null eq3 v` is never True.
-        let value_of = |prop: &NameRef| {
-            let tagged = rec.get(PropertyId(token(prop)?))?;
-            decode_prop_at(crate::columns::Row::node(id), tagged)
+        // An absent property is no match: `Null eq3 v` is never True. One that
+        // does not decode is one ([`Held`]).
+        let held_of = |prop: &NameRef| Some(held(id, rec.get(PropertyId(token(prop)?))?));
+        let value_of = |prop: &NameRef| match held_of(prop)? {
+            Held::Value(v) => Some(v),
+            Held::Hidden | Held::Unreadable => None,
         };
+        let unread = |prop: &NameRef| matches!(held_of(prop), Some(Held::Unreadable));
         for g in &self.groups {
             if !carries(&g.labels) {
                 continue;
             }
             let Some(v) = value_of(&g.prop) else {
+                if unread(&g.prop) {
+                    return Some(Hit::Pending);
+                }
                 continue;
             };
             let Some(asked) = value_print(&v).and_then(|print| g.values.get(&print)) else {
@@ -586,11 +768,20 @@ impl PendingRestrictions {
                 return Some(Hit::Pending);
             }
         }
+        for g in &self.printed {
+            if carries(&g.labels)
+                && (g.props.iter().any(unread)
+                    || joined_print(g.props.iter().map(|prop| value_of(prop).as_ref().and_then(value_print)))
+                        .is_some_and(|print| g.prints.contains(&print)))
+            {
+                return Some(Hit::Pending);
+            }
+        }
         for r in &self.rest {
             if carries(&r.labels)
                 && r.props
                     .iter()
-                    .all(|(prop, want)| value_of(prop).is_some_and(|v| v.eq3(want) == Truth::True))
+                    .all(|(prop, want)| unread(prop) || value_of(prop).is_some_and(|v| v.eq3(want) == Truth::True))
             {
                 return Some(Hit::Pending);
             }
@@ -618,8 +809,15 @@ pub(crate) struct PredicateGuard {
     /// The others, tested one at a time: no property, several, or a value no
     /// print orders. Each with what a change must touch to refuse
     /// (`Restriction::guard_demand`).
-    rest: Vec<(Restriction, ReadDemand)>,
-    /// Every demand of `groups` and `rest` together (ledger L-2522): a
+    rest: Vec<(Restriction, ReadDemand, Asked)>,
+    /// Those held past the transaction's cap by the prints of their values
+    /// ([`PrintedGroup`], ledger L-2770), and the ones that ask for each
+    /// label first, so a changed node is held to its own labels' alone,
+    /// however many labels a statement asked under. One of no label is under
+    /// `None`.
+    printed: Vec<PrintedGroup>,
+    printed_under: BTreeMap<Option<u32>, Vec<usize>>,
+    /// Every demand of `groups`, `printed` and `rest` together (ledger L-2522): a
     /// changed node none of them meets is never read, unless a pending
     /// restriction is held.
     any_demand: ReadDemand,
@@ -628,9 +826,6 @@ pub(crate) struct PredicateGuard {
     /// found under the latch. A guard is built for one commit and consulted
     /// under its latch alone ([`PendingNames`]).
     pending: Option<PendingRestrictions>,
-    /// How many restrictions it was built of, for the store's count of what
-    /// a skipped pass left untested ([`ChangeGuard::held`], ledger L-2451).
-    held: u64,
 }
 
 /// The one-property restrictions that share their labels and their property:
@@ -639,27 +834,80 @@ pub(crate) struct PredicateGuard {
 struct ValueGroup {
     labels: Vec<u32>,
     prop: u32,
-    values: BTreeMap<u64, Vec<(Value, ReadDemand)>>,
+    values: BTreeMap<u64, Vec<(Value, ReadDemand, Asked)>>,
 }
 
 /// A print two values share where `eq3` can call them equal: a number by its
 /// value as a float (an integer and the float it equals print alike, as they
 /// are equal; zero and minus zero too), a string by its text, a boolean by
-/// itself. `None` for a value that is none of these, and for a NaN, which
-/// equals nothing: a restriction on such a value is tested as it always was.
+/// itself. A temporal by its kind and every field (ledger L-2770): `eq3` calls
+/// two of one kind equal where every field is, a zoned time or datetime by its
+/// offset and its zone's name with the rest, a duration by its parts, and never
+/// two of different kinds. A point by its system and coordinates, as two equal
+/// ones are the same bits. A list by its length and its values' prints, as
+/// `eq3` compares it value by value. `None` for a value that is none of these
+/// (a map, a vector, a matrix), for a NaN, which equals nothing, and for a
+/// list that holds one of them or a null: a restriction on such a value is
+/// tested as it always was.
 /// Sharing a print says nothing; `eq3` is asked of the few that share one.
 fn value_print(v: &Value) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    print_into(v, &mut h).then(|| h.finish())
+}
+
+/// [`value_print`]'s value into `h`, or `false` where it has none.
+fn print_into<H: std::hash::Hasher>(v: &Value, h: &mut H) -> bool {
+    use std::hash::Hash;
     match v {
-        Value::Bool(b) => (1u8, *b).hash(&mut h),
-        Value::Int(i) => (2u8, ((*i as f64) + 0.0).to_bits()).hash(&mut h),
-        Value::Float(f) if f.is_nan() => return None,
-        Value::Float(f) => (2u8, (*f + 0.0).to_bits()).hash(&mut h),
-        Value::Str(s) => (3u8, s).hash(&mut h),
-        _ => return None,
+        Value::Bool(b) => (1u8, *b).hash(h),
+        Value::Int(i) => (2u8, ((*i as f64) + 0.0).to_bits()).hash(h),
+        Value::Float(f) if f.is_nan() => return false,
+        Value::Float(f) => (2u8, (*f + 0.0).to_bits()).hash(h),
+        Value::Str(s) => (3u8, s).hash(h),
+        Value::Date(days) => (4u8, *days).hash(h),
+        Value::LocalTime(nanos) => (5u8, *nanos).hash(h),
+        Value::Time { nanos, offset_seconds } => (6u8, *nanos, *offset_seconds).hash(h),
+        Value::DateTime {
+            epoch_seconds,
+            nanos,
+            offset_seconds,
+            zone,
+        } => (7u8, *epoch_seconds, *nanos, *offset_seconds, zone).hash(h),
+        Value::LocalDateTime { epoch_seconds, nanos } => (8u8, *epoch_seconds, *nanos).hash(h),
+        Value::Duration {
+            months,
+            days,
+            seconds,
+            nanos,
+        } => (9u8, *months, *days, *seconds, *nanos).hash(h),
+        Value::Point(p) => {
+            let mut key = Vec::with_capacity(28);
+            p.key_into(&mut key);
+            (11u8, key).hash(h);
+        }
+        Value::List(items) => {
+            (10u8, items.len()).hash(h);
+            return items.iter().all(|v| print_into(v, h));
+        }
+        _ => return false,
     }
-    Some(h.finish())
+    true
+}
+
+/// What differs between two versions of a node's record, as a commit's tag of
+/// it says it (ledger L-2522): the labels, and each property set, changed or
+/// removed.
+fn changed_between(was: &Record, now: &Record) -> ReadDemand {
+    let set = now.iter().filter(|(pid, v)| was.get(*pid) != Some(*v)).map(|(pid, _)| pid);
+    let removed = was.iter().filter(|(pid, _)| now.get(*pid).is_none()).map(|(pid, _)| pid);
+    set.chain(removed).fold(ReadDemand::NOTHING, |changed, pid| {
+        changed.with(if pid == P_LABELS {
+            ReadDemand::LABELS
+        } else {
+            ReadDemand::property(pid.0)
+        })
+    })
 }
 
 impl PredicateGuard {
@@ -682,12 +930,13 @@ impl PredicateGuard {
             }
             let demand = r.guard_demand();
             any_demand = any_demand.with(demand);
+            let also: Asked = r.also.iter().map(|c| c.resolved(graph)).collect();
             let one = match r.props.as_slice() {
                 [(prop, v)] => value_print(v).map(|print| (*prop, v, print)),
                 _ => None,
             };
             let Some((prop, v, print)) = one else {
-                rest.push((r.clone(), demand));
+                rest.push((r.clone(), demand, also));
                 continue;
             };
             let i = *at.entry((r.labels.clone(), prop)).or_insert_with(|| {
@@ -698,23 +947,121 @@ impl PredicateGuard {
                 });
                 groups.len() - 1
             });
-            groups[i].values.entry(print).or_default().push((v.clone(), demand));
+            groups[i].values.entry(print).or_default().push((v.clone(), demand, also));
         }
-        let pending = if pending.is_empty() {
+        let mut printed = Vec::new();
+        let mut printed_under: BTreeMap<Option<u32>, Vec<usize>> = BTreeMap::new();
+        let mut past = Vec::new();
+        for g in restrictions.past.iter().flat_map(|p| &p.groups) {
+            if g.is_pending() {
+                past.push(g);
+                continue;
+            }
+            any_demand = any_demand.with(g.demand);
+            printed_under.entry(g.labels.first().copied()).or_default().push(printed.len());
+            printed.push(g.clone());
+        }
+        let pending = if pending.is_empty() && past.is_empty() {
             None
         } else {
-            Some(PendingRestrictions::build(graph, &pending)?)
+            Some(PendingRestrictions::build(graph, &pending, &past)?)
         };
         Ok(PredicateGuard {
             nodes,
             nodes_prefix,
             groups,
             rest,
+            printed,
+            printed_under,
             any_demand,
             pending,
-            held: restrictions.len() as u64,
         })
     }
+}
+
+/// The equalities a transaction holds past its cap at most (ledger L-2770):
+/// some 14 MB by the layout. Past them a label is held whole.
+pub(crate) const PRINTS_PER_TXN_MAX: usize = 1_000_000;
+
+/// What a group of them is counted as beside its prints: its names and its
+/// place, about what as many prints take.
+const PRINTED_GROUP_COUNTS_AS: usize = 32;
+
+/// EQUALITIES HELD BY THE PRINT OF THEIR VALUES, past the transaction's cap
+/// (ledger L-2770): those of one set of labels, over one set of properties,
+/// read with one demand. A [`Restriction`] is some three hundred bytes, which
+/// is what the cap bounds; the latch looks a changed node's value up among a
+/// group's prints, however many there are.
+///
+/// The labels are the ones the predicate was registered under, as the caller
+/// gave them for its row, and part of the group's key: a statement whose rows
+/// ask under different labels makes a group for each.
+///
+/// A SUPERSET. Values `eq3` can call equal share a print ([`value_print`]),
+/// so a node that would match is never missed. Two that share one and are not
+/// equal refuse a commit that could have stood.
+#[derive(Debug, Clone)]
+struct PrintedGroup {
+    labels: Vec<u32>,
+    pending_labels: Vec<String>,
+    /// The properties the prints are of, with the pending ones after them:
+    /// the order the prints of one node are joined in ([`joined_print`]).
+    props: Vec<u32>,
+    pending_props: Vec<String>,
+    /// [`Restriction::guard_demand`]'s.
+    demand: ReadDemand,
+    prints: Arc<BTreeSet<u64>>,
+}
+
+impl PrintedGroup {
+    fn is_pending(&self) -> bool {
+        !self.pending_labels.is_empty() || !self.pending_props.is_empty()
+    }
+}
+
+/// A group's labels, pending labels, properties, pending properties and
+/// demand.
+type PrintedKey = (Vec<u32>, Vec<String>, Vec<u32>, Vec<String>, u64);
+
+/// The [`PrintedGroup`]s of a transaction, each found by its key.
+#[derive(Debug, Clone, Default)]
+struct PastTheCap {
+    groups: Vec<PrintedGroup>,
+    at: BTreeMap<PrintedKey, usize>,
+    /// Their prints, and [`PRINTED_GROUP_COUNTS_AS`] for each group.
+    held: usize,
+}
+
+/// What became of a restriction handed over past the cap
+/// ([`Restrictions::insert_past_the_cap`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PastCap {
+    /// It is held, and was not before.
+    Held,
+    /// It was held already.
+    HeldAlready,
+    /// It is not held, for want of room or of any value with a print: its
+    /// labels are to be held whole.
+    Whole,
+}
+
+/// One print of the prints of several values, in their order: a value's own
+/// where there is one, and `None` where any has none, or there are none.
+fn joined_print(prints: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut joined: Option<u64> = None;
+    for print in prints {
+        let print = print?;
+        joined = Some(match joined {
+            None => print,
+            Some(before) => {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (before, print).hash(&mut h);
+                h.finish()
+            }
+        });
+    }
+    joined
 }
 
 /// A TRANSACTION'S RESTRICTIONS, each held once (ledger L-2307).
@@ -735,6 +1082,9 @@ pub(crate) struct Restrictions {
     all: Vec<Restriction>,
     by_print: BTreeMap<u64, Vec<u32>>,
     starts: Vec<HeldStart>,
+    /// Those past the transaction's cap (ledger L-2770). Nothing is
+    /// allocated for a transaction under it.
+    past: Option<Box<PastTheCap>>,
 }
 
 /// How many starts a transaction's restrictions remember
@@ -791,14 +1141,77 @@ fn entry_is(e: &Expr, held: &Value, params: &BTreeMap<String, Value>) -> bool {
 }
 
 impl Restrictions {
-    /// How many are held.
+    /// How many are held one by one.
     pub(crate) fn len(&self) -> usize {
         self.all.len()
     }
 
+    /// How many are held past the cap by their print, a group counted as
+    /// [`PRINTED_GROUP_COUNTS_AS`] more.
+    pub(crate) fn past_the_cap(&self) -> usize {
+        self.past.as_ref().map_or(0, |p| p.held)
+    }
+
     /// Whether none is held.
     pub(crate) fn is_empty(&self) -> bool {
-        self.all.is_empty()
+        self.all.is_empty() && self.past.is_none()
+    }
+
+    /// Hold `r` by the print of its values, where [`PastTheCap`] has room
+    /// under `room` for it (ledger L-2770).
+    ///
+    /// A value with no print ([`value_print`]: a map, a NaN) is left out, and `r` held by its other values: wider, so nothing it matches is
+    /// missed. With none left it is not held here.
+    pub(crate) fn insert_past_the_cap(&mut self, r: &Restriction, room: usize) -> PastCap {
+        let one_by_one = self.by_print.get(&r.print()).is_some_and(|under| {
+            under.iter().any(|i| {
+                let held = &self.all[*i as usize];
+                held.same_predicate(r) && held.demand.with(r.demand) == held.demand
+            })
+        });
+        if one_by_one {
+            return PastCap::HeldAlready;
+        }
+        let printed = |v: &Value| value_print(v).is_some();
+        let named: Vec<&(u32, Value)> = r.props.iter().filter(|(_, v)| printed(v)).collect();
+        let pending: Vec<&(String, Value)> = r.pending_props.iter().filter(|(_, v)| printed(v)).collect();
+        let values = named.iter().map(|(_, v)| v).chain(pending.iter().map(|(_, v)| v));
+        let Some(print) = joined_print(values.map(value_print)) else {
+            return PastCap::Whole;
+        };
+        let demand = r.guard_demand();
+        let key: PrintedKey = (
+            r.labels.clone(),
+            r.pending_labels.clone(),
+            named.iter().map(|(t, _)| *t).collect(),
+            pending.iter().map(|(name, _)| name.clone()).collect(),
+            demand.bits(),
+        );
+        let past = self.past.get_or_insert_with(Box::default);
+        let found = past.at.get(&key).copied();
+        if found.is_some_and(|i| past.groups[i].prints.contains(&print)) {
+            return PastCap::HeldAlready;
+        }
+        let takes = if found.is_some() { 1 } else { 1 + PRINTED_GROUP_COUNTS_AS };
+        if past.held + takes > room {
+            return PastCap::Whole;
+        }
+        past.held += takes;
+        let i = found.unwrap_or_else(|| {
+            let (labels, pending_labels, props, pending_props, _) = key.clone();
+            past.groups.push(PrintedGroup {
+                labels,
+                pending_labels,
+                props,
+                pending_props,
+                demand,
+                prints: Arc::default(),
+            });
+            past.at.insert(key, past.groups.len() - 1);
+            past.groups.len() - 1
+        });
+        Arc::make_mut(&mut past.groups[i].prints).insert(print);
+        PastCap::Held
     }
 
     /// Hold `r`, once: whether it was not held already. One held already
@@ -943,8 +1356,47 @@ impl ChangeGuard for PredicateGuard {
         is_put && key.len() == self.nodes_prefix.len() + 8 && key.starts_with(&self.nodes_prefix)
     }
 
-    fn held(&self) -> u64 {
-        self.held
+    /// The node records of its graph.
+    fn examines_under(&self) -> &[u8] {
+        &self.nodes_prefix
+    }
+
+    /// The two versions of the record compared (ledger L-2773): the net change,
+    /// where the window's tags are each commit's together. A property set and
+    /// set back is none, and what the reader read of it stands. A value sealed
+    /// in a column differs whenever it was written, which refuses more, never
+    /// less. The whole record where either version is not to be had: a node
+    /// made since, or a history no longer held back to `at`.
+    fn changed_since(&self, store: &Store, key: &[u8], at: u64) -> ReadDemand {
+        let Some(body) = key.strip_prefix(self.nodes_prefix.as_slice()).filter(|b| b.len() == 8) else {
+            return ReadDemand::WHOLE;
+        };
+        if at < store.view_floor() {
+            return ReadDemand::WHOLE;
+        }
+        let read = |ts| store.get_at(&self.nodes, body, ts).and_then(|b| Record::decode(&b).ok());
+        match (read(at), read(u64::MAX)) {
+            (Some(was), Some(now)) => changed_between(&was, &now),
+            _ => ReadDemand::WHOLE,
+        }
+    }
+
+    fn walk_turn(&self) -> Result<Box<dyn std::any::Any>, StoreError> {
+        let turn = crate::walk_turns::take((self.nodes.realm.0, self.nodes.namespace.0))?;
+        Ok(Box::new(turn))
+    }
+
+    fn walks_on(&self) -> Result<(), StoreError> {
+        if crate::cancel::cancel_requested() {
+            return Err(StoreError::Stopped);
+        }
+        Ok(())
+    }
+
+    fn in_hold(&self, n: usize) {
+        if let Some(pending) = &self.pending {
+            pending.names.in_hold(n);
+        }
     }
 }
 
@@ -966,6 +1418,31 @@ impl PredicateGuard {
             Some(Hit::Pending) => pending_phantom(),
             Some(Hit::Refused) => refused_unkeyed(),
         }
+    }
+
+    /// Whether node `id`, whose label set is `have`, holds the values of one
+    /// of the restrictions held by print (ledger L-2770): of the groups under
+    /// its own labels alone.
+    fn printed_hit(&self, have: &[u32], id: u64, rec: &Record, changed: ReadDemand) -> bool {
+        // An absent property is no match, and one that does not decode is one
+        // ([`Held`]).
+        let print_of = |prop: &u32| match held(id, rec.get(PropertyId(*prop))?) {
+            Held::Value(v) => value_print(&v),
+            Held::Hidden | Held::Unreadable => None,
+        };
+        let unread = |prop: &u32| rec.get(PropertyId(*prop)).is_some_and(|t| matches!(held(id, t), Held::Unreadable));
+        have.iter()
+            .map(|l| Some(*l))
+            .chain([None])
+            .filter_map(|first| self.printed_under.get(&first))
+            .flatten()
+            .map(|i| &self.printed[*i])
+            .any(|g| {
+                g.demand.meets(changed)
+                    && g.labels.iter().all(|want| have.contains(want))
+                    && (joined_print(g.props.iter().map(print_of)).is_some_and(|print| g.prints.contains(&print))
+                        || g.props.iter().any(unread))
+            })
     }
 
     /// What [`PredicateGuard::node_matches`] found, uncounted.
@@ -999,18 +1476,32 @@ impl PredicateGuard {
             let Some(tagged) = rec.get(PropertyId(g.prop)) else {
                 continue; // absent property: `Null eq3 v` is never True
             };
-            let Some(v) = decode_prop_at(crate::columns::Row::node(id), tagged) else {
-                continue;
+            let v = match held(id, tagged) {
+                Held::Value(v) => v,
+                Held::Hidden => continue,
+                Held::Unreadable => {
+                    let asked = |(_, demand, also): &(Value, ReadDemand, Asked)| demand.meets(changed) && passes(also, &have, id, &rec);
+                    if g.values.values().flatten().any(asked) {
+                        return Some(Hit::Minted);
+                    }
+                    continue;
+                }
             };
             let Some(asked) = value_print(&v).and_then(|print| g.values.get(&print)) else {
                 continue;
             };
-            if asked.iter().any(|(want, demand)| demand.meets(changed) && v.eq3(want) == Truth::True) {
+            if asked
+                .iter()
+                .any(|(want, demand, also)| demand.meets(changed) && v.eq3(want) == Truth::True && passes(also, &have, id, &rec))
+            {
                 return Some(Hit::Minted);
             }
         }
-        for (r, demand) in &self.rest {
-            if demand.meets(changed) && r.matches_labelled(&have, id, &rec) {
+        if !self.printed.is_empty() && self.printed_hit(&have, id, &rec, changed) {
+            return Some(Hit::Minted);
+        }
+        for (r, demand, also) in &self.rest {
+            if demand.meets(changed) && r.matches_labelled(&have, id, &rec) && passes(also, &have, id, &rec) {
                 return Some(Hit::Minted);
             }
         }
@@ -1098,6 +1589,12 @@ impl RangeFilter for TypeFilter {
 
     fn refuses_deletes(&self) -> bool {
         self.deletes
+    }
+
+    fn in_hold(&self, n: usize) {
+        if let Some(pending) = &self.pending {
+            pending.in_hold(n);
+        }
     }
 }
 
@@ -1201,6 +1698,13 @@ impl RangeFilter for PendingTypeFilter {
             Some(Hit::Minted | Hit::Pending) => pending_phantom(),
         }
     }
+
+    fn in_hold(&self, n: usize) {
+        self.names.in_hold(n);
+        if let Some(ends) = &self.ends {
+            ChangeGuard::in_hold(ends, n);
+        }
+    }
 }
 
 /// The filter of a range of a bound node's adjacency rows of one type, read
@@ -1234,6 +1738,10 @@ impl RangeFilter for MergeEndFilter {
         };
         let peer = u64::from_be_bytes(peer.try_into().expect("eight bytes"));
         self.ends.node_matches(store, peer, ReadDemand::WHOLE)
+    }
+
+    fn in_hold(&self, n: usize) {
+        ChangeGuard::in_hold(&self.ends, n);
     }
 }
 
@@ -1358,5 +1866,317 @@ mod tests {
         check(&single);
         check(&other);
         check(&all.iter().step_by(3).cloned().collect::<Vec<_>>());
+    }
+
+    /// A CHANGED ROW WHOSE VALUE THIS VERSION CANNOT READ REFUSES WHOEVER ASKED FOR ONE THERE, by
+    /// itself, beside another property and beside a condition; not who asked under another label
+    /// or of a property it has not, and not where another property says no.
+    #[test]
+    fn a_value_that_cannot_be_read_is_taken_for_the_one_asked() {
+        let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+        let props = BTreeMap::from([("k".to_string(), Value::Int(1)), ("j".to_string(), Value::Int(2)), ("i".to_string(), Value::Int(3))]);
+        let id = g.create_node(&names(&["A"]), &props).expect("a node");
+        g.create_node(&names(&["B"]), &BTreeMap::from([("other".to_string(), Value::Int(1))])).expect("a node");
+        let (store, nodes) = (g.shared_store(), g.nodes_prefix());
+        let mut rec = Record::decode(&store.get_at(&nodes, &id.to_be_bytes(), u64::MAX).expect("the record")).expect("decodes");
+        // A list of nothing with a mark no version yet writes behind it.
+        rec.set(PropertyId(g.prop_token_peek("k").expect("a token")), vec![0x08, 5, 0, 0, 0, 0, 0, 0, 0, 0x90]);
+        store.put(&nodes, &id.to_be_bytes(), engram_store::StoredValue::Plain(rec.encode())).expect("put");
+        let mut key = Vec::new();
+        nodes.encode_into(&mut key);
+        key.extend_from_slice(&id.to_be_bytes());
+        let (one, list) = (Value::Int(7), Value::List(vec![Value::Int(7)].into()));
+        for (labels, asked, met) in [
+            (["A"], vec![("k", one.clone())], true),
+            (["A"], vec![("k", list)], true),
+            (["A"], vec![("k", one.clone()), ("j", Value::Int(2))], true),
+            (["A"], vec![("k", one.clone()), ("j", Value::Int(3))], false),
+            (["B"], vec![("k", one.clone())], false),
+            (["A"], vec![("other", one)], false),
+        ] {
+            let asked: Vec<(String, Value)> = asked.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            let mut set = Restrictions::default();
+            set.insert(Restriction::of_values(&g, &names(&labels), &asked).expect("a restriction"));
+            let guard = PredicateGuard::new(&g, &set).expect("a guard");
+            assert_eq!(guard.conflicts(&store, &key, true), met, "a value that cannot be read: {labels:?} {asked:?}");
+        }
+    }
+
+    /// HELD BY PRINT, A RESTRICTION IS MET BY ALL IT WOULD MATCH (ledger
+    /// L-2770). Of each kind of value a map can hold, one restriction past the
+    /// cap; and nodes holding each of the same values. Wherever a scan by
+    /// `eq3` finds a match, the guard does, and for the kinds with a print it
+    /// finds no other. A kind with none (a map, a NaN, a list that holds one) is
+    /// not held by its print: its labels are to be held whole, or, beside a
+    /// value that has one, it is held by that value alone.
+    #[test]
+    fn a_restriction_held_by_its_print_is_met_by_every_value_equal_to_it() {
+        let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+        let label = ["Asked".to_string()];
+        let printed = [
+            Value::Int(1),
+            Value::Float(1.0),
+            Value::Float(1.5),
+            Value::Int(0),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Int(i64::MAX),
+            Value::Float(i64::MAX as f64),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Str("1".into()),
+            Value::Str("é".into()),
+            Value::Str("e\u{301}".into()),
+            Value::Str(String::new()),
+        ];
+        let unprinted = [Value::Float(f64::NAN), Value::List(vec![Value::Float(f64::NAN)].into()), Value::Map([("a".to_string(), Value::Int(1))].into_iter().collect())];
+        let asked = |props: &[(&str, &Value)]| {
+            let props: Vec<(String, Value)> = props.iter().map(|(k, v)| (k.to_string(), (*v).clone())).collect();
+            Restriction::of_values(&g, &label, &props).expect("a restriction")
+        };
+        let nodes: Vec<u64> = printed
+            .iter()
+            .map(|v| {
+                let props = [("v".to_string(), v.clone()), ("w".to_string(), Value::Int(7))];
+                g.create_node(&label, &props.into_iter().collect()).expect("a node")
+            })
+            .collect();
+        for want in &printed {
+            for beside in [None, Some(Value::Int(7))] {
+                let mut held = Restrictions::default();
+                let mut props = vec![("v", want)];
+                props.extend(beside.as_ref().map(|w| ("w", w)));
+                assert_eq!(held.insert_past_the_cap(&asked(&props), 100), PastCap::Held, "{want:?}");
+                assert_eq!(held.insert_past_the_cap(&asked(&props), 100), PastCap::HeldAlready, "{want:?}");
+                assert!(!held.is_empty(), "held past the cap alone");
+                let guard = PredicateGuard::new(&g, &held).expect("the guard");
+                for (id, have) in nodes.iter().zip(&printed) {
+                    let hit = guard.hit(&g.store, *id, ReadDemand::WHOLE).is_some();
+                    let equal = have.eq3(want) == Truth::True;
+                    assert!(hit || !equal, "{have:?} equals {want:?}, asked for, and was missed");
+                    // Numbers a float cannot tell apart share a print.
+                    let number = |v: &Value| match v {
+                        Value::Int(i) => Some(*i as f64),
+                        Value::Float(f) => Some(*f),
+                        _ => None,
+                    };
+                    let near = number(have).is_some() && number(have) == number(want);
+                    assert!(equal || !hit || near, "{have:?} was taken for {want:?}");
+                }
+            }
+        }
+        for want in &unprinted {
+            let mut held = Restrictions::default();
+            assert_eq!(held.insert_past_the_cap(&asked(&[("v", want)]), 100), PastCap::Whole, "{want:?}");
+            assert_eq!(held.insert_past_the_cap(&asked(&[("v", want), ("w", &Value::Int(7))]), 100), PastCap::Held);
+            let guard = PredicateGuard::new(&g, &held).expect("the guard");
+            assert!(
+                nodes.iter().all(|id| guard.hit(&g.store, *id, ReadDemand::WHOLE).is_some()),
+                "{want:?}: not held by the value beside it"
+            );
+        }
+    }
+
+    /// WHAT CHANGED OF A NODE SINCE A STAMP, FROM ITS TWO VERSIONS (ledger
+    /// L-2773), and so whether a restriction refuses for it: a node that came
+    /// to match, by its key, its label or by being made, does; one that matched
+    /// already does only where what its statement read of it changed.
+    #[test]
+    fn a_node_that_matched_already_refuses_only_for_what_was_read_of_it() {
+        let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+        let label = ["Hive".to_string()];
+        let props = |k: i64, c: i64| BTreeMap::from([("k".to_string(), Value::Int(k)), ("c".to_string(), Value::Int(c))]);
+        let there = g.create_node(&label, &props(1, 0)).expect("a node");
+        let other_key = g.create_node(&label, &props(2, 0)).expect("a node");
+        let unlabelled = g.create_node(&[], &props(1, 0)).expect("a node");
+        let at = g.store.now_ts();
+        let token = |name: &str| ReadDemand::property(g.prop_token_peek(name).expect("a token"));
+        let guard_reading = |demand: ReadDemand| {
+            let r = Restriction::of_values(&g, &label, &[("k".to_string(), Value::Int(1))]).expect("a restriction");
+            let mut held = Restrictions::default();
+            held.insert(r.with_demand(demand));
+            PredicateGuard::new(&g, &held).expect("the guard")
+        };
+        let refuses = |demand: ReadDemand, id: u64| {
+            let guard = guard_reading(demand);
+            let key = [guard.nodes_prefix.as_slice(), id.to_be_bytes().as_slice()].concat();
+            guard.conflicts_changed(&g.store, &key, true, guard.changed_since(&g.store, &key, at))
+        };
+        g.set_prop(true, there, "c", &Value::Int(1)).expect("set");
+        g.set_prop(true, other_key, "k", &Value::Int(1)).expect("set");
+        g.add_labels(unlabelled, &label).expect("labelled");
+        let made = g.create_node(&label, &props(1, 0)).expect("a node");
+        let exists = ReadDemand::EXISTS;
+        assert!(!refuses(exists, there), "a node that matched already was taken for one that came to match");
+        assert!(refuses(exists.with(token("c")), there), "a value the statement read changed");
+        for (what, id) in [("its key was set", other_key), ("it was labelled", unlabelled), ("it was made", made)] {
+            assert!(refuses(exists, id), "a node came to match since, {what}, and was let through");
+        }
+        // Set back: what was read of it stands.
+        g.set_prop(true, there, "c", &Value::Int(0)).expect("set");
+        assert!(!refuses(exists.with(token("c")), there), "a value set back to what it was refused");
+    }
+
+    /// TWO VALUES SHARE A PRINT WHERE `eq3` CALLS THEM EQUAL, AND NOT WHERE IT
+    /// DOES NOT (ledger L-2770), of the temporals and the lists: every pair of
+    /// these, both ways round. One instant in two zones is two values to `eq3`,
+    /// a month is not thirty days, a day is not 86,400 seconds, and a local
+    /// datetime is not the zoned one of its reading; a list is its values.
+    #[test]
+    fn temporals_and_lists_share_a_print_exactly_where_they_are_equal() {
+        let datetime = |epoch_seconds, offset_seconds, zone: Option<&str>| Value::DateTime {
+            epoch_seconds,
+            nanos: 0,
+            offset_seconds,
+            zone: zone.map(str::to_string),
+        };
+        let duration = |months, days, seconds, nanos| Value::Duration { months, days, seconds, nanos };
+        let list = |vs: &[Value]| Value::List(vs.to_vec().into());
+        let values = || {
+            vec![
+                Value::Int(0),
+                Value::Str("1970-01-01".into()),
+                Value::Date(0),
+                Value::Date(1),
+                Value::LocalTime(0),
+                Value::LocalTime(1),
+                Value::Time { nanos: 0, offset_seconds: 0 },
+                Value::Time { nanos: 0, offset_seconds: 3_600 },
+                Value::Time { nanos: 3_600_000_000_000, offset_seconds: 3_600 },
+                datetime(0, 0, None),
+                datetime(0, 3_600, None),
+                datetime(0, 0, Some("UTC")),
+                datetime(0, 0, Some("Europe/London")),
+                datetime(1, 0, None),
+                Value::LocalDateTime { epoch_seconds: 0, nanos: 0 },
+                Value::LocalDateTime { epoch_seconds: 0, nanos: 1 },
+                duration(1, 0, 0, 0),
+                duration(0, 30, 0, 0),
+                duration(0, 1, 0, 0),
+                duration(0, 0, 86_400, 0),
+                duration(0, 0, 0, 1),
+                list(&[]),
+                list(&[Value::Int(1)]),
+                list(&[Value::Float(1.0)]),
+                list(&[Value::Str("1".into())]),
+                list(&[Value::Int(1), Value::Int(2)]),
+                list(&[Value::Int(2), Value::Int(1)]),
+                list(&[list(&[Value::Int(1)]), Value::Int(2)]),
+                list(&[Value::Int(1), list(&[Value::Int(2)])]),
+                list(&[Value::Date(0)]),
+                list(&[Value::LocalTime(0)]),
+            ]
+        };
+        // The second made apart from the first: the same value, not the same one.
+        for a in &values() {
+            for b in &values() {
+                let (one, other) = (value_print(a).expect("a print"), value_print(b).expect("a print"));
+                assert_eq!(one == other, a.eq3(b) == Truth::True, "{a:?} and {b:?}: the print and `eq3` disagree");
+            }
+        }
+        for none in [
+            Value::Map([("a".to_string(), Value::Int(1))].into_iter().collect()),
+            list(&[Value::Int(1), Value::Null]),
+            list(&[Value::Map(BTreeMap::new())]),
+        ] {
+            assert_eq!(value_print(&none), None, "{none:?}");
+        }
+    }
+
+    /// A temporal as the store hands it back is found by the print of the one
+    /// asked for, held one by one or past the cap, exactly where `eq3` finds it.
+    #[test]
+    fn a_stored_temporal_is_found_by_the_one_asked_for() {
+        let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+        let label = ["Day".to_string()];
+        let values = [
+            Value::Date(19_000),
+            Value::Date(19_001),
+            Value::LocalTime(3_600_000_000_000),
+            Value::Time { nanos: 3_600_000_000_000, offset_seconds: 7_200 },
+            Value::DateTime { epoch_seconds: 1_700_000_000, nanos: 5, offset_seconds: 3_600, zone: None },
+            Value::LocalDateTime { epoch_seconds: 1_700_000_000, nanos: 5 },
+            Value::Duration { months: 1, days: 2, seconds: 3, nanos: 4 },
+            Value::List(vec![Value::Date(19_000), Value::Date(19_001)].into()),
+        ];
+        let nodes: Vec<u64> = values
+            .iter()
+            .map(|v| g.create_node(&label, &BTreeMap::from([("at".to_string(), v.clone())])).expect("a node"))
+            .collect();
+        for (i, want) in values.iter().enumerate() {
+            let r = Restriction::of_values(&g, &label, &[("at".to_string(), want.clone())]).expect("a restriction");
+            let (mut one_by_one, mut past) = (Restrictions::default(), Restrictions::default());
+            assert!(one_by_one.insert(r.clone()));
+            assert_eq!(past.insert_past_the_cap(&r, 100), PastCap::Held, "{want:?}");
+            for held in [&one_by_one, &past] {
+                let guard = PredicateGuard::new(&g, held).expect("the guard");
+                let hits: Vec<usize> =
+                    (0..nodes.len()).filter(|n| guard.hit(&g.store, nodes[*n], ReadDemand::WHOLE).is_some()).collect();
+                assert_eq!(hits, [i], "{want:?} asked for");
+            }
+        }
+    }
+
+    /// A NAME MINTED BETWEEN TWO HOLDS OF ONE COMMIT IS SEEN IN THE SECOND
+    /// (ledger L-2770). A round before the latch looks a name up and finds no
+    /// token; the name is then made and a node committed with it. Asked in the
+    /// next hold, the guard finds the node, held one by one and by print.
+    #[test]
+    fn a_name_made_between_two_holds_of_a_commit_is_seen_in_the_second() {
+        for past_the_cap in [false, true] {
+            let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+            let props = [("neverheld".to_string(), Value::Int(1))];
+            let label = ["Never".to_string()];
+            let r = Restriction::of_values(&g, &label, &props).expect("a restriction");
+            let mut held = Restrictions::default();
+            if past_the_cap {
+                assert_eq!(held.insert_past_the_cap(&r, 100), PastCap::Held);
+            } else {
+                assert!(held.insert(r));
+            }
+            let guard = PredicateGuard::new(&g, &held).expect("the guard");
+            let other = g.create_node(&["Other".to_string()], &BTreeMap::new()).expect("a node");
+            assert_eq!(guard.hit(&g.store, other, ReadDemand::WHOLE), None, "the first hold's look");
+            let made = g.create_node(&label, &props.into_iter().collect()).expect("the first of its name");
+            guard.in_hold(1);
+            let hit = guard.hit(&g.store, made, ReadDemand::WHOLE);
+            assert_eq!(hit, Some(Hit::Pending), "past the cap {past_the_cap}: the name's token was not looked up again");
+        }
+    }
+
+    /// A restriction past the cap is held under its own labels and by all of
+    /// its values, and no more are held than there is room for.
+    #[test]
+    fn what_is_held_past_the_cap_is_told_apart_by_its_labels_and_bounded() {
+        let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+        let asked = |label: &str, k: i64, w: i64| {
+            let props = [("k".to_string(), Value::Int(k)), ("w".to_string(), Value::Int(w))];
+            Restriction::of_values(&g, &[label.to_string()], &props).expect("a restriction")
+        };
+        let node = |label: &str, k: i64, w: i64| {
+            let props = [("k".to_string(), Value::Int(k)), ("w".to_string(), Value::Int(w))];
+            g.create_node(&[label.to_string()], &props.into_iter().collect()).expect("a node")
+        };
+        // Made after the names were asked for, so the first are held by name.
+        let mut held = Restrictions::default();
+        for l in 0..50 {
+            assert_eq!(held.insert_past_the_cap(&asked(&format!("L{l}"), l, 2 * l), 10_000), PastCap::Held);
+        }
+        let ids: Vec<u64> = (0..50).map(|l| node(&format!("L{l}"), l, 2 * l)).collect();
+        for l in 0..50 {
+            assert_eq!(held.insert_past_the_cap(&asked(&format!("L{l}"), l, 2 * l), 10_000), PastCap::Held);
+        }
+        let apart = [node("L1", 2, 4), node("L1", 1, 3), node("L1", 2, 2), node("Other", 1, 2)];
+        let guard = PredicateGuard::new(&g, &held).expect("the guard");
+        let hit = |id: &u64| guard.hit(&g.store, *id, ReadDemand::WHOLE).is_some();
+        assert!(ids.iter().all(hit), "a key was not held under its own label");
+        assert!(!apart.iter().any(hit), "a key was held under another's label, or by one of its values");
+
+        let mut held = Restrictions::default();
+        let room = PRINTED_GROUP_COUNTS_AS + 3;
+        let took: Vec<PastCap> = (0..5).map(|k| held.insert_past_the_cap(&asked("L1", k, 0), room)).collect();
+        assert_eq!(took, [PastCap::Held, PastCap::Held, PastCap::Held, PastCap::Whole, PastCap::Whole]);
+        assert_eq!(held.insert_past_the_cap(&asked("L1", 2, 0), room), PastCap::HeldAlready);
+        assert_eq!(held.past_the_cap(), room);
     }
 }

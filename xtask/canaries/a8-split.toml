@@ -1,0 +1,39 @@
+# A WHERE taken apart into its conditions, one of which may raise an error (pipeline.rs).
+
+[[canary]]
+name = "d3-a-condition-asked-alone-raises-for-a-row-there-is-not"
+gate = "D3"
+what = "the size of a number is asked of a node whose row another condition of the same WHERE refuses, and the statement is refused where it has an answer"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        Err(RunError::Eval(_)) => {
+            counted!("interp.pipeline declined for a condition that raised: the general plan judges its rows");
+'''
+new = '''
+        Err(RunError::Eval(e)) if !e.is_of_a_value() => {
+            counted!("interp.pipeline declined for a condition that raised: the general plan judges its rows");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_condition_that_may_fail_is_judged_by_whole_rows"
+fn = "a_row_another_condition_refuses_raises_nothing"
+expect = "another answer than the general plan's"
+
+[[canary]]
+name = "d3-a-null-hides-the-error-beside-it"
+gate = "D3"
+what = "a second stage's WHERE is taken apart though one of its conditions may raise: a row the other is null for is dropped before, and its error is not raised"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if plan.s2_split && !plan.s2_wheres.iter().all(|p| answers_every_row(p, params)) {
+'''
+new = '''
+    if plan.s2_split && plan.s2_wheres.is_empty() && !plan.s2_wheres.iter().all(|p| answers_every_row(p, params)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_condition_that_may_fail_is_judged_by_whole_rows"
+fn = "a_row_another_condition_is_null_for_raises"
+expect = "another answer than the general plan's"

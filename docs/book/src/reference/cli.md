@@ -57,7 +57,7 @@ See [Storage flags](./cli-storage.md).
 |---|---|---|---|
 | `-d`, `--data-dir DIR` | path | none: in memory | durable, with the data resident in memory. Every acknowledged write is synced first, and a restart replays `DIR/engram.wal` |
 | `--paged-dir DIR` | path | none | durable, and bigger than memory: segments are files read block by block, behind the same write-ahead log. Excludes `--data-dir` |
-| `--paged-cache-mb N` | MiB | `4096` | the block cache's budget with `--paged-dir`. See [Sizing the block cache](tuning-memory.md#sizing-the-block-cache) |
+| `--paged-cache-mb N` | MiB | a quarter of the memory, at most `4096` | the block cache's budget with `--paged-dir`. See [Sizing the block cache](tuning-memory.md#sizing-the-block-cache) |
 | `--wal-dir DIR` | path | beside the segments | paged only: keep the write-ahead log in `DIR`, best on a device of its own |
 | `--accept-lost-log` | switch | off | paged only, for one start: take the segments without their log. **Writes in the log after the last checkpoint are lost.** See [When the log does not match](./cli-storage.md#when-the-log-does-not-match) |
 | `--seal-wide-records-in-chunks` | switch | off | paged, encrypted at rest: seal a record wider than 16 KiB in 8 KiB chunks, so a read of a few properties opens only the chunks that hold them. **A build from before this flag cannot read such a record** |
@@ -75,6 +75,9 @@ See [Storage flags](./cli-storage.md).
 | `--metrics-addr ADDR` | `host:port` | off | serve Prometheus metrics at `/metrics`, `ok` at `/healthz` and each statement shape's response times as JSON at `/statement-shapes`. `/healthz` answers 503 with the reason once the write-ahead log has refused a write or the database is poisoned. No authentication: refused off loopback unless [`allow_plaintext`](./configuration-tls.md#transport) is set. See [Observability](./observability.md) |
 | `--service` | switch | off | Windows only: run as a service, started by the service control manager. See [Running as a Windows service](./cli-startup.md#running-as-a-windows-service) |
 | `--embed-provider SPEC` | `name=…,url=…,space=…,model=…[,…]`, repeatable | none | an embedding provider that `ai.text.embed` calls by `name`. See [Embedding providers](#embedding-providers) |
+| `--embed-builtin DIR` | a folder | off | answer `ai.text.embed(text, 'builtin')` in this process, with the model in `DIR`. A file that is missing or not the known one refuses the start. See [The built-in embedder](../using/operations-built-in-embedder.md) |
+| `--embed-builtin-own DIR` | a folder | off | the same with [a model of your own](../using/operations-built-in-embedder.md#a-model-of-your-own). Not beside `--embed-builtin` |
+| `--embed-builtin-length N` | count | the model's | with `--embed-builtin-own`: cut each vector to its first `N` numbers, where the model allows it |
 
 ### Workers, logins and memory
 
@@ -99,7 +102,7 @@ See [Pacing background writes](./cli-storage.md#pacing-background-writes).
 | flag | type | default | effect |
 |---|---|---|---|
 | `--seal-after N` | versions, at least 1 | `65536` | seal the write tail into an immutable segment at N versions. Reads of a non-empty tail take the latch writers hold |
-| `--compact-after N` | segments, at least 2 | `8` | compact the sealed segments once there are N. A read walks every segment, so this bounds a point read |
+| `--compact-after N` | segments, at least 2 | `8` | compact the sealed segments once there are N. A read walks every segment, so this bounds a point read. A paged store is held to it also while nothing is written |
 | `--compact-every S` | seconds, at least 1 | off | paged only: the longest time between compactions while there is more than one segment |
 | `--compact-fold-percent P` | percent | `25` | paged only: while the segments since the last full compaction hold less than P% of its bytes, merge them alone. Past it, fold everything into a new base. A history purge and tombstone density fold whatever the share. `0` folds every time |
 | `--background-write-mb-per-sec N` | MB/s, `0` = unpaced | `64` | paged only: the rate segments and sidecars are written at |
@@ -185,6 +188,8 @@ These belong to the [commands](./cli-commands.md), not to the server.
 | `--wal-dir LOG` | `keystore` | the separate log directory whose filesystem unlock material must not share |
 | `--out FILE` | `backup`, `export`, `open-export` | the file to write |
 | `--from FILE` | `restore` | the backup to restore |
+| `--accept-unproved` | `verify-backup`, `restore` | take an unencrypted backup though keys are given |
+| `--figures` | `verify-backup` | print a line for each paged backup from its manifest, and verify nothing. Takes no `--config`, `--data-dir` or `--accept-unproved` |
 | `--as-of TS` | `restore`, `export` | only what was committed at or before the commit timestamp `TS`, never half a transaction |
 | `--label L` | `export`, `import` | the label written or loaded |
 | `--props a,b` | `export` | the properties written. Every property by default |
@@ -249,14 +254,18 @@ and is refused under `profile = "production"`.
 |---|---|
 | `--no-property-seek` | an anchored `MATCH` scans its label instead of seeking a range index |
 | `--no-label-scoped-indexes` | a property index covers the whole partition instead of its label |
-| `--no-undeclared-map-seek` | a writing statement whose start has several keys, none declared (`MERGE (t:Tally {owner: $o, day: $d})`), walks the label instead of seeking its first key |
+| `--no-undeclared-map-seek` | a writing statement whose start has several keys, none declared (`MERGE (t:Tally {owner: $o, day: $d})`), walks the label instead of seeking the key that names the fewest nodes |
 | `--no-ordered-range-seek` | a numeric range on a declared key is judged row by row over the label |
 | `--no-range-bound-window` | a key bounded twice (`>= $from AND < $to`) has each bound probed alone, instead of the one window they leave |
 | `--no-exists-semi-seek` | a correlated `EXISTS` runs the general matcher for each row, instead of one planned seek |
 | `--no-sought-rows-from-columns` | each id a seek finds is read as a record, instead of from cached columns that are current |
 | `--no-trigram-indexes` | `=~`, `CONTAINS`, `STARTS WITH` and `ENDS WITH` scan their label instead of seeking a trigram index |
+| `--no-relationship-indexes` | makes no index over relationship properties. A pattern that says a value of one reads every relationship of its type |
+| `--composites-of-strings-alone` | off unless given. An index over several properties holds only nodes whose values are all strings, and is used by all of its properties together. Takes less memory |
+| `--no-ordered-page-behind` | a page of an `ORDER BY` with a `LIMIT`, sorted by a property of the pattern's last node, takes every row first, instead of gathering part of the rows at a time or walking an index, whichever costs less |
 | `--no-bm25` | a BM25 full-text index is answered by a scan. The scores are identical |
 | `--no-bm25-by-default` | a new full-text index is stamped for term-frequency scoring. **Its scores differ.** Existing indexes keep the scoring recorded when they were created |
+| `--fulltext-plain-words` | off unless given. A full-text query under Neo4j's procedure names and `SEARCH` is read as plain words, not in the query language. For clients that pass on what people type |
 
 ### Planning and matching levers
 
@@ -270,6 +279,8 @@ and is refused under `profile = "production"`.
 | `--no-hop-count-memo` | every labelled cardinality estimate walks the smaller label again |
 | `--no-rel-predicate-pushdown` | an `all(x IN …)` predicate over a variable-length path filters finished paths, instead of refusing an edge as it is walked |
 | `--path-estimate` | off by default. Choose which end of a path of three or more hops, both ends bound, to start from by an estimate of the whole path. It helps some shapes and costs others |
+| `--no-few-far-ends` | a hop to a small label, or to nodes its `WHERE` names by a key, walks every relationship, instead of starting at those nodes |
+| `--no-list-prelude` | a list that the first clause collects, and the rest reads only with `IN`, is made while the whole runs, instead of first |
 | `--no-order-peak-search` | the count-only reorder keeps its greedy order, which scores only the next step |
 | `--no-prefix-streaming` | a read-only statement with a procedure `CALL` in the middle runs every clause on the materialising loop |
 
@@ -280,6 +291,9 @@ and is refused under `profile = "production"`.
 | `--no-writer-column-filter` | a writing statement reads every member of a label it walks, instead of testing members from the label's columns first |
 | `--no-writer-clause-scan` | a writing clause that joins a label to its rows by an equality tests the label once a row, instead of reading it once |
 | `--no-seed-filter-by-conjunct` | a start is filtered from columns by every conjunct of its `WHERE` or by none, instead of by those the column evaluator takes. One statement is answered with the filter by conjunct and refused without it: see [Three-valued logic](../using/cypher-support-types.md#null) |
+| `--no-stage-conditions-early` | the conditions of a later stage (`MATCH … WITH … MATCH … WHERE …`) are tested after its last hop, instead of as soon as what they read is bound |
+| `--no-column-in-lookup` | a column tested with `IN` against a constant list that is not all strings is compared with each item, instead of looked up in the sorted list |
+| `--no-judged-by-batches` | nodes of a walk that no cached column covers are tested one at a time, instead of a batch at a time |
 | `--no-staged-conjuncts` | every conjunct is evaluated over every member, instead of only over those the earlier ones left |
 | `--no-bind-at-the-breaker` | a stage binds everything its start is read for at every candidate, instead of leaving what only later stages read until rows reach them |
 | `--no-windowed-expansion` | a fixed hop expands an adjacency of more than 4,096 entries all at once, instead of a window at a time |
@@ -287,18 +301,25 @@ and is refused under `profile = "production"`.
 | `--whole-label-read-max N` | the label size past which a whole-label column read is declined. Default 262144. `0` keeps the default |
 | `--match-start-chunk N` | start candidates a writing statement's matcher carries at once. Default 4096. `0` carries every candidate and tests the `WHERE` afterwards, which can hold every candidate row in memory |
 | `--wide-column-mb N` | how large a property's column may be before a page of at most 1,024 rows reads the property for its own rows only. Default 64 MiB, judged from the mean of 16 sampled members. `0` counts every column wide |
+| `--no-index-order-page` | the first page of an `ORDER BY` with a `LIMIT` sorts every node, instead of being read from an index. [When it applies](../using/schema-indexes.md#sorting) |
+| `--index-order-page` | the default, and need not be given |
 | `--no-agg-topk` | `ORDER BY` with `LIMIT` over groups projects every group, then truncates |
+| `--no-distinct-by-alias` | a `DISTINCT` over a hop, ordered by the names of its items, is answered row by row, instead of from columns |
+| `--no-sorted-distinct-ids` | the distinct ids of a group of rows go through a tree and are not charged to the statement, instead of being sorted in one list and charged |
+| `--no-sorted-keys` | distinct and joined rows are found by a tree of keys, instead of by sorting where many of them differ by one or two nodes |
 | `--no-const-projection-fold` | `MATCH … RETURN <constants>` enumerates the pattern, instead of using the match count |
 
 ### Property-column cache levers
 
 | flag | effect |
 |---|---|
-| `--prop-column-budget-mb N` | the cache's budget. Default 512 MiB. `0` turns the cache off |
+| `--prop-column-budget-mb N` | the cache's budget. Default: a sixteenth of the memory the server may use, at most 1,024. `0` turns the cache off |
 | `--prop-column-round-members N` | a read that finds a commit publishing waits again once for every N of the column's members, at most four times, before it walks the label. Default 65536. A round whose wait runs out costs milliseconds and a narrow label's walk about 1.6 µs a member. `0` waits once |
+| `--no-wait-by-price` | a statement that meets a commit being published walks its label at once, instead of waiting for the commit at most as long as the walk would take |
+| `--no-column-work-outside-lock` | a column is lined up with its label's nodes, or freed, under the cache's lock, so every short read and commit of the graph waits |
 | `--no-prop-column-epoch-currency` | any commit retires every cached column, instead of only one that moved the column's own label or property |
-| `--prop-column-restamp` | off by default. A commit that touched neither a column's label nor its property advances its stamp. **It could keep a stale column if a write path did not report its writes** |
-| `--no-prop-column-fold` | a commit that touched a column retires it, instead of noting the nodes to read again. Acts only with `--prop-column-restamp`. Past an eighth of the label changed the column is retired either way |
+| `--no-prop-column-restamp` | every commit retires every cached column, so that beside a writer each query reads its labels again, instead of keeping the columns a commit did not touch. `--prop-column-restamp` names the default. Giving both is refused. See [what the tests cover](../architecture/derived-structures-property-columns.md#what-the-tests-cover) |
+| `--no-prop-column-fold` | a commit that touched a column retires it, instead of noting the nodes to read again. No effect with `--no-prop-column-restamp`. Past [half of the label changed](../architecture/derived-structures-property-columns.md#when-a-column-is-still-retired), or an eighth where the values must be read, the column is retired either way |
 | `--walk-note-age-ms N` | how long the server remembers that a column walk gave up at its statement's memory share. Default 600000, ten minutes. `0` keeps no note |
 
 ### Count and parallelism levers

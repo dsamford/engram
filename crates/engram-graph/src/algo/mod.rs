@@ -54,17 +54,38 @@
 //! "build it and let the allocator decide", which is what GDS does and what an
 //! LDBC IC13 out-of-memory taught this engine costs.
 
+pub(crate) mod astar;
+pub(crate) mod build;
+mod build_turn;
 pub(crate) mod cache;
+pub(crate) mod calls;
+pub(crate) mod centrality;
 pub(crate) mod fixpoint;
 pub(crate) mod graph;
+pub(crate) mod kept;
+pub(crate) mod kept_projections;
 pub(crate) mod kernels;
+pub(crate) mod knn;
+pub(crate) mod knn_descent;
 pub(crate) mod modes;
+pub(crate) mod pairs;
+pub(crate) mod pairs_write;
 pub(crate) mod proc;
+pub(crate) mod ranking;
 pub(crate) mod run;
+pub(crate) mod similarity;
 
+pub use astar::Coordinates;
 pub use cache::CACHE_BYTES;
 pub use graph::{AlgoGraph, ProjectionKey};
+pub use kept_projections::{
+    kept_projections_held, reclaim_hot_kept_projections, reclaim_kept_projections, reclaim_warm_kept_projections,
+    set_kept_projection_bound,
+};
+pub use knn::{ComparedProperty, ValueMetric};
+pub use knn_descent::Approximate;
 pub use modes::{AlgoConfig, AlgoResult, AlgoValues, ComputedFrom, Mode};
+pub use pairs::{PairConfig, Pairs, SetMetric};
 pub use run::{AlgoError, Algorithm, set_phase_timing};
 
 /// How many vertices a projection may hold before it is refused.

@@ -848,7 +848,24 @@ impl Keystore {
             what: "read the keystore",
             detail: format!("{}: {e}", path.display()),
         })?;
-        let parsed = parse(&bytes)?;
+        Self::opened_from(&bytes, path, source, data_dir, floor, opening)
+    }
+
+    /// Open the copy of a keystore `bytes` holds, to verify it as a backup: no
+    /// file is read or changed.
+    pub fn open_copy(bytes: &[u8], source: &UnlockSource) -> Result<Keystore, KeystoreError> {
+        Self::opened_from(bytes, Path::new(""), source, None, KdfParams::FLOOR, Opening::Backup)
+    }
+
+    fn opened_from(
+        bytes: &[u8],
+        path: &Path,
+        source: &UnlockSource,
+        data_dir: Option<&Path>,
+        floor: KdfParams,
+        opening: Opening,
+    ) -> Result<Keystore, KeystoreError> {
+        let parsed = parse(bytes)?;
         // A backup is verified as it is: nothing about it is changed.
         if opening != Opening::Backup {
             close_to_owner(path, "the keystore").map_err(|detail| KeystoreError::Io {
@@ -1152,7 +1169,7 @@ impl Keystore {
 
 /// What proving a backup found (remediation plan M21): the live table's
 /// keys, each found in the backup and recovered from it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackupProof {
     /// Realms of the live table.
     pub realms: usize,
@@ -1164,6 +1181,8 @@ pub struct BackupProof {
     pub remote: usize,
     /// Keys the live table holds destroyed: tombstones, which a shred leaves.
     pub destroyed: usize,
+    /// Which keys those `live` are.
+    pub proven: Vec<engram_crypto::KeyId>,
 }
 
 /// Prove that `backup_table` recovers every key `live_table` holds
@@ -1234,6 +1253,7 @@ pub fn prove_backup(
                 ));
             }
             proof.live += 1;
+            proof.proven.push(id);
             if through.is_remote() {
                 proof.remote += 1;
             }
@@ -1818,6 +1838,65 @@ pub fn others_with_access(path: &Path) -> std::io::Result<Vec<String>> {
     {
         let _ = path;
         Ok(Vec::new())
+    }
+}
+
+/// Who besides its owner may write to `path`, a file or a directory, each
+/// described for an operator; empty when no one else may. On Unix by its mode:
+/// the write bit of its group or of others, which also stands where an access
+/// list lets somebody in; whose it is, is the caller's to ask. On Windows
+/// whoever [`others_with_access`] names, so that a list that lets others read
+/// is refused there too, and an owner who is neither this process's account
+/// nor SYSTEM nor Administrators.
+pub fn others_who_may_write(path: &Path) -> std::io::Result<Vec<String>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        Ok(if mode & 0o022 == 0 {
+            Vec::new()
+        } else {
+            vec![format!("its group or other users, by its mode {:o}", mode & 0o777)]
+        })
+    }
+    #[cfg(windows)]
+    {
+        windows::others_who_may_write_to(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        others_with_access(path)
+    }
+}
+
+/// Which file is open, asked of its handle and not of a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenedFile {
+    /// The volume it is on.
+    pub volume: u64,
+    /// Its number there.
+    pub index: u64,
+    /// How many names (hard links) it has.
+    pub names: u64,
+}
+
+/// Which file `file` is. An error where the platform can't say.
+pub fn opened_file(file: &std::fs::File) -> std::io::Result<OpenedFile> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok(OpenedFile { volume: m.dev(), index: m.ino(), names: m.nlink() })
+    }
+    #[cfg(windows)]
+    {
+        let (volume, index, names) = windows::identity_of(file)?;
+        Ok(OpenedFile { volume: u64::from(volume), index, names: u64::from(names) })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 }
 

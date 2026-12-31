@@ -171,7 +171,7 @@ pub enum CatalogueRow {
 }
 
 /// Why a row did not decode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogueError {
     /// A format this build does not read.
     UnknownVersion(u8),
@@ -180,6 +180,9 @@ pub enum CatalogueError {
     /// The bytes are not a row: what was being read when they ran out or
     /// made no sense.
     Malformed(&'static str),
+    /// A grant or a deny of a right that came after this version: the
+    /// right's number, and the role it is to.
+    UnknownRight(u8, String),
 }
 
 impl std::fmt::Display for CatalogueError {
@@ -188,6 +191,9 @@ impl std::fmt::Display for CatalogueError {
             CatalogueError::UnknownVersion(v) => write!(f, "catalogue row format {v} is not one this build reads"),
             CatalogueError::UnknownKind(k) => write!(f, "KIND 0x{k:02X} is not a catalogue row"),
             CatalogueError::Malformed(what) => write!(f, "a catalogue row is malformed at {what}"),
+            CatalogueError::UnknownRight(n, role) => {
+                write!(f, "a grant or a deny of right number {n}, which this version does not know, to role {role:?}")
+            }
         }
     }
 }
@@ -196,10 +202,11 @@ impl std::error::Error for CatalogueError {}
 
 /// Every KIND a catalogue row is stored under, in the order a boot applies
 /// them: roles before the grants and bindings that name them.
-pub const CATALOGUE_KINDS: [Kind; 9] = [
+pub const CATALOGUE_KINDS: [Kind; 10] = [
     Kind::NAMESPACE_DECL,
     Kind::ROLE_DEF,
     Kind::GRANT,
+    Kind::LATER_GRANT,
     Kind::SUBJECT_ROLE,
     Kind::ORG_BINDING,
     Kind::SUBJECT_REVOCATION,
@@ -235,6 +242,7 @@ impl CatalogueRow {
     pub fn kind(&self) -> Kind {
         match self {
             CatalogueRow::Role { .. } => Kind::ROLE_DEF,
+            CatalogueRow::Grant(g) if is_later_right(g.action()) => Kind::LATER_GRANT,
             CatalogueRow::Grant(_) => Kind::GRANT,
             CatalogueRow::Binding { .. } | CatalogueRow::LegacyBinding { .. } => Kind::SUBJECT_ROLE,
             CatalogueRow::Org { .. } => Kind::ORG_BINDING,
@@ -553,7 +561,13 @@ impl CatalogueRow {
                 name: r.str("a role name")?,
                 realm: r.opt_u32("a role's realm")?.map(Realm),
             },
-            Kind::GRANT => CatalogueRow::Grant(decode_grant(&mut r)?),
+            // Each under its own KIND, or a version that reads the one alone
+            // would meet a right it does not know.
+            Kind::GRANT | Kind::LATER_GRANT => match decode_grant(&mut r) {
+                Ok(g) if is_later_right(g.action()) == (kind == Kind::LATER_GRANT) => CatalogueRow::Grant(g),
+                Err(e) if kind == Kind::LATER_GRANT || !matches!(e, CatalogueError::UnknownRight(..)) => return Err(e),
+                _ => return Err(CatalogueError::Malformed("a grant's action")),
+            },
             Kind::SUBJECT_ROLE if v == BINDING_VERSION => CatalogueRow::Binding {
                 issuer: r.str("a binding's issuer")?,
                 subject: r.str("a binding's subject")?,
@@ -1185,7 +1199,19 @@ fn effect_code(e: Effect) -> u8 {
     }
 }
 
-fn action_code(a: Action) -> u8 {
+/// The rights the first version with a catalogue knew, whose grants every
+/// version reads under [`Kind::GRANT`]. A right after them is stored under
+/// [`Kind::LATER_GRANT`]; it is written at the end of [`Action::ALL`], since
+/// its place there is its number, and there is nothing more to do for it.
+const EARLIER_RIGHTS: u8 = 11;
+
+/// Whether `a`'s grants are stored under [`Kind::LATER_GRANT`].
+pub fn is_later_right(a: Action) -> bool {
+    right_number(a) > EARLIER_RIGHTS
+}
+
+/// The number a grant of `a` is stored with.
+pub fn right_number(a: Action) -> u8 {
     Action::ALL
         .iter()
         .position(|x| *x == a)
@@ -1267,7 +1293,7 @@ fn decode_resource(r: &mut Reader<'_>) -> Result<Resource, CatalogueError> {
 fn encode_grant(w: &mut Writer, g: &Grant, with_provenance: bool) {
     w.str(g.role());
     w.u8(effect_code(g.effect()));
-    w.u8(action_code(g.action()));
+    w.u8(right_number(g.action()));
     encode_resource(w, g.resource());
     w.u8(g.condition().len() as u8);
     for t in g.condition() {
@@ -1310,9 +1336,43 @@ fn decode_grant(r: &mut Reader<'_>) -> Result<Grant, CatalogueError> {
     };
     let action = match r.u8("a grant's action")? {
         n if (1..=Action::ALL.len() as u8).contains(&n) => Action::ALL[n as usize - 1],
-        _ => return Err(CatalogueError::Malformed("a grant's action")),
+        0 => return Err(CatalogueError::Malformed("a grant's action")),
+        n => return Err(CatalogueError::UnknownRight(n, role)),
     };
     let resource = decode_resource(r)?;
+    let terms = decode_condition(r)?;
+    let until = r.opt_u64("a grant's expiry")?;
+    let by = r.str("a grant's provenance")?;
+    let mut g = Grant::new(role, effect, action, resource)
+        .map_err(|_| CatalogueError::Malformed("a grant the model refuses"))?
+        .when(terms)
+        .map_err(|_| CatalogueError::Malformed(W))?
+        .granted_by(by);
+    if let Some(u) = until {
+        g = g.valid_until(u);
+    }
+    Ok(g)
+}
+
+/// The identity of a grant or a deny of a right that came after this version
+/// ([`CatalogueError::UnknownRight`]), as the version that knows it computes
+/// it: `value` without its version and its provenance. `None` where more of
+/// it is not known here.
+pub fn passed_over_identity(value: &[u8]) -> Option<Vec<u8>> {
+    const W: &str = "a grant of a right to come";
+    let (_, id) = value.split_first()?;
+    let mut r = Reader(id);
+    r.str(W).ok()?;
+    r.u8(W).ok()?;
+    r.u8(W).ok()?;
+    decode_resource(&mut r).ok()?;
+    decode_condition(&mut r).ok()?;
+    r.opt_u64(W).ok()?;
+    Some(id[..id.len() - r.0.len()].to_vec())
+}
+
+fn decode_condition(r: &mut Reader<'_>) -> Result<Vec<AttrPredicate>, CatalogueError> {
+    const W: &str = "a grant's condition";
     let n = r.u8(W)? as usize;
     if n > MAX_CONDITION_TERMS {
         return Err(CatalogueError::Malformed(W));
@@ -1327,15 +1387,5 @@ fn decode_grant(r: &mut Reader<'_>) -> Result<Grant, CatalogueError> {
             _ => return Err(CatalogueError::Malformed(W)),
         });
     }
-    let until = r.opt_u64("a grant's expiry")?;
-    let by = r.str("a grant's provenance")?;
-    let mut g = Grant::new(role, effect, action, resource)
-        .map_err(|_| CatalogueError::Malformed("a grant the model refuses"))?
-        .when(terms)
-        .map_err(|_| CatalogueError::Malformed(W))?
-        .granted_by(by);
-    if let Some(u) = until {
-        g = g.valid_until(u);
-    }
-    Ok(g)
+    Ok(terms)
 }

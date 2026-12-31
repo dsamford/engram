@@ -1,0 +1,176 @@
+# A change is on the audit trail before it is made. Where the trail refused its record,
+# the record may stand all the same: these are the rules by which the trail then says
+# that the change was not made. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-change-the-trail-refused-stands-as-made"
+gate = "D3"
+what = "a change whose record the trail refused, though it is on the chain, has no correction behind it"
+file = "crates/engram-server/src/unmade.rs"
+old = '''
+                owed.push_back((*seq, *realm));
+'''
+new = '''
+                if *seq == u64::MAX {
+                    owed.push_back((*seq, *realm));
+                }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::behind_each_change_the_trail_refused_stands_that_it_was_not_made"
+expect = "a change the trail refused stands on it as made"
+
+[[canary]]
+name = "d3-a-change-recorded-too-late-stands-as-made"
+gate = "D3"
+what = "the trail forgets a change as its record is synced, though its caller has given up waiting"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+                // A failed sync made nothing durable and cost no fsync.
+'''
+new = '''
+                unmade = crate::unmade::Unmade::default();
+                // A failed sync made nothing durable and cost no fsync.
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_change_whose_record_came_too_late_is_called_unmade"
+expect = "a change whose caller gave up waiting stands on the trail as made"
+
+[[canary]]
+name = "d3-a-change-refused-for-its-beacon-stands-as-made"
+gate = "D3"
+what = "a change is taken for made where its record is on the disk, though it was refused for want of a beacon"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+            healthy = synced.is_ok();
+            if healthy {
+'''
+new = '''
+            healthy = synced.is_ok();
+            if log.durable_len() >= log.len() {
+                unmade = crate::unmade::Unmade::default();
+            }
+            if healthy {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_change_refused_for_its_beacon_is_called_unmade_and_a_hold_stays"
+expect = "a change refused for want of a beacon stands on the trail as made"
+
+[[canary]]
+name = "d3-what-was-done-is-called-unmade"
+gate = "D3"
+what = "the record of what was done already is corrected as a change that was not made"
+file = "crates/engram-server/src/unmade.rs"
+old = '''
+    HERE.with(|h| h.borrow_mut().take())
+}
+'''
+new = '''
+    HERE.with(|h| h.borrow_mut().take()).or_else(|| Some(Arc::new(Act(AtomicU8::new(GAVE_UP)))))
+}
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::behind_each_change_the_trail_refused_stands_that_it_was_not_made"
+expect = "is called unmade"
+
+[[canary]]
+name = "d3-a-realm-is-told-of-anothers-refused-change"
+gate = "D3"
+what = "a correction is filed under the server's realm and not under its record's"
+file = "crates/engram-server/src/unmade.rs"
+old = '''
+            if let Err(e) = log.append(now_ms, realm, None, None, correction(seq)) {
+'''
+new = '''
+            let _ = realm;
+            if let Err(e) = log.append(now_ms, engram_authz::SYSTEM_REALM, None, None, correction(seq)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::behind_each_change_the_trail_refused_stands_that_it_was_not_made"
+expect = "a realm is told of another realm's record"
+
+[[canary]]
+name = "d3-a-release-the-trail-refused-stands-as-one"
+gate = "D3"
+what = "a legal hold's release that was refused, the hold still kept to, stands on the trail as made"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+                    if !h.on && r.is_err() && log.len() > at {
+'''
+new = '''
+                    if !h.on && r.is_err() && log.len() < at {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_change_refused_for_its_beacon_is_called_unmade_and_a_hold_stays"
+expect = "a hold the trail still keeps to stands as lifted"
+
+[[canary]]
+name = "d3-a-hold-that-stands-is-told-as-doubtful"
+gate = "D3"
+what = "a legal hold's statement is not told that the hold stands where the trail did not confirm it"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        "the legal hold on realm {} STANDS: the security catalogue'''
+new = '''
+        "the legal hold on realm {} was not confirmed: the security catalogue'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "unmade::tests::a_hold_the_trail_did_not_confirm_is_told_to_stand"
+expect = "a hold that stands is not told so"
+
+[[canary]]
+name = "d3-refused-changes-are-kept-without-bound"
+gate = "D3"
+what = "the trail keeps the outcome of any number of changes"
+file = "crates/engram-server/src/unmade.rs"
+old = '''
+        self.waited.len() + self.owed.len() >= MOST
+'''
+new = '''
+        self.waited.len() + self.owed.len() >= usize::MAX - MOST
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "unmade::tests::the_outcomes_it_keeps_are_bounded"
+expect = "it keeps outcomes past its bound"
+
+[[canary]]
+name = "d3-a-commands-refused-record-stands-as-done"
+gate = "D3"
+what = "an operator's command whose record was refused leaves it on the trail as of something done"
+file = "crates/engram-server/src/audit.rs"
+old = '''
+        if self.log.len() == at {
+            return Err(why);
+'''
+new = '''
+        if self.log.len() >= at {
+            return Err(why);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "audit::tests::a_command_whose_record_is_refused_corrects_it"
+expect = "a command's refused record stands as done"

@@ -441,11 +441,11 @@ fn a_range_index_sidecar_of_the_format_before_its_graphs_set_was_recorded_is_ref
         };
         let image = match at_rest() {
             None => {
-                let rest = bytes.strip_prefix(b"ENGRIDWP").expect("a bound file in the clear");
+                let rest = bytes.strip_prefix(b"ENGRIDYP").expect("a bound file in the clear");
                 rest[head_of(rest) + 32..].to_vec()
             }
             Some(ar) => {
-                let rest = bytes.strip_prefix(b"ENGRIDWQ").expect("a sealed file");
+                let rest = bytes.strip_prefix(b"ENGRIDYQ").expect("a sealed file");
                 let (head, ct) = rest.split_at(head_of(rest));
                 let mut bound_to = name.as_bytes().to_vec();
                 bound_to.push(0);

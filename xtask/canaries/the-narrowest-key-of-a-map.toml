@@ -1,0 +1,148 @@
+# A start whose map has several keys is sought by the one that names the fewest
+# nodes, and builds no index its reads have not paid for (ledger L-2755).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2755-a-broad-key-is-never-held-against-another"
+gate = "D3"
+what = "a key with no index is never looked at while another names nodes, however many"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                || (named.is_none_or(|n| n > SEEK_FIRST_LOOK) && graph.map_seek_is_due(&map, reads as u64, build));
+'''
+new = '''
+                || (named.is_none() && graph.map_seek_is_due(&map, reads as u64, build));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_of_several_keys_is_sought_by_the_narrowest"
+fn = "a_declared_key_that_names_many_gives_way"
+expect = "records beside a declared key"
+
+[[canary]]
+name = "d3-l2755-a-declared-key-that-names-many-is-taken"
+gate = "D3"
+what = "a declared key is taken however many nodes it names, and every row reads them all"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                        if mixed && ids.len() > MAP_KEY_KEPT {
+'''
+new = '''
+                        if mixed && ids.len() > cap {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_of_several_keys_is_sought_by_the_narrowest"
+fn = "a_declared_key_that_names_many_gives_way"
+expect = "records beside a declared key"
+
+[[canary]]
+name = "d3-l2755-the-first-key-is-built-for-with-no-look"
+gate = "D3"
+what = "with no index held, the first key of a map is built for however broad it is"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                by_matches.sort_by_key(|(n, _)| *n);
+'''
+new = '''
+                by_matches.sort_by_key(|(_, i)| *i);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_of_several_keys_is_sought_by_the_narrowest"
+fn = "a_merge_reads_a_node_a_row_in_every_order_of_its_keys"
+expect = "only the narrow key's index is built"
+
+[[canary]]
+name = "d3-l2755-the-key-kept-is-never-asked-again"
+gate = "D3"
+what = "the key that won last is taken whatever it names now, and the others are not asked"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if keys[i].held && !kept(&won) {
+'''
+new = '''
+        if keys[i].held && won.is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_of_several_keys_is_sought_by_the_narrowest"
+fn = "the_key_that_won_is_asked_against_the_others_where_it_names_many"
+expect = "records read for 40 mixed rows"
+
+[[canary]]
+name = "d3-l2755-a-key-is-built-for-however-broad-it-looks"
+gate = "D3"
+what = "a key with no index is built for however broad the sample shows it, and a map of broad keys builds them all"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    .filter(|(at, (n, _))| (none_held && *at == 0) || narrow(*n))
+'''
+new = '''
+                    .filter(|(at, (n, _))| (none_held && *at == 0) || narrow(*n) || read > 0)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_of_several_keys_is_sought_by_the_narrowest"
+fn = "a_map_whose_keys_are_all_broad_pays_a_sample_and_no_more"
+expect = "an index was built that names no fewer"
+
+[[canary]]
+name = "d3-l2755-a-restricted-session-takes-a-sample"
+gate = "D3"
+what = "members are read to choose a key for a session that may not see every label"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let tries: Vec<usize> = if restricted || (none_held && keys.len() == 1) {
+'''
+new = '''
+        let tries: Vec<usize> = if none_held && keys.len() == 1 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_of_several_keys_is_sought_by_the_narrowest"
+fn = "a_restricted_session_takes_no_sample"
+expect = "members were read to choose a key"
+
+[[canary]]
+name = "d3-l2755-a-refused-build-ends-the-look"
+gate = "D3"
+what = "where the narrowest key has no room for its index, the next is not tried"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        for &i in &tries {
+'''
+new = '''
+        for &i in tries.iter().take(1) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_whose_index_finds_no_room_is_not_tried_at_every_row"
+fn = "the_next_narrow_key_is_tried_where_ones_index_finds_no_room"
+expect = "the next key's index was not tried"
+
+[[canary]]
+name = "d3-l2755-a-map-with-no-room-is-looked-at-at-every-row"
+gate = "D3"
+what = "a map no index finds room for is looked at again as soon as its reads have paid once"
+file = "crates/engram-graph/src/map_seek.rs"
+old = '''
+            let due = m.read >= build.saturating_mul(1 << m.refused.min(REFUSED_DOUBLINGS));
+'''
+new = '''
+            let due = m.read >= build.saturating_mul(1 << m.refused.min(REFUSED_DOUBLINGS).min(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_whose_index_finds_no_room_is_not_tried_at_every_row"
+fn = "a_map_no_index_finds_room_for_is_not_looked_at_at_every_row"
+expect = "the map was looked at"

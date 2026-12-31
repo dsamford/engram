@@ -1,0 +1,38 @@
+# What a statement's slow line names of the columns it copied and of conditions
+# asked one node at a time (spent.rs, lib.rs, batch.rs).
+
+[[canary]]
+name = "d3-a-column-lined-up-is-told-as-nothing"
+gate = "D3"
+what = "a whole column is copied to line it up with its label's members and the slow line names nothing"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            let _lined_up = spent::spending(SpentOn::ColumnCopy);
+'''
+new = '''
+            let _lined_up = SpentOn::ColumnCopy;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_copy_of_a_held_column_is_told"
+fn = "whole_copies_and_conditions_asked_one_node_at_a_time_are_told"
+expect = "the copies were told as nothing"
+
+[[canary]]
+name = "d3-conditions-asked-one-node-at-a-time-are-told-as-nothing"
+gate = "D3"
+what = "every condition is asked of every node of a label and the slow line names nothing"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                        let _singly = (!judged && plan.pred.is_some())
+'''
+new = '''
+                        let _singly = (!judged && plan.pred.is_none())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_copy_of_a_held_column_is_told"
+fn = "whole_copies_and_conditions_asked_one_node_at_a_time_are_told"
+expect = "conditions asked one node at a time were told as nothing"

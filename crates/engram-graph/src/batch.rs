@@ -172,7 +172,7 @@ struct DegreeProbe {
 }
 
 /// The local `type(r)` rewrites to.
-const LOCAL_TYPE: &str = "__type";
+const LOCAL_TYPE: &str = "\u{0}__type";
 
 /// What kind of thing the scanned variable is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,7 +237,7 @@ impl Reads {
         {
             return d.local.clone();
         }
-        let local = format!("__deg_{}{}", self.tag, self.degrees.len());
+        let local = format!("\u{0}__deg_{}{}", self.tag, self.degrees.len());
         self.degrees.push(DegreeProbe {
             local: local.clone(),
             dir,
@@ -279,7 +279,7 @@ impl Reads {
         }) {
             return p.local.clone();
         }
-        let local = format!("__ex_{}{}", self.tag, self.probes.len());
+        let local = format!("\u{0}__ex_{}{}", self.tag, self.probes.len());
         self.probes.push(Probe {
             local: local.clone(),
             dir,
@@ -418,8 +418,14 @@ fn aligned_columns(
             ));
             continue;
         }
-        let PropColumn::Presence(ids) = graph.prop_column(label, &p, true)? else {
-            return None;
+        let copies = std::cell::Cell::default();
+        let ids = match graph.prop_column_served_within(label, &p, true, crate::ColumnReader::Whole, &copies) {
+            Ok(PropColumn::Presence(ids)) => ids,
+            Ok(_) => return None,
+            Err(_) => {
+                copies.get().count_not_lined_up();
+                return None;
+            }
         };
         // What the walk binds for a presence-only local: `true` where the
         // property is present, Null where it is not.
@@ -438,6 +444,131 @@ fn aligned_columns(
         presence.push((local_for_prop(&reads.tag, &p), out));
     }
     Some(AlignedColumns { values, presence })
+}
+
+/// How often a label's members are read again beside commits that change them.
+const MEMBERS_READ: usize = 4;
+
+/// A label's members, and its cached columns lined up with them.
+type LabelOverColumns = (std::sync::Arc<Vec<u64>>, AlignedColumns);
+
+/// A label's members, and the positions among them of those found.
+type FoundInLabel = (std::sync::Arc<Vec<u64>>, Vec<usize>);
+
+/// `label`'s members and the columns `reads` names lined up with them, OF ONE
+/// MEMBERSHIP: the members are read, then the columns, and where a commit changed
+/// the label's membership meanwhile both are read again. A node it deleted has no
+/// value in the columns, and would pass a condition that asks for none.
+///
+/// Where a commit that publishes kept a column from being served, it is waited
+/// for once, at most as long as the walk these save would take
+/// ([`crate::commit_ends::waited_to_line_up`]), and both are read after it: nothing
+/// read before a wait is used after it. `None` is the walk's.
+fn label_over_cached_columns(graph: &Graph, label: &str, reads: &Reads) -> Result<Option<LabelOverColumns>, RunError> {
+    crate::commit_ends::asks_for_columns();
+    let mut waited = false;
+    for _ in 0..MEMBERS_READ {
+        let before = graph.membership_epoch(label);
+        let members = graph.members_all(std::slice::from_ref(&label.to_string())).map_err(RunError::Graph)?.to_arc_vec();
+        let Some(cols) = aligned_columns(graph, label, reads, &members) else {
+            let presence = reads.presence_only();
+            if waited || !crate::commit_ends::waited_to_line_up(graph, label, &reads.props, &presence, members.len()) {
+                return Ok(None);
+            }
+            waited = true;
+            counted!("interp.columns lined up once a commit had ended");
+            continue;
+        };
+        if graph.membership_epoch(label) == before {
+            return Ok(Some((members, cols)));
+        }
+        counted!("interp.a label's members were read again: a commit changed them as its columns were lined up");
+    }
+    Ok(None)
+}
+
+/// The columns `reads` names lined up with `walk`'s members, OF THE WALK'S OWN
+/// READING: `walk` read `walk_reads` of `label` whole. A row is made of the walk's
+/// values, so its predicate is judged by them and by no later ones: a commit that
+/// landed since would have a row pass by a value it doesn't hold. A cached copy
+/// serves only where the cache holds the very column the walk views; `None` else,
+/// and the walk judges by what it read. No commit is waited for: the walk has its
+/// columns.
+fn columns_of_the_walk(
+    graph: &Graph,
+    label: &str,
+    reads: &Reads,
+    walk_reads: &Reads,
+    walk: &Walk,
+) -> Option<AlignedColumns> {
+    let value = |p: &String| {
+        let at = walk_reads.props.iter().position(|read| read == p)?;
+        match &walk.columns[at] {
+            WalkColumn::Shared { col, .. } => graph.this_column_aligned(label, p, col, &walk.members),
+            // A property nothing ever wrote.
+            WalkColumn::Owned(none) if none.is_empty() && graph.prop_token_peek(p).is_none() => {
+                Some(std::sync::Arc::new(vec![Value::Null; walk.members.len()]))
+            }
+            WalkColumn::Owned(_) => None,
+        }
+    };
+    let mut cols = AlignedColumns { values: Vec::new(), presence: Vec::new() };
+    for p in &reads.props {
+        cols.values.push((local_for_prop(&reads.tag, p), value(p)?));
+    }
+    for p in reads.presence_only() {
+        let local = local_for_prop(&reads.tag, &p);
+        match walk.presence.iter().find(|(read, _, _)| *read == p) {
+            Some((_, ids, _)) => {
+                let has = |id: &u64| if ids.binary_search(id).is_ok() { Value::Bool(true) } else { Value::Null };
+                cols.presence.push((local, walk.members.iter().map(has).collect()));
+            }
+            // Read for its value by the walk.
+            None => cols.values.push((local, value(&p)?)),
+        }
+    }
+    Some(cols)
+}
+
+/// The positions among `walk`'s members of those that satisfy `pred`, judged a
+/// column at a time by the values the walk read ([`columns_of_the_walk`]); `None`
+/// where it is the walk's to judge.
+#[allow(clippy::too_many_arguments)]
+fn survivors_of_the_walk(
+    graph: &Graph,
+    label: &str,
+    pred: &Expr,
+    reads: &Reads,
+    walk_reads: &Reads,
+    walk: &Walk,
+    cap: Option<usize>,
+    scope: &Scope<'_>,
+) -> Option<Vec<usize>> {
+    if graph.staged_conjuncts_enabled() && crate::vectorized::raises_behind_a_false(pred, scope) {
+        return None;
+    }
+    let cols = columns_of_the_walk(graph, label, reads, walk_reads, walk)?;
+    judged_over_columns(graph, &cols, walk.members.len(), pred, cap, scope)
+}
+
+/// `label`'s members, and the positions among them of those that satisfy `pred`
+/// over its cached columns ([`label_over_cached_columns`]).
+fn survivors_of_the_label(
+    graph: &Graph,
+    label: &str,
+    pred: &Expr,
+    reads: &Reads,
+    cap: Option<usize>,
+    scope: &Scope<'_>,
+) -> Result<Option<FoundInLabel>, RunError> {
+    if graph.staged_conjuncts_enabled() && crate::vectorized::raises_behind_a_false(pred, scope) {
+        return Ok(None);
+    }
+    let Some((members, cols)) = label_over_cached_columns(graph, label, reads)? else {
+        return Ok(None);
+    };
+    let hits = judged_over_columns(graph, &cols, members.len(), pred, cap, scope);
+    Ok(hits.map(|hits| (members, hits)))
 }
 
 /// The members of the label's population satisfying `pred`, by POSITION in
@@ -526,8 +657,24 @@ fn survivors_over_cached_columns(
     cap: Option<usize>,
     scope: &Scope<'_>,
 ) -> Option<Vec<usize>> {
+    // Before a column is lined up: what no False hides is the walk's to raise.
+    if graph.staged_conjuncts_enabled() && crate::vectorized::raises_behind_a_false(pred, scope) {
+        return None;
+    }
     let cols = aligned_columns(graph, label, reads, members)?;
-    let n = members.len();
+    judged_over_columns(graph, &cols, members.len(), pred, cap, scope)
+}
+
+/// The positions of the `n` rows of `cols` that satisfy `pred`, ascending, `cap` of
+/// them at most; `None` where a member at a time is to answer.
+fn judged_over_columns(
+    graph: &Graph,
+    cols: &AlignedColumns,
+    n: usize,
+    pred: &Expr,
+    cap: Option<usize>,
+    scope: &Scope<'_>,
+) -> Option<Vec<usize>> {
     let from_both_ends = scan_from_both_ends(n, cap, true);
     // A predicate of several conjuncts is judged a conjunct at a time, a
     // later one only over the rows the earlier ones left (ledger L-2218,
@@ -880,11 +1027,7 @@ fn count_over_cached_columns(
     plan: &Plan,
     scope: &Scope<'_>,
 ) -> Result<Option<usize>, RunError> {
-    let members = graph
-        .members_all(std::slice::from_ref(&label.to_string()))
-        .map_err(RunError::Graph)?
-        .to_arc_vec();
-    let Some(cols) = aligned_columns(graph, label, &plan.reads, &members) else {
+    let Some((members, cols)) = label_over_cached_columns(graph, label, &plan.reads)? else {
         return Ok(None);
     };
     let n = members.len();
@@ -896,6 +1039,9 @@ fn count_over_cached_columns(
     // for. Nothing is held but one chunk's survivors.
     if graph.staged_conjuncts_enabled() {
         let stages = crate::vectorized::conjuncts_in_stages(pred);
+        if crate::vectorized::raises_behind_a_false(pred, scope) {
+            return Ok(None);
+        }
         if stages.len() > 1 {
             let mut count = 0usize;
             let mut lo = 0usize;
@@ -950,11 +1096,7 @@ fn fold_over_cached_columns<'p>(
     scope: &Scope<'_>,
     fold: &mut Fold<'p>,
 ) -> Result<bool, RunError> {
-    let members = graph
-        .members_all(std::slice::from_ref(&label.to_string()))
-        .map_err(RunError::Graph)?
-        .to_arc_vec();
-    let Some(cols) = aligned_columns(graph, label, &plan.reads, &members) else {
+    let Some((members, cols)) = label_over_cached_columns(graph, label, &plan.reads)? else {
         return Ok(false);
     };
     let n = members.len();
@@ -975,7 +1117,12 @@ fn fold_over_cached_columns<'p>(
     // The predicate's conjuncts in stages (ledger L-2218), or none with the
     // lever off: the predicate is then evaluated whole.
     let stages = match &plan.pred {
-        Some(pred) if graph.staged_conjuncts_enabled() => crate::vectorized::conjuncts_in_stages(pred),
+        Some(pred) if graph.staged_conjuncts_enabled() => {
+            if crate::vectorized::raises_behind_a_false(pred, scope) {
+                return Ok(false);
+            }
+            crate::vectorized::conjuncts_in_stages(pred)
+        }
         _ => Vec::new(),
     };
     // Folded into a fresh fold and handed over whole: a decline in a later
@@ -1090,7 +1237,7 @@ fn covered_count(
     // gathered the user's every node and every contact in the store to
     // answer 391 (0.6 ms in the engine against Neo4j's whole 0.7).
     if ranges.is_empty() && prefixes.is_empty() {
-        if let Some((covered, ids, _)) = composite_seek(graph, &labels, seeks, None, scope, false)? {
+        if let Some((covered, ids, _)) = composite_seek(graph, &labels, seeks, None, scope, false, true)? {
             if covered.len() == seeks.len() {
                 counted!("interp.columnar covered count sought a composite");
                 let members = graph.members_all(&labels).map_err(RunError::Graph)?;
@@ -1269,17 +1416,25 @@ fn sought_values(vs: Result<Option<Vec<Value>>, RunError>) -> Result<Option<Opti
     }
 }
 
+/// The one value `seeks` gives `key`, to choose an index by: `None` where it gives
+/// none or several, or computing it raises.
+fn single_value(seeks: &[(String, crate::interp::SeekValues)], key: &str, scope: &Scope) -> Option<Value> {
+    let one = seeks.iter().find_map(|(k, values)| values.single().filter(|_| k == key))?;
+    eval_with(one, scope, None).ok()
+}
+
 /// What a composite probe answered: the seek positions the composite's keys
 /// covered, the ids carrying that tuple, and which answered them (a
 /// constraint's markers or a declared composite).
 type CompositeHit = (Vec<usize>, Vec<u64>, crate::interp::SeedWon);
 
 /// Fix 115: the seeks' single-valued keys probed as ONE tuple against the
-/// declared composite index they cover — `(the seek positions the
-/// composite answered, ids)`, or `None` when no declared composite fits
-/// them, a value is not a string, or the match set is over `cap`. The ids
-/// are a candidate set: exact for the covered keys, a superset for the
-/// caller's whole predicate. `markers_only`: a uniqueness constraint's
+/// declared composite index they cover, or cover the first keys of — `(the seek
+/// positions the composite answered, ids)`, or `None` when no declared
+/// composite fits them, it is not sought by one of the values, or the match set
+/// is over `cap`. The ids are a candidate set: exact for the covered keys, but
+/// for those found by a digest, which `exact` leaves out, and a superset for
+/// the caller's whole predicate. `markers_only`: a uniqueness constraint's
 /// markers are asked and no declared composite is probed (ledger L-2248).
 fn composite_seek(
     graph: &Graph,
@@ -1288,6 +1443,7 @@ fn composite_seek(
     cap: Option<usize>,
     scope: &Scope,
     markers_only: bool,
+    exact: bool,
 ) -> Result<Option<CompositeHit>, RunError> {
     let single: Vec<&str> = seeks
         .iter()
@@ -1324,11 +1480,12 @@ fn composite_seek(
     }
     // The widest declared composite first, and a narrower one, on a prefix
     // of the keys, when it cannot be served (ledger L-2163).
-    let composites = graph.declared_composites_for(labels, &single).map_err(RunError::Graph)?;
-    'composites: for (n, (label, props)) in composites.into_iter().enumerate() {
-        let mut covered = Vec::with_capacity(props.len());
-        let mut values = Vec::with_capacity(props.len());
-        for p in &props {
+    let value = |key: &str| single_value(seeks, key, scope);
+    let composites = graph.composites_for_the_seek(labels, &single, &value)?;
+    'composites: for (n, crate::CompositeFit { label, props, sought }) in composites.into_iter().enumerate() {
+        let mut covered = Vec::with_capacity(sought);
+        let mut values = Vec::with_capacity(sought);
+        for p in &props[..sought] {
             let Some(i) = seeks
                 .iter()
                 .position(|(k, values)| k == p && values.single().is_some())
@@ -1339,7 +1496,8 @@ fn composite_seek(
             let Some(v) = sought_value(eval_with(single, scope, None))? else {
                 continue 'composites;
             };
-            if !matches!(v, Value::Str(_)) {
+            // Two values may share a digest: it finds candidates and counts none.
+            if exact && crate::unordered_key::has_no_order(&v) {
                 continue 'composites;
             }
             covered.push(i);
@@ -1537,7 +1695,7 @@ fn columnar_seek_ids(
         // $viewerOrgId`, the keys of `(r.orgId, r.repoId) IS UNIQUE`) walked
         // A loaded server's 189 repositories from their columns. No index is probed
         // here: the markers or nothing.
-        if let Some((_, ids, by)) = composite_seek(graph, labels, seeks, None, scope, true)? {
+        if let Some((_, ids, by)) = composite_seek(graph, labels, seeks, None, scope, true, false)? {
             counted!("interp.columnar seek took a constraint's markers under the seek's label floor");
             return Ok(Some((ids, by)));
         }
@@ -1698,7 +1856,7 @@ fn columnar_seek_ids(
     // Fix 115: the declared COMPOSITE the seeks cover, probed as one tuple —
     // the exact population of those keys, where a single key's index names
     // every node carrying that one value.
-    if let Some((_, ids, by)) = composite_seek(graph, labels, seeks, cap, scope, false)? {
+    if let Some((_, ids, by)) = composite_seek(graph, labels, seeks, cap, scope, false, false)? {
         counted!("interp.columnar seek probed a declared composite");
         // AT MOST ONE NODE, AND NO KEY'S OWN PROBE AFTER IT (ledger L-2167):
         // a uniqueness constraint's markers, or a composite, answered every
@@ -1854,7 +2012,7 @@ fn list_markers_seek(
         else {
             continue;
         };
-        if vs.iter().all(|v| matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_))) {
+        if vs.iter().all(crate::seek_kinds::may_be_sought) {
             lists.push((prop.clone(), vs));
         }
     }
@@ -2107,18 +2265,21 @@ pub(crate) fn column_filter_attempts(
     // A constraint's markers, then a declared composite, over the single
     // equalities (`composite_seek`).
     marker(out)?;
+    let empty_vars = VarMap::new();
+    let scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
     if seeks.len() >= 2 {
-        for (label, props) in graph.declared_composites_for(labels, &single).map_err(RunError::Graph)? {
+        let value = |key: &str| single_value(&seeks, key, &scope);
+        for crate::CompositeFit { label, props, sought } in
+            graph.composites_for_the_seek(labels, &single, &value)?
+        {
             out.push(Attempt::Declared(DeclaredSeek {
                 index: graph.declared_index_named(&label, &props).map_err(RunError::Graph)?.unwrap_or_default(),
-                key: props.join(", "),
+                key: props[..sought].join(", "),
                 built: graph.composite_index_held(&label, &props),
                 label,
             }));
         }
     }
-    let empty_vars = VarMap::new();
-    let scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
     // As `columnar_seek_ids`: a declared candidate outranks an undeclared
     // one (ledger L-2206).
     let mut declared_offered = !singles.is_empty() || !others.is_empty() || out.len() > at_start;
@@ -2156,16 +2317,16 @@ pub(crate) fn column_filter_attempts(
 }
 
 fn local_for_prop(tag: &str, p: &str) -> String {
-    format!("__col_{tag}{p}")
+    format!("\u{0}__col_{tag}{p}")
 }
 /// The local `id(var)` rewrites to — under the `__col_` prefix so the
 /// vectoriser looks it up as a column and declines when a path has not
 /// bound it.
 fn local_for_id(tag: &str) -> String {
-    format!("__col_{tag}__id")
+    format!("\u{0}__col_{tag}__id")
 }
 fn local_for_label(tag: &str, l: &str) -> String {
-    format!("__lbl_{tag}{l}")
+    format!("\u{0}__lbl_{tag}{l}")
 }
 
 /// The single-hop existence shape the rewrite can lift: `(var)-[:T…]->(:L…)`
@@ -2241,7 +2402,19 @@ type ProbeShape = (Dir, Vec<String>, Vec<String>, Option<Expr>);
 /// it reads. `None` if it reads `var` any other way — those shapes keep the
 /// general path.
 fn rewrite(e: &Expr, var: &str, kind: Kind, reads: &mut Reads) -> Option<Expr> {
-    let rw = |x: &Expr, reads: &mut Reads| rewrite(x, var, kind, reads).map(Box::new);
+    // Never one that calls `rand()` or `randomUUID()` (ledger L-2760): a filter
+    // that drew for a member would have the WHERE draw for it again.
+    if e.draws() {
+        return None;
+    }
+    rewrite_drawn(e, var, kind, reads)
+}
+
+/// [`rewrite`] for an expression evaluated once for each row given out, which
+/// may draw: an item of a last RETURN or of a sorted WITH, without DISTINCT or
+/// an aggregate, and a sort key.
+fn rewrite_drawn(e: &Expr, var: &str, kind: Kind, reads: &mut Reads) -> Option<Expr> {
+    let rw = |x: &Expr, reads: &mut Reads| rewrite_drawn(x, var, kind, reads).map(Box::new);
     Some(match e {
         Expr::Prop(base, key) => match base.as_ref() {
             Expr::Var(v) if v == var => {
@@ -2381,14 +2554,14 @@ fn rewrite(e: &Expr, var: &str, kind: Kind, reads: &mut Reads) -> Option<Expr> {
         Expr::List(items) => {
             let mut out = Vec::with_capacity(items.len());
             for it in items {
-                out.push(rewrite(it, var, kind, reads)?);
+                out.push(rewrite_drawn(it, var, kind, reads)?);
             }
             Expr::List(out)
         }
         Expr::Map(pairs) => {
             let mut out = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
-                out.push((k.clone(), rewrite(v, var, kind, reads)?));
+                out.push((k.clone(), rewrite_drawn(v, var, kind, reads)?));
             }
             Expr::Map(out)
         }
@@ -2404,7 +2577,7 @@ fn rewrite(e: &Expr, var: &str, kind: Kind, reads: &mut Reads) -> Option<Expr> {
             arms: {
                 let mut out = Vec::with_capacity(arms.len());
                 for (w, t) in arms {
-                    out.push((rewrite(w, var, kind, reads)?, rewrite(t, var, kind, reads)?));
+                    out.push((rewrite_drawn(w, var, kind, reads)?, rewrite_drawn(t, var, kind, reads)?));
                 }
                 out
             },
@@ -2424,7 +2597,7 @@ fn rewrite(e: &Expr, var: &str, kind: Kind, reads: &mut Reads) -> Option<Expr> {
             }
             let mut out = Vec::with_capacity(args.len());
             for a in args {
-                out.push(rewrite(a, var, kind, reads)?);
+                out.push(rewrite_drawn(a, var, kind, reads)?);
             }
             Expr::Call {
                 name: name.clone(),
@@ -3176,7 +3349,7 @@ type ColumnsMeasured = Vec<Option<u64>>;
 /// The variable a probe's far-end map is filtered under (`(:Country {iso3:
 /// $a})` becomes `__probe_end.iso3 = $a` over `:Country`). Internal: no
 /// statement can name it.
-const PROBE_END_VAR: &str = "__probe_end";
+const PROBE_END_VAR: &str = "\u{0}__probe_end";
 
 /// One of a walk's value columns, its entries ascending by id (ledger
 /// L-2407).
@@ -3578,7 +3751,7 @@ fn load_walk_budgeted(
                         declined = true;
                         true
                     }
-                    Err(crate::NotServed::Walk) => true,
+                    Err(crate::NotServed::Walk | crate::NotServed::Publishing) => true,
                 }
             };
             let uncached = reads.props.iter().any(|p| uncached_one(p, false))
@@ -3667,6 +3840,13 @@ fn walk_reader(over: &Option<std::sync::Arc<Vec<u64>>>) -> crate::ColumnReader {
 /// in its turn (ledger L-2708, `gather_gate`): one gather a column, and what
 /// the gathers in flight hold together bounded. It asks before its first read, so
 /// one that waited for another's gather reads the column that one kept.
+///
+/// A COLUMN HELD IS NOT ALWAYS SERVED: a commit publishes as it is asked for, or
+/// has retired it. Where the cache holds every column, the walk reads from the
+/// cache or not at all ([`HeldOnly`]); one not served is asked for in a turn as a
+/// cold one is, and looked for in the cache once more in that turn. So a moment in
+/// which nobody is served sends one walk to the label, and any after it are held
+/// to the room the gathers in flight share.
 fn load_walk_exact(
     graph: &Graph,
     source: &Source,
@@ -3687,54 +3867,185 @@ fn load_walk_exact(
         {
             labels[0].as_str()
         }
-        _ => return load_walk_read(graph, source, reads, over, budget_rows, probe_ends),
+        _ => return load_walk_of_a_part(graph, source, reads, over, budget_rows, probe_ends),
     };
     let presence = reads.presence_only();
+    // What it waits, for columns it holds, for commits that publish: known once one of
+    // them is not served, by the columns, and no label is counted for it.
+    let mut given: Option<crate::commit_ends::Patience> = None;
+    let said = crate::commit_ends::Said::default();
     // Not in a transaction, whose snapshot would age as it waits: it gathers for
     // itself, within the bound.
     let mut wait = !graph.in_txn();
     let mut warm = crate::gather_gate::WarmWait::default();
-    let turn = loop {
-        let cold = graph.cold_columns(label, &reads.props, &presence);
-        if cold.is_empty() {
-            break None;
+    // How often more the walk leaves its wait to look at columns it holds.
+    let mut looks = LOOKS_AT_COLUMNS_HELD;
+    let (turn, gathered, peak) = loop {
+        let (asked, mut keys) = graph.asked_and_cold_columns(label, &reads.props, &presence);
+        let all_held = keys.is_empty();
+        if all_held {
+            let only = HeldOnly { columns: &asked, refused: std::cell::Cell::new(false), for_a_commit: None };
+            let asks = Asks { said: &said, only: Some(&only) };
+            let walked = load_walk_read(graph, source, reads, over.clone(), budget_rows, probe_ends.clone(), asks)?;
+            if !only.refused.get() {
+                return Ok(walked);
+            }
+            // For the commit first: a turn is had at once where nobody gathers, and
+            // reads every record of the label for columns the cache holds.
+            // Only where it was a commit's: another reason stands after a wait.
+            let patience = given
+                .get_or_insert_with(|| crate::commit_ends::Patience::of(graph, graph.nodes_of_columns_held(&asked)));
+            if wait && patience.wait(graph, &said) {
+                continue;
+            }
+            crate::cancel::check()?;
+            counted!("interp.columnar walk asks for a turn: a column the cache holds was not served");
+            keys = asked;
         }
         let peak = gather_peak(graph, source, reads, label);
+        #[cfg(test)]
+        crate::gather_gate::looked_for_test();
         // On a clock of its own: a statement waited half a minute for its turn, and
         // its slow line named nothing (ledger L-2710).
         let waited = crate::spent::spending(crate::SpentOn::GatherTurn);
-        let asked = graph.ask_to_gather(&cold, peak, wait, &mut warm);
+        // One that waits for columns the cache holds waits no longer than until
+        // they can be served.
+        let served_now = || all_held && looks > 0 && keys.iter().all(|k| graph.holds_column_current(*k));
+        let stops = || crate::cancel::cancel_requested() || served_now();
+        let asked = graph.ask_to_gather(&keys, peak, wait, &mut warm, &stops);
         if matches!(asked, crate::gather_gate::Asked::Stopped) {
             waited.was(crate::SpentOn::GatherTurnNotHad);
         } else {
             drop(waited);
         }
         match asked {
-            crate::gather_gate::Asked::Turn(turn) => {
-                // Looked at again in its turn: another's gather may have ended
-                // and kept them since the look above.
-                let cold = graph.cold_columns(label, &reads.props, &presence);
-                break (!cold.is_empty()).then_some((turn, cold, peak));
+            // The walk looks at the cache again in its turn, before it reads:
+            // another's gather may have kept them since the look above, or the
+            // commit that kept them from being served have ended.
+            crate::gather_gate::Asked::Turn(turn) => break (turn, keys, peak),
+            crate::gather_gate::Asked::Look { its } => {
+                wait = !its;
             }
-            crate::gather_gate::Asked::Look { its } => wait = !its,
-            crate::gather_gate::Asked::Stopped => return Err(RunError::Cancelled),
+            crate::gather_gate::Asked::Stopped if crate::cancel::cancel_requested() => {
+                return Err(RunError::Cancelled);
+            }
+            crate::gather_gate::Asked::Stopped => {
+                looks = looks.saturating_sub(1);
+            }
         }
     };
-    let walked = load_walk_read(graph, source, reads, over, budget_rows, probe_ends);
-    if let Some((turn, gathered, peak)) = &turn {
-        let mut held = turn.gathered();
-        if let Ok(Some(walk)) = &walked {
-            let cold = graph.cold_columns(label, &reads.props, &presence);
-            let unkept: Vec<crate::gather_gate::ColumnKey> =
-                gathered.iter().filter(|k| cold.contains(k)).copied().collect();
-            turn.ended_without(&unkept);
-            // Kept, or the walk's own still: a column a scan read is in no run.
-            let own = walk.columns.iter().fold(0u64, |a, c| a.saturating_add(c.held_bytes()));
-            held = held.max(graph.cached_columns_bytes(gathered).saturating_add(own));
-        }
-        crate::gather_gate::note_held(label, held.saturating_add(gather_joined(graph, reads, label)), *peak, graph.wall_ms());
+    let asks = Asks { said: &said, only: None };
+    let walked = load_walk_read(graph, source, reads, over, budget_rows, probe_ends, asks);
+    let mut held = turn.gathered();
+    if let Ok(Some(walk)) = &walked {
+        let (_, cold) = graph.asked_and_cold_columns(label, &reads.props, &presence);
+        let unkept: Vec<crate::gather_gate::ColumnKey> =
+            gathered.iter().filter(|k| cold.contains(k)).copied().collect();
+        turn.ended_without(&unkept);
+        // Kept, or the walk's own still: a column a scan read is in no run.
+        let own = walk.columns.iter().fold(0u64, |a, c| a.saturating_add(c.held_bytes()));
+        held = held.max(graph.cached_columns_bytes(&gathered).saturating_add(own));
     }
+    let held = held.saturating_add(gather_joined(graph, reads, label));
+    crate::gather_gate::note_held(label, held, peak, graph.wall_ms());
     walked
+}
+
+/// [`load_walk_exact`] of a walk that takes no turn: of a seek's nodes or another
+/// part of a label, of several labels, or where gathers take none. Where the cache
+/// holds every column it reads and serves one not, as a commit publishes, it waits
+/// for the commit and asks again ([`crate::commit_ends`]) before it reads the
+/// nodes' records. Not served for any other reason, it reads them at once, as one
+/// that never waits does.
+fn load_walk_of_a_part(
+    graph: &Graph,
+    source: &Source,
+    reads: &Reads,
+    over: Option<std::sync::Arc<Vec<u64>>>,
+    budget_rows: Option<usize>,
+    probe_ends: ProbeEnds,
+) -> Result<Option<Walk>, RunError> {
+    // NO LABEL IS COUNTED FOR IT. On a store just opened the first count reads every
+    // membership and relationship of it, before a read that may need neither: one
+    // label is itself, and how many nodes a whole one has its columns say, once they
+    // are found held.
+    let label = match source {
+        Source::Nodes { labels, any_of } if any_of.is_empty() => match labels.as_slice() {
+            [one] => Some(one),
+            _ => cache_label_of(graph, labels),
+        },
+        _ => None,
+    };
+    let said = crate::commit_ends::Said::default();
+    if let Some(label) = label {
+        let mut given = over.as_ref().map(|o| crate::commit_ends::Patience::of(graph, o.len()));
+        while given.as_ref().is_none_or(crate::commit_ends::Patience::is_left) {
+            let (asked, cold) = graph.asked_and_cold_columns(label, &reads.props, &reads.presence_only());
+            if asked.is_empty() || !cold.is_empty() {
+                break;
+            }
+            let patience = given
+                .get_or_insert_with(|| crate::commit_ends::Patience::of(graph, graph.nodes_of_columns_held(&asked)));
+            if !patience.is_left() {
+                break;
+            }
+            let only =
+                HeldOnly { columns: &asked, refused: std::cell::Cell::new(false), for_a_commit: Some(&said) };
+            let asks = Asks { said: &said, only: Some(&only) };
+            let walked = load_walk_read(graph, source, reads, over.clone(), budget_rows, probe_ends.clone(), asks)?;
+            if !only.refused.get() {
+                return Ok(walked);
+            }
+            if !patience.wait(graph, &said) {
+                crate::cancel::check()?;
+                // The records for that column now: it isn't asked for once more.
+                said.ask_no_more();
+                break;
+            }
+        }
+    }
+    load_walk_read(graph, source, reads, over, budget_rows, probe_ends, Asks { said: &said, only: None })
+}
+
+/// How a walk asks the cache for its columns.
+#[derive(Clone, Copy)]
+struct Asks<'a> {
+    /// What its serves said, and the copies they made.
+    said: &'a crate::commit_ends::Said,
+    /// The columns it may read from the cache alone.
+    only: Option<&'a HeldOnly<'a>>,
+}
+
+/// How often a walk that waits for columns the cache holds leaves its wait as they
+/// can be served: past that it waits as one whose columns are cold, so that writes
+/// that never pause do not have it look for ever.
+const LOOKS_AT_COLUMNS_HELD: u32 = 2;
+
+/// A walk that reads these columns of its label from the cache or not at all: one
+/// not served ends it with nothing read of the label for that column.
+struct HeldOnly<'a> {
+    columns: &'a [crate::gather_gate::ColumnKey],
+    /// Whether one was not served.
+    refused: std::cell::Cell<bool>,
+    /// Ended only where a commit was the reason, by what the serve said: not
+    /// served for another, the walk goes on and reads the records for it.
+    for_a_commit: Option<&'a crate::commit_ends::Said>,
+}
+
+impl HeldOnly<'_> {
+    /// Whether the walk ends here, the cache not having served `prop`.
+    fn ends_at(&self, graph: &Graph, prop: &str, presence: bool) -> bool {
+        if self.for_a_commit.is_some_and(|said| !said.a_commit_publishes()) {
+            return false;
+        }
+        let named = graph
+            .prop_token_peek(prop)
+            .is_some_and(|pt| self.columns.iter().any(|(_, p, only_presence)| *p == pt && *only_presence == presence));
+        if named {
+            self.refused.set(true);
+        }
+        named
+    }
 }
 
 /// The members from which a label's cold columns are gathered in turn: those a
@@ -3761,7 +4072,7 @@ fn gather_joined(graph: &Graph, reads: &Reads, label: &str) -> u64 {
     graph.count_label_nodes(label).saturating_mul(columns).saturating_mul(entry)
 }
 
-/// [`load_walk_exact`] once it may read.
+/// [`load_walk_exact`] once it may read; `asks`: how it asks for its columns.
 fn load_walk_read(
     graph: &Graph,
     source: &Source,
@@ -3769,7 +4080,9 @@ fn load_walk_read(
     over: Option<std::sync::Arc<Vec<u64>>>,
     budget_rows: Option<usize>,
     probe_ends: ProbeEnds,
+    asks: Asks<'_>,
 ) -> Result<Option<Walk>, RunError> {
+    let only = asks.only;
     // Every column read is bounded to the label's id span and budgeted at
     // `factor × |members|` entries: a property the whole graph carries is
     // a 1.79M-entry column however small the label, and nine production
@@ -3924,6 +4237,12 @@ fn load_walk_read(
     // labelled spelling's 139). A whole-label walk keeps the eight-budget
     // rule: served, it is KEPT as the label's column for every later read.
     let sparse_label = span > budget.saturating_mul(if whole_label { 8 } else { 1 });
+    // NOR IS A WALK BEGUN THAT WOULD READ MORE THAN IT MAY HOLD: it read that
+    // much on one thread, for each property over again, was given up, and the
+    // records were then read all the same. The files say how much lies in the
+    // span; asked once, and only for a column the cache does not serve.
+    let in_files = std::cell::OnceCell::new();
+    let given_up = || *in_files.get_or_init(|| graph.a_walk_is_given_up(family, lo, hi));
     let mut columns: Vec<WalkColumn> = Vec::with_capacity(reads.props.len());
     let mut declined: Vec<usize> = Vec::new();
     let mut from_cache: Vec<bool> = vec![false; reads.props.len()];
@@ -3951,7 +4270,7 @@ fn load_walk_read(
         };
     for (j, p) in reads.props.iter().enumerate() {
         if let Some(label) = cache_label {
-            if let Some(PropColumn::Values(col)) = graph.prop_column_for(label, p, false, walk_reader(&over)) {
+            if let Ok(PropColumn::Values(col)) = graph.prop_column_asked(label, p, false, walk_reader(&over), asks.said) {
                 counted!("interp.columnar column read served from the property-column cache");
                 // A supplied population (a seek's ids, a batch) takes ONLY
                 // its members' entries; the whole label takes a view of the
@@ -3971,9 +4290,14 @@ fn load_walk_read(
                 from_cache[j] = true;
                 continue;
             }
+            if only.is_some_and(|only| only.ends_at(graph, p, false)) {
+                return Ok(None);
+            }
         }
-        if sparse_label {
-            if whole_label {
+        if sparse_label || given_up() {
+            if !sparse_label {
+                counted!("interp.columnar column read skipped a span walk past the bytes it may hold");
+            } else if whole_label {
                 counted!("interp.columnar column read skipped the span walk for a sparse label");
             } else {
                 counted!(
@@ -4013,11 +4337,17 @@ fn load_walk_read(
         }
         charge_columns(&mut held, &mut col_bytes, columns.last())?;
     }
+    // The gather's own charge of its columns, until they are the walk's to
+    // charge or the cache's.
+    let mut gathering = None;
     if !declined.is_empty() {
         let names: Vec<String> = declined.iter().map(|&j| reads.props[j].clone()).collect();
-        let gathered = graph
-            .column_entries_gather_many(family, &names, members.as_slice())
+        let (gathered, of_it) = graph
+            .column_entries_gather_held(family, &names, members.as_slice())
             .map_err(RunError::from)?;
+        gathering = Some(of_it);
+        // One missing would stand here as a property nothing carries.
+        let gathered = crate::one_column_each(gathered, names.len()).map_err(RunError::from)?;
         for (j, col) in declined.into_iter().zip(gathered) {
             columns[j] = WalkColumn::Owned(col);
             if counting {
@@ -4086,10 +4416,18 @@ fn load_walk_read(
             }
         }
     }
+    // Handed over: the columns kept are the cache's, the rest the walk's.
+    if let Some(of_it) = gathering {
+        drop(of_it);
+        if counting {
+            held.set(col_bytes.iter().fold(0u64, |a, b| a.saturating_add(*b)))
+                .inspect_err(crate::stmt_memory::note_gather_refused)?;
+        }
+    }
     let mut presence: Vec<(String, Vec<u64>, usize)> = Vec::new();
     for p in reads.presence_only() {
         if let Some(label) = cache_label {
-            if let Some(PropColumn::Presence(ids)) = graph.prop_column_for(label, &p, true, walk_reader(&over)) {
+            if let Ok(PropColumn::Presence(ids)) = graph.prop_column_asked(label, &p, true, walk_reader(&over), asks.said) {
                 counted!("interp.columnar column read served from the property-column cache");
                 let kept = match &over {
                     Some(o) => {
@@ -4102,6 +4440,9 @@ fn load_walk_read(
                 presence.push((p, kept, 0));
                 continue;
             }
+            if only.is_some_and(|only| only.ends_at(graph, &p, true)) {
+                return Ok(None);
+            }
         }
         // A presence read (`IS [NOT] NULL`) reads only the column KEYS and
         // never decodes a value. Its gather is `column_presence_gather` — a
@@ -4112,8 +4453,10 @@ fn load_walk_read(
         // stage to the general path, which materialised every member in
         // full: the production Basin enrichment count grew the
         // resident set by 6.75 GB per execution for a `count(a)`.
-        let ids: Vec<u64> = if sparse_label {
-            if whole_label {
+        let ids: Vec<u64> = if sparse_label || given_up() {
+            if !sparse_label {
+                counted!("interp.columnar column read skipped a span walk past the bytes it may hold");
+            } else if whole_label {
                 counted!("interp.columnar column read skipped the span walk for a sparse label");
             } else {
                 counted!(
@@ -4342,6 +4685,54 @@ impl Walk {
         }
     }
 
+    /// The values the local `name` has at the members of `batch`, or at those of
+    /// them at `rows` (ascending, from the batch's first), as
+    /// [`Walk::bind_named`] binds them: copied, no cursor moved and nothing taken
+    /// out of a column. `None` for a name that is no column's, and past
+    /// [`BATCH_COPIES_AT_MOST`].
+    fn lined_up(
+        &self,
+        names: &WalkLocals,
+        name: &str,
+        batch: std::ops::Range<usize>,
+        rows: Option<&[usize]>,
+    ) -> Option<Vec<Value>> {
+        let of_batch = &self.members[batch];
+        let some: Vec<u64>;
+        let ids: &[u64] = match rows {
+            None => of_batch,
+            Some(rows) => {
+                some = rows.iter().map(|&at| of_batch[at]).collect();
+                &some
+            }
+        };
+        let first = *ids.first()?;
+        if let Some(ci) = names.props.iter().position(|n| n == name) {
+            let entries = self.columns[ci].entries();
+            let lo = entries.partition_point(|e| e.0 < first);
+            let places = match rows {
+                None => places_by_merge(entries, &|e: &(u64, Value)| e.0, ids, lo),
+                Some(_) => places_by_search(entries, &|e: &(u64, Value)| e.0, ids, lo),
+            };
+            let mut copied = 0u64;
+            let mut out = Vec::with_capacity(ids.len());
+            for place in places {
+                let value = place.map_or(&Value::Null, |at| &entries[at].1);
+                copied = copied.saturating_add(crate::stmt_memory::owned_heap_bytes(value));
+                if copied > BATCH_COPIES_AT_MOST {
+                    return None;
+                }
+                out.push(value.clone());
+            }
+            return Some(out);
+        }
+        let pi = names.presence.iter().position(|n| n == name)?;
+        let present = &self.presence[pi].1;
+        let lo = present.partition_point(|id| *id < first);
+        let places = places_by_search(present, &|id: &u64| *id, ids, lo);
+        Some(places.into_iter().map(|at| at.map_or(Value::Null, |_| Value::Bool(true))).collect())
+    }
+
     /// Bind an arbitrary `id` into `scope` by binary search — for the ends
     /// of a hop, whose ids arrive in relationship order, not id order.
     fn bind_random(
@@ -4404,6 +4795,16 @@ impl Walk {
             scope.bind(local, Value::Int(n as i64));
         }
         Ok(())
+    }
+
+    /// Every degree the walk reads is about to be asked of `nodes` of its
+    /// members, whatever they turn out to be ([`Graph::degrees_asked_of`]).
+    fn asks_the_degrees_of(&self, graph: &Graph, nodes: usize) {
+        for (_, dir, tokens, dead) in &self.degrees {
+            if !*dead {
+                graph.degrees_asked_of(nodes, *dir, tokens);
+            }
+        }
     }
 
     /// Fix 109: place every sequential cursor at the first entry of id `id`
@@ -4524,6 +4925,10 @@ impl Walk {
                 graph.count_adjacent_memo(id, *dir, tokens)
             };
             scope.bind(local, Value::Int(n as i64));
+        }
+        // A degree may be read from the node's own rows, member after member.
+        if !self.degrees.is_empty() {
+            crate::cancel::check()?;
         }
         if giving {
             self.give_back_taken(took);
@@ -4694,10 +5099,11 @@ pub(crate) fn try_columnar_aggregate(
                     // The rows from the label's cached columns where they are
                     // current (ledger L-2502), else a record read for each.
                     let from_columns = sought_rows_from_columns(graph, &plan.source, &[&plan.reads], &ids, false)?;
-                    for (i, &id) in ids.iter().enumerate() {
+                    let mut records = SoughtRecords::new(graph, &ids, &want);
+                    for i in 0..ids.len() {
                         let node = match &from_columns {
                             Some(columns) => columns.node(graph, i),
-                            None => graph.node_projected(id, &want).map_err(RunError::Graph)?,
+                            None => records.node(i)?,
                         };
                         let Some(Value::Node { labels: nl, .. }) = &node else {
                             continue;
@@ -4824,6 +5230,7 @@ pub(crate) fn try_columnar_aggregate(
                 // each bind rebinds every one. The first row drops what the
                 // walk before left.
                 let names = walk.locals_for(&plan.reads);
+                walk.asks_the_degrees_of(graph, walk.members.len());
                 let mut walk_slots = 0;
                 for mi in 0..walk.members.len() {
                     let id = walk.members[mi];
@@ -5007,7 +5414,7 @@ pub(crate) fn try_columnar_aggregate(
                     && labels.len() == 1
                     && any_of.is_empty()
                     && !crate::build_budget::reclaim_active()
-                    && m.len().saturating_mul(64) <= graph.prop_column_budget()
+                    && m.len().saturating_mul(crate::COLUMN_MEMBER_BYTES) <= graph.prop_column_budget()
                     && !graph.prop_columns_current(
                         &labels[0],
                         &plan.reads.props,
@@ -5607,7 +6014,11 @@ fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
             // no late path yet — declined.
             Expr::Var(v) if *v == var && kind == Kind::Node => ProjItemPlan::Bare,
             e => {
-                let re = rewrite(e, &var, kind, &mut reads)?;
+                let re = if proj.distinct {
+                    rewrite(e, &var, kind, &mut reads)?
+                } else {
+                    rewrite_drawn(e, &var, kind, &mut reads)?
+                };
                 // A surviving graph-dependent subquery has no hooks here.
                 if contains_opaque(&re) {
                     return None;
@@ -5634,7 +6045,7 @@ fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
                 }
                 Expr::Var(v.clone())
             }
-            e => rewrite(e, &var, kind, &mut reads)?,
+            e => rewrite_drawn(e, &var, kind, &mut reads)?,
         };
         // A surviving graph-dependent subquery in an ORDER BY key has no
         // hooks here either (`ORDER BY COUNT { MATCH (parent:K)-[:HAS]->(w) }`
@@ -5648,7 +6059,7 @@ fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
         if free
             .iter()
             .any(|f| !columns.contains(f) || bare.contains(&f))
-            && free.iter().any(|f| !f.starts_with("__"))
+            && free.iter().any(|f| !f.starts_with("\u{0}__"))
         {
             return None;
         }
@@ -5702,7 +6113,7 @@ fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
                 Expr::Prop(on, p) if matches!(on.as_ref(), Expr::Var(v) if *v == var) => candidates.push((i, p.clone())),
                 Expr::Var(v) if *v == var => {}
                 e => {
-                    rewrite(e, &var, kind, &mut elsewhere)?;
+                    rewrite_drawn(e, &var, kind, &mut elsewhere)?;
                 }
             }
         }
@@ -5712,7 +6123,7 @@ fn recognise_projection(q: &SingleQuery) -> Option<ProjPlan> {
             free_vars_of(&o.expr, &mut free);
             ordered_aliases.extend(free.into_iter().filter(|f| columns.contains(f)));
             if !matches!(&o.expr, Expr::Var(v) if columns.contains(v)) {
-                rewrite(&o.expr, &var, kind, &mut elsewhere)?;
+                rewrite_drawn(&o.expr, &var, kind, &mut elsewhere)?;
             }
         }
         candidates.retain(|(i, p)| {
@@ -5808,6 +6219,105 @@ impl ReadPerId {
         }
         crate::counters::SOUGHT_ROWS_READ_PER_ID[self as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         None
+    }
+}
+
+/// The sought rows read at once, the first batch and the most (ledger L-2779).
+/// The first is small: a LIMIT may be filled by it, and what the records hold
+/// is known only then.
+const SOUGHT_FIRST: usize = 16;
+const SOUGHT_MOST: usize = 256;
+
+/// The bytes a batch of sought rows may hold before the next is halved.
+const SOUGHT_BATCH_BYTES: u64 = 8 << 20;
+
+/// A seek's rows read from their records a batch at a time (ledger L-2779).
+///
+/// Each was a get of its own on the statement's thread, one waiting for the
+/// one before: a short list of runs by their status, each with long texts among
+/// its properties, read cold took seconds for the few that passed its WHERE. A
+/// batch is read in the order of its ids and over the executor
+/// ([`Graph::nodes_projected`]), and handed on in the seek's order.
+///
+/// One row at a time still where the seek found no more than two first batches,
+/// in a transaction that has written, whose own writes a batch does not see, and in
+/// one that validates what it reads, whose every read is noted as it is made. Such a
+/// transaction's rows are read here for a count alone, with every member of the
+/// label noted before it (`constant_count_stage`): the lanes that hand on a seek's
+/// rows stand aside for it (`run_single`'s `recording`). So either of the two holds
+/// its read set without the other, and `d3-l2779-neither-net-notes-a-counted-row`
+/// takes both.
+///
+/// AN AUDITED COLUMN'S READS ARE COUNTED AS THE RECORDS ARE READ, the whole
+/// batch's, before a row of it is judged or handed on. A statement that stops
+/// inside a batch, at its LIMIT or at an error, has up to 255 values more on the
+/// trail than it was handed: too many, never too few. A row the WHERE drops
+/// counted before as well, as its value was opened to judge it.
+struct SoughtRecords<'a> {
+    graph: &'a Graph,
+    ids: &'a [u64],
+    want: &'a std::collections::BTreeSet<String>,
+    /// The rows of the batch in hand, from `ids[from]` on, each taken once.
+    rows: Vec<Result<Option<Value>, crate::GraphError>>,
+    from: usize,
+    /// How many the next batch takes; 0: one row at a time.
+    next: usize,
+    held: crate::stmt_memory::Charge,
+}
+
+impl<'a> SoughtRecords<'a> {
+    fn new(graph: &'a Graph, ids: &'a [u64], want: &'a std::collections::BTreeSet<String>) -> SoughtRecords<'a> {
+        let singly = ids.len() <= 2 * SOUGHT_FIRST || graph.in_txn_with_writes() || graph.validates_reads();
+        SoughtRecords {
+            graph,
+            ids,
+            want,
+            rows: Vec::new(),
+            from: 0,
+            next: if singly { 0 } else { SOUGHT_FIRST },
+            held: crate::stmt_memory::Charge::new(),
+        }
+    }
+
+    /// The node `ids[i]`, asked for `i` by `i` in order.
+    fn node(&mut self, i: usize) -> Result<Option<Value>, RunError> {
+        if i >= self.from + self.rows.len() && self.next > 0 {
+            self.batch(i)?;
+        }
+        match self.rows.get_mut(i.wrapping_sub(self.from)) {
+            Some(row) => std::mem::replace(row, Ok(None)).map_err(RunError::Graph),
+            None => self.graph.node_projected(self.ids[i], self.want).map_err(RunError::Graph),
+        }
+    }
+
+    /// Read the batch from `ids[i]` on. One its statement has no room for is let
+    /// go of, and the rows are read one at a time from there: held together
+    /// they would refuse a statement that held them one by one.
+    fn batch(&mut self, i: usize) -> Result<(), RunError> {
+        self.rows = Vec::new();
+        self.from = i;
+        self.held = crate::stmt_memory::Charge::new();
+        let ids = &self.ids[i..self.ids.len().min(i + self.next)];
+        let rows = self.graph.nodes_projected(ids, self.want);
+        let bytes: u64 = rows.iter().flatten().flatten().map(crate::stmt_memory::value_bytes).sum();
+        match self.held.set(bytes) {
+            Ok(()) => {}
+            Err(RunError::Cancelled) => return Err(RunError::Cancelled),
+            Err(_) => {
+                counted!("interp.columnar sought rows read one at a time: a batch passed its statement's room");
+                self.held = crate::stmt_memory::Charge::new();
+                self.next = 0;
+                return Ok(());
+            }
+        }
+        counted!("interp.columnar sought rows read a batch at a time");
+        self.rows = rows;
+        self.next = if bytes > SOUGHT_BATCH_BYTES {
+            (self.next / 2).max(1)
+        } else {
+            (self.next * 2).min(SOUGHT_MOST)
+        };
+        Ok(())
     }
 }
 
@@ -6225,9 +6735,15 @@ fn project_row(
     keys: &mut Vec<Vec<Value>>,
 ) -> Result<(), RunError> {
     let mut out = Vec::with_capacity(plan.items.len() + 1);
+    // What the items of one row make is held together until the row is whole
+    // and charged as one (`hold_projected`): forty lists of a row, each far
+    // under the share, stood past it ten times over first. A property or a
+    // name makes nothing, and is most of what is read here.
+    let mut made = crate::stmt_memory::Made::default();
     for it in &plan.items {
         out.push(match it {
-            ProjItemPlan::Expr(e) => eval_with(e, scope, None).map_err(RunError::Eval)?,
+            ProjItemPlan::Expr(e @ (Expr::Prop(..) | Expr::Var(_))) => eval_with(e, scope, None).map_err(RunError::Eval)?,
+            ProjItemPlan::Expr(e) => made.keep(|| eval_with(e, scope, None).map_err(RunError::Eval))?,
             ProjItemPlan::Bare | ProjItemPlan::Late(_) => Value::Null,
         });
     }
@@ -6405,7 +6921,10 @@ fn stream_capped_filter(
         let len = first.members.len().max(1) as u64;
         first.columns.iter().map(|col| col.held_bytes() / len).collect()
     };
-    let mut offered = narrow_conjuncts(graph, held, pred, reads, &widths, n);
+    // None where the predicate raises behind a False: a member they drop is asked
+    // nothing else, and what the statement is refused for would not be met.
+    let mut offered = narrow_conjuncts(graph, held, pred, reads, &widths, n)
+        .filter(|_| !crate::vectorized::raises_behind_a_false(pred, scope));
     // WHEN THEY ARE JUDGED FIRST. Columns the property-column cache holds
     // current cost this statement nothing, and the narrow conjuncts are
     // judged from them from the first chunk: the projector's poll, once one
@@ -6602,6 +7121,90 @@ fn reads_its_value(e: &Expr, local: &str) -> bool {
     }
 }
 
+/// The most the values of one column copied for one batch may hold on the heap,
+/// 16 MiB: four thousand texts of four kilobytes. Past it the batch is judged a
+/// member at a time, which copies one value of each column.
+const BATCH_COPIES_AT_MOST: u64 = 16 << 20;
+
+/// A predicate a walk's members are judged by a batch at a time, over the walk's
+/// own columns: the first condition of every member, each later one of those the
+/// ones before it left, with only the columns it reads lined up for them.
+///
+/// WHERE. A walk whose members no cached column was lined up with: a column read
+/// for the statement, or one the cache holds and could not serve a moment
+/// before. Judged one at a time each member has every column's value copied and
+/// EVERY condition asked, since an AND asks both its sides (it is to see whether
+/// the other raises).
+///
+/// THE ANSWER IS THE ONE-AT-A-TIME ROAD'S. The conditions are asked by
+/// `vectorized::judged_in_stages`, as over cached columns: a batch in which one
+/// raises, or gives no boolean, for a member no condition answered False for is
+/// not judged here, and its members are asked one at a time, which raises or
+/// doesn't. An error of a value behind a False is hidden there as well. What no
+/// False hides (a parameter that was not given, a literal that is no boolean, a
+/// function there is none of) is of the statement and not of a member: each
+/// condition is asked once of a member that holds nothing, and where one can't be
+/// answered no batch is judged ([`Batched::of`]).
+///
+/// Switched by `Graph::set_judged_by_batches`, and by that of the conditions'
+/// stages (`Graph::set_staged_conjuncts`), which judging over cached columns has.
+struct Batched<'p> {
+    stages: Vec<&'p Expr>,
+}
+
+impl<'p> Batched<'p> {
+    /// `pred`'s, over a walk that binds `reads` under `names`; `None` where the
+    /// walk binds what is no column, or a condition is one no column evaluates.
+    fn of(graph: &Graph, pred: &'p Expr, reads: &Reads, names: &WalkLocals, scope: &Scope<'_>) -> Option<Batched<'p>> {
+        let columns_alone = reads.labels.is_empty()
+            && reads.probes.is_empty()
+            && reads.degrees.is_empty()
+            && !reads.type_read
+            && !reads.id_read;
+        if !graph.judged_by_batches_enabled() {
+            return None;
+        }
+        let given = crate::vectorized::parameters_given(pred, scope.params);
+        if !graph.staged_conjuncts_enabled() || !columns_alone || !given {
+            return None;
+        }
+        let stages = crate::vectorized::conjuncts_in_stages(pred);
+        let nothing = [Value::Null];
+        let view: crate::vectorized::ColView<'_> =
+            names.props.iter().chain(&names.presence).map(|name| (name.clone(), &nothing[..])).collect();
+        let answered = |condition: &&Expr| {
+            crate::vectorized::eval_column(condition, "", 1, &view, scope).is_some_and(|v| v.iter().all(|v| v.truth().is_some()))
+        };
+        stages.iter().all(answered).then_some(Batched { stages })
+    }
+
+    /// The members at `lo..hi` of `walk` the predicate holds for, by position,
+    /// ascending; `None` where they are to be asked one at a time.
+    fn hits(&self, walk: &Walk, names: &WalkLocals, lo: usize, hi: usize, scope: &Scope<'_>) -> Option<Vec<usize>> {
+        let hits = crate::vectorized::judged_in_stages(&self.stages, hi - lo, &mut |condition, alive| {
+            let mut reads = Vec::new();
+            free_vars_of(condition, &mut reads);
+            // Charged to the statement; past its room its members are asked one
+            // at a time, which copies one value of each column.
+            let mut held = crate::stmt_memory::Charge::new();
+            let mut columns: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            for name in reads {
+                let column = walk.lined_up(names, &name, lo..hi, alive)?;
+                if held.counting() && !held.hold_for_a_memo(crate::stmt_memory::values_bytes(&column)) {
+                    return None;
+                }
+                columns.insert(name, column);
+            }
+            let view = crate::vectorized::view(&columns);
+            let n = alive.map_or(hi - lo, <[usize]>::len);
+            let answers = crate::vectorized::eval_column(condition, "", n, &view, scope)?;
+            Some(crate::vectorized::truths(&answers))
+        })?;
+        counted!("interp.columnar walk judged a batch of its members");
+        Some(hits.into_iter().map(|at| lo + at).collect())
+    }
+}
+
 /// The conjuncts of `pred` that read no wide column by value, and the reads
 /// that bind them; `None` where there is none.
 ///
@@ -6706,6 +7309,32 @@ fn narrow_first<'p>(
         columns,
         walk,
     }))
+}
+
+/// The conditions of a two-phase plan's predicate that its items' own reads can
+/// answer: each reads the value of a property the items read, or tests the
+/// presence of one, and nothing else. `None` where there is none.
+fn judged_by_its_items(plan: &ProjPlan) -> Option<Expr> {
+    let tested = plan.reads.presence.iter().filter(|p| !plan.pred_reads.props.contains(p));
+    let bound: std::collections::BTreeSet<String> =
+        plan.reads.props.iter().chain(tested).map(|p| local_for_prop(&plan.reads.tag, p)).collect();
+    let answered = |condition: &&Expr| {
+        let mut reads = Vec::new();
+        free_vars_of(condition, &mut reads);
+        !reads.is_empty() && reads.iter().all(|name| bound.contains(name))
+    };
+    let conditions = plan.pred.as_ref()?.conjuncts();
+    Expr::join(conditions.into_iter().filter(answered).cloned(), Expr::And)
+}
+
+/// Whether the row bound in `scope` does not pass `again` by its own values.
+fn passes_no_more(again: Option<&Expr>, scope: &Scope<'_>) -> bool {
+    let passes = |e: &Expr| matches!(eval_with(e, scope, None).map(|v| v.truth()), Ok(Some(Truth::True)));
+    if again.is_none_or(passes) {
+        return false;
+    }
+    counted!("interp.columnar projection left out a row that a commit had changed since it was found");
+    true
 }
 
 /// The columnar PROJECTION scan with late materialisation: the filter, the
@@ -6934,10 +7563,11 @@ pub(crate) fn try_columnar_projection(
                         &order,
                         early_cap.is_some(),
                     )?;
+                    let mut records = SoughtRecords::new(graph, &order, &want);
                     for (i, &id) in order.iter().enumerate() {
                         let node = match &from_columns {
                             Some(columns) => columns.node(graph, i),
-                            None => graph.node_projected(id, &want).map_err(RunError::Graph)?,
+                            None => records.node(i)?,
                         };
                         let Some(Value::Node { labels: nl, .. }) = &node else {
                             continue;
@@ -6981,6 +7611,7 @@ pub(crate) fn try_columnar_projection(
         // items and binds the survivors alone. A column not yet cached, or
         // a predicate the vectoriser declines, keeps the per-member walk
         // (which assembles and keeps the columns for the next statement).
+        let began = graph.column_stamp();
         let phase1_reads = if two_phase {
             &plan.pred_reads
         } else {
@@ -7005,19 +7636,9 @@ pub(crate) fn try_columnar_projection(
         let mut vector_phase1: Option<(Vec<u64>, usize)> = None; // (survivors, population)
         if two_phase {
             if let (Some(label), Some(pred)) = (vector_label, &plan.pred) {
-                let members = graph
-                    .members_all(std::slice::from_ref(&label.to_string()))
-                    .map_err(RunError::Graph)?
-                    .to_arc_vec();
-                if let Some(hits) = survivors_over_cached_columns(
-                    graph,
-                    label,
-                    pred,
-                    &plan.pred_reads,
-                    &members,
-                    early_cap,
-                    &scope,
-                ) {
+                if let Some((members, hits)) =
+                    survivors_of_the_label(graph, label, pred, &plan.pred_reads, early_cap, &scope)?
+                {
                     counted!("interp.columnar projection predicate evaluated column-at-a-time");
                     if early_cap.is_some_and(|c| hits.len() >= c) {
                         counted!("interp.columnar projection stopped at the limit");
@@ -7091,7 +7712,7 @@ pub(crate) fn try_columnar_projection(
                             && cap >= WIDEN_MIN_LIMIT
                             && members.len() > cap
                             && members.len() <= WIDEN_MAX_LABEL
-                            && members.len().saturating_mul(64) <= graph.prop_column_budget()
+                            && members.len().saturating_mul(crate::COLUMN_MEMBER_BYTES) <= graph.prop_column_budget()
                             && !graph.prop_columns_current(
                                 &labels[0],
                                 &plan.reads.props,
@@ -7195,12 +7816,13 @@ pub(crate) fn try_columnar_projection(
                 // over the walk's own members, the items bound from the walk
                 // for the survivors alone.
                 let vector_hits: Option<Vec<usize>> = match (two_phase, vector_label, &plan.pred) {
-                    (false, Some(label), Some(pred)) => survivors_over_cached_columns(
+                    (false, Some(label), Some(pred)) => survivors_of_the_walk(
                         graph,
                         label,
                         pred,
                         &plan.reads,
-                        &pwalk.members,
+                        &plan.reads,
+                        &pwalk,
                         early_cap,
                         &scope,
                     ),
@@ -7224,6 +7846,9 @@ pub(crate) fn try_columnar_projection(
                         // Named once (ledger L-2673); cleared for each row, as
                         // `project_row` binds the row's columns.
                         let names = pwalk.locals_for(&plan.reads);
+                        if early_cap.is_none() {
+                            pwalk.asks_the_degrees_of(graph, hits.len());
+                        }
                         for mi in hits {
                             let id = pwalk.members[mi];
                             scope.locals.clear();
@@ -7291,6 +7916,16 @@ pub(crate) fn try_columnar_projection(
                     // each row, as a single phase's `project_row` binds the
                     // row's columns.
                     let names = pwalk.locals_for(phase1_reads);
+                    if early_cap.is_none() && !done {
+                        pwalk.asks_the_degrees_of(graph, n);
+                    }
+                    let mut one_at_a_time = 0u64;
+                    scope.locals.clear();
+                    let batched =
+                        plan.pred.as_ref().and_then(|pred| Batched::of(graph, pred, phase1_reads, &names, &scope));
+                    // What a node takes so, for a statement to know what a
+                    // walk is worth waiting for (`commit_ends`).
+                    let from = batched.as_ref().and_then(|_| crate::spent::now_micros());
                     for c in order {
                         if done {
                             break;
@@ -7300,11 +7935,22 @@ pub(crate) fn try_columnar_projection(
                         if both_ends {
                             pwalk.seek_cursors(pwalk.members[c * PRED_CHUNK]);
                         }
-                        for mi in c * PRED_CHUNK..n.min((c + 1) * PRED_CHUNK) {
+                        let batch = c * PRED_CHUNK..n.min((c + 1) * PRED_CHUNK);
+                        crate::cancel::check()?;
+                        scope.locals.clear();
+                        let hits = batched.as_ref().and_then(|b| b.hits(&pwalk, &names, batch.start, batch.end, &scope));
+                        let judged = hits.is_some();
+                        // What this batch takes is told by name on a slow line.
+                        let _singly = (!judged && plan.pred.is_some())
+                            .then(|| crate::spent::spending(crate::SpentOn::OneAtATime));
+                        for mi in hits.unwrap_or_else(|| batch.collect()) {
                             let id = pwalk.members[mi];
                             scope.locals.clear();
-                            pwalk.bind_named(graph, phase1_reads, &names, &mut scope, mi, id)?;
-                            if let Some(pred) = &plan.pred {
+                            if !judged || !two_phase {
+                                pwalk.bind_named(graph, phase1_reads, &names, &mut scope, mi, id)?;
+                            }
+                            if let (false, Some(pred)) = (judged, &plan.pred) {
+                                one_at_a_time += 1;
                                 let v = eval_with(pred, &scope, None).map_err(RunError::Eval)?;
                                 if !truth_of(v)? {
                                     continue;
@@ -7331,6 +7977,10 @@ pub(crate) fn try_columnar_projection(
                         if done {
                             break;
                         }
+                    }
+                    crate::counters::JUDGED_ONE_AT_A_TIME.fetch_add(one_at_a_time, std::sync::atomic::Ordering::Relaxed);
+                    if let (Some(from), Some(now), false, 0) = (from, crate::spent::now_micros(), done, one_at_a_time) {
+                        crate::commit_ends::note_a_walk_in_batches(n, now.saturating_sub(from));
                     }
                     if both_ends {
                         survivors.sort_unstable();
@@ -7363,6 +8013,14 @@ pub(crate) fn try_columnar_projection(
                 Some(survivors.len().saturating_mul(PER_SURVIVOR_GET_ENTRIES)),
                 params,
             )?;
+            // THE ITEMS ARE READ AFTER THE PREDICATE WAS JUDGED. Where a commit
+            // landed since, a row is judged once more by the values it is made
+            // of, and left out where they no longer pass.
+            let again = if began.is_some() && graph.column_stamp() == began { None } else { judged_by_its_items(&plan) };
+            // A page the first phase stopped at has no other row to put in the
+            // place of one left out, and one short is taken for the last page: the
+            // general plan answers, which judges a row and reads it in one go.
+            let a_full_page = early_cap.is_some_and(|cap| survivors.len() >= cap);
             match over_walk {
                 Some(mut walk) => {
                     if survivors.len() < population {
@@ -7375,7 +8033,7 @@ pub(crate) fn try_columnar_projection(
                     counted!("interp.columnar projection scans");
                     sometimes!("interp.columnar projection scan ran", true);
                     note_walk_events(&plan.source, &plan.reads, &walk);
-                    if let Some(ci) = distinct_column_item(&plan, &walk) {
+                    if let Some(ci) = distinct_column_item(&plan, &walk).filter(|_| again.is_none()) {
                         // Fix 94: `RETURN DISTINCT n.p` dedups the column.
                         dedup_one_column(
                             &walk,
@@ -7386,7 +8044,7 @@ pub(crate) fn try_columnar_projection(
                         );
                         counted!("interp.columnar projection deduplicated its one column");
                         hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
-                    } else if let Some(cis) = all_column_items(&plan, &walk) {
+                    } else if let Some(cis) = all_column_items(&plan, &walk).filter(|_| again.is_none()) {
                         // Fix 126: the rows ARE the columns, transposed.
                         let members = std::sync::Arc::clone(&walk.members);
                         emit_column_rows(
@@ -7402,10 +8060,18 @@ pub(crate) fn try_columnar_projection(
                         // Named once (ledger L-2673); cleared for each row, as
                         // `project_row` binds the row's columns.
                         let names = walk.locals_for(&plan.reads);
+                        walk.asks_the_degrees_of(graph, walk.members.len());
                         for mi in 0..walk.members.len() {
                             let id = walk.members[mi];
                             scope.locals.clear();
                             walk.bind_named(graph, &plan.reads, &names, &mut scope, mi, id)?;
+                            if passes_no_more(again.as_ref(), &scope) {
+                                if a_full_page {
+                                    counted!("interp.columnar projection declined a page a commit had taken a row from");
+                                    return Ok(None);
+                                }
+                                continue;
+                            }
                             project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
                             hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                         }
@@ -7447,6 +8113,13 @@ pub(crate) fn try_columnar_projection(
                         }
                         scope.locals.clear();
                         bind_from_projected(&plan.reads, &mut scope, node.as_ref());
+                        if passes_no_more(again.as_ref(), &scope) {
+                            if a_full_page {
+                                counted!("interp.columnar projection declined a page a commit had taken a row from");
+                                return Ok(None);
+                            }
+                            continue;
+                        }
                         project_row(&plan, &mut scope, id, &mut rows, &mut keys)?;
                         hold_projected(graph, &mut held, &plan, top_rows, &mut rows, &mut keys)?;
                     }
@@ -8084,13 +8757,7 @@ fn filter_ids_open(
         && reads.degrees.is_empty()
         && !reads.type_read
     {
-        let members = graph
-            .members_all(labels)
-            .map_err(RunError::Graph)?
-            .to_arc_vec();
-        if let Some(hits) =
-            survivors_over_cached_columns(graph, &labels[0], &rw, &reads, &members, None, &scope)
-        {
+        if let Some((members, hits)) = survivors_of_the_label(graph, &labels[0], &rw, &reads, None, &scope)? {
             counted!("interp.seed column filter evaluated column-at-a-time");
             // Every value column came from the cache (the aligned read
             // declines otherwise): the same reads the walk would have
@@ -8207,8 +8874,33 @@ fn filter_ids_open(
     // and each bind rebinds every one, a missing value as null. Naming them a
     // member was a formatted name a column a member, over a whole label.
     let names = walk.locals_for(&reads);
+    walk.asks_the_degrees_of(graph, walk.members.len());
     let mut walk_slots = 0;
+    // A batch at a time where every condition is of columns: `judged` members
+    // on, the batch that couldn't be is asked a member at a time.
+    let batched = Batched::of(graph, &rw, &reads, &names, &scope);
+    let from = batched.as_ref().and_then(|_| crate::spent::now_micros());
+    let (mut judged, mut one_at_a_time) = (0usize, 0u64);
+    // Told by name on a slow line: from the first member asked by itself.
+    let mut singly: Option<crate::spent::Spending> = None;
     for mi in 0..walk.members.len() {
+        if mi < judged {
+            continue;
+        }
+        if let Some(batched) = batched.as_ref().filter(|_| mi.is_multiple_of(PRED_CHUNK)) {
+            crate::cancel::check()?;
+            let end = walk.members.len().min(mi + PRED_CHUNK);
+            if let Some(hits) = batched.hits(&walk, &names, mi, end, &scope) {
+                keep.extend(hits.into_iter().map(|at| walk.members[at]));
+                singly = None;
+                judged = end;
+                continue;
+            }
+        }
+        one_at_a_time += 1;
+        if singly.is_none() {
+            singly = Some(crate::spent::spending(crate::SpentOn::OneAtATime));
+        }
         // A label is judged whole in this loop: the statement's stop is read
         // in it, not after it.
         if crate::cancel::every(mi as u32) {
@@ -8242,6 +8934,11 @@ fn filter_ids_open(
     // Every member the walk tested, the ones the predicate dropped too
     // (ledger L-2334).
     note_tested(graph, &walk.members, note);
+    drop(singly);
+    if let (Some(from), Some(now), 0) = (from, crate::spent::now_micros(), one_at_a_time) {
+        crate::commit_ends::note_a_walk_in_batches(walk.members.len(), now.saturating_sub(from));
+    }
+    crate::counters::JUDGED_ONE_AT_A_TIME.fetch_add(one_at_a_time, std::sync::atomic::Ordering::Relaxed);
     counted!("interp.seeds filtered by columns");
     sometimes!("interp.seed filtered by columns", true);
     Ok(Some(std::sync::Arc::new(keep)))
@@ -8961,6 +9658,11 @@ fn recognise_stage(
             );
             items.push(if bare.contains(&i) {
                 Expr::Null // the placeholder the survivors' hydration fills
+            } else if matches!(breaker, Clause::Return { .. }) || !proj.order.is_empty() {
+                // `WITH c, rand() AS r ORDER BY r LIMIT n` too: the item is
+                // evaluated once a row, and its column is what is sorted by
+                // and what is handed on.
+                rewrite_drawn(&it.expr, &var, kind, &mut reads)?
             } else {
                 rewrite(&it.expr, &var, kind, &mut reads)?
             });
@@ -8976,7 +9678,7 @@ fn recognise_stage(
                 return None;
             }
             order.push(OrderItem {
-                expr: rewrite(&o.expr, &var, kind, &mut reads)?,
+                expr: rewrite_drawn(&o.expr, &var, kind, &mut reads)?,
                 desc: o.desc,
             });
         }
@@ -9431,6 +10133,7 @@ pub(crate) fn try_columnar_stage(
     let Some(mut plan) = recognise_stage(&prefix[lead..], breaker, rest_after, &carried_names) else {
         return Ok(None);
     };
+
     // What the continuation reads of the survivors, read by the walk too,
     // so that they are bound from the label's columns (ledger L-2318).
     //
@@ -9515,6 +10218,12 @@ pub(crate) fn try_columnar_stage(
     // WITHs starts at a MATCH that `recognise_stage` walks, so a name it did
     // not carry is not there to read — `reads_only` refused it.
     let prefix = &prefix[lead..];
+    // Relationships a declared index names are the matcher's to read; this walk
+    // reads every one of the type.
+    if matches!(plan.source, Source::Rels { .. }) && crate::interp::is_sought_for(graph, &prefix[0], &carried, params)? {
+        counted!("interp.a columnar stage left its relationships to a declared index");
+        return Ok(None);
+    }
     // Fix 57's graph-dependent half: a bare carry rides the stage only
     // where its start is NOT selectively seekable. The general path's seed
     // — the same candidates, the same probe — reads a sought minority alone
@@ -9913,12 +10622,13 @@ fn serial_stage_rows(
                 && plan.pred_reads.degrees.is_empty()
                 && !plan.pred_reads.type_read =>
         {
-            survivors_over_cached_columns(
+            survivors_of_the_walk(
                 graph,
                 &labels[0],
                 pred,
                 &plan.pred_reads,
-                &walk.members,
+                &plan.reads,
+                &walk,
                 None,
                 &scope,
             )
@@ -9937,6 +10647,7 @@ fn serial_stage_rows(
     } else {
         plan.pred.as_ref()
     };
+    walk.asks_the_degrees_of(graph, positions.len());
     // The breaker's rows, before the post-WHERE.
     let rows: Vec<Vec<Value>> = match &plan.breaker {
         Breaker::Project {
@@ -10295,6 +11006,8 @@ struct HopPlan {
     /// WHERE's `a.k = <const|param>` / `IN [...]` conjuncts, before the
     /// rewrite) — the seek candidates a sought start drives the walk from.
     a_seeks: Vec<(String, crate::interp::SeekValues)>,
+    /// The far end's, by which it may be the end of a few ([`from_a_few`]).
+    b_seeks: Vec<(String, crate::interp::SeekValues)>,
     r_reads: Reads,
     /// Fix 81: the WHERE's conjuncts that read the START alone (its inline
     /// map's equalities, `a.k IS NULL OR a.k IN […]`) — the seeded walk
@@ -10548,10 +11261,8 @@ fn recognise_hop(q: &SingleQuery) -> Option<HopPlan> {
     if r_var.as_deref().is_some_and(names_an_id) {
         return None;
     }
-    let a_seeks = a_var
-        .as_deref()
-        .map(|v| prop_eq_candidates(full_where.as_ref(), v))
-        .unwrap_or_default();
+    let seeks_of = |var: &Option<String>| var.as_deref().map(|v| prop_eq_candidates(full_where.as_ref(), v)).unwrap_or_default();
+    let (a_seeks, b_seeks) = (seeks_of(&a_var), seeks_of(&b_var));
     if agg_proj
         .items
         .iter()
@@ -10657,6 +11368,7 @@ fn recognise_hop(q: &SingleQuery) -> Option<HopPlan> {
         a,
         b,
         a_seeks,
+        b_seeks,
         r_reads,
         a_pred,
         pred,
@@ -10870,6 +11582,70 @@ fn hop_seeded_seeds(
     }))
 }
 
+/// Whether an end of the hop is a few nodes, by a declared key or a small label, whose own relationships
+/// are few beside all of its types ([`crate::few_starts`]).
+fn from_a_few(graph: &Graph, plan: &HopPlan, params: &BTreeMap<String, Value>) -> Result<bool, RunError> {
+    let tokens = graph.type_tokens_peek(&plan.types);
+    let all = graph.type_edge_estimate(&tokens);
+    if all < crate::few_starts::ALL_AT_LEAST || graph.in_txn_with_writes() {
+        return Ok(false);
+    }
+    let side = |out: bool| if out { Dir::Out } else { Dir::In };
+    for (end, seeks, dir) in [(&plan.a, &plan.a_seeks, side(plan.out)), (&plan.b, &plan.b_seeks, side(!plan.out))] {
+        let nodes = match hop_end_seek(graph, &end.labels, seeks, params)? {
+            Some(ids) => std::sync::Arc::new(ids),
+            None if end.labels.iter().any(|l| graph.count_label_nodes(l) <= crate::few_starts::A_SMALL_LABEL) => {
+                graph.members_all(&end.labels)?.to_arc_vec()
+            }
+            None => continue,
+        };
+        if graph.are_few_beside(&nodes, dir, &tokens, all) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `q` answered from the few nodes its hop starts or ends at ([`from_a_few`]).
+fn matched_from_a_few(graph: &Graph, q: &SingleQuery, params: &BTreeMap<String, Value>) -> Result<QueryResult, RunError> {
+    counted!("interp.a hop's aggregate was matched from a few nodes and not scanned");
+    let matched = || crate::interp::run_single(graph, q, params, vec![crate::interp::Row::new()]);
+    crate::few_starts::reading_theirs_alone(matched)
+}
+
+/// `q`, a node its MATCH names apart from its one hop written into the hop: `(n:L {k: 1}), (n)-[r]->(m)`
+/// is `(n:L {k: 1})-[r]->(m)`. `None` for another shape, one where the hop asks something of that node too
+/// among them.
+fn its_node_in_the_hop(q: &SingleQuery) -> Option<SingleQuery> {
+    let Some(Clause::Match { optional: false, pattern, .. }) = q.clauses.first() else {
+        return None;
+    };
+    let [one, other] = pattern.paths.as_slice() else {
+        return None;
+    };
+    let (alone, hop) = if one.hops.is_empty() { (one, other) } else { (other, one) };
+    let [(_, end)] = hop.hops.as_slice() else {
+        return None;
+    };
+    if !alone.hops.is_empty() || alone.var.is_some() || alone.shortest.is_some() || alone.start.var.is_none() {
+        return None;
+    }
+    let is_it = |n: &NodePattern| n.var == alone.start.var && n.labels.is_empty() && n.props.is_none();
+    let mut whole = hop.clone();
+    if is_it(&hop.start) {
+        whole.start = alone.start.clone();
+    } else if is_it(end) {
+        whole.hops[0].1 = alone.start.clone();
+    } else {
+        return None;
+    }
+    let mut out = q.clone();
+    if let Some(Clause::Match { pattern, .. }) = out.clauses.first_mut() {
+        pattern.paths = vec![whole];
+    }
+    Some(out)
+}
+
 /// A sought start's seeds (sorted, distinct, members of its label) and
 /// the hop's type tokens.
 struct HopSeeds {
@@ -10987,6 +11763,9 @@ fn run_seeded_hop_aggregate(
     let has_keys = !fold.key_exprs.is_empty();
     if all_star && plan.pred.is_none() && plan.b.reads.reads_nothing() {
         // Every row of a seed is alike: its degree is its count.
+        if b_members.is_none() {
+            graph.degrees_asked_of(survivors.len(), dir, &tokens);
+        }
         for &id in &survivors {
             let n = match &b_members {
                 None => graph.count_adjacent_memo(id, dir, &tokens),
@@ -11147,19 +11926,20 @@ fn hop_end_seek(
     }
     let empty_vars = VarMap::new();
     let scope = Scope::over(params, &empty_vars, graph.statement_ms(), graph.zone_provider());
-    let mut cands: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut always: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut besides: Vec<(String, Vec<Value>)> = Vec::new();
     for (k, exprs) in seeks {
-        let mut vs = match exprs.evaluated(|e| eval_with(e, &scope, None)) {
-            Ok(Some(vs)) => vs,
-            _ => Vec::new(),
+        let vs = match exprs.evaluated(|e| eval_with(e, &scope, None)) {
+            Ok(Some(vs)) if !vs.is_empty() => vs,
+            _ => continue,
         };
-        if !vs.iter().all(|v| matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_))) {
-            vs.clear();
-        }
-        if !vs.is_empty() {
-            cands.push((k.clone(), vs));
+        if vs.iter().all(crate::seek_kinds::is_always_sought) {
+            always.push((k.clone(), vs));
+        } else if vs.iter().all(crate::seek_kinds::may_be_sought) {
+            besides.push((k.clone(), vs));
         }
     }
+    let cands = crate::seek_kinds::offered(graph, labels, always, besides)?;
     if cands.is_empty() {
         return Ok(None);
     }
@@ -11206,7 +11986,17 @@ pub(crate) fn try_columnar_hop_aggregate(
         sometimes!("interp.columnar paths switched off", true);
         return Ok(None);
     }
+    // The statement of a few, matched from them below.
+    if crate::few_starts::theirs_alone() {
+        return Ok(None);
+    }
     let Some(plan) = recognise_hop(q) else {
+        // A few nodes a MATCH before the hop's names are a few as well. Where
+        // they are not, the statement keeps the road it has.
+        if let Some(plan) = its_node_in_the_hop(q).as_ref().and_then(recognise_hop) {
+            let are_few = from_a_few(graph, &plan, params)?;
+            return if are_few { matched_from_a_few(graph, q, params).map(Some) } else { Ok(None) };
+        }
         return Ok(None);
     };
     // Fix 58: a SOUGHT end drives the population. The whole-type walk
@@ -11223,6 +12013,11 @@ pub(crate) fn try_columnar_hop_aggregate(
     if let Some(seeds) = hop_seeded_seeds(graph, &plan, params)? {
         return run_seeded_hop_aggregate(graph, &plan, params, seeds);
     }
+    // What the seeded walk does not take, a relationship that is read or a hop
+    // of no type, is matched from the nodes in hand where they are few.
+    if from_a_few(graph, &plan, params)? {
+        return matched_from_a_few(graph, q, params).map(Some);
+    }
     let Some((rel_ids, rel_toks, ends)) =
         graph.rel_members(&plan.types).map_err(RunError::Graph)?
     else {
@@ -11232,7 +12027,7 @@ pub(crate) fn try_columnar_hop_aggregate(
         );
         return Ok(None);
     };
-    let _ = (&rel_ids, &rel_toks);
+    let _ = &rel_toks;
     // End memberships (label filters) and columns.
     let a_ids = distinct_ends(&ends, plan.out);
     let b_ids = distinct_ends(&ends, !plan.out);
@@ -11310,6 +12105,10 @@ pub(crate) fn try_columnar_hop_aggregate(
     let rel_source = Source::Rels {
         types: plan.types.clone(),
     };
+    #[cfg(test)]
+    if let Some(commit) = BETWEEN_THE_READINGS.with(|h| h.borrow_mut().take()) {
+        commit(graph);
+    }
     let Some(mut r_walk) = load_walk(graph, &rel_source, &plan.r_reads, params)? else {
         return Ok(None);
     };
@@ -11326,8 +12125,21 @@ pub(crate) fn try_columnar_hop_aggregate(
     // Named once (ledger L-2673); cleared for each row, as the two ends' binds
     // put their own locals into the scope after the relationship's.
     let r_names = r_walk.locals_for(&plan.r_reads);
-    for ri in 0..ends.len() {
-        let (src, dst) = ends[ri];
+    // THE ENDS AND THE VALUES ARE TWO READINGS, and a commit may land between them.
+    // A row is made by the relationship's id and never by its place: deleted one and
+    // made one, the two are as long as each other, and by place every relationship
+    // past the deleted one would have the next one's values. One the second reading
+    // has no more is gone, and one it has besides is a later commit's: neither is a
+    // row. Both ascend by id, so one pass over the two finds each.
+    let mut at = 0;
+    for (&rel_id, &(src, dst)) in rel_ids.iter().zip(ends.iter()) {
+        while r_walk.members.get(at).is_some_and(|read| *read < rel_id) {
+            at += 1;
+        }
+        let Some(&read) = r_walk.members.get(at).filter(|read| **read == rel_id) else {
+            counted!("interp.columnar hop scan left out a relationship gone since its ends were read");
+            continue;
+        };
         let (a_id, b_id) = if plan.out { (src, dst) } else { (dst, src) };
         if let Some(m) = &a_members {
             if !m.contains(a_id) {
@@ -11340,8 +12152,7 @@ pub(crate) fn try_columnar_hop_aggregate(
             }
         }
         scope.locals.clear();
-        let rel_id = r_walk.members[ri];
-        r_walk.bind_named(graph, &plan.r_reads, &r_names, &mut scope, ri, rel_id)?;
+        r_walk.bind_named(graph, &plan.r_reads, &r_names, &mut scope, at, read)?;
         a_walk.bind_random(graph, &plan.a.reads, &mut scope, a_id)?;
         b_walk.bind_random(graph, &plan.b.reads, &mut scope, b_id)?;
         if !row_passes(&plan.a_pred, &scope)? || !row_passes(&plan.pred, &scope)? {
@@ -11473,5 +12284,91 @@ mod places_of_a_seek_in_a_column {
         let (got, trace) = engram_observe::with_trace(|| places_of(&col, |e| *e, &run));
         assert_eq!(got, naive(&col, &run));
         assert_eq!(trace.counters().get("interp.columnar sought columns restricted by a merge"), Some(&1));
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's commit between the two readings of a hop's relationships
+    /// ([`try_columnar_hop_aggregate`]).
+    static BETWEEN_THE_READINGS: std::cell::RefCell<Option<BetweenTheReadings>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+type BetweenTheReadings = Box<dyn FnOnce(&Graph)>;
+
+#[cfg(test)]
+mod a_hops_relationship_stands_beside_its_own_ends {
+    use std::collections::BTreeMap;
+
+    use engram_cypher::Value;
+    use engram_key::{Namespace, Realm};
+    use engram_store::Store;
+
+    use super::BETWEEN_THE_READINGS;
+    use crate::{Graph, run_query};
+
+    const LINKS: i64 = 300;
+    /// Each link's `w` is the `i` it leaves from.
+    const Q: &str = "MATCH (s)-[r:LINK]->(t) WHERE s.i IS NOT NULL RETURN s.i AS i, count(r.w) AS c, sum(r.w) AS w ORDER BY i";
+    const SCANNED: &str = "interp.columnar hop aggregate scans";
+    const GONE: &str = "interp.columnar hop scan left out a relationship gone since its ends were read";
+
+    fn int(k: &str, v: i64) -> BTreeMap<String, Value> {
+        BTreeMap::from([(k.to_string(), Value::Int(v))])
+    }
+
+    /// The rows, how often the hop was scanned, and how many links were left out.
+    fn ask(g: &Graph) -> (Vec<Vec<Value>>, u64, u64) {
+        let q = engram_cypher::parse_statement(Q).expect("parses");
+        let (r, t) = engram_observe::with_trace(|| run_query(g, &q, BTreeMap::new()));
+        let n = |k: &str| t.counters().get(k).copied().unwrap_or(0);
+        (r.expect("its rows").rows, n(SCANNED), n(GONE))
+    }
+
+    /// A commit between the readings of the ends and of the values deletes a link, or
+    /// deletes one and makes one, so that the two are as long as each other.
+    #[test]
+    fn whatever_a_commit_deletes_and_makes_between_the_two_readings() {
+        for makes in [false, true] {
+            let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+            g.set_columnar_scans(true);
+            let end = g.create_node(&["End".to_string()], &BTreeMap::new()).expect("a node");
+            let source = |i: i64| g.create_node(&["Source".to_string()], &int("i", i)).expect("a node");
+            let sources: Vec<u64> = (0..LINKS).map(source).collect();
+            let link = |i: i64| g.create_rel(sources[i as usize], "LINK", end, &int("w", i)).expect("a link");
+            let links: Vec<u64> = (0..LINKS).map(link).collect();
+            let of = |i: i64| vec![Value::Int(i), Value::Int(1), Value::Int(i)];
+            assert_eq!(ask(&g), ((0..LINKS).map(of).collect(), 1, 0), "the premise: the hop is scanned");
+
+            let (gone, from) = (links[5], sources[7]);
+            BETWEEN_THE_READINGS.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |g: &Graph| {
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            g.begin_txn().expect("begin");
+                            g.delete_rel(gone).expect("the delete");
+                            if makes {
+                                g.create_rel(from, "LINK", end, &int("w", 7)).expect("a link");
+                            }
+                            g.commit_txn().expect("the commit");
+                        });
+                    });
+                }));
+            });
+            let (rows, _, left_out) = ask(&g);
+            let own: Vec<Vec<Value>> = (0..LINKS).filter(|i| *i != 5).map(of).collect();
+            assert_eq!(rows, own, "a link's values beside another's ends; one made as well: {makes}");
+            assert_eq!(left_out, 1, "the link that is gone, and no other; one made as well: {makes}");
+            // The next statement has what was made.
+            let made = rows_of(&ask(&g).0, 7);
+            assert_eq!(made, if makes { 2 } else { 1 }, "the links from the seventh, one made as well: {makes}");
+        }
+    }
+
+    /// How many links the row of `i` counts.
+    fn rows_of(rows: &[Vec<Value>], i: i64) -> i64 {
+        let of = rows.iter().find(|r| r[0] == Value::Int(i)).map(|r| r[1].clone());
+        if let Some(Value::Int(c)) = of { c } else { 0 }
     }
 }

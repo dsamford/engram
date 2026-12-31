@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use engram_authz::{AuthError, AuthMethod, Authenticator, Credentials, Principal, PrincipalParts};
 use engram_key::Realm;
-use engram_observe::{counted, sometimes};
+use engram_observe::{address_of, counted, send_to, sometimes};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::Value;
@@ -431,24 +431,31 @@ fn agent(trust: &Trust) -> Result<ureq::Agent, String> {
             .tls_config(tls.build())
             .timeout_global(Some(Duration::from_secs(10)))
             .http_status_as_error(false)
+            // None is followed: discovery and the key set answer 200 where
+            // they are, and an introspection carries a token.
+            .max_redirects(0)
             .build(),
     ))
 }
 
-/// Whether `url` is https, or http on loopback.
-fn acceptable_url(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
+/// `asks`, a request to `url`: by no proxy where that is this machine. Unless
+/// told, the client takes the environment's (`ALL_PROXY` and such). It says it
+/// is for `host`, where that isn't the address's own ([`send_to`]).
+fn directly<B>(asks: ureq::RequestBuilder<B>, url: &str, host: Option<&str>) -> ureq::RequestBuilder<B> {
+    let asks = match host {
+        Some(host) => asks.header("host", host),
+        None => asks,
+    };
+    match address_of(url) {
+        Ok(at) if at.is_this_machine() => asks.config().proxy(None).build(),
+        _ => asks,
     }
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let host = rest.split('/').next().unwrap_or("");
-    let host = match host.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(""),
-        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
-    };
-    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether a request failed since nobody listens where it was to go: it was
+/// not sent.
+fn nobody_listens(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 impl OidcAuthenticator {
@@ -462,12 +469,14 @@ impl OidcAuthenticator {
         let mut built = Vec::with_capacity(issuers.len());
         for i in issuers {
             let own = i.trust.as_ref().unwrap_or(trust);
-            let urls = [Some(i.issuer.as_str()), i.jwks_uri.as_deref(), i.introspection.as_ref().map(|x| x.endpoint.as_str())];
-            for u in urls.into_iter().flatten() {
-                if !acceptable_url(u) {
-                    return Err(format!("{u} is neither https nor a loopback http address"));
-                }
-                if u.starts_with("https://") && !own.names_any() {
+            let urls = [
+                ("an issuer", Some(i.issuer.as_str())),
+                ("an issuer's jwks_uri", i.jwks_uri.as_deref()),
+                ("an issuer's introspection endpoint", i.introspection.as_ref().map(|x| x.endpoint.as_str())),
+            ];
+            for (what, u) in urls.into_iter().filter_map(|(what, u)| u.map(|u| (what, u))) {
+                let at = address_of(u).map_err(|why| format!("the address of {what} is {why}"))?;
+                if at.is_https() && !own.names_any() {
                     return Err(format!(
                         "issuer {}: {u} is https, and nothing is trusted to verify it: name its ca, or set \
                          system_roots = true",
@@ -569,7 +578,11 @@ impl OidcAuthenticator {
 
     /// `url`'s JSON, asked by `i`'s own client.
     fn get_json(i: &Issuer, url: &str) -> Result<Value, String> {
-        let mut r = i.agent.get(url).call().map_err(|e| format!("{url}: {}", said(&e)))?;
+        let sent = send_to(url, nobody_listens, |to, host| directly(i.agent.get(to), to, host).call());
+        let mut r = sent.map_err(|e| format!("{url}: {}", said(&e)))?;
+        if r.status().is_redirection() {
+            return Err(format!("{url}: {}, a redirect, and none is followed", r.status()));
+        }
         if !r.status().is_success() {
             return Err(format!("{url}: {}", r.status()));
         }
@@ -591,9 +604,7 @@ impl OidcAuthenticator {
             .as_str()
             .ok_or("the discovery document names no jwks_uri")?
             .to_string();
-        if !acceptable_url(&u) {
-            return Err(format!("{u} is neither https nor a loopback http address"));
-        }
+        address_of(&u).map_err(|why| format!("the jwks_uri the discovery document names is {why}"))?;
         *i.jwks_uri.lock().unwrap_or_else(|e| e.into_inner()) = Some(u.clone());
         Ok(u)
     }
@@ -768,11 +779,11 @@ impl OidcAuthenticator {
         };
         let asked = self.now();
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", x.client_id, x.client_secret.as_str()));
-        let answer = i
-            .agent
-            .post(&x.endpoint)
-            .header("Authorization", format!("Basic {basic}"))
-            .send_form([("token", token), ("token_type_hint", "access_token")]);
+        let answer = send_to(&x.endpoint, nobody_listens, |to, host| {
+            directly(i.agent.post(to), to, host)
+                .header("Authorization", format!("Basic {basic}"))
+                .send_form([("token", token), ("token_type_hint", "access_token")])
+        });
         let (active, why) = match answer {
             Ok(mut r) if r.status().is_success() => match r.body_mut().read_json::<Value>() {
                 Ok(v) => match v["active"].as_bool() {

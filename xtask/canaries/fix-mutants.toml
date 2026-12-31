@@ -55,13 +55,14 @@ fn = "a_start_map_counting_over_the_earlier_row_is_judged_for_each_row"
 [[canary]]
 name = "d3-a-fold-lands-past-a-fold-that-overtook-it"
 gate = "D3"
-what = "a fold of a cached property column merges its read wherever its notes are still pending, whatever fold landed since its take, so a read older than a commit is merged into the column the other fold brought up to date (ledger L-2409)"
+what = "a fold of a cached property column merges its read wherever notes of the same nodes are pending, whatever fold landed since its take and whatever commit noted them, so a read older than a commit is merged into the column the other fold brought up to date (ledger L-2409): the count of the folds sees it, and the stamp each note carries sees it too, and this takes both"
 file = "crates/engram-graph/src/lib.rs"
 old = '''
     if e.kept == kept && e.folds == folds && e.pending.starts_with(taken) {
 '''
 new = '''
-    if e.kept == kept && e.pending.starts_with(taken) {
+    let alike = |(a, b): (&Note, &Note)| a.id == b.id && a.wrote == b.wrote;
+    if e.kept == kept && e.pending.len() >= taken.len() && e.pending.iter().zip(taken).all(alike) {
 '''
 
 [[canary.must_fail]]

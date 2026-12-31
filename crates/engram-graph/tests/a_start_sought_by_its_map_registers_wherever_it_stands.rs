@@ -156,7 +156,12 @@ const CASES: &[Case] = &[
     Case { name: "OPTIONAL MATCH by a literal map, precision locking off", index: false, precision: false, t1: &["OPTIONAL MATCH (d:Depot {n: 9}) RETURN count(d) AS k"], maker: DEPOT_9, road: None, expect: Outcome::Commits },
     Case { name: "OPTIONAL MATCH by a parameter map, Depot 9 made", index: false, precision: true, t1: &["OPTIONAL MATCH (d:Depot {n: $n}) RETURN count(d) AS k"], maker: DEPOT_9, road: None, expect: Outcome::Phantom },
     Case { name: "OPTIONAL MATCH by a literal map after a MATCH, in a writing statement", index: false, precision: true, t1: &["MATCH (m:Marker) OPTIONAL MATCH (d:Depot {n: 9}) WITH m, count(d) AS k SET m.seen = k"], maker: DEPOT_9, road: None, expect: Outcome::Phantom },
-    Case { name: "OPTIONAL MATCH by a literal map under a WHERE: the map alone registers nothing", index: false, precision: true, t1: &["OPTIONAL MATCH (d:Depot {n: 9}) WHERE d.x = 1 RETURN count(d) AS k"], maker: DEPOT_9, road: None, expect: Outcome::Commits },
+    // Under a WHERE a start that found none is registered with all the WHERE says of
+    // it (ledger L-2483). Of a property no node has ever had the commit cannot tell
+    // that the new one lacks it, and refuses.
+    Case { name: "OPTIONAL MATCH by a literal map under a WHERE it meets, Depot 9 made", index: false, precision: true, t1: &["OPTIONAL MATCH (d:Depot {n: 9}) WHERE d.x = 1 RETURN count(d) AS k"], maker: "CREATE (:Depot {n: 9, x: 1})", road: None, expect: Outcome::Phantom },
+    Case { name: "OPTIONAL MATCH by a literal map under a WHERE it fails, Depot 9 made", index: false, precision: true, t1: &["OPTIONAL MATCH (d:Depot {n: 9}) WHERE d.x = 1 RETURN count(d) AS k"], maker: "CREATE (:Depot {n: 9, x: 2})", road: None, expect: Outcome::Commits },
+    Case { name: "OPTIONAL MATCH by a literal map under a WHERE of a property nothing has had, Depot 9 made", index: false, precision: true, t1: &["OPTIONAL MATCH (d:Depot {n: 9}) WHERE d.x = 1 RETURN count(d) AS k"], maker: DEPOT_9, road: None, expect: Outcome::Phantom },
     Case { name: "OPTIONAL MATCH by its label alone, a Depot made", index: false, precision: true, t1: &["OPTIONAL MATCH (d:Depot) RETURN collect(d.n) AS k"], maker: DEPOT_9, road: None, expect: Outcome::Phantom },
     // Counted, the label's members are a range the count read (ledger
     // L-2522), which the commit's ranges refuse the new member by before its

@@ -166,7 +166,7 @@ fn a_cold_miss_still_records_the_epoch_so_later_hits_are_correct() {
     run(&g, "CREATE (:U {u: 1})");
     // Second: a hit. The constraint must still be enforced.
     assert!(
-        try_run(&g, "CREATE (:U {u: 1})").is_err(),
+        try_run(&g, "CREATE (:U {u: 1})").is_err_and(|e| e.contains("a value already exists")),
         "the duplicate must still be refused through the cache-hit path"
     );
     // And a fresh DDL must still invalidate what the hit path serves.

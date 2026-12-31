@@ -1,0 +1,40 @@
+# A start named by its key begins its chain, unless its hop's type has fewer
+# relationships than the key has nodes.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-hops-table-takes-the-place-of-the-starts-key"
+gate = "D3"
+what = "for a start one key names, every node its first hop's type leaves has its record read to find it"
+file = "crates/engram-graph/src/pipeline.rs"
+old = """
+        Some(edges) if edges > 0 => start_key::named_by_key(graph, a_labels, anchor, params, edges)?,
+"""
+new = """
+        Some(edges) if edges > u64::MAX - 1 => start_key::named_by_key(graph, a_labels, anchor, params, edges)?,
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "few_ends_cold"
+fn = "a_start_named_by_its_key_is_sought_whatever_its_hops_type_holds"
+expect = "whether the hop's table began it"
+
+[[canary]]
+name = "d3-a-key-of-many-nodes-takes-the-place-of-a-hop-of-few"
+gate = "D3"
+what = "a key that names many nodes begins the chain though its first hop's type has fewer relationships, and each of the many has its record read"
+file = "crates/engram-graph/src/pipeline/start_key.rs"
+old = """
+        let cap = usize::try_from(most).unwrap_or(usize::MAX).min(crate::PROPERTY_SEEK_MAX_PROBE);
+"""
+new = """
+        let cap = usize::try_from(most).unwrap_or(usize::MAX).max(crate::PROPERTY_SEEK_MAX_PROBE);
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "few_ends_cold"
+fn = "a_start_named_by_its_key_is_sought_whatever_its_hops_type_holds"
+expect = "whether the hop's table began it"

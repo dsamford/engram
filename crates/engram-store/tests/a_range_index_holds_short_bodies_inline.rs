@@ -6,12 +6,13 @@
 //! temporaries, those small allocations pinned the allocator's pages after
 //! the temporaries went (a loaded server's unattributed memory). A body of up to 22
 //! bytes is now held in the entry, a longer one on the heap. Nothing a reader
-//! sees changes, and neither does the index's file: these pin both, at the
-//! boundary on both sides (22 and 23 bytes) and well past it.
+//! sees changes: these pin that and the index's file, at the boundary on both
+//! sides (22 and 23 bytes) and well past it, and that a file of version 3 is
+//! read as it was written.
 
 use std::collections::BTreeMap;
 
-use engram_store::{IndexDef, IndexKey, PropertyId, RangeIndex};
+use engram_store::{IndexDef, IndexKey, LEFT_OUT_NOT_KNOWN, PropertyId, RangeIndex};
 
 /// The body lengths read: empty, an id's eight, both sides of the inline
 /// bound, and well past it.
@@ -84,6 +85,16 @@ fn bodies_added_and_moved_through_the_overlay_read_back_and_fold_as_a_rebuild_wo
     );
 }
 
+/// The file of version 3 that holds what `image`, one of today's with no key
+/// in a named zone, does: it has no byte for the zone table, the twenty-fifth.
+fn as_version_3(image: &[u8]) -> Vec<u8> {
+    assert_eq!((&image[..8], image[24]), (&b"ENGRIDX5"[..], 0));
+    let mut out = [&b"ENGRIDX3"[..], &image[8..24], &image[25..image.len() - 32]].concat();
+    let hash = blake3::hash(&out);
+    out.extend_from_slice(hash.as_bytes());
+    out
+}
+
 #[test]
 fn the_index_file_round_trips_and_its_bytes_are_unchanged() {
     let idx = RangeIndex::from_entries(def(), 1, entries(), 0);
@@ -91,10 +102,26 @@ fn the_index_file_round_trips_and_its_bytes_are_unchanged() {
     let back = RangeIndex::from_bytes(&bytes, def()).expect("the file reads back");
     assert_eq!(live(&back), live(&idx));
     assert_eq!(back.to_bytes(), bytes);
-    // The file's bytes as main 476 (a `Vec<u8>` body) wrote them for these
-    // entries: the format did not change.
-    assert_eq!(blake3::hash(&bytes).to_hex().as_str(), FILE_HASH_AT_MAIN_476, "the file's bytes");
+    assert_eq!(blake3::hash(&bytes).to_hex().as_str(), FILE_HASH_VERSION_5, "the file's bytes");
+
+    // The file as main 476 (a `Vec<u8>` body, version 3) wrote it for these
+    // entries is read, every entry of it. It says that no value was left out,
+    // which a file before version 4 may say of an index that met one: how many
+    // it left out is taken as not known.
+    let earlier = as_version_3(&bytes);
+    assert_eq!(blake3::hash(&earlier).to_hex().as_str(), FILE_HASH_AT_MAIN_476, "it is not what main 476 wrote");
+    let read = RangeIndex::from_bytes(&earlier, def()).expect("a file of version 3 is read");
+    assert_eq!(live(&read), live(&idx), "its entries");
+    assert_eq!((back.unindexable(), read.unindexable(), read.as_of()), (0, LEFT_OUT_NOT_KNOWN, 1), "what it left out, and its vintage");
+    assert_eq!((back.left_out_is_known(), read.left_out_is_known()), (true, false));
+    // Said again by its own file, until it is built again.
+    let again = RangeIndex::from_bytes(&read.to_bytes(), def()).expect("today's file of it");
+    assert!(!again.left_out_is_known(), "written as today's file, its count is taken for one");
+    assert!(!read.having_met(1).left_out_is_known(), "with one more left out, its count is taken for one");
 }
 
-/// blake3 of `to_bytes` for [`entries`], as Lore main 476 writes it.
+/// blake3 of `to_bytes` for [`entries`]: the file's version 5.
+const FILE_HASH_VERSION_5: &str = "4647a64c17e81899cd3e2763c31a15baa7148aa836113c3aa5297e2e503d22d3";
+
+/// blake3 of `to_bytes` for [`entries`], as an earlier build writes it: version 3.
 const FILE_HASH_AT_MAIN_476: &str = "b686b6ace1a39ef2bfe17a3f9a51b6977c4465c9f3884d01d6fedb7b807ed3dc";

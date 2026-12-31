@@ -1,0 +1,131 @@
+# A split gather, and any run on the executor's threads, is joined by the threads that come
+# free after it began.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-gather-is-cut-into-one-run-a-thread"
+gate = "D3"
+what = "a split gather has one run for each thread, and none left for a helper that comes free after it began"
+file = "crates/engram-graph/src/gather_runs.rs"
+old = """
+pub(crate) const RUNS_A_THREAD: usize = 4;
+"""
+new = """
+pub(crate) const RUNS_A_THREAD: usize = 1;
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_gathers_columns_stay_charged_until_they_are_handed_over"
+expect = "the fixture: a charge a run"
+
+[[canary]]
+name = "d3-a-gather-its-own-thread-read-alone-is-counted-helped"
+gate = "D3"
+what = "a gather whose own thread read every run is counted as one its helpers read too"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                let road = if read.helped {
+"""
+new = """
+                let road = if read.helped || !runs.is_empty() {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_split_gather_has_runs_left_for_a_helper"
+fn = "a_split_gather_is_cut_finer_than_its_threads_and_counted_by_who_read_it"
+expect = "who read it, helped: false"
+
+[[canary]]
+name = "d3-a-stopped-gather-reads-its-runs-to-the-last"
+gate = "D3"
+what = "a gather begins each of its runs though one before it failed"
+file = "crates/engram-graph/src/gather_runs.rs"
+old = """
+        if k > failed.load(Ordering::Acquire) {
+"""
+new = """
+        if k > failed.load(Ordering::Acquire).max(runs.len()) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_split_gather_has_runs_left_for_a_helper"
+fn = "a_gather_stopped_between_two_runs_begins_no_other"
+expect = "runs were begun after the stop"
+
+[[canary]]
+name = "d3-a-run-given-no-slot-asks-for-none-again"
+gate = "D3"
+what = "a run begun with no helper is read by its own thread to the end, though every slot is free"
+file = "crates/engram-server/src/lib.rs"
+old = """
+            if slots.0 >= want || run.cursor.load(Ordering::Relaxed) >= run.n || began.elapsed() < RAMP_AFTER {
+"""
+new = """
+            if slots.0 <= want || run.cursor.load(Ordering::Relaxed) >= run.n || began.elapsed() < RAMP_AFTER {
+"""
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "bounded_parallel_pool::m_a_run_begun_alone_is_joined_by_the_helpers_that_come_free"
+expect = "a run begun alone was read alone to its end"
+
+[[canary]]
+name = "d3-a-slot-given-later-is-not-given-back"
+gate = "D3"
+what = "the slots a run was given after it began are never given back"
+file = "crates/engram-server/src/lib.rs"
+old = """
+            slots.0 += more;
+            run.spare.fetch_add(slots.0 - 1 - helpers, Ordering::AcqRel);
+"""
+new = """
+            run.spare.fetch_add(slots.0 + more - 1 - helpers, Ordering::AcqRel);
+"""
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "bounded_parallel_pool::m_a_run_begun_alone_is_joined_by_the_helpers_that_come_free"
+expect = "the realm's hold was not returned"
+
+[[canary]]
+name = "d3-a-run-asks-again-for-more-slots-than-its-width"
+gate = "D3"
+what = "a run given nothing as it began takes twice what it asked for later, and so more of the pool than its width"
+file = "crates/engram-server/src/lib.rs"
+old = """
+            let more = self.ask(want - slots.0, false);
+"""
+new = """
+            let more = self.ask(want * 2 - slots.0, false);
+"""
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "bounded_parallel_pool::m_a_run_begun_alone_is_joined_by_the_helpers_that_come_free"
+expect = "it holds what it asked for at first"
+
+[[canary]]
+name = "d3-each-question-of-a-run-counts-as-a-short-grant"
+gate = "D3"
+what = "a run is counted short of slots as often as it asks for them"
+file = "crates/engram-server/src/lib.rs"
+old = """
+                if want > 0 && first {
+"""
+new = """
+                if want > 0 && (first || cap > 0) {
+"""
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "bounded_parallel_pool::m_a_run_begun_alone_is_joined_by_the_helpers_that_come_free"
+expect = "and short once"

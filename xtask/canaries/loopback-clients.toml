@@ -1,0 +1,119 @@
+# Where a client of this process may be sent: the key manager's, the identity
+# providers' and the embedding services', by one rule. Under gates of BaoSeam's
+# and OidcSeam's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-address-names-a-user"
+gate = "D3"
+what = "an address that names a user is let through, so what stands before its @ can be taken for its host"
+file = "crates/engram-observe/src/address.rs"
+old = '''
+    if authority.contains('@') {
+'''
+new = '''
+    if authority.starts_with('@') {
+'''
+
+[[canary.must_fail]]
+package = "engram-observe"
+lib = true
+fn = "address::tests::an_address_that_names_a_user_is_none_whatever_its_host"
+expect = "a user's name was let through"
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "embed::tests::a_url_that_names_a_user_is_refused_and_not_repeated"
+expect = "a host behind a user's name was taken"
+
+[[canary]]
+name = "d3-this-machine-is-what-a-host-begins-with"
+gate = "D3"
+what = "a host whose name begins as this machine's is taken for this machine, and is asked in clear"
+file = "crates/engram-observe/src/address.rs"
+old = '''
+    Ok(host == "localhost" || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()))
+'''
+new = '''
+    Ok(host.starts_with("localhost") || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()))
+'''
+
+[[canary.must_fail]]
+package = "engram-observe"
+lib = true
+fn = "address::tests::plain_http_is_taken_to_this_machine_alone_by_its_very_name"
+expect = "taken for this machine: http://localhost.example"
+
+[[canary]]
+name = "d3-an-openbao-on-this-machine-is-asked-by-a-proxy"
+gate = "D3"
+what = "an OpenBao on this machine is asked by the proxy the environment names, which is handed its token in clear"
+file = "crates/engram-bao/src/client.rs"
+old = '''
+        if at.is_this_machine() {
+'''
+new = '''
+        if at.is_this_machine() && base.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-bao"
+test = "openbao_is_asked_at_its_own_address_and_nowhere_else"
+fn = "an_openbao_on_this_machine_is_asked_by_no_proxy"
+expect = "OpenBao was asked by the proxy"
+
+[[canary]]
+name = "d3-openbaos-redirect-is-followed"
+gate = "D3"
+what = "an OpenBao that answers with a redirect sends its client, token and all, to another address"
+file = "crates/engram-bao/src/client.rs"
+old = '''
+            .max_redirects(0);
+'''
+new = '''
+            .max_redirects(10);
+'''
+
+[[canary.must_fail]]
+package = "engram-bao"
+test = "openbao_is_asked_at_its_own_address_and_nowhere_else"
+fn = "a_redirect_is_not_followed"
+expect = "another address was asked"
+
+[[canary]]
+name = "d3-an-identity-provider-on-this-machine-is-asked-by-a-proxy"
+gate = "D3"
+what = "an identity provider on this machine is asked by the proxy the environment names, which is handed the client's secret and the token in clear"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+        Ok(at) if at.is_this_machine() => asks.config().proxy(None).build(),
+'''
+new = '''
+        Ok(at) if at.is_this_machine() && url.is_empty() => asks.config().proxy(None).build(),
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "an_identity_provider_is_asked_at_its_own_address_and_nowhere_else"
+fn = "a_provider_on_this_machine_is_asked_by_no_proxy"
+expect = "the provider was asked by the proxy"
+
+[[canary]]
+name = "d3-an-identity-providers-redirect-is-followed"
+gate = "D3"
+what = "keys are taken from where an identity provider's address points to, and not from the address that is trusted"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+            .max_redirects(0)
+'''
+new = '''
+            .max_redirects(10)
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "an_identity_provider_is_asked_at_its_own_address_and_nowhere_else"
+fn = "no_redirect_of_a_provider_is_followed"
+expect = "another address was asked"

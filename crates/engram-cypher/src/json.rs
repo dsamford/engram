@@ -58,10 +58,15 @@ fn write_json(v: &Value, out: &mut String) {
         Value::Matrix(m) => write_json(&crate::eval::matrix_as_list(m), out),
         // A SPARSE value is its `{term: weight}` map.
         Value::Sparse(s) => write_json(&s.to_map(), out),
+        // A POINT is the map `point()` makes it of again.
+        Value::Point(p) => write_json(&p.to_map(), out),
         // apoc.convert.toJson on a node/relationship renders the PROPERTY
         // map — APOC's behaviour, and the only lossless JSON reading.
         Value::Node { props, .. } | Value::Rel { props, .. } => {
             write_json(&Value::Map(props.clone()), out);
+        }
+        Value::Peer { .. } if crate::made_up::props(v).is_some() => {
+            write_json(&Value::Map(crate::made_up::props(v).cloned().unwrap_or_default()), out);
         }
         // Temporals render as their ISO strings — what APOC does.
         other => write_json_string(&crate::temporal_to_string(other), out),

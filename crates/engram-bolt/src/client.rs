@@ -665,6 +665,7 @@ impl Client {
             self.s.read_exact(&mut payload[start..])?;
         }
         match Decoder::new(&payload)
+            .of_a_reply()
             .decode()
             .map_err(|e| err(&format!("decode: {e:?}")))?
         {

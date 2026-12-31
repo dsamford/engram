@@ -1,0 +1,145 @@
+# A database's name is its tenant's text, and none is made in a home that goes.
+
+[[canary]]
+name = "d3-databases-a-corpus-is-granted-by-a-databases-name"
+gate = "D3"
+what = "a grant on a database of a shared corpus, which has none, is taken as one on the whole corpus"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        let shared = reserved_realm(realm) && policy.has_right(AdminRight::ManageGrants);
+'''
+new = '''
+        let shared = reserved_realm(realm) && policy.rights().is_empty();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_made_and_listed_by_statement"
+fn = "a_shared_corpus_has_no_database_to_grant"
+expect = "a grant on a corpus's database is one on the corpus"
+
+[[canary]]
+name = "d3-databases-whoever-runs-the-server-reads-a-name-in-what-runs"
+gate = "D3"
+what = "SHOW TRANSACTIONS gives the names of tenants' databases to whoever may only list and end the sessions"
+file = "crates/engram-bolt/src/server/transactions.rs"
+old = '''
+        Some((realm, ns)) if shown == Shown::WithoutText => format!("a database of realm {}, namespace {}", realm.0, ns.0),
+'''
+new = '''
+        Some((realm, ns)) if shown == Shown::WithoutText && ns.0 == u32::MAX => format!("a database of realm {}, namespace {}", realm.0, ns.0),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_databases_name_is_told_to_its_own_realm_alone"
+fn = "only_its_own_realm_is_told_a_databases_name"
+expect = "is told a database's name by"
+
+[[canary]]
+name = "d3-databases-who-reviews-grants-reads-a-name"
+gate = "D3"
+what = "SHOW PRIVILEGES gives the names of tenants' databases to whoever reviews the server's grants"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+            Some(d) if named => format!("{}/{} database {}", realm.0, d.home.0, d.name),
+'''
+new = '''
+            Some(d) if named || !d.name.is_empty() => format!("{}/{} database {}", realm.0, d.home.0, d.name),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_databases_name_is_told_to_its_own_realm_alone"
+fn = "only_its_own_realm_is_told_a_databases_name"
+expect = "is told a database's name by"
+
+[[canary]]
+name = "d3-databases-who-approves-a-drop-reads-a-name"
+gate = "D3"
+what = "SHOW REQUESTS gives the name of a tenant's database to whoever holds the server's keys"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+|d| format!("DROP DATABASE of {}", unnamed(&d)));
+'''
+new = '''
+|d| format!("DROP DATABASE of {} {}", unnamed(&d), d.name));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_databases_name_is_told_to_its_own_realm_alone"
+fn = "only_its_own_realm_is_told_a_databases_name"
+expect = "is told a database's name by"
+
+[[canary]]
+name = "d3-databases-a-guessed-name-is-confirmed"
+gate = "D3"
+what = "whoever reviews the server's grants learns by SHOW PRIVILEGES whether a name it guesses is a database's"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+self.database_called(realm, home, name, looks);
+'''
+new = '''
+self.database_called(realm, home, name, true);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_databases_name_is_told_to_its_own_realm_alone"
+fn = "only_its_own_realm_is_told_a_databases_name"
+expect = 'failed: {"db": Str('
+
+[[canary]]
+name = "d3-databases-the-record-holds-a-name"
+gate = "D3"
+what = "the audit record, which whoever runs the server exports, names a tenant's database"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        resource: Some(SchemaName(unnamed(d))),
+'''
+new = '''
+        resource: Some(SchemaName(format!("{} {}", unnamed(d), d.name))),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_databases_name_is_told_to_its_own_realm_alone"
+fn = "only_its_own_realm_is_told_a_databases_name"
+expect = "the audit record holds a database's name"
+
+[[canary]]
+name = "d3-databases-a-shape-holds-a-name"
+gate = "D3"
+what = "the slow line, a trace and /statement-shapes write down a database's name as a tenant wrote it"
+file = "crates/engram-bolt/src/session.rs"
+old = '''
+    crate::database_names::mask(&mut tokens);
+'''
+new = '''
+    crate::database_names::mask(&mut Vec::new());
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_shape_holds_no_databases_name"
+fn = "a_name_is_a_mark_and_what_is_beside_it_stands"
+expect = "a shape holds a database's name"
+
+[[canary]]
+name = "d3-databases-one-made-while-its-home-goes-stays"
+gate = "D3"
+what = "a database made while its home is dropped keeps its keys and stays listed, of a home there is not"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        let gone = if self.live.load().is_dropped(realm, home) {
+'''
+new = '''
+        let gone = if self.live.load().is_dropped(realm, home) && recorded.len() > 1_000_000 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_database_made_while_its_home_is_dropped_goes_with_it"
+expect = "a database made while its home was dropped is listed after it"
