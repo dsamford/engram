@@ -9,6 +9,10 @@ each key has used, so the server could seal two values under one key and one non
 which breaks the encryption of both. And it still holds the keys of tenants deleted
 since. The server detects an old copy and closes both holes before it seals anything.
 
+> **Did you restore with a copy of the keys that is older than the backup? Then keep the backup, and write nothing yet.** Some encrypted
+> values read as absent now. They come back only if you restore the same backup again with newer keys, and
+> [removing them is not refused](../known-limits.md#backup-and-restore).
+
 ## Put the keys back
 
 These steps repair the server the keys came from, with its own data directory. To open a restored or copied

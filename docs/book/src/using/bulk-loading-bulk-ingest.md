@@ -12,8 +12,11 @@ durability while it runs. Use it when you can start the load again from the sour
 1. Start the server, paged so that the graph need not fit in memory:
 
    ```sh
-   engram-server 127.0.0.1:7687 --paged-dir ./paged --bulk-ingest
+   engram-server 127.0.0.1:7687 --paged-dir ./paged --bulk-ingest --no-group-commit --background-write-mb-per-sec 0
    ```
+
+   The last two flags let the server write to disk as the load goes. Without them it writes only after five minutes, or once the load
+   stands still, and memory can fill until then.
 
 2. Load, with one client. See [Batches](./bulk-loading.md#batches).
 3. Write what is still in memory to disk. With authentication on, this needs the
@@ -74,7 +77,7 @@ published. See [Errors](../reference/errors.md).
 | `--id-reservation N` | how many ids one durable write reserves. Outside bulk mode the default is 256 |
 | `--seal-after N` | how much stays in memory before it is sealed. In this mode, that is how much a crash can lose |
 | `--paged-cache-mb N` | memory for the block cache |
-| `--no-group-commit` | do not use it for a load outside this mode. Syncing many writes together is what makes loading fast |
+| `--no-group-commit`, `--background-write-mb-per-sec 0` | together they let a load in this mode be written to disk as it goes. Do not use `--no-group-commit` for a load outside this mode. Syncing many writes together is what makes loading fast |
 
 ## If something goes wrong
 
@@ -82,7 +85,8 @@ published. See [Errors](../reference/errors.md).
 |---|---|
 | the load stopped, and the store is empty | nothing had been sealed. Load again |
 | the load stopped in paged mode, and some data is there | only sealed files survived. Load again into an empty directory. This comes from bulk ingest. A paged server in normal mode has its log |
-| memory grows for the whole load | without `--paged-dir`, the graph is held in memory |
+| memory grows for the whole load | without `--paged-dir`, the graph is held in memory. With it, `--no-group-commit` or `--background-write-mb-per-sec 0` is missing: see step 1 |
+| statements are refused for memory | the load is faster than the disk. Send the refused batch again, and give the server more memory |
 
 ## In the source
 

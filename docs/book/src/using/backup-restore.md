@@ -140,7 +140,7 @@ engram-server 127.0.0.1:7687 --config /etc/engram/engram.toml \
 |---|---|---|
 | `--backup-dir DIR` | No schedule | Where backups go. An absolute path, outside the store's directory and its log's |
 | `--backup-every SECS` | 86400 | The time between rounds, 60 at least |
-| `--backup-keep N` | 2 | Complete backups to keep, 1 at least |
+| `--backup-keep N` | 2 | Complete backups to keep, 1 at least. The oldest go, whether the newer ones open or not: copy a good one elsewhere |
 | `--backup-reserve-mb N` | The larger of 5% of the volume and 20 GiB | Space a round leaves free on the volume |
 
 The server must have logins on. A schedule that breaks one of these rules refuses the start before the directory is

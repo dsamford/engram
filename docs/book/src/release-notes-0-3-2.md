@@ -397,6 +397,8 @@ figure.
 
 These are the ones to know before you update. [Known limits](./known-limits.md) has every one we know of, with a way round where there is one.
 
+- **A query that filters on a property and also asks whether that property is null can return no rows**, although rows match: `MATCH (n:L) WHERE n.k = 5 RETURN n.q,
+  n.k IS NOT NULL`. It happens on labels with many nodes of which few match, in earlier versions as well. Put `WITH n` before the `RETURN`. [More](./known-limits.md#answers-that-can-surprise-you)
 - **Some lookups that find nothing are not protected** against another transaction that creates the same thing: those by a
   condition other than `=` or a list of values, such as a range, `CONTAINS`, or an `OR` over two properties, and, in a
   statement that only reads, those by a value taken from another row. These are examples. The full list is in
