@@ -1,0 +1,61 @@
+# How long a commit publishes, as a reader sees it, and what of it waited for the
+# column cache's lock (publishing_times.rs, lib.rs).
+
+[[canary]]
+name = "d3-a-commit-is-timed-once-it-has-published"
+gate = "D3"
+what = "a commit's clock is read as it ends and not as readers begin to see it publish: every commit is told as taking no time"
+file = "crates/engram-graph/src/publishing_times.rs"
+old = '''
+        let (part, took) = (self.part as usize, now.saturating_sub(from));
+'''
+new = '''
+        let (part, took) = (self.part as usize, now.saturating_sub(from.max(now)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "how_long_a_commit_publishes_is_told"
+fn = "a_commit_is_told_by_how_long_a_reader_could_see_it_publish"
+expect = "a commit that published for 30000 us"
+
+[[canary]]
+name = "d3-a-direct-write-is-timed-a-row"
+gate = "D3"
+what = "a direct write is told once for each row it puts beside once for itself"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let mut timed = publishing_times::Timed::nothing();
+        if publishing_fences_held(self) == 0 {
+'''
+new = '''
+        let mut timed = publishing_times::Timed::nothing();
+        if publishing_fences_held(self) > 0 {
+            timed = publishing_times::Timed::publishes();
+        }
+        if publishing_fences_held(self) == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "how_long_a_commit_publishes_is_told"
+fn = "a_commit_is_told_by_how_long_a_reader_could_see_it_publish"
+expect = "a direct write of several rows was not told as one"
+
+[[canary]]
+name = "d3-a-publishers-wait-for-the-column-cache-is-not-told"
+gate = "D3"
+what = "a commit that waits for the column cache's lock tells nothing of it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                let _waits = publishes.then(publishing_times::Timed::waits_for_the_column_cache);
+'''
+new = '''
+                let _waits = publishes.then(publishing_times::Timed::nothing);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_publishers_wait_for_the_lock_is_told"
+expect = "a publisher's wait for the lock was not told"

@@ -1620,7 +1620,7 @@ impl Change {
             Err(e) => return before_the_switch(said, format!("{e}. Nothing was moved")),
         };
         if let Some(t) = trail.as_mut() {
-            if let Err(e) = t.record(AuditEvent::key(begun, SYSTEM_REALM, 0)) {
+            if let Err(e) = t.record_before(AuditEvent::key(begun, SYSTEM_REALM, 0)) {
                 return before_the_switch(said, format!("the audit trail did not take the change's record, and nothing was moved: {e}"));
             }
         }

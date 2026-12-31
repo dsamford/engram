@@ -497,6 +497,7 @@ pub fn kind_of(v: &Value) -> &'static str {
         Value::DateTime { zone: Some(_), .. } => "zoned datetime",
         Value::LocalDateTime { .. } => "local datetime",
         Value::Duration { .. } => "duration",
+        Value::Point(_) => "point",
         Value::Peer { .. } => "peer",
         Value::Rel { .. } => "relationship",
     }

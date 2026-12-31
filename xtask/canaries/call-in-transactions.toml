@@ -1,0 +1,255 @@
+# `CALL { .. } IN TRANSACTIONS`: what a batch stands on, and the forms it is written in.
+
+[[canary]]
+name = "d3-a-batch-stands-on-its-rows-as-they-were-matched"
+gate = "D3"
+what = "a batch of CALL { .. } IN TRANSACTIONS evaluates its body over the row's nodes as they were matched before the first batch, so it writes over what another committed since"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if batch.is_some() {
+            read_in_its_batch(graph, &mut row, batch_reads)?;
+'''
+new = '''
+        if batch.is_some() && rows.is_empty() {
+            read_in_its_batch(graph, &mut row, batch_reads)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_reads_its_rows_in_its_own_transaction"
+fn = "a_batch_counts_on_from_what_another_committed_before_it"
+expect = "a batch wrote over what another had committed"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_reads_its_rows_in_its_own_transaction"
+fn = "none_of_many_counts_is_lost"
+expect = "batches at once lost each other's counts"
+
+[[canary]]
+name = "d3-a-batchs-number-reads-the-graph"
+gate = "D3"
+what = "the number of CALL { .. } IN n CONCURRENT TRANSACTIONS OF n ROWS may hold a subquery, whose count, or its refusal, tells a session of nodes it may not see"
+file = "crates/engram-cypher/src/clause.rs"
+old = '''
+        if e.has_subquery() {
+'''
+new = '''
+        if e.has_subquery() && what.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batched_call_is_read_in_every_form"
+fn = "its_numbers_read_nothing_of_the_graph"
+expect = "a batch's number read the graph"
+
+[[canary]]
+name = "d3-none-at-once-is-taken"
+gate = "D3"
+what = "CALL { .. } IN 0 CONCURRENT TRANSACTIONS is run"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            Value::Int(n) if n != 0 => {}
+'''
+new = '''
+            Value::Int(_) => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batched_call_is_read_in_every_form"
+fn = "what_is_no_form_of_it_is_refused"
+expect = "a form that is none was taken"
+
+[[canary]]
+name = "d3-a-plain-call-that-writes-stands-before-a-batched-one"
+gate = "D3"
+what = "a CALL that writes in the statement's own transaction may stand before CALL { .. } IN TRANSACTIONS, whose first batch then commits what it wrote"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let outer = |c: &Clause| c.may_write() && !matches!(c, Clause::CallSubquery { batches: Some(_), .. });
+'''
+new = '''
+    let outer = |c: &Clause| c.may_write() && !matches!(c, Clause::CallSubquery { .. });
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batched_call_is_read_in_every_form"
+fn = "it_follows_a_batched_call_and_no_other_write"
+expect = "a batch committed what the statement wrote before it: a plain CALL that writes"
+
+[[canary]]
+name = "d3-a-batch-stands-on-what-its-lists-held"
+gate = "D3"
+what = "a batch of CALL { .. } IN TRANSACTIONS reads its row's nodes again and not those inside its lists, maps and paths, so a body that unwinds a list writes over what another committed since"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let holding = names_that_hold_entities(&rows, &batch_reads)?;
+'''
+new = '''
+    let mut holding = names_that_hold_entities(&rows, &batch_reads)?;
+    holding.clear();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_reads_its_rows_in_its_own_transaction"
+fn = "a_batch_counts_on_inside_a_list_a_map_and_a_path"
+expect = "a batch wrote over what another had committed: a list unwound"
+
+[[canary]]
+name = "d3-a-node-hidden-since-is-shown-as-it-is-read-again"
+gate = "D3"
+what = "a node read again by its id for a row that holds it is given to a session its labels hide it from since it was matched"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Some(v) if still_seen(graph, &v)? => Some(v),
+'''
+new = '''
+        Some(v) if still_seen(graph, &v)? || k.1 < u64::MAX => Some(v),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_reads_its_rows_in_its_own_transaction"
+fn = "a_restricted_session_reads_nothing_new_in_a_batch"
+expect = "a hidden node's value was written where the session reads it"
+
+[[canary]]
+name = "d3-a-batch-goes-on-with-what-a-deleted-node-held"
+gate = "D3"
+what = "a batch whose row's node another has deleted runs its body on what the row held, and writes elsewhere what no longer stands"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if deleted {
+        return Ok(None);
+'''
+new = '''
+    if deleted || graph.node(k.1)?.is_none() {
+        return Ok(None);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_reads_its_rows_in_its_own_transaction"
+fn = "a_node_another_deleted_is_neither_brought_back_nor_joined_to"
+expect = "a batch over a node that is gone was answered: WITH n CREATE (:Mark {x: n.x})"
+
+[[canary]]
+name = "d3-a-rolled-back-attempts-deletes-stand"
+gate = "D3"
+what = "what an attempt of a batch deleted before it was rolled back is taken for deleted by the attempt after it, which is refused its read"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        for (is_rel, id) in d.attempt.take().unwrap_or_default() {
+'''
+new = '''
+        for (is_rel, id) in d.attempt.take().unwrap_or_default().into_iter().skip(usize::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_reads_its_rows_in_its_own_transaction"
+fn = "a_batch_run_again_reads_what_its_first_attempt_deleted"
+expect = "a batch run again was refused what its first attempt had deleted"
+
+[[canary]]
+name = "d3-a-long-list-is-looked-through-past-its-statements-stop"
+gate = "D3"
+what = "before the first batch of CALL { .. } IN TRANSACTIONS a row's long list is looked through for nodes to its end, though its statement's deadline or its client has stopped it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if looks.is_multiple_of(ITEMS_BETWEEN_LOOKS) {
+'''
+new = '''
+    if *looks == usize::MAX && looks.is_multiple_of(ITEMS_BETWEEN_LOOKS) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::long_list_tests::a_long_list_is_left_where_its_statement_is_stopped"
+expect = "a long list was looked through to its end"
+
+[[canary]]
+name = "d3-a-session-is-shown-its-own-write-as-it-was-before"
+gate = "D3"
+what = "a node whose last visible label the statement itself took is read as it was matched by the clauses after, without what the statement wrote to it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if !anothers {
+'''
+new = '''
+    if !anothers && matches!(v, Value::Null) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batch_reads_its_rows_in_its_own_transaction"
+fn = "a_restricted_session_reads_what_it_wrote_itself"
+expect = "a session was not shown what it had written itself"
+
+[[canary]]
+name = "d3-only-the-first-batched-call-is-asked-before-the-start"
+gate = "D3"
+what = "a second CALL { .. } IN TRANSACTIONS is asked for its form where it begins, so it is refused once the batches of the first are committed"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let rows = rows_a_batch(graph, q, i, asked, params)?;
+'''
+new = '''
+        if q.clauses[..i].iter().any(|c| matches!(c, Clause::CallSubquery { batches: Some(_), .. })) {
+            continue;
+        }
+        let rows = rows_a_batch(graph, q, i, asked, params)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batched_call_is_read_in_every_form"
+fn = "a_form_that_is_none_is_refused_before_the_first_batch_of_another"
+expect = "was refused after the first batches were committed"
+
+[[canary]]
+name = "d3-a-batchs-number-is-drawn-again-where-its-clause-begins"
+gate = "D3"
+what = "the number of a CALL { .. } IN TRANSACTIONS is asked before the statement starts and worked out again where its clause begins, so one that draws is refused once the batches before it are committed"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            batches.rows = Some(Expr::Int(i64::try_from(rows).unwrap_or(i64::MAX)));
+'''
+new = '''
+            if rows == 0 {
+                batches.rows = None;
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_batched_call_is_read_in_every_form"
+fn = "a_number_that_draws_is_drawn_once"
+expect = "was refused after the first batches were committed"
+
+[[canary]]
+name = "d3-a-unions-arm-reads-its-row-as-the-first-found-it"
+gate = "D3"
+what = "each arm of a UNION in a CALL's body is seeded with the row as the first arm found it, so an arm writes over what one before it wrote"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    plain: &PlainNames,
+) -> Result<Option<Row>, RunError> {
+    if writes_so_far() == began {
+'''
+new = '''
+    plain: &PlainNames,
+) -> Result<Option<Row>, RunError> {
+    if writes_so_far() == began || began < u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_unions_arm_in_a_call_reads_what_the_arms_before_it_wrote"
+fn = "an_arm_counts_on_from_the_arm_before_it"
+expect = "an arm wrote over what the arm before it wrote"

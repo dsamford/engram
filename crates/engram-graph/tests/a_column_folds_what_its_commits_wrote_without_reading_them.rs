@@ -15,8 +15,9 @@
 //! session's review asked for are pinned: two writes of a property in one
 //! transaction, a write then a REMOVE, a rollback, a statement that fails
 //! inside a transaction that commits, a value past the carry's cap, writes
-//! landing while reads fold, an ENCRYPT between a write and its fold, and a
-//! statement under another coordinate's key view.
+//! landing while reads fold, and an ENCRYPT between a write and its fold. That
+//! a carry enters no column under another coordinate's key view is asked of the
+//! column itself, in `src/carried_view_tests.rs`.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
@@ -27,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use engram_crypto::column::Mode;
 use engram_crypto::{KeyRing, KeyRingConfig, LocalCustodian, MemoryKeyTable, SystemKeyRng};
 use engram_cypher::{Value, parse_any, parse_statement};
-use engram_graph::{ColumnCatalog, ColumnDef, ColumnPhase, Graph, run_query, run_stmt};
+use engram_graph::{ColumnCatalog, ColumnDef, ColumnGrants, ColumnPhase, Graph, run_query, run_stmt};
 use engram_key::{Namespace, Realm};
 use engram_store::{AtRest, Store};
 
@@ -337,29 +338,21 @@ fn an_encrypt_between_a_write_and_its_fold_keeps_no_carry() {
         "a column of the encrypted property is still cached: {:?}",
         g.cached_prop_columns()
     );
-    let (_, t) = engram_observe::with_trace(|| {
-        let _ = run_query(&g, &parse_statement("MATCH (a:A) RETURN count(a.q) AS q").expect("parse"), BTreeMap::new());
-    });
-    let t = t.counters().clone();
+    // Asked by a session that may read it, or the statement is refused before it asks for a column.
+    let may = ColumnGrants { decrypt: ["q".to_string()].into_iter().collect(), search: Default::default() };
+    let written = "MATCH (a:A) WHERE a.i < 10 RETURN a.i AS i, a.q AS q ORDER BY i";
+    let ((values, t), _) = g.with_columns(&may, || traced(&g, written)).expect("keys");
+    let secret = |i| vec![Value::Int(i), Value::Str("secret".into())];
+    assert_eq!(values, (0..10).map(secret).collect::<Vec<_>>(), "what was written, read by who may");
     assert_eq!(count_of(&t, FROM_WRITES), 0, "a carry of the encrypted property was folded: {t:#?}");
-}
+    let ((sum, t), _) = g.with_columns(&may, || traced(&g, SUM)).expect("keys");
+    assert_eq!(count_of(&t, FROM_WRITES), 0, "a carry of the encrypted property was folded: {t:#?}");
 
-/// A statement under a key view of another coordinate folds nothing a commit
-/// carried: no value enters a column on a thread that could not have read it.
-#[test]
-fn a_statement_under_another_coordinates_view_folds_no_carry() {
-    let g = corpus(true);
-    warmed(&g);
-    commit(&g, "MATCH (a:A) WHERE a.i < 10 SET a.p = 3");
-    let view = engram_store::KeyView::statement((Realm(9), Namespace(9)), &[]);
-    let (_, t) = engram_observe::with_trace(|| {
-        let _ = engram_store::with_key_view(Arc::clone(&view), || {
-            run_query(&g, &parse_statement(SUM).expect("parse"), BTreeMap::new())
-        });
-    });
-    let t = t.counters().clone();
-    assert_eq!(count_of(&t, FROM_WRITES), 0, "a carry was folded under another coordinate's view: {t:#?}");
-    // Its own statement folds them.
-    let (_, _, c) = answers(&g);
-    assert!(count_of(&c, FROM_WRITES) >= 1, "{c:#?}");
+    // The control: with no ENCRYPT between, the same question folds the ten, and answers the same.
+    let clear = corpus(true);
+    warmed(&clear);
+    commit(&clear, "MATCH (a:A) WHERE a.i < 10 SET a.q = 'secret'");
+    let (want, t) = traced(&clear, SUM);
+    assert!(count_of(&t, FROM_WRITES) >= 10, "the control: nothing was carried to fold: {t:#?}");
+    assert_eq!(sum, want, "an ENCRYPT changed what a session that may read it is answered");
 }

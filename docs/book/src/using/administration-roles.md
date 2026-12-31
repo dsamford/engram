@@ -88,6 +88,13 @@ tenant can take the other's name, bind or drop the other's role, or learn that i
 role and a realm's cannot share a name. When a session administers roles of one name in more than one realm,
 the statement says which with `FOR REALM r`, and is refused without it.
 
+**A role that the configuration file declares has what the file gives it.** If a role of that name was also made by statement,
+that one's grants and bindings are void while the file has the name, and a `DENY` to it falls on the file's role. Every start
+says so. Rename the one in the file, or `DROP ROLE` the other. `SHOW PRIVILEGES` marks the void grants.
+
+A role made with `CREATE ROLE` begins with no grants and no bindings, whatever was stored under its name. A `DENY` stored under
+it stays.
+
 `SHOW ROLES` returns `role`, `realm` (null for the server's) and `builtin`. A tenant administrator sees its
 own realm's roles and the four built-in roles of the server.
 

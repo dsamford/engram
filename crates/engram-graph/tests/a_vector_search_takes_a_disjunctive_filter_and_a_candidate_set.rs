@@ -243,7 +243,7 @@ fn malformed_restrictions_are_refused_by_name() {
         ("{ids: 7}", "ids must be a list"),
         ("{ids: ['x']}", "ids are node ids or nodes"),
         ("{anyOf: [{title: 'x'}]}", "not an additional property"),
-        ("{nearest: true}", "not a vector search option (filter, anyOf, ids, space, ownWrites)"),
+        ("{nearest: true}", "not a vector search option (filter, anyOf, ids, space, ownWrites, exact, efSearch)"),
     ] {
         let e = refused(&g, &format!("CALL engram.vector.search('v', 3, $q, {opts}) YIELD node RETURN node"));
         assert!(e.contains(says), "{opts}: {e}");

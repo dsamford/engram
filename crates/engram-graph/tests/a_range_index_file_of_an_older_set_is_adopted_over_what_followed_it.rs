@@ -1394,3 +1394,75 @@ fn a_write_between_the_persists_look_and_its_read_of_the_set_defers_the_file() {
         "the weight written between the look and the set's read is not answered"
     );
 }
+
+/// A FILE OF AN INDEX THAT HOLDS A VALUE IT LEAVES OUT, and nodes given such a value since it
+/// was written: written at rest and beside writes, adopted by the next start with none built,
+/// and answering as a build does. A list with a NaN and a long one are under no key, a boolean
+/// under one of its own.
+#[test]
+fn a_file_beside_values_the_index_cannot_order_is_adopted_and_caught_up() {
+    let others = |g: &Graph, from: u32| {
+        run(g, &format!("MATCH (p:Pallet) WHERE p.n >= {from} AND p.n < {from} + 3 SET p.weight = [0.0 / 0.0], p.code = range(1, 300)"));
+        run(g, &format!("MATCH (p:Pallet) WHERE p.n >= {from} + 6 AND p.n < {from} + 9 SET p.weight = true, p.code = [p.n]"));
+        run(g, &format!("MATCH (p:Pallet {{n: {}}}) SET p.weight = 5000, p.code = 'back'", from + 1));
+        run(g, &format!("MATCH (p:Pallet {{n: {}}}) SET p.weight = 6000, p.code = 'moved'", from + 5));
+    };
+    for beside in [false, true] {
+        let dir = TmpDir::new("unordered");
+        {
+            let (store, cache) = open(dir.path());
+            let g = persisted(&store, dir.path(), &cache, MINE);
+            others(&g, 20);
+            settle(&store, dir.path(), &cache);
+            drop(g);
+            drop((store, cache));
+            // Opened again with no file and built: the files written now are of a build that
+            // met them.
+            for entry in std::fs::read_dir(dir.path()).expect("the directory").flatten() {
+                if entry.file_name().to_string_lossy().starts_with("idx-") {
+                    std::fs::remove_file(entry.path()).expect("removed");
+                }
+            }
+            let (store, cache) = open(dir.path());
+            let g = on(&store, MINE);
+            let written = if beside {
+                looked(&g);
+                others(&g, 40);
+                g.persist_range_indexes_beside_writes(dir.path(), 5, 3_600, &|| true).expect("beside")
+            } else {
+                g.persist_indexes_behind(dir.path()).expect("persist")
+            };
+            assert_eq!(written, 2, "beside writes {beside}: an index that holds such a value was not written");
+            others(&g, 60);
+            settle(&store, dir.path(), &cache);
+            store.sync_pending().expect("the commits are durable");
+        }
+        let (store, _cache) = open(dir.path());
+        let (rows, c) = looked(&on(&store, MINE));
+        assert_eq!((count(&c, SERVED), count(&c, BUILT)), (2, 0), "beside writes {beside}: a start built what it had a file of: {c:?}");
+        answers_as_built("values it cannot order", &rows);
+    }
+}
+
+/// A FILE OF AN INDEX THAT HELD EVERY VALUE, and nodes given since a value it cannot order: the
+/// next start adopts it and it says that it does not hold every value.
+#[test]
+fn a_file_caught_up_over_a_value_the_index_cannot_order_says_so() {
+    for (given, told) in [
+        ("SET p.weight = [0.0 / 0.0], p.code = range(1, 300)", true),
+        ("SET p.weight = [p.n], p.code = true", false),
+        ("SET p.colour = true", false),
+    ] {
+        let dir = TmpDir::new("told");
+        written_after_the_files(dir.path(), &[&format!("MATCH (p:Pallet) WHERE p.n <= 3 {given}")]);
+        let (store, _cache) = open(dir.path());
+        let g = on(&store, MINE);
+        let (rows, c) = looked(&g);
+        assert_eq!((count(&c, SERVED), count(&c, BUILT)), (2, 0), "{c:?}");
+        answers_as_built(given, &rows);
+        for p in DECLARED {
+            let left_out = g.range_index_values_left_out_for_test(p, Some("Pallet")).expect("the declared index");
+            assert_eq!(left_out > 0, told, "`{given}`: what the adopted index over `{p}` says of the values it left out");
+        }
+    }
+}

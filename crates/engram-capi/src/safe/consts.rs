@@ -20,7 +20,7 @@ pub const ENGRAM_ABI_MAJOR: u32 = 0;
 
 /// The ABI's minor version. Within one major version, a higher minor only
 /// adds: a program built against a lower one runs unchanged.
-pub const ENGRAM_ABI_MINOR: u32 = 1;
+pub const ENGRAM_ABI_MINOR: u32 = 2;
 
 /// The longest label `engram_session_authenticate_from` takes for a
 /// client, in bytes: the library's `MAX_CLIENT_LABEL_BYTES`.
@@ -164,6 +164,31 @@ pub const ENGRAM_LOG_INFO: i32 = 2;
 /// Diagnostics an operator switched on.
 pub const ENGRAM_LOG_DEBUG: i32 = 3;
 
+// ── What an embedding function answers ──────────────────────────────────
+
+/// It cannot answer now, and may later: the statement fails with an error
+/// that may be tried again. A function that filled in its vectors answers
+/// `ENGRAM_OK`.
+pub const ENGRAM_EMBED_UNAVAILABLE: i32 = 1;
+/// It will not answer this, however often it is asked. So does any other
+/// number that is not `ENGRAM_OK`.
+pub const ENGRAM_EMBED_REFUSED: i32 = 2;
+/// How many bytes an embedding function has for its reason.
+pub const ENGRAM_EMBED_MESSAGE_BYTES: u32 = 512;
+
+// ── The credential of an embedding service, handed over ─────────────────
+
+/// `engram_options_add_embed_provider`: none is handed over. The
+/// specification names a file for it, or the service wants none.
+pub const ENGRAM_EMBED_KEY_NONE: i32 = 0;
+/// A static API key: what a `bearer` file holds.
+pub const ENGRAM_EMBED_KEY_BEARER: i32 = 1;
+/// A capability key, 64 hex digits: what a `key` file holds.
+pub const ENGRAM_EMBED_KEY_CAPABILITY: i32 = 2;
+/// The service secret a capability key is derived from, under the
+/// specification's `label`: what a `secret` file holds.
+pub const ENGRAM_EMBED_KEY_SECRET: i32 = 3;
+
 // ── Which way a relationship is followed ────────────────────────────────
 
 /// Relationships that start at the node.
@@ -179,6 +204,31 @@ pub const ENGRAM_DIRECTION_BOTH: i32 = 2;
 pub const ENGRAM_FORMAT_PARQUET: i32 = 0;
 /// The Apache Arrow IPC file format.
 pub const ENGRAM_FORMAT_ARROW: i32 = 1;
+
+// ── What a statement changed ────────────────────────────────────────────
+
+/// `engram_result_change`: nodes created.
+pub const ENGRAM_CHANGE_NODES_CREATED: u32 = 0;
+/// `engram_result_change`: nodes deleted.
+pub const ENGRAM_CHANGE_NODES_DELETED: u32 = 1;
+/// `engram_result_change`: relationships created.
+pub const ENGRAM_CHANGE_RELATIONSHIPS_CREATED: u32 = 2;
+/// `engram_result_change`: relationships deleted, those a detach took among them.
+pub const ENGRAM_CHANGE_RELATIONSHIPS_DELETED: u32 = 3;
+/// `engram_result_change`: writes of a property, a removal of one that was there among them.
+pub const ENGRAM_CHANGE_PROPERTIES_SET: u32 = 4;
+/// `engram_result_change`: labels nodes gained.
+pub const ENGRAM_CHANGE_LABELS_ADDED: u32 = 5;
+/// `engram_result_change`: labels nodes lost.
+pub const ENGRAM_CHANGE_LABELS_REMOVED: u32 = 6;
+/// `engram_result_change`: indexes made.
+pub const ENGRAM_CHANGE_INDEXES_ADDED: u32 = 7;
+/// `engram_result_change`: indexes dropped.
+pub const ENGRAM_CHANGE_INDEXES_REMOVED: u32 = 8;
+/// `engram_result_change`: constraints made.
+pub const ENGRAM_CHANGE_CONSTRAINTS_ADDED: u32 = 9;
+/// `engram_result_change`: constraints dropped.
+pub const ENGRAM_CHANGE_CONSTRAINTS_REMOVED: u32 = 10;
 
 // ── The library's own counters ──────────────────────────────────────────
 

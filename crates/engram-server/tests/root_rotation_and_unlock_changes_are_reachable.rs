@@ -603,13 +603,13 @@ fn a_keystore_copied_before_a_change_of_unlock_opens_no_row_of_the_live_table() 
     // left anywhere in the live table's file, which is what a copy of the
     // keystore is tried against — not only in what a reader of the table,
     // which applies its appended changes, is shown (L-1777's review).
-    let before: Vec<Vec<u8>> = {
+    let before: Vec<(KeyId, engram_crypto::WrappedKey)> = {
         let table = FileKeyTable::open_read_only(&d.p("conf/keystore.table")).expect("the live key table");
         let mut rows = Vec::new();
         for realm in table.realms().expect("realms") {
             for id in table.keys(realm).expect("keys") {
                 if let Some(KeyRow::Live { wrapped, .. }) = table.get(id).expect("row") {
-                    rows.push(wrapped.bytes);
+                    rows.push((id, wrapped));
                 }
             }
         }
@@ -636,6 +636,9 @@ fn a_keystore_copied_before_a_change_of_unlock_opens_no_row_of_the_live_table() 
         .expect("the copy opens with the material it was taken under");
     let custodian = copy.custodian(Arc::new(SystemKeyRng::new()));
     let table = FileKeyTable::open_read_only(&d.p("conf/keystore.table")).expect("the live key table");
+    for (id, wrapped) in &before {
+        assert!(custodian.unwrap(*id, wrapped).is_ok(), "THE CONTROL: the copy does not open {id} as it was before the change");
+    }
     let mut live = 0;
     for realm in table.realms().expect("realms") {
         for id in table.keys(realm).expect("keys") {
@@ -650,7 +653,7 @@ fn a_keystore_copied_before_a_change_of_unlock_opens_no_row_of_the_live_table() 
     }
     assert!(live >= 3, "the live table holds no rows to try");
     let file = std::fs::read(d.p("conf/keystore.table")).expect("the live key table's file");
-    let left = before.iter().filter(|bytes| file.windows(bytes.len()).any(|w| w == bytes.as_slice())).count();
+    let left = before.iter().filter(|(_, row)| file.windows(row.bytes.len()).any(|w| w == row.bytes.as_slice())).count();
     assert_eq!(
         left,
         0,

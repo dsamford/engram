@@ -41,7 +41,7 @@ fn a_zone_id_datetimes_key_takes_its_offset_and_its_spelling_from_the_zone_table
     // Before the table is given: the offset and the spelling stored.
     assert_eq!(key(&dt_zone(500, 7, 0, "europe/paris")), IndexKey::datetime(500, 7, 0, Some("europe/paris")));
 
-    engram_store::set_zone_table(table);
+    engram_store::set_zone_table(table, "one");
     // Stored at offset 0 beside its zone, as a client's value was before the
     // decoder resolved zones: the zone's offset at the instant, and the
     // table's spelling.
@@ -52,6 +52,6 @@ fn a_zone_id_datetimes_key_takes_its_offset_and_its_spelling_from_the_zone_table
     // A zone the table does not know keeps what is stored beside it.
     assert_eq!(key(&dt_zone(500, 7, 1_800, "Mars/Olympus")), IndexKey::datetime(500, 7, 1_800, Some("Mars/Olympus")));
     // The first table given stands.
-    engram_store::set_zone_table(|_, _| (Some(0), Some("UTC")));
+    engram_store::set_zone_table(|_, _| (Some(0), Some("UTC")), "another");
     assert_eq!(key(&dt_zone(500, 7, 0, "europe/paris")), IndexKey::datetime(500, 7, 3_600, Some("Europe/Paris")));
 }

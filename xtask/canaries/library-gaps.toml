@@ -1,0 +1,20 @@
+# What a program that embeds the database is told names what the program can set.
+# Under a gate of ServerSeam's.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-program-is-told-of-a-server-it-does-not-have"
+gate = "D3"
+what = "a program that embeds the database and names no folder for LOAD CSV is told that a server's configuration lacks it"
+file = "crates/engram-graph/src/load_csv.rs"
+old = '''
+"LOAD CSV here: the security configuration this database was opened with names no folder ([load_csv] dir)"'''
+new = '''
+"LOAD CSV on this server: its configuration names no folder ([load_csv] dir)"'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_refusal_names_what_the_program_can_set"
+fn = "a_refusal_in_process_names_the_programs_own_way"
+expect = "it does not say where the folder is named"

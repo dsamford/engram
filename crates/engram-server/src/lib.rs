@@ -50,6 +50,7 @@ pub mod bao;
 pub mod auth;
 mod auth_pool;
 mod block_returns;
+mod warm_progress;
 mod warmset;
 pub mod command_line;
 pub mod config;
@@ -58,13 +59,19 @@ pub mod config;
 mod console;
 pub mod control;
 mod cpu_time;
+mod ends;
 mod fulltext_after;
+#[doc(hidden)]
+pub mod handed_back;
 pub mod host;
+pub mod own_embedder;
+pub mod key_copy;
 pub mod keystore;
 pub mod levers;
 mod memory_reclaim;
 mod pin_age;
 mod process_cpus;
+mod purge_age;
 mod seekset;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -82,6 +89,7 @@ mod service;
 mod resident;
 pub mod server_seam;
 pub mod tls;
+mod unmade;
 mod unwritten;
 mod statement_times;
 
@@ -156,10 +164,17 @@ pub fn apply_algo_ceilings(g: &engram_graph::Graph, get: impl Fn(&str) -> Option
 }
 
 pub mod backup;
+mod backup_rounds;
+pub mod backup_figures;
+pub mod built_in;
 pub mod paged_backup;
+pub mod databases;
 pub mod dataset;
 pub mod embed;
+mod embed_answer;
 pub mod export;
+mod export_places;
+pub mod csv_files;
 pub mod metrics;
 pub mod process;
 
@@ -211,6 +226,8 @@ pub mod counters {
     /// Bytes the reclaim evicted from the paged store's block cache by
     /// lowering its target.
     pub static MEMORY_RECLAIMED_CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Bytes of the workers' parsed statements the reclaim let go of.
+    pub static MEMORY_RECLAIMED_STATEMENT_CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
     /// Of them, bytes of blocks a reader held when they were evicted, which
     /// leave the process's memory when the reader lets go of them (ledger
     /// L-2396).
@@ -249,6 +266,19 @@ pub mod counters {
     /// seconds over the last ten minutes, less the band between the target
     /// and the reclaim line (ledger L-2390). A gauge.
     pub static MEMORY_RESTORE_RESERVE_MB: AtomicU64 = AtomicU64::new(0);
+    /// What is held for speed alone, the block cache, the property columns, the
+    /// relationship values and every adjacency table together, in bytes. A
+    /// gauge, set at each statistics report from the reading the memory line is
+    /// written from.
+    pub static MEMORY_KEPT_FOR_SPEED_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// The most [`MEMORY_KEPT_FOR_SPEED_BYTES`] has been set to. A gauge.
+    pub static MEMORY_KEPT_FOR_SPEED_HIGHEST_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// The property columns' budget, every graph's together, in bytes; the
+    /// relationship values' is the same again. A gauge, set at the start.
+    pub static MEMORY_COLUMN_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// The most one adjacency table may hold, in bytes, divided among the
+    /// realms held as the columns' budget is. A gauge, set at the start.
+    pub static MEMORY_ADJACENCY_TABLE_MOST_BYTES: AtomicU64 = AtomicU64::new(0);
     /// What the block cache holds resident, in bytes: the memory line's `cache`. A gauge (ledger L-2555), set at each statistics report from
     /// the reading the memory line is written from.
     pub static MEMORY_LINE_CACHE_RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -273,6 +303,9 @@ pub mod counters {
     /// What the property columns are charged, in bytes. A gauge (ledger L-2555), set at each statistics report from
     /// the reading the memory line is written from.
     pub static MEMORY_LINE_PROPERTY_COLUMN_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Of those, what the relationship property values kept are charged. A gauge (ledger L-2778), set at each statistics
+    /// report from the reading the memory line is written from.
+    pub static MEMORY_LINE_RELATIONSHIP_PROPERTY_BYTES: AtomicU64 = AtomicU64::new(0);
     /// Of those, what the columns' values hold on the heap past their slots. A gauge (ledger L-2555), set at each statistics report from
     /// the reading the memory line is written from.
     pub static MEMORY_LINE_PROPERTY_COLUMN_VALUE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -649,11 +682,28 @@ pub mod counters {
     pub static BACKUP_LAST_SUCCESS_SECONDS: AtomicU64 = AtomicU64::new(0);
     /// Backups of the paged store that failed (ledger L-2377): a `BACKUP
     /// STORE`'s once begun — refused before a byte was written, cut short by
-    /// a stop, or ended by an error — and a scheduled round's, begun or not
-    /// (no room on its directory's volume for its copy and its reserve, the
+    /// a stop, or ended by an error — and a scheduled round's, once a round
+    /// that did not stand when its first try ended, begun or not (no room on its directory's volume for its copy and its reserve, the
     /// volume unreadable, its start not taken by the audit trail). A
     /// scheduled round skipped because a backup was running is not one.
     pub static BACKUPS_FAILED: AtomicU64 = AtomicU64::new(0);
+    /// Paged merges put off so that a backup keeps its room, each
+    /// once for a reason, by `backup_rounds::WHY`: a round due within the
+    /// hour, or a backup that runs, a round's or one asked for by hand.
+    pub static COMPACTIONS_PUT_OFF_FOR_A_BACKUP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Paged merges that went ahead into the room a backup asks for,
+    /// by what made them urgent (`backup_rounds::URGENT`).
+    pub static COMPACTIONS_INTO_THE_BACKUP_RESERVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// The later tries of scheduled rounds that were refused: for want of room,
+    /// or for a paged merge that did not end. The round itself is counted once
+    /// in [`BACKUPS_FAILED`].
+    pub static BACKUP_ROUNDS_TRIED_AGAIN: AtomicU64 = AtomicU64::new(0);
+    /// When the backup schedule's next round is due, in Unix seconds: a gauge,
+    /// 0 with no schedule. Past while a round runs, or waits for a paged merge.
+    pub static BACKUP_NEXT_DUE_SECONDS: AtomicU64 = AtomicU64::new(0);
+    /// Why the backup schedule's last round did not back the store up, as its
+    /// place in `backup_rounds::NOT_RUN`: a gauge.
+    pub static BACKUP_NOT_RUN: AtomicU64 = AtomicU64::new(0);
 
     /// Completed derived-structure refresh passes, one per realm: each ask
     /// or tick runs a pass over each realm's graphs, whether or not anything
@@ -711,6 +761,22 @@ pub mod counters {
     /// the files stays in the segments until the volume has room for its
     /// pass.
     pub static HISTORY_PURGES_DECLINED_FOR_ROOM: AtomicU64 = AtomicU64::new(0);
+
+    /// Tries of a history purge that ran and did not finish it: its spill, its
+    /// checkpoint, its compaction or the log's rewrite failed, or a reader's
+    /// pin kept what it was to drop. Each has a line in the log and is tried
+    /// again.
+    pub static HISTORY_PURGES_FAILED: AtomicU64 = AtomicU64::new(0);
+
+    /// History purges asked again since they were owed and in nobody's hand:
+    /// the last pass ended without saying how, as by a panic (`purge_age`).
+    /// Each is one of [`HISTORY_PURGES_FAILED`] too.
+    pub static HISTORY_PURGES_ASKED_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+    /// How long, in milliseconds, a history purge has been owed, as the
+    /// statement watchdog last noted it (`purge_age`); 0 while none is. That
+    /// thread runs no purge, so one that hangs is seen too.
+    pub static HISTORY_PURGE_OWED_MS: AtomicU64 = AtomicU64::new(0);
 
     /// How long, in milliseconds, the history purge owed now has been held
     /// back by a reader's pin below its cut, as the maintenance thread last
@@ -821,9 +887,26 @@ pub mod counters {
     /// which counted these too, so a server with no share never fires the
     /// share's counter (L-1066).
     pub static PARALLEL_GRANTS_SHORT_OF_THEIR_REALMS_OWN_SLOTS: AtomicU64 = AtomicU64::new(0);
+    /// Parallel runs begun with no helper, by their statement's thread alone:
+    /// none of the slots was free, or one, which is that thread's own. Whoever
+    /// held the others: the two above are the realm's own hold alone.
+    pub static PARALLEL_RUNS_BEGUN_ALONE: AtomicU64 = AtomicU64::new(0);
+    /// Parallel runs given fewer slots than they asked for as they began, and
+    /// more of them later, between two of their morsels.
+    pub static PARALLEL_RUNS_JOINED_LATER: AtomicU64 = AtomicU64::new(0);
     /// Graphs opened again after being dropped, that went on from the commit
     /// sequence and commit point they were dropped at.
     pub static GRAPHS_RESUMED: AtomicU64 = AtomicU64::new(0);
+    /// Databases the server has beside its namespaces' homes, those stopped
+    /// among them: how many, and never whose or which.
+    pub static DATABASES: AtomicU64 = AtomicU64::new(0);
+    /// Of the rows of the list of databases, those closed because they
+    /// cannot be read or contradict something else. The log names each at a
+    /// start.
+    pub static DATABASES_CLOSED: AtomicU64 = AtomicU64::new(0);
+    /// Dropped databases whose rows can be read in the files, on a store that
+    /// is not encrypted at rest, until a purge that takes them is done.
+    pub static DATABASES_AWAITING_PURGE: AtomicU64 = AtomicU64::new(0);
     /// Graph resolutions that waited for another to make their graph ready
     /// to serve (remediation plan M23): a session's HELLO or LOGON, a
     /// `USE NAMESPACE` read, an administration command or the start's pass,
@@ -3194,6 +3277,13 @@ impl Dispatch {
     /// long turn of its own counts like any other, so a cascade of calls ends
     /// at `standby`.
     ///
+    /// SHORT OF MEMORY, one is called all the same while so many on duty sleep,
+    /// waiting on another's work ([`engram_graph::counters::STATEMENTS_WAITING`]),
+    /// that fewer than half of the engine workers' number are awake: it stands in
+    /// for a sleeper and adds nothing to what runs. Those that began to wait
+    /// before memory was short may be all that are on duty, and nobody answered
+    /// until what they wait for had ended.
+    ///
     /// On the hot path ([`Dispatch::ready`]), only where no worker was idle:
     /// one relaxed load a mailbox, bounded by the pool's width
     /// (`workers + standby`).
@@ -3220,10 +3310,7 @@ impl Dispatch {
             counters::STANDBY_CALLS_DECLINED_AT_A_SHARE.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if engram_graph::build_budget::RECLAIM_ACTIVE.load(Ordering::Acquire)
-            || engram_graph::interp::MEMORY_NARROWED.load(Ordering::Acquire)
-            || engram_graph::interp::MEMORY_CEILING_REACHED.load(Ordering::Acquire)
-        {
+        if engram_graph::memory_is_short() && !self.too_few_awake() {
             counters::STANDBY_CALLS_DECLINED_FOR_MEMORY.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -3242,6 +3329,14 @@ impl Dispatch {
             }
         }
         false
+    }
+
+    /// Whether fewer of the workers on duty are awake than the half of the
+    /// engine workers that never waits: the rest sleep on another's work.
+    fn too_few_awake(&self) -> bool {
+        let asleep = engram_graph::counters::STATEMENTS_WAITING.load(Ordering::Relaxed);
+        let awake = self.on_duty().saturating_sub(usize::try_from(asleep).unwrap_or(usize::MAX));
+        awake < self.workers - self.workers / 2
     }
 
     /// Whether a session of `realm` made ready now, `s` the dispatch's state
@@ -3322,6 +3417,17 @@ impl Dispatch {
             return true;
         }
         false
+    }
+
+    /// A standby worker whose turn has ended: off duty if nothing waits, and
+    /// then until it is called. Off duty it does not spin, so the permit it
+    /// found its turn under is given back first, as a worker that parks gives
+    /// its own back ([`Dispatch::next_turn`]). `false` — a stop was asked.
+    fn off_duty(&self, worker: usize, permit: &mut Option<control::SpinPermit<'_>>) -> bool {
+        if self.stand_down_if_idle(worker) {
+            *permit = None;
+        }
+        self.await_call(worker)
     }
 
     /// `worker` began a turn: its clock starts, unless the turn is the same
@@ -3495,7 +3601,8 @@ impl Dispatch {
     ///
     /// A worker that finds its turn by spinning keeps its permit, in
     /// `permit`, through the turn and into its next spin, and gives it back
-    /// when it parks or after a turn that served only sockets: a permit taken
+    /// when it parks, when it goes off duty ([`Dispatch::off_duty`]) or after
+    /// a turn that served only sockets: a permit taken
     /// and given back at every turn is a count every spinning thread writes
     /// twice a statement.
     fn next_turn<'c>(
@@ -3581,6 +3688,8 @@ impl Dispatch {
                         if warm && parked_at.elapsed() >= self.idle_grace {
                             warm = false;
                             engram_graph::let_go_of_this_threads_adjacency_tables();
+                            engram_graph::let_go_of_this_threads_folds();
+                            engram_cypher::regex::let_go_of_outdated_patterns();
                             #[cfg(test)]
                             self.idle_let_go.fetch_add(1, Ordering::Relaxed);
                         }
@@ -4947,7 +5056,7 @@ pub struct ServerConfig {
     /// and files are readable by the server's user alone (0700 and 0600 on
     /// unix).
     ///
-    /// Absolute, and neither inside the paged directory nor beside its log,
+    /// Absolute, and neither inside the paged directory nor inside its log's own,
     /// or the boot is refused ([`backup_schedule_admitted`]). Only a server
     /// that keeps a paged store and administration — one that authenticates
     /// — runs one.
@@ -4961,8 +5070,10 @@ pub struct ServerConfig {
     /// The complete backups the backup schedule keeps in its directory,
     /// newest first (`--backup-keep`, default **2**; at least 1).
     pub backup_keep: u32,
-    /// The MiB the backup schedule's directory's volume keeps free after a
-    /// round's copy (`--backup-reserve-mb`; default **`None`**: the larger of
+    /// The MiB the volume a backup is written to keeps free after its copy: a
+    /// round's of the backup schedule, a program's own, and, where this is set, a
+    /// `BACKUP STORE`'s, which needs room for the backup alone otherwise
+    /// (`--backup-reserve-mb`; default **`None`**: the larger of
     /// a twentieth of the volume and 20 GiB, judged at each round). A round
     /// is begun only with room for its copy — the store's segments, its log,
     /// and a tenth of the segments more — and this beside it: the directory
@@ -5008,6 +5119,12 @@ pub struct ServerConfig {
     /// member is recorded as read either way. Default **true**
     /// (`--no-writer-column-filter` turns it off, for comparison).
     pub writer_column_filter: bool,
+    /// Whether the distinct ids of a chunk's rows, which a condition, a page's
+    /// order and a grouping are each asked of once, are gathered in one list,
+    /// sorted and charged to the statement. Default **true**
+    /// (`--no-sorted-distinct-ids` turns it off, for comparison: they go
+    /// through a tree, which nothing charges).
+    pub sorted_distinct_ids: bool,
     /// Whether a writing clause of several driving rows, whose WHERE joins
     /// the label its MATCH walks to the row by an equality, reads that label
     /// once, keeps its members by the equalities' values, and has each row
@@ -5024,10 +5141,10 @@ pub struct ServerConfig {
     /// comparison: the hop then walks every relationship of its bound node,
     /// with the same rows).
     pub bound_end_seek: bool,
-    /// Whether a writing statement's start whose map has several keys,
-    /// none of them declared, is sought by its first key's undeclared
-    /// index, the one a read of the same map seeks, where that beats
-    /// walking the label. Default **true** (`--no-undeclared-map-seek`
+    /// Whether a writing statement's start whose map has several keys is
+    /// sought by the undeclared index of the key that names the fewest
+    /// nodes, where that beats walking the label, or beats its declared
+    /// keys. Default **true** (`--no-undeclared-map-seek`
     /// turns it off, for comparison: such a start then walks its label).
     pub undeclared_map_seek: bool,
     /// Whether a node or relationship record wider than 16 KiB is sealed at
@@ -5046,6 +5163,41 @@ pub struct ServerConfig {
     /// (`--no-hop-from-relationships` turns it off, for comparison: such a
     /// hop then walks the labels its WHERE implies, or every node).
     pub hop_from_relationships: bool,
+    /// Whether a hop from a start its pattern leaves alone, to a small label
+    /// or to nodes a key of its WHERE names, begins at those nodes where
+    /// their own relationships cost less to read than the walk the start is
+    /// left to. Default **true** (`--no-few-far-ends` turns it off, for
+    /// comparison: that walk answers, over every relationship of the graph
+    /// where the types' table is not held).
+    pub few_far_ends: bool,
+    /// Whether `RETURN DISTINCT n.k AS k ORDER BY k` over a hop is answered in
+    /// columns, as `ORDER BY n.k` is. Default **true**
+    /// (`--no-distinct-by-alias` turns it off, for comparison: the general
+    /// plan answers it, a row at a time).
+    pub distinct_by_alias: bool,
+    /// Whether the nodes of a walk that no cached column was lined up with are
+    /// judged a batch at a time, over the walk's own columns. Default **true**
+    /// (`--no-judged-by-batches` turns it off, for comparison: each node is asked
+    /// every condition by itself).
+    pub judged_by_batches: bool,
+    /// Whether a statement whose conditions could be asked over cached columns,
+    /// one of them not served as a commit publishes, waits for the commit, at
+    /// the most as long as the walk of its label would take and once in all.
+    /// Default **true** (`--no-wait-by-price` turns it off, for comparison: it
+    /// walks at once).
+    pub wait_by_price: bool,
+    /// Whether a cached property column is lined up with its label's nodes, and
+    /// one the cache lets go of is freed, with the cache's lock let go. Default
+    /// **true** (`--no-column-work-outside-lock` turns it off, for comparison:
+    /// both are done under the lock, and every short read and commit of the
+    /// graph waits for them).
+    pub column_work_outside_lock: bool,
+    /// Whether a list a statement's first clause collects (`WITH collect(v.p)
+    /// AS l`) is made first and put into the rest as a parameter, where the
+    /// rest reads it only by `IN` and is a shape the columnar pipeline takes.
+    /// Default **true** (`--no-list-prelude` turns it off, for comparison: the
+    /// general plan then answers such a statement).
+    pub list_prelude: bool,
     /// Whether the seed's column filter, and the test of a start whose label
     /// a `MATCH` walks, are made of the conjuncts the column evaluator takes,
     /// with the others left to the `WHERE`, and a seed a `LIMIT` bounds
@@ -5078,6 +5230,11 @@ pub struct ServerConfig {
     /// (`--no-staged-conjuncts` turns it off, for comparison: every conjunct
     /// is then evaluated over every member).
     pub staged_conjuncts: bool,
+    /// Whether, in a statement of several stages run over columns, each
+    /// condition of a later stage is asked as soon as every name it reads is
+    /// bound. Default **true** (`--no-stage-conditions-early` turns it off, for
+    /// comparison: they are asked after the stage's last hop).
+    pub stage_conditions_early: bool,
     /// Whether that per-node question is answered by a lock-free stamp filter
     /// rather than under the change log's lock. Default **true**.
     pub adj_change_filter: bool,
@@ -5257,6 +5414,15 @@ pub struct ServerConfig {
     /// The embedding providers `ai.text.embed` calls, by name — built from
     /// `--embed-provider` and installed on every graph (`Graph::set_embedder`).
     pub embedders: Vec<(String, std::sync::Arc<dyn engram_graph::embed::Embedder>)>,
+    /// The embedding functions of the program that embeds the database, by
+    /// name: installed on every graph beside `embedders`, each called on
+    /// threads of its own ([`own_embedder`]).
+    pub own_embedders: Vec<(String, std::sync::Arc<dyn engram_graph::embed::Embedder>)>,
+    /// The files of the server's own that its flags, or an embedded database's
+    /// options, name and no other field holds, an embedding provider's
+    /// credential among them: never a
+    /// statement's to read (`csv_files::own_places`).
+    pub files_of_flags: Vec<std::path::PathBuf>,
     /// Whether an anchored MATCH may SEEK a property range index instead of
     /// scanning the label. Default **true**.
     ///
@@ -5324,8 +5490,17 @@ pub struct ServerConfig {
     /// lives in its catalogue row, stamped when it was created, so a rolling
     /// change of this flag can never re-rank one that already exists.
     pub bm25_by_default: bool,
+    /// Whether a full-text question under Neo4j's names is read in the query
+    /// language. Default **true**. `--fulltext-plain-words` reads each as
+    /// plain words, its signs parting them: for a server whose clients hand
+    /// over what people type as it stands.
+    pub fulltext_query_language: bool,
     /// Direct adjacency probes tolerated in one epoch before a table may be
-    /// BUILT. Default **1024** (`DEGREE_TABLE_AFTER`).
+    /// BUILT. Default **1024** (`DEGREE_TABLE_AFTER`). A table of every node's
+    /// DEGREE waits besides until the direct answers of its direction and
+    /// types have read as many rows as its build walks, or a statement says it
+    /// will ask so many: a few nodes never pay for all. At `0` it does not
+    /// wait.
     ///
     /// The gate exists so a one-off query does not pay for a table it will use
     /// once. Its counter is reset whenever the epoch it is ticked with changes,
@@ -5428,6 +5603,11 @@ pub struct ServerConfig {
     /// stream at all, and until fix 91 it was reachable only from one
     /// integration test — so no pod run had ever put it on the other arm.
     pub prop_column_epoch_currency: bool,
+    /// Whether the distinct rows and the joined rows of the columnar pipeline,
+    /// told apart by one node or two, are found by sorting them where there are
+    /// many. Default **true** (`--no-sorted-keys` turns it off, for comparison:
+    /// a tree of keys then finds the same rows in the same order).
+    pub sorted_keys: bool,
     /// Whether a read-only statement the streaming pipeline refuses as a whole
     /// — a procedure `CALL` in the middle — streams its prefix up to the last
     /// `WITH` before that clause, instead of running every clause on the
@@ -5478,6 +5658,33 @@ pub struct ServerConfig {
     /// the arm to compare against — both must return the same rows.
     pub rel_predicate_pushdown: bool,
 
+    /// Read the first page of an ORDER BY by the keys of a declared index, of a
+    /// label or of the nodes an equality names, from the index's end or beginning
+    /// instead of reading and sorting all of them (ledger L-2780). Default
+    /// **true**; `--no-index-order-page` turns it off. The rows are the same.
+    pub index_order_page: bool,
+
+    /// Hold in a declared composite index every node that has its first property,
+    /// of whatever kind its values are and whether or not it has the others, and
+    /// seek it by its first two keys or more. Default **true**;
+    /// `--composites-of-strings-alone` holds the nodes whose values are all
+    /// strings, sought by all the keys: fewer entries in memory. The rows are the
+    /// same.
+    pub composites_of_every_kind: bool,
+
+    /// Make and seek a declared index over a property of relationships where a
+    /// pattern of one hop says a value or a range of it, instead of reading every
+    /// relationship of the type. Default **true**; `--no-relationship-indexes`
+    /// makes none. The rows are the same.
+    pub relationship_indexes: bool,
+
+    /// Gather the first page of an ORDER BY by a property of the nodes a
+    /// pattern's last hop reaches a part of the nodes before it at a time, each
+    /// reached node read once, instead of from every row of the pattern made
+    /// first. Default **true**; `--no-ordered-page-behind` turns it off. The rows
+    /// are the same.
+    pub ordered_page_behind: bool,
+
     /// Price a both-ends-bound multi-hop path from a measured first hop and a
     /// cached shape tail, instead of the written order. Default **false**: it
     /// wins on BI16 and loses more on BI8, and the per-partial estimate is the
@@ -5497,7 +5704,7 @@ pub struct ServerConfig {
     /// Fix 93 (strategy O4): the commit-time RE-STAMP for property columns
     /// whose property has no change log. Default FALSE — it is the one
     /// currency lever that can revive a stale column if a write path is
-    /// unaccounted, so it is opt-in until it has a differential of its own.
+    /// unaccounted, so it is opt-in.
     pub prop_column_restamp: bool,
     /// Ledger L-2217: whether a commit that touched a cached property column
     /// notes the nodes it changed, read again into the column at its next
@@ -5506,8 +5713,9 @@ pub struct ServerConfig {
     /// `prop_column_restamp` on, which is what carries a column past a
     /// commit at all. `--no-prop-column-fold` turns it off.
     pub prop_column_fold: bool,
-    /// The property-column cache's byte budget, in MiB. `None` keeps the
-    /// built-in [`engram_graph::PROP_COLUMN_BUDGET_BYTES`] (512 MiB);
+    /// The property-column cache's byte budget, in MiB. `None` takes a
+    /// sixteenth of the memory this process may use, at most the built-in
+    /// [`engram_graph::PROP_COLUMN_BUDGET_BYTES`] (1 GiB);
     /// `Some(0)` turns the cache OFF, which is the arm that prices the whole
     /// columnar family (fixes 18/19/28/33/35/41) against no cache at all —
     /// and a small budget is how the eviction path gets exercised on a real
@@ -5535,6 +5743,12 @@ pub struct ServerConfig {
     /// therefore attributed by comparing two BINARIES, which credits the whole
     /// delta between them to one fix.
     pub subquery_end_gather: bool,
+    /// Whether a column of values tested with `IN` against a constant list that
+    /// is not all strings is looked up in the list's sorted values. Default
+    /// **true** (`--no-column-in-lookup` turns it off, for comparison: each
+    /// value is then compared with each item). A thread-local, set on every
+    /// worker, as `subquery_end_gather` is.
+    pub column_in_lookup: bool,
     /// The label size past which a whole-label column read is declined
     /// (fix 118). Default **262,144** — `WHOLE_LABEL_READ_MAX`.
     ///
@@ -5750,6 +5964,14 @@ where
 /// `ScopedExec` contract is that `for_each` invokes `f` for every index, not
 /// that it uses any particular number of threads.
 ///
+/// # And ask again
+///
+/// What is free as a run begins says nothing of a moment later: two
+/// statements that begin together had one take every slot and the other run
+/// alone to its end, long after the first had handed them back. So a run
+/// given fewer than it asked for asks for the rest between its morsels, and
+/// never holds more than it asked for at first.
+///
 /// # The default preserves the analytical win
 ///
 /// The budget defaults to the configured width, so a lone analytical statement
@@ -5852,7 +6074,7 @@ fn made_ready(g: &Graph, keying: &MarkerKeying, columns: Option<engram_graph::Co
     // hand every session the values they withhold, and store new writes to
     // them in the clear.
     if let Some(cat) = columns {
-        if let Err(e) = g.under_maintenance_view(|| g.set_columns(cat)).and_then(|r| r) {
+        if let Err(e) = g.under_maintenance_view(|| g.set_columns_at_opening(cat)).and_then(|r| r) {
             engram_observe::log_error!(
                 "[engram-server] graph {}/{} is REFUSED: its encrypted properties could not be installed: {}; \
                  it is tried again when it is next opened",
@@ -5968,6 +6190,9 @@ fn made_ready(g: &Graph, keying: &MarkerKeying, columns: Option<engram_graph::Co
             n.0
         );
     }
+    // What its realm's budgets are shared by, from its counters: here, since
+    // its tenant's key may be asked for, and never under the holder's lock.
+    g.note_what_it_holds();
     true
 }
 
@@ -6162,13 +6387,20 @@ struct RealmSlots {
 
 impl RealmSlots {
     /// Take up to `want` slots within this realm's share, then from the pool.
+    #[cfg(test)]
     fn take(&self, want: usize) -> usize {
+        self.take_as(want, true)
+    }
+
+    /// [`RealmSlots::take`]; `first` where its run asks as it begins. A run
+    /// is counted short once, whatever it asks afterwards.
+    fn take_as(&self, want: usize, first: bool) -> usize {
         let (cap, total) = self.shares.cap_of_total();
         let mut held = self.held.load(Ordering::Acquire);
         let room = loop {
             let room = cap.saturating_sub(held).min(want);
             if room == 0 {
-                if want > 0 {
+                if want > 0 && first {
                     Self::short(cap < total);
                 }
                 return 0;
@@ -6181,7 +6413,7 @@ impl RealmSlots {
                 Err(h) => held = h,
             }
         };
-        if room < want {
+        if room < want && first {
             Self::short(cap < total);
         }
         let got = take_parallel_slots(room);
@@ -6254,6 +6486,63 @@ struct ThreadScopeExec {
     realm: Option<Arc<RealmSlots>>,
 }
 
+impl ThreadScopeExec {
+    /// Take up to `want` slots, as the run begins (`first`) or later.
+    fn ask(&self, want: usize, first: bool) -> usize {
+        match self.realm.as_deref() {
+            Some(r) => r.take_as(want, first),
+            None => take_parallel_slots(want),
+        }
+    }
+
+    /// The calling thread's part of a run: claim and run morsels until none is
+    /// left, and between them, while the run holds fewer slots than the `want`
+    /// it asked for, ask for the others. The first slot of a run is this
+    /// thread's own; each after it lets a helper start.
+    ///
+    /// Not before [`RAMP_AFTER`]: a run shorter than that would pay for a
+    /// thread that finds nothing left. And by this thread alone, which holds
+    /// the slots: a helper is there only where some were given.
+    fn call<'scope, 'env, 'f: 'env>(
+        &self,
+        s: &'scope std::thread::Scope<'scope, 'env>,
+        run: &'env Run<'f>,
+        want: usize,
+        slots: &mut SlotGuard<'_>,
+    ) {
+        let began = std::time::Instant::now();
+        let mut joined = false;
+        loop {
+            let i = run.cursor.fetch_add(1, Ordering::Relaxed);
+            if i >= run.n {
+                return;
+            }
+            (run.f)(i);
+            if slots.0 >= want || run.cursor.load(Ordering::Relaxed) >= run.n || began.elapsed() < RAMP_AFTER {
+                continue;
+            }
+            let more = self.ask(want - slots.0, false);
+            if more == 0 {
+                continue;
+            }
+            let helpers = slots.0.saturating_sub(1);
+            slots.0 += more;
+            run.spare.fetch_add(slots.0 - 1 - helpers, Ordering::AcqRel);
+            if !joined {
+                joined = true;
+                counters::PARALLEL_RUNS_JOINED_LATER.fetch_add(1, Ordering::Relaxed);
+            }
+            // One, which starts the others while there is work for them.
+            let unclaimed = run.n.saturating_sub(run.cursor.load(Ordering::Relaxed));
+            if unclaimed > run.pending.load(Ordering::Relaxed) && take_spare(&run.spare) {
+                run.live.fetch_add(1, Ordering::Relaxed);
+                run.pending.fetch_add(1, Ordering::Relaxed);
+                spawn_morsel_thread(s, move || work(s, run));
+            }
+        }
+    }
+}
+
 impl engram_graph::ScopedExec for ThreadScopeExec {
     fn width(&self) -> usize {
         self.width
@@ -6268,17 +6557,12 @@ impl engram_graph::ScopedExec for ThreadScopeExec {
             return;
         }
         // Take what the process can spare. Zero is a normal answer under load
-        // and means "run this one serially", not "fail".
-        let granted = match self.realm.as_deref() {
-            Some(r) => r.take(want),
-            None => take_parallel_slots(want),
-        };
-        let _slots = SlotGuard(granted, self.realm.as_deref());
+        // and means "begin this one serially", not "fail": what comes free
+        // later is asked for between its morsels (`call`).
+        let granted = self.ask(want, true);
+        let mut slots = SlotGuard(granted, self.realm.as_deref());
         if granted <= 1 {
-            for i in 0..n {
-                f(i);
-            }
-            return;
+            counters::PARALLEL_RUNS_BEGUN_ALONE.fetch_add(1, Ordering::Relaxed);
         }
         // THE CALLING THREAD WORKS, AND HELPERS START ONLY ONCE THE RUN HAS
         // OUTLASTED `RAMP_AFTER`. Every granted thread used to be spawned up
@@ -6291,17 +6575,19 @@ impl engram_graph::ScopedExec for ThreadScopeExec {
         // one — however long its first morsel is — has it join the work at
         // the ramp and start the rest, two at a time while the unclaimed
         // morsels outnumber the threads on them, so a large run reaches the
-        // full grant within a few spawn latencies of the ramp. The grant is
-        // held whole until the run ends.
+        // full grant within a few spawn latencies of the ramp. What it was
+        // granted, then and later, is held whole until the run ends.
         let run = Run {
             n,
             f,
             cursor: AtomicUsize::new(0),
             live: AtomicUsize::new(1),
             pending: AtomicUsize::new(0),
-            spare: AtomicUsize::new(granted - 1),
+            spare: AtomicUsize::new(granted.saturating_sub(1)),
             done: std::sync::Mutex::new(false),
             wake: std::sync::Condvar::new(),
+            disk_blocks: std::sync::atomic::AtomicU64::new(0),
+            disk_micros: std::sync::atomic::AtomicU64::new(0),
         };
         std::thread::scope(|s| {
             let shared = &run;
@@ -6310,11 +6596,17 @@ impl engram_graph::ScopedExec for ThreadScopeExec {
                 shared.pending.fetch_add(1, Ordering::Relaxed);
                 spawn_morsel_thread(s, move || ramp(s, shared));
             }
-            work(s, &run, false);
+            self.call(s, &run, want, &mut slots);
             // no morsel is left to claim: the ramp helper, if it is still
             // waiting, has nothing to join
             *run.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
             run.wake.notify_all();
+        });
+        // What the helpers read from the files is the statement's (ledger
+        // L-2782), and so its thread's.
+        engram_store::add_disk_reads(engram_store::DiskReads {
+            blocks: run.disk_blocks.load(Ordering::Relaxed),
+            micros: run.disk_micros.load(Ordering::Relaxed),
         });
     }
 }
@@ -6336,6 +6628,10 @@ struct Run<'f> {
     done: std::sync::Mutex<bool>,
     /// Wakes the ramp helper when `done` is set.
     wake: std::sync::Condvar,
+    /// The blocks the helpers read from segment files, each adding its own as
+    /// it ends, and the time inside those reads (ledger L-2782).
+    disk_blocks: std::sync::atomic::AtomicU64,
+    disk_micros: std::sync::atomic::AtomicU64,
 }
 
 /// How long a run goes on the calling thread alone before helpers join it. A
@@ -6367,12 +6663,13 @@ fn ramp<'scope, 'env, 'f: 'env>(s: &'scope std::thread::Scope<'scope, 'env>, run
         return;
     }
     drop(done);
-    work(s, run, true);
+    work(s, run);
 }
 
-/// Claim and run morsels until none is left. A helper (`spawns`) first starts
-/// up to two more while the unclaimed morsels outnumber the helpers already
-/// started but not yet claiming; the calling thread only works.
+/// A helper's part of a run: claim and run morsels until none is left, and
+/// before each start up to two more helpers while the unclaimed morsels
+/// outnumber the helpers already started but not yet claiming. The calling
+/// thread's part is `ThreadScopeExec::call`.
 ///
 /// # Why pending helpers, and not every thread on the run
 ///
@@ -6388,21 +6685,18 @@ fn ramp<'scope, 'env, 'f: 'env>(s: &'scope std::thread::Scope<'scope, 'env>, run
 fn work<'scope, 'env, 'f: 'env>(
     s: &'scope std::thread::Scope<'scope, 'env>,
     run: &'env Run<'f>,
-    spawns: bool,
 ) {
     // a helper is pending until its first claim
-    let mut first = spawns;
+    let mut first = true;
     loop {
-        if spawns {
-            for _ in 0..2 {
-                let unclaimed = run.n.saturating_sub(run.cursor.load(Ordering::Relaxed));
-                if unclaimed <= run.pending.load(Ordering::Relaxed) || !take_spare(&run.spare) {
-                    break;
-                }
-                run.live.fetch_add(1, Ordering::Relaxed);
-                run.pending.fetch_add(1, Ordering::Relaxed);
-                spawn_morsel_thread(s, move || work(s, run, true));
+        for _ in 0..2 {
+            let unclaimed = run.n.saturating_sub(run.cursor.load(Ordering::Relaxed));
+            if unclaimed <= run.pending.load(Ordering::Relaxed) || !take_spare(&run.spare) {
+                break;
             }
+            run.live.fetch_add(1, Ordering::Relaxed);
+            run.pending.fetch_add(1, Ordering::Relaxed);
+            spawn_morsel_thread(s, move || work(s, run));
         }
         let i = run.cursor.fetch_add(1, Ordering::Relaxed);
         if first {
@@ -6413,6 +6707,11 @@ fn work<'scope, 'env, 'f: 'env>(
             break;
         }
         (run.f)(i);
+    }
+    let read = engram_store::take_disk_reads();
+    if read.blocks > 0 {
+        run.disk_blocks.fetch_add(read.blocks, Ordering::Relaxed);
+        run.disk_micros.fetch_add(read.micros, Ordering::Relaxed);
     }
 }
 
@@ -6740,12 +7039,12 @@ pub fn row_budget_weakened(budget: Option<usize>, list_values: Option<usize>) ->
     match (budget, list_values) {
         (Some(_), _) => None,
         (None, Some(v)) if v > 0 => Some(
-            "row budget: unlimited (--row-budget 0) — one statement may materialise any number of \
+            "row budget: unlimited (--row-budget 0, the setting `row_budget` = none) — one statement may materialise any number of \
              rows until the process is out of memory"
                 .into(),
         ),
         (None, _) => Some(
-            "row budget: unlimited (--row-budget 0) — one statement may materialise any number of \
+            "row budget: unlimited (--row-budget 0, the setting `row_budget` = none) — one statement may materialise any number of \
              rows, and build a list of any length, until the process is out of memory"
                 .into(),
         ),
@@ -7052,8 +7351,8 @@ pub const BACKUP_EVERY_LEAST_SECS: u64 = 60;
 /// The refusal of a backup schedule that cannot run as it was asked for
 /// (ledger L-2377, [`ServerConfig::backup_dir`]), under any profile: a
 /// period under [`BACKUP_EVERY_LEAST_SECS`], none kept, a directory that is
-/// not absolute, or one inside the paged directory `paged_dir` or beside its
-/// log (in `wal_dir`, or with none in the paged directory) — which
+/// not absolute, or one inside the paged directory `paged_dir` or inside its
+/// log's own (`wal_dir`, unless that holds the paged directory too) — which
 /// `BACKUP STORE` refuses for each backup, and which is kinder refused at the
 /// start than at the first round; a server with no paged store; and one that
 /// does not authenticate, which keeps no administration for the schedule to
@@ -7096,10 +7395,10 @@ pub fn backup_schedule_admitted(
             .into());
     };
     let log = wal_dir.unwrap_or(paged);
-    if paged_backup::within(dir, paged) || paged_backup::within(dir, log) {
+    if paged_backup::inside_the_store(dir, paged, log) {
         return Err(format!(
             "the backup schedule's directory {} (--backup-dir, backup_dir) is inside the paged store's directory or \
-             beside its log: a backup goes to another place than the store's own",
+             inside its log's own: a backup goes to another place than the store's",
             dir.display()
         ));
     }
@@ -7220,7 +7519,10 @@ mod backup_schedule {
         Ask { dir: Some(&inside), ..can }.refused("inside the paged store", "inside the paged store");
         Ask { dir: Some(&inside), wal: Some(&wal), ..can }.refused("inside the paged store, its log apart", "inside the paged store");
         let beside = wal.join("b");
-        Ask { dir: Some(&beside), wal: Some(&wal), ..can }.refused("beside the log", "beside its log");
+        Ask { dir: Some(&beside), wal: Some(&wal), ..can }.refused("inside the log's own", "inside its log's own");
+        // The log laid beside the store: the directory that holds both, and the backups, is no log's own.
+        assert_eq!(Ask { wal: Some(&dirs.0), ..can }.admitted(), Ok(()), "store, log and backups side by side");
+        Ask { dir: Some(&inside), wal: Some(&dirs.0), ..can }.refused("inside a store beside its log", "inside the paged store");
         Ask { security: None, ..can }.refused("no security configuration", "authentication");
         Ask { security: Some(&off), ..can }.refused("authentication off", "authentication");
     }
@@ -7453,8 +7755,8 @@ fn boot_weakenings(
     } else {
         if cfg.row_budget.is_none() {
             out.push(
-                "row budget: none — one statement may materialise any number of rows until the process is out of \
-                 memory"
+                "row budget: none (--row-budget 0, the setting `row_budget` = none) — one statement may materialise any \
+                 number of rows until the process is out of memory"
                     .to_string(),
             );
         }
@@ -8210,6 +8512,158 @@ pub fn auto_derived_index_bytes(named_mb: Option<usize>) -> u64 {
     derive_derived_index_bytes(budget_ceiling_bytes(named_mb))
 }
 
+/// What the process may keep for SPEED alone by a budget, in bytes: what a
+/// statement would otherwise read again from disk or from the records
+/// ([`kept_for_speed`]). The adjacency tables are not among them: their figure
+/// is the most ONE table may hold ([`derive_adj_table_max_entries`]), and what
+/// they hold together no figure bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptForSpeed {
+    /// The paged store's block cache (`--paged-cache-mb`).
+    pub block_cache: u64,
+    /// The property columns of every graph (`--prop-column-budget-mb`).
+    pub columns: u64,
+    /// The relationship property values kept beside them, held to the same
+    /// figure.
+    pub relationship_values: u64,
+}
+
+/// The ceiling from which each part has its whole figure.
+const WHOLE_SHARES_FROM: u64 = 16 << 30;
+
+/// WHAT EACH PART MAY KEEP, for a process that may use `ceiling_bytes`: a
+/// quarter of it for the block cache and a sixteenth each for the property
+/// columns and the relationship values, each at most the figure it has at
+/// 16 GiB. The one table of them: every default is taken from here.
+///
+/// | ceiling | block cache | columns | relationship values |
+/// |---|---|---|---|
+/// | 1 GiB | 256 MiB | 64 | 64 |
+/// | 2 GiB | 512 MiB | 128 | 128 |
+/// | 4 GiB | 1,024 MiB | 256 | 256 |
+/// | 8 GiB | 2,048 MiB | 512 | 512 |
+/// | 16 GiB | 4,096 MiB | 1,024 | 1,024 |
+///
+/// THE PARTS ARE SIZED TOGETHER. A block cache of 4 GiB whatever the ceiling is
+/// twice a ceiling of 2 GiB: full, as a start leaves it, it takes the process
+/// to where every statement is refused. The three are 3/8 of the ceiling
+/// together, which leaves the statements, the indexes, the memberships and the
+/// adjacency tables room under the line the memory reclaim cuts to.
+///
+/// `None`, where neither the platform nor the operator says what the process
+/// may use: the figures of 16 GiB. Pure, so it is testable at any ceiling.
+#[must_use]
+pub fn kept_for_speed(ceiling_bytes: Option<u64>) -> KeptForSpeed {
+    let ceiling = ceiling_bytes.unwrap_or(WHOLE_SHARES_FROM).min(WHOLE_SHARES_FROM);
+    KeptForSpeed {
+        block_cache: ceiling / 4,
+        columns: ceiling / 16,
+        relationship_values: ceiling / 16,
+    }
+}
+
+/// What [`kept_for_speed`] is sized from: the memory the platform lets this
+/// process use, or what `named_mb` names where that is lower; `None` where the
+/// platform says nothing and nothing is named. Named alone, it counts up to
+/// where the parts are whole: nothing says that there is more.
+fn speed_ceiling_bytes(named_mb: Option<usize>) -> Option<u64> {
+    let platform = process_memory::ceiling();
+    match platform {
+        Some((may_use, _)) => Some(named_below(named_mb, may_use).unwrap_or(may_use)),
+        None => named_below(named_mb, u64::MAX).map(|named| named.min(WHOLE_SHARES_FROM)),
+    }
+}
+
+/// The block cache's budget where `--paged-cache-mb` gives none, in MiB, beside
+/// `--memory-max-mb` or none: what the server opens its store with, and what it
+/// tells a client that asks.
+#[must_use]
+pub fn auto_paged_cache_mb(memory_max_mb: Option<usize>) -> usize {
+    usize::try_from(kept_for_speed(speed_ceiling_bytes(memory_max_mb)).block_cache >> 20).unwrap_or(usize::MAX)
+}
+
+/// The start's line on what is kept for speed by a budget ([`kept_for_speed`]):
+/// each part's figure as it stands, a flag's or the default. `paged_cache_mb`:
+/// of a server over a paged directory, which alone has a block cache.
+#[must_use]
+pub fn kept_for_speed_said(paged_cache_mb: Option<usize>, cfg: &ServerConfig) -> String {
+    let cache = paged_cache_mb.map_or_else(|| "no block cache".to_string(), |mb| format!("a block cache of {mb} MiB"));
+    let columns = cfg.prop_column_budget_mb.unwrap_or_else(|| auto_prop_column_bytes(budget_memory_named(cfg)) >> 20);
+    let projections = auto_projection_bytes(budget_memory_named(cfg)) >> 20;
+    format!(
+        "kept for speed at most: {cache}, {columns} MiB of property columns, {columns} MiB of relationship property values \
+         and {projections} MiB of graph algorithms' projections"
+    )
+}
+
+/// What the projections kept of graph algorithms may hold, every graph's
+/// together and each counted with its reverse, on a process that may use
+/// `ceiling_bytes`: a sixteenth of it, however large it is, since one of a large
+/// graph is a single structure of gigabytes. 128 MiB at 2 GiB, 512 at 8, 1,024
+/// at 16, 4,096 at 64. `None`, where nothing says how much that is: the figure of
+/// 16 GiB. Pure, so it is testable at any ceiling.
+#[must_use]
+pub fn derive_projection_bytes(ceiling_bytes: Option<u64>) -> u64 {
+    ceiling_bytes.unwrap_or(WHOLE_SHARES_FROM) / 16
+}
+
+/// [`derive_projection_bytes`] of the memory this process may use, or of what
+/// `named_mb` names where that is lower: what the boot sets
+/// (`engram_graph::algo::set_kept_projection_bound`).
+#[must_use]
+pub fn auto_projection_bytes(named_mb: Option<usize>) -> u64 {
+    derive_projection_bytes(speed_ceiling_bytes(named_mb))
+}
+
+/// The least memory a server is promised to serve under. Less is not refused.
+const PROMISED_FROM: u64 = 1 << 30;
+
+/// The start's line on a server that may use less than 1 GiB: `None` at that
+/// and above. Pure, so it is testable at any ceiling.
+#[must_use]
+pub fn small_ceiling_said(ceiling_bytes: u64) -> Option<String> {
+    (ceiling_bytes < PROMISED_FROM).then(|| {
+        format!(
+            "this server may use {} MiB of memory, and under {} MiB it is not promised to answer every statement; \
+             it starts all the same",
+            ceiling_bytes >> 20,
+            PROMISED_FROM >> 20
+        )
+    })
+}
+
+/// [`small_ceiling_said`] of what this process may use beside
+/// `--memory-max-mb`; `None` too where nothing says how much that is.
+#[must_use]
+pub fn auto_small_ceiling_said(memory_max_mb: Option<usize>) -> Option<String> {
+    speed_ceiling_bytes(memory_max_mb).and_then(small_ceiling_said)
+}
+
+/// The property-column budget for a process that may use `ceiling_bytes`:
+/// [`kept_for_speed`]'s part of it, a sixteenth, and at most the engine's own
+/// ([`engram_graph::PROP_COLUMN_BUDGET_BYTES`], 1 GiB), which 16 GiB and more
+/// give. The relationship property values kept are held to the same figure
+/// beside it. Pure, so it is testable at any ceiling.
+#[must_use]
+pub fn derive_prop_column_bytes(ceiling_bytes: u64) -> usize {
+    column_bytes_of(Some(ceiling_bytes))
+}
+
+fn column_bytes_of(ceiling_bytes: Option<u64>) -> usize {
+    usize::try_from(kept_for_speed(ceiling_bytes).columns)
+        .unwrap_or(usize::MAX)
+        .min(engram_graph::PROP_COLUMN_BUDGET_BYTES)
+}
+
+/// [`derive_prop_column_bytes`] of the memory this process may use, or of the
+/// memory `named_mb` names where that is lower ([`budget_memory_named`] of
+/// the configuration): what the boot divides among the graphs held where
+/// `prop_column_budget_mb` sets no figure.
+#[must_use]
+pub fn auto_prop_column_bytes(named_mb: Option<usize>) -> usize {
+    column_bytes_of(speed_ceiling_bytes(named_mb))
+}
+
 /// The statement cache's part of the memory this process may use (L-1186):
 /// every worker's cache together holds at most this fraction of the
 /// ceiling. Each scope's own bounds alone — 1,024 statements and 8 MiB of
@@ -8245,6 +8699,36 @@ pub fn derive_statement_cache_bytes(ceiling_bytes: u64) -> u64 {
 #[must_use]
 pub fn auto_statement_cache_bytes(named_mb: Option<usize>) -> u64 {
     derive_statement_cache_bytes(budget_ceiling_bytes(named_mb))
+}
+
+/// The audit records' part of the memory this process may use that wait past
+/// their retention for an export (ledger L-2766): the chain is held in memory
+/// as well as in its file, so one bound serves for both.
+const UNSENT_AUDIT_SHARE_DIVISOR: u64 = 64;
+
+/// The least those records may take, on however small a host: days of an
+/// ordinary server's records.
+const MIN_UNSENT_AUDIT_BYTES: u64 = 64 << 20;
+
+/// The most they may take, on however large a host.
+const MAX_UNSENT_AUDIT_BYTES: u64 = 1 << 30;
+
+/// The bytes of the audit chain that may wait, past their retention, for an
+/// export that is not taking them, on a process that may use
+/// `ceiling_bytes`: a sixty-fourth of it — 256 MiB at 16 GiB — and at least
+/// 64 MiB, at most 1 GiB. `[audit] export_unsent_max_mb` says otherwise.
+/// Pure, so it is testable at any ceiling.
+#[must_use]
+pub fn derive_unsent_audit_bytes(ceiling_bytes: u64) -> u64 {
+    (ceiling_bytes / UNSENT_AUDIT_SHARE_DIVISOR).clamp(MIN_UNSENT_AUDIT_BYTES, MAX_UNSENT_AUDIT_BYTES)
+}
+
+/// [`derive_unsent_audit_bytes`] of the memory this process may use, or of
+/// the memory ceiling it is held to where that is lower.
+#[must_use]
+pub fn auto_unsent_audit_bytes() -> u64 {
+    let held_to = engram_graph::interp::MEMORY_MAX_MB.load(std::sync::atomic::Ordering::Relaxed);
+    derive_unsent_audit_bytes(budget_ceiling_bytes(usize::try_from(held_to).ok()))
 }
 
 /// Each worker's statement cache: `entries` statements a scope
@@ -8457,16 +8941,24 @@ impl Default for ServerConfig {
             precision_locking: true,
             lazy_stale_serve: true,
             writer_column_filter: true,
+            sorted_distinct_ids: true,
             writer_clause_scan: true,
             bound_end_seek: true,
             undeclared_map_seek: true,
             seal_wide_records_in_chunks: false,
             hop_from_relationships: true,
+            few_far_ends: true,
+            distinct_by_alias: true,
+            judged_by_batches: true,
+            wait_by_price: true,
+            column_work_outside_lock: true,
+            list_prelude: true,
             seed_filter_by_conjunct: true,
             bind_at_the_breaker: true,
             windowed_expansion: true,
             rel_seed_table_ask: true,
             staged_conjuncts: true,
+            stage_conditions_early: true,
             adj_change_filter: true,
             single_node_stale_walk: true,
             single_flight_repair: false,
@@ -8493,6 +8985,8 @@ impl Default for ServerConfig {
             statement_growth_exact: false,
             metrics_addr: None,
             embedders: Vec::new(),
+            own_embedders: Vec::new(),
+            files_of_flags: Vec::new(),
             property_seek: true,
             algo_parallel: true,
             algo_node_ceiling: engram_graph::algo::NODE_CEILING,
@@ -8503,6 +8997,7 @@ impl Default for ServerConfig {
             trigram_indexes: true,
             bm25_scoring: true,
             bm25_by_default: true,
+            fulltext_query_language: true,
             label_scoped_indexes: true,
             degree_table_after: 1024,
             adj_overlay_fold: 4096,
@@ -8522,6 +9017,7 @@ impl Default for ServerConfig {
             fold_hoist_after: engram_graph::pipeline::FOLD_HOIST_AFTER_DEFAULT,
             fold_symmetry_breaking: true,
             prop_column_epoch_currency: true,
+            sorted_keys: true,
             prefix_streaming: true,
             exists_semi_seek: true,
             ordered_range_seek: true,
@@ -8529,6 +9025,10 @@ impl Default for ServerConfig {
             sought_rows_from_columns: true,
             block_returns: true,
             rel_predicate_pushdown: true,
+            index_order_page: true,
+            composites_of_every_kind: true,
+            relationship_indexes: true,
+            ordered_page_behind: true,
             path_estimate: false,
             expand_truncation: false,
             // Fix 93 (O4): opt-in, see the field's doc.
@@ -8537,6 +9037,7 @@ impl Default for ServerConfig {
             prop_column_budget_mb: None,
             walk_note_age_ms: None,
             subquery_end_gather: true,
+            column_in_lookup: true,
             whole_label_read_max: 0,
             match_start_chunk: None,
             wide_column_mb: None,
@@ -8682,6 +9183,9 @@ pub struct Served {
     /// The declared coordinates the catalogue holds retired, left out of the
     /// count; a recount holds it while it counts.
     retired: Mutex<std::collections::BTreeSet<(Realm, Namespace)>>,
+    /// The databases of the namespaces served, whose numbers stand here and
+    /// never in the registry (see [`databases`]).
+    databases: Arc<databases::Databases>,
 }
 
 impl Served {
@@ -8691,7 +9195,14 @@ impl Served {
             realms: engram_authz::RealmsServed::new(tenant_realms(&registry, &std::collections::BTreeSet::new())),
             registry: arc_swap::ArcSwap::from_pointee(registry),
             retired: Mutex::new(std::collections::BTreeSet::new()),
+            databases: Arc::new(databases::Databases::default()),
         }
+    }
+
+    /// The databases of the namespaces served: empty until a start has read
+    /// the list.
+    pub fn databases(&self) -> &Arc<databases::Databases> {
+        &self.databases
     }
 
     /// The registry as it is now.
@@ -8833,6 +9344,9 @@ pub(crate) struct Booted {
     /// ([`auto_statement_cache_bytes`] of [`budget_memory_named`]), or
     /// `None` where none is kept (`statement_cache` is 0).
     pub(crate) statement_cache_budget: Option<u64>,
+    /// The backups the program takes of its own paged store, where no session
+    /// authenticates: with one that does, `BACKUP STORE` is a right.
+    pub(crate) own_backups: Option<admin::OwnBackups>,
 }
 
 /// Where a boot's ambient settings come from: the process's environment, or
@@ -8881,7 +9395,9 @@ pub(crate) fn boot_recorder(
     stop: Arc<control::Control>,
 ) -> impl Fn(Realm, engram_audit::AuditEvent) -> Result<(), String> + Send + 'static {
     move |realm, event| match &trail {
-        Some(t) => match t.durable_unless(realm, None, None, event, Duration::from_secs(10), &|| stop.stopping()) {
+        Some(t) => match unmade::before_the_act(|| {
+            t.durable_unless(realm, None, None, event, Duration::from_secs(10), &|| stop.stopping())
+        }) {
             Ok(_) => Ok(()),
             Err(_) if stop.stopping() => Err("the database is stopping".into()),
             Err(e) => Err(e.to_string()),
@@ -9275,6 +9791,10 @@ pub(crate) fn boot(
     // before the audit trail opens, so the configuration's record names every
     // stored grant this release does not enforce among the weakened defaults
     // this boot runs with (H3).
+    // What writes the catalogue's namespace, where no administration holds
+    // it: the list of databases is there, and where nobody logs on anybody
+    // may make one.
+    let mut open_cap: Option<engram_store::SystemWriteCap> = None;
     let loaded: Option<admin::Loaded> = match (security.as_ref(), registry.as_ref(), system_cap) {
         (Some(sec), Some(reg), Some(cap)) if sec.auth.mode == config::AuthMode::Required => {
             let base = sec
@@ -9306,6 +9826,7 @@ pub(crate) fn boot(
                         paged_dir,
                         read_bytes_per_sec: u64::from(cfg.background_write_mb_per_sec) << 20,
                         control: Arc::clone(ctl),
+                        reserve_bytes: cfg.backup_reserve_mb.map(|mb| mb.saturating_mul(1 << 20)),
                     }),
                 },
                 Box::new(move |gone: admin::Gone| match gone {
@@ -9327,6 +9848,11 @@ pub(crate) fn boot(
                                 done.indexes_forgotten
                             );
                         }
+                    }
+                    // A database's, whose rows wait for no purge of its own.
+                    admin::Gone::Database(r, n) => {
+                        forget_graph(&evict_cache, &evict_slots, (r, n), &evict_statements);
+                        let _ = engram_graph::database_info::complete_database_drop(&evict_store, evict_dir.as_deref(), r, n);
                     }
                     // The same for one graph (remediation plan NEW-3): its
                     // caches, its loaded indexes, its sidecars and its rows;
@@ -9368,10 +9894,84 @@ pub(crate) fn boot(
             for n in admin::settle_catalogue(&store, &reg.load(), &cap).map_err(std::io::Error::other)? {
                 engram_observe::log_line!("[engram] {}", engram_observe::escape_for_log(&n));
             }
+            open_cap = Some(cap);
+            None
+        }
+        (Some(_), Some(_), Some(cap)) => {
+            open_cap = Some(cap);
             None
         }
         _ => None,
     };
+    // The list of databases, in every security mode and with none, before
+    // anything is served and once the namespaces declared by statement are in
+    // the registry: from here on no number a client names reaches one.
+    let databases = registry
+        .as_ref()
+        .map_or_else(|| Arc::new(databases::Databases::default()), |r| Arc::clone(r.databases()));
+    if let Some(sec) = security.as_ref() {
+        databases.set_most(sec.limits.databases_per_namespace);
+        databases.set_drops(sec.limits.database_drops_per_day, sec.limits.dropped_databases_purge_minutes);
+    }
+    {
+        let declared = registry.as_ref().map(|r| Arc::clone(&*r.load()));
+        for n in databases.read(&store, declared.as_deref()).map_err(std::io::Error::other)? {
+            engram_observe::log_warn!("[engram] {}", engram_observe::escape_for_log(&n));
+        }
+        let (served, closed) = databases.count();
+        if served + closed > 0 && !engram_bolt::server::databases_are_served() {
+            engram_observe::log_warn!(
+                "[engram-server] the store holds {} database(s) beside its namespaces' homes, and this build serves \
+                 none of them: they are kept as they are, and go only with their home or their realm",
+                served + closed
+            );
+        } else if served + closed > 0 {
+            engram_observe::log_line!("[engram-server] {served} database(s) beside the namespaces' homes, {closed} closed");
+        }
+    }
+    // What makes and lists databases where nobody logs on. An embedding with
+    // no security configuration has no registry, and any number a session
+    // names is a graph there; what writes the list needs one that declares
+    // the catalogue's namespace, and that is all this one is asked.
+    engram_graph::set_snapshot_pin_max_ms(
+        security.as_ref().map_or(engram_graph::DEFAULT_SNAPSHOT_PIN_MAX_SECS, |s| s.limits.snapshot_pin_max_secs).saturating_mul(1000),
+    );
+    let ends = Arc::new(ends::Ends::new(store.clone(), Arc::clone(&statement_caches)));
+    let open_databases: Option<Arc<dyn engram_bolt::server::OpenDatabases>> = {
+        let writer = match (open_cap, registry.as_ref()) {
+            (Some(cap), Some(r)) => Some((Arc::clone(&*r.load()), cap)),
+            (_, None) => served_coordinates(realm, ns, &config::SecurityConfig::default())
+                .ok()
+                .and_then(|(reg, cap)| cap.map(|cap| (Arc::new(reg), cap))),
+            _ => None,
+        };
+        writer.map(|(declared, cap)| {
+            let (graphs, slots) = (Arc::clone(&cache), Arc::clone(&realm_slots));
+            let (statements, dir, of) = (Arc::clone(&statement_caches), cfg.paged_dir.clone(), store.clone());
+            let open = admin::OpenDatabases {
+                store: store.clone(),
+                declared,
+                cap,
+                databases: Arc::clone(&databases),
+                ends: Arc::clone(&ends),
+                evict: Box::new(move |r, n| {
+                    forget_graph(&graphs, &slots, (r, n), &statements);
+                    let _ = engram_graph::database_info::complete_database_drop(&of, dir.as_deref(), r, n);
+                }),
+            };
+            for n in open.finish_database_drops() {
+                engram_observe::log_warn!("[engram] {}", engram_observe::escape_for_log(&n));
+            }
+            Arc::new(open) as Arc<dyn engram_bolt::server::OpenDatabases>
+        })
+    };
+    // And where somebody does: what a stop left of a database's drop goes on,
+    // before anything is served.
+    if let Some(l) = loaded.as_ref() {
+        for n in l.admin.finish_database_drops(unix_ms()) {
+            engram_observe::log_warn!("[engram] {}", engram_observe::escape_for_log(&n));
+        }
+    }
     // Every weakened default, in the one list (remediation plan M33): printed
     // here, line by line, and the configuration's record below is the same
     // list, so a weakening said at boot is on the record and none is on the
@@ -9382,7 +9982,12 @@ pub(crate) fn boot(
         &cfg,
         BootFacts {
             at_rest: match (store.at_rest(), security.as_deref(), data_dir) {
-                (Some(_), Some(sec), Some(dir)) => at_rest::weakened(sec, dir, cfg.wal_dir.as_deref().map(std::path::Path::new)),
+                (Some(ar), Some(sec), Some(dir)) => at_rest::weakened(
+                    sec,
+                    dir,
+                    cfg.wal_dir.as_deref().map(std::path::Path::new),
+                    Some(ar.ring()),
+                ),
                 // A durable store served in the clear, `at_rest` left unset:
                 // a directory that held plaintext, which the encryption
                 // decision left so, or a store a program opened itself. The
@@ -9464,8 +10069,8 @@ pub(crate) fn boot(
                             |p| format!("{} record(s) found kept as {}", lost.found_records, p.display())
                         )
                     );
-                    trail
-                        .durable(
+                    unmade::before_the_act(|| {
+                        trail.durable(
                             engram_authz::SYSTEM_REALM,
                             None,
                             None,
@@ -9475,6 +10080,7 @@ pub(crate) fn boot(
                             ),
                             Duration::from_secs(30),
                         )
+                    })
                         .map_err(|e| {
                             std::io::Error::other(format!(
                                 "the acceptance of a lost log could not be put on the audit trail, and nothing is \
@@ -9639,11 +10245,15 @@ pub(crate) fn boot(
     if let Some(ar) = store.at_rest() {
         ar.set_seal_wide_records_in_chunks(cfg.seal_wide_records_in_chunks);
     }
-    let resolver: Arc<engram_bolt::GraphResolver> = {
+    // Opens a graph by its coordinate, or, where the last says so, a database
+    // of the list: two doors to one builder, and what one opens the other
+    // refuses.
+    let opens: Arc<databases::Opens> = {
         let column_policy = administration.as_ref().map(|a| a.policy());
         let cache = Arc::clone(&cache);
         let keying = Arc::clone(&keying);
         let registry = registry.clone();
+        let databases = Arc::clone(&databases);
         let store = store.clone();
         let row_budget = cfg.row_budget;
         let list_values = cfg.security.as_ref().and_then(|s| s.limits.list_values);
@@ -9655,15 +10265,23 @@ pub(crate) fn boot(
         let precision_locking = cfg.precision_locking;
         let lazy_stale_serve = cfg.lazy_stale_serve;
         let writer_column_filter = cfg.writer_column_filter;
+        let sorted_distinct_ids = cfg.sorted_distinct_ids;
         let writer_clause_scan = cfg.writer_clause_scan;
         let bound_end_seek = cfg.bound_end_seek;
         let undeclared_map_seek = cfg.undeclared_map_seek;
         let hop_from_relationships = cfg.hop_from_relationships;
+        let few_far_ends = cfg.few_far_ends;
+        let distinct_by_alias = cfg.distinct_by_alias;
+        let judged_by_batches = cfg.judged_by_batches;
+        let wait_by_price = cfg.wait_by_price;
+        let column_work_outside_lock = cfg.column_work_outside_lock;
+        let list_prelude = cfg.list_prelude;
         let seed_filter_by_conjunct = cfg.seed_filter_by_conjunct;
         let bind_at_the_breaker = cfg.bind_at_the_breaker;
         let windowed_expansion = cfg.windowed_expansion;
         let rel_seed_table_ask = cfg.rel_seed_table_ask;
         let staged_conjuncts = cfg.staged_conjuncts;
+        let stage_conditions_early = cfg.stage_conditions_early;
         let adj_change_filter = cfg.adj_change_filter;
         let single_node_stale_walk = cfg.single_node_stale_walk;
         let single_flight_repair = cfg.single_flight_repair;
@@ -9695,12 +10313,17 @@ pub(crate) fn boot(
         let index_build_thread = cfg.derived_refresh && cfg.index_build_thread;
         let gathers_in_turn = cfg.gathers_in_turn;
         let prop_column_epoch_currency = cfg.prop_column_epoch_currency;
+        let sorted_keys = cfg.sorted_keys;
         let prefix_streaming = cfg.prefix_streaming;
         let exists_semi_seek = cfg.exists_semi_seek;
         let ordered_range_seek = cfg.ordered_range_seek;
         let range_bound_window = cfg.range_bound_window;
         let sought_rows_from_columns = cfg.sought_rows_from_columns;
         let rel_predicate_pushdown = cfg.rel_predicate_pushdown;
+        let index_order_page = cfg.index_order_page;
+        let composites_of_every_kind = cfg.composites_of_every_kind;
+        let relationship_indexes = cfg.relationship_indexes;
+        let ordered_page_behind = cfg.ordered_page_behind;
         let path_estimate = cfg.path_estimate;
         let expand_truncation = cfg.expand_truncation;
         let prop_column_restamp = cfg.prop_column_restamp;
@@ -9711,9 +10334,15 @@ pub(crate) fn boot(
         // is configured below with the whole of them, and the graphs held
         // then hand each its realm's share as it is inserted (remediation
         // plan M40; `resident`), so N tenants are not handed N containers.
+        let column_bytes =
+            prop_column_budget_mb.map_or_else(|| auto_prop_column_bytes(budget_memory_named(&cfg)), |mb| mb << 20);
+        engram_graph::algo::set_kept_projection_bound(auto_projection_bytes(budget_memory_named(&cfg)));
+        counters::MEMORY_COLUMN_BUDGET_BYTES.store(column_bytes as u64, Ordering::Relaxed);
+        counters::MEMORY_ADJACENCY_TABLE_MOST_BYTES
+            .store((adj_entries as u64).saturating_mul(ADJ_ENTRY_BYTES), Ordering::Relaxed);
         cache.lock().unwrap_or_else(|e| e.into_inner()).set_budgets(resident::Budgets {
             adj_entries,
-            column_bytes: prop_column_budget_mb.map_or(engram_graph::PROP_COLUMN_BUDGET_BYTES, |mb| mb << 20),
+            column_bytes,
             rows: row_budget,
             index_bytes,
         });
@@ -9733,16 +10362,27 @@ pub(crate) fn boot(
         let trigram_indexes = cfg.trigram_indexes;
         let bm25_scoring = cfg.bm25_scoring;
         let bm25_by_default = cfg.bm25_by_default;
+        let fulltext_query_language = cfg.fulltext_query_language;
         let label_scoped_indexes = cfg.label_scoped_indexes;
         let range_fold_at = cfg.range_fold_at;
         let term_cache_max = cfg.term_cache_max;
         let planner_statistics = cfg.planner_statistics;
         let parallel_group_fold = cfg.parallel_group_fold;
-        let embedders = cfg.embedders.clone();
+        let mut embedders = built_in::opened(&cfg.embedders, cfg.workers);
+        embedders.extend(own_embedder::installed(&cfg.own_embedders, ctl, cfg.security.is_some()));
         // Where `engram.export.file` writes: the `[export] dir`, refused at
         // boot when it is the data directory or inside it (NEW-11).
-        let export_sink = export::sink_for(cfg.security.as_deref(), store.at_rest().cloned())
+        let export_sink = export::sink_of(cfg.security.as_deref(), store.at_rest().cloned(), Some(Arc::clone(&databases)))
             .map_err(std::io::Error::other)?;
+        // Where `LOAD CSV` reads: the `[load_csv] dir`, refused at boot where
+        // it is the server's own or others may write to it.
+        let csv_source = csv_files::source_of(
+            cfg.security.as_deref(),
+            &csv_files::own_places(&cfg),
+            workers,
+            Some(Arc::clone(&databases)),
+        )
+        .map_err(std::io::Error::other)?;
         let degree_table_after = cfg.degree_table_after;
         let adj_overlay_fold = cfg.adj_overlay_fold;
         let hop_membership_contains = cfg.hop_membership_contains;
@@ -9772,16 +10412,19 @@ pub(crate) fn boot(
         // (D3): the store's own directory, when it has one.
         let retrieval_dir = cfg.paged_dir.clone();
         let autocommit_retries = cfg.autocommit_retries;
-        Arc::new(move |r: Realm, n: Namespace| {
+        Arc::new(move |r: Realm, n: Namespace, of_the_list: bool| {
             // The security catalogue and the audit trail are the server's own
             // namespaces: no session is routed to either, whatever it names.
-            if n == engram_authz::AUTHZ_NS || n == engram_audit::AUDIT_NS {
+            // Nor to a database by its number, whatever the registry says of
+            // it and where there is none; nor, by the list's door, to
+            // anything the list does not hold.
+            if n == engram_authz::AUTHZ_NS || n == engram_audit::AUDIT_NS || databases.hides(r, n) != of_the_list {
                 counted!("server.undeclared coordinate refused");
                 counters::UNDECLARED_COORDINATES_REFUSED
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Err(engram_bolt::ResolveError::NotServed);
             }
-            if let Some(reg) = registry.as_ref() {
+            if let Some(reg) = registry.as_ref().filter(|_| !of_the_list) {
                 if !reg.load().serves(r, n) {
                     counted!("server.undeclared coordinate refused");
                     counters::UNDECLARED_COORDINATES_REFUSED
@@ -9825,6 +10468,7 @@ pub(crate) fn boot(
             }
             let g: Arc<Graph> = {
                 let g = Graph::new(store.clone(), r, n);
+                g.set_ids_name_the_graph(of_the_list);
                 // Where its commits had reached when it was last dropped, or
                 // the store's opening: never the clock now, which counts
                 // every other tenant's commits since (`resident`).
@@ -9867,15 +10511,23 @@ pub(crate) fn boot(
                 g.set_precision_locking(precision_locking);
                 g.set_lazy_stale_serve(lazy_stale_serve);
                 g.set_writer_column_filter(writer_column_filter);
+                g.set_sorted_distinct_ids(sorted_distinct_ids);
                 g.set_writer_clause_scan(writer_clause_scan);
                 g.set_bound_end_seek(bound_end_seek);
                 g.set_undeclared_map_seek(undeclared_map_seek);
                 g.set_hop_from_relationships(hop_from_relationships);
+                g.set_few_far_ends(few_far_ends);
+                g.set_distinct_by_alias(distinct_by_alias);
+                g.set_judged_by_batches(judged_by_batches);
+                g.set_wait_by_price(wait_by_price);
+                g.set_column_work_outside_lock(column_work_outside_lock);
+                g.set_list_prelude(list_prelude);
                 g.set_seed_filter_by_conjunct(seed_filter_by_conjunct);
                 g.set_bind_at_the_breaker(bind_at_the_breaker);
                 g.set_windowed_expansion(windowed_expansion);
                 g.set_rel_seed_table_ask(rel_seed_table_ask);
                 g.set_staged_conjuncts(staged_conjuncts);
+                g.set_stage_conditions_early(stage_conditions_early);
                 g.set_adj_change_filter(adj_change_filter);
                 g.set_single_node_stale_walk(single_node_stale_walk);
                 g.set_single_flight_repair(single_flight_repair);
@@ -9898,12 +10550,17 @@ pub(crate) fn boot(
                 g.set_gathers_in_turn(gathers_in_turn);
                 g.set_deferred_members_fold(deferred_members_fold);
                 g.set_prop_column_epoch_currency(prop_column_epoch_currency);
+                g.set_sorted_keys(sorted_keys);
                 g.set_prefix_streaming(prefix_streaming);
                 g.set_exists_semi_seek(exists_semi_seek);
                 g.set_ordered_range_seek(ordered_range_seek);
                 g.set_range_bound_window(range_bound_window);
                 g.set_sought_rows_from_columns(sought_rows_from_columns);
                 g.set_rel_predicate_pushdown(rel_predicate_pushdown);
+                g.set_index_order_page(index_order_page);
+                g.set_composites_of_every_kind(composites_of_every_kind);
+                g.set_relationship_indexes(relationship_indexes);
+                g.set_ordered_page_behind(ordered_page_behind);
                 // Only when asked: the env var seeded it at construction, and
                 // a flag that always set it would overwrite that. A boot that
                 // does not consult the environment sets it either way, so the
@@ -9943,6 +10600,7 @@ pub(crate) fn boot(
                 g.set_trigram_indexes(trigram_indexes);
                 g.set_bm25_scoring(bm25_scoring);
                 g.set_bm25_by_default(bm25_by_default);
+                g.set_fulltext_query_language(fulltext_query_language);
                 g.set_label_scoped_indexes(label_scoped_indexes);
                 g.set_range_fold_at(range_fold_at);
                 if term_cache_max > 0 {
@@ -9954,6 +10612,7 @@ pub(crate) fn boot(
                     g.set_embedder(name, Some(std::sync::Arc::clone(e)));
                 }
                 g.set_export_sink(export_sink.clone());
+                g.set_csv_source(csv_source.clone());
                 g.set_degree_table_after(degree_table_after);
                 g.set_adj_overlay_fold(adj_overlay_fold);
                 g.set_hop_membership_contains(hop_membership_contains);
@@ -10044,6 +10703,12 @@ pub(crate) fn boot(
                 if let Some(f) = configure.as_ref() {
                     f(&g);
                 }
+                // One with a live pin is kept open, so whether it may take one
+                // is for who keeps them to say. Weakly: that holds the graph.
+                let keeper = Arc::downgrade(&cache);
+                g.set_may_pin(Arc::new(move |at| {
+                    keeper.upgrade().is_none_or(|c| c.lock().unwrap_or_else(|e| e.into_inner()).may_pin(at))
+                }));
                 let g = Arc::new(g);
                 if let Some((dir, spill_cache)) = checkpoint_target.clone() {
                     let store = store.clone();
@@ -10257,16 +10922,33 @@ pub(crate) fn boot(
             Ok(g)
         })
     };
+    let resolver: Arc<engram_bolt::GraphResolver> = {
+        let opens = Arc::clone(&opens);
+        Arc::new(move |r: Realm, n: Namespace| opens(r, n, false))
+    };
+    // Administration's own way, to a graph by its number whatever it is of:
+    // its statements reach a database by name alone, and what it goes on with
+    // at a start it knows by the number in the catalogue.
+    let administered: Arc<engram_bolt::GraphResolver> = {
+        let (opens, list) = (Arc::clone(&opens), Arc::clone(&databases));
+        Arc::new(move |r: Realm, n: Namespace| opens(r, n, list.hides(r, n)))
+    };
+    // The databases of the list, by name: the one way to them.
+    let database_door: Arc<dyn engram_bolt::server::DatabaseDoor> = Arc::new(databases::Door {
+        list: Arc::clone(&databases),
+        opens,
+    });
     // Told when the boot completes, for the work that waits for it.
     let mut boot_completed: Option<Sender<()>> = None;
     if let Some(a) = &administration {
-        a.set_graphs(Arc::clone(&resolver));
+        a.set_graphs(Arc::clone(&administered));
+        a.set_ends(Arc::clone(&ends));
         // A column key a restored key table closed seals nothing until it is
         // rotated (remediation plan M19), and only the catalogue knows it by
         // its name: each is named here, with the statement that opens it, at
         // every start until it is.
         for said in a.closed_column_keys() {
-            engram_observe::log_warn!("[engram-server] {said}");
+            engram_observe::log_warn!("[engram-server] {}", a.in_words(&said));
         }
         // A column key an earlier build made that the boot could not move
         // under its namespace's own key — its key manager did not answer —
@@ -10311,6 +10993,12 @@ pub(crate) fn boot(
         // view was served or refused — a read by a panic that ended the
         // thread and left a shred's values in the clear — by which came
         // first. A boot that fails drops the sender, and nothing is resumed.
+        //
+        // Before it, and before anybody is served: the grants found void go,
+        // each on the record first.
+        if let Some(said) = a.take_away_void_rights(&boot_recorder(audit_handle.clone(), Arc::clone(ctl))) {
+            engram_observe::log_warn!("[engram-server] {}", engram_observe::escape_for_log(&said));
+        }
         let (done, completed) = channel::<()>();
         boot_completed = Some(done);
         let a = Arc::clone(a);
@@ -10324,7 +11012,7 @@ pub(crate) fn boot(
             // chose: escaped.
             let escaped = engram_observe::escape_for_log;
             resume_what_a_stop_left(&a, &unix_ms, &record, &stop, &mut |said| {
-                engram_observe::log_line!("[engram-server] {}", escaped(&said));
+                engram_observe::log_line!("[engram-server] {}", escaped(&a.in_words(&said)));
             });
         });
     }
@@ -10414,8 +11102,15 @@ pub(crate) fn boot(
             .at_rest()
             .and_then(|ar| ar.ring().dropped_namespaces().ok())
             .unwrap_or_default();
+        // One reading of the directory for all of them, however many.
+        let with_files = dir.map(databases::drops::graphs_with_files).unwrap_or_default();
         for (r, n) in &dropped {
-            let done = engram_graph::complete_namespace_drop(&store, dir, *r, *n, &[]);
+            let dir = dir.filter(|_| with_files.contains(&(*r, *n)));
+            let done = if databases.hides(*r, *n) {
+                engram_graph::database_info::complete_database_drop(&store, dir, *r, *n)
+            } else {
+                engram_graph::complete_namespace_drop(&store, dir, *r, *n, &[])
+            };
             if done.files_removed > 0 {
                 engram_observe::log_line!(
                     "[engram-server] removed {} sidecar file(s) of namespace {} of realm {}, dropped before this start",
@@ -10425,10 +11120,32 @@ pub(crate) fn boot(
                 );
             }
         }
+        // Of a database's files a sweep is not waited for: a start would open
+        // as many graphs as its tenants made. On a thread of its own, and
+        // whoever opens one meanwhile has it swept as it opens.
+        let mut of_databases: Vec<(Realm, Namespace)> = Vec::new();
         for (r, n) in dir.into_iter().flat_map(sidecar_coordinates) {
-            if !shredded.contains(&r) && !dropped.contains(&(r, n)) {
+            if shredded.contains(&r) || dropped.contains(&(r, n)) {
+                continue;
+            }
+            if databases.at(r, n).is_some() {
+                of_databases.push((r, n));
+            } else {
                 let _ = resolver(r, n);
             }
+        }
+        if !of_databases.is_empty() {
+            let (open, stop) = (Arc::clone(&administered), Arc::clone(ctl));
+            ctl.must_spawn("database-files", None, move || {
+                for (r, n) in of_databases {
+                    if stop.stopping() {
+                        break;
+                    }
+                    // What cannot be opened now is swept as it is next
+                    // opened, and its refusal is in the log.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(r, n).map(drop)));
+                }
+            });
         }
     }
     // The maintenance thread. Non-paged: compacts the sealed set when a worker
@@ -10481,7 +11198,59 @@ pub(crate) fn boot(
     // under sustained writes does not keep the thread from the others. At a
     // stop the fold in flight is dropped with its pin and the threads end, so
     // a close joins them within a step.
+    //
+    // And the indexes taken from files of an earlier version that did not
+    // count all they left out, built again (`Graph::build_again_one_not_counted`):
+    // one at a time in the whole server, a visit each, so that the folds due go
+    // on between two. None before the start's warm is over, while a session
+    // waits for a worker, or while memory is reclaimed or stands where the
+    // reclaim's own rebuilds may not run. A stop ends one part way.
+    let sessions_wait: Arc<std::sync::OnceLock<std::sync::Weak<Dispatch>>> = Arc::default();
     if cfg.derived_refresh && cfg.range_fold_thread {
+        let (sessions, stop_flag, one_at_a_time) = (Arc::clone(&sessions_wait), ctl.stop_flag(), Mutex::new(()));
+        let may_build_again = move || {
+            let none_waits = || sessions.get()?.upgrade().map(|d| d.queued.load(Ordering::Acquire) == 0);
+            none_waits() == Some(true)
+                && !warmset::is_warming()
+                && !engram_graph::build_budget::RECLAIM_ACTIVE.load(Ordering::Acquire)
+                && !memory_reclaim::background_paused()
+                && memory_reclaim::declared_restore_may_run()
+        };
+        let build_again = move |g: &Graph| {
+            let Ok(_turn) = one_at_a_time.try_lock() else {
+                return false;
+            };
+            let done = engram_graph::with_cancel(Some(Arc::clone(&stop_flag)), || g.build_again_one_not_counted(&may_build_again));
+            let (realm, ns) = g.coordinate();
+            if let Some(n) = done.begun {
+                engram_observe::log_line!(
+                    "[engram-server] {} {n} index(es) from an older version are built again in the background (realm {}, \
+                     namespace {}); each serves as it is until then",
+                    unix_ms_tag(),
+                    realm.0,
+                    ns.0
+                );
+            }
+            if let Some(n) = done.given_up {
+                engram_observe::log_warn!(
+                    "[engram-server] {} {n} index(es) from an older version are given up until the next start (realm {}, \
+                     namespace {}): built three times, and writes came faster than a build each time; each serves as it is",
+                    unix_ms_tag(),
+                    realm.0,
+                    ns.0
+                );
+            }
+            if let Some(n) = done.ended {
+                engram_observe::log_line!(
+                    "[engram-server] {} {n} index(es) from an older version were built again in the background (realm {}, \
+                     namespace {}); none is left",
+                    unix_ms_tag(),
+                    realm.0,
+                    ns.0
+                );
+            }
+            done.built
+        };
         spawn_sweep(
             ctl,
             Arc::clone(&cache),
@@ -10491,11 +11260,11 @@ pub(crate) fn boot(
                 threads: SWEEP_POOL_THREADS,
                 memory_mb: Arc::new(governed_memory_mb),
             },
-            Arc::new(|g: &Graph, stop: &dyn Fn() -> bool| {
+            Arc::new(move |g: &Graph, stop: &dyn Fn() -> bool| {
                 let t = std::time::Instant::now();
                 let report = g.fold_range_indexes(stop, &|| t.elapsed().as_millis() as u64);
                 if report.range_fold_steps == 0 {
-                    return false;
+                    return build_again(g);
                 }
                 engram_observe::log_line!(
                     "[engram-server] {} range fold in {} ms: {}",
@@ -10546,7 +11315,7 @@ pub(crate) fn boot(
                     return false;
                 }
                 engram_observe::log_line!(
-                    "[engram-server] {} undeclared range index(es) built for the statements that seek them: {built} in {} ms",
+                    "[engram-server] {} index(es) built for the statements that seek by them: {built} in {} ms",
                     unix_ms_tag(),
                     t.elapsed().as_millis()
                 );
@@ -10686,6 +11455,9 @@ pub(crate) fn boot(
     // written again once a base is published past it (the post-RC 3o pass
     // over ledger L-2064).
     let start_persists_owed: Arc<Mutex<std::collections::BTreeMap<(Realm, Namespace), bool>>> = Arc::default();
+    // What the maintenance has in hand of a purge that is owed: the statement
+    // watchdog has one nobody has asked again.
+    let purge_hand = Arc::new(purge_age::PurgeHand::default());
     {
         let store = store.clone();
         let paged = cfg.paged_dir.clone().zip(cfg.paged_spill_cache.clone());
@@ -10716,7 +11488,8 @@ pub(crate) fn boot(
         // Set while a background compaction runs: the loop starts no second
         // one (the store would serialise it anyway, on `compacting`, but only
         // after the loop had blocked on it).
-        let compaction_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let purge_hand = Arc::clone(&purge_hand);
+        let compaction_running = purge_hand.merging();
         // Each phase of a paged compaction, stamped as it is reached: the
         // engine reads no clock, so the timing of a compaction's end — where
         // a write stall sat — is only visible from here.
@@ -10760,6 +11533,7 @@ pub(crate) fn boot(
             store.set_background_sync_bytes(u64::from(cfg.background_sync_mb) << 20);
         }
         let compaction_ctl = Arc::clone(ctl);
+        let dropped = Arc::clone(&databases);
         let start_persists = Arc::clone(&start_persists_owed);
         let answering = Arc::clone(&answering);
         let answering_since = Arc::clone(&answering_since);
@@ -10855,6 +11629,8 @@ pub(crate) fn boot(
             // A full paged compaction its volume had no room for is judged
             // again once a wait is over (ledger L-2128).
             let mut room = RoomWait::new(tick);
+            // And one that would take the room of a backup is put off.
+            let mut beside_rounds = backup_rounds::MergesBesideRounds::default();
             loop {
                 // One wake per ask or tick; every ask already queued is
                 // folded into the same pass (a burst of seals asks once).
@@ -10873,6 +11649,11 @@ pub(crate) fn boot(
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => ticked = true,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
+                // What still stands on a dropped database is ended here, and
+                // the purge its rows wait for asked once it is due: on this
+                // thread, which nobody's time limit waits for, and with no
+                // administrative statement's lock held.
+                dropped.purge_if_due(&store, unix_ms());
                 // The declared indexes the memory reclaim let go of, rebuilt
                 // under the build budget once it has seen the pressure gone
                 // (ledger L-1976): on this thread, as a warm builds, never on
@@ -10921,16 +11702,18 @@ pub(crate) fn boot(
                 // whatever the compaction triggers say. Counted once that
                 // rewrite is done (`counters::HISTORY_PURGES`), not here.
                 match paged_purge.swap(PagedPurge::None as u8, Ordering::AcqRel) {
-                    p if p == PagedPurge::Failed as u8 || p == PagedPurge::Declined as u8 => {
+                    p if PagedPurge::why_it_failed(p).is_some() || p == PagedPurge::Declined as u8 => {
                         // A decline for room ran no pass: its own line, the
                         // first ten and every thousandth, is the one said
                         // (`paged_compaction_has_room`), not this one at
                         // every decline.
-                        if p == PagedPurge::Failed as u8 {
+                        if let Some(why) = PagedPurge::why_it_failed(p) {
+                            counters::HISTORY_PURGES_FAILED.fetch_add(1, Ordering::Relaxed);
                             engram_observe::log_warn!(
-                                "[engram-server] the history purge's pass did not finish; it is tried again in {} ms, \
-                                 and by the next start",
-                                purge_wait.as_millis()
+                                "[engram-server] the history purge's pass did not finish: {why}; it is tried again in \
+                                 {} ms, and by the next start{}",
+                                purge_wait.as_millis(),
+                                dropped.who_waits_for_it()
                             );
                         }
                         purge_due = Some(std::time::Instant::now() + purge_wait);
@@ -10938,6 +11721,18 @@ pub(crate) fn boot(
                     }
                     p if p == PagedPurge::Done as u8 => purge_wait = tick,
                     _ => {}
+                }
+                // A pass that ended without saying how, as by a panic: nobody
+                // tries it again but by this, which the watchdog asks for.
+                if let Some(n) = purge_hand.asked_again().filter(|_| !compaction_ctl.stopping()) {
+                    counters::HISTORY_PURGES_FAILED.fetch_add(1, Ordering::Relaxed);
+                    counters::HISTORY_PURGES_ASKED_AGAIN.fetch_add(1, Ordering::Relaxed);
+                    engram_observe::log_warn!(
+                        "[engram-server] a history purge is owed and its last pass ended without saying how, as by a \
+                         panic an earlier line names; it is asked again now, for the {n}. time{}",
+                        dropped.who_waits_for_it()
+                    );
+                    store.request_history_purge_again();
                 }
                 let mut purge = store.take_history_purge();
                 if let Some(due) = purge_due {
@@ -10981,6 +11776,7 @@ pub(crate) fn boot(
                     purge_held_since = None;
                     counters::HISTORY_PURGE_HELD_MS.store(0, Ordering::Relaxed);
                 }
+                purge_hand.has(purge || purge_due.is_some());
                 // What a pass this tick starts serves: every purge asked
                 // before the take, which its cut below covers. Its end leaves
                 // named what was asked since — though a later tick takes it,
@@ -11180,7 +11976,21 @@ pub(crate) fn boot(
                                 // no pass ran to fail (L-2128's re-review).
                                 paged_purge.store(PagedPurge::Declined as u8, Ordering::Release);
                             }
-                            if has_room {
+                            // Nor into the room of a backup, unless it
+                            // is urgent; a round due while it runs waits for it.
+                            let merging = if has_room {
+                                merge_beside_rounds(
+                                    &mut beside_rounds,
+                                    compaction_ctl.rounds(),
+                                    dir,
+                                    writes,
+                                    purge,
+                                    (store.segment_count(), compact_after),
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(merging) = merging {
                                 if overdue && !asked {
                                     counters::PAGED_COMPACTIONS_BY_CADENCE
                                         .fetch_add(1, Ordering::Relaxed);
@@ -11244,6 +12054,7 @@ pub(crate) fn boot(
                                     let spawned =
                                         compaction_ctl.spawn("engram-paged-compaction", move || {
                                             let _running = running;
+                                            let _merging = merging;
                                             let done = run_paged_compaction(&list, &store, &dir, &cache, purge, young);
                                             if purged_log {
                                                 purge_the_log_in_memory(&store, done);
@@ -11261,7 +12072,8 @@ pub(crate) fn boot(
                                                 counters::HISTORY_PURGES.fetch_add(1, Ordering::Relaxed);
                                             }
                                             if purge {
-                                                outcome.store(PagedPurge::of(served) as u8, Ordering::Release);
+                                                let ended = PagedPurge::of(done, purged_log, served);
+                                                outcome.store(ended as u8, Ordering::Release);
                                             }
                                         });
                                     // The closure (and the flag's guard with
@@ -11273,6 +12085,7 @@ pub(crate) fn boot(
                                         not_started = true;
                                     }
                                 } else {
+                                    let _merging = merging;
                                     let compacted = run_paged_compaction(&list, &store, dir, cache, purge, young);
                                     if purged_log {
                                         purge_the_log_in_memory(&store, compacted);
@@ -11284,7 +12097,8 @@ pub(crate) fn boot(
                                         counters::HISTORY_PURGES.fetch_add(1, Ordering::Relaxed);
                                     }
                                     if purge {
-                                        paged_purge.store(PagedPurge::of(served) as u8, Ordering::Release);
+                                        let ended = PagedPurge::of(compacted, purged_log, served);
+                                        paged_purge.store(ended as u8, Ordering::Release);
                                     }
                                 }
                                 // A purge whose compaction never began is
@@ -11620,7 +12434,7 @@ pub(crate) fn boot(
                             let t = std::time::Instant::now();
                             // A purge compacts the base too: a dominant base
                             // left untouched keeps every version in it.
-                            let (retired, dropped) = if purge { store.compact_all() } else { store.compact() };
+                            let (retired, keys_gone) = if purge { store.compact_all() } else { store.compact() };
                             // And a data directory's log, its whole history,
                             // is rewritten to what the compaction kept: what
                             // the purge dropped leaves the file as it left
@@ -11643,11 +12457,13 @@ pub(crate) fn boot(
                                     }
                                     Ok(None) => true,
                                     Err(e) => {
+                                        counters::HISTORY_PURGES_FAILED.fetch_add(1, Ordering::Relaxed);
                                         engram_observe::log_warn!(
                                             "[engram-server] the write-ahead log was not rewritten without what \
                                              the purge dropped, and still holds it: {e}; the purge is tried again \
-                                             in {} ms, and by the next start",
-                                            purge_wait.as_millis()
+                                             in {} ms, and by the next start{}",
+                                            purge_wait.as_millis(),
+                                            dropped.who_waits_for_it()
                                         );
                                         purge_due = Some(std::time::Instant::now() + purge_wait);
                                         purge_wait = (purge_wait * 2).min(PURGE_WAIT_MAX.max(tick));
@@ -11668,6 +12484,7 @@ pub(crate) fn boot(
                                     // A pin held its compaction below its cut:
                                     // owed still, and tried again as a pass
                                     // that failed is.
+                                    counters::HISTORY_PURGES_FAILED.fetch_add(1, Ordering::Relaxed);
                                     engram_observe::log_warn!(
                                         "[engram-server] the history purge's compaction was held below its cut by \
                                          a reader's pin and kept what it was to drop; it is tried again in {} ms",
@@ -11682,7 +12499,7 @@ pub(crate) fn boot(
                                  key(s) dropped, {} segment(s) remain",
                                 t.elapsed().as_millis(),
                                 retired,
-                                dropped,
+                                keys_gone,
                                 store.segment_count()
                             );
                         } else if purge {
@@ -11797,7 +12614,8 @@ pub(crate) fn boot(
         // its room from, toward the cache's floor (ledger L-2156).
         engram_graph::build_budget::set_block_cache(cfg.paged_spill_cache.as_ref());
         let mut reclaimer =
-            memory_reclaim::Reclaimer::new(Arc::clone(&cache), store.clone(), cfg.paged_spill_cache.clone());
+            memory_reclaim::Reclaimer::new(Arc::clone(&cache), store.clone(), cfg.paged_spill_cache.clone())
+                .with_statements(statement_caches.first().cloned());
         let reclaim_ctl = Arc::clone(ctl);
         ctl.must_spawn("memory-reclaim", None, move || {
             // The flags its wakes raise, lowered as it ends (ledger L-2091's
@@ -11826,9 +12644,10 @@ pub(crate) fn boot(
     let warmset_given: Arc<Mutex<Option<warmset::Given>>> = Arc::new(Mutex::new(None));
     let warmset_given_for_stats = Arc::clone(&warmset_given);
     let stats_ctl = Arc::clone(ctl);
+    let statements_for_memory = Arc::clone(&statement_caches);
     ctl.must_spawn("stats", None, move || {
         let mut last = String::new();
-        let mut last_memory: [usize; 20] = [usize::MAX; 20];
+        let mut last_memory: [usize; 26] = [usize::MAX; 26];
         // Every column a statement of this process asked for, with its bytes
         // (ledger L-2657).
         let mut warmset_asked: std::collections::BTreeMap<warmset::Key, u64> = std::collections::BTreeMap::new();
@@ -11881,6 +12700,8 @@ pub(crate) fn boot(
                 // Listed weakly, and held one at a time (L-1064).
                 let graphs = graphs_for_memory.lock().unwrap_or_else(|e| e.into_inner()).listed();
                 for g in graphs.iter().filter_map(std::sync::Weak::upgrade) {
+                    // What it kept from before its last commit serves nobody.
+                    let _ = g.let_go_of_outdated_projections();
                     let m = g.memory_report();
                     r.adjacency_tables += m.adjacency_tables;
                     r.adjacency_bytes += m.adjacency_bytes;
@@ -11891,6 +12712,7 @@ pub(crate) fn boot(
                     r.range_index_bytes += m.range_index_bytes;
                     r.prop_columns += m.prop_columns;
                     r.prop_column_bytes += m.prop_column_bytes;
+                    r.rel_prop_bytes += m.rel_prop_bytes;
                     r.prop_column_value_bytes += m.prop_column_value_bytes;
                     r.prop_column_aligned_bytes += m.prop_column_aligned_bytes;
                     r.prop_columns_unserved += m.prop_columns_unserved;
@@ -11907,8 +12729,21 @@ pub(crate) fn boot(
                     r.adjacency_snapshot_bytes += m.adjacency_snapshot_bytes;
                     r.rel_populations += m.rel_populations;
                     r.rel_population_bytes += m.rel_population_bytes;
+                    r.path_trees += m.path_trees;
+                    r.path_tree_bytes += m.path_tree_bytes;
+                    r.known_ends += m.known_ends;
+                    r.known_end_bytes += m.known_end_bytes;
+                    r.algo_results += m.algo_results;
+                    r.algo_result_bytes += m.algo_result_bytes;
                 }
+                // Read whole: they are kept beside the graphs, and views of the
+                // past, which are not listed here, keep theirs too.
+                (r.kept_projections, r.kept_projection_bytes) = engram_graph::algo::kept_projections_held();
+                built_in::rest();
+                (r.embedding_models, r.embedding_model_bytes) = built_in::held();
+                note_the_processs_caches(&mut r, &statements_for_memory);
                 let_go_past_share(&graphs_for_memory, None);
+                share_by_what_they_hold(&graphs_for_memory);
                 let (cache_resident, cache_budget) = match &spill_cache_for_memory {
                     Some(c) => (c.resident_bytes(), c.budget_bytes()),
                     None => (0, 0),
@@ -11930,6 +12765,7 @@ pub(crate) fn boot(
                 // this reading, the line written or not (ledger L-2555): a
                 // scrape reads them and walks nothing.
                 memory_line_figures(&r, cache_resident, building, held, index_copies, anchors, rss).publish();
+                note_kept_for_speed(&r, cache_resident);
                 // Every figure the line names: one that moves by more than
                 // 64 MiB prints it, what statements, results and open
                 // transactions hold as much as the structures.
@@ -11947,6 +12783,12 @@ pub(crate) fn boot(
                     r.change_log_bytes,
                     r.adjacency_snapshot_bytes,
                     r.rel_population_bytes,
+                    r.path_tree_bytes,
+                    r.known_end_bytes,
+                    r.algo_result_bytes,
+                    r.kept_projection_bytes,
+                    r.cached_statement_bytes,
+                    r.kept_identity_bytes,
                     size(building.bytes),
                     size(building.measured),
                     size(held.statements),
@@ -12123,8 +12965,10 @@ pub(crate) fn boot(
             .into_iter()
             .map(|(r, n, _)| (r, n))
             .filter(|(_, n)| *n != engram_authz::AUTHZ_NS && *n != engram_audit::AUDIT_NS)
+            // And the databases, which are declared nowhere.
+            .chain(databases.everywhere())
             .collect();
-        let resolver = Arc::clone(&resolver);
+        let resolver = Arc::clone(&administered);
         let store = store.clone();
         let keying = Arc::clone(&keying);
         let pass_ctl = Arc::clone(ctl);
@@ -12178,10 +13022,9 @@ pub(crate) fn boot(
     }
     // Upgrade v1 constraints to marker families (W1.2 of the scale-and-
     // integrity plan): idempotent, one population walk per v1 constraint.
-    // A constraint that cannot be upgraded (un-encodable tuples, or
-    // pre-existing duplicates that drifted in through the phantom this
-    // closes) stays on walk enforcement and is REPORTED, never silently
-    // certified.
+    // A constraint that cannot be upgraded (pre-existing duplicates that
+    // drifted in through the phantom this closes) stays on walk enforcement
+    // and is REPORTED, never silently certified.
     //
     // This step and the three after it run under the graph's own
     // maintenance view (remediation plan NEW-1's follow-up), its keys
@@ -12271,7 +13114,9 @@ pub(crate) fn boot(
         let clock = || u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
         // The fulltext indexes once the server serves (ledger L-2664).
         warm_graph.set_fulltext_after_listening(true);
+        let telling = warm_progress::Telling::begin(ctl, &warm_graph);
         let w = warm_graph.warm_timed(&clock);
+        drop(telling);
         let warmed_ms = t.elapsed().as_millis();
         let range_adopted = engram_graph::counters::RANGE_SIDECARS_ADOPTED.load(Ordering::Relaxed) - adopted_before;
         // WHAT WAS REFUSED, not what might have been (ledger L-2654, of
@@ -12504,8 +13349,8 @@ pub(crate) fn boot(
     };
     // The plan dump is the engine's, and process-wide.
     engram_graph::pipeline::set_trace_plan(diagnostics.trace_plan);
-    // The statement-wide type check's report mode (ledger L-2366): one for the process, which every session shares
-    // for the log's rate alone; each session keeps its own verdicts. Report only: nothing a client sees changes.
+    // The statement-wide type check (ledger L-2366): one for the process, which every session shares for the log's
+    // rate alone; each session keeps its own verdicts. In report mode nothing a client sees changes.
     let type_check = match diagnostics.type_check {
         config::TypeCheckMode::Report => {
             engram_observe::log_line!(
@@ -12514,6 +13359,13 @@ pub(crate) fn boot(
                  digest, and still runs"
             );
             Some(Arc::new(engram_bolt::type_check::TypeCheck::new()))
+        }
+        config::TypeCheckMode::Refuse => {
+            engram_observe::log_line!(
+                "[engram-server] type check: refusing mode, a statement whose types Neo4j's compiler would refuse is \
+                 refused before it runs"
+            );
+            Some(Arc::new(engram_bolt::type_check::TypeCheck::refusing()))
         }
         config::TypeCheckMode::Off => None,
     };
@@ -12543,9 +13395,21 @@ pub(crate) fn boot(
     let realm_timeouts_ms = security.as_ref().map_or_else(Default::default, |sec| {
         sec.limits.realm_statement_timeout_secs.iter().map(|(r, s)| (*r, s.saturating_mul(1000))).collect()
     });
+    let statements =
+        engram_bolt::StatementRegistry::new(statement_timeout_ms, Arc::new(mono_ms)).with_realm_timeouts(realm_timeouts_ms);
+    // Under a key of this start's own, an id of a transaction says nothing of
+    // how many there are. With none to be had there are no ids, and the
+    // statements that show them are refused.
+    let mut id_key = [0u8; 32];
     let statements = Arc::new(
-        engram_bolt::StatementRegistry::new(statement_timeout_ms, Arc::new(mono_ms)).with_realm_timeouts(realm_timeouts_ms),
+        match engram_crypto::KeyRng::fill(&engram_crypto::SystemKeyRng::new(), &mut id_key) {
+            Ok(()) => statements.with_transaction_ids(id_key),
+            Err(_) => statements,
+        },
     );
+    ends.over(&statements);
+    let standing = Arc::downgrade(&statements);
+    databases.set_standing(Box::new(move |what: engram_graph::going::What| standing.upgrade().map_or(0, |s| s.end_on(what))));
     // The results each principal has not pulled (remediation plan M40),
     // held against its allowance; the watchdog releases a session's once
     // its credential expires or its sessions are revoked. Sessions that do
@@ -12583,6 +13447,7 @@ pub(crate) fn boot(
         Some(Arc::downgrade(&result_ledger)),
         certificates_revoked,
         store.clone(),
+        purge_hand,
     );
     // Which session each worker serves next (remediation plan H11, decision
     // D7). Each realm's sessions run on at most its share of the workers at
@@ -12594,12 +13459,12 @@ pub(crate) fn boot(
     //
     // With the share off (`ServerConfig::realm_worker_share`, a measurement
     // arm) the dispatch counts no realm, and serves by arrival alone.
-    // No more than half of them wait for another statement's gather or index
-    // (ledger L-2709): the rest answer what needs none. Told only where one may
-    // wait for either: a bound nobody is held to would be a figure of nothing.
-    if cfg.gathers_in_turn || (cfg.derived_refresh && cfg.index_build_thread) {
-        engram_graph::serve_with(workers);
-    }
+    // No more than half of them wait at once, the standby workers among them but
+    // while memory is short (`call_standby`), for another statement's gather or
+    // index (ledger L-2709), for a commit's turn to walk the store (ledger
+    // L-2773) or to try a batch again: the rest answer what needs none. Told
+    // whatever the server was asked for, since the last two hang on no setting.
+    engram_graph::serve_with_standby(workers, standby);
     let dispatch = Dispatch::with_lane_and_standby(
         workers,
         realms_served.clone().filter(|_| cfg.realm_worker_share),
@@ -12608,6 +13473,8 @@ pub(crate) fn boot(
         standby,
         cfg.standby_after_us,
     );
+    // The start's warm is over here: indexes may be built again from now on.
+    let _ = sessions_wait.set(Arc::downgrade(&dispatch));
     // The connections one principal, and one realm's sessions together, may
     // hold (remediation plan M41): the realm its share of `max_connections`
     // while more than one realm is served. Each LOGON takes a place.
@@ -12653,6 +13520,8 @@ pub(crate) fn boot(
         engram_bolt::set_elapsed_probe(Box::new(mono_micros));
         // By which a statement's builds and waits are timed (ledger L-2710).
         engram_graph::set_spent_clock(Box::new(mono_micros));
+        // And its blocks' reads from the files (ledger L-2782).
+        engram_store::set_disk_clock(Box::new(mono_micros));
         // And what it reads: the figure the memory governor reads
         // (`process_memory`), so the report and the ceiling measure one thing
         // on every platform. Only where it reads: with no reader registered
@@ -12716,6 +13585,8 @@ pub(crate) fn boot(
         let worker_registry = registry.clone();
         let worker_graphs = Arc::clone(&cache);
         let worker_sources = sources.clone();
+        let worker_databases = open_databases.clone();
+        let worker_door = Arc::clone(&database_door);
         let audit_release = audit_release_tx.clone();
         let order_peak_search = cfg.order_peak_search;
         let count_fold = cfg.count_fold;
@@ -12726,6 +13597,7 @@ pub(crate) fn boot(
         let fold_hoist_after = cfg.fold_hoist_after;
         let fold_symmetry_breaking = cfg.fold_symmetry_breaking;
         let subquery_end_gather = cfg.subquery_end_gather;
+        let column_in_lookup = cfg.column_in_lookup;
         let worker_ctl = Arc::clone(ctl);
         let thread_name = if on_lane {
             format!("{LANE_THREAD}{worker_index}")
@@ -12754,6 +13626,7 @@ pub(crate) fn boot(
             engram_graph::pipeline::set_fold_hoist_after(fold_hoist_after);
             engram_graph::pipeline::set_fold_symmetry_breaking(fold_symmetry_breaking);
             engram_graph::pipeline::set_subquery_end_gather(subquery_end_gather);
+            engram_graph::pipeline::set_column_in_lookup(column_in_lookup);
             // How a gather that reads on past its client's leaving hears that the
             // server stops (ledger L-2708).
             engram_graph::on_a_servers_worker(worker_ctl.stop_flag());
@@ -12820,11 +13693,8 @@ pub(crate) fn boot(
                 if kept.is_none() {
                     dispatch.turn_ended(worker_index);
                     free_since_us = mono_micros();
-                    if dispatch.is_standby(worker_index) {
-                        dispatch.stand_down_if_idle(worker_index);
-                        if !dispatch.await_call(worker_index) {
-                            break;
-                        }
+                    if dispatch.is_standby(worker_index) && !dispatch.off_duty(worker_index, &mut permit) {
+                        break;
                     }
                 }
                 let Some(turn) = kept
@@ -12950,6 +13820,10 @@ pub(crate) fn boot(
                             server.set_statements(Arc::clone(&worker_statements));
                             if let Some(src) = worker_sources.as_ref() {
                                 server.set_sources(Arc::clone(src));
+                            }
+                            server.set_databases(Arc::clone(&worker_door));
+                            if let Some(open) = worker_databases.as_ref() {
+                                server.set_open_databases(Arc::clone(open));
                             }
                             if let Some(sec) = worker_security.as_ref() {
                                 server.set_security(Arc::clone(sec));
@@ -13248,11 +14122,17 @@ pub(crate) fn boot(
                                         // the workers — in a turn of its own,
                                         // which its realm's share gives (H11).
                                         // Behind the `Direct` half of a `Run`
-                                        // whose bytes these were.
-                                        batch.insert(
-                                            usize::from(glued),
-                                            ToEngine::Bytes { id, data: Vec::new(), at_us: mono_micros(), lane: engram_bolt::LaneClass::Heavy },
-                                        );
+                                        // whose bytes these were. Only where
+                                        // something waited: a turn for nothing
+                                        // is no lane's to take, and what the
+                                        // client sent next stood behind it
+                                        // until an engine worker was free.
+                                        if server.has_unread() {
+                                            batch.insert(
+                                                usize::from(glued),
+                                                ToEngine::Bytes { id, data: Vec::new(), at_us: mono_micros(), lane: engram_bolt::LaneClass::Heavy },
+                                            );
+                                        }
                                         again = dispatch.is_lane || dispatch.tenants().is_some();
                                     }
                                 }
@@ -13588,7 +14468,20 @@ pub(crate) fn boot(
     // caller takes connections from here. Its bound counts from now.
     answering_since.store(mono_secs(), Ordering::Release);
     answering.store(true, Ordering::Release);
+    let own_backups = cfg.paged_dir.clone().filter(|_| session_security.is_none()).map(|paged_dir| {
+        admin::OwnBackups::new(
+            store.clone(),
+            audit_handle.clone(),
+            admin::BackupSource {
+                paged_dir,
+                read_bytes_per_sec: u64::from(cfg.background_write_mb_per_sec) << 20,
+                control: Arc::clone(ctl),
+                reserve_bytes: cfg.backup_reserve_mb.map(|mb| mb.saturating_mul(1 << 20)),
+            },
+        )
+    });
     Ok(Booted {
+        own_backups,
         serving: Arc::new(Serving {
             dispatch,
             statements,
@@ -14500,7 +15393,9 @@ const STATEMENT_WATCHDOG_TICK: Duration = Duration::from_millis(100);
 ///
 /// And once a second it notes `store`'s clock and its oldest pinned point,
 /// and sets the age of the oldest pin from them (`pin_age`,
-/// `counters::OLDEST_SNAPSHOT_PIN_AGE_MS`).
+/// `counters::OLDEST_SNAPSHOT_PIN_AGE_MS`). And how long a history purge has
+/// been owed, and whether one is in nobody's hand and has to be asked again
+/// (`purge_age`): it reads marks for that and sets one, and waits for nothing.
 fn spawn_statement_watchdog(
     ctl: &Arc<control::Control>,
     statements: std::sync::Weak<engram_bolt::StatementRegistry>,
@@ -14508,10 +15403,13 @@ fn spawn_statement_watchdog(
     results: Option<std::sync::Weak<engram_bolt::ResultLedger>>,
     certificates_revoked: Option<engram_bolt::CertificateRevoked>,
     store: Store,
+    purge_hand: Arc<purge_age::PurgeHand>,
 ) {
     let stop = Arc::clone(ctl);
     ctl.must_spawn("statement-watchdog", None, move || {
         let mut pin_ages = pin_age::PinAges::default();
+        let mut purge_age = purge_age::PurgeAge::default();
+        let mut purge_again = purge_age::PurgeAgain::default();
         let mut pin_noted_at: Option<u64> = None;
         let revoked: Option<&dyn Fn(&engram_bolt::PeerCert) -> bool> =
             certificates_revoked.as_deref().map(|r| r as &dyn Fn(&engram_bolt::PeerCert) -> bool);
@@ -14535,6 +15433,16 @@ fn spawn_statement_watchdog(
                 let clock = store.now_ts();
                 let age = pin_ages.note(clock, store.gc_watermark(), now);
                 counters::OLDEST_SNAPSHOT_PIN_AGE_MS.store(age, Ordering::Relaxed);
+                let finished = counters::HISTORY_PURGES.load(Ordering::Relaxed);
+                // While it is being changed the next second asks again.
+                if let (Some(owed), Some(lost)) = (store.owes_history_purge(), purge_age::is_lost(&store, &purge_hand)) {
+                    let owed_for = purge_age.note(owed, finished, now);
+                    counters::HISTORY_PURGE_OWED_MS.store(owed_for, Ordering::Relaxed);
+                    let may = !purge_hand.merges() && !stop.stopping();
+                    if let Some(n) = purge_again.note(lost, finished, may, now) {
+                        purge_hand.ask_again(n);
+                    }
+                }
             }
             if let Some(ledger) = results.as_ref().and_then(std::sync::Weak::upgrade) {
                 if ledger.open() > 0 {
@@ -14794,6 +15702,7 @@ fn counters_line() -> String {
          audit_export_dropped={} audit_share_refused={} audit_share_refused_unauthenticated={} \
          audit_share_refused_realm={} audit_share_refused_system={} audit_repeats_counted={} \
          audit_hold_timeouts={} audit_withheld={} audit_export_outages={} audit_exports_out={} \
+         audit_export_lost={} audit_export_unsent_bytes={} \
          audit_sync_max_ms={} audit_slow_syncs={} audit_beacon_max_ms={} audit_answered_age_max_ms={} \
          audit_hold_wait_max_ms={} audit_files_put_off={} audit_rotations_forced={} \
          stopped_by_watchdog={} stopped_by_reset={} stopped_by_disconnect={} stopped_by_read_timeout={} \
@@ -14814,6 +15723,8 @@ fn counters_line() -> String {
         counters::AUDIT_WITHHELD.load(Relaxed),
         audit::counters::EXPORT_OUTAGES.load(Relaxed),
         audit::counters::EXPORTS_OUT.load(Relaxed),
+        audit::counters::EXPORT_LOST.load(Relaxed),
+        audit::counters::EXPORT_UNSENT_BYTES.load(Relaxed),
         // What a record held a reply waited behind (ledger L-2552): the
         // trail's longest sync and beacon, the longest a record waited for
         // its answer and a held batch for its release, and the trail's own
@@ -14974,6 +15885,14 @@ fn spawn_reader(
                         }
                         std::thread::sleep(Duration::from_millis(1));
                     }
+                    // A test's way to hold this thread with what it read.
+                    #[cfg(test)]
+                    let held = a_connection_closed_by_its_server::before(&buf[..n]);
+                    // Closed by the server: nothing more is handed on. Looked
+                    // at last, after every wait above.
+                    if registered.closed() {
+                        return;
+                    }
                     inflight.fetch_add(n, Ordering::AcqRel);
                     if !route.send(ToEngine::Bytes {
                         id,
@@ -14984,6 +15903,8 @@ fn spawn_reader(
                         stops.at_close();
                         return;
                     }
+                    #[cfg(test)]
+                    a_connection_closed_by_its_server::after(held);
                 }
             }
         }
@@ -16974,7 +17895,8 @@ impl StatementsHeld {
 /// change logs, each named while any is held and kept out of what the line
 /// calls unattributed. On a loaded server that figure was 10 to 18 GB of a
 /// resident set of 27 to 39 with twenty vector indexes and thirteen fulltext
-/// indexes warm, and nothing on the line said what any of them held.
+/// indexes warm, and nothing on the line said what any of them held. The
+/// shortest paths' trees are named so too.
 #[doc(hidden)]
 #[must_use]
 #[allow(clippy::too_many_arguments)]
@@ -17057,6 +17979,13 @@ pub fn memory_line_with(
         ("degree tables", report.degree_tables, report.degree_table_bytes),
         ("adjacency snapshots", report.adjacency_snapshots, report.adjacency_snapshot_bytes),
         ("relationship populations", report.rel_populations, report.rel_population_bytes),
+        ("shortest-path trees", report.path_trees, report.path_tree_bytes),
+        ("known hop ends", report.known_ends, report.known_end_bytes),
+        ("algorithm results", report.algo_results, report.algo_result_bytes),
+        ("algorithm projections", report.kept_projections, report.kept_projection_bytes),
+        ("built-in embedder", report.embedding_models, report.embedding_model_bytes),
+        ("statement caches", report.cached_statements, report.cached_statement_bytes),
+        ("identities kept", report.kept_identities, report.kept_identity_bytes),
     ] {
         if held > 0 {
             more.push_str(&format!(", {what} {} MB in {held}", mb(bytes)));
@@ -17129,8 +18058,10 @@ pub struct MemoryLineFigures {
     pub range_index_bytes: u64,
     /// The property columns cached, counted.
     pub property_columns: u64,
-    /// What they are charged.
+    /// What they are charged, and the relationship property values kept.
     pub property_column_bytes: u64,
+    /// Of that, what the relationship property values are charged.
+    pub relationship_property_bytes: u64,
     /// Of that, what their values hold on the heap past their slots.
     pub property_column_values: u64,
     /// Of that, what the copies aligned beside them are charged.
@@ -17165,6 +18096,7 @@ impl MemoryLineFigures {
             (&c::MEMORY_LINE_RANGE_INDEX_BYTES, self.range_index_bytes),
             (&c::MEMORY_LINE_PROPERTY_COLUMNS, self.property_columns),
             (&c::MEMORY_LINE_PROPERTY_COLUMN_BYTES, self.property_column_bytes),
+            (&c::MEMORY_LINE_RELATIONSHIP_PROPERTY_BYTES, self.relationship_property_bytes),
             (&c::MEMORY_LINE_PROPERTY_COLUMN_VALUE_BYTES, self.property_column_values),
             (&c::MEMORY_LINE_PROPERTY_COLUMN_ALIGNED_BYTES, self.property_column_aligned),
             (&c::MEMORY_LINE_PROPERTY_COLUMNS_UNSERVED, self.property_columns_unserved),
@@ -17205,6 +18137,7 @@ pub fn memory_line_figures(
         range_index_bytes: n(report.range_index_bytes),
         property_columns: n(report.prop_columns),
         property_column_bytes: n(report.prop_column_bytes),
+        relationship_property_bytes: n(report.rel_prop_bytes),
         property_column_values: n(report.prop_column_value_bytes),
         property_column_aligned: n(report.prop_column_aligned_bytes),
         property_columns_unserved: n(report.prop_columns_unserved),
@@ -17215,6 +18148,21 @@ pub fn memory_line_figures(
         change_logs: n(report.change_log_bytes),
         unattributed: n(rss.saturating_sub(attributed)),
     }
+}
+
+/// Sets the gauges of what is held for speed alone from the memory line's
+/// reading: the parts [`kept_for_speed`] budgets and the adjacency tables,
+/// together now, and the most they have been at a report. The report's property
+/// columns hold the relationship values with them. It decides nothing. A peak
+/// between two reports is not in it.
+#[doc(hidden)]
+pub fn note_kept_for_speed(report: &engram_graph::MemoryReport, cache_resident: usize) {
+    let held = cache_resident
+        .saturating_add(report.adjacency_allocated_bytes.max(report.adjacency_bytes))
+        .saturating_add(report.prop_column_bytes)
+        .saturating_add(report.kept_projection_bytes) as u64;
+    counters::MEMORY_KEPT_FOR_SPEED_BYTES.store(held, Ordering::Relaxed);
+    counters::MEMORY_KEPT_FOR_SPEED_HIGHEST_BYTES.fetch_max(held, Ordering::Relaxed);
 }
 
 /// What the memory line attributes of the process's memory (ledger L-2555):
@@ -17253,6 +18201,24 @@ fn line_attributed(
         .saturating_add(report.change_log_bytes)
         .saturating_add(report.adjacency_snapshot_bytes)
         .saturating_add(report.rel_population_bytes)
+        .saturating_add(report.path_tree_bytes)
+        .saturating_add(report.known_end_bytes)
+        .saturating_add(report.algo_result_bytes)
+        .saturating_add(report.kept_projection_bytes)
+        .saturating_add(report.embedding_model_bytes)
+        .saturating_add(report.cached_statement_bytes)
+        .saturating_add(report.kept_identity_bytes)
+}
+
+/// Puts into `report` what the process keeps beside its graphs, as it stands:
+/// the workers' parsed statements, in `caches`, which share one budget, and
+/// the imported identities.
+#[doc(hidden)]
+pub fn note_the_processs_caches(report: &mut engram_graph::MemoryReport, caches: &[Arc<engram_cypher::StatementCache>]) {
+    let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    (report.cached_statements, report.cached_statement_bytes) = caches.first().map_or((0, 0), |c| c.held_together());
+    report.kept_identities = size(engram_graph::IDENTITY_CACHE_ENTRIES.load(Ordering::Relaxed));
+    report.kept_identity_bytes = size(engram_graph::IDENTITY_CACHE_BYTES.load(Ordering::Relaxed));
 }
 
 /// The index copies a store loaded from its graphs' sidecars that no seek
@@ -17727,6 +18693,16 @@ fn let_go_past_share(holder: &Mutex<resident::Resident>, realm: Option<Realm>) {
         gone
     };
     drop(gone);
+}
+
+/// Hand the graphs of each realm that has more than one open their shares of
+/// its budgets by what they hold now, a realm at a time, so that no open waits
+/// for more than one realm's.
+fn share_by_what_they_hold(holder: &Mutex<resident::Resident>) {
+    let realms = holder.lock().unwrap_or_else(|e| e.into_inner()).realms_of_several();
+    for realm in realms {
+        holder.lock().unwrap_or_else(|e| e.into_inner()).share_again(realm);
+    }
 }
 
 /// The graphs of `job` still open, in the order its realm's `pass`-th pass
@@ -19007,6 +19983,72 @@ fn paged_compaction_has_room(
     }
 }
 
+/// Whether a paged merge that has room for itself begins beside the backup
+/// schedule's rounds ([`backup_rounds::MergesBesideRounds`]), with what is said
+/// and counted of one put off, and of one that goes ahead into their room.
+/// `writes` as for [`paged_compaction_has_room`]; `segments`: how many the
+/// store has, and how many ask for a merge.
+fn merge_beside_rounds(
+    merges: &mut backup_rounds::MergesBesideRounds,
+    rounds: &Arc<backup_rounds::Rounds>,
+    dir: &std::path::Path,
+    writes: Option<u64>,
+    purge: bool,
+    segments: (usize, usize),
+) -> Option<backup_rounds::Merging> {
+    use backup_rounds::{Beside, MergeAsks, MergeMay, Urgent, Why};
+    let bytes = writes.unwrap_or_else(|| paged_store_bytes(dir));
+    let asks = MergeAsks {
+        room: bytes.saturating_add(compaction_margin(bytes)),
+        free: volume_free_space(dir).ok(),
+        purge,
+        segments: segments.0,
+        compact_after: segments.1,
+        now_ms: unix_ms(),
+        steady_ms: mono_ms(),
+    };
+    let figures = |beside: Beside| {
+        format!(
+            "its volume has {} MB free, the merge asks for {} MB, and {} for {} MB beside it",
+            asks.free.unwrap_or(0) >> 20,
+            asks.room >> 20,
+            match beside.why {
+                Why::Due => "a scheduled backup due within the hour",
+                Why::Running => "a backup that runs",
+            },
+            beside.bytes >> 20
+        )
+    };
+    match merges.ask(rounds, &asks) {
+        MergeMay::Begin(merging) => Some(merging),
+        MergeMay::IntoTheReserve(merging, urgent, beside) => {
+            counters::COMPACTIONS_INTO_THE_BACKUP_RESERVE[urgent as usize].fetch_add(1, Ordering::Relaxed);
+            engram_observe::log_warn!(
+                "[engram-server] {} paged compaction goes ahead into a backup's reserve, since {}: {}",
+                unix_ms_tag(),
+                match urgent {
+                    Urgent::Purge => "a history purge asks for it",
+                    Urgent::Segments => "the store has four times the segments that ask for one",
+                    Urgent::Waited => "it has been put off for three hours",
+                },
+                figures(beside)
+            );
+            Some(merging)
+        }
+        MergeMay::PutOff { beside, first } => {
+            if first {
+                counters::COMPACTIONS_PUT_OFF_FOR_A_BACKUP[beside.why as usize].fetch_add(1, Ordering::Relaxed);
+                engram_observe::log_line!(
+                    "[engram-server] {} paged compaction put off, for three hours at the most: {}",
+                    unix_ms_tag(),
+                    figures(beside)
+                );
+            }
+            None
+        }
+    }
+}
+
 /// Read the paged store's volume, its files' bytes, and the write-ahead
 /// log's volume where it has a directory of its own (`wal_dir`), into the
 /// gauges the metrics endpoint exports (ledger L-2168): sampled by the
@@ -19325,18 +20367,43 @@ enum PagedPurge {
     None = 0,
     /// Every step of it ran: the purge is done.
     Done = 1,
-    /// A step failed: the purge is owed still, and tried again.
-    Failed = 2,
+    /// Its segments were not written anew: the purge is owed still, and tried
+    /// again, as after the two below.
+    NotCompacted = 2,
     /// Its full paged compaction was declined for room before it started
     /// (ledger L-2128): no pass ran, so none is said to have failed. The
     /// purge is owed still, and judged again on the same wait as a failed
     /// pass; the decline's own throttled line is the one said.
     Declined = 3,
+    /// Its spill, or the checkpoint of the log behind it, failed.
+    LogNotCut = 4,
+    /// Every step ran, and a reader's pin kept what it was to drop.
+    HeldByAPin = 5,
 }
 
 impl PagedPurge {
-    fn of(done: bool) -> PagedPurge {
-        if done { PagedPurge::Done } else { PagedPurge::Failed }
+    /// How one ended whose segments were written anew (`compacted`), whose
+    /// log was cut behind them (`log_cut`), and which `served` what was asked.
+    fn of(compacted: bool, log_cut: bool, served: bool) -> PagedPurge {
+        match (compacted, log_cut, served) {
+            (_, _, true) => PagedPurge::Done,
+            (false, _, _) => PagedPurge::NotCompacted,
+            (_, false, _) => PagedPurge::LogNotCut,
+            _ => PagedPurge::HeldByAPin,
+        }
+    }
+
+    /// Why the pass that ended as `ended` failed, as the log says it, or
+    /// `None` for one that did not. The error itself is on the line of the
+    /// step that met it.
+    fn why_it_failed(ended: u8) -> Option<&'static str> {
+        [
+            (PagedPurge::NotCompacted, "its segments were not written anew, for the error an earlier line gives"),
+            (PagedPurge::LogNotCut, "the log was not cut behind what it deleted, for the error an earlier line gives"),
+            (PagedPurge::HeldByAPin, "a reader's pin kept what it was to drop"),
+        ]
+        .into_iter()
+        .find_map(|(p, why)| (p as u8 == ended).then_some(why))
     }
 }
 
@@ -20415,6 +21482,8 @@ mod refresh_shares {
 
     #[test]
     fn a_realm_with_many_namespaces_rebuilds_no_more_in_a_pass_than_a_realm_with_one() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         let store = Store::new();
         // Realm 1 with three namespaces, each needing a rebuild, and realm 2
         // with one.
@@ -20489,6 +21558,8 @@ mod refresh_shares {
     /// graphs in turn; what it defers its next pass takes.
     #[test]
     fn a_realm_of_many_namespaces_does_not_delay_another_realms_catch_ups() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         let store = Store::new();
         // Realm 1 with six namespaces, 24 catch-ups of 15,000 entries due in
         // all (360,000), and realm 2 with one namespace's four.
@@ -20530,6 +21601,8 @@ mod refresh_shares {
     /// replaced.
     #[test]
     fn with_the_allowance_off_a_realm_of_many_namespaces_catches_up_everything_in_one_pass() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         let store = Store::new();
         let mut graphs: Vec<Arc<Graph>> = (1..=6).map(|ns| stale_in_four_labels(&store, 1, ns)).collect();
         graphs.push(stale_in_four_labels(&store, 2, 1));
@@ -20552,6 +21625,8 @@ mod refresh_shares {
     /// label's catch-up is put off until its log overflows and it is rebuilt.
     #[test]
     fn a_realm_held_alone_catches_up_everything_in_one_pass() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         let store = Store::new();
         let graphs: Vec<Arc<Graph>> = (1..=6).map(|ns| stale_in_four_labels(&store, 1, ns)).collect();
         let only = caught_up(refresh_pass(graphs, 0, &|| 0));
@@ -21554,6 +22629,291 @@ mod bounded_parallel_pool {
         assert_eq!(PARALLEL_SLOTS.load(Ordering::Acquire), 8, "the grant was not returned");
     }
 
+    /// Who ran each morsel of a run, in the order they came to it.
+    #[derive(Default)]
+    struct Who(std::sync::Mutex<Vec<(usize, std::thread::ThreadId)>>, std::sync::Condvar);
+
+    impl Who {
+        /// Morsel `i` is this thread's; how many came before it.
+        fn came(&self, i: usize) -> usize {
+            let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            all.push((i, std::thread::current().id()));
+            self.1.notify_all();
+            all.len() - 1
+        }
+
+        /// Wait until another thread than `own` has come to a morsel; false
+        /// where none has in ten seconds, so that a failure is no hang.
+        fn a_helper_came(&self, own: std::thread::ThreadId) -> bool {
+            let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let (all, _) = self
+                .1
+                .wait_timeout_while(all, std::time::Duration::from_secs(10), |all| all.iter().all(|(_, t)| *t == own))
+                .unwrap_or_else(|e| e.into_inner());
+            all.iter().any(|(_, t)| *t != own)
+        }
+
+        fn all(&self) -> Vec<(usize, std::thread::ThreadId)> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    fn alone_and_later() -> (u64, u64, u64) {
+        use crate::counters::{
+            PARALLEL_GRANTS_SHORT_OF_THEIR_REALMS_OWN_SLOTS as SHORT, PARALLEL_RUNS_BEGUN_ALONE as ALONE,
+            PARALLEL_RUNS_JOINED_LATER as LATER,
+        };
+        (ALONE.load(Ordering::Relaxed), LATER.load(Ordering::Relaxed), SHORT.load(Ordering::Relaxed))
+    }
+
+    /// A RUN BEGUN WITH NO HELPER IS JOINED BY THOSE THAT COME FREE: every slot is another
+    /// statement's of its realm as it begins, and is handed back after its second morsel. It is
+    /// told by who ran which: the first two its own thread's, and of the others some a helper's.
+    /// It holds no more than its width of a larger pool, gives back what it held, and is counted
+    /// short once, however often it asked.
+    #[test]
+    fn m_a_run_begun_alone_is_joined_by_the_helpers_that_come_free() {
+        let _serial = serialise();
+        const WIDTH: usize = 3;
+        const POOL: usize = 8;
+        set_parallel_slots(POOL);
+        let shares = std::sync::Arc::new(RealmShares { percent: 100, realms: AtomicUsize::new(0) });
+        let realm = realm(&shares);
+        assert_eq!(realm.take(POOL), POOL, "the premise: another statement holds them all");
+        let before = alone_and_later();
+        let ex = ThreadScopeExec { width: WIDTH, realm: Some(std::sync::Arc::clone(&realm)) };
+        let (who, own) = (Who::default(), std::thread::current().id());
+        let most_held = AtomicUsize::new(0);
+        ex.for_each(32, &|i| {
+            let before_it = who.came(i);
+            match before_it {
+                // Past the ramp, before which no run asks for a helper: here in vain.
+                0 => std::thread::sleep(super::RAMP_AFTER * 4),
+                1 => {
+                    realm.held.fetch_sub(POOL, Ordering::AcqRel);
+                    PARALLEL_SLOTS.fetch_add(POOL, Ordering::AcqRel);
+                    std::thread::sleep(super::RAMP_AFTER * 4);
+                }
+                _ => {
+                    most_held.fetch_max(realm.held.load(Ordering::Acquire), Ordering::AcqRel);
+                    if std::thread::current().id() == own {
+                        assert!(who.a_helper_came(own), "a run begun alone was read alone to its end, the slots free");
+                    }
+                }
+            }
+        });
+        let all = who.all();
+        assert_eq!(all.iter().map(|(i, _)| *i).collect::<std::collections::BTreeSet<_>>().len(), 32);
+        assert_eq!(all.len(), 32, "a morsel ran twice");
+        assert!(all[..2].iter().all(|(_, t)| *t == own), "the premise: it began alone");
+        assert_eq!(realm.held.load(Ordering::Acquire), 0, "the realm's hold was not returned");
+        assert_eq!(PARALLEL_SLOTS.load(Ordering::Acquire), POOL, "the pool was not returned");
+        assert_eq!(most_held.load(Ordering::Acquire), WIDTH, "it holds what it asked for at first, and no more");
+        let after = alone_and_later();
+        assert_eq!(after.0 - before.0, 1, "a run begun alone is counted so");
+        assert_eq!(after.1 - before.1, 1, "and once, that it was joined later");
+        assert_eq!(after.2 - before.2, 1, "and short once, whatever it asked after");
+    }
+
+    /// The executor a server gives a graph, with what a test does as a
+    /// morsel begins, told who runs it and how many began before.
+    struct Watched {
+        inner: ThreadScopeExec,
+        who: std::sync::Arc<Who>,
+        begins: Box<dyn Fn(usize) + Send + Sync>,
+    }
+
+    impl ScopedExec for Watched {
+        fn width(&self) -> usize {
+            self.inner.width
+        }
+
+        fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+            self.inner.for_each(n, &|i| {
+                (self.begins)(self.who.came(i));
+                f(i);
+            });
+        }
+    }
+
+    /// 2,000 of 20,000 nodes named by an indexed value, spread over their label.
+    fn spread() -> engram_graph::Graph {
+        use engram_key::{Namespace, Realm};
+        let g = engram_graph::Graph::new(engram_store::Store::new(), Realm(1), Namespace(1));
+        g.set_prop_column_budget(0);
+        for src in [
+            "CREATE INDEX quill_g FOR (n:Quill) ON (n.g)",
+            "UNWIND range(0, 19999) AS i CREATE (:Quill {x: i % 97, y: i % 13, \
+             g: CASE WHEN i % 10 = 0 THEN 'many' ELSE null END})",
+        ] {
+            ask(&g, src).0.expect("the fixture");
+        }
+        g
+    }
+
+    /// The values of those 2,000 gathered, and their least five answered.
+    const GATHERS: &str =
+        "MATCH (a:Quill {g: 'many'}) WITH DISTINCT a WHERE a.y >= 0 RETURN a.x AS x ORDER BY x LIMIT 5";
+
+    type Asked = (Result<Vec<Vec<engram_cypher::Value>>, engram_graph::RunError>, std::collections::BTreeMap<String, u64>);
+
+    fn ask(g: &engram_graph::Graph, src: &str) -> Asked {
+        let stmt = engram_cypher::parse_any(src).expect("parses");
+        let (r, t) = engram_observe::with_trace(|| engram_graph::run_stmt(g, &stmt, std::collections::BTreeMap::new()));
+        (r.map(|r| r.rows), t.counters().clone())
+    }
+
+    fn counted_in(c: &std::collections::BTreeMap<String, u64>, k: &str) -> u64 {
+        c.get(k).copied().unwrap_or(0)
+    }
+
+    const SPLIT: &str = "graph.column record-gather split across the executor";
+    const ALONE: &str = "graph.column record-gather split, and read by its own thread alone";
+
+    /// TWO GATHERS THAT BEGIN TOGETHER: the first has every slot, the second none. Once the
+    /// first has ended, the second is read by helpers too, and both answer what one alone does.
+    /// While the first goes on, the second is read by its own thread, and is counted so.
+    #[test]
+    fn n_of_two_gathers_begun_together_the_second_is_helped_once_the_first_has_ended() {
+        let _serial = serialise();
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+        for first_ends in [true, false] {
+            set_parallel_slots(4);
+            let shares = std::sync::Arc::new(RealmShares { percent: 100, realms: AtomicUsize::new(0) });
+            let slots = realm(&shares);
+            let (one, two) = (spread(), spread());
+            let want = ask(&one, GATHERS).0.expect("answers");
+            assert_eq!(want.len(), 5);
+            let (began, has_begun) = std::sync::mpsc::channel::<()>();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (ended, has_ended) = std::sync::mpsc::channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            let has_ended = std::sync::Mutex::new(has_ended);
+            let release = std::sync::Mutex::new(Some(release));
+            let watched = |who: &std::sync::Arc<Who>, begins: Box<dyn Fn(usize) + Send + Sync>| {
+                std::sync::Arc::new(Watched {
+                    inner: ThreadScopeExec { width: 4, realm: Some(std::sync::Arc::clone(&slots)) },
+                    who: std::sync::Arc::clone(who),
+                    begins,
+                })
+            };
+            let (firsts, seconds) = (std::sync::Arc::new(Who::default()), std::sync::Arc::new(Who::default()));
+            let began = std::sync::Mutex::new(began);
+            one.set_exec(Some(watched(
+                &firsts,
+                Box::new(move |before| {
+                    if before == 0 {
+                        let _ = began.lock().unwrap_or_else(|e| e.into_inner()).send(());
+                        let _ = released.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(WAIT * 3);
+                    }
+                }),
+            )));
+            let own = std::thread::current().id();
+            let missed = std::sync::Arc::new(AtomicUsize::new(0));
+            let (sees, misses) = (std::sync::Arc::clone(&seconds), std::sync::Arc::clone(&missed));
+            two.set_exec(Some(watched(
+                &seconds,
+                Box::new(move |before| {
+                    if !first_ends {
+                        return;
+                    }
+                    if before == 1 {
+                        drop(release.lock().unwrap_or_else(|e| e.into_inner()).take());
+                        let _ = has_ended.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(WAIT);
+                        std::thread::sleep(super::RAMP_AFTER * 4);
+                    } else if before == 2 && std::thread::current().id() == own && !sees.a_helper_came(own) {
+                        misses.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+            )));
+            let (first, second) = std::thread::scope(|s| {
+                let one = &one;
+                let first = s.spawn(move || {
+                    let got = ask(one, GATHERS);
+                    let _ = ended.send(());
+                    got
+                });
+                has_begun.recv_timeout(WAIT).expect("the first gather began");
+                let second = ask(&two, GATHERS);
+                // Its hook, and in it what the first waits for, goes with it.
+                two.set_exec(None);
+                (first.join().expect("the first"), second)
+            });
+            for (which, (rows, c)) in [("first", &first), ("second", &second)] {
+                assert_eq!(rows.as_ref().expect("answers"), &want, "the {which}'s rows");
+                assert!(counted_in(c, SPLIT) >= 1, "the premise: the {which} is a split gather: {c:#?}");
+            }
+            assert_eq!(counted_in(&first.1, ALONE), 0, "the first had every slot: {:#?}", first.1);
+            assert_eq!(missed.load(Ordering::Relaxed), 0, "no helper came to the second, the slots free");
+            let of_the_second = seconds.all();
+            assert!(of_the_second[..2].iter().all(|(_, t)| *t == own), "the premise: the second began alone");
+            let helped = of_the_second.iter().any(|(_, t)| *t != own);
+            assert_eq!(helped, first_ends, "who read the second's runs: {of_the_second:?}");
+            if !first_ends {
+                assert!(counted_in(&second.1, ALONE) >= 1, "read alone, it is counted so: {:#?}", second.1);
+            }
+            assert_eq!(PARALLEL_SLOTS.load(Ordering::Acquire), 4, "the pool was not returned");
+            assert_eq!(slots.held.load(Ordering::Acquire), 0, "the realm's hold was not returned");
+        }
+    }
+
+    /// A STATEMENT STOPPED AS IT GATHERS gives its slots back: those it had, and none is held
+    /// for the runs it did not begin. The next has them all.
+    #[test]
+    fn o_a_stopped_statement_gives_its_slots_back() {
+        let _serial = serialise();
+        set_parallel_slots(4);
+        let shares = std::sync::Arc::new(RealmShares { percent: 100, realms: AtomicUsize::new(0) });
+        let slots = realm(&shares);
+        let g = spread();
+        let want = ask(&g, GATHERS).0.expect("answers");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let who = std::sync::Arc::new(Who::default());
+        let stops = std::sync::Arc::clone(&stop);
+        let held = std::sync::Arc::clone(&slots);
+        let held_then = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&held_then);
+        g.set_exec(Some(std::sync::Arc::new(Watched {
+            inner: ThreadScopeExec { width: 4, realm: Some(std::sync::Arc::clone(&slots)) },
+            who: std::sync::Arc::clone(&who),
+            begins: Box::new(move |_| {
+                seen.fetch_max(held.held.load(Ordering::Acquire), Ordering::AcqRel);
+                stops.store(true, Ordering::Release);
+            }),
+        })));
+        let (got, _) = engram_graph::with_cancel(Some(std::sync::Arc::clone(&stop)), || ask(&g, GATHERS));
+        assert!(matches!(got, Err(engram_graph::RunError::Cancelled)), "stopped as it gathered, it answered: {got:?}");
+        assert_eq!(held_then.load(Ordering::Acquire), 4, "the premise: it held them all");
+        assert_eq!(slots.held.load(Ordering::Acquire), 0, "the realm's hold was not returned");
+        assert_eq!(PARALLEL_SLOTS.load(Ordering::Acquire), 4, "a stopped statement kept its slots");
+        assert_eq!(ask(&g, GATHERS).0.expect("the next answers"), want);
+    }
+
+
+    /// WHAT THE HELPERS READ FROM THE FILES IS THE STATEMENT'S (ledger
+    /// L-2782): each counts on its own thread, and ends before the statement
+    /// does.
+    #[test]
+    fn what_a_statements_helpers_read_from_the_files_is_told_on_its_own_thread() {
+        let _serial = serialise();
+        set_parallel_slots(4);
+        let threads = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let ex = ThreadScopeExec { width: 4, realm: None };
+        let _ = engram_store::take_disk_reads();
+        ex.for_each(64, &|_| {
+            threads.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{:?}", std::thread::current().id()));
+            // Longer than the ramp, so that helpers join.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            engram_store::add_disk_reads(engram_store::DiskReads { blocks: 1, micros: 5 });
+        });
+        assert!(threads.lock().unwrap_or_else(|e| e.into_inner()).len() > 1, "the premise: helpers worked");
+        assert_eq!(
+            engram_store::take_disk_reads(),
+            engram_store::DiskReads { blocks: 64, micros: 320 },
+            "what the helpers read was not told"
+        );
+    }
+
     #[test]
     fn f_every_morsel_runs_once_at_every_size() {
         let _serial = serialise();
@@ -21906,6 +23266,9 @@ mod a_reader_that_panics {
         // The boot sets the process's morsel budget, which the pool's tests
         // assert on.
         let _serial = super::bounded_parallel_pool::serialise();
+        // A boot under the ceiling of a test of the reclaim starts a reclaim of
+        // its own.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         // Authentication off and the harness's TLS, as a deployment's server
@@ -21933,6 +23296,9 @@ mod a_reader_that_panics {
     #[test]
     fn a_plaintext_reader_that_panics_leaves_no_session_behind() {
         let _serial = super::bounded_parallel_pool::serialise();
+        // A boot under the ceiling of a test of the reclaim starts a reclaim of
+        // its own.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         // Authentication off and no [tls]: plaintext on loopback, the one
@@ -21985,6 +23351,238 @@ mod a_reader_that_panics {
 }
 
 #[cfg(test)]
+mod a_connection_closed_by_its_server {
+    //! A connection closed while its reader has read a message and not handed
+    //! it on (ledger L-2769): the message is not run. Shutting the socket's
+    //! read half was all a close did, and what had been read, or had arrived,
+    //! was handed to a worker all the same: one more statement ran, committed
+    //! and was answered after the close had returned.
+
+    use std::io::Read;
+    use std::sync::{Condvar, PoisonError};
+    use std::time::Instant;
+
+    use super::a_flusher_that_panics::{DRIVER_HANDSHAKE, map, msg, run};
+    use super::*;
+    use engram_cypher::Value;
+
+    /// How long anything here is waited for.
+    const WAIT: Duration = Duration::from_secs(60);
+
+    #[derive(Default)]
+    struct State {
+        /// The reader holds the message, and has not looked for a close.
+        reached: bool,
+        /// Let it go on.
+        go: bool,
+        /// It handed the message on.
+        passed: bool,
+        /// Let it read again.
+        done: bool,
+    }
+
+    /// A reader held with the message that carries `marker`.
+    pub(super) struct Held {
+        marker: &'static str,
+        state: Mutex<State>,
+        changed: Condvar,
+    }
+
+    static HELD: Mutex<Vec<Arc<Held>>> = Mutex::new(Vec::new());
+
+    impl Held {
+        fn set(&self, f: impl Fn(&mut State)) {
+            f(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
+            self.changed.notify_all();
+        }
+
+        /// Wait until `f`, and say whether it came to be.
+        fn wait(&self, f: impl Fn(&State) -> bool) -> bool {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let (state, _) = self
+                .changed
+                .wait_timeout_while(state, WAIT, |s| !f(s))
+                .unwrap_or_else(PoisonError::into_inner);
+            f(&state)
+        }
+    }
+
+    /// Called by both readers with what they read, in their last moment before
+    /// they look for a close and hand it on.
+    pub(super) fn before(bytes: &[u8]) -> Option<Arc<Held>> {
+        let held = {
+            let all = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            all.iter()
+                .find(|h| bytes.windows(h.marker.len()).any(|w| w == h.marker.as_bytes()))
+                .cloned()?
+        };
+        held.set(|s| s.reached = true);
+        let _ = held.wait(|s| s.go);
+        Some(held)
+    }
+
+    /// Called once it is handed on. The reader is held again: it would find
+    /// its socket at an end, and stop what it had just handed on before a
+    /// worker had run it, or after, as it fell out.
+    pub(super) fn after(held: Option<Arc<Held>>) {
+        if let Some(held) = held {
+            held.set(|s| s.passed = true);
+            let _ = held.wait(|s| s.done);
+        }
+    }
+
+    /// One reply's payload.
+    fn reply(s: &mut impl Read) -> Vec<u8> {
+        let mut payload = Vec::new();
+        loop {
+            let mut len = [0u8; 2];
+            s.read_exact(&mut len).expect("a reply");
+            let n = usize::from(u16::from_be_bytes(len));
+            if n == 0 && !payload.is_empty() {
+                return payload;
+            }
+            let from = payload.len();
+            payload.resize(from + n, 0);
+            s.read_exact(&mut payload[from..]).expect("a reply's chunk");
+        }
+    }
+
+    /// `s` at Ready.
+    fn ready<S: Read + Write>(mut s: S) -> S {
+        s.write_all(&DRIVER_HANDSHAKE).expect("the handshake");
+        let mut version = [0u8; 4];
+        s.read_exact(&mut version).expect("a version");
+        for bytes in [
+            msg(0x01, vec![map(&[("user_agent", Value::Str("close-test/1".into()))])]),
+            msg(0x6A, vec![map(&[("scheme", Value::Str("none".into()))])]),
+        ] {
+            s.write_all(&bytes).expect("sent");
+            assert_eq!(reply(&mut s)[1], 0x70, "not a SUCCESS");
+        }
+        s
+    }
+
+    /// The connections `server` lists, once they are `n`.
+    fn ids(server: &host::ServerHandle, n: usize) -> Vec<u64> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let ids: Vec<u64> = server.connections().iter().map(|(id, _)| *id).collect();
+            if ids.len() == n {
+                return ids;
+            }
+            assert!(Instant::now() < deadline, "the listener lists {ids:?}, not {n} connections");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// One of two connections sends two writes of a node labelled `label` in
+    /// one batch. Its reader is held with them, the connection is closed, and
+    /// the reader let go: neither is handed on, answered or committed, and
+    /// the other connection goes on.
+    fn runs_nothing_it_holds<S: Read + Write>(server: &host::ServerHandle, connect: impl Fn() -> S, label: &'static str) {
+        let held = Arc::new(Held {
+            marker: label,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let mut other = ready(connect());
+        let known = ids(server, 1);
+        let mut closed = ready(connect());
+        let id = *ids(server, 2).iter().find(|id| !known.contains(id)).expect("the second connection");
+        HELD.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::clone(&held));
+
+        let mut batch = run(&format!("CREATE (:{label}) RETURN 1 AS n"));
+        batch.extend(run(&format!("CREATE (:{label}) RETURN 2 AS n")));
+        closed.write_all(&batch).and_then(|()| closed.flush()).expect("two writes sent");
+        assert!(held.wait(|s| s.reached), "the premise: the reader was never held with the writes");
+        assert!(server.close_connection(id), "the connection was not there to close");
+        held.set(|s| s.go = true);
+
+        // An answer, or the connection's end.
+        let mut b = [0u8; 1];
+        let answered = match closed.read(&mut b) {
+            Ok(n) => n > 0,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                panic!("the closed connection was left open ({e})")
+            }
+            Err(_) => false,
+        };
+        let passed = held.state.lock().unwrap_or_else(PoisonError::into_inner).passed;
+        held.set(|s| s.done = true);
+        HELD.lock().unwrap_or_else(PoisonError::into_inner).retain(|h| h.marker != label);
+
+        other
+            .write_all(&run(&format!("MATCH (n:{label}) RETURN count(n) AS n")))
+            .and_then(|()| other.flush())
+            .expect("the other connection goes on");
+        assert_eq!(reply(&mut other)[1], 0x70, "the other connection's RUN");
+        let record = reply(&mut other);
+        // A RECORD of one list of one small integer.
+        assert_eq!(&record[..3], &[0xB1, 0x71, 0x91], "the other connection's record: {record:?}");
+        let written = record[3];
+        assert!(
+            !passed && !answered && written == 0,
+            "a closed connection's statement was run: handed on {passed}, answered {answered}, nodes written {written}"
+        );
+    }
+
+    /// A database whose listener serves under `security`.
+    fn host_under(security: &str) -> host::Host {
+        let sec = config::SecurityConfig::parse(security).expect("the test configuration parses");
+        host::Host::start(
+            || (Store::new(), Realm(1), Namespace(1)),
+            ServerConfig {
+                workers: 1,
+                security: Some(Arc::new(sec)),
+                ..ServerConfig::default()
+            },
+            host::HostOptions::default(),
+        )
+        .expect("the host boots")
+    }
+
+    #[test]
+    fn a_message_a_tls_reader_holds_as_its_connection_is_closed_is_not_run() {
+        // The boot sets the process's morsel budget, which the pool's tests
+        // assert on.
+        let _serial = super::bounded_parallel_pool::serialise();
+        // A boot under the ceiling of a test of the reclaim starts a reclaim of
+        // its own.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
+        let host = host_under(&engram_test_tls::pki().unauthenticated_config());
+        let server = host.serve(TcpListener::bind("127.0.0.1:0").expect("bind")).expect("served");
+        let addr = server.local_addr();
+        let connect = || {
+            let s = engram_test_tls::stream(addr).expect("a TLS connection");
+            s.set_read_timeout(Some(WAIT)).expect("timeout");
+            s
+        };
+        runs_nothing_it_holds(&server, connect, "HeldOverTls");
+        assert!(host.shutdown(Duration::from_secs(10)).still_running.is_empty());
+    }
+
+    /// The same of the plaintext reader, a copy of the TLS one's loop, on
+    /// loopback, the one place a configuration without `[tls]` serves.
+    #[test]
+    fn a_message_a_plaintext_reader_holds_as_its_connection_is_closed_is_not_run() {
+        let _serial = super::bounded_parallel_pool::serialise();
+        // A boot under the ceiling of a test of the reclaim starts a reclaim of
+        // its own.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
+        let host = host_under("[auth]\nmode = \"off\"\n");
+        let server = host.serve(TcpListener::bind("127.0.0.1:0").expect("bind")).expect("served");
+        let addr = server.local_addr();
+        let connect = || {
+            let s = std::net::TcpStream::connect(addr).expect("a connection");
+            s.set_read_timeout(Some(WAIT)).expect("timeout");
+            s
+        };
+        runs_nothing_it_holds(&server, connect, "HeldInTheClear");
+        assert!(host.shutdown(Duration::from_secs(10)).still_running.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod a_flusher_that_panics {
     //! The thread that releases a turn's replies gone (the library
     //! session's finding #5 and requirement 7): every in-process caller
@@ -22013,12 +23611,12 @@ mod a_flusher_that_panics {
         }
     }
 
-    const DRIVER_HANDSHAKE: [u8; 20] = [
+    pub(super) const DRIVER_HANDSHAKE: [u8; 20] = [
         0x60, 0x60, 0xB0, 0x17, 0x00, 0x00, 0x04, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00,
     ];
 
-    fn msg(tag: u8, fields: Vec<Pack>) -> Vec<u8> {
+    pub(super) fn msg(tag: u8, fields: Vec<Pack>) -> Vec<u8> {
         let mut payload = Vec::new();
         engram_bolt::packstream::encode_struct(tag, &fields, &mut payload).expect("encode");
         let mut out = (payload.len() as u16).to_be_bytes().to_vec();
@@ -22027,12 +23625,12 @@ mod a_flusher_that_panics {
         out
     }
 
-    fn map(pairs: &[(&str, Value)]) -> Pack {
+    pub(super) fn map(pairs: &[(&str, Value)]) -> Pack {
         Pack::Value(Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()))
     }
 
     /// RUN `query` and PULL everything, as one send.
-    fn run(query: &str) -> Vec<u8> {
+    pub(super) fn run(query: &str) -> Vec<u8> {
         let mut bytes = msg(0x10, vec![Pack::Value(Value::Str(query.into())), map(&[]), map(&[])]);
         bytes.extend(msg(0x3F, vec![map(&[("n", Value::Int(-1))])]));
         bytes
@@ -22057,6 +23655,9 @@ mod a_flusher_that_panics {
         // The boot sets the process's morsel budget, which the pool's tests
         // assert on.
         let _serial = super::bounded_parallel_pool::serialise();
+        // A boot under the ceiling of a test of the reclaim starts a reclaim of
+        // its own.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         let host = host::Host::start(
             || (Store::new(), Realm(1), Namespace(1)),
             ServerConfig {
@@ -22280,8 +23881,13 @@ mod dispatch {
     /// and the counters they read are the process's.
     static STANDBY_TESTS: Mutex<()> = Mutex::new(());
 
-    fn standby_test() -> std::sync::MutexGuard<'static, ()> {
-        STANDBY_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+    ///
+    /// And one at a time with the tests of the memory reclaim: no standby
+    /// worker is called while memory is short, which a wake of the reclaim
+    /// says for the process, and one test here says itself.
+    fn standby_test() -> [std::sync::MutexGuard<'static, ()>; 2] {
+        let held = [&STANDBY_TESTS, &crate::memory_reclaim::MEMORY_FIGURES_SET];
+        held.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Set worker `w`'s turn clock back `us`: a turn that has run that long.
@@ -23138,6 +24744,35 @@ mod dispatch {
         });
     }
 
+    /// A standby worker that found its turn by spinning keeps its permit
+    /// through the turn, and gives it back as it goes off duty: it may stand
+    /// there for as long as nothing runs long, and a permit it kept would be
+    /// one spin fewer for every caller and worker.
+    #[test]
+    fn a_standby_worker_goes_off_duty_holding_no_spin_permit() {
+        let _one = standby_test();
+        let ctl = control::Control::new();
+        let free = || (0..ctl.spin_limit()).map_while(|_| ctl.spin_permit()).collect::<Vec<_>>().len();
+        let d = Dispatch::with_standby(1, None, None, 1, 3_000);
+        d.turn_began(0);
+        held_for(&d, 0, 10_000);
+        assert!(d.call_standby(|| false), "a turn held past the threshold calls the standby worker");
+        let route = waiting(&d, None);
+        let mut permit = None;
+        let turn = d.next_turn(1, u32::MAX, &ctl, &mut permit).expect("a session waits");
+        assert!(is(&turn, &route));
+        assert_eq!(free(), ctl.spin_limit() - 1, "the control: a turn found by spinning keeps its permit");
+        let _ = turn.begin();
+        done(turn, None);
+        d.turn_ended(1);
+        // Asked to stop, it goes off duty and does not wait to be called.
+        d.stop();
+        assert!(!d.off_duty(1, &mut permit), "a stopped dispatch called a standby worker");
+        assert_eq!(d.mailboxes[1].state.load(Ordering::Acquire), STANDBY, "the control: it went off duty");
+        assert_eq!(free(), ctl.spin_limit(), "a standby worker off duty kept its spin permit");
+        drop(permit);
+    }
+
     /// A graph with one typed adjacency table to read: three nodes, the first
     /// with two `T` relationships out, sealed. The graph, that node, and
     /// `T`'s tokens.
@@ -23290,6 +24925,47 @@ mod dispatch {
             parked.counters(),
             after.counters()
         );
+    }
+
+    /// A worker idle past its grace lets go of what it folded of a
+    /// transaction's writes: the transaction may have ended on another
+    /// worker, which this one is told nothing of. One still open counts the
+    /// same, its writes folded again.
+    #[test]
+    fn a_worker_idle_past_its_grace_lets_go_of_what_it_folded_of_a_transaction() {
+        const FOLDED: &str = "graph.a count folded a transaction's rows into what it kept of them";
+        let ctl = control::Control::new();
+        let mut d = Dispatch::new(1, None);
+        Arc::get_mut(&mut d).expect("the dispatch's one holder").idle_grace = Duration::from_millis(1);
+        let (first, kept, after) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let g = engram_graph::Graph::new(engram_store::Store::new(), Realm(1), engram_key::Namespace(1));
+                let (txn, ()) = g.with_txn(g.open_txn(), || {
+                    for _ in 0..3 {
+                        g.create_node(&["N".to_string()], &std::collections::BTreeMap::new()).expect("node");
+                    }
+                });
+                let count = |txn| {
+                    let ((txn, n), t) = engram_observe::with_trace(|| g.with_txn(txn, || g.count_all_nodes()));
+                    assert_eq!(n, 3, "the transaction counts its own nodes");
+                    (txn, t.counters().get(FOLDED).copied().unwrap_or(0))
+                };
+                let (txn, first) = count(txn);
+                let (txn, kept) = count(txn);
+                let _ = d.next_turn(0, 0, &ctl, &mut None);
+                let (txn, after) = count(txn);
+                g.rollback_owned(txn);
+                (first, kept, after)
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while d.idle_let_go.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            d.stop();
+            worker.join().expect("the worker")
+        });
+        assert!(first > 0 && kept == 0, "the control: the second count reads what the first folded: {first}, {kept}");
+        assert_eq!(after, first, "a worker idle past its grace kept what it folded of a transaction's writes");
     }
 
     /// A turn that ends with more come for its session, while nothing a

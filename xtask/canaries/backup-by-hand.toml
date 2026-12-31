@@ -1,0 +1,76 @@
+# How often a scheduled round that does not stand counts, and what paged merges see
+# of a backup asked for by hand. Under a gate of ServerSeam's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-backup-by-hand-a-round-fails-at-every-try"
+gate = "D3"
+what = "a round refused all day rings an alarm some 26 times"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+            failed: first && why != NotRun::No,
+'''
+new = '''
+            failed: why != NotRun::No,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::a_round_that_does_not_stand_is_one_failure"
+expect = "a round refused all day is not one failure"
+
+[[canary]]
+name = "d3-backup-by-hand-merges-do-not-see-a-statements"
+gate = "D3"
+what = "a merge writes the store again beside a backup somebody asked for, and the volume fills"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        let by_hand = asked_by_hand(&source, to);
+'''
+new = '''
+        let by_hand = asked_by_hand(&source, to).filter(|_| to.is_empty());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::a_schedules_rounds::merges_see_a_backup_store_from_its_start_to_its_end"
+expect = "a merge does not see the backup a statement asked for"
+
+[[canary]]
+name = "d3-backup-by-hand-one-that-ended-holds-merges"
+gate = "D3"
+what = "one backup asked for by hand holds every later merge to its room"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+    drop(by_hand);
+'''
+new = '''
+    std::mem::forget(by_hand);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::a_schedules_rounds::merges_see_a_backup_store_from_its_start_to_its_end"
+expect = "a backup that has ended still holds merges"
+
+[[canary]]
+name = "d3-backup-by-hand-a-round-that-begins-leaves-no-mark"
+gate = "D3"
+what = "a merge that comes at the same moment as a round and after it does not see that it runs"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+        state.copying = Some(copy);
+'''
+new = '''
+        state.copying = (copy == 0).then_some(copy);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::at_the_same_moment_the_first_goes_and_the_other_sees_it"
+expect = "the other does not see it"

@@ -55,10 +55,10 @@ pub use export::{SubjectExport, json_line, rfc3339, syslog_frame};
 pub use log::{
     AUDIT_KEY_REALM, AUDIT_NS, Actor, AuditCipher, AuditError, AuditLog, BEACON_INTERVAL_MS,
     Beacon, BeaconCheck, BeaconStore, ChainReport, ERASURE_FINISHED, ERASURE_MADE_FOR, FileBeacons, KeyRingCipher, MemoryBeacons,
-    Quarantine, Retention, check_against, open_entry, verify_chain, verify_file,
+    Quarantine, Retention, Rotation, check_against, open_entry, stored_bytes, verify_chain, verify_file,
 };
 pub use record::{
-    AuditEvent, AuditRecord, Dropped, EventClass, ExportAccess, PARTY_BYTES, Party, Pseudonym, SchemaName,
+    AuditEvent, AuditRecord, Dropped, EventClass, ExportAccess, ImportAccess, PARTY_BYTES, Party, Pseudonym, SchemaName,
     DdlTarget, StatementDigest,
 };
 pub use subjects::{
@@ -163,6 +163,28 @@ impl Subsystem for AuditSeam {
                 .and_canary(Canary::new("d3-the-counters-line-leaves-out-the-audit-health"))
                 .and_canary(Canary::new("d3-a-weakening-said-at-boot-is-left-off-the-record"))
                 .and_canary(Canary::new("d3-the-stops-export-waits-on-its-own-write")),
+            )
+            .gate(
+                // The exporters are engram-server's (`audit.rs`), and so are
+                // the tests of all but the bound; the executed canaries are
+                // in xtask/canaries/audit-exports.toml.
+                Gate::new(
+                    "a record an export target was not sent is not rotated away within the bound it may take, and \
+                     one let go of at the bound is named on the chain, a legal hold's never; a target's position \
+                     moves only past what its file holds on the disk, or what stood two seconds with a syslog \
+                     collector",
+                    Canary::new("d3-l2766-a-rotation-takes-what-an-export-was-not-sent"),
+                )
+                .and_canary(Canary::new("d3-l2766-unsent-records-have-no-bound"))
+                .and_canary(Canary::new("d3-l2766-unsent-records-go-unnamed"))
+                .and_canary(Canary::new("d3-l2766-the-bound-passes-over-a-legal-hold"))
+                .and_canary(Canary::new("d3-l2766-a-syslog-position-moves-as-its-lines-are-queued"))
+                .and_canary(Canary::new("d3-l2766-a-syslog-position-moves-as-its-lines-are-written"))
+                .and_canary(Canary::new("d3-l2766-an-exports-position-is-saved-before-its-file"))
+                .and_canary(Canary::new("d3-l2766-the-bound-takes-no-heed-of-the-free-disk"))
+                .and_canary(Canary::new("d3-l2766-a-syslog-sender-runs-on-past-its-saved-position"))
+                .and_canary(Canary::new("d3-l2766-a-quarantine-resumes-where-a-collector-may-be"))
+                .and_canary(Canary::new("d3-l2766-a-quarantine-does-not-say-what-it-skipped")),
             )
             .gate(
                 // Gate G5 (remediation plan V4, security plan P6). The audit

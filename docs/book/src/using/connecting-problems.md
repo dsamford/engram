@@ -14,7 +14,7 @@ limits that a connection meets.
 | `Neo.ClientError.Security.Unauthorized`, `authentication failed` | wrong or missing credentials, a locked account, or a server with no accounts configured | check `[auth]`. The server does not say which it is |
 | `Neo.ClientError.Security.AuthenticationRateLimit` | too many failed logons for this account or address | wait. Each failure lengthens the wait, up to five minutes |
 | `Neo.ClientError.Security.TokenExpired` | the credential expired | log on again |
-| `Neo.ClientError.Database.DatabaseNotFound` | the driver names a database other than `neo4j`, or the client named a coordinate the server does not serve | leave the database out |
+| `Neo.ClientError.Database.DatabaseNotFound` | the [database](./databases.md) does not exist, is stopped or is not yours to open, or the client named a coordinate the server does not serve | check the name with `SHOW DATABASES`, or leave the database out |
 | `Neo.TransientError.General.ConnectionLimitExceeded` | the server is at its connection cap | the driver retries. Close sessions you do not use, or raise the cap |
 | the connection closes with no message | it sat idle past the read timeout, or did not log on in time | see [below](#limits-and-timeouts) |
 

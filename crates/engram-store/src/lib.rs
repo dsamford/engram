@@ -75,6 +75,7 @@ pub mod paged;
 pub mod record;
 pub mod replica;
 pub mod segment;
+pub mod fulltext;
 pub mod term;
 pub mod text;
 pub mod trigram;
@@ -106,8 +107,9 @@ pub use at_rest::with_keys_presented_short_for_test;
 pub use bulk::{BulkWrite, DEFAULT_BACKGROUND_SYNC_BYTES};
 pub use columnar::COLUMNAR_MIN_ROWS;
 pub use index::{
-    BUILD_LOOK_BYTES, CHUNK_ENTRIES, FoldJob, IndexDef, IndexKey, KeyedChange, RangeAnswer, RangeIndex, ZoneTable, ZonedKey,
-    set_zone_table,
+    BUILD_LOOK_BYTES, CHUNK_ENTRIES, FoldJob, IndexDef, IndexKey, KeyedChange, LEFT_OUT_NOT_KNOWN, RangeAnswer, RangeIndex,
+    UnorderedDigest,
+    ZoneTable, ZonedKey, set_unordered_digest, set_zone_table,
 };
 pub use key_view::{KeyView, MaintenanceView, UNVIEWED_ACCESSES_REFUSED, current_key_view, with_key_view};
 pub use overlay::{
@@ -156,6 +158,20 @@ pub enum Gathered<'a> {
     /// The requested properties the record carries, opened from the chunks that hold them.
     Columns(&'a [(u32, Vec<u8>)]),
 }
+
+impl<'a> Gathered<'a> {
+    /// The tagged value the record has under `prop`, one of those asked for.
+    pub(crate) fn property(self, prop: record::PropertyId) -> Option<std::borrow::Cow<'a, [u8]>> {
+        match self {
+            Gathered::Record(bytes) => record::get_property(bytes, prop).map(std::borrow::Cow::Owned),
+            Gathered::Columns(cols) => {
+                let at = cols.binary_search_by_key(&prop.0, |(p, _)| *p).ok()?;
+                Some(std::borrow::Cow::Borrowed(cols[at].1.as_slice()))
+            }
+        }
+    }
+}
+pub use index::RangeRun;
 pub use vector::{SearchAnswer, VectorError, VectorIndex, encode_f32_vector};
 
 // ─── Values, and the gate on them ───────────────────────────────────────────
@@ -190,18 +206,20 @@ impl StoredValue {
 /// The first bytes of the index sidecars earlier builds wrote sealed at rest:
 /// before a file recorded its graph's sealed set (`ENGRIDXS`, remediation
 /// plan M39, from NEW-5), before it recorded that set's parts (`ENGRIDVS`,
-/// ledger L-2225), and before a build of the index was published below the
-/// commits it could miss (`ENGRIDVQ`, ledger L-2565): the index one of those
+/// ledger L-2225), before a build of the index was published below the
+/// commits it could miss (`ENGRIDVQ`, ledger L-2565), and before a build was
+/// made over its label's committed members alone, whatever the transaction
+/// that asked for it had buffered (`ENGRIDWQ`): the index one of those
 /// persisted may lack a node of its label for good, and nothing in the file
 /// says so. Adopted by no one: each is refused, and its index rebuilt from
 /// the graph's records, at every start until a persist replaces it: a
 /// server's settled tick writes again a declared index whose file is not one
 /// a start adopts ([`index_sidecar_set`]), which a store nobody writes
 /// reaches.
-const EARLIER_SEALED_SIDECAR_MAGICS: [&[u8; 8]; 3] = [b"ENGRIDXS", b"ENGRIDVS", b"ENGRIDVQ"];
+const EARLIER_SEALED_SIDECAR_MAGICS: [&[u8; 8]; 4] = [b"ENGRIDXS", b"ENGRIDVS", b"ENGRIDVQ", b"ENGRIDWQ"];
 /// [`EARLIER_SEALED_SIDECAR_MAGICS`] for the files written in the clear and
 /// bound to their names.
-const EARLIER_BOUND_SIDECAR_MAGICS: [&[u8; 8]; 3] = [b"ENGRIDXN", b"ENGRIDVN", b"ENGRIDVP"];
+const EARLIER_BOUND_SIDECAR_MAGICS: [&[u8; 8]; 4] = [b"ENGRIDXN", b"ENGRIDVN", b"ENGRIDVP", b"ENGRIDWP"];
 
 /// Whether an index sidecar's first bytes are one of `magics`.
 fn starts_with_one_of(bytes: &[u8], magics: &[&[u8; 8]]) -> bool {
@@ -217,12 +235,12 @@ fn starts_with_one_of(bytes: &[u8], magics: &[&[u8; 8]]) -> bool {
 /// sequence and greatest commit timestamp, so a start can tell, as it does
 /// for a derived sidecar, whether the segments of a set the graph has since
 /// left still stand.
-const SEALED_PARTS_SIDECAR_MAGIC: &[u8; 8] = b"ENGRIDWQ";
+const SEALED_PARTS_SIDECAR_MAGIC: &[u8; 8] = b"ENGRIDYQ";
 
 /// [`SEALED_PARTS_SIDECAR_MAGIC`] for an index sidecar written in the
 /// clear: the set, its parts, then [`index_sidecar_binding`], which binds
 /// the parts too.
-const BOUND_PARTS_SIDECAR_MAGIC: &[u8; 8] = b"ENGRIDWP";
+const BOUND_PARTS_SIDECAR_MAGIC: &[u8; 8] = b"ENGRIDYP";
 
 /// The most parts an index sidecar's header is read as holding: a graph's
 /// sealed set is a few segments, and a count past this is a damaged file.
@@ -443,6 +461,63 @@ pub static SPAN_READS_EXCLUDING_WRITERS: std::sync::atomic::AtomicU64 =
 /// stalling. The time is in a path the dump cannot see, and a paged store's
 /// block I/O is the first place to look.
 pub static PAGED_PREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The blocks a thread read from segment files, and how long it waited for
+/// them (ledger L-2782): what a slow statement's line says of the disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskReads {
+    /// The blocks.
+    pub blocks: u64,
+    /// The time inside their reads, in microseconds by the clock given
+    /// ([`set_disk_clock`]); 0 with none.
+    pub micros: u64,
+}
+
+static DISK_CLOCK: std::sync::OnceLock<Box<dyn Fn() -> u64 + Send + Sync>> = std::sync::OnceLock::new();
+
+std::thread_local! {
+    /// What this thread read since it was last taken ([`take_disk_reads`]).
+    static DISK_READS_HERE: std::cell::Cell<DiskReads> = const { std::cell::Cell::new(DiskReads { blocks: 0, micros: 0 }) };
+}
+
+/// Give the clock a block's read is timed by, in microseconds; the first given
+/// is kept. The store reads none of its own.
+pub fn set_disk_clock(clock: Box<dyn Fn() -> u64 + Send + Sync>) {
+    let _ = DISK_CLOCK.set(clock);
+}
+
+/// What this thread read from segment files since this was last asked: asked
+/// as a statement begins, to forget what came before it, and as it ends.
+pub fn take_disk_reads() -> DiskReads {
+    DISK_READS_HERE.with(std::cell::Cell::take)
+}
+
+/// Add `more` to what this thread read: what threads that worked for its
+/// statement read, each of which counts its own.
+pub fn add_disk_reads(more: DiskReads) {
+    DISK_READS_HERE.with(|here| {
+        let had = here.get();
+        here.set(DiskReads {
+            blocks: had.blocks.saturating_add(more.blocks),
+            micros: had.micros.saturating_add(more.micros),
+        });
+    });
+}
+
+/// `read`, one block's read from its file, counted and timed on this thread.
+/// Only a block the cache lacks comes here: two looks at the clock beside a
+/// read of the file.
+fn counted_block_read<T>(read: impl FnOnce() -> T) -> T {
+    let from = DISK_CLOCK.get().map(|clock| clock());
+    let out = read();
+    let micros = from.zip(DISK_CLOCK.get()).map_or(0, |(from, clock)| clock().saturating_sub(from));
+    add_disk_reads(DiskReads { blocks: 1, micros });
+    out
+}
+
+/// A key a verification could not have now: the eight bytes that name its graph
+/// in a stored key, and its generation.
+pub type KeyNotHad = ([u8; 8], u32);
 
 /// A backup's cut of a store ([`Store::backup_cut`], ledger L-2180): the sealed
 /// set and the log's durable head at one moment, held until it is dropped.
@@ -907,8 +982,15 @@ pub static VALIDATE_FELL_BACK: std::sync::atomic::AtomicU64 =
 pub static VALIDATE_FALLBACK_KEYS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Rows of the commit delta §7's predicate pass will examine before it gives up
-/// on a commit and leaves read-set validation to stand alone.
+/// The most keys one hold of the commit latch looked up that way, since the
+/// process started (ledger L-2773): each a look in the tail and in every
+/// segment sealed since the snapshot, bounded by nothing but what a transaction
+/// may hold, and made again by each hold its commit takes.
+pub static VALIDATE_FALLBACK_KEYS_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Rows of the commit delta §7's predicate pass will examine under the commit
+/// latch. Where there are more they are tested in rounds before it (ledger
+/// L-2770, [`PRECISION_ROUNDS_MAX`]).
 ///
 /// Sized against what the pass COSTS, not against what it would like: each
 /// accepted row is a store read plus a record decode, executed under the global
@@ -920,6 +1002,13 @@ pub static VALIDATE_FALLBACK_KEYS: std::sync::atomic::AtomicU64 =
 /// record's put, costs the latch no read (ledger L-2451).
 const PRECISION_MAX_DELTA: usize = 4_096;
 
+/// The rounds a commit tests its delta in before the latch, where more was
+/// committed than the latch may test (ledger L-2770). Each round tests what
+/// was committed since the last, so a second has only what came while the
+/// first ran; a commit still past the bound after the last is refused, and
+/// its client runs it again.
+pub const PRECISION_ROUNDS_MAX: u32 = 4;
+
 /// The time one commit's validation may spend under the commit latch on the
 /// point reads of rows another deleted under its range reads (ledger
 /// L-2522): one millisecond. The store states no other budget of time under
@@ -929,6 +1018,9 @@ const PRECISION_MAX_DELTA: usize = 4_096;
 /// them, whatever the degree of the node whose relationships were deleted,
 /// and a commit refused past it is run again by its own client, a cost only
 /// the transaction that read the range pays.
+///
+/// The comparisons of versions read past the commit window are held to the same
+/// one, with them and not beside them (ledger L-2774, `LatchReads`).
 ///
 /// It is held by the clock the store's opener gives it ([`LatchClock`],
 /// [`Store::set_latch_clock`]): the validation reads that clock at its first
@@ -943,7 +1035,8 @@ const RANGE_DELETE_LATCH_BUDGET_NS: usize = 1_000_000;
 /// THE CLOCK A STORE'S COMMIT VALIDATION READS (ledger L-2522): monotonic
 /// nanoseconds from an origin of its own, read to hold the point reads one
 /// commit's validation makes under the commit latch, of rows another deleted
-/// under its range reads, to [`LatchClock::BUDGET_NS`].
+/// under its range reads and of versions it compares, to
+/// [`LatchClock::BUDGET_NS`].
 ///
 /// The store reads no clock of its own. The engine is simulated
 /// deterministically, and a clock read inside the store would be invisible
@@ -974,7 +1067,7 @@ impl LatchClock {
     /// the validation reads it: a simulation's virtual clock, or a test's.
     /// Read only under the commit latch, at the first of a commit's point
     /// reads of deleted rows and every [`LatchClock::READS_BETWEEN_READINGS`]
-    /// after it; one given to [`Store::set_seal_clock`], at each seal's steps
+    /// after it, and before and after each comparison of two versions; one given to [`Store::set_seal_clock`], at each seal's steps
     /// and never by a validation.
     pub fn new(read: impl Fn() -> u64 + Send + Sync + 'static) -> LatchClock {
         LatchClock(Arc::new(read))
@@ -1036,6 +1129,88 @@ const RANGE_DELETE_POINT_READS_CAP: usize = RANGE_DELETE_LATCH_BUDGET_NS.div_cei
 /// sees it, and the clock is read once for every 16 reads it bounds.
 const RANGE_DELETE_CLOCK_EVERY: usize = 16;
 
+/// What comparing a read's version with the newest counts as among those point
+/// reads (ledger L-2774): the two versions.
+const COMPARISON_POINT_READS: usize = 2;
+
+/// THE POINT READS ONE VALIDATION MAKES UNDER THE COMMIT LATCH BEYOND ITS LOOK
+/// AT EACH KEY, and the one budget they share: the comparisons of versions read
+/// past the commit window (ledger L-2774) and the reads of rows deleted under
+/// a range (ledger L-2522). [`RANGE_DELETE_LATCH_BUDGET_NS`] by the store's
+/// clock, with [`RANGE_DELETE_POINT_READS_CAP`] behind it. Two budgets would add
+/// up to a hold twice as long.
+struct LatchReads<'a> {
+    clock: Option<&'a LatchClock>,
+    cap: usize,
+    made: std::cell::Cell<usize>,
+    /// What the comparisons took, each timed by itself: the looks at the keys
+    /// between them are not theirs.
+    compared_ns: std::cell::Cell<u64>,
+    /// The clock at the first read of a deleted row, and how many reads there
+    /// are to be when it is read again.
+    deletes_began: std::cell::Cell<Option<u64>>,
+    look_at: std::cell::Cell<usize>,
+}
+
+/// Which of the two ended a validation's point reads.
+enum Spent {
+    ByTheCount,
+    ByTheClock,
+}
+
+impl<'a> LatchReads<'a> {
+    fn new(clock: Option<&'a LatchClock>, cap: usize) -> LatchReads<'a> {
+        LatchReads {
+            clock,
+            cap,
+            made: std::cell::Cell::new(0),
+            compared_ns: std::cell::Cell::new(0),
+            deletes_began: std::cell::Cell::new(None),
+            look_at: std::cell::Cell::new(0),
+        }
+    }
+
+    /// What `compare` answers, or `None`, `compare` not called, once the budget
+    /// is spent. The clock is read before and after each: two versions a disk
+    /// has to give cost more than sixteen reads were measured to.
+    fn comparing(&self, compare: impl FnOnce() -> ReadDemand) -> Option<ReadDemand> {
+        let made = self.made.get() + COMPARISON_POINT_READS;
+        if made > self.cap || self.compared_ns.get() >= RANGE_DELETE_LATCH_BUDGET_NS as u64 {
+            return None;
+        }
+        self.made.set(made);
+        let began = self.clock.map(LatchClock::now_ns);
+        let changed = compare();
+        if let (Some(clock), Some(began)) = (self.clock, began) {
+            let took = clock.now_ns().saturating_sub(began);
+            self.compared_ns.set(self.compared_ns.get().saturating_add(took));
+        }
+        Some(changed)
+    }
+
+    /// Whether one more deleted row may be read. The clock is read at the first
+    /// and at every [`RANGE_DELETE_CLOCK_EVERY`] after it.
+    fn one_more_deleted(&self) -> Result<(), Spent> {
+        let n = self.made.get();
+        if n >= self.cap {
+            return Err(Spent::ByTheCount);
+        }
+        if let Some(clock) = self.clock.filter(|_| n >= self.look_at.get()) {
+            let at = clock.now_ns();
+            let took = at.saturating_sub(self.deletes_began.get().unwrap_or(at));
+            if self.compared_ns.get().saturating_add(took) >= RANGE_DELETE_LATCH_BUDGET_NS as u64 {
+                return Err(Spent::ByTheClock);
+            }
+            if self.deletes_began.get().is_none() {
+                self.deletes_began.set(Some(at));
+            }
+            self.look_at.set(n + RANGE_DELETE_CLOCK_EVERY);
+        }
+        self.made.set(n + 1);
+        Ok(())
+    }
+}
+
 /// Aborts caused by §7's PREDICATE validation rather than by the read set — a
 /// phantom that read-set validation could not have seen. Counted separately
 /// because it is the whole measurable effect of precision locking: the two arms
@@ -1043,27 +1218,31 @@ const RANGE_DELETE_CLOCK_EVERY: usize = 16;
 pub static PHANTOM_CONFLICTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Commits that held a predicate guard and ran §7's predicate pass over the
-/// delta, found nothing and went on (ledger L-2451): the guarded commits the
-/// pass covered. Beside the two skips below, the share of guarded commits the
-/// promise held for.
+/// delta, found nothing and went on (ledger L-2451).
 pub static PRECISION_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Commits that held a predicate guard whose pass was SKIPPED because the
-/// rows it would examine passed `PRECISION_MAX_DELTA` (ledger L-2451): each
-/// committed on read-set validation alone, its predicates untested.
-pub static PRECISION_SKIPPED_OVER_THE_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Commits that held a predicate guard with more rows to examine than
+/// `PRECISION_MAX_DELTA`, and tested them in rounds before the commit latch
+/// (ledger L-2770).
+pub static PRECISION_TESTED_BEFORE_THE_LATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Commits that held a predicate guard whose pass was skipped for want of a
-/// commit window to read the delta from (ledger L-2451): the point loop
-/// validated their read sets, and their predicates went untested.
-pub static PRECISION_SKIPPED_NO_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Commits refused, retryable, because after their last round before the
+/// commit latch there was still more to test than it may: over
+/// `PRECISION_MAX_DELTA` rows (ledger L-2770), or a commit window that no
+/// longer reached what the round had tested (ledger L-2773).
+pub static PRECISION_REFUSED_AFTER_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The predicates the skipped commits held, summed (ledger L-2451): what went
-/// untested ([`ChangeGuard::held`]).
-pub static PRECISION_SKIPPED_PREDICATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Commits that held a predicate guard with a transaction older than the
+/// commit window, and walked what their guard examines for what was changed
+/// since (ledger L-2773).
+pub static COMMITS_THAT_WALKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The keys those walks looked at, changed or not (ledger L-2773): what a
+/// commit older than the window pays.
+pub static RECORDS_WALKED_BY_COMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The most rows one guarded commit's delta held for its guard to examine,
-/// skipped or not, since the process started (ledger L-2451): how near the
+/// before the latch or under it, since the process started (ledger L-2451): how near the
 /// busiest commit came to `PRECISION_MAX_DELTA`.
 pub static PRECISION_DELTA_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1099,6 +1278,14 @@ pub static RANGE_READS_REFUSED_PAST_THE_POINT_READ_CAP: std::sync::atomic::Atomi
 /// engine logic.
 pub static RANGE_READS_REFUSED_PAST_THE_LATCH_BUDGET: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Commits refused because comparing the versions they had read with the newest
+/// ones, past the commit window, took all the time or all the point reads one
+/// commit's validation may spend under the commit latch (ledger L-2774,
+/// `RANGE_DELETE_LATCH_BUDGET_NS`, `RANGE_DELETE_POINT_READS_CAP`): each refused
+/// for a change it could not judge, comparing no further. Monotonic; never read
+/// by engine logic.
+pub static READS_REFUSED_PAST_THE_LATCH_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// WHAT A READ OF A RECORD DEPENDS ON, and what a commit changed of one, as
 /// one 64-bit mask (ledger L-2522).
@@ -1199,8 +1386,9 @@ pub enum StoreError {
     /// and the database then follows its fatal policy — the server binary
     /// answers nothing more, stops in order and exits with status 3, and an
     /// embedded database is poisoned (the book's commit-log page). The
-    /// write-set is unwound before this is returned, so the caller never sees
-    /// data it was told was not durable.
+    /// write-set is not published, so no reader of this store ever sees it. The
+    /// log may hold its records, and the next open then finds it: whether it
+    /// stands is not known before.
     Durability(String),
     /// The CAS guard did not match the current committed value.
     ///
@@ -1216,6 +1404,9 @@ pub enum StoreError {
     /// one's snapshot (first-committer-wins). The caller retries from a fresh
     /// snapshot — the transaction published nothing.
     Conflict,
+    /// A commit's work was told to stop by the layer above
+    /// ([`ChangeGuard::walks_on`], ledger L-2773): it published nothing.
+    Stopped,
     /// A write through a point-in-time view ([`Store::as_of`]): the past is
     /// read-only.
     ReadOnlySnapshot {
@@ -1305,7 +1496,8 @@ impl std::fmt::Display for StoreError {
             ),
             StoreError::Durability(e) => write!(
                 f,
-                "write NOT made durable, so it was not acknowledged and has been unwound: {e}"
+                "write NOT made durable, and not acknowledged: the running database does not hold it, and whether \
+                 it stands is known only when it is opened again ({e})"
             ),
             StoreError::CasMismatch { .. } => {
                 write!(f, "CAS guard did not match the current value")
@@ -1325,6 +1517,7 @@ impl std::fmt::Display for StoreError {
                     "transaction commit lost a conflict — retry from a fresh snapshot"
                 )
             }
+            StoreError::Stopped => write!(f, "the commit was stopped before it published anything"),
         }
     }
 }
@@ -1481,7 +1674,8 @@ impl std::fmt::Display for RecoverError {
                 "the log of this store sealed at rest holds {records} record(s) from its first and not \
                  one keyed beacon, where every log this build writes begins with one: a build from \
                  before beacons wrote it, or someone without the keys did — refusing rather than drop \
-                 its whole history; move the log aside and start once with --accept-lost-log to take what \
+                 its whole history; move the log aside and start the server binary on the directory once with \
+                 --accept-lost-log, which a program that embeds the database has no setting for, to take what \
                  the segments hold"
             ),
             RecoverError::PastTheClock { seq, commit_ts } => write!(
@@ -1602,8 +1796,9 @@ impl std::fmt::Display for OpenPagedWalError {
                 f,
                 "the log {} is not the one this directory's segments stand on: they stand on the log from \
                  record {} on, which holds every commit after commit time {}, and {}. Nothing was replayed. Put the \
-                 right log in place. If it is lost, restore from a backup, or start once with --accept-lost-log to \
-                 take the segments alone, losing every write committed after commit time {}",
+                 right log in place. If it is lost, restore from a backup, or start the server binary on the \
+                 directory once with --accept-lost-log, which a program that embeds the database has no setting \
+                 for, to take the segments alone, losing every write committed after commit time {}",
                 m.wal.display(),
                 m.point.anchor.first_seq,
                 m.point.segments_upto,
@@ -2176,10 +2371,40 @@ struct LogState {
     /// The oldest ts the window still describes. A transaction whose snapshot
     /// is older than this cannot be answered from the window — the entries it
     /// would need have been dropped — and falls back to the point loop.
-    window_low: u64,
+    /// Written under this latch, and read without it by a commit that would
+    /// know before it takes the latch whether it is older than the window
+    /// ([`Transaction::walk_ahead`], ledger L-2773).
+    window_low: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LogState {
+    /// The sync a commit pays for itself, the log latch held: nothing but a
+    /// mark under group commit, which cannot fail. So an error here is this
+    /// commit's own. It is told that it is not durable and is not published,
+    /// though its records may be in the file and stand at the next open.
+    /// NOTHING IS WRITTEN BEHIND THEM: the log is latched, whatever failed,
+    /// and refuses every later write and sync until it is opened again.
+    fn own_sync(&mut self) -> std::io::Result<()> {
+        let synced = self.log.sync();
+        if let Err(e) = &synced {
+            self.log.fail_sink(&format!("a commit's own sync failed: {e}"));
+        }
+        synced
+    }
+
+    /// Whether the window holds everything committed after `at`. One that
+    /// holds nothing never does.
+    fn reaches(&self, at: u64) -> bool {
+        self.window_cap > 0 && at >= self.window_low.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The window no longer describes anything at or below `ts`. Written
+    /// under this latch alone, so the load and the store need be no one step.
+    fn dropped_to(&self, ts: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.window_low.store(self.window_low.load(Relaxed).max(ts + 1), Relaxed);
+    }
+
     /// Record a committed write in the recent-commit window.
     ///
     /// Called with the log latch HELD, at the moment the ts is allocated, so
@@ -2195,9 +2420,23 @@ impl LogState {
             if let Some(dropped) = self.window.pop_front() {
                 // The window no longer describes anything at or below this, so
                 // a reader whose snapshot is older must take the point loop.
-                self.window_low = self.window_low.max(dropped.ts + 1);
+                self.dropped_to(dropped.ts);
             }
         }
+    }
+
+    /// What was committed to each key after `at`, which the window reaches.
+    fn moves_after(&self, at: u64) -> BTreeMap<LogicalKey, KeyMoves> {
+        let mut m: BTreeMap<LogicalKey, KeyMoves> = BTreeMap::new();
+        for e in self.window.range(self.window.partition_point(|e| e.ts <= at)..) {
+            match m.get_mut(&e.key) {
+                Some(moves) => moves.add(e.ts, e.is_put, e.tag),
+                None => {
+                    m.insert(e.key.clone(), KeyMoves::new(e.ts, e.is_put, e.tag));
+                }
+            }
+        }
+        m
     }
 }
 
@@ -3240,6 +3479,8 @@ struct StoreInner {
     /// order is the commit order and the chain hash serialises exactly what it
     /// must — an allocation plus a hash plus a buffer append, microseconds.
     log: std::sync::Mutex<LogState>,
+    /// The log state's `window_low`, for a look that takes no latch.
+    window_low: Arc<std::sync::atomic::AtomicU64>,
     /// The mutable tail, sharded — see [`tail`].
     tail: tail::ShardedTail,
     /// The commit clock's ALLOCATION side — a monotonic counter, NOT wall time.
@@ -3366,6 +3607,10 @@ struct StoreInner {
     /// What the open did with the range-index sidecars it found
     /// ([`Store::index_sidecars_at_open`]).
     index_sidecars_at_open: std::sync::Mutex<IndexSidecarsAtOpen>,
+    /// The range-index files the open found and did not load, by their place in
+    /// `persisted_indexes`, until each is written again
+    /// ([`Store::index_file_not_loaded`]).
+    index_files_not_loaded: std::sync::Mutex<BTreeSet<PersistedIndexKey>>,
     /// The store's clock once the open of its directory has replayed its log
     /// ([`Store::clock_at_open`]); `u64::MAX` for a store opened from none.
     clock_at_open: std::sync::atomic::AtomicU64,
@@ -4543,6 +4788,7 @@ impl Store {
         static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let log = CommitLog::new();
         let log_bytes = log.bytes();
+        let window_low = Arc::new(std::sync::atomic::AtomicU64::new(0));
         Store {
             inner: Arc::new(StoreInner {
                 instance: NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -4551,8 +4797,9 @@ impl Store {
                     log,
                     window: std::collections::VecDeque::new(),
                     window_cap: COMMIT_WINDOW_CAP,
-                    window_low: 0,
+                    window_low: Arc::clone(&window_low),
                 }),
+                window_low,
                 tail: tail::ShardedTail::new(),
                 next_ts: std::sync::atomic::AtomicU64::new(1),
                 commit_window: std::sync::atomic::AtomicBool::new(true),
@@ -4587,6 +4834,7 @@ impl Store {
                 tail_nonempty: std::sync::atomic::AtomicUsize::new(0),
                 persisted_indexes: arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
                 index_sidecars_at_open: std::sync::Mutex::new(IndexSidecarsAtOpen::default()),
+                index_files_not_loaded: std::sync::Mutex::new(BTreeSet::new()),
                 clock_at_open: std::sync::atomic::AtomicU64::new(u64::MAX),
                 replayed_dir: std::sync::Mutex::new(None),
                 adopted_persisted: std::sync::Mutex::new(std::collections::BTreeSet::new()),
@@ -4953,8 +5201,7 @@ impl Store {
             // group commit, a mark the adapter pays off per batch. A failure
             // here is a durability failure — panic rather than ack a write the
             // disk never took, the same contract as the log append above.
-            lg.log
-                .sync()
+            lg.own_sync()
                 .unwrap_or_else(|e| panic!("WAL fsync failed (durability): {e}"));
             lg.note_commit(slot.ts, key.clone(), true, ReadDemand::WHOLE);
             slot
@@ -5278,7 +5525,7 @@ impl Store {
         lg.window_cap = n;
         while lg.window.len() > n {
             if let Some(dropped) = lg.window.pop_front() {
-                lg.window_low = lg.window_low.max(dropped.ts + 1);
+                lg.dropped_to(dropped.ts);
             }
         }
     }
@@ -5335,8 +5582,7 @@ impl Store {
             );
             // Durability point — see `put`. A no-op for the in-memory log; an
             // `fsync` for a WAL-backed store, before the delete is acknowledged.
-            lg.log
-                .sync()
+            lg.own_sync()
                 .unwrap_or_else(|e| panic!("WAL fsync failed (durability): {e}"));
             lg.note_commit(slot.ts, key.clone(), false, ReadDemand::WHOLE);
             slot
@@ -5456,6 +5702,20 @@ impl Store {
         self.gather_at(prefix, bodies, u64::MAX, Some(props), false, f);
     }
 
+    /// [`Store::get_projected`] for a RUN of keys: read as
+    /// [`Store::get_many_projected_with`] reads them, and counted as so many
+    /// projected gets, which they stand in for (ledger L-2779).
+    pub fn get_each_projected_with(
+        &self,
+        prefix: &KeyPrefix,
+        bodies: impl IntoIterator<Item = impl AsRef<[u8]>>,
+        props: &[u32],
+        f: impl FnMut(usize, Gathered<'_>),
+    ) {
+        let bodies = bodies.into_iter().inspect(|_| counted!("store.projected gets"));
+        self.gather_at(prefix, bodies, u64::MAX, Some(props), false, f);
+    }
+
     /// [`Store::get_many_projected_with`] for a run that reads each block once and
     /// is not read again (ledger L-2708): a label's records read whole to keep a
     /// column of them. Its blocks go through the cache as a span scan's do. One
@@ -5471,6 +5731,19 @@ impl Store {
         f: impl FnMut(usize, Gathered<'_>),
     ) {
         self.gather_at(prefix, bodies, u64::MAX, Some(props), true, f);
+    }
+
+    /// [`Store::get_many_projected_once_with`] as of `ts`, held to the visible clock: what a build that reads a
+    /// label's records at one stamp reads them by, each key resolved as [`Store::get_at`] resolves one.
+    pub fn get_many_projected_once_at_with(
+        &self,
+        prefix: &KeyPrefix,
+        bodies: impl IntoIterator<Item = impl AsRef<[u8]>>,
+        props: &[u32],
+        ts: u64,
+        f: impl FnMut(usize, Gathered<'_>),
+    ) {
+        self.gather_at(prefix, bodies, ts, Some(props), true, f);
     }
 
     /// The run of point reads behind [`Store::get_many_at_with`] and [`Store::get_many_projected_with`]: projected to
@@ -8720,6 +8993,8 @@ impl Store {
         let mut loaded = PersistedIndexes::new();
         let mut written = BTreeMap::new();
         let mut seen = IndexSidecarsAtOpen::default();
+        // Every file found, less those loaded.
+        let mut not_loaded: BTreeSet<PersistedIndexKey> = BTreeSet::new();
         if let Ok(rd) = std::fs::read_dir(dir) {
             for entry in rd.flatten() {
                 let path = entry.path();
@@ -8749,6 +9024,7 @@ impl Store {
                     SidecarName::NotASidecar => continue,
                 };
                 seen.found += 1;
+                not_loaded.insert((realm, ns, token, scope));
                 if let Ok(bytes) = std::fs::read(&path) {
                     // Sealed by an earlier build, whose file this one does
                     // not adopt. Sealed, so nothing of it is in the clear: it
@@ -8816,6 +9092,8 @@ impl Store {
                                 None => {
                                     seen.sealed_unopened += 1;
                                     seen.sealed_unopened_why.get_or_insert_with(|| "the store was opened with no keys".to_string());
+                                    // Not written again in the clear over it.
+                                    not_loaded.remove(&(realm, ns, token, scope));
                                     None
                                 }
                                 Some(ar) => match ar.open_sidecar(realm, ns, &index_sidecar_sealed_name(name, set, parts.as_deref()), ct) {
@@ -8866,6 +9144,10 @@ impl Store {
                     let Some(image) = plain else {
                         continue;
                     };
+                    debug_assert!(
+                        !crate::index::awaits_a_zone_table(&image),
+                        "a directory is opened before the store is given its zone table: {name} is refused for it at every start"
+                    );
                     let Some(idx) = crate::index::RangeIndex::from_bytes(&image, def) else {
                         seen.unreadable += 1;
                         continue;
@@ -8892,12 +9174,14 @@ impl Store {
                         written.insert((realm, ns, token, scope), u64::try_from(at.as_millis()).unwrap_or(u64::MAX));
                     }
                     seen.loaded += 1;
+                    not_loaded.remove(&(realm, ns, token, scope));
                 } else {
                     seen.unreadable += 1;
                 }
             }
         }
         *store.inner.index_sidecars_at_open.lock().unwrap_or_else(|e| e.into_inner()) = seen;
+        *store.inner.index_files_not_loaded.lock().unwrap_or_else(|e| e.into_inner()) = not_loaded;
         if !loaded.is_empty() {
             counted!("store.loaded persisted indexes");
             let mut each = store.inner.persisted_loaded.lock().unwrap_or_else(|e| e.into_inner());
@@ -8955,6 +9239,15 @@ impl Store {
     /// untouched until a seal and a checkpoint, or a data directory's log
     /// until the purge's rewrite.
     pub fn drop_namespace_rows(&self, realm: engram_key::Realm, ns: engram_key::Namespace) {
+        self.queue_namespace_rows(realm, ns);
+        let (lo, hi) = namespace_span(realm, ns);
+        self.purge_if_held(&lo, hi.as_deref());
+    }
+
+    /// The range tombstone of [`Store::drop_namespace_rows`] with no purge
+    /// asked: the rows go with whatever compaction comes, or with the purge
+    /// their caller asks for them later ([`Store::purge_dropped_rows`]).
+    pub fn queue_namespace_rows(&self, realm: engram_key::Realm, ns: engram_key::Namespace) {
         if self
             .inner
             .dropped_namespaces
@@ -8964,8 +9257,52 @@ impl Store {
         {
             counted!("store.namespaces queued for their rows to be dropped");
         }
-        let (lo, hi) = namespace_span(realm, ns);
-        self.purge_if_held(&lo, hi.as_deref());
+    }
+
+    /// Ask for one purge that takes every row queued to be dropped, whoever's
+    /// it was.
+    pub fn purge_dropped_rows(&self) {
+        self.ask_history_purge(false, |owed| owed.drops_asked = true);
+    }
+
+    /// Whether a purge that takes dropped rows is asked and not done yet: what
+    /// is held of them until then says nothing of what it leaves.
+    pub fn owes_purge_of_dropped_rows(&self) -> bool {
+        let owed = self.inner.purge_owed.lock().unwrap_or_else(|e| e.into_inner());
+        owed.drops_asked || owed.drops_taken
+    }
+
+    /// Whether a purge of the store's history is owed: asked, or taken by a
+    /// pass that has not served it, whatever became of the pass. `None` while
+    /// that is being changed: its record is written to the disk meanwhile, and
+    /// whoever asks here is not made to wait for it.
+    pub fn owes_history_purge(&self) -> Option<bool> {
+        let owed = match self.inner.purge_owed.try_lock() {
+            Ok(owed) => owed,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(owed.drops_asked || owed.drops_taken || owed.scope.every || !owed.scope.tenants.is_empty())
+    }
+
+    /// [`Store::owes_history_purge`] of what somebody has asked for: a graph
+    /// whose caller still works ([`Store::owe_history_purge_of`]) is not due,
+    /// however long that takes. The caller asks as it ends, by whatever way
+    /// ([`OwedPurge`]), and from then on its graph is due like any other.
+    pub fn owes_a_history_purge_that_is_due(&self) -> Option<bool> {
+        let owed = match self.inner.purge_owed.try_lock() {
+            Ok(owed) => owed,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let due = |graph: &(engram_key::Realm, engram_key::Namespace)| !owed.unasked.contains_key(graph);
+        Some(owed.drops_asked || owed.drops_taken || owed.scope.every || owed.scope.tenants.iter().any(due))
+    }
+
+    /// Whether a purge is asked that no pass has taken yet
+    /// ([`Store::take_history_purge`]).
+    pub fn history_purge_asked(&self) -> bool {
+        self.inner.history_purge.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Ask for a purge of the store's history when a row in `[lo, hi)` may
@@ -8980,6 +9317,16 @@ impl Store {
         } else {
             counted!("store.no purge asked: nothing of the dropped rows is held");
         }
+    }
+
+    /// Whether any version of a row of the graph `(realm, ns)` may still be
+    /// held, superseded and deleted ones among them: asked before a number is
+    /// given to a new database, which must find nothing under it. It opens no
+    /// value, so it needs no key and no key view, and a block that cannot be
+    /// read answers yes.
+    pub fn may_hold_namespace(&self, realm: engram_key::Realm, ns: engram_key::Namespace) -> bool {
+        let (lo, hi) = namespace_span(realm, ns);
+        self.may_hold_span(&lo, hi.as_deref())
     }
 
     /// Whether any version of a row in `[lo, hi)` — a value, a tombstone, a
@@ -9845,6 +10192,21 @@ impl Store {
     /// directory (ledger L-2225): all zero for a store opened from none.
     pub fn index_sidecars_at_open(&self) -> IndexSidecarsAtOpen {
         self.inner.index_sidecars_at_open.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether the open found the file of `label`'s range index over property
+    /// `token` in the graph `(realm, ns)` and did not load it, and it was not
+    /// written since. Its header may name the graph's sealed set all the same,
+    /// so a persist that asks only that takes it for one a start adopts, and
+    /// each start builds the index again ([`scoped_index_sidecar_set`]).
+    pub fn index_file_not_loaded(&self, realm: engram_key::Realm, ns: engram_key::Namespace, label: u32, token: u32) -> bool {
+        self.inner.index_files_not_loaded.lock().unwrap_or_else(|e| e.into_inner()).contains(&(realm, ns, token, label))
+    }
+
+    /// The file [`Store::index_file_not_loaded`] says was not loaded is written
+    /// again.
+    pub fn note_index_file_written(&self, realm: engram_key::Realm, ns: engram_key::Namespace, label: u32, token: u32) {
+        self.inner.index_files_not_loaded.lock().unwrap_or_else(|e| e.into_inner()).remove(&(realm, ns, token, label));
     }
 
     /// A property index persisted at open (index-at-seal), if any — a reader
@@ -10880,6 +11242,47 @@ impl Store {
         word & PAYLOAD_AT_REST != 0 && 4 + (word & !PAYLOAD_AT_REST) as usize <= payload_len
     }
 
+    /// Whether the keys of `at_rest` open what `entries` hold sealed: the first
+    /// value under each key generation of each graph is opened, as
+    /// [`paged::PagedSegment::sealed_values_open`] opens a segment's, and returns
+    /// what that does. A generation made since the last segment stands in the log
+    /// alone.
+    pub fn log_values_open(
+        entries: &[Entry],
+        at_rest: &AtRest,
+    ) -> Result<std::collections::BTreeSet<KeyNotHad>, AtRestError> {
+        let mut not_had = std::collections::BTreeSet::new();
+        let _pass = key_view::install(key_view::every_realm_pass(Some(at_rest), |_| true));
+        let mut met = std::collections::BTreeSet::new();
+        for e in entries.iter().filter(|e| matches!(e.header.op, engram_log::Op::Put)) {
+            let Some((body, value, true)) = Self::decode_log_payload(&e.payload) else {
+                continue;
+            };
+            let graph = (e.header.realm, e.header.namespace);
+            if let Some(epoch) = engram_crypto::envelope_key_epoch(value) {
+                if !met.insert((graph, epoch)) {
+                    continue;
+                }
+            }
+            let prefix = KeyPrefix {
+                realm: e.header.realm,
+                namespace: e.header.namespace,
+                kind: e.header.kind,
+                partition: e.header.partition,
+            };
+            let key = Self::logical_key(&prefix, body);
+            match at_rest.open_value(&key, value) {
+                Ok(_) | Err(AtRestError::Shredded(_)) => {}
+                Err(AtRestError::Unavailable(_)) => {
+                    let graph = key.get(..8).and_then(|g| <[u8; 8]>::try_from(g).ok()).unwrap_or_default();
+                    not_had.insert((graph, engram_crypto::envelope_key_epoch(value).map_or(0, |e| e.0)));
+                }
+                Err(e) => return Err(paged::under_what(&key, engram_crypto::envelope_key_epoch(value), e)),
+            }
+        }
+        Ok(not_had)
+    }
+
     /// A log entry's `(body, value)`: the key body and the value written,
     /// `None` for a delete. `None` when the payload is not a store payload.
     #[must_use]
@@ -11556,6 +11959,40 @@ impl Store {
             ColumnScanEnd::Done(n) => Some(n),
             ColumnScanEnd::Declined | ColumnScanEnd::Stopped => None,
         }
+    }
+
+    /// Whether a walk of a column over `[lo_body, hi_body)` under `prefix`
+    /// ([`Store::scan_column_range_with_until`]) reads more of this store's
+    /// segment files than it may hold before it declines: the walk would read
+    /// that much, and its caller then read again what it wanted. By the blocks'
+    /// places in the files, with nothing of them read (ledger L-2779). An
+    /// estimate: the write tail is not counted, and a row that stands in two
+    /// files is counted in both. `None` where no segment is in a file.
+    pub fn a_span_passes_the_walks_bytes(&self, prefix: &KeyPrefix, lo_body: &[u8], hi_body: Option<&[u8]>) -> Option<bool> {
+        if !key_view::admit_read(self.views(), prefix) {
+            return None;
+        }
+        let mut lo = Vec::with_capacity(engram_key::PREFIX_LEN + lo_body.len());
+        prefix.encode_into(&mut lo);
+        let hi = match hi_body {
+            Some(h) => {
+                let mut k = lo.clone();
+                k.extend_from_slice(h);
+                Some(k)
+            }
+            None => key_successor(&lo),
+        };
+        lo.extend_from_slice(lo_body);
+        let mut in_files = false;
+        let mut bytes = 0u64;
+        for seg in &self.sealed().segments {
+            if let SealedSegment::Paged(p) = seg.as_ref() {
+                in_files = true;
+                bytes = bytes.saturating_add(p.span_file_bytes(&lo, hi.as_deref()));
+            }
+        }
+        let holds = self.inner.column_scan_byte_budget.load(std::sync::atomic::Ordering::Relaxed);
+        in_files.then_some(bytes > u64::try_from(holds).unwrap_or(u64::MAX))
     }
 
     /// Whether the resident column pass answers a read of this store
@@ -13899,8 +14336,6 @@ impl Subsystem for Store {
             .crash_point("store.between_log_and_publish")
             .crash_point("store.between_a_commits_records")
             .sometimes("store.recovery dropped a commit a crash cut short")
-            .counter("store.a run of reads took the sealed set again: it had moved")
-            .counter("store.persisted indexes let go of before a look asked for them")
             .counter("store.legacy index sidecar not adopted")
             .counter("store.legacy index sidecar removed")
             .counter("store.unbound index sidecar not adopted")
@@ -13908,16 +14343,6 @@ impl Subsystem for Store {
             .counter("store.index sidecar of an earlier format not adopted")
             .crash_point("store.between_index_sidecar_sync_and_rename")
             .counter("store.index sidecar temporary synced")
-            .gate(
-                Gate::new(
-                    "what a read that may decline holds back stands in bounded pieces, is told to its meter as it is \
-                     allocated, and is handed over in order or not at all (ledger L-2722)",
-                    Canary::new("d3-l2722-a-read-is-told-its-entries-not-what-they-take"),
-                )
-                .and_canary(Canary::new("d3-l2722-a-piece-grows-with-what-is-held"))
-                .and_canary(Canary::new("d3-l2722-values-apart-come-back-last-first"))
-                .and_canary(Canary::new("d3-l2722-a-declined-read-hands-over-what-it-held")),
-            )
             .gate(
                 Gate::new(
                     "a persisted index is served only to the graph whose coordinate names it",
@@ -13928,6 +14353,7 @@ impl Subsystem for Store {
             .sometimes("store.lock contended")
             .counter("store.term index built")
             .counter("store.term index caught up")
+            .counter("store.term index documents walked for those gone")
             .counter("store.term index queries")
             .sometimes("fulltext.document field was not a string")
             .counter("store.trigram index built")
@@ -13967,8 +14393,8 @@ impl Subsystem for Store {
             // locking's verdicts over it.
             .sometimes("store.commit window did not reach the snapshot")
             .sometimes("store.a predicate matched a row committed after the snapshot")
-            .sometimes("store.precision locking skipped for an oversized delta")
-            .sometimes("store.precision locking skipped for want of a window")
+            .sometimes("store.precision locking tested an oversized delta before the latch")
+            .sometimes("store.a commit older than the window walked the store")
             .sometimes("overlay.undeclared namespace refused")
             .sometimes("overlay.foreign overlay refused")
             .sometimes("overlay.tenant write to system refused")
@@ -14117,6 +14543,7 @@ impl Subsystem for Store {
             .counter("index.incremental updates")
             .counter("index.keyed change named a key the index does not hold")
             .counter("index.keyed change adds a pair the index already holds")
+            .counter("index.keyed change withdrew a value the index had left out")
             .counter("index.overlay keyed removals merged")
             .counter("index.keyed incremental updates")
             .counter("index.entries counted by a walk of the base")
@@ -14184,8 +14611,13 @@ impl Subsystem for Store {
             .counter("store.a read admitted: nothing was committed to it after the version it read")
             .counter("store.a read admitted: the commit after it changed nothing it read")
             .counter("store.a read refused by what it read")
+            .counter("store.validate compared a read's version with the newest")
+            .counter("store.validate took a comparison made before the latch")
+            .counter("store.a read's version was compared with the newest before the latch")
+            .counter("store.a read was refused: the comparisons ran out of the latch's budget")
             .counter("store.a range read was refused by a delete of a row it read")
             .counter("store.a range read was refused: the history at its read point was retired")
+            .counter("store.a range read was refused: a delete from before its snapshot may have been retired")
             .counter("store.a range read's deleted row was read at its read point")
             .counter("store.a range read was refused: its deletes passed the point reads one commit makes")
             .counter("store.a range read was refused: its deletes' point reads ran out of the latch's budget of time")
@@ -14194,10 +14626,11 @@ impl Subsystem for Store {
             .counter("store.txn conflicts on a filtered range read")
             .counter("store.validate asked a filtered range read of a row")
             .counter("store.txn conflicts")
-            .counter("store.precision locking skipped: delta over the cap")
+            .counter("store.precision locking tested a delta over the cap before the latch")
+            .counter("store.a commit was refused: more was committed in each round than the latch may test")
             .counter("store.txn phantom conflicts")
             .counter("store.validate ran a predicate over the delta")
-            .counter("store.precision locking skipped: no commit window")
+            .counter("store.a commit older than the window walked the store for what was changed since")
             .counter("store.txn durability failures")
             .counter("store.txn commits")
             // Counted in paged.rs.
@@ -14237,10 +14670,17 @@ impl Subsystem for Store {
             .counter("store.blocks of a sealed store decoded without the plaintext refusal, a measurement arm")
             // Counted in term.rs.
             .counter("store.term index top-k queries")
+            .counter("store.a run of reads took the sealed set again: it had moved")
+            .counter("store.persisted indexes let go of before a look asked for them")
             // Counted in trigram.rs.
             .counter("interp.trigram probe declined")
             .counter("graph.trigram index caught up")
             .sometimes("store.a value in the clear was refused by a store that seals")
+            .gate(Gate::new(
+                "a thread knows how many blocks it read from segment files, and how long it waited for them \
+                 (ledger L-2782)",
+                Canary::new("d3-l2782-a-blocks-read-is-not-counted"),
+            ))
             .gate(
                 // Gate G6 (remediation plan §2, decision D4): the integrity
                 // model, proven against the files by engram-graph's
@@ -14374,7 +14814,47 @@ impl Subsystem for Store {
                 )
                 .and_canary(Canary::new("d3-a-sealed-tails-shards-are-walked-out-of-order"))
                 .and_canary(Canary::new("d3-a-span-over-shards-is-read-from-one"))
-                .and_canary(Canary::new("d3-a-tail-does-not-measure-its-versions")),
+                .and_canary(Canary::new("d3-l2722-a-declined-read-hands-over-what-it-held"))
+                .and_canary(Canary::new("d3-l2722-a-piece-grows-with-what-is-held"))
+                .and_canary(Canary::new("d3-l2722-a-read-is-told-its-entries-not-what-they-take"))
+                .and_canary(Canary::new("d3-l2722-values-apart-come-back-last-first"))
+                .and_canary(Canary::new("d3-a-tail-does-not-measure-its-versions"))
+                .and_canary(Canary::new("d3-an-and-marks-the-word-after-it-alone"))
+                .and_canary(Canary::new("d3-a-question-of-nothing-but-nots-finds-the-rest"))
+                .and_canary(Canary::new("d3-a-field-the-index-lacks-is-every-field"))
+                .and_canary(Canary::new("d3-a-phrases-words-stand-in-any-order"))
+                .and_canary(Canary::new("d3-a-beginning-is-gathered-untold"))
+                .and_canary(Canary::new("d3-a-view-reads-a-question-as-the-graph-does-not"))
+                .and_canary(Canary::new("d3-a-full-text-questions-words-are-on-no-meter"))
+                .and_canary(Canary::new("d3-a-full-text-search-tells-nothing-of-its-steps"))
+                .and_canary(Canary::new("d3-a-full-text-search-does-not-ask-for-its-stop"))
+                .and_canary(Canary::new("d3-a-repeated-word-is-summed-last-place-first"))
+                .and_canary(Canary::new("d3-the-full-text-procedure-takes-any-number-of-words"))
+                .and_canary(Canary::new("d3-the-search-clause-takes-any-number-of-words"))
+                .and_canary(Canary::new("d3-a-full-text-search-passes-removed-postings-untold"))
+                .and_canary(Canary::new("d3-a-library-full-text-search-is-held-to-neo4js-words"))
+                .and_canary(Canary::new("d3-a-relationship-without-a-word-is-counted"))
+                .and_canary(Canary::new("d3-a-forced-decrypt-tells-no-log-of-a-relationship"))
+                .and_canary(Canary::new("d3-an-index-built-under-a-forced-decrypt-is-kept"))
+                .and_canary(Canary::new("d3-a-view-builds-the-relationships-text-index-again"))
+                .and_canary(Canary::new("d3-a-log-is-pruned-of-what-a-view-has-yet-to-carry"))
+                .and_canary(Canary::new("d3-each-document-gone-walks-them-all"))
+                .and_canary(Canary::new("d3-the-relationship-log-is-pruned-past-its-text-reader"))
+                .and_canary(Canary::new("d3-a-transaction-finds-none-of-its-own-relationships"))
+                .and_canary(Canary::new("d3-the-first-relationship-of-a-type-is-lost-to-a-build-beside-it"))
+                .and_canary(Canary::new("d3-a-searched-relationship-is-bound-as-a-node"))
+                .and_canary(Canary::new("d3-a-searched-relationship-is-of-every-type-its-pattern-names"))
+                .and_canary(Canary::new("d3-a-search-says-nothing-of-the-ends-it-was-given"))
+                .and_canary(Canary::new("d3-a-full-text-index-is-carried-on-by-the-default-analyzer"))
+                .and_canary(Canary::new("d3-a-relationship-text-index-is-carried-on-by-the-default-analyzer"))
+                .and_canary(Canary::new("d3-a-transactions-own-texts-are-read-by-the-default-analyzer"))
+                .and_canary(Canary::new("d3-a-full-text-index-is-kept-without-its-analyzer"))
+                .and_canary(Canary::new("d3-a-full-text-indexes-row-names-no-analyzer"))
+                .and_canary(Canary::new("d3-a-stop-word-in-a-phrase-leaves-no-place"))
+                .and_canary(Canary::new("d3-a-stem-needs-two-syllables-before-a-double-suffix"))
+                .and_canary(Canary::new("d3-a-full-text-questions-analyzer-is-passed-over"))
+                .and_canary(Canary::new("d3-a-views-texts-are-read-by-the-default-analyzer"))
+                .and_canary(Canary::new("d3-a-scan-reads-its-texts-by-the-default-analyzer")),
             )
             .gate(
                 Gate::new(
@@ -14407,6 +14887,14 @@ impl Subsystem for Store {
                  streamed, and no other is (ledger L-2653)",
                 Canary::new("d3-a-streamed-span-read-is-not-counted"),
             ))
+            .gate(
+                Gate::new(
+                    "a commit that was told its own sync failed is the log's last until it is opened again, and a \
+                     sync that failed where nobody was told is asked again",
+                    Canary::new("d3-a-commit-is-taken-behind-one-told-it-failed"),
+                )
+                .and_canary(Canary::new("d3-a-groups-failed-growth-ends-the-database")),
+            )
     }
 }
 
@@ -14631,6 +15119,127 @@ struct WriteIntent {
     volatile: bool,
 }
 
+impl Store {
+    /// Whether the commit window reaches back to `at`, by a look that takes no
+    /// latch: it may have moved past `at` by the time the answer is read, so a
+    /// commit asks again under the latch.
+    fn window_may_reach(&self, at: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.inner.commit_window.load(Relaxed) && at >= self.inner.window_low.load(Relaxed)
+    }
+
+    /// WHAT WAS CHANGED SINCE `tested_to` AND MATCHES THE GUARD'S PREDICATES,
+    /// READ FROM THE STORE ITSELF (ledger L-2773): the first such key, for a
+    /// commit whose transaction the commit window no longer reaches. Every key
+    /// under [`ChangeGuard::examines_under`] whose newest version is a put
+    /// after `tested_to`, and not one of `writes`, the transaction's own, is
+    /// asked of the guard. Called with no latch held.
+    ///
+    /// NONE COMMITTED UP TO THE CLOCK AT THE CALL IS MISSED. The tail is
+    /// walked first, shard by shard and a part at a time, and the sealed set is
+    /// loaded only after the LAST of it: a seal empties the tail and publishes
+    /// the segment it became with every shard's latch held, so a row a part
+    /// did not find because it had been sealed is in a set loaded later. Loaded
+    /// before the walk ended, the set may lack it and the tail no longer have
+    /// it. The set is then held to the end: a compaction or a spill beside the
+    /// walk makes another and leaves this one's segments readable. What is
+    /// committed as it walks may be seen or not: its stamp is above the point
+    /// the caller takes as tested, and the caller asks for it again.
+    ///
+    /// NO GUARD IS ASKED UNDER A LATCH: it reads the store. The keys of a part
+    /// of a shard, [`WALK_LOOK_KEYS`] at most, are copied under its latch and
+    /// asked once it is let go of. That part is all the walk holds, whatever
+    /// the namespace holds. A key met in the tail and again in a segment is
+    /// asked twice, to the same answer: the guard reads it as it stands.
+    ///
+    /// A key that matches is refused only for what changed of it since
+    /// `snapshot_ts` ([`ChangeGuard::changed_since`]), as the window's tags
+    /// would have told: one that matched there already, with nothing its
+    /// reader read of it changed, is no phantom.
+    fn changed_against(
+        &self,
+        guard: &dyn ChangeGuard,
+        snapshot_ts: u64,
+        tested_to: u64,
+        writes: &BTreeMap<LogicalKey, WriteIntent>,
+    ) -> Result<Option<LogicalKey>, StoreError> {
+        let _turn = guard.walk_turn()?;
+        let lo = guard.examines_under();
+        let mut walked = WalkTally::default();
+        // What the walk's reads count of the segments they ask goes to the
+        // totals as it returns (the format probe counter, `Probe`).
+        let _probes = ProbeFlush;
+        let refuses = |k: &[u8]| -> bool {
+            !writes.contains_key(k)
+                && guard.examines(k, true)
+                && guard.conflicts_changed(self, k, true, ReadDemand::WHOLE)
+                && guard.conflicts_changed(self, k, true, guard.changed_since(self, k, snapshot_ts))
+        };
+        let mut changed: Vec<LogicalKey> = Vec::new();
+        for shard in tail::ShardedTail::shards_under(lo) {
+            let mut from: Option<LogicalKey> = None;
+            loop {
+                guard.walks_on()?;
+                changed.clear();
+                let (looked, more) =
+                    self.inner.tail.changed_under(shard, lo, from.as_ref(), tested_to, WALK_LOOK_KEYS, &mut changed);
+                walked.0 += looked as u64;
+                if let Some(k) = changed.iter().find(|k| refuses(k)) {
+                    return Ok(Some(k.clone()));
+                }
+                self.span_window_edge();
+                match more {
+                    Some(k) => from = Some(k),
+                    None => break,
+                }
+            }
+        }
+        let sealed = self.inner.sealed.load_full();
+        let hi = key_successor(lo);
+        let mut found: Option<LogicalKey> = None;
+        for seg in sealed.segments.iter().rev() {
+            if seg.max_commit_ts() <= tested_to {
+                continue;
+            }
+            self.span_window_edge();
+            guard.walks_on()?;
+            let mut stopped: Option<StoreError> = None;
+            seg.range_for_each_until(lo, hi.as_deref(), true, |k, versions| {
+                walked.0 += 1;
+                if walked.0.is_multiple_of(WALK_LOOK_KEYS as u64) {
+                    stopped = guard.walks_on().err();
+                }
+                if stopped.is_none()
+                    && versions.last().is_some_and(|v| v.commit_ts > tested_to && v.value.is_some())
+                    && refuses(k)
+                {
+                    found = Some(k.to_vec());
+                }
+                stopped.is_none() && found.is_none()
+            });
+            if let Some(e) = stopped {
+                return Err(e);
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+            // A column block's rows are live rows, one version each.
+            for (b, rows) in seg.blocks_in_range(lo, hi.as_deref()) {
+                for row in rows {
+                    walked.0 += 1;
+                    if walked.0.is_multiple_of(WALK_LOOK_KEYS as u64) {
+                        guard.walks_on()?;
+                    }
+                    if b.commit_ts[row] > tested_to && refuses(&b.keys[row]) {
+                        return Ok(Some(b.keys[row].clone()));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// What one entry of a transaction's read or write set holds besides its key
 /// and its row: its share of the tree's node and the entry's own fields, an
 /// estimate from their layout ([`Transaction::held_bytes`]).
@@ -14640,9 +15249,14 @@ const TXN_ENTRY_BYTES: u64 = 64;
 /// ([`ReadEntry`]).
 const READ_ENTRY_BYTES: u64 = 16;
 
+/// What a comparison made ahead holds beside its key and its share of the tree
+/// ([`Compared`]).
+const COMPARED_BYTES: u64 = 24;
+
 /// One key of a transaction's read set (ledger L-2522): the commit stamp of
-/// the version the read stands on, never below the snapshot, and what the
-/// read demanded of the record.
+/// the version the read stands on, below the snapshot only for one told from a
+/// structure and not read ([`Transaction::note_told`]), and what the read demanded
+/// of the record.
 ///
 /// A commit refuses the read only where another's commit to the key after
 /// `at` changed something `demand` names. A key read twice keeps the OLDER
@@ -14653,11 +15267,53 @@ struct ReadEntry {
     demand: ReadDemand,
 }
 
+impl ReadEntry {
+    /// Whether a commit after it may have changed nothing it read, past the
+    /// window, where that is told by comparing two versions: not a delete, nor
+    /// anything to a read of the whole record.
+    fn may_stand(&self, is_put: bool) -> bool {
+        is_put && !self.demand.is_whole()
+    }
+
+    /// What was changed of `key` since the version it stands on, which the
+    /// transaction's pin keeps (ledger L-2774).
+    fn changed(&self, guard: &dyn ChangeGuard, store: &Store, key: &LogicalKey) -> ReadDemand {
+        guard.changed_since(store, key, self.at)
+    }
+}
+
+/// A read's version compared with the newest before the commit latch (ledger
+/// L-2774): with the version committed at `newest`, from the one at `from`. It
+/// speaks for that pair alone: a key committed to again has another newest, and
+/// is compared again.
+struct Compared {
+    newest: u64,
+    from: u64,
+    changed: ReadDemand,
+}
+
 impl WriteIntent {
     /// What it holds beside the key it is filed under: its body, its row,
     /// and the entry's own fields.
     fn held_bytes(&self) -> u64 {
         (self.body.len() + self.value.as_ref().map_or(0, |v| v.bytes().len())) as u64 + TXN_ENTRY_BYTES
+    }
+}
+
+/// How many keys a commit's walk ([`Store::changed_against`]) looks at between
+/// two looks at whether it is to go on, and the most of them it reads under
+/// one shard's latch: a stated bound. A look costs a load or two, and a
+/// thousand keys a fraction of a millisecond, which is how late it stops.
+const WALK_LOOK_KEYS: usize = 1_024;
+
+/// Keys a commit's walk has looked at, told to
+/// [`RECORDS_WALKED_BY_COMMITS`] however the walk ends.
+#[derive(Default)]
+struct WalkTally(u64);
+
+impl Drop for WalkTally {
+    fn drop(&mut self) {
+        RECORDS_WALKED_BY_COMMITS.fetch_add(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -14724,11 +15380,42 @@ pub trait ChangeGuard: Send + Sync {
         true
     }
 
-    /// How many predicates the guard holds, summed into
-    /// [`PRECISION_SKIPPED_PREDICATES`] when its pass is skipped (ledger
-    /// L-2451). 0 by default.
-    fn held(&self) -> u64 {
-        0
+    /// What every key it examines starts with: what a commit older than the
+    /// commit window walks (ledger L-2773). Every key by default.
+    fn examines_under(&self) -> &[u8] {
+        &[]
+    }
+
+    /// What the commits after `at` changed of `key`, a key whose newest version
+    /// is a put after it, told from the two versions (ledger L-2773): what the
+    /// commit window's tags say where it reaches. The whole of it by default,
+    /// and wherever the version at `at` is not there to compare.
+    fn changed_since(&self, store: &Store, key: &[u8], at: u64) -> ReadDemand {
+        let _ = (store, key, at);
+        ReadDemand::WHOLE
+    }
+
+    /// Asked before a commit older than the window walks, with no latch held
+    /// (ledger L-2773): waits for its turn, and what it hands back is held for
+    /// as long as the walk runs. [`StoreError::Stopped`] where the wait was
+    /// told to stop, and [`StoreError::Conflict`] where it is not to wait: the
+    /// commit is refused with either. No waiting by default.
+    fn walk_turn(&self) -> Result<Box<dyn std::any::Any>, StoreError> {
+        Ok(Box::new(()))
+    }
+
+    /// Asked every so many keys of a walk whether it is to go on:
+    /// [`StoreError::Stopped`] ends it, and the commit. Goes on by default.
+    fn walks_on(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Asked from here on in the commit's hold `n`, counted from 0: each round
+    /// before the commit latch and each hold of it is one (ledger L-2770). The
+    /// rows of two holds are not of one moment, so what a guard looked up in
+    /// one is not to be kept for the next. Nothing to do by default.
+    fn in_hold(&self, n: usize) {
+        let _ = n;
     }
 }
 
@@ -14757,6 +15444,28 @@ pub trait RangeFilter: Send + Sync {
     fn refuses_deletes(&self) -> bool {
         true
     }
+
+    /// [`ChangeGuard::in_hold`], of a filter: it is asked under the latch
+    /// alone, and again in each hold of it.
+    fn in_hold(&self, n: usize) {
+        let _ = n;
+    }
+}
+
+/// What [`Transaction::validate`] found of a commit it did not refuse.
+enum Validated {
+    /// It stands. `gathered`: what the window held of the keys committed since
+    /// the snapshot, handed back so that its freeing, a few allocations a key,
+    /// is not done under the latch.
+    Stands { gathered: Option<BTreeMap<LogicalKey, KeyMoves>> },
+    /// More rows than one hold of the latch may test ([`PRECISION_MAX_DELTA`])
+    /// were committed up to `up_to`, and those changed since the last round are
+    /// untested: every key's moves, as the window held them.
+    TestFirst { moves: BTreeMap<LogicalKey, KeyMoves>, up_to: u64 },
+    /// The commit window does not reach what has been tested, so what was
+    /// committed since, up to `up_to`, is to be found in the store itself
+    /// ([`Store::changed_against`], ledger L-2773).
+    WalkFirst { up_to: u64 },
 }
 
 /// An optimistic (OCC) transaction over a consistent MVCC snapshot.
@@ -14822,6 +15531,19 @@ pub struct Transaction {
     /// This transaction's number, unique among the process's transactions,
     /// for such a reader to know its overlay is this transaction's.
     serial: u64,
+    /// Where what it holds by a predicate or a range begins: every commit after
+    /// this stamp is tested against them. The snapshot, or a stamp below it
+    /// ([`Transaction::hold_from`]).
+    held_from: u64,
+    /// What its predicates have been tested up to, `held_from` at first; the
+    /// rounds that took before the commit latch; and whether one of them walked
+    /// the store ([`Transaction::walk_ahead`], ledger L-2773).
+    tested_to: u64,
+    rounds: u32,
+    walked: bool,
+    /// What [`Transaction::walk_ahead`] compared of the reads whose keys had
+    /// moved, none of it reason to refuse (ledger L-2774).
+    compared: BTreeMap<LogicalKey, Compared>,
 }
 
 impl Store {
@@ -14829,9 +15551,10 @@ impl Store {
     /// as of now. See [`Transaction`].
     pub fn begin(&self) -> Transaction {
         let pin = self.pin_snapshot();
+        let snapshot_ts = pin.ts();
         Transaction {
             store: self.clone(),
-            snapshot_ts: pin.ts(),
+            snapshot_ts,
             _pin: pin,
             reads: BTreeMap::new(),
             write_tags: BTreeMap::new(),
@@ -14844,11 +15567,35 @@ impl Store {
             held: 0,
             journal: Vec::new(),
             serial: TXN_SERIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            held_from: snapshot_ts,
+            tested_to: snapshot_ts,
+            rounds: 0,
+            walked: false,
+            compared: BTreeMap::new(),
         }
     }
 }
 
 impl Transaction {
+    /// Hold what this transaction reads by a predicate ([`ChangeGuard`]) or a
+    /// range ([`Transaction::note_read_range`]) against every commit after `at`,
+    /// where that is below its snapshot; above it, nothing changes. Said as it
+    /// begins, before it reads anything.
+    ///
+    /// For a layer that answers a read from structures it brings up to date
+    /// AFTER a commit is visible: a commit the snapshot covers, and those
+    /// structures did not hold yet, was not in the answer, and nothing committed
+    /// after the snapshot says so. `at` is then a stamp below every such commit.
+    /// A commit the answer did hold is tested with them, and may refuse one that
+    /// could have stood.
+    ///
+    /// The keys it reads and writes are validated from the snapshot, or the
+    /// version a read stands on, as they were: those are read in the store.
+    pub fn hold_from(&mut self, at: u64) {
+        self.held_from = at.min(self.snapshot_ts);
+        self.tested_to = self.held_from;
+    }
+
     /// The snapshot this transaction reads as of.
     pub fn snapshot_ts(&self) -> u64 {
         self.snapshot_ts
@@ -14873,8 +15620,8 @@ impl Transaction {
 
     /// What the transaction holds in memory, in bytes: an estimate of its
     /// buffered writes — their keys, bodies and rows — and its read set's
-    /// keys, each with its entry's share of the tree, kept as they grow, so
-    /// it is read in O(1). What a server's memory reclaim weighs an open
+    /// keys, each with its entry's share of the tree, and the comparisons made
+    /// ahead of its commit, kept as they grow, so it is read in O(1). What a server's memory reclaim weighs an open
     /// transaction by between its statements (ledger L-2056).
     pub fn held_bytes(&self) -> u64 {
         self.held
@@ -15063,6 +15810,25 @@ impl Transaction {
     /// recording every read costs a read-only statement nothing.
     pub fn note_read(&mut self, prefix: &KeyPrefix, body: &[u8]) {
         self.note_read_key(Store::logical_key(prefix, body));
+    }
+
+    /// [`Transaction::note_read`] of a key whose row was NOT read, but told from a
+    /// structure brought up to date after a commit is visible: held from where such looks
+    /// are ([`Transaction::hold_from`]), below the snapshot where a commit it covers may not
+    /// have been in the structure.
+    pub fn note_told(&mut self, prefix: &KeyPrefix, body: &[u8]) {
+        self.note_told_demanding(prefix, body, ReadDemand::WHOLE);
+    }
+
+    /// [`Transaction::note_told`] of a key of which the look depends on `demand`
+    /// alone: another's commit to it that changed nothing `demand` names refuses
+    /// nothing.
+    pub fn note_told_demanding(&mut self, prefix: &KeyPrefix, body: &[u8], demand: ReadDemand) {
+        let key = Store::logical_key(prefix, body);
+        self.note_read_entry(key.clone(), self.snapshot_ts, demand);
+        if let Some(held) = self.reads.get_mut(&key) {
+            held.at = held.at.min(self.held_from);
+        }
     }
 
     /// Record that this transaction READ A RANGE AS IT STOOD at its snapshot:
@@ -15443,6 +16209,141 @@ impl Transaction {
         self.commit_reporting_noting(|_| {})
     }
 
+    /// TEST THE PREDICATES OF A TRANSACTION OLDER THAN THE COMMIT WINDOW BEFORE
+    /// ITS COMMIT BEGINS (ledger L-2773): a walk of the store
+    /// (`Store::changed_against`), which can take seconds, made while the layer
+    /// above has told nobody yet that it commits. What is committed as it walks
+    /// is the commit's own to test, from the window. A store this is never
+    /// called on is tested the same: the commit makes the walk itself.
+    ///
+    /// One a window reaches is asked no more than that, by a look that takes no
+    /// latch. Refused as a commit is, and then it is not to be committed.
+    pub fn walk_ahead(&mut self) -> Result<(), (StoreError, Option<ConflictInfo>)> {
+        if self.change_guard.is_none() || self.writes.is_empty() || self.store.window_may_reach(self.tested_to) {
+            return Ok(());
+        }
+        let Some(guard) = self.change_guard.clone() else {
+            return Ok(());
+        };
+        // The last round is left to the commit, for what comes meanwhile.
+        while self.rounds + 1 < PRECISION_ROUNDS_MAX && !self.store.window_may_reach(self.tested_to) {
+            // Taken as a commit takes it: under the latch, once every stamp
+            // allocated has published. A stamp taken any other way may be
+            // above a row that is still on its way to the tail.
+            let up_to = {
+                let _latch = self.store.log_mut();
+                self.store.wait_for_allocated_to_publish();
+                self.store.now_ts()
+            };
+            if up_to == self.tested_to {
+                break;
+            }
+            self.rounds += 1;
+            let hold = 2 * self.rounds as usize;
+            guard.in_hold(hold - 1);
+            Self::walk(&self.store, guard.as_ref(), self.held_from, self.tested_to, &self.writes, &mut self.walked)?;
+            self.tested_to = up_to;
+            guard.in_hold(hold);
+            for (_, _, filter) in &self.read_ranges_where {
+                filter.in_hold(hold);
+            }
+            self.compare_ahead(guard.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Compare what this transaction read with the newest version of it, for
+    /// each key that has moved, before the commit latch (ledger L-2774): after
+    /// the walk, whose seconds are when most of it moved. Under the latch only
+    /// what has moved since is left. Refused here for what would refuse there.
+    ///
+    /// NOTHING RESTS ON A LOOK MADE HERE. The latch looks at every key again and
+    /// takes a comparison only for the very version it was made with. A key a
+    /// seal hid from this look is compared there. No latch is held.
+    fn compare_ahead(&mut self, guard: &dyn ChangeGuard) -> Result<(), (StoreError, Option<ConflictInfo>)> {
+        let store = &self.store;
+        let _probes = ProbeFlush;
+        let mut sealed = store.sealed();
+        for (i, (key, read)) in self.reads.iter().enumerate() {
+            if i.is_multiple_of(WALK_LOOK_KEYS) {
+                guard.walks_on().map_err(|e| (e, None))?;
+                sealed = store.sealed();
+            }
+            let newest = current_commit_ts(&store.inner.tail, &sealed, key, read.at).filter(|(ts, _)| *ts > read.at);
+            let Some((ts, is_put)) = newest else {
+                continue;
+            };
+            // One still on its way to its readers would be compared without
+            // being seen.
+            let known = self.compared.get(key).is_some_and(|c| (c.newest, c.from) == (ts, read.at));
+            if known || ts > store.now_ts() {
+                continue;
+            }
+            let changed = if read.may_stand(is_put) {
+                counted!("store.a read's version was compared with the newest before the latch");
+                read.changed(guard, store, key)
+            } else {
+                ReadDemand::WHOLE
+            };
+            if read.demand.meets(changed) {
+                let (e, mut info) = Self::refused_ahead(&self.writes, vec![key.clone()]);
+                if let Some(info) = info.as_mut() {
+                    (info.read_at, info.moved_at) = (Some(read.at), Some(ts));
+                }
+                return Err((e, info));
+            }
+            let from = read.at;
+            if self.compared.insert(key.clone(), Compared { newest: ts, from, changed }).is_none() {
+                self.held = self.held.saturating_add(key.len() as u64 + TXN_ENTRY_BYTES + COMPARED_BYTES);
+            }
+        }
+        Ok(())
+    }
+
+    /// One walk of the store for a commit's predicates, refused for what it
+    /// finds. No latch is held.
+    fn walk(
+        store: &Store,
+        guard: &dyn ChangeGuard,
+        snapshot_ts: u64,
+        tested_to: u64,
+        writes: &BTreeMap<LogicalKey, WriteIntent>,
+        walked: &mut bool,
+    ) -> Result<(), (StoreError, Option<ConflictInfo>)> {
+        counted!("store.a commit older than the window walked the store for what was changed since");
+        sometimes!("store.a commit older than the window walked the store", true);
+        if !std::mem::replace(walked, true) {
+            COMMITS_THAT_WALKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match store.changed_against(guard, snapshot_ts, tested_to, writes) {
+            Ok(None) => Ok(()),
+            Ok(Some(key)) => {
+                counted!("store.txn phantom conflicts");
+                PHANTOM_CONFLICTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                sometimes!("store.a predicate matched a row committed after the snapshot", true);
+                Err(Self::refused_ahead(writes, vec![key]))
+            }
+            Err(StoreError::Conflict) => Err(Self::refused_ahead(writes, Vec::new())),
+            Err(e) => Err((e, None)),
+        }
+    }
+
+    /// A commit refused before the latch, as a conflict.
+    fn refused_ahead(
+        writes: &BTreeMap<LogicalKey, WriteIntent>,
+        conflicting: Vec<LogicalKey>,
+    ) -> (StoreError, Option<ConflictInfo>) {
+        counted!("store.txn conflicts");
+        TXN_CONFLICTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let info = ConflictInfo {
+            conflicting,
+            write_set: writes.keys().cloned().collect(),
+            read_at: None,
+            moved_at: None,
+        };
+        (StoreError::Conflict, Some(info))
+    }
+
     /// As [`Transaction::commit_reporting`], telling `allocated` the commit
     /// timestamp before any reader can see the write-set: once the commit is
     /// validated and durable, so nothing can refuse it any more, and before
@@ -15468,6 +16369,11 @@ impl Transaction {
             held: _,
             journal: _,
             serial: _,
+            held_from,
+            mut tested_to,
+            mut rounds,
+            mut walked,
+            compared,
         } = self;
         if !writes.is_empty() {
             store.refuse_if_view().map_err(|e| (e, None))?;
@@ -15509,14 +16415,196 @@ impl Transaction {
         // The commit critical section is the LOG latch — the allocation
         // latch — so no other commit and no autocommit write can allocate a
         // stamp between this validation and this publish.
-        let mut lg = store.log_mut();
-        // A write that allocated BEFORE this latch was taken may not have
-        // reached its shard yet; validating against a tail that is missing it
-        // would miss the conflict. Allocation is closed while the latch is
-        // held, so waiting for the visible clock to catch the allocation clock
-        // drains in microseconds — and cannot wait for ever, because every
-        // allocated stamp is published on every path out of its writer.
-        store.wait_for_allocated_to_publish();
+        //
+        // ROUNDS BEFORE THE LATCH (ledger L-2770). A commit beside more node
+        // records than one hold of the latch may test lets go of it and tests
+        // them there. A row is tested as the store holds it then: one changed
+        // again after `up_to` is among the next hold's, whatever its test
+        // found, and so is every row committed since. So the rows left for
+        // the latch are the ones no round has seen as they stand, and none is
+        // between the two. A commit under the bound takes the latch once and
+        // makes no round.
+        //
+        // One whose transaction the commit window does not reach walks the
+        // store in a round instead (ledger L-2773), where
+        // [`Transaction::walk_ahead`] has not already, or more was committed
+        // since than the window keeps. None is committed untested: past the
+        // last round it is refused.
+        let mut tested_ahead = false;
+        let (mut lg, gathered) = loop {
+            let lg = store.log_mut();
+            // A write that allocated BEFORE this latch was taken may not have
+            // reached its shard yet; validating against a tail that is missing
+            // it would miss the conflict. Allocation is closed while the latch
+            // is held, so waiting for the visible clock to catch the allocation
+            // clock drains in microseconds — and cannot wait for ever, because
+            // every allocated stamp is published on every path out of its
+            // writer.
+            store.wait_for_allocated_to_publish();
+            let (moves, up_to) = match Self::validate(
+                &store,
+                &lg,
+                snapshot_ts,
+                held_from,
+                tested_to,
+                &reads,
+                &compared,
+                &writes,
+                &exempt_put_put,
+                &change_guard,
+                &read_ranges,
+                &read_ranges_where,
+            )? {
+                Validated::Stands { gathered } => break (lg, gathered),
+                Validated::TestFirst { moves, up_to } => (Some(moves), up_to),
+                Validated::WalkFirst { up_to } => (None, up_to),
+            };
+            drop(lg);
+            if rounds == PRECISION_ROUNDS_MAX {
+                counted!("store.a commit was refused: more was committed in each round than the latch may test");
+                PRECISION_REFUSED_AFTER_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(Self::refused_ahead(&writes, Vec::new()));
+            }
+            if moves.is_some() && !std::mem::replace(&mut tested_ahead, true) {
+                PRECISION_TESTED_BEFORE_THE_LATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            rounds += 1;
+            // The latch's first hold was 0; a round and the hold after it.
+            let hold = 2 * rounds as usize;
+            if let Some(guard) = change_guard.as_ref() {
+                guard.in_hold(hold - 1);
+                if moves.is_none() {
+                    Self::walk(&store, guard.as_ref(), held_from, tested_to, &writes, &mut walked)?;
+                }
+                for (key, moves) in moves.iter().flatten() {
+                    let (ts, is_put) = moves.newest;
+                    if ts <= tested_to || !guard.examines(key, is_put) || writes.contains_key(key) {
+                        continue;
+                    }
+                    if guard.conflicts_changed(&store, key, is_put, moves.changed_after(held_from)) {
+                        counted!("store.txn phantom conflicts");
+                        PHANTOM_CONFLICTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        sometimes!("store.a predicate matched a row committed after the snapshot", true);
+                        return Err(Self::refused_ahead(&writes, vec![key.clone()]));
+                    }
+                }
+            }
+            tested_to = up_to;
+            if let Some(guard) = change_guard.as_ref() {
+                guard.in_hold(hold);
+            }
+            for (_, _, filter) in &read_ranges_where {
+                filter.in_hold(hold);
+            }
+        };
+        // ── LOG ──────────────────────────────────────────────────────────
+        // One commit ts for the entire write-set: the atomic visibility point.
+        let slot = CommitSlot {
+            store: &store,
+            ts: store.bump_ts(),
+        };
+        let ts = slot.ts;
+        // Record the WHOLE write-set in the window, volatile writes included:
+        // they publish to the tail and `current_commit_ts` sees them, so the
+        // window must too or the two validators disagree.
+        // Each with what it changed of its key, where the writer said
+        // (`Transaction::tag_write`), and whole where it did not (ledger
+        // L-2522).
+        for (key, w) in writes.iter() {
+            let tag = write_tags.get(key).copied().filter(|t| *t != ReadDemand::NOTHING).unwrap_or(ReadDemand::WHOLE);
+            lg.note_commit(ts, key.clone(), w.value.is_some(), tag);
+        }
+        // Every record but the last says more of this commit follow it, so a
+        // crash between two appends cannot leave a prefix that recovery
+        // would replay as the whole commit (see `engram_log::complete_prefix`).
+        let records = prepared.len();
+        for (i, (_, w, payload, digest)) in prepared.into_iter().enumerate() {
+            let op = if w.value.is_some() {
+                Op::Put
+            } else {
+                Op::Delete
+            };
+            crash_point("store.before_log_append");
+            lg.log.append_prehashed(
+                RoutingHeader {
+                    realm: w.prefix.realm,
+                    namespace: w.prefix.namespace,
+                    kind: w.prefix.kind,
+                    partition: w.prefix.partition,
+                    op,
+                    commit_ts: ts,
+                    continues: i + 1 < records,
+                },
+                payload,
+                &digest,
+            );
+            if i + 1 < records {
+                // A kill here leaves a prefix of the commit in the log —
+                // what `engram_log::complete_prefix` exists to drop.
+                crash_point("store.between_a_commits_records");
+            }
+        }
+        // ── DURABILITY POINT ─────────────────────────────────────────────
+        //
+        // ONE fsync for the whole write-set, after every record is appended:
+        // group commit by construction. It was once missing entirely — a
+        // multi-write transaction could be acknowledged, be visible, and be
+        // lost on power failure — and it now sits BEFORE the publish, so a
+        // failed fsync has nothing to unwind: the write-set never reached
+        // the tail, and a caller that handles the error sees no trace of it.
+        // (The log may carry the records; a later recovery replaying them is
+        // the WAL rule's superset, the same as a crash between log and
+        // publish.) A no-op for the default in-memory log; an `fsync` for a
+        // WAL-backed store, or a mark the adapter pays off under group commit.
+        if let Err(e) = lg.own_sync() {
+            counted!("store.txn durability failures");
+            return Err((StoreError::Durability(e.to_string()), None));
+        }
+        drop(lg);
+
+        // ── PUBLISH ──────────────────────────────────────────────────────
+        // Outside the log latch: one shard latch per write, and the visible
+        // clock advances past `ts` only when `slot` drops, after the last of
+        // them — so a reader sees the whole write-set or none of it.
+        crash_point("store.between_log_and_publish");
+        allocated(ts);
+        for (key, w) in writes {
+            store.inner.tail.push(
+                key,
+                Version {
+                    commit_ts: ts,
+                    value: w.value.as_ref().map(|v| v.bytes().into()),
+                    sealed: w.sealed,
+                    at_rest: false,
+                },
+            );
+        }
+        store.tail_added();
+        slot.finish();
+        drop(gathered);
+        counted!("store.txn commits");
+        Ok(ts)
+    }
+
+    /// Validate a commit under the latch `lg`, held by the caller, with every
+    /// stamp allocated before it published: refused, or whether it stands.
+    /// What the predicates' guard examines and was last changed at or before
+    /// `tested_to` was tested before the latch.
+    #[allow(clippy::too_many_arguments)]
+    fn validate(
+        store: &Store,
+        lg: &LogState,
+        snapshot_ts: u64,
+        held_from: u64,
+        tested_to: u64,
+        reads: &BTreeMap<LogicalKey, ReadEntry>,
+        compared: &BTreeMap<LogicalKey, Compared>,
+        writes: &BTreeMap<LogicalKey, WriteIntent>,
+        exempt_put_put: &Option<ExemptPutPut>,
+        change_guard: &Option<std::sync::Arc<dyn ChangeGuard>>,
+        read_ranges: &BTreeMap<LogicalKey, u64>,
+        read_ranges_where: &[(LogicalKey, u64, std::sync::Arc<dyn RangeFilter>)],
+    ) -> Result<Validated, (StoreError, Option<ConflictInfo>)> {
         let sealed = store.sealed();
 
         // ── VALIDATE ─────────────────────────────────────────────────────
@@ -15534,7 +16622,7 @@ impl Transaction {
         // cannot be parallelised.
         //
         // Every write allocates its ts under this same latch, so the window is
-        // ts-monotone and complete. Iterating the suffix above `snapshot_ts`
+        // ts-monotone and complete. Iterating the suffix above `held_from`
         // and keeping the LAST entry per key gives exactly what the point loop
         // would find — the newest committed version — because every older one
         // has a lower ts and is overwritten in the map.
@@ -15547,14 +16635,14 @@ impl Transaction {
             .inner
             .commit_window
             .load(std::sync::atomic::Ordering::Relaxed)
-            && snapshot_ts >= lg.window_low
+            && lg.reaches(held_from)
         {
             // THE SUFFIX, by binary search — not a scan of the whole ring.
             //
             // The window is ts-MONOTONE by construction: every entry is
             // appended by `note_commit` with the log latch held, at the
             // moment the ts is allocated, and `bump_ts` has no other caller.
-            // So the entries at or below `snapshot_ts` form a prefix, and
+            // So the entries at or below `held_from` form a prefix, and
             // the ones this validator wants are exactly the suffix after it.
             //
             // The first cut iterated the ENTIRE deque and filtered — up to
@@ -15581,16 +16669,16 @@ impl Transaction {
                 .window_suffix_scan
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                lg.window.partition_point(|e| e.ts <= snapshot_ts)
+                lg.window.partition_point(|e| e.ts <= held_from)
             } else {
                 0
             };
             for e in lg.window.range(start..) {
                 debug_assert!(
-                    e.ts > snapshot_ts || start == 0,
-                    "the suffix must start above the snapshot"
+                    e.ts > held_from || start == 0,
+                    "the suffix must start above where the holds begin"
                 );
-                if e.ts > snapshot_ts {
+                if e.ts > held_from {
                     match m.get_mut(&e.key) {
                         Some(moves) => moves.add(e.ts, e.is_put, e.tag),
                         None => {
@@ -15616,10 +16704,9 @@ impl Transaction {
         if window_view.is_none() {
             // The fallback's BILL, not its frequency: one point lookup across
             // the sealed segments per key below.
-            VALIDATE_FALLBACK_KEYS.fetch_add(
-                (reads.len() + writes.len()) as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            let keys = (reads.len() + writes.len()) as u64;
+            VALIDATE_FALLBACK_KEYS.fetch_add(keys, std::sync::atomic::Ordering::Relaxed);
+            VALIDATE_FALLBACK_KEYS_MAX.fetch_max(keys, std::sync::atomic::Ordering::Relaxed);
         }
         // What the fallback's reads count of the segments they ask goes to
         // the totals as validation is done (the format probe counter,
@@ -15636,7 +16723,33 @@ impl Transaction {
         //
         // And only where what was committed after it, every tag of the key
         // since that version together, meets what the read demanded. The
-        // point loop has no tags: a key it finds moved is moved whole.
+        // point loop has no tags: the guard compares the version the read
+        // stands on with the newest ([`ChangeGuard::changed_since`], ledger
+        // L-2774). The NET change decides as well as every change together: a
+        // value set and set back is the value that was read, still the newest at
+        // the commit. Most of it was compared before the latch
+        // (`Transaction::compare_ahead`); what has moved since is compared here,
+        // within the one budget the point reads below share. Past it a key that
+        // moved has moved whole, and refuses.
+        let latch = LatchReads::new(store.inner.latch_clock.get(), store.range_delete_point_reads_cap());
+        let changed_after = |key: &LogicalKey, read: &ReadEntry, ts: u64, is_put: bool| {
+            let Some(guard) = change_guard.as_ref().filter(|_| read.may_stand(is_put)) else {
+                return ReadDemand::WHOLE;
+            };
+            if let Some(c) = compared.get(key).filter(|c| c.newest == ts && c.from == read.at) {
+                counted!("store.validate took a comparison made before the latch");
+                return c.changed;
+            }
+            let changed = latch.comparing(|| {
+                counted!("store.validate compared a read's version with the newest");
+                read.changed(guard.as_ref(), store, key)
+            });
+            changed.unwrap_or_else(|| {
+                counted!("store.a read was refused: the comparisons ran out of the latch's budget");
+                READS_REFUSED_PAST_THE_LATCH_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ReadDemand::WHOLE
+            })
+        };
         for (key, read) in reads.iter() {
             let moved: Option<(u64, ReadDemand)> = match &window_view {
                 Some(m) => m
@@ -15645,13 +16758,15 @@ impl Transaction {
                     .map(|moves| (moves.newest.0, moves.changed_after(read.at))),
                 None => current_commit_ts(&store.inner.tail, &sealed, key, read.at)
                     .filter(|(ts, _)| *ts > read.at)
-                    .map(|(ts, _)| (ts, ReadDemand::WHOLE)),
+                    .map(|(ts, is_put)| (ts, changed_after(key, read, ts, is_put))),
             };
             let Some((ts, changed)) = moved else {
                 // Whole-record validation from the snapshot would have
                 // refused a key committed to after it, which the read stands
                 // past.
-                if read.at > snapshot_ts && window_view.as_ref().is_some_and(|m| m.contains_key(key)) {
+                let since_the_snapshot =
+                    |m: &BTreeMap<LogicalKey, KeyMoves>| m.get(key).is_some_and(|moves| moves.newest.0 > snapshot_ts);
+                if read.at > snapshot_ts && window_view.as_ref().is_some_and(since_the_snapshot) {
                     counted!("store.a read admitted: nothing was committed to it after the version it read");
                     READS_ADMITTED_BY_PRECISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -15758,42 +16873,63 @@ impl Transaction {
         // `RANGE_DELETE_CLOCK_EVERY` after it, or past
         // `RANGE_DELETE_POINT_READS_CAP` reads in one validation, the commit
         // refuses rather than read further. A store given no clock reads
-        // none, and the cap alone holds the reads.
+        // none, and the cap alone holds the reads. What the comparisons above
+        // took of either is gone from it (`LatchReads`).
         let now = store.now_ts();
         let floor = store.view_floor();
-        let cap = store.range_delete_point_reads_cap();
-        let clock = store.inner.latch_clock.get();
-        let point_reads = std::cell::Cell::new(0usize);
-        let reads_began: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
+        // WHERE THE HOLDS BEGIN BELOW THE SNAPSHOT nothing pins the history between
+        // the two: the snapshot's pin stands above it. A put made there is its key's
+        // newest version still, or a newer one is, and a walk finds it. A DELETE made
+        // there may be gone with the row it took once a compaction has retired up to
+        // it, and a range whose reader still told the row (a count from totals that
+        // had not heard of the delete) would stand on it. The window says it where
+        // it reaches; where it does not, the commit refuses rather than guess, and
+        // its re-run begins at a later mark.
+        //
+        // NEVER WHERE THE HOLDS BEGIN AT THE SNAPSHOT, however old: its pin keeps
+        // the history. The floor is read here, under the commit latch, and after the
+        // sealed set the ranges are walked in: a compaction raises it before the set
+        // it wrote is in place, so what that set lacks the floor says.
+        //
+        // A KEY TOLD AND NOT READ ([`Transaction::note_told`]) is held from there too: a
+        // row written again keeps its newest version and its stamp, which the loop above
+        // met, and one deleted may have left nothing for it to meet.
+        let told = || reads.values().any(|read| read.at < snapshot_ts);
+        let by_deletes =
+            || !read_ranges.is_empty() || read_ranges_where.iter().any(|(_, _, f)| f.refuses_deletes()) || told();
+        if window_view.is_none() && held_from < snapshot_ts.min(floor) && by_deletes() {
+            counted!("store.a range read was refused: a delete from before its snapshot may have been retired");
+            counted!("store.txn conflicts");
+            TXN_CONFLICTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let info = ConflictInfo {
+                conflicting: Vec::new(),
+                write_set: writes.keys().cloned().collect(),
+                read_at: None,
+                moved_at: None,
+            };
+            return Err((StoreError::Conflict, Some(info)));
+        }
         let saw_deleted = |k: &LogicalKey, point: u64| -> bool {
             let point = point.min(now);
             if point < floor {
                 counted!("store.a range read was refused: the history at its read point was retired");
                 return true;
             }
-            let n = point_reads.get();
-            if n >= cap {
-                counted!("store.a range read was refused: its deletes passed the point reads one commit makes");
-                RANGE_READS_REFUSED_PAST_THE_POINT_READ_CAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return true;
-            }
-            if let Some(clock) = clock {
-                if n.is_multiple_of(RANGE_DELETE_CLOCK_EVERY) {
-                    let at = clock.now_ns();
-                    match reads_began.get() {
-                        None => reads_began.set(Some(at)),
-                        Some(began) if at.saturating_sub(began) >= RANGE_DELETE_LATCH_BUDGET_NS as u64 => {
-                            counted!("store.a range read was refused: its deletes' point reads ran out of the latch's budget of time");
-                            RANGE_READS_REFUSED_PAST_THE_LATCH_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return true;
-                        }
-                        Some(_) => {}
-                    }
+            match latch.one_more_deleted() {
+                Ok(()) => {}
+                Err(Spent::ByTheCount) => {
+                    counted!("store.a range read was refused: its deletes passed the point reads one commit makes");
+                    RANGE_READS_REFUSED_PAST_THE_POINT_READ_CAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return true;
+                }
+                Err(Spent::ByTheClock) => {
+                    counted!("store.a range read was refused: its deletes' point reads ran out of the latch's budget of time");
+                    RANGE_READS_REFUSED_PAST_THE_LATCH_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return true;
                 }
             }
-            point_reads.set(n + 1);
             counted!("store.a range read's deleted row was read at its read point");
-            let saw = version_at(&store.inner.tail, &sealed, k, point).is_some_and(|(ts, is_put)| is_put || ts > snapshot_ts);
+            let saw = version_at(&store.inner.tail, &sealed, k, point).is_some_and(|(ts, is_put)| is_put || ts > held_from);
             if saw {
                 counted!("store.a range read was refused by a delete of a row it read");
             }
@@ -15811,8 +16947,8 @@ impl Transaction {
                     &store.inner.tail,
                     &sealed,
                     lo,
-                    snapshot_ts,
-                    &writes,
+                    held_from,
+                    writes,
                     &mut |_| true,
                     &mut |k| saw_deleted(k, point),
                 ),
@@ -15842,7 +16978,7 @@ impl Transaction {
             let deletes = filter.refuses_deletes();
             let mut admits = |k: &LogicalKey| {
                 counted!("store.validate asked a filtered range read of a row");
-                filter.admits(&store, k)
+                filter.admits(store, k)
             };
             let moved: Option<LogicalKey> = match &window_view {
                 Some(m) => m
@@ -15856,8 +16992,8 @@ impl Transaction {
                     &store.inner.tail,
                     &sealed,
                     lo,
-                    snapshot_ts,
-                    &writes,
+                    held_from,
+                    writes,
                     &mut admits,
                     &mut |k| deletes && saw_deleted(k, point),
                 ),
@@ -15893,13 +17029,20 @@ impl Transaction {
         // and is literally the first half of this validator; nothing new is
         // gathered, and the latch is held no longer than the guard's own tests.
         //
-        // WITHOUT the window there is no delta to iterate — the point loop
-        // answers per key and cannot enumerate what changed. A commit in that
-        // state validates by read set alone, which is exactly today's rule: the
-        // fallback loses COVERAGE, never soundness. It is counted, because a
-        // guarantee that silently stops applying is worse than one never made.
+        // WITHOUT the window there is no delta to iterate: the point loop
+        // answers per key and cannot enumerate what changed. The commit is
+        // told to walk the store for it, with the latch let go of (ledger
+        // L-2773), unless nothing has been committed since what is tested.
         if let Some(guard) = change_guard.as_ref() {
-            match &window_view {
+            // A window that no longer reaches the snapshot may still reach
+            // what the rounds before the latch tested up to: then what came
+            // after them is all there is left to test.
+            let since_the_rounds = (window_view.is_none()
+                && tested_to > held_from
+                && store.inner.commit_window.load(std::sync::atomic::Ordering::Relaxed)
+                && lg.reaches(tested_to))
+                .then(|| lg.moves_after(tested_to));
+            match window_view.as_ref().or(since_the_rounds.as_ref()) {
                 // BOUNDED, and the bound is not decoration. The window holds up
                 // to `COMMIT_WINDOW_CAP` entries, so a long-running transaction's
                 // delta can be tens of thousands of keys — and each one the
@@ -15909,44 +17052,41 @@ impl Transaction {
                 // it would arrive as a latency collapse rather than a wrong
                 // answer, which is the harder kind to attribute.
                 //
-                // Past the cap the pass is SKIPPED, not truncated. Truncating
-                // would check some predicates and silently not others while
-                // still reporting a commit as validated; skipping loses the
-                // coverage honestly and leaves read-set validation, which is
-                // today's rule. Coverage is the thing that is allowed to
-                // degrade here — never soundness.
+                // Past the cap the rows are handed back, to be tested with
+                // the latch let go of, and the commit validated again with
+                // what was committed meanwhile (ledger L-2770). The pass was
+                // skipped there, and a load of five thousand nodes left every
+                // predicate beside it untested.
                 //
                 // What the cap counts is what the pass would READ: the rows
                 // the guard examines, our own writes aside, told from the keys
-                // alone (ledger L-2451). The whole delta's size counted the
-                // keys the guard answers without a read, and skipped commits
-                // whose pass would have read a fraction of the cap. Each skip
-                // is exported, with the predicates it left untested.
+                // alone (ledger L-2451), and changed since `tested_to`:
+                // the snapshot, or the last round's point.
                 Some(delta) => {
-                    let examined = delta
-                        .iter()
-                        .filter(|(key, moves)| guard.examines(key, moves.newest.1) && !writes.contains_key(*key))
-                        .count();
+                    let to_test = |key: &LogicalKey, moves: &KeyMoves| {
+                        guard.examines(key, moves.newest.1) && !writes.contains_key(key) && moves.newest.0 > tested_to
+                    };
+                    let examined = delta.iter().filter(|(key, moves)| to_test(key, moves)).count();
                     PRECISION_DELTA_MAX.fetch_max(examined as u64, std::sync::atomic::Ordering::Relaxed);
                     if examined > PRECISION_MAX_DELTA {
-                        counted!("store.precision locking skipped: delta over the cap");
-                        sometimes!(
-                            "store.precision locking skipped for an oversized delta",
-                            true
-                        );
-                        PRECISION_SKIPPED_OVER_THE_CAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        PRECISION_SKIPPED_PREDICATES.fetch_add(guard.held(), std::sync::atomic::Ordering::Relaxed);
+                        counted!("store.precision locking tested a delta over the cap before the latch");
+                        sometimes!("store.precision locking tested an oversized delta before the latch", true);
+                        // Every stamp allocated has published, and none can
+                        // be allocated while this latch is held.
+                        let up_to = store.now_ts();
+                        let moves = window_view.or(since_the_rounds).unwrap_or_default();
+                        return Ok(Validated::TestFirst { moves, up_to });
                     } else {
                         for (key, moves) in delta.iter() {
                             // Our own writes are not phantoms to us: a
                             // transaction that CREATEs a matching row must not
                             // abort on the row it just wrote.
-                            if writes.contains_key(key) {
+                            if writes.contains_key(key) || moves.newest.0 <= tested_to {
                                 continue;
                             }
                             // With what every commit to it since our
                             // snapshot changed of it (ledger L-2522).
-                            if guard.conflicts_changed(&store, key, moves.newest.1, moves.changed_after(snapshot_ts)) {
+                            if guard.conflicts_changed(store, key, moves.newest.1, moves.changed_after(held_from)) {
                                 counted!("store.txn phantom conflicts");
                                 PHANTOM_CONFLICTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 TXN_CONFLICTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -15967,101 +17107,11 @@ impl Transaction {
                         PRECISION_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                None => {
-                    counted!("store.precision locking skipped: no commit window");
-                    sometimes!("store.precision locking skipped for want of a window", true);
-                    PRECISION_SKIPPED_NO_WINDOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    PRECISION_SKIPPED_PREDICATES.fetch_add(guard.held(), std::sync::atomic::Ordering::Relaxed);
-                }
+                None if store.now_ts() == tested_to => {}
+                None => return Ok(Validated::WalkFirst { up_to: store.now_ts() }),
             }
         }
-
-        // ── LOG ──────────────────────────────────────────────────────────
-        // One commit ts for the entire write-set: the atomic visibility point.
-        let slot = CommitSlot {
-            store: &store,
-            ts: store.bump_ts(),
-        };
-        let ts = slot.ts;
-        // Record the WHOLE write-set in the window, volatile writes included:
-        // they publish to the tail and `current_commit_ts` sees them, so the
-        // window must too or the two validators disagree.
-        // Each with what it changed of its key, where the writer said
-        // (`Transaction::tag_write`), and whole where it did not (ledger
-        // L-2522).
-        for (key, w) in writes.iter() {
-            let tag = write_tags.get(key).copied().filter(|t| *t != ReadDemand::NOTHING).unwrap_or(ReadDemand::WHOLE);
-            lg.note_commit(ts, key.clone(), w.value.is_some(), tag);
-        }
-        // Every record but the last says more of this commit follow it, so a
-        // crash between two appends cannot leave a prefix that recovery
-        // would replay as the whole commit (see `engram_log::complete_prefix`).
-        let records = prepared.len();
-        for (i, (_, w, payload, digest)) in prepared.into_iter().enumerate() {
-            let op = if w.value.is_some() {
-                Op::Put
-            } else {
-                Op::Delete
-            };
-            crash_point("store.before_log_append");
-            lg.log.append_prehashed(
-                RoutingHeader {
-                    realm: w.prefix.realm,
-                    namespace: w.prefix.namespace,
-                    kind: w.prefix.kind,
-                    partition: w.prefix.partition,
-                    op,
-                    commit_ts: ts,
-                    continues: i + 1 < records,
-                },
-                payload,
-                &digest,
-            );
-            if i + 1 < records {
-                // A kill here leaves a prefix of the commit in the log —
-                // what `engram_log::complete_prefix` exists to drop.
-                crash_point("store.between_a_commits_records");
-            }
-        }
-        // ── DURABILITY POINT ─────────────────────────────────────────────
-        //
-        // ONE fsync for the whole write-set, after every record is appended:
-        // group commit by construction. It was once missing entirely — a
-        // multi-write transaction could be acknowledged, be visible, and be
-        // lost on power failure — and it now sits BEFORE the publish, so a
-        // failed fsync has nothing to unwind: the write-set never reached
-        // the tail, and a caller that handles the error sees no trace of it.
-        // (The log may carry the records; a later recovery replaying them is
-        // the WAL rule's superset, the same as a crash between log and
-        // publish.) A no-op for the default in-memory log; an `fsync` for a
-        // WAL-backed store, or a mark the adapter pays off under group commit.
-        if let Err(e) = lg.log.sync() {
-            counted!("store.txn durability failures");
-            return Err((StoreError::Durability(e.to_string()), None));
-        }
-        drop(lg);
-
-        // ── PUBLISH ──────────────────────────────────────────────────────
-        // Outside the log latch: one shard latch per write, and the visible
-        // clock advances past `ts` only when `slot` drops, after the last of
-        // them — so a reader sees the whole write-set or none of it.
-        crash_point("store.between_log_and_publish");
-        allocated(ts);
-        for (key, w) in writes {
-            store.inner.tail.push(
-                key,
-                Version {
-                    commit_ts: ts,
-                    value: w.value.as_ref().map(|v| v.bytes().into()),
-                    sealed: w.sealed,
-                    at_rest: false,
-                },
-            );
-        }
-        store.tail_added();
-        slot.finish();
-        counted!("store.txn commits");
-        Ok(ts)
+        Ok(Validated::Stands { gathered: window_view })
     }
 
     /// TEST-ONLY canary primitive: commit validating ONLY the WRITE-set, dropping
@@ -16284,6 +17334,130 @@ mod range_reads {
                 assert_eq!(retired >= 1, raised, "{said}: {c:?}");
             }
         }
+    }
+
+    /// A filter that leaves the deletes under its range to its reader's read set.
+    struct LeavesTheDeletes;
+
+    impl RangeFilter for LeavesTheDeletes {
+        fn admits(&self, _: &Store, _: &[u8]) -> bool {
+            true
+        }
+
+        fn refuses_deletes(&self) -> bool {
+            false
+        }
+    }
+
+    /// HELD FROM BELOW ITS SNAPSHOT ([`Transaction::hold_from`]): a row deleted between the
+    /// two refuses the commit by its tombstone, and where a compaction has retired that and
+    /// the window does not reach, by the retired history. An old transaction held from its
+    /// snapshot stands beside the same compaction, and so does a range that leaves the
+    /// deletes to the read set.
+    #[test]
+    fn a_delete_from_before_the_snapshot_refuses_though_it_was_retired() {
+        const RETIRED: &str = "store.a range read was refused: a delete from before its snapshot may have been retired";
+        for (what, below, leaves, compacts, refuses, by_the_retired) in [
+            ("its tombstone is there", true, false, false, true, false),
+            ("its tombstone is gone", true, false, true, true, true),
+            ("held from the snapshot", false, false, true, false, false),
+            ("the deletes left to the read set", true, true, true, false, false),
+        ] {
+            let store = Store::new();
+            store.set_commit_window_validation(false);
+            row(&store, b"pair:a:old");
+            let before = store.now_ts();
+            store.delete(&pfx(), b"pair:a:old");
+            let mut t = store.begin();
+            assert!(before < t.snapshot_ts(), "the premise: the delete is under the snapshot");
+            if below {
+                t.hold_from(before);
+            }
+            if leaves {
+                t.note_read_range_where(&pfx(), RANGE, std::sync::Arc::new(LeavesTheDeletes));
+            } else {
+                t.note_read_range(&pfx(), RANGE);
+            }
+            t.put(&pfx(), b"elsewhere", StoredValue::Plain(vec![2])).expect("put");
+            // Much is committed beside it, and it is old by its commit.
+            for i in 0..20u8 {
+                row(&store, &[b'f', i]);
+            }
+            if compacts {
+                store.seal().expect("a tail to seal");
+                let _ = store.compact_all();
+                assert_eq!(store.view_floor(), t.snapshot_ts(), "the premise: {what}: retired up to the snapshot's pin");
+            }
+            let (r, c) = engram_observe::with_counters(|| t.commit());
+            assert_eq!(r.is_err(), refuses, "a delete from before the snapshot, {what}: {r:?}");
+            let retired = c.get(RETIRED).copied().unwrap_or(0);
+            assert_eq!(retired, u64::from(by_the_retired), "{what}: {c:?}");
+        }
+    }
+
+    /// A KEY TOLD AND NOT READ ([`Transaction::note_told`]) is held from below the snapshot
+    /// as a range is: a row written there, once or twice, or deleted, refuses the commit,
+    /// whether the window reaches or not, and whether or not a compaction has retired what
+    /// stood there. One that was read is held from the snapshot, and one read as well as
+    /// told from below it, whichever came first.
+    #[test]
+    fn a_key_told_and_not_read_is_held_from_below_the_snapshot() {
+        const KEY: &[u8] = b"told";
+        let mut wrong = Vec::new();
+        for (what, theirs, told, read, refuses) in [
+            ("written, and told", 1, true, false, true),
+            ("written twice, and told", 2, true, false, true),
+            ("deleted, and told", 0, true, false, true),
+            ("written, and read", 1, false, true, false),
+            ("deleted, and read", 0, false, true, false),
+            ("written, told and read", 1, true, true, true),
+            ("deleted, told and read", 0, true, true, true),
+            ("left alone, and told", 9, true, false, false),
+        ] {
+            for (window, compacts, told_first) in
+                [true, false].into_iter().flat_map(|w| [(w, false, true), (w, false, false), (w, true, true), (w, true, false)])
+            {
+                let store = Store::new();
+                store.set_commit_window_validation(window);
+                row(&store, KEY);
+                let before = store.now_ts();
+                match theirs {
+                    0 => {
+                        store.delete(&pfx(), KEY);
+                    }
+                    9 => row(&store, b"another"),
+                    n => (0..n).for_each(|_| row(&store, KEY)),
+                }
+                let mut t = store.begin();
+                t.hold_from(before);
+                assert!(before < t.snapshot_ts(), "the premise: it is under the snapshot");
+                if told && told_first {
+                    t.note_told(&pfx(), KEY);
+                }
+                if read {
+                    let _ = t.get(&pfx(), KEY);
+                }
+                if told && !told_first {
+                    t.note_told(&pfx(), KEY);
+                }
+                t.put(&pfx(), b"elsewhere", StoredValue::Plain(vec![2])).expect("put");
+                for i in 0..20u8 {
+                    row(&store, &[b'f', i]);
+                }
+                if compacts {
+                    store.seal().expect("a tail to seal");
+                    let _ = store.compact_all();
+                }
+                let r = t.commit();
+                // Older than the window, the history below its snapshot retired: refused,
+                // not guessed.
+                let not_guessed = theirs == 9 && !window && compacts;
+                if r.is_err() != (refuses || not_guessed) {
+                    wrong.push(format!("{what}, the window: {window}, compacted: {compacts}: {r:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "a key told or read under the snapshot was not held as it should be: {wrong:#?}");
     }
 
     /// Rows made and deleted under a range wholly after its read point

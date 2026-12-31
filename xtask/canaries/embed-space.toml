@@ -1,0 +1,90 @@
+[[canary]]
+name = "d3-embed-space-ahead-is-not-asked"
+gate = "D3"
+what = "a text is sent for a search that is refused once it is answered"
+file = "crates/engram-graph/src/embed_spaces.rs"
+old = '''
+    if let Some(asked) = ahead(graph, e, params) {
+'''
+new = '''
+    if let Some(asked) = ahead(graph, e, params).filter(|asked| asked.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_search_is_held_to_the_space_its_vector_came_from"
+fn = "a_search_that_says_another_space_ahead_is_refused_and_nothing_is_sent"
+expect = "a text was sent for a search that is refused"
+
+[[canary]]
+name = "d3-embed-space-the-providers-word-is-not-asked-for"
+gate = "D3"
+what = "a search that names no space is not held to the one its provider says"
+file = "crates/engram-graph/src/embed_spaces.rs"
+old = '''
+    graph.embedder(text(args.get(1)?, params)?)?.space()
+'''
+new = '''
+    graph.embedder(text(args.get(1)?, params)?)?.space().filter(|s| s.is_empty())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_search_is_held_to_the_space_its_vector_came_from"
+fn = "a_search_that_says_another_space_ahead_is_refused_and_nothing_is_sent"
+expect = "a text was sent for a search that is refused"
+
+[[canary]]
+name = "d3-embed-space-a-vector-loses-its-space"
+gate = "D3"
+what = "a vector a provider answered in another space is searched with once it went through a WITH"
+file = "crates/engram-graph/src/embed_spaces.rs"
+old = '''
+        Some(asked) => agree(index, def()?, &asked),
+'''
+new = '''
+        Some(asked) if asked.is_empty() => agree(index, def()?, &asked),
+        Some(_) => Ok(()),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_search_is_held_to_the_space_its_vector_came_from"
+fn = "a_vector_is_followed_through_the_statement_that_embedded_it"
+expect = "a provider's answer in another space was searched with"
+
+[[canary]]
+name = "d3-embed-space-a-false-word-is-taken"
+gate = "D3"
+what = "a provider says one space, answers in another, and the vector is used"
+file = "crates/engram-graph/src/embed.rs"
+old = '''
+    let said = if space.is_none() { e.space() } else { None };
+'''
+new = '''
+    let said = if space.is_none() { e.space().filter(|s| s.is_empty()) } else { None };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_search_is_held_to_the_space_its_vector_came_from"
+fn = "an_answer_in_another_space_than_was_said_is_refused"
+expect = "a provider said one space and answered in another"
+
+[[canary]]
+name = "d3-embed-space-every-vector-is-followed"
+gate = "D3"
+what = "a statement that embeds without end keeps a line for each vector it holds"
+file = "crates/engram-graph/src/embed_spaces.rs"
+old = '''
+            if met.of.len() >= MOST_FOLLOWED {
+'''
+new = '''
+            if met.of.len() >= usize::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "embed_spaces::tests::a_vector_is_known_by_itself_and_no_more_are_followed_than_the_bound"
+expect = "vectors are followed at once"

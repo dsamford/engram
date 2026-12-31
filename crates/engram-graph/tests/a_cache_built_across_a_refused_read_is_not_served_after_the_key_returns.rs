@@ -166,7 +166,7 @@ const MEMBERS: &str = "MATCH (f:Forum)-[m:HAS_MEMBER]->(p:Person) WHERE m.joinDa
                        RETURN count(p) AS c";
 
 /// The relationship property values a statement reads are kept for the next
-/// one (`Graph::rel_prop_aligned`). A statement that met a key outage reads
+/// one (`Graph::rel_props_aligned`). A statement that met a key outage reads
 /// every value as absent; kept, those absences answered the statement after
 /// the key came back — no membership passes `m.joinDate > 12` — from memory,
 /// with no read and no error.
@@ -266,5 +266,49 @@ fn a_key_outage_during_an_index_build_keeps_nothing_the_build_made() {
         assert!(refused_for_its_key(&e), "refused for its key, transiently: {e}");
         custodian.fail_after(usize::MAX);
         assert_eq!(run(&g, q).expect("the key is back"), truth, "after the outage, `{q}`");
+    }
+}
+
+/// An index over relationships' property is made of two reads, the property's and which relationships
+/// are of the type; and a point index of one. An outage that begins as one is made leaves nothing of it.
+#[test]
+fn a_key_outage_as_an_index_over_relationships_or_points_is_made_keeps_nothing_of_it() {
+    const LINKS: i64 = 1_200;
+    let custodian = FailsAfter::new();
+    let rig = Rig::new("relindex", Arc::clone(&custodian) as Arc<dyn Custodian>);
+    let writer = rig.graph();
+    ddl(&writer, "CREATE INDEX FOR ()-[r:LINK]-() ON (r.day)");
+    ddl(&writer, "CREATE POINT INDEX FOR (p:Place) ON (p.at)");
+    let half = |from: i64, to: i64| {
+        ddl(
+            &writer,
+            &format!("UNWIND range({from}, {to}) AS i CREATE (:Place {{at: point({{x: i % 100, y: i % 7}})}})-[:LINK {{day: i % 100}}]->(:End)"),
+        );
+    };
+    // Two halves under a key each, so that the outage can begin between them.
+    half(0, LINKS / 2 - 1);
+    let cache = rig.to_disk();
+    rig.store.at_rest().expect("sealed").rotate(Realm(1)).expect("rotate");
+    half(LINKS / 2, LINKS - 1);
+    rig.store.seal();
+    rig.store.spill_sealed_into(&rig.dir, &cache).expect("spill");
+    for (q, by) in [
+        ("MATCH ()-[r:LINK {day: 7}]->() RETURN count(r) AS c", "interp.relationships sought by a declared index"),
+        ("MATCH (p:Place) WHERE point.withinBBox(p.at, point({x: 7, y: 0}), point({x: 7, y: 6})) RETURN count(p) AS c", "interp.nodes sought by a point index"),
+    ] {
+        let truth = run(&rig.graph(), q).expect("the answer, from a graph of its own");
+        let g = rig.graph();
+        // While the key is there: the counts and the names, which read neither property.
+        for warm in ["MATCH (p:Place) RETURN count(p) AS c", "MATCH ()-[r:LINK]->() RETURN count(r) AS c"] {
+            assert_eq!(run(&g, warm).expect("warm"), vec![vec![Value::Int(LINKS)]]);
+        }
+        rig.ring.evict(Realm(1));
+        custodian.fail_after(2);
+        let e = run(&g, q).expect_err("a build that met a key outage was answered");
+        assert!(refused_for_its_key(&e), "refused for its key, transiently: {e}");
+        custodian.fail_after(usize::MAX);
+        let (after, c) = traced(&g, q);
+        assert_eq!(after.expect("the key is back"), truth, "after the outage, `{q}`");
+        assert!(counter(&c, by) > 0, "the premise: by the index: `{q}`: {c:?}");
     }
 }

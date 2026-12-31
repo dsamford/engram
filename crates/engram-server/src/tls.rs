@@ -1118,7 +1118,9 @@ pub fn record_reload_unless(
     };
     let inputs = loaded.trust.iter().map(|(name, d)| ((*name).to_string(), hex(d))).collect();
     let event = engram_audit::AuditEvent::config_built_from(source.to_string(), hex(&loaded.certificate), inputs);
-    match audit.durable_unless(engram_authz::SYSTEM_REALM, None, None, event, crate::STOP_WITHIN, stopping) {
+    match crate::unmade::before_the_act(|| {
+        audit.durable_unless(engram_authz::SYSTEM_REALM, None, None, event, crate::STOP_WITHIN, stopping)
+    }) {
         Ok(_) => true,
         // The database is stopping: its thread ends, and nothing is
         // retried.
@@ -1416,6 +1418,14 @@ pub(crate) fn spawn_connection(
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
+                // A test's way to hold this thread with what it decrypted.
+                #[cfg(test)]
+                let held = crate::a_connection_closed_by_its_server::before(&plain);
+                // Closed by the server: nothing more is handed on (see
+                // `spawn_reader`), and what was decrypted goes with it.
+                if registered.closed() {
+                    return;
+                }
                 inflight.fetch_add(plain.len(), Ordering::AcqRel);
                 if !route.send(ToEngine::Bytes {
                     id,
@@ -1426,6 +1436,8 @@ pub(crate) fn spawn_connection(
                     stops.at_close();
                     return;
                 }
+                #[cfg(test)]
+                crate::a_connection_closed_by_its_server::after(held);
             }
         });
         // A reader that never ran: the failed spawn dropped its closure, and

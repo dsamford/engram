@@ -697,6 +697,16 @@ pub(crate) fn others_with_access_to(path: &Path) -> io::Result<Vec<String>> {
     others_with_access(&listed(path)?)
 }
 
+/// Who besides this process's account, SYSTEM and Administrators may write to
+/// `path`: [`others_with_access`], and an owner who is none of them, since an
+/// owner may give themselves the right.
+pub(crate) fn others_who_may_write_to(path: &Path) -> io::Result<Vec<String>> {
+    let account = Account::current()?;
+    let (owner, mut others) = exposure(&listed(path)?, account.sid())?;
+    others.extend(owner.map(|o| format!("its owner, {o}")));
+    Ok(others)
+}
+
 /// `path` opened only to read its security descriptor, with `READ_CONTROL`
 /// alone — a directory as readily as a file.
 fn listed(path: &Path) -> io::Result<File> {
@@ -799,11 +809,18 @@ pub(crate) fn volume_serial_of(file: &File) -> io::Result<u32> {
 /// Which file `path` names: its volume's serial number and its index on
 /// that volume, which every hard link to it shares.
 pub(crate) fn file_identity(path: &Path) -> io::Result<(u32, u64)> {
-    let f = opened(path)?;
+    let (volume, index, _) = identity_of(&opened(path)?)?;
+    Ok((volume, index))
+}
+
+/// Which file is open, and how many names it has: its volume's serial number,
+/// its index there and its count of hard links.
+pub(crate) fn identity_of(f: &File) -> io::Result<(u32, u64, u32)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `f`'s handle is open for the call, and `info` is the struct it fills.
     check(unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) })?;
-    Ok((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber, index, info.nNumberOfLinks))
 }
 
 #[cfg(test)]

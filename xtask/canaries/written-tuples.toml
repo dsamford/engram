@@ -9,10 +9,10 @@ gate = "D3"
 what = "a composite's probe takes every node its transaction has written for a candidate, whatever its pair, so each row of a batch MERGE by the pair reads every row before it"
 file = "crates/engram-graph/src/lib.rs"
 old = '''
-        let mut out: Vec<u64> = self.by_tuple.get(tuple).into_iter().flatten().copied().collect();
+            self.by_tuple.range(parts.to_vec()..composite_key::past(parts)).flat_map(|(_, ids)| ids).copied().collect();
 '''
 new = '''
-        let mut out: Vec<u64> = if tuple.is_empty() { Vec::new() } else { self.by_id.keys().copied().collect() };
+            if parts.is_empty() { Vec::new() } else { self.by_id.keys().copied().collect() };
 '''
 
 [[canary.must_fail]]
@@ -28,14 +28,14 @@ what = "a node a transaction writes again stays under the pair its first write g
 file = "crates/engram-graph/src/lib.rs"
 old = '''
         let id = u64::from_be_bytes(b);
-        match self.by_id.remove(&id) {
+        if let Some(old) = self.by_id.remove(&id) {
 '''
 new = '''
         let id = u64::from_be_bytes(b);
         if self.by_id.contains_key(&id) {
             return;
         }
-        match self.by_id.remove(&id) {
+        if let Some(old) = self.by_id.remove(&id) {
 '''
 
 [[canary.must_fail]]

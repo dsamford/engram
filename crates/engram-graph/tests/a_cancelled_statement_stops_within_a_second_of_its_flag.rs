@@ -72,6 +72,7 @@ fn corpus_of(vertices: u64) -> Arc<Graph> {
     for i in 0..vertices {
         let mut m = BTreeMap::new();
         m.insert("id".to_string(), Value::Int(i as i64));
+        m.insert("lat".to_string(), Value::Int((i % 90) as i64));
         ids.push(g.create_node(&["V".into()], &m).expect("node"));
     }
     for i in 0..vertices {
@@ -332,6 +333,17 @@ fn every_algorithm_stream_stops_within_a_second_of_its_flag() {
     for alg in ["labelpropagation", "louvain"] {
         queries.push(each(alg, ", maxIterations: 100", "nodeId"));
     }
+    // A tolerance no change is under: every run takes its hundred rounds.
+    for alg in ["articlerank", "eigenvector"] {
+        queries.push(each(alg, ", maxIterations: 100, tolerance: 0.0", "nodeId"));
+    }
+    queries.push(each("betweenness", ", samplingSize: 1500, samplingSeed: 7", "nodeId"));
+    // A node's place: its `lat`, and its `id` as degrees going round and round.
+    queries.push(each(
+        "astar",
+        &format!(", sourceNode: {src}, targetNode: {dst}, latitudeProperty: 'lat', longitudeProperty: 'id'"),
+        "index",
+    ));
     queries.push(each("bfs", &format!(", sourceNode: {src}"), "nodeId"));
     queries.push(each("sssp", &format!(", sourceNode: {src}, relationshipWeightProperty: 'w'"), "nodeId"));
     queries.push(each("kshortestpaths", &format!(", sourceNode: {src}, targetNode: {dst}, k: 5"), "index"));

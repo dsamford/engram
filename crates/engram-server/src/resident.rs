@@ -92,8 +92,10 @@
 //! whole process (remediation plan M40). Set whole on every graph, as they
 //! were, N tenants were handed N times the container, and a tenant that
 //! opened another namespace another budget. So each is divided among the
-//! realms with a graph held here, and a realm's share among its own graphs: a
-//! realm with ten namespaces holds what a realm with one does. The index
+//! realms with a graph held here, and a realm's share among its own graphs, by
+//! what each holds and with a floor for each (`shares`): a realm with ten
+//! namespaces or databases holds what a realm with one does, and one that is
+//! empty takes next to nothing from the others. The index
 //! bytes were not divided at all: one process-wide budget, first come, first
 //! served, so one tenant's declared indexes, built and held for ever, took
 //! the room every other tenant's builds were held to. The row budget is a realm's share alone — its statements
@@ -103,7 +105,8 @@
 //! does moves a realm's shares only when the realms held pass a step, as
 //! realms' first graphs open or their last are dropped; a realm's own
 //! adjacency and column shares move too with how many of its namespaces are
-//! open; none moves with what any realm runs. Where tenants are kept apart,
+//! open and with what each holds; none moves with what any realm runs. Where
+//! tenants are kept apart,
 //! the index bytes are divided by at least the realms the registry serves
 //! ([`Resident::index_divided_by`]): a declared index is never let go of when
 //! a share falls, so divided by the realms held, the first tenant to open
@@ -121,7 +124,19 @@
 //! An adjacency table built under a larger share than its graph now has is
 //! retired when the share is lowered, as a column cache is evicted to its
 //! new budget: a realm that built while few realms were held does not keep
-//! what the realms that came later are refused.
+//! what the realms that came later are refused. Within one realm, where a share
+//! falls because another of its own graphs filled, it falls in steps, and a
+//! graph keeps what it built for as long as that is within a third of its
+//! share (`engram_graph::shares`).
+//!
+//! # A graph with a live pin is kept
+//!
+//! A pin (`engram.snapshot.pin`) is in its graph's memory, so a graph that has
+//! a live one is not let go of though nothing else holds it. It counts among
+//! its realm's idle ones, so the others go before their time and nothing is
+//! held past the cap for it; and once as many of a realm's graphs have one as
+//! may stay idle, the pin of a further graph is refused
+//! ([`Resident::may_pin`]).
 //!
 //! # A graph is made ready to serve outside the holder's lock
 //!
@@ -150,6 +165,8 @@ use engram_authz::RealmsServed;
 use engram_graph::{Commits, Graph};
 use engram_key::{Namespace, Realm};
 
+mod shares;
+
 /// One graph's coordinate.
 pub(crate) type Coordinate = (Realm, Namespace);
 
@@ -169,24 +186,24 @@ pub(crate) struct Budgets {
     pub(crate) index_bytes: usize,
 }
 
-/// What one graph is handed of `budgets` when `realms` realms are held and
-/// its own holds `graphs` of them, and the index bytes are divided among
-/// `index_realms` ([`Resident::index_divided_by`]).
-pub(crate) fn share_of(budgets: Budgets, realms: usize, index_realms: usize, graphs: usize) -> Budgets {
-    let (realms, index_realms, graphs) = (realms.max(1), index_realms.max(1), graphs.max(1));
+/// What one realm is handed of `budgets` when `realms` realms are held, and
+/// the index bytes are divided among `index_realms`
+/// ([`Resident::index_divided_by`]): what its graphs share (`shares`).
+pub(crate) fn share_of(budgets: Budgets, realms: usize, index_realms: usize) -> Budgets {
+    let (realms, index_realms) = (realms.max(1), index_realms.max(1));
     // A budget that is set stays set: a share rounded to nothing would turn
     // a bound into "decline everything", which is a different setting.
     let part = |whole: usize, by: usize| if whole == 0 { 0 } else { (whole / by).max(1) };
     Budgets {
-        adj_entries: part(budgets.adj_entries, realms * graphs),
-        column_bytes: part(budgets.column_bytes, realms * graphs),
+        adj_entries: part(budgets.adj_entries, realms),
+        column_bytes: part(budgets.column_bytes, realms),
         // The realm's, whole on each of its graphs: its statements, on
         // whichever of them they run, share it in the engine.
         rows: budgets.rows.map(|rows| part(rows, realms)),
         // Unbounded stays unbounded: no bound is a setting, not a size.
         index_bytes: match budgets.index_bytes {
             usize::MAX => usize::MAX,
-            whole => part(whole, index_realms * graphs),
+            whole => part(whole, index_realms),
         },
     }
 }
@@ -276,6 +293,8 @@ pub(crate) struct Resident {
     tenants: Option<Arc<RealmsServed>>,
     /// Each open graph, with when it was last named (`tick`).
     graphs: BTreeMap<Coordinate, (Arc<Graph>, u64)>,
+    /// What each of them was handed of the budgets last, once it was.
+    handed: BTreeMap<Coordinate, Budgets>,
     /// Advanced at every lookup; the least recently used has the lowest.
     tick: u64,
     /// The commits of dropped graphs that committed, by coordinate.
@@ -334,6 +353,7 @@ impl Resident {
             cap,
             tenants,
             graphs: BTreeMap::new(),
+            handed: BTreeMap::new(),
             tick: 0,
             carried: BTreeMap::new(),
             opened_at,
@@ -515,28 +535,111 @@ impl Resident {
             touched
         };
         for realm in realms {
-            let share = share_of(budgets, self.divided_by, self.index_divided_by, self.realm_graphs(realm));
-            for (_, (g, _)) in self.graphs.range(realm_span(realm)) {
-                #[cfg(test)]
-                self.shares_handed.set(self.shares_handed.get() + 1);
-                // Only what moved: a cache told its budget again would take
-                // its lock for nothing.
+            self.hand_out(realm, budgets);
+        }
+    }
+
+    /// Hand `realm`'s part of `budgets` to its open graphs, by what each holds
+    /// (`shares`): at once to a graph handed nothing yet, and to every one
+    /// where the realm's part itself fell; else as a share within the realm
+    /// moves, which lets go of little at a time ([`engram_graph::shares`]).
+    fn hand_out(&mut self, realm: Realm, budgets: Budgets) {
+        let part = share_of(budgets, self.divided_by, self.index_divided_by);
+        let graphs: Vec<(Coordinate, &Arc<Graph>)> =
+            self.graphs.range(realm_span(realm)).map(|(at, (g, _))| (*at, g)).collect();
+        let weights: Vec<Option<u64>> = graphs.iter().map(|(_, g)| g.holds_about()).collect();
+        let last: Vec<Option<Budgets>> = graphs.iter().map(|(at, _)| self.handed.get(at).copied()).collect();
+        let of = |whole: usize, which: fn(&Budgets) -> usize| {
+            let held: Vec<Option<usize>> = last.iter().map(|b| b.as_ref().map(which)).collect();
+            shares::handed(whole, &held, &weights)
+        };
+        let (adj, adj_cut) = of(part.adj_entries, |b| b.adj_entries);
+        let (columns, columns_cut) = of(part.column_bytes, |b| b.column_bytes);
+        let (index, index_cut) = of(part.index_bytes, |b| b.index_bytes);
+        for (i, (at, g)) in graphs.iter().enumerate() {
+            #[cfg(test)]
+            self.shares_handed.set(self.shares_handed.get() + 1);
+            let share = Budgets {
+                adj_entries: adj[i],
+                column_bytes: columns[i],
+                rows: part.rows,
+                index_bytes: index[i],
+            };
+            let first = last[i].is_none();
+            // Only what moved: a cache told its budget again would take its
+            // lock for nothing.
+            if first || adj_cut {
                 if g.adj_table_max_entries() != share.adj_entries {
                     g.set_adj_table_max_entries(share.adj_entries);
                 }
+            } else {
+                g.share_adj_entries(share.adj_entries);
+            }
+            if first || columns_cut {
                 if g.prop_column_budget() != share.column_bytes {
                     g.set_prop_column_budget(share.column_bytes);
                 }
+            } else {
+                g.share_column_bytes(share.column_bytes);
+            }
+            if first || index_cut {
                 if g.derived_index_budget() != share.index_bytes {
                     g.set_derived_index_budget(share.index_bytes);
                 }
-                // The realm's share is what its statements are held to; the
-                // process's budget is what a refusal names, so the number a
-                // tenant is told does not move as other realms come and go.
-                if g.row_budget() != share.rows || g.row_budget_named() != budgets.rows {
-                    g.share_row_budget(share.rows, budgets.rows);
-                }
+            } else {
+                g.share_index_bytes(share.index_bytes);
             }
+            // The realm's share is what its statements are held to; the
+            // process's budget is what a refusal names, so the number a
+            // tenant is told does not move as other realms come and go.
+            if g.row_budget() != share.rows || g.row_budget_named() != budgets.rows {
+                g.share_row_budget(share.rows, budgets.rows);
+            }
+            self.handed.insert(*at, share);
+        }
+    }
+
+    /// The realms with more than one graph held, whose shares move with what
+    /// their graphs hold: for [`Resident::share_again`].
+    pub(crate) fn realms_of_several(&self) -> Vec<Realm> {
+        let mut several = Vec::new();
+        let mut before = None;
+        for (realm, _) in self.graphs.keys() {
+            if before == Some(*realm) && several.last() != Some(realm) {
+                several.push(*realm);
+            }
+            before = Some(*realm);
+        }
+        several
+    }
+
+    /// Hand `realm`'s graphs their shares by what they hold now, a step on
+    /// from those they have: asked now and then, since a graph fills with no
+    /// graph being opened.
+    pub(crate) fn share_again(&mut self, realm: Realm) {
+        if let Some(budgets) = self.budgets {
+            self.hand_out(realm, budgets);
+        }
+    }
+
+    /// Whether the graph at `at`, which has no live pin, may take one, since
+    /// it is then kept open: while fewer of its realm's others have one than
+    /// graphs may stay idle.
+    pub(crate) fn may_pin(&self, at: Coordinate) -> bool {
+        let Some((span, cap)) = self.may_stay_idle(at.0) else {
+            return true;
+        };
+        self.graphs.range(span).filter(|(c, (g, _))| **c != at && g.is_pinned()).count() < cap.max(1)
+    }
+
+    /// The graphs counted with `realm`'s where idle ones are let go of, and
+    /// how many of them may stay. `None`: `realm` is the server's own, whose
+    /// graphs every tenant may read and which are never let go of.
+    fn may_stay_idle(&self, realm: Realm) -> Option<(std::ops::RangeInclusive<Coordinate>, usize)> {
+        match &self.tenants {
+            Some(_) if crate::admin::reserved_realm(realm) => None,
+            Some(served) => Some((realm_span(realm), (self.cap / served.get().max(1)).max(1))),
+            None => Some(((Realm(0), Namespace(0))..=(Realm(u32::MAX), Namespace(u32::MAX)), self.cap)),
         }
     }
 
@@ -642,22 +745,15 @@ impl Resident {
     /// Let go of the least recently used idle graphs past the cap that
     /// `realm`'s open counts against — see [`Resident::insert`].
     fn let_go_past_share(&mut self, realm: Realm) -> Vec<Arc<Graph>> {
-        // Whose idle graphs are counted and may go, and how many may stay.
-        let (of, cap) = match &self.tenants {
-            // The server's own, which every tenant may read: never dropped.
-            Some(_) if crate::admin::reserved_realm(realm) => return Vec::new(),
-            Some(served) => (Some(realm), (self.cap / served.get().max(1)).max(1)),
-            None => (None, self.cap),
-        };
-        // A realm's graphs are a range of the map: an open walks its own
+        // Whose idle graphs are counted and may go, and how many may stay. A
+        // realm's graphs are a range of the map: an open walks its own
         // realm's, not every tenant's, which with thousands of tenants held
         // was every graph the server held at every open.
-        let span = match of {
-            Some(r) => (r, Namespace(0))..=(r, Namespace(u32::MAX)),
-            None => (Realm(0), Namespace(0))..=(Realm(u32::MAX), Namespace(u32::MAX)),
+        let Some((span, cap)) = self.may_stay_idle(realm) else {
+            return Vec::new();
         };
         // Noted under its realm, or under none for the one cap.
-        let noted = of.unwrap_or(Realm(0));
+        let noted = if self.tenants.is_some() { realm } else { Realm(0) };
         // No more held than may stay idle: nothing to let go of, and nothing
         // allocated to find that out.
         let held = self.graphs.range(span.clone()).count();
@@ -671,9 +767,14 @@ impl Resident {
             .filter(|(_, (g, _))| Arc::strong_count(g) == 1)
             .map(|(c, (_, used))| (*used, *c))
             .collect();
-        // Past its share still, for want of idle graphs: looked at again by
-        // the next trim, once those in use may have gone idle.
+        // One with a live pin is counted among them and stays: the others go.
         let past = idle.len().saturating_sub(cap);
+        if past > 0 {
+            idle.retain(|(_, c)| self.graphs.get(c).is_some_and(|(g, _)| !g.is_pinned()));
+        }
+        let past = past.min(idle.len());
+        // Past its share still, for want of graphs that may go: looked at
+        // again by the next trim, once those in use may have gone idle.
         if held - past > cap {
             self.past_share.insert(noted);
         } else {
@@ -741,6 +842,7 @@ impl Resident {
     /// last references are its owner's.
     pub(crate) fn clear(&mut self) {
         self.graphs.clear();
+        self.handed.clear();
         self.realms_held = 0;
         self.opening.clear();
         self.refused.clear();
@@ -755,6 +857,7 @@ impl Resident {
     /// since it was opened. The graph, for the caller to drop.
     fn drop_graph(&mut self, at: Coordinate) -> Option<Arc<Graph>> {
         let (g, _) = self.graphs.remove(&at)?;
+        self.handed.remove(&at);
         if self.realm_graphs(at.0) == 0 {
             self.realms_held -= 1;
         }
@@ -991,6 +1094,146 @@ mod tests {
         );
     }
 
+    /// A graph of about `n` nodes, or an empty one.
+    fn holding(store: &Store, at: Coordinate, n: usize) -> Arc<Graph> {
+        let g = graph(store, at);
+        g.note_what_it_holds();
+        if n > 0 {
+            let q = format!("UNWIND range(1, {n}) AS i CREATE (:P {{i: i}})");
+            engram_graph::run_stmt(&g, &engram_cypher::parse_any(&q).expect("parse"), BTreeMap::new()).expect("nodes");
+        }
+        g
+    }
+
+    /// What `g` is handed, as parts of `BUDGETS` in the thousand: its
+    /// adjacency entries, its columns and its indexes.
+    fn thousandths(g: &Graph) -> [usize; 3] {
+        [
+            g.adj_table_max_entries() / (BUDGETS.adj_entries / 1000),
+            g.prop_column_budget() / (BUDGETS.column_bytes / 1000),
+            g.derived_index_budget() / (BUDGETS.index_bytes / 1000),
+        ]
+    }
+
+    fn within(total: Budgets) -> bool {
+        total.adj_entries <= BUDGETS.adj_entries
+            && total.column_bytes <= BUDGETS.column_bytes
+            && total.index_bytes <= BUDGETS.index_bytes
+    }
+
+    /// Ninety-nine empty databases beside a first one leave it nine tenths of
+    /// its realm's budgets and every table it has built.
+    #[test]
+    fn empty_graphs_cost_the_realms_first_next_to_nothing() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
+        let store = Store::new();
+        let mut held = Resident::new(1_000, store.now_ts(), None);
+        held.set_budgets(BUDGETS);
+        let first = holding(&store, of(1, 1), 5_000);
+        let _ = held.insert(of(1, 1), Arc::clone(&first));
+        for ns in 2..=100 {
+            let _ = held.insert(of(1, ns), holding(&store, of(1, ns), 0));
+            assert!(within(handed(&held)), "{ns} graphs of one realm hold more than its part: {:?}", handed(&held));
+        }
+        let share = thousandths(&first);
+        assert!(share.iter().all(|s| *s >= 900), "ninety-nine empty graphs left the first {share:?} of a thousand");
+        let last = held.get(of(1, 100)).expect("held");
+        assert!(last.adj_table_max_entries() >= 40_000 && last.prop_column_budget() >= 300_000, "a new graph has no room to work in");
+
+        // A table that fills the whole budget stands, too.
+        let mut held = Resident::new(1_000, store.now_ts(), None);
+        held.set_budgets(Budgets {
+            adj_entries: 1_000,
+            ..BUDGETS
+        });
+        let first = graph(&store, of(2, 1));
+        let _ = held.insert(of(2, 1), Arc::clone(&first));
+        let q = "UNWIND range(1, 990) AS i CREATE (:A {i: i})-[:R]->(:B {i: i})";
+        engram_graph::run_stmt(&first, &engram_cypher::parse_any(q).expect("parse"), BTreeMap::new()).expect("edges");
+        let _ = first.warm();
+        let built = first.memory_report().adjacency_tables;
+        assert!(built > 0, "the control: the first built tables of nearly its whole budget");
+        for ns in 2..=20 {
+            let _ = held.insert(of(2, ns), holding(&store, of(2, ns), 0));
+            held.share_again(Realm(2));
+        }
+        assert_eq!(first.memory_report().adjacency_tables, built, "an empty database opened, and the first lost a table");
+    }
+
+    /// Two that hold as much have half each, and get there in steps: the
+    /// second is given what the first has given up.
+    #[test]
+    fn two_graphs_that_hold_as_much_have_half_each() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
+        let store = Store::new();
+        let mut held = Resident::new(1_000, store.now_ts(), None);
+        held.set_budgets(BUDGETS);
+        let (a, b) = (holding(&store, of(1, 1), 5_000), holding(&store, of(1, 2), 5_000));
+        let _ = held.insert(of(1, 1), Arc::clone(&a));
+        let _ = held.insert(of(1, 2), Arc::clone(&b));
+        assert!(thousandths(&a).iter().all(|s| *s >= 700), "the first lost its half at once: {:?}", thousandths(&a));
+        assert_eq!(held.realms_of_several(), [Realm(1)]);
+        for _ in 0..5 {
+            assert!(within(handed(&held)), "two graphs of one realm hold more than its part: {:?}", handed(&held));
+            held.share_again(Realm(1));
+        }
+        for g in [&a, &b] {
+            assert!(thousandths(g).iter().all(|s| (499..=501).contains(s)), "{:?}", thousandths(g));
+        }
+        // One of them grows, with nothing opened.
+        let q = "UNWIND range(1, 15000) AS i CREATE (:P {i: i})";
+        engram_graph::run_stmt(&b, &engram_cypher::parse_any(q).expect("parse"), BTreeMap::new()).expect("nodes");
+        for _ in 0..10 {
+            held.share_again(Realm(1));
+            assert!(within(handed(&held)));
+        }
+        assert!(thousandths(&b).iter().all(|s| *s > 700), "a graph that filled kept its share: {:?}", thousandths(&b));
+    }
+
+    /// A graph with a live pin is not let go of, whatever its realm opens; it
+    /// counts among the idle ones, and the pin past what may stay is refused.
+    #[test]
+    fn a_pinned_graph_stays_and_its_realm_holds_no_more_for_it() {
+        let store = Store::new();
+        let holder = Arc::new(Mutex::new(Resident::new(4, store.now_ts(), Some(RealmsServed::new(2)))));
+        let lock = || holder.lock().unwrap_or_else(|e| e.into_inner());
+        // Room for two idle graphs of each realm.
+        let open = |c: Coordinate| {
+            let g = graph(&store, c);
+            g.set_wall_ms(1_000);
+            let keeper = Arc::downgrade(&holder);
+            g.set_may_pin(Arc::new(move |at| {
+                keeper.upgrade().is_none_or(|h| h.lock().unwrap_or_else(|e| e.into_inner()).may_pin(at))
+            }));
+            let gone = lock().insert(c, Arc::clone(&g));
+            drop(gone);
+            g
+        };
+        open(of(1, 1)).snapshot_pin("month", 60_000, 1_000).expect("the first pin");
+        for ns in 2..=9 {
+            drop(open(of(1, ns)));
+        }
+        let _ = lock().trim(Some(Realm(1)));
+        assert!(lock().get(of(1, 1)).is_some_and(|g| g.is_pinned()), "a graph with a live pin was let go of");
+        assert!(lock().len() <= 3, "a realm holds more graphs for a pin: {}", lock().len());
+
+        open(of(1, 20)).snapshot_pin("month", 60_000, 1_000).expect("a second graph's pin");
+        let third = open(of(1, 21));
+        let refused = third.snapshot_pin("month", 60_000, 1_000).expect_err("a third graph is kept open").to_string();
+        assert!(refused.contains("release one of theirs"), "{refused}");
+        assert!(!refused.contains(|c: char| c.is_ascii_digit()), "a refusal tells how many graphs may stay: {refused}");
+        open(of(2, 1)).snapshot_pin("month", 60_000, 1_000).expect("another realm's pin is refused for the first's");
+        // Another pin in a graph that has one asks nobody, and one released
+        // makes room.
+        let first = lock().get(of(1, 1)).expect("held");
+        first.snapshot_pin("year", 60_000, 1_000).expect("a second pin of one graph");
+        assert!(first.snapshot_release("month", 1_000) && first.snapshot_release("year", 1_000));
+        assert!(!first.is_pinned(), "a graph whose pins were released is kept for them");
+        third.snapshot_pin("month", 60_000, 1_000).expect("a pin where one was released");
+    }
+
     /// An open at 10,000 realms hands budgets to its own realm's graphs, and
     /// realms arriving hand every realm's out only now and then (L-1594; the
     /// owner's item 48). Every open handed every graph held its share — a
@@ -1079,6 +1322,8 @@ mod tests {
     /// share has its room.
     #[test]
     fn a_tenant_alone_builds_only_its_part_of_the_index_bytes_so_one_arriving_after_it_has_its_room() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         const WHOLE: usize = 16 << 20;
         let run = |g: &Graph, q: &str| {
             engram_graph::run_stmt(g, &engram_cypher::parse_any(q).expect("parse"), BTreeMap::new())
@@ -1211,6 +1456,8 @@ mod tests {
 
     #[test]
     fn a_row_budget_refusal_names_the_processes_budget_and_never_a_realms_share() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         let store = Store::new();
         let mut held = Resident::new(64, store.now_ts(), None);
         held.set_budgets(Budgets {
@@ -1252,6 +1499,8 @@ mod tests {
 
     #[test]
     fn the_lists_one_expression_may_build_do_not_move_with_the_realms_held() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
         // The list allowance is the configured budget, never a share of it:
         // one evaluation's bound, which must not tell a tenant what else the
         // server holds. Two million rows, so the allowance is above the

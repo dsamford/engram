@@ -8,7 +8,7 @@
 //! `(n:Person)-[r:KNOWS]-(friend)` reading `r.creationDate`, decoded 1,190.
 //!
 //! A hop binding 64 or more such relationships reads their properties as one
-//! batch per property (`Graph::rel_prop_aligned`: what an earlier statement
+//! batch (`Graph::rel_props_aligned`: what an earlier statement
 //! read is served again without a read); fewer keep the projected read per
 //! edge.
 //!

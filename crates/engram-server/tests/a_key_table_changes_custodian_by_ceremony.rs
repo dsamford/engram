@@ -733,6 +733,16 @@ fn the_retired_keystore_and_unlock_are_zeroed_before_they_are_removed_and_open_n
     let copied = (s.d.p("links/keystore-copy"), s.d.p("links/unlock-copy"));
     owner_only_copy(&s.d.keystore(), &copied.0);
     owner_only_copy(&s.d.unlock(), &copied.1);
+    let mut before = Vec::new();
+    let table = FileKeyTable::open_read_only(&s.d.table()).expect("the key table");
+    for realm in table.realms().expect("realms") {
+        for id in table.keys(realm).expect("keys") {
+            if let Some(KeyRow::Live { wrapped, .. }) = table.get(id).expect("row") {
+                before.push((id, wrapped));
+            }
+        }
+    }
+    drop(table);
 
     let out = s.change("bao");
     assert!(out.status.success(), "{}", said(&out));
@@ -747,6 +757,9 @@ fn the_retired_keystore_and_unlock_are_zeroed_before_they_are_removed_and_open_n
         .expect("the copy of the keystore opens with the copy of its unlock file");
     let custodian = ks.custodian(Arc::new(engram_crypto::SystemKeyRng::new()));
     let table = FileKeyTable::open_read_only(&s.d.table()).expect("the key table");
+    for (id, wrapped) in &before {
+        assert!(custodian.unwrap(*id, wrapped).is_ok(), "THE CONTROL: the copy does not open {id} as it was before the change");
+    }
     let mut tried = 0;
     for realm in table.realms().expect("realms") {
         for id in table.keys(realm).expect("keys") {

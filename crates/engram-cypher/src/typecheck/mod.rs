@@ -17,15 +17,18 @@
 //! rest is ANY. It never panics. A `Mismatch` says where and what types, from the pass's own words: no text of the
 //! statement and no value of a parameter is in it.
 //!
-//! Report only: nothing refuses on its verdict. The server runs it as `[diagnostics] type_check = "report"`, which
-//! counts and logs what it would refuse (the book's Cypher support, "The type check Neo4j's compiler makes").
+//! The server runs it as `[diagnostics] type_check` says: `"report"` counts and logs what it would refuse, and
+//! `"refuse"` refuses it (the book's Cypher support, "The type check Neo4j's compiler makes").
 
 mod measured;
 
 use std::collections::BTreeMap;
 
 use crate::ast::{BinOp, Expr};
-use crate::stmt::{Clause, PathPattern, Pattern, Projection, Query, SetItem, SingleQuery, Stmt, SubqueryBody};
+use crate::stmt::{
+    Clause, Gives, MatchPaths, NodePattern, PathPattern, PathSelector, PathStep, Pattern, Projection, Query,
+    RelPattern, SetItem, SingleQuery, Stmt, SubqueryBody,
+};
 use crate::value::Value;
 
 /// How deep the pass walks an expression or a nesting of subqueries; past it, the rest is ANY.
@@ -57,16 +60,22 @@ const LISTS: u32 = L_INT | L_FLOAT | L_STR | L_ANY | L_NOTHING;
 const NUMBERS: u32 = INT | FLOAT;
 const TEMPORALS: u32 = DATE | ZONED_DATETIME | LOCAL_DATETIME | ZONED_TIME | LOCAL_TIME;
 
-/// The kinds of value an expression may have: a set of the probe kinds, or ANY.
+/// The kinds of value an expression may have: a set of the probe kinds, or ANY; and whether it is worked out and not
+/// written as a literal, so that a list or a map of it may stand for more (`also`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Ty(Option<u32>);
+pub struct Ty(Option<u32>, bool);
 
 impl Ty {
     /// Any value at all: what the pass cannot settle.
-    pub const ANY: Ty = Ty(None);
+    pub const ANY: Ty = Ty(None, false);
 
     const fn of(kinds: u32) -> Ty {
-        Ty(Some(kinds))
+        Ty(Some(kinds), false)
+    }
+
+    /// The same kinds, of a value that is worked out.
+    const fn worked_out(self) -> Ty {
+        Ty(self.0, true)
     }
 
     /// A number for the type, the same for the same type and another for another: its kinds' bits, or `u64::MAX`
@@ -78,7 +87,7 @@ impl Ty {
 
     fn union(self, other: Ty) -> Ty {
         match (self.0, other.0) {
-            (Some(a), Some(b)) => Ty(Some(a | b)),
+            (Some(a), Some(b)) => Ty(Some(a | b), self.1 || other.1),
             _ => Ty::ANY,
         }
     }
@@ -162,18 +171,22 @@ pub fn param_type(v: &Value) -> Ty {
 /// node or a relationship; a literal is exactly what it is.
 fn widened(t: Ty) -> Ty {
     match t.kinds() {
-        Some(k) => {
-            let mut w = k;
-            if k & LISTS != 0 {
-                w |= BOOL;
-            }
-            if k & MAP != 0 {
-                w |= NODE | REL;
-            }
-            Ty::of(w)
-        }
+        Some(k) => Ty::of(also(k)),
         None => Ty::ANY,
     }
+}
+
+/// `kinds`, and what a list or a map among them may stand for where it is no literal: a Boolean, a node or a
+/// relationship.
+fn also(kinds: u32) -> u32 {
+    let mut w = kinds;
+    if kinds & LISTS != 0 {
+        w |= BOOL;
+    }
+    if kinds & MAP != 0 {
+        w |= NODE | REL;
+    }
+    w
 }
 
 /// The verdict Neo4j's compiler gives `stmt` run with parameters of the types `params` names (a parameter it does not
@@ -193,12 +206,18 @@ struct Cx<'a> {
     depth: usize,
 }
 
-/// A measured site: refused where every kind `ty` may have was measured there and none compiled.
+/// A measured site: refused where every kind `ty` may have was measured there and none compiled. The lists and maps
+/// measured there were literals, so one that is worked out (`labels(n)`, a comprehension) passes where what it may
+/// also stand for compiled.
 fn at(site: impl FnOnce() -> String, ty: Ty, measured: u32, compiled: u32) -> Result<(), Mismatch> {
-    match ty.kinds() {
-        Some(k) if k != 0 && k & !measured == 0 && k & compiled == 0 => Err(Mismatch { site: site(), got: ty.named() }),
-        _ => Ok(()),
+    let Some(k) = ty.kinds() else {
+        return Ok(());
+    };
+    let taken = if ty.1 { also(k) } else { k };
+    if k != 0 && k & !measured == 0 && taken & compiled == 0 {
+        return Err(Mismatch { site: site(), got: ty.named() });
     }
+    Ok(())
 }
 
 fn form(kind: &str, name: &str, ty: Ty, site: &str) -> Result<(), Mismatch> {
@@ -208,17 +227,29 @@ fn form(kind: &str, name: &str, ty: Ty, site: &str) -> Result<(), Mismatch> {
     }
 }
 
+/// The columns a query returns, each of every type an arm of its UNION gives it. A query that ends in no RETURN
+/// returns none: the names it bound are its own.
 fn query(q: &Query, outer: &Scope, cx: &mut Cx<'_>) -> Result<Scope, Mismatch> {
-    match q {
-        Query::Single(s) => single(s, outer, cx),
-        Query::Union { arms, .. } => {
-            let mut last = Scope::new();
-            for a in arms {
-                last = single(a, outer, cx)?;
+    let arms = match q {
+        Query::Single(s) => std::slice::from_ref(s),
+        Query::Union { arms, .. } => arms.as_slice(),
+    };
+    let mut columns: Option<Scope> = None;
+    for arm in arms {
+        let left = single(arm, outer, cx)?;
+        let given = if matches!(arm.clauses.last(), Some(Clause::Return { .. })) { left } else { Scope::new() };
+        columns = Some(match columns {
+            None => given,
+            Some(before) => {
+                let both = before.into_iter().filter_map(|(name, t)| {
+                    let other = *given.get(&name)?;
+                    Some((name, t.union(other)))
+                });
+                both.collect()
             }
-            Ok(last)
-        }
+        });
     }
+    Ok(columns.unwrap_or_default())
 }
 
 /// A query's clauses in order, each in the scope the ones before it left; the scope its last projection leaves.
@@ -243,6 +274,13 @@ fn clause(c: &Clause, sc: &mut Scope, cx: &mut Cx<'_>) -> Result<(), Mismatch> {
                 let t = ty(w, sc, cx)?;
                 form("context", "where", t, "WHERE")?;
             }
+        }
+        Clause::MatchPaths(m) => match_paths(m, sc, cx)?,
+        Clause::Named(n) => {
+            for p in &n.places {
+                ty(&p.name, sc, cx)?;
+            }
+            clause(&n.clause, sc, cx)?;
         }
         Clause::Unwind { expr, alias } => {
             let t = ty(expr, sc, cx)?;
@@ -269,7 +307,7 @@ fn clause(c: &Clause, sc: &mut Scope, cx: &mut Cx<'_>) -> Result<(), Mismatch> {
                 set_item(s, sc, cx)?;
             }
         }
-        Clause::Remove { .. } | Clause::Use { .. } | Clause::Search(_) => {}
+        Clause::Remove { .. } | Clause::Use { .. } | Clause::Finish | Clause::Search(_) => {}
         Clause::Delete { detach, exprs } => {
             for e in exprs {
                 let t = ty(e, sc, cx)?;
@@ -288,10 +326,17 @@ fn clause(c: &Clause, sc: &mut Scope, cx: &mut Cx<'_>) -> Result<(), Mismatch> {
                 clause(u, &mut inner, cx)?;
             }
         }
-        Clause::CallSubquery { query: q, .. } => {
+        Clause::CallSubquery { query: q, batches, .. } => {
+            for e in batches.iter().flat_map(|b| b.exprs()) {
+                ty(e, sc, cx)?;
+            }
             let out = query(q, sc, cx)?;
             for (k, v) in out {
                 sc.insert(k, v);
+            }
+            // A failed batch's rows hold null for each of them: no kind of it is refused for that.
+            if let Some(status) = batches.as_ref().and_then(|b| b.status.as_ref()) {
+                sc.insert(status.clone(), Ty::ANY);
             }
         }
         Clause::CallProcedure { args, yields, where_, .. } => {
@@ -362,11 +407,62 @@ fn bind_path(p: &PathPattern, sc: &mut Scope, cx: &mut Cx<'_>) -> Result<(), Mis
     Ok(())
 }
 
+/// A MATCH of repeated paths: a repeated part's names are single in it and lists
+/// outside.
+fn match_paths(m: &MatchPaths, sc: &mut Scope, cx: &mut Cx<'_>) -> Result<(), Mismatch> {
+    fn condition(w: Option<&Expr>, sc: &Scope, cx: &mut Cx<'_>) -> Result<(), Mismatch> {
+        let Some(w) = w else {
+            return Ok(());
+        };
+        let t = ty(w, sc, cx)?;
+        form("context", "where", t, "WHERE")
+    }
+    fn node(n: &NodePattern, sc: &mut Scope, cx: &mut Cx<'_>) -> Result<(), Mismatch> {
+        if let Some(v) = &n.var {
+            sc.insert(v.clone(), Ty::of(NODE));
+        }
+        n.props.as_ref().map_or(Ok(()), |p| ty(p, sc, cx).map(|_| ()))
+    }
+    fn rel(r: &RelPattern, sc: &mut Scope, cx: &mut Cx<'_>) -> Result<(), Mismatch> {
+        if let Some(v) = &r.var {
+            sc.insert(v.clone(), if r.length.is_some() { Ty::of(LISTS) } else { Ty::of(REL) });
+        }
+        r.props.as_ref().map_or(Ok(()), |p| ty(p, sc, cx).map(|_| ()))
+    }
+    for p in &m.paths {
+        node(&p.start, sc, cx)?;
+        for (step, end) in &p.steps {
+            match step {
+                PathStep::Hop(r) => rel(r, sc, cx)?,
+                PathStep::Group(g) => {
+                    let mut inside = sc.clone();
+                    node(&g.start, &mut inside, cx)?;
+                    for (r, n) in &g.hops {
+                        rel(r, &mut inside, cx)?;
+                        node(n, &mut inside, cx)?;
+                    }
+                    condition(g.where_.as_ref(), &inside, cx)?;
+                    sc.extend(g.names().map(|v| (v.clone(), Ty::of(LISTS))));
+                }
+            }
+            node(end, sc, cx)?;
+        }
+        if let Some(v) = &p.var {
+            sc.insert(v.clone(), Ty::of(PATH));
+        }
+        if let Some(PathSelector::Paths(k) | PathSelector::Lengths(k)) = &p.selector {
+            ty(k, sc, cx)?;
+        }
+        condition(p.where_.as_ref(), sc, cx)?;
+    }
+    condition(m.where_.as_ref(), sc, cx)
+}
+
 /// A projection's scope: what it projects, each by its alias, its written text, or its variable's name.
 fn projection(p: &Projection, sc: &Scope, cx: &mut Cx<'_>) -> Result<Scope, Mismatch> {
     let mut out = if p.star { sc.clone() } else { Scope::new() };
     for item in &p.items {
-        let t = ty(&item.expr, sc, cx)?;
+        let t = ty(item.reads(), sc, cx)?;
         let name = item.alias.clone().or_else(|| item.text.clone()).or_else(|| match &item.expr {
             Expr::Var(v) => Some(v.clone()),
             _ => None,
@@ -476,7 +572,7 @@ fn ty(e: &Expr, sc: &Scope, cx: &mut Cx<'_>) -> Result<Ty, Mismatch> {
     cx.depth += 1;
     let out = ty_of(e, sc, cx);
     cx.depth -= 1;
-    out
+    out.map(|t| if matches!(e, Expr::List(_) | Expr::Map(_)) { t } else { t.worked_out() })
 }
 
 fn ty_of(e: &Expr, sc: &Scope, cx: &mut Cx<'_>) -> Result<Ty, Mismatch> {
@@ -584,6 +680,8 @@ fn ty_of(e: &Expr, sc: &Scope, cx: &mut Cx<'_>) -> Result<Ty, Mismatch> {
                 return Ok(if name == "count" { Ty::of(INT) } else { Ty::ANY });
             }
             let arity = args.len();
+            // A function with no row in the table is refused nothing, whatever its signature says: Neo4j compiles
+            // `point.distance('here', n.at)` and answers null.
             for (pos, a) in args.iter().enumerate() {
                 let t = ty(a, sc, cx)?;
                 let site = measured::FN_ARGS
@@ -675,6 +773,13 @@ fn ty_of(e: &Expr, sc: &Scope, cx: &mut Cx<'_>) -> Result<Ty, Mismatch> {
             subquery(body, sc, cx)?;
             Ty::of(INT)
         }
+        Expr::RowsSub(body) => {
+            query(&body.query, sc, cx)?;
+            match body.gives {
+                Gives::List => Ty::of(LISTS),
+                Gives::Count => Ty::of(INT),
+            }
+        }
         Expr::PatternComp { path, filter, map } => {
             let mut inner = sc.clone();
             bind_path(path, &mut inner, cx)?;
@@ -689,7 +794,7 @@ fn ty_of(e: &Expr, sc: &Scope, cx: &mut Cx<'_>) -> Result<Ty, Mismatch> {
 
 fn subquery(body: &SubqueryBody, sc: &Scope, cx: &mut Cx<'_>) -> Result<(), Mismatch> {
     match body {
-        SubqueryBody::Pattern { pattern: p, where_ } => {
+        SubqueryBody::Pattern { pattern: p, where_, bare: _ } => {
             let mut inner = sc.clone();
             bind_pattern(p, &mut inner, cx)?;
             if let Some(w) = where_ {

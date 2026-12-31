@@ -1,0 +1,38 @@
+# What an algorithm answers is on its statement's meter, under a gate of
+# GraphLayer's.
+
+[[canary]]
+name = "d3-the-rows-of-an-algorithms-stream-are-on-no-meter"
+gate = "D3"
+what = "the rows an algorithm's stream makes are not charged to its statement, so an answer of any length is built past the statement's share and refused by nothing"
+file = "crates/engram-graph/src/algo/proc.rs"
+old = '''
+            held.rows(out.len(), || out.last().map_or(0, made_bytes))?;
+'''
+new = '''
+            held.rows(out.len(), || out.last().map_or(0, made_bytes) * 0)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_algorithms_rows_are_on_its_statements_meter"
+fn = "a_stream_is_charged_with_the_rows_it_makes"
+expect = "the rows a stream makes are on no meter"
+
+[[canary]]
+name = "d3-a-source-node-goes-through-a-float"
+gate = "D3"
+what = "a source node's id is rounded to a float's, so the search starts from the node before the one that was named"
+file = "crates/engram-graph/src/algo/proc.rs"
+old = '''
+    cfg.source = whole("sourceNode", m.get("sourceNode"))?;
+'''
+new = '''
+    cfg.source = whole("sourceNode", m.get("sourceNode"))?.map(|id| id as f64 as i64);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_algorithms_rows_are_on_its_statements_meter"
+fn = "a_source_is_the_node_whose_id_was_given"
+expect = "another node's id was asked for"

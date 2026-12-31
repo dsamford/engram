@@ -45,6 +45,8 @@
 //! * [`Error`] and [`ErrorCode`] — a code that does not change.
 //! * [`graph`] — typed operations for a program that would rather not
 //!   write Cypher: create a node, follow a relationship, seek an index.
+//! * [`embed`] — what `ai.text.embed` asks for vectors: a service outside the
+//!   process, or a function of your own.
 //! * [`admin`] — checkpoint, compact, reports, the effective configuration.
 //! * [`server`] — a Bolt listener over the same database (feature
 //!   `server`, on by default).
@@ -71,21 +73,24 @@ mod value;
 mod wire;
 
 pub mod admin;
+pub mod embed;
 pub mod graph;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod tools;
 
 pub use database::{CloseReport, DEFAULT_CLOSE_GRACE, Database, Health, MAX_CLIENT_LABEL_BYTES, OpenReport};
+pub use embed::{EmbedError, Embedded, Embedder};
 pub use error::{Category, Error, ErrorCode, STATUSES};
 pub use options::{EnvReport, OnFatal, Options, Security, Storage};
 pub use rows::{Counters, ResultSet, Row, RowRef, Rows, Summary};
-pub use session::{Credentials, RunOptions, Session, Transaction, TxOptions};
+pub use session::{Credentials, RunOptions, Session, Stopper, Transaction, TxOptions};
 pub use value::{
     ListRef, MAX_PARAM_DEPTH, MapRef, MatrixRef, NodeRef, Param, Params, PathRef, PeerRef,
     RelationshipRef, SparseRef, Value, ValueKind, ValueRef, VectorRef,
 };
 
+pub use engram_cypher::{PointValue, Srid};
 pub use engram_observe::log::{Level as LogLevel, LogSink};
 
 /// This library's version.

@@ -1,0 +1,38 @@
+# The conditions of a later stage, asked as soon as their names are bound, under
+# a gate of GraphLayer's. Every change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-stages-conditions-wait-for-its-last-hop"
+gate = "D3"
+what = "the conditions of a stage are asked after its last hop, and every hop makes the rows they drop"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if !graph.stage_conditions_early_enabled() {
+'''
+new = '''
+    if !graph.stage_conditions_early_enabled() || !hops.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_stages_conditions_are_asked_as_soon_as_they_can_be"
+fn = "a_condition_is_asked_before_the_hops_after_it"
+expect = "on the relationship: every condition waited for the last hop"
+
+[[canary]]
+name = "d3-a-stages-condition-is-asked-of-another-label"
+gate = "D3"
+what = "a condition on a later hop's end is asked of the first hop's label, whose members its ends are not"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+            labels_of.insert(hop.var.clone(), hop.labels.clone());
+'''
+new = '''
+            labels_of.insert(hop.var.clone(), hops[0].labels.clone());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_stages_conditions_are_asked_as_soon_as_they_can_be"
+fn = "a_condition_is_asked_before_the_hops_after_it"
+expect = "on the middle and the end: asked early, the rows are apart"

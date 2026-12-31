@@ -78,6 +78,14 @@ fn sealed_graph(dir: &TmpDir) -> (Graph, Arc<KeyRing>, Arc<MemoryKeyTable>) {
     (g, ring, table)
 }
 
+/// Whether a duplicate is refused as one, and a value nobody holds is written: a graph whose keys are out refuses both.
+fn refuses_a_duplicate(g: &Graph) -> bool {
+    let refused = run(g, "CREATE (:K {v: 7})").is_err_and(|e| e.to_string().contains("a value already exists"));
+    run(g, "CREATE (:K {v: -1})").expect("THE CONTROL: a value nobody holds");
+    run(g, "MATCH (n:K {v: -1}) DELETE n").expect("taken away again");
+    refused
+}
+
 /// `k_v` declared over the nodes, its build failing as the realm's
 /// key leaves the ring and its key table stops answering, which refuses its
 /// drop as well: left BUILDING. The table answers again after.
@@ -167,7 +175,7 @@ fn a_constraint_left_building_by_a_refused_drop_is_built_once_its_keys_are_back(
         "a constraint its refused drop left building was not built once its keys were back"
     );
     assert!(resumed(&g).is_empty(), "the constraint was left building for the next start");
-    assert!(run(&g, "CREATE (:K {v: 7})").is_err(), "the built constraint does not refuse a duplicate");
+    assert!(refuses_a_duplicate(&g), "the built constraint does not refuse a duplicate");
     assert!(retried(&g).is_empty(), "a built constraint was asked again");
 }
 
@@ -237,12 +245,12 @@ fn a_tick_between_a_declarations_note_and_its_claims_release_loses_nothing() {
         vec!["`k_v` finished building".to_string()],
         "the next tick did not build the constraint left building"
     );
-    assert!(run(&g, "CREATE (:K {v: 7})").is_err(), "the built constraint does not refuse a duplicate");
+    assert!(refuses_a_duplicate(&g), "the built constraint does not refuse a duplicate");
 }
 
 /// What `SHOW CONSTRAINTS` names.
 fn constraint_names(g: &Graph) -> Vec<String> {
-    run(g, "SHOW CONSTRAINTS")
+    run(g, "SHOW CONSTRAINTS YIELD name")
         .expect("SHOW CONSTRAINTS")
         .into_iter()
         .filter_map(|row| match row.first() {
@@ -286,7 +294,7 @@ fn the_maintenances_retry_does_not_build_a_name_a_declaration_is_building() {
         constraint_names(&g).contains(&"k_v".to_string()),
         "the constraint the declaration built was dropped by a second build beside it"
     );
-    assert!(run(&g, "CREATE (:K {v: 7})").is_err(), "the constraint does not refuse a duplicate");
+    assert!(refuses_a_duplicate(&g), "the constraint does not refuse a duplicate");
     assert!(resumed(&g).is_empty(), "the constraint was left building");
 }
 
@@ -333,7 +341,7 @@ fn a_declaration_of_a_name_whose_constraint_was_dropped_under_its_build_waits_fo
         constraint_names(&g).contains(&"k_v".to_string()),
         "the second declaration's constraint was dropped by the first build ending beside it"
     );
-    assert!(run(&g, "CREATE (:K {v: 7})").is_err(), "the constraint does not refuse a duplicate");
+    assert!(refuses_a_duplicate(&g), "the constraint does not refuse a duplicate");
     assert!(resumed(&g).is_empty(), "the constraint was left building");
 }
 
@@ -363,7 +371,7 @@ fn a_graph_let_go_of_and_opened_again_builds_the_constraint_its_refused_drop_lef
         "the graph opened again did not build the constraint left building"
     );
     assert!(!again.has_constraints_left_building(), "a graph with nothing left building still notes some");
-    assert!(run(&again, "CREATE (:K {v: 7})").is_err(), "the built constraint does not refuse a duplicate");
+    assert!(refuses_a_duplicate(&again), "the built constraint does not refuse a duplicate");
 }
 
 /// TWO LIVE INSTANCES OF ONE GRAPH BUILD A NAME ONE AT A TIME (ledger
@@ -411,7 +419,7 @@ fn two_instances_of_one_graph_build_a_name_one_at_a_time() {
             constraint_names(on).contains(&"k_v".to_string()),
             "{which}: the second declaration's constraint was dropped by the first build ending beside it"
         );
-        assert!(run(on, "CREATE (:K {v: 7})").is_err(), "{which}: the constraint does not refuse a duplicate");
+        assert!(refuses_a_duplicate(on), "{which}: the constraint does not refuse a duplicate");
     }
     assert!(resumed(&g).is_empty(), "the constraint was left building");
 }

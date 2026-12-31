@@ -1,0 +1,39 @@
+[[canary]]
+name = "d3-a-set-aggregated-in-its-return-is-counted-as-it-was-reached"
+gate = "D3"
+what = "a set behind WITH DISTINCT is counted in its RETURN with each node as often as it was reached"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        distinct: carry_proj.distinct,
+        s2_hops: Vec::new(),
+        s2_wheres: Vec::new(),
+'''
+new = '''
+        distinct: carry_proj.distinct && !in_its_return,
+        s2_hops: Vec::new(),
+        s2_wheres: Vec::new(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_set_aggregated_in_its_return_takes_the_columns"
+fn = "a_set_aggregated_in_its_return_takes_the_columns_whatever_its_names"
+expect = "not the general plan's"
+
+[[canary]]
+name = "d3-a-set-aggregated-in-its-return-goes-by-the-general-plan"
+gate = "D3"
+what = "MATCH, WITH DISTINCT and a RETURN that counts is walked by the general plan, where one WITH more has the columns"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if in_its_return && !withs[0].0.distinct {
+'''
+new = '''
+    if in_its_return {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_set_aggregated_in_its_return_takes_the_columns"
+fn = "a_set_aggregated_in_its_return_takes_the_columns_whatever_its_names"
+expect = "the general plan walked it"

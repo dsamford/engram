@@ -347,7 +347,7 @@ fn rel_sparse_grouping_key_gathers_and_fires() {
     let src = "MATCH (a:At)-[r:T]->(b:Bt) RETURN r.since AS s, count(*) AS c ORDER BY s";
     // The FIRST execution on a fresh graph falls back to the point-gather; a
     // repeat serves those same values from the relationship-property memo
-    // (`Graph::rel_prop_aligned`) and gathers nothing. Checked in that order,
+    // (`Graph::rel_props_aligned`) and gathers nothing. Checked in that order,
     // before any other run fills the memo.
     assert!(
         counter(&g, src, "graph.column point-gather") > 0,

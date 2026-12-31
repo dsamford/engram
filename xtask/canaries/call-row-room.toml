@@ -1,0 +1,77 @@
+# A row a CALL of an algorithm binds has room for its names and no more, is told at what it holds, and is the
+# row it always was; and PageRank is priced at the lists it keeps.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-call-row-room-a-row-has-room-for-more-names"
+gate = "D3"
+what = "a bound row grows by its names and takes room for more, so millions of them hold twice what they are told at"
+file = "crates/engram-graph/src/algo/calls.rs"
+old = '''
+            let mut bound = row.with_room_for(bindings.len());
+'''
+new = '''
+            let mut bound = row.clone();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "algo::calls::room_tests::a_bound_row_has_room_for_its_names_and_no_more"
+expect = "a bound row has room for more than its names"
+
+[[canary]]
+name = "d3-call-row-room-a-row-is-told-at-half"
+gate = "D3"
+what = "a bound row is told to its statement's meter at half of what it holds"
+file = "crates/engram-graph/src/algo/calls.rs"
+old = '''
+            handed.rows(out.len(), || out.last().map_or(0, row_bytes))?;
+'''
+new = '''
+            handed.rows(out.len(), || out.last().map_or(0, row_bytes) / 2)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "algo::calls::room_tests::a_bound_row_is_told_at_what_it_holds"
+expect = "the meter is not told what bound rows of"
+
+[[canary]]
+name = "d3-call-row-room-a-copys-names-are-the-other-way-about"
+gate = "D3"
+what = "a row copied with room for more has its names from the last to the first, so what is bound beside them is put in the wrong place"
+file = "crates/engram-cypher/src/bindings.rs"
+old = '''
+        entries.extend_from_slice(&self.entries);
+'''
+new = '''
+        entries.extend(self.entries.iter().rev().cloned());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "algo::calls::room_tests::a_calls_rows_have_their_values_and_their_names_in_order"
+expect = "a call's rows are not their input's names and its own"
+
+[[canary]]
+name = "d3-call-row-room-pagerank-is-priced-at-two-lists"
+gate = "D3"
+what = "PageRank is priced, and its statement charged, at two of the four lists it keeps for each node"
+file = "crates/engram-graph/src/algo/run.rs"
+old = '''
+            Algorithm::PageRank | Algorithm::ArticleRank | Algorithm::Eigenvector => 32,
+'''
+new = '''
+            Algorithm::PageRank => 16,
+            Algorithm::ArticleRank | Algorithm::Eigenvector => 32,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_algorithms_projection_is_charged_as_it_is_built"
+fn = "what_a_run_is_charged_is_what_its_ceiling_is_asked"
+expect = "a run held"

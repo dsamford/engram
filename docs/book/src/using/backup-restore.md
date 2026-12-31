@@ -151,15 +151,21 @@ none. So a server that restarts often still backs up once a period. A round that
 skipped, and the log says so.
 
 **Room.** A round starts only if the volume has free the segments, the log, a tenth of the segments more, and the
-reserve. Otherwise it writes nothing, counts as a failure, and the log gives the figures. Size the volume for one more
+reserve. Otherwise it writes nothing, counts as a failure, and the log gives the figures. The oldest backup is not deleted first to
+make room. Where only that one is in the way, the log says so. Size the volume for one more
 copy than you keep: old backups go only after the new one is complete. A backup directory on the log's volume is
 possible, but a full log volume stops the server.
+
+**When a round cannot run.** A round waits up to two hours for a [compaction](../architecture/paged-mode-spill-compaction.md#beside-a-backup) to end.
+If it still runs, or there is no room, the server tries again after five minutes, then after pauses that double up to an
+hour. The next regular round stays due. A backup that fails once begun is tried again at the next regular round.
 
 **What is deleted.** After a round completes, the newest N complete backups stay. Older complete ones go, and so do
 incomplete ones older than the newest complete. The round's own backup is always kept. A failed round deletes only its
 own partial copy, so the last good backups stay. Only directories the schedule named are ever touched.
 
-**Watch it** with `engram_backup_last_success_timestamp_seconds` and `engram_backup_failures_total`.
+**Watch it** with `engram_backup_last_success_timestamp_seconds` and `engram_backup_failures_total`. `engram_backup_last_round_not_run`
+says why the last round did not run, and [what to do](./operations.md#when-a-scheduled-backup-does-not-run).
 
 ### By statement
 
@@ -246,7 +252,12 @@ Then check the data, as for a resident server: count something you know.
   names that commit.
 - **The first start is slower.** Saved indexes and tables are not in a backup, so the server builds them again.
 
-`verify-backup` does not take a paged backup. Restoring it to a scratch directory is the check.
+`verify-backup` checks a paged backup too: its manifest, every block of every segment, and its log. An encrypted one needs
+its keys.
+
+```sh
+engram-server verify-backup /backups/engram/engram-20261130T044000Z --config /etc/engram/engram.toml
+```
 
 ### Without logins, or by copying files
 
@@ -263,15 +274,41 @@ had, because each names the other. Put back the keys as in [step 4 above](#runbo
 `BACKUP STORE` and the schedule copy what the running server has. Two kinds of damage are not reported, and the backup is
 marked complete:
 
-- **A damaged log.** The copy stops at the damage, and the writes after it are missing. To check, open the backup's
-  `MANIFEST.json`. `wal_last_seq` must be one less than `head_seq`. If the log had no records, `wal_last_seq` is null and
-  `wal_first_seq` must equal `head_seq`. If the figures do not match, keep the server running, export or copy what you need,
+- **A damaged log.** The copy stops at the damage, and the writes after it are missing. To check, run
+  `engram-server verify-backup DIR --figures`. It answers at once, for many backups and without keys, and exits 3 if
+  records are missing. If any are, keep the server running, export or copy what you need,
   and go back to an earlier backup.
 - **A segment file that was missing when the server started.** The backup lacks it too. See
   [A missing segment file](./durability.md#a-missing-segment-file).
 
 A damaged block in a segment does fail the backup. Since the schedule deletes older complete backups, keep one from time to
 time where the schedule cannot reach it, and count rows after a test restore.
+
+## Keys, and an unencrypted backup
+
+**`restore` refuses an unencrypted backup when it has keys**, from `--config` or from a keystore beside the new directory.
+Keys can prove nothing about such a backup. It may be older than the database's encryption, or not the backup you took.
+If you know the backup, add `--accept-unproved`. The output then says that nothing authenticated it:
+
+```sh
+engram-server restore --from /backups/before.wal --data-dir /var/lib/engram/restored \
+    --config /etc/engram/engram.toml --accept-unproved
+```
+
+Without keys, an unencrypted backup is restored with the same notice.
+
+A script can go by the exit status of `verify-backup`:
+
+| status | meaning |
+|---|---|
+| 0 | The backup is whole. Without keys, or with `--accept-unproved`, it may be one that nothing authenticated. The line then says so |
+| 1 | Refused: damaged, cut short, not a backup, or not one these keys open |
+| 2 | The command line is wrong. Nothing was read |
+| 3 | With `--figures` only: records are missing |
+| 4 | Whole but unencrypted, though keys were given: `NOT PROVED` |
+| 5 | Whole as far as it was read, but a key could not be had, so some records were not checked. Ask again when the key manager answers. `--accept-unproved` does not change this |
+
+**Update a script that takes only 0 for a good backup.** It now stops at 4 and 5, which were both 0 before.
 
 ## What a backup holds
 
@@ -305,12 +342,15 @@ leaves the target as it was.
 | `does not verify under this server's keys` | The directory was started once with other keys. See [Restore a paged backup](#restore-a-paged-backup) |
 | `this backup is in the clear on disk` | Not a refusal. The store is not encrypted |
 
+## From a program
+
+The Rust library and the C API back up, verify and restore too, with keys or without. See
+[Back up a running database](../embedding/rust-api.md#back-up-a-running-database) and
+[Offline tools](../embedding/rust-api.md#offline-tools).
+
 ## Limits
 
 - **No incremental backup.** Every backup is a full copy.
-- The [library](../embedding/overview.md)'s `tools::backup`, `verify_backup` and `restore` take no keys. An encrypted
-  directory is backed up with the keys generated beside it, and refused if there are none. An encrypted backup cannot be
-  restored through them.
 - The audit trail is not part of a backup. See [`[audit]`](../reference/configuration-audit.md#audit).
 
 ## In the source

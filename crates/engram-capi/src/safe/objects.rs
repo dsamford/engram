@@ -94,6 +94,14 @@ impl<T> Latch<T> {
     }
 }
 
+/// A session under its latch, and beside it what stops its statement: a stop
+/// comes while another call holds the latch, so it takes none. It holds
+/// neither the session nor its database.
+pub(crate) struct SessionObject {
+    pub(crate) state: Latch<SessionState>,
+    pub(crate) stopper: engram::Stopper,
+}
+
 /// What a handle names.
 pub(crate) enum Object {
     /// An error.
@@ -103,7 +111,7 @@ pub(crate) enum Object {
     /// A database.
     Database(DatabaseObject),
     /// A session.
-    Session(Latch<SessionState>),
+    Session(SessionObject),
     /// A result.
     Result(Latch<ResultState>),
     /// A reader over the caller's bytes.
@@ -145,7 +153,14 @@ impl Object {
 
     pub(crate) fn session(&self) -> Result<&Latch<SessionState>, Error> {
         match self {
-            Object::Session(s) => Ok(s),
+            Object::Session(s) => Ok(&s.state),
+            _ => Err(mismatched()),
+        }
+    }
+
+    pub(crate) fn session_stopper(&self) -> Result<&engram::Stopper, Error> {
+        match self {
+            Object::Session(s) => Ok(&s.stopper),
             _ => Err(mismatched()),
         }
     }
@@ -200,7 +215,7 @@ pub(crate) fn panic_inside(handle: u64, says: &str) -> Result<(), Error> {
     )?;
     match entry.object() {
         Object::Options(latch) => latch.with(|_| -> Result<(), Error> { panic!("{says}") }),
-        Object::Session(latch) => latch.with(|_| -> Result<(), Error> { panic!("{says}") }),
+        Object::Session(session) => session.state.with(|_| -> Result<(), Error> { panic!("{says}") }),
         Object::Result(latch) => latch.with(|_| -> Result<(), Error> { panic!("{says}") }),
         Object::Reader(latch) => latch.with(|_| -> Result<(), Error> { panic!("{says}") }),
         Object::Writer(latch) => latch.with(|_| -> Result<(), Error> { panic!("{says}") }),

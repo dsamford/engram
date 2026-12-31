@@ -109,7 +109,7 @@ fn a_parquet_file_export_of_a_large_label_holds_one_row_group_at_a_time() {
     g.set_row_budget(Some(1_000));
     let rows = ok(&g, "CALL engram.export.file('Big', 'big.parquet', {format: 'parquet', cleartext: true}) YIELD rows RETURN rows");
     assert_eq!(rows, vec![vec![Value::Int(n as i64)]]);
-    let (columns, groups, batches) = read(&d.p("exports/big.parquet"));
+    let (columns, groups, batches) = read(&d.p("exports/7/1/big.parquet"));
     assert_eq!(columns, ["id", "element_id", "labels", "half", "i"]);
     assert_eq!(groups, n.div_ceil(DATASET_BATCH_ROWS), "a row group a batch: {groups} of them for {n} rows");
     let ids = u64s(&batches, "id");
@@ -130,7 +130,7 @@ fn a_parquet_export_carries_each_nodes_labels_and_an_import_skips_them() {
     let g = graph(&d);
     ok(&g, "CREATE (:P {name: 'ann'}), (:P:Q {name: 'bob'}), (:P:Q:R {name: 'cy'})");
     ok(&g, "CALL engram.export.file('P', 'p.parquet', {format: 'parquet', cleartext: true}) YIELD rows RETURN rows");
-    let file = d.p("exports/p.parquet");
+    let file = d.p("exports/7/1/p.parquet");
     let (columns, _, batches) = read(&file);
     assert_eq!(columns, ["id", "element_id", "labels", "name"]);
     let labels: Vec<Vec<String>> = batches
@@ -158,7 +158,7 @@ fn a_parquet_export_carries_each_nodes_labels_and_an_import_skips_them() {
     let e = run(&g, "CALL engram.export.file('L', 'l.parquet', {format: 'parquet', cleartext: true}) YIELD rows RETURN rows")
         .expect_err("a property named labels");
     assert!(e.to_string().contains("`labels`") && e.to_string().contains("JSON lines"), "{e}");
-    assert!(!d.p("exports/l.parquet").exists(), "a refused export left its file");
+    assert!(!d.p("exports/7/1/l.parquet").exists(), "a refused export left its file");
 }
 
 /// A relationship type's relationships are written as Parquet, as a label's
@@ -180,7 +180,7 @@ fn a_relationship_types_export_is_written_as_parquet() {
          YIELD rows RETURN rows",
     );
     assert_eq!(rows, vec![vec![Value::Int(2)]]);
-    let (columns, _, batches) = read(&d.p("exports/paid.parquet"));
+    let (columns, _, batches) = read(&d.p("exports/7/1/paid.parquet"));
     assert_eq!(columns, ["id", "element_id", "type", "start_id", "end_id", "amount", "memo"]);
     let matched = ok(&g, "MATCH (s)-[r:PAID]->(e) RETURN id(r), id(s), id(e), r.amount ORDER BY id(r)");
     let want = |col: usize| matched.iter().map(|r| match r[col] { Value::Int(x) => x as u64, _ => panic!("{r:?}") }).collect::<Vec<_>>();

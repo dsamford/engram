@@ -207,6 +207,32 @@ pub struct ExportWritten {
     pub note: Option<String>,
 }
 
+/// The names Windows gives to devices, in any directory and with any
+/// extension: a file "named" one opens the device.
+const DEVICE_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1",
+    "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// The longest name a statement may give a file of the server's.
+pub const FILE_NAME_MAX: usize = 200;
+
+/// Whether `name` is a file's name alone, on every system the same: letters,
+/// digits, `.`, `-` and `_`, neither begun nor ended by a `.`, no device's
+/// name, of at most [`FILE_NAME_MAX`] characters. What a statement may name of
+/// the server's files, to write one (`engram.export.file`) or to read one
+/// (`LOAD CSV`).
+#[must_use]
+pub fn is_plain_file_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    !name.is_empty()
+        && name.len() <= FILE_NAME_MAX
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !DEVICE_NAMES.contains(&stem.as_str())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
 /// Where a server writes a file export: installed by the server
 /// ([`Graph::set_export_sink`]), absent in an engine nobody gave one.
 pub trait ExportSink: Send + Sync {
@@ -470,7 +496,7 @@ fn id_of(body: &[u8], width: usize) -> Option<u64> {
 /// walk knows it has passed the last row without crossing the rest of the
 /// id space; what lies past that end is taken in one last part, which holds
 /// nothing, so a row there would still be walked.
-struct IdWalk<'g> {
+pub(crate) struct IdWalk<'g> {
     graph: &'g Graph,
     prefix: &'g KeyPrefix,
     body: Vec<u8>,
@@ -490,7 +516,7 @@ struct IdWalk<'g> {
 }
 
 impl<'g> IdWalk<'g> {
-    fn new(graph: &'g Graph, prefix: &'g KeyPrefix, body: Vec<u8>, minted: u64) -> IdWalk<'g> {
+    pub(crate) fn new(graph: &'g Graph, prefix: &'g KeyPrefix, body: Vec<u8>, minted: u64) -> IdWalk<'g> {
         let width = body.len();
         let pending = graph
             .txn_pending(prefix, &body)
@@ -517,7 +543,7 @@ impl<'g> IdWalk<'g> {
 
     /// The next chunk of ids, ascending, at most [`EXPORT_CHUNK`] of them;
     /// empty once the walk has passed the last.
-    fn next_chunk(&mut self) -> Result<Vec<u64>, RunError> {
+    pub(crate) fn next_chunk(&mut self) -> Result<Vec<u64>, RunError> {
         let width = self.body.len();
         while let Some(from) = self.from {
             // Below the minted end, a window; past it, the rest of the span
@@ -661,7 +687,7 @@ impl Graph {
     }
 
     /// Whether node `id` is one `scope` shows: its labels, read alone.
-    fn export_sees_node(&self, scope: &AccessScope, id: u64) -> Result<bool, RunError> {
+    pub(crate) fn export_sees_node(&self, scope: &AccessScope, id: u64) -> Result<bool, RunError> {
         Ok(match self.node_projected(id, &BTreeSet::new())? {
             Some(Value::Node { labels, .. }) => scope.labels.sees(&labels),
             _ => false,
@@ -1032,6 +1058,13 @@ impl Graph {
             }
         });
         let rows = match written {
+            // A file is whole only at its finish: one of a graph that went while it was
+            // written is given up, not left behind the drop.
+            Ok(_) if self.mark().goes() => {
+                writer.abandon();
+                engram_observe::counted!("graph.a file export of a graph that went was given up");
+                return Err(RunError::Cancelled);
+            }
             Ok(rows) => rows,
             Err(e) => {
                 writer.abandon();

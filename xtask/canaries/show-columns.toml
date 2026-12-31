@@ -1,0 +1,79 @@
+# The columns of SHOW INDEXES and SHOW CONSTRAINTS, and the statement each says makes its
+# rule again. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-the-statement-that-makes-an-index-leaves-a-setting-out"
+gate = "D3"
+what = "SHOW INDEXES gives a CREATE VECTOR INDEX without the vector.hnsw.m the index was made with, so that it makes another index"
+file = "crates/engram-graph/src/show_columns.rs"
+old = '''
+    if let Some(n) = config.hnsw_m {
+'''
+new = '''
+    if let Some(n) = config.hnsw_m.filter(|m| *m == 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_listing_says_makes_an_index_makes_it_again"
+fn = "an_index_is_made_again_equal_in_every_setting"
+expect = "vector with all it takes was not made again as it was by"
+
+[[canary]]
+name = "d3-a-name-ends-early-in-the-statement-that-makes-its-index"
+gate = "D3"
+what = "a backtick in a label is written into createStatement as it is, so that the rest of the label is read as the statement"
+file = "crates/engram-graph/src/show_columns.rs"
+old = '''
+    format!("`{}`", name.replace('`', "``"))
+'''
+new = '''
+    format!("`{name}`")
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_listing_says_makes_an_index_makes_it_again"
+fn = "an_index_is_made_again_equal_in_every_setting"
+expect = "FOR (n:`A `crate`, or"
+
+[[canary]]
+name = "d3-an-index-scored-another-way-is-said-to-be-made-again"
+gate = "D3"
+what = "SHOW INDEXES gives a statement for a full-text index scored by term frequency, which makes one scored by BM25"
+file = "crates/engram-graph/src/show_columns.rs"
+old = '''
+            if !on_relationships && *scoring != by_default {
+'''
+new = '''
+            if !on_relationships && *scoring != by_default && labels.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_listing_says_makes_an_index_makes_it_again"
+fn = "an_index_no_statement_makes_again_has_none"
+expect = "a statement that would make an index of another scoring"
+
+[[canary]]
+name = "d3-a-bare-listing-of-indexes-answers-a-yields-column"
+gate = "D3"
+what = "SHOW INDEXES without a YIELD answers a column Neo4j gives to a YIELD alone"
+file = "crates/engram-cypher/src/clause/catalogue.rs"
+old = '''
+    "lastRead",
+    "readCount",
+];
+'''
+new = '''
+    "lastRead",
+    "readCount",
+    "trackedSince",
+];
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_listing_says_makes_an_index_makes_it_again"
+fn = "the_columns_are_neo4js_and_what_is_not_known_is_null"
+expect = "a bare SHOW INDEXES"

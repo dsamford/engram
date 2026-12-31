@@ -41,6 +41,12 @@ measurement-switches = []
 # simulation ONLY: the hygiene gate fails any other crate that enables it
 # outside a [dev-dependencies] table or names the seam.
 stall-seam-for-test = []
+# `server::serve_databases_for_test`: whether this process serves a namespace's
+# databases, asked for by a test whatever the build has. For tests ONLY
+# (engram-server's, through its [dev-dependencies]): the hygiene gate fails
+# any crate that enables it elsewhere, the harnesses too, so no build of the
+# whole workspace holds it. On, it serves none until a test calls it.
+databases-for-test = []
 
 [dev-dependencies]
 engram-crypto = { workspace = true, features = ["deterministic-keys"] }

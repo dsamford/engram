@@ -1,0 +1,93 @@
+# What a MATCH says of how often a path may pass a node or a relationship.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-path-modes-a-repeatable-match-is-taken-for-a-plain-one"
+gate = "D3"
+what = "a MATCH under REPEATABLE ELEMENTS or ACYCLIC with no repeated part is made the MATCH whose relationships differ, and its rule is lost"
+file = "crates/engram-cypher/src/clause/paths.rs"
+old = '''
+        let as_ever = |p: &PathMatch| p.selector.is_none() && p.mode == PathMode::Trail;
+'''
+new = '''
+        let as_ever = |p: &PathMatch| p.selector.is_none() && (p.mode == PathMode::Trail || p.start.props.is_none());
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_match_says_how_often_a_path_may_pass_an_element"
+fn = "each_form_is_read_as_its_mode"
+expect = "is another clause"
+
+[[canary]]
+name = "d3-path-modes-a-walk-without-an-end-is-read"
+gate = "D3"
+what = "a repetition without an upper bound is read under REPEATABLE ELEMENTS"
+file = "crates/engram-cypher/src/clause/path_modes.rs"
+old = '''
+        if path.mode == PathMode::Walk && !path.is_bounded() {
+'''
+new = '''
+        if path.mode == PathMode::Walk && !path.is_bounded() && path.steps.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_match_says_how_often_a_path_may_pass_an_element"
+fn = "what_is_not_read_is_refused_by_name"
+expect = "parses"
+
+[[canary]]
+name = "d3-path-modes-a-group-without-an-end-is-called-bounded"
+gate = "D3"
+what = "a repeated part in brackets without an upper bound counts as one that has it"
+file = "crates/engram-cypher/src/stmt/path_mode.rs"
+old = '''
+            PathStep::Group(g) => g.max.is_some(),
+'''
+new = '''
+            PathStep::Group(g) => g.max.is_some() || g.min == 0,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_match_says_how_often_a_path_may_pass_an_element"
+fn = "what_is_not_read_is_refused_by_name"
+expect = "((x)-->(y))* (b)` parses"
+
+[[canary]]
+name = "d3-path-modes-two-in-one-match-are-read"
+gate = "D3"
+what = "two path modes in one MATCH are read"
+file = "crates/engram-cypher/src/clause/path_modes.rs"
+old = '''
+        if said.mode.is_some_and(|other| other != word) {
+'''
+new = '''
+        if said.mode.is_some_and(|other| other != word) && said.repeatable {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_match_says_how_often_a_path_may_pass_an_element"
+fn = "what_is_not_read_is_refused_by_name"
+expect = "parses"
+
+[[canary]]
+name = "d3-path-modes-a-star-is-read-beside-one"
+gate = "D3"
+what = "a relationship with a `*` inside it is read beside a path mode"
+file = "crates/engram-cypher/src/clause/path_modes.rs"
+old = '''
+        !self.repeatable && own.is_none()
+'''
+new = '''
+        !self.repeatable || own.is_none()
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_match_says_how_often_a_path_may_pass_an_element"
+fn = "what_is_not_read_is_refused_by_name"
+expect = "(a)-[*1..3]->(b)` parses"

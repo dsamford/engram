@@ -1,8 +1,10 @@
-//! The server's embedding providers — the remediation plan's D6, the half the
-//! engine cannot have: the network. The engine calls an
+//! Embedding services over the network — the remediation plan's D6, the half
+//! the engine cannot have. The engine calls an
 //! [`engram_graph::embed::Embedder`] by name (`ai.text.embed(text, provider,
-//! {space})`); this module builds the providers from the command line and
-//! installs them on every graph.
+//! {space})`); this module builds one from its specification
+//! ([`provider_from_spec`]): the server's from its command line, an embedded
+//! database's from the options its program opens it with. There is one way,
+//! and what it refuses it refuses to both.
 //!
 //! # Resilience, because the provider is a remote service
 //!
@@ -11,31 +13,47 @@
 //!   decides. While it is open every call answers `Unavailable` at once — the
 //!   application falls back to lexical retrieval instead of queueing behind a
 //!   dead pod.
-//! * **A timeout** on every request (`--embed-timeout-ms`).
+//! * **A timeout** on every request (`timeout-ms`). A statement waits for its
+//!   provider on the thread that runs it; one told to stop sends no further
+//!   request.
 //! * **Bounded concurrency** — at most `max_inflight` requests at once; past
 //!   that a call is `Unavailable`, not queued.
-//! * **A rate limit** — a token bucket of `rate_per_sec` texts per second.
+//! * **A rate limit** — a token bucket of `rate_per_sec` texts per second. A
+//!   list longer than that is refused until the bucket was left alone for as
+//!   long as the rate takes for it, and is let through whole then.
 //! * **Batching** — at most `batch_max` texts per request.
+//!
+//! The circuit, the rate and the place among those in flight are asked ONCE
+//! for a list, before its first request: one that was let through is refused by
+//! none of them half way.
 //!
 //! # Audit
 //!
 //! Every call is logged with the provider, the space, how many texts and a
-//! BLAKE3 digest of them — never the text itself.
+//! BLAKE3 digest of them — never the text itself. Nor is what a provider
+//! answered to a request it failed: that may repeat what it was sent, so the
+//! log says the status, the host and how long the answer was.
 //!
 //! # Transport
 //!
 //! `ureq` over `rustls` with `ring`, built as the security milestone's
 //! OpenBao client builds its agent: `https` verified against an authority
-//! that is CONFIGURED (`--embed-ca-file`), or plain `http` to a loopback
-//! address only. Nothing else is accepted, so a capability token never
-//! crosses a network in clear.
+//! that is CONFIGURED (`ca`), or plain `http` to a loopback address only.
+//! Nothing else is accepted, so a capability token never crosses a network in
+//! clear. No redirect is followed: the texts go to the service that was named,
+//! and no other's answer is taken for its. A proxy the environment names
+//! carries what is `https`, sealed to the service; what is asked on this
+//! machine goes by none, for it would leave the machine in clear.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engram_graph::embed::{EmbedError, Embedded, Embedder};
-use engram_observe::escape_for_log;
+use engram_observe::{NoAddress, address_of, escape_for_log, send_to};
+use zeroize::Zeroizing;
+
+use crate::embed_answer::{self, Unread};
 
 /// Consecutive failures that open the circuit.
 pub const BREAKER_FAILURES: u32 = 5;
@@ -79,13 +97,26 @@ impl Breaker {
         }
     }
 
+    /// The trial call ended and says nothing of the provider: it was held back
+    /// before it was sent, or refused. The next call is the trial then.
+    pub fn undecided(&mut self) {
+        self.trial = false;
+    }
+
     /// Whether the circuit is open (calls refused without trying).
     pub fn is_open(&self, now: Instant) -> bool {
         self.open_until.is_some_and(|t| now < t)
     }
 }
 
-/// A token bucket: `rate` tokens a second, holding at most `rate`.
+/// The most texts a request may be given: with [`MAX_DIMENSION`], what bounds
+/// how much an answer may hold.
+///
+/// [`MAX_DIMENSION`]: engram_graph::embed::MAX_DIMENSION
+const MOST_OF_A_BATCH: u32 = 2048;
+
+/// A token bucket: `rate` tokens a second, holding at most `rate`, or as many
+/// as it is asked for at once where that is more.
 #[derive(Debug)]
 pub struct Bucket {
     rate: f64,
@@ -140,37 +171,18 @@ pub struct ProviderSettings {
     pub rate_per_sec: f64,
 }
 
-/// Whether `url` is plain `http` to a loopback host.
-fn loopback_http(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
 /// The `ureq` agent a provider talks through: `ring`, a configured authority,
 /// a timeout — or a refusal naming what is wrong.
 pub fn agent_for(s: &ProviderSettings) -> Result<ureq::Agent, String> {
-    let https = s.url.starts_with("https://");
-    if !https && !loopback_http(&s.url) {
-        return Err(format!(
-            "{} is neither https nor a loopback http address: a capability token must not \
-             cross a network in clear",
-            s.url
-        ));
-    }
+    let at = address_of(&s.url).map_err(|why| format!("the `url` of `{}` is {why}", s.name))?;
     let mut tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
         .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()));
-    if https {
+    if at.is_https() {
         let pem = s
             .ca_pem
             .as_ref()
-            .ok_or_else(|| format!("{} is https and no authority is configured to verify it", s.url))?;
+            .ok_or_else(|| format!("`{}` is https and no authority is configured to verify it", at.host()))?;
         let mut roots = Vec::new();
         for item in ureq::tls::parse_pem(pem.as_bytes()) {
             match item {
@@ -184,13 +196,17 @@ pub fn agent_for(s: &ProviderSettings) -> Result<ureq::Agent, String> {
         }
         tls = tls.root_certs(ureq::tls::RootCerts::Specific(Arc::new(roots)));
     }
-    Ok(ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .tls_config(tls.build())
-            .timeout_global(Some(s.timeout))
-            .http_status_as_error(false)
-            .build(),
-    ))
+    let mut config = ureq::Agent::config_builder()
+        .tls_config(tls.build())
+        .timeout_global(Some(s.timeout))
+        .http_status_as_error(false)
+        // None is followed: the answer that asks for it is refused.
+        .max_redirects(0);
+    // Unless told, the client takes the environment's (`ALL_PROXY` and such).
+    if at.is_this_machine() {
+        config = config.proxy(None);
+    }
+    Ok(ureq::Agent::new_with_config(config.build()))
 }
 
 /// How a provider authenticates its requests.
@@ -199,10 +215,50 @@ pub enum Auth {
     /// No header — a loopback service only.
     None,
     /// `Authorization: Bearer <key>`, a static key (an API key).
-    Bearer(String),
+    Bearer(Zeroizing<String>),
     /// `Authorization: Bearer rpc1.<payload>.<sig>` — an embedding proxy's
     /// capability token, minted per request with this 32-byte HMAC key.
-    Capability([u8; 32]),
+    Capability(Zeroizing<[u8; 32]>),
+}
+
+/// A provider's credential, handed over by a program instead of named as a
+/// file: overwritten as it is let go of, and in no `Debug`, no error and no
+/// log line.
+pub struct ProviderKey(Handed);
+
+enum Handed {
+    Bearer(Zeroizing<String>),
+    Capability(Zeroizing<String>),
+    Secret(Zeroizing<String>),
+}
+
+impl ProviderKey {
+    /// A static API key: what a `bearer` file holds.
+    pub fn bearer(key: impl Into<String>) -> ProviderKey {
+        ProviderKey(Handed::Bearer(Zeroizing::new(key.into())))
+    }
+
+    /// A capability key, 32 bytes as 64 hex digits: what a `key` file holds.
+    pub fn capability(hex: impl Into<String>) -> ProviderKey {
+        ProviderKey(Handed::Capability(Zeroizing::new(hex.into())))
+    }
+
+    /// The service secret a capability key is derived from, under the
+    /// specification's `label`: what a `secret` file holds.
+    pub fn secret(secret: impl Into<String>) -> ProviderKey {
+        ProviderKey(Handed::Secret(Zeroizing::new(secret.into())))
+    }
+}
+
+impl std::fmt::Debug for ProviderKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the key.
+        f.write_str(match self.0 {
+            Handed::Bearer(_) => "ProviderKey::bearer(..)",
+            Handed::Capability(_) => "ProviderKey::capability(..)",
+            Handed::Secret(_) => "ProviderKey::secret(..)",
+        })
+    }
 }
 
 impl std::fmt::Debug for Auth {
@@ -276,13 +332,51 @@ pub struct RemoteEmbedder {
     inflight: AtomicUsize,
 }
 
+/// Why one request gave no vectors.
+struct Failed {
+    /// Whether another may: the service is down, slow or shedding load.
+    may_pass: bool,
+    /// The status it was answered with, if it was.
+    status: Option<u16>,
+    /// The provider's part of what the client is told.
+    told: &'static str,
+    /// For the log: which host, and what came of it.
+    why: String,
+}
+
+/// The host of `url`, with its port: no user, no path, no query.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
+}
+
+/// Whether a request failed since nobody listens where it was to go: it was
+/// not sent.
+fn nobody_listens(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
+/// The host a `Location` points to, where it is an address that names one.
+/// Whatever else stands there is the service's text, and may repeat what it was
+/// sent.
+fn elsewhere(location: &str) -> Option<&str> {
+    let (scheme, _) = location.split_once("://")?;
+    let host = host_of(location);
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']');
+    (matches!(scheme, "http" | "https") && (1..=255).contains(&host.len()) && host.bytes().all(plain)).then_some(host)
+}
+
 impl RemoteEmbedder {
     /// A provider from its settings, or why not.
     pub fn new(settings: ProviderSettings, auth: Auth) -> Result<RemoteEmbedder, String> {
-        if matches!(auth, Auth::None) && !loopback_http(&settings.url) {
+        // `http` is taken to this machine alone: what is not taken for being
+        // in clear, and what is https, is another's or is to prove itself.
+        let in_clear_here = address_of(&settings.url).map(|at| !at.is_https());
+        if matches!(auth, Auth::None) && matches!(in_clear_here, Ok(false) | Err(NoAddress::Clear)) {
             return Err(format!(
-                "{} is not a loopback address, and no credential is configured for it",
-                settings.url
+                "`{}` is not a loopback address, and no credential is configured for it",
+                host_of(&settings.url)
             ));
         }
         let agent = agent_for(&settings)?;
@@ -297,89 +391,112 @@ impl RemoteEmbedder {
         })
     }
 
+    /// The host the texts go to, with its port.
+    pub fn host(&self) -> &str {
+        host_of(&self.settings.url)
+    }
+
     /// One request: `texts` in, one vector each out.
     ///
     /// A failure's account for the CLIENT names the provider and the status
-    /// and nothing else: the endpoint's URL is this deployment's, and the
-    /// response body is the provider's. Both go to the server's log, on a
-    /// line whose reference the client's message carries.
+    /// and nothing else: the endpoint's address is this deployment's, and what
+    /// it answered is the provider's. The log names the host too, on a line
+    /// whose reference the client's message carries; what was answered is
+    /// nowhere but for its length.
     fn post(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
         let name = &self.settings.name;
-        let logged = |why: &str| {
+        self.post_raw(texts).map_err(|f| {
             let reference = failure_reference();
-            engram_observe::log_warn!("{}", failure_line(&reference, name, why));
-            reference
-        };
-        self.post_raw(texts).map_err(|e| match e {
-            EmbedError::Unavailable(why) => {
-                let reference = logged(&why);
-                EmbedError::Unavailable(format!("`{name}` did not answer{} (reference {reference})", status_of(&why)))
-            }
-            EmbedError::Refused(why) => {
-                let reference = logged(&why);
-                EmbedError::Refused(format!("`{name}` refused the request{} (reference {reference})", status_of(&why)))
-            }
+            engram_observe::log_warn!("{}", failure_line(&reference, name, &f.why));
+            let status = f.status.map_or(String::new(), |s| format!(": {s}"));
+            let said = format!("`{name}` {}{status} (reference {reference})", f.told);
+            if f.may_pass { EmbedError::Unavailable(said) } else { EmbedError::Refused(said) }
         })
     }
 
-    /// [`RemoteEmbedder::post`], with the provider's own account of a failure.
-    fn post_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+    /// [`RemoteEmbedder::post`], with what the log says of a failure.
+    fn post_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, Failed> {
         let url = format!("{}/embeddings", self.settings.url.trim_end_matches('/'));
-        let mut req = self.agent.post(&url).header("content-type", "application/json");
-        match &self.auth {
-            Auth::None => {}
-            Auth::Bearer(k) => req = req.header("authorization", format!("Bearer {k}")),
-            Auth::Capability(key) => {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64);
-                // Valid for the request's timeout and a minute's skew, as
-                // the proxy's own clients mint them.
-                let ttl = self.settings.timeout.as_millis() as u64 + 60_000;
-                req = req.header(
-                    "authorization",
-                    format!("Bearer {}", capability_token(key, now_ms, ttl)),
-                );
-            }
-        }
-        let body = serde_json::json!({ "model": self.settings.model, "input": texts });
-        let mut resp = req
-            .send_json(body)
-            .map_err(|e| EmbedError::Unavailable(format!("POST {url}: {e}")))?;
-        let status = resp.status().as_u16();
-        let text = resp.body_mut().read_to_string().unwrap_or_default();
-        match status {
-            200..=299 => {}
-            408 | 429 | 500..=599 => {
-                return Err(EmbedError::Unavailable(format!("POST {url}: {status}")));
-            }
-            _ => {
-                let snippet: String = text.chars().take(200).collect();
-                return Err(EmbedError::Refused(format!("POST {url}: {status} {snippet}")));
-            }
-        }
-        let v: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| EmbedError::Refused(format!("the answer is not JSON: {e}")))?;
-        let Some(data) = v["data"].as_array() else {
-            return Err(EmbedError::Refused("the answer has no `data` array".into()));
+        let host = self.host();
+        let down = |status: Option<u16>, why: String| Failed {
+            may_pass: true,
+            status,
+            told: "did not answer",
+            why: format!("{host}: {why}"),
         };
-        let mut rows: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
-        for (i, d) in data.iter().enumerate() {
-            let index = d["index"].as_u64().map_or(i, |x| x as usize);
-            let Some(e) = d["embedding"].as_array() else {
-                return Err(EmbedError::Refused(format!("answer {i} has no `embedding`")));
-            };
-            let mut vec = Vec::with_capacity(e.len());
-            for x in e {
-                vec.push(
-                    x.as_f64()
-                        .ok_or_else(|| EmbedError::Refused(format!("answer {i} holds a non-number")))?
-                        as f32,
-                );
+        let refused = |status: Option<u16>, why: String| Failed {
+            may_pass: false,
+            status,
+            told: "refused the request",
+            why: format!("{host}: {why}"),
+        };
+        // An answer that is none: of a status that says it is one.
+        let wrong = |why: String| Failed {
+            may_pass: false,
+            status: None,
+            told: "answered with something else than vectors",
+            why: format!("{host}: {why}"),
+        };
+        let body = serde_json::json!({ "model": self.settings.model, "input": texts });
+        let sent = send_to(&url, nobody_listens, |to, host| {
+            let mut req = self.agent.post(to).header("content-type", "application/json");
+            if let Some(host) = host {
+                req = req.header("host", host);
             }
-            rows.push((index, vec));
+            match &self.auth {
+                Auth::None => {}
+                Auth::Bearer(k) => req = req.header("authorization", format!("Bearer {}", k.as_str())),
+                Auth::Capability(key) => {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    // Valid for the request's timeout and a minute's skew, as
+                    // the proxy's own clients mint them.
+                    let ttl = self.settings.timeout.as_millis() as u64 + 60_000;
+                    req = req.header(
+                        "authorization",
+                        format!("Bearer {}", capability_token(key, now_ms, ttl)),
+                    );
+                }
+            }
+            req.send_json(&body)
+        });
+        let mut resp = sent.map_err(|e| down(None, e.to_string()))?;
+        let status = resp.status().as_u16();
+        let to = resp.headers().get("location").and_then(|to| to.to_str().ok()).map(str::to_string);
+        // Room for as many vectors as were asked for, of the most coordinates
+        // each: past the client's own bound an answer to a large batch would
+        // be taken for one that broke off.
+        let most = texts.len().saturating_mul(engram_graph::embed::MAX_DIMENSION * 32).max(10 << 20);
+        // It bounds how much is read, and not what is held of it.
+        let answer = resp.body_mut().with_config().limit(most as u64).reader();
+        if !(200..=299).contains(&status) {
+            let long = embed_answer::length_of(answer);
+            return Err(match status {
+                300..=399 => Failed {
+                    told: "answered with a redirect, and none is followed",
+                    ..refused(
+                        Some(status),
+                        match to.as_deref().and_then(elsewhere) {
+                            Some(there) => format!("{status}, a redirect to {there}, not followed"),
+                            None => format!("{status}, a redirect, not followed"),
+                        },
+                    )
+                },
+                408 | 429 | 500..=599 => down(Some(status), format!("{status}, {long}")),
+                _ => refused(Some(status), format!("{status}, {long}")),
+            });
         }
+        let mut rows = embed_answer::read(answer, texts.len()).map_err(|e| match e {
+            Unread::BrokeOff(why) => down(Some(status), format!("{status}, and its answer broke off: {why}")),
+            Unread::Another(why) => wrong(format!("its answer is {why}")),
+        })?;
         rows.sort_by_key(|r| r.0);
+        // Each text's own vector: a number twice, or past the last, says that
+        // another text's would be taken for it.
+        if rows.iter().enumerate().any(|(i, r)| r.0 != i) {
+            return Err(wrong("its answers are not numbered 0, 1, 2 and so on, each once".into()));
+        }
         Ok(rows.into_iter().map(|r| r.1).collect())
     }
 
@@ -389,6 +506,19 @@ impl RemoteEmbedder {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_open(Instant::now())
+    }
+}
+
+/// The one trial call of an open circuit: where it ends without saying whether
+/// the provider is back, the next call is the trial. Left standing, the
+/// circuit let nobody through again.
+struct Trial<'a>(&'a Mutex<Breaker>, bool);
+
+impl Drop for Trial<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).undecided();
+        }
     }
 }
 
@@ -403,28 +533,81 @@ impl Drop for Slot<'_> {
 
 impl Embedder for RemoteEmbedder {
     fn embed(&self, texts: &[String], space: Option<&str>) -> Result<Embedded, EmbedError> {
-        let r = self.call(texts, space);
+        let mut vectors = Vec::with_capacity(texts.len());
+        self.embed_in_parts(texts, space, texts.len(), &mut |_, part| {
+            vectors.extend(part.vectors);
+            true
+        })?;
+        Ok(Embedded {
+            space: self.settings.space.clone(),
+            vectors,
+        })
+    }
+
+    fn embed_in_parts(
+        &self,
+        texts: &[String],
+        space: Option<&str>,
+        first: usize,
+        take: &mut dyn FnMut(usize, Embedded) -> bool,
+    ) -> Result<(), EmbedError> {
+        let r = self.call(texts, space, first, take, Instant::now());
         // A refused or failed call is on the audit line too, with who asked;
         // a success writes its own line (in `call`), after the provider
         // answered. The refusal is escaped: it can name the space the
         // statement asked for, which is the client's text.
         if let Err(e) = &r {
-            engram_observe::log_line!(
-                "[engram-server] embed not answered: {} provider={} texts={}: {}",
-                caller_fields(),
-                self.settings.name,
-                texts.len(),
-                escape_for_log(&e.to_string())
-            );
+            log_not_answered(&self.settings.name, texts.len(), e);
         }
         r
     }
+
+    fn space(&self) -> Option<String> {
+        Some(self.settings.space.clone())
+    }
+}
+
+/// The line of a call `provider` did not answer: who asked, how many texts,
+/// and why.
+pub(crate) fn log_not_answered(provider: &str, texts: usize, e: &EmbedError) {
+    engram_observe::log_line!(
+        "[engram-server] embed not answered: {} provider={} texts={texts}: {}",
+        caller_fields(),
+        escape_for_log(provider),
+        escape_for_log(&e.to_string())
+    );
+}
+
+/// The line of a call `provider` answered: who asked what of whom, never the
+/// text.
+pub(crate) fn log_answered(provider: &str, space: &str, texts: &[String]) {
+    let mut h = blake3::Hasher::new();
+    for t in texts {
+        h.update(&(t.len() as u64).to_le_bytes());
+        h.update(t.as_bytes());
+    }
+    engram_observe::log_line!(
+        "[engram-server] embed: {} provider={} space={} texts={} digest={}",
+        caller_fields(),
+        escape_for_log(provider),
+        escape_for_log(space),
+        texts.len(),
+        &h.finalize().to_hex()[..16]
+    );
 }
 
 impl RemoteEmbedder {
-    /// One call: the space checked, the circuit, the rate and the in-flight
-    /// bound admitted, then the batches sent.
-    fn call(&self, texts: &[String], space: Option<&str>) -> Result<Embedded, EmbedError> {
+    /// One call at `now`: the space checked, the circuit, the rate and the
+    /// in-flight bound admitted once for all of `texts`, then the batches sent,
+    /// the first of at most `first`, and each one's answer handed to `take`.
+    fn call(
+        &self,
+        texts: &[String],
+        space: Option<&str>,
+        first: usize,
+        take: &mut dyn FnMut(usize, Embedded) -> bool,
+        now: Instant,
+    ) -> Result<(), EmbedError> {
         let s = &self.settings;
         if let Some(asked) = space {
             if asked != s.space {
@@ -434,13 +617,13 @@ impl RemoteEmbedder {
                 )));
             }
         }
-        let now = Instant::now();
-        if !self
-            .breaker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .admit(now)
-        {
+        let admitted = {
+            let mut breaker = self.breaker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Admitted while a trial stands, this call is the trial.
+            breaker.admit(now).then_some(breaker.trial)
+        };
+        let _trial = Trial(&self.breaker, admitted == Some(true));
+        if admitted.is_none() {
             return Err(EmbedError::Unavailable(format!(
                 "`{}`'s circuit is open after repeated failures; it is tried again after {} s",
                 s.name,
@@ -466,10 +649,19 @@ impl RemoteEmbedder {
             )));
         }
         let _slot = Slot(&self.inflight);
-        let mut vectors = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(s.batch_max.max(1)) {
-            match self.post(chunk) {
-                Ok(v) if v.len() == chunk.len() => vectors.extend(v),
+        let mut from = 0;
+        while from < texts.len() {
+            let most = if from == 0 { s.batch_max.min(first) } else { s.batch_max };
+            let chunk = &texts[from..texts.len().min(from.saturating_add(most.max(1)))];
+            // One ended meanwhile sends no more of its texts.
+            if engram_graph::cancel_requested() {
+                return Err(EmbedError::Unavailable(format!(
+                    "the statement was ended while it asked `{}`",
+                    s.name
+                )));
+            }
+            let vectors = match self.post(chunk) {
+                Ok(v) if v.len() == chunk.len() => v,
                 Ok(v) => {
                     return Err(EmbedError::Refused(format!(
                         "`{}` answered {} vectors for {} texts",
@@ -487,31 +679,30 @@ impl RemoteEmbedder {
                     }
                     return Err(e);
                 }
+            };
+            from += chunk.len();
+            let space = s.space.clone();
+            if !take(chunk.len(), Embedded { space, vectors }) {
+                break;
             }
         }
         self.breaker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .succeeded();
-        // The audit line: who asked what of whom, never the text.
-        let mut h = blake3::Hasher::new();
-        for t in texts {
-            h.update(&(t.len() as u64).to_le_bytes());
-            h.update(t.as_bytes());
-        }
-        engram_observe::log_line!(
-            "[engram-server] embed: {} provider={} space={} texts={} digest={}",
-            caller_fields(),
-            s.name,
-            s.space,
-            texts.len(),
-            &h.finalize().to_hex()[..16]
-        );
-        Ok(Embedded {
-            space: s.space.clone(),
-            vectors,
-        })
+        log_answered(&s.name, &s.space, &texts[..from]);
+        Ok(())
     }
+}
+
+
+/// The files an `--embed-provider` spec names: its credential and its authority.
+pub fn files_in_spec(spec: &str) -> Vec<std::path::PathBuf> {
+    spec.split(',')
+        .filter_map(|part| part.trim().split_once('='))
+        .filter(|(k, _)| matches!(*k, "key" | "secret" | "bearer" | "ca"))
+        .map(|(_, v)| std::path::PathBuf::from(v))
+        .collect()
 }
 
 /// An `--embed-provider` spec: comma-separated `key=value` pairs, e.g.
@@ -523,13 +714,23 @@ impl RemoteEmbedder {
 /// label the proxy derives it under) or `bearer` (a file holding a static API
 /// key). Optional: `ca` (the authority an `https`
 /// URL is verified against), `timeout-ms` (10000), `batch` (64), `inflight`
-/// (8), `rate` (texts a second, 500).
+/// (8), each a whole number, and `rate` (texts a second, 500).
+///
+/// The files it names are read once, here, and are the server's own:
+/// [`files_in_spec`].
 pub fn provider_from_spec(spec: &str) -> Result<(String, RemoteEmbedder), String> {
+    provider_from(spec, None)
+}
+
+/// [`provider_from_spec`], with the credential in `handed` where the
+/// specification names no file for it.
+pub fn provider_from(spec: &str, handed: Option<ProviderKey>) -> Result<(String, RemoteEmbedder), String> {
     let mut kv: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
-    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+    for (n, part) in spec.split(',').map(str::trim).enumerate().filter(|(_, p)| !p.is_empty()) {
         let (k, v) = part
             .split_once('=')
-            .ok_or_else(|| format!("`{part}` is not key=value"))?;
+            // Not repeated: it may be what follows a comma in a credential.
+            .ok_or("a part of an embedding provider's specification is not key=value")?;
         if !matches!(
             k,
             "name"
@@ -546,7 +747,12 @@ pub fn provider_from_spec(spec: &str) -> Result<(String, RemoteEmbedder), String
                 | "inflight"
                 | "rate"
         ) {
-            return Err(format!("`{k}` is not an --embed-provider key"));
+            // Nor is this: a credential may hold a comma and, after it, a `=`.
+            return Err(format!(
+                "part {} of an embedding provider's specification has a key that is none of its own (name, url, space, \
+                 model, ca, key, secret, label, bearer, timeout-ms, batch, inflight, rate)",
+                n + 1
+            ));
         }
         if kv.insert(k, v).is_some() {
             return Err(format!("`{k}` is given twice"));
@@ -555,11 +761,19 @@ pub fn provider_from_spec(spec: &str) -> Result<(String, RemoteEmbedder), String
     let need = |k: &str| {
         kv.get(k)
             .map(|v| (*v).to_string())
-            .ok_or_else(|| format!("--embed-provider needs `{k}=`"))
+            .ok_or_else(|| format!("an embedding provider's specification needs `{k}=`"))
     };
-    let read = |k: &str| -> Result<Option<String>, String> {
+    let read = |k: &str| -> Result<Option<Zeroizing<String>>, String> {
         kv.get(k)
-            .map(|path| std::fs::read_to_string(path).map_err(|e| format!("`{k}={path}`: {e}")))
+            .map(|path| {
+                std::fs::read_to_string(path)
+                    .map(Zeroizing::new)
+                    // Where a file was wanted the credential itself may stand.
+                    .map_err(|e| match k {
+                        "ca" => format!("`{k}={path}`: {e}"),
+                        _ => format!("the file `{k}` names cannot be read: {e}"),
+                    })
+            })
             .transpose()
     };
     let num = |k: &str, default: f64| -> Result<f64, String> {
@@ -572,45 +786,66 @@ pub fn provider_from_spec(spec: &str) -> Result<(String, RemoteEmbedder), String
                 .ok_or_else(|| format!("`{k}={v}` is not a positive number")),
         }
     };
+    let whole = |k: &str, default: u32| -> Result<u32, String> {
+        let Some(v) = kv.get(k) else { return Ok(default) };
+        v.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| format!("`{k}` takes a whole number, at least 1"))
+    };
     let credentials = ["key", "secret", "bearer"]
         .iter()
         .filter(|k| kv.contains_key(**k))
         .count();
-    if credentials > 1 {
-        return Err("give at most one of `key`, `secret` and `bearer`".into());
+    if credentials + usize::from(handed.is_some()) > 1 {
+        return Err("give at most one of `key`, `secret` and `bearer`, as a file or handed over".into());
     }
-    let auth = if let Some(hex) = read("key")? {
-        let hex = hex.trim();
-        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("`key` must hold 32 bytes as 64 hex digits".into());
-        }
-        let mut k = [0u8; 32];
-        for (i, b) in k.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
-        }
-        Auth::Capability(k)
+    let credential = if let Some(ProviderKey(handed)) = handed {
+        Some(handed)
+    } else if let Some(hex) = read("key")? {
+        Some(Handed::Capability(hex))
     } else if let Some(secret) = read("secret")? {
-        let Some(label) = kv.get("label") else {
-            return Err("a `secret` needs `label=`, the label the proxy derives its capability key under".into());
-        };
-        Auth::Capability(derive_capability_key(secret.trim().as_bytes(), label.as_bytes()))
-    } else if let Some(b) = read("bearer")? {
-        Auth::Bearer(b.trim().to_string())
+        Some(Handed::Secret(secret))
     } else {
-        Auth::None
+        read("bearer")?.map(Handed::Bearer)
     };
+    let auth = match credential {
+        None => Auth::None,
+        Some(Handed::Capability(hex)) => {
+            let hex = hex.trim();
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("`key` must hold 32 bytes as 64 hex digits".into());
+            }
+            let mut k = Zeroizing::new([0u8; 32]);
+            for (i, b) in k.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| "`key` holds no hex digits")?;
+            }
+            Auth::Capability(k)
+        }
+        Some(Handed::Secret(secret)) => {
+            let Some(label) = kv.get("label") else {
+                return Err("a `secret` needs `label=`, the label the proxy derives its capability key under".into());
+            };
+            Auth::Capability(Zeroizing::new(derive_capability_key(secret.trim().as_bytes(), label.as_bytes())))
+        }
+        Some(Handed::Bearer(b)) => Auth::Bearer(Zeroizing::new(b.trim().to_string())),
+    };
+    let batch = whole("batch", 64)?;
+    if batch > MOST_OF_A_BATCH {
+        return Err(format!("`batch` is at most {MOST_OF_A_BATCH} texts a request"));
+    }
     let settings = ProviderSettings {
         name: need("name")?,
         url: need("url")?,
         space: need("space")?,
         model: need("model")?,
-        ca_pem: read("ca")?,
-        timeout: Duration::from_millis(num("timeout-ms", 10_000.0)? as u64),
-        batch_max: num("batch", 64.0)? as usize,
-        max_inflight: num("inflight", 8.0)? as usize,
+        ca_pem: read("ca")?.map(|pem| pem.to_string()),
+        timeout: Duration::from_millis(u64::from(whole("timeout-ms", 10_000)?)),
+        batch_max: batch as usize,
+        max_inflight: whole("inflight", 8)? as usize,
         rate_per_sec: num("rate", 500.0)?,
     };
     let name = settings.name.clone();
+    if name.is_empty() || name.chars().any(engram_observe::is_log_control) {
+        return Err("`name` is empty, or holds a character no log line may carry".into());
+    }
     Ok((name, RemoteEmbedder::new(settings, auth)?))
 }
 
@@ -633,8 +868,8 @@ fn caller_fields() -> String {
 }
 
 /// The line a failed request writes: its reference, the caller, the
-/// provider, and the provider's own account of the failure — escaped, since
-/// it carries what the provider answered, which is not this server's text.
+/// provider, and what came of the request — escaped, since it carries the
+/// host a provider points to, which is not this server's text.
 fn failure_line(reference: &str, name: &str, why: &str) -> String {
     format!(
         "[engram-server] embed failed: ref={reference} {} provider={name}: {}",
@@ -649,22 +884,103 @@ fn failure_reference() -> String {
     format!("embed-{:x}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// `: 503` for a provider account that carries an HTTP status — `POST <url>:
-/// <status> …`, as `post_raw` words one — else nothing. Only the word right
-/// after the URL is read, so a transport error's own numbers (`os error
-/// 111`) are never taken for a status.
-fn status_of(why: &str) -> String {
-    why.strip_prefix("POST ")
-        .and_then(|rest| rest.split_once(": "))
-        .and_then(|(_, after)| after.split_whitespace().next())
-        .filter(|w| w.len() == 3 && w.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(String::new(), |code| format!(": {code}"))
-}
+#[cfg(test)]
+mod parts_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use engram_graph::embed::{EmbedCaller, with_embed_caller};
+
+    /// The trial of an open circuit that ends without an answer to the
+    /// question whether the provider is back leaves the next call to ask it.
+    #[test]
+    fn a_trial_that_decides_nothing_leaves_the_next_call_to_be_one() {
+        let began = Instant::now();
+        let mut b = Breaker::default();
+        for _ in 0..BREAKER_FAILURES {
+            b.failed(began);
+        }
+        assert!(!b.admit(began), "the circuit is open");
+        let later = began + BREAKER_COOL_OFF;
+        assert!(b.admit(later) && !b.admit(later), "one trial, and one alone");
+        drop(Trial(&Mutex::new(Breaker::default()), true));
+        b.undecided();
+        assert!(b.admit(later), "a trial that decided nothing closed the circuit to every later call");
+        b.succeeded();
+        assert!(b.admit(later) && b.admit(later));
+
+        // And a provider's own: its trial is held back by its rate.
+        let (_, p) = provider_from_spec("name=p,url=http://127.0.0.1:9/v1,space=s@1,model=m,rate=1").expect("a spec");
+        let open = Breaker { failures: BREAKER_FAILURES, open_until: Some(began), trial: false };
+        *p.breaker.lock().expect("the breaker") = open;
+        let texts = ["a".to_string(), "b".to_string()];
+        for _ in 0..2 {
+            let e = p.embed(&texts, None).expect_err("past its rate").to_string();
+            assert!(e.contains("past its rate"), "the circuit stayed closed to every later call: {e}");
+        }
+    }
+
+    #[test]
+    fn a_host_is_named_without_its_user_its_path_or_its_query() {
+        for (url, host) in [
+            ("https://embed.example:8443/v1", "embed.example:8443"),
+            ("https://user:word@embed.example/v1", "embed.example"),
+            ("https://embed.example?key=1", "embed.example"),
+            ("/v2/embeddings", ""),
+            ("http://[::1]:8000/v1", "[::1]:8000"),
+        ] {
+            assert_eq!(host_of(url), host, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_url_that_names_a_user_is_refused_and_not_repeated() {
+        for url in [
+            "http://localhost:hunter2@embed.example/v1",
+            "http://127.0.0.1@embed.example/v1",
+            "https://someone:hunter2@embed.example/v1",
+            "http://localhost\\@embed.example/v1",
+        ] {
+            for key in [None, Some(ProviderKey::bearer("a-key"))] {
+                let e = provider_from(&format!("name=p,url={url},space=s@1,model=m"), key).err();
+                let e = e.unwrap_or_else(|| panic!("{url}: a host behind a user's name was taken"));
+                assert!(e.contains("a user or a password"), "a host behind a user's name was taken: {e}");
+                assert!(!e.contains("hunter2"), "a password stood in a refusal: {e}");
+            }
+        }
+        let e = provider_from_spec("name=p,url=http://127.0.0.1:9/a/@b,space=s@1,model=m").err();
+        assert_eq!(e, None, "an @ in the path names nobody");
+    }
+
+    #[test]
+    fn a_key_given_for_its_file_is_not_repeated() {
+        for key in ["key", "secret", "bearer"] {
+            let e = provider_from_spec(&format!("name=p,url=http://127.0.0.1:9/v1,space=s@1,model=m,{key}=hunter2"))
+                .err()
+                .expect("there is no such file");
+            assert!(e.contains(&format!("`{key}`")), "{e}");
+            assert!(!e.contains("hunter2"), "a key given for its file stood in the refusal: {e}");
+        }
+        let e = provider_from_spec("name=p,url=http://127.0.0.1:9/v1,space=s@1,model=m,bearer=a,hunter2").err();
+        assert!(e.is_some_and(|e| !e.contains("hunter2")), "a key given for its file stood in the refusal");
+        let e = provider_from_spec("name=a\rb,url=http://127.0.0.1:9/v1,space=s@1,model=m").err();
+        assert!(e.is_some_and(|e| e.contains("`name`")), "a name that would break a log line was taken");
+    }
+
+    #[test]
+    fn a_key_handed_over_is_in_no_debug_and_no_refusal() {
+        let spec = "name=p,url=https://embed.example/v1,space=s@1,model=m";
+        for key in [ProviderKey::bearer("hunter2"), ProviderKey::capability("hunter2"), ProviderKey::secret("hunter2")] {
+            assert!(!format!("{key:?}").contains("hunter2"), "a key reached a Debug");
+            let e = provider_from(spec, Some(key)).err().expect("no authority, or no key");
+            assert!(!e.contains("hunter2"), "a key reached a refusal: {e}");
+        }
+        assert!(!format!("{:?}", Auth::Bearer(Zeroizing::new("hunter2".into()))).contains("hunter2"));
+        let both = format!("{spec},bearer=/a/file");
+        let e = provider_from(&both, Some(ProviderKey::bearer("hunter2"))).err().expect("two of them");
+        assert!(e.contains("at most one of"), "{e}");
+    }
 
     /// A principal is the client's text — a subject a LOGON or a token chose
     /// — and the failure line names it, so a carriage return and the escape

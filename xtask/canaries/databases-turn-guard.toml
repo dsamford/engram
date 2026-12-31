@@ -1,0 +1,91 @@
+# The databases are not turned on without what keeps a closed one closed.
+
+[[canary]]
+name = "d3-databases-are-turned-on-with-no-asking-at-the-commit"
+gate = "D3"
+what = "a tree serves databases, and a transaction open as one is set READ ONLY commits its writes to it"
+file = "xtask/src/databases_turn.rs"
+old = '''
+    [("at a statement that writes", AT_A_STATEMENT), ("at the COMMIT", AT_THE_COMMIT), ("by anything", ANSWERED)]
+'''
+new = '''
+    [("at a statement that writes", AT_A_STATEMENT), ("at the COMMIT", &AT_THE_COMMIT[..1]), ("by anything", ANSWERED)]
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "databases_turn::tests::the_databases_are_turned_on_with_both_askings_or_not_at_all"
+expect = "a tree turned on with no asking at the COMMIT passed"
+
+[[canary]]
+name = "d3-databases-one-this-build-does-not-serve-is-opened"
+gate = "D3"
+what = "a store that holds databases is opened by a build with a portion missing, and a session opens one that nothing holds closed"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+        if !super::databases::reachable() {
+'''
+new = '''
+        if !super::databases::reachable() && name.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_build_that_serves_no_databases_keeps_them"
+fn = "a_restored_backup_keeps_what_this_build_does_not_serve"
+expect = "a database this build does not serve was found by"
+
+[[canary]]
+name = "d3-databases-one-this-build-does-not-serve-is-granted"
+gate = "D3"
+what = "the same build takes a grant or a column statement on such a database"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        if !engram_bolt::server::databases_are_served() {
+'''
+new = '''
+        if !engram_bolt::server::databases_are_served() && given.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_build_that_serves_no_databases_keeps_them"
+fn = "nobody_finds_one_and_its_home_takes_it_along"
+expect = "a database this build does not serve was found by a statement"
+
+[[canary]]
+name = "d3-databases-one-this-build-does-not-serve-is-dropped-on-an-approval"
+gate = "D3"
+what = "a build that serves no databases carries out the drop of one that a later build was asked for"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+            Some(_) if !engram_bolt::server::databases_are_served() => Err(AdminRefusal::new(
+'''
+new = '''
+            Some(_) if !engram_bolt::server::databases_are_served() && now_ms == 0 => Err(AdminRefusal::new(
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_drop_filed_in_a_later_build_waits_for_one"
+fn = "its_approval_is_refused_and_spends_nothing"
+expect = "a build that serves no databases dropped one on an approval"
+
+[[canary]]
+name = "d3-databases-a-write-falls-back-to-the-home"
+gate = "D3"
+what = "a write that names a database which is not served is run on the home of its session"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+            None => self.no_such_database(road, out).map(|()| false),
+'''
+new = '''
+            None => Ok(true),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_write_meant_for_a_database_not_served_lands_nowhere"
+fn = "a_write_never_falls_back_to_the_home"
+expect = "landed in the home, by a RUN"

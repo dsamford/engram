@@ -358,11 +358,15 @@ fn a_column_is_encrypted_granted_searched_and_audited_over_the_wire() {
     assert_eq!(ok(&mut alice, "MATCH (n:P {name: 'p3'}) RETURN n.salary"), vec![vec![Value::Int(1003)]]);
     let (c, m) = refused(&mut alice, "MATCH (n:P) RETURN n.email");
     assert_eq!(c, FORBIDDEN, "{m}");
+    assert!(m.contains("`email`") && m.contains("DECRYPT"), "{m}");
     // Support finds by email, and never sees one.
     let mut carl = session(addr, "carl");
     assert_eq!(ok(&mut carl, "MATCH (n:P {email: 'p7@example.com'}) RETURN n.name"), vec![vec![s("p7")]]);
-    assert_eq!(refused(&mut carl, "MATCH (n:P) RETURN n.email LIMIT 1").0, FORBIDDEN);
-    assert_eq!(refused(&mut carl, "MATCH (n:P) RETURN n.salary LIMIT 1").0, FORBIDDEN);
+    for prop in ["email", "salary"] {
+        let (c, m) = refused(&mut carl, &format!("MATCH (n:P) RETURN n.{prop} LIMIT 1"));
+        assert_eq!(c, FORBIDDEN, "{m}");
+        assert!(m.contains(&format!("`{prop}`")) && m.contains("DECRYPT"), "{m}");
+    }
     // Everyone else sees the rows without the columns.
     let rows = ok(&mut dan, "MATCH (n:P {name: 'p1'}) RETURN n");
     assert_eq!(props_of(&rows[0][0]), vec!["name".to_string()], "only the unencrypted property");
@@ -462,6 +466,12 @@ fn column_statements_are_the_tenants_and_the_key_administrators_and_nobody_elses
     // administering a realm is not reading it.
     let (c, _) = refused(&mut tad, "MATCH (n) RETURN n.ssn");
     assert_eq!(c, FORBIDDEN);
+    // Nor does who reads the realm, by name; who is given DECRYPT on it does.
+    let (c, m) = refused(&mut dan, "MATCH (n) RETURN n.ssn");
+    assert_eq!(c, FORBIDDEN, "{m}");
+    assert!(m.contains("`ssn`") && m.contains("DECRYPT"), "{m}");
+    ok(&mut tad, "GRANT DECRYPT ON GRAPH 7/1 PROPERTIES ssn TO payroll");
+    ok(&mut session(addr, "alice"), "MATCH (n) RETURN n.ssn");
 }
 
 /// The auditor reads and reviews, and changes nothing (security milestone

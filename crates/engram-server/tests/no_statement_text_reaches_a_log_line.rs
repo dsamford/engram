@@ -884,7 +884,7 @@ fn a_forged_export_label_reaches_the_log_only_escaped() {
     let log = said.join("\n");
     assert_eq!(answer, Some(0x70), "the exporter logs on:\n{log}");
     assert_eq!(tags, [0x70, 0x71, 0x70], "the export ran and answered its row:\n{log}");
-    assert!(d.0.join("exports/forged.jsonl").is_file(), "the export wrote no file:\n{log}");
+    assert!(d.0.join("exports/1/1/forged.jsonl").is_file(), "the export wrote no file:\n{log}");
 
     let leaked = leaks(&said);
     assert!(leaked.is_empty(), "a client's text reached the log raw: {leaked:#?}");

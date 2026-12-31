@@ -179,8 +179,11 @@ pub struct PolicySnapshot {
     /// no grant or binding can name one again.
     shredded: BTreeSet<Realm>,
     /// Namespaces dropped (`DROP NAMESPACE`, remediation plan NEW-3): their
-    /// keys are destroyed, and nothing in them is granted again.
-    dropped: BTreeSet<(Realm, Namespace)>,
+    /// keys are destroyed, and nothing in them is granted again. Shared with
+    /// every policy compiled from this one: it only grows, and a tenant's
+    /// administrator adds to it with each database dropped, so a copy for
+    /// each session would have every tenant pay for one's.
+    dropped: Arc<BTreeSet<(Realm, Namespace)>>,
     /// Each graph's column keys and encrypted properties (§6.5).
     columns: BTreeMap<(Realm, Namespace), GraphColumns>,
 }
@@ -760,7 +763,8 @@ impl PolicySnapshot {
     /// record of who could reach it, but none of them grants anything in it
     /// again, and the realm's other namespaces are untouched.
     pub fn drop_namespace(&mut self, realm: Realm, ns: Namespace) {
-        if self.dropped.insert((realm, ns)) {
+        if !self.dropped.contains(&(realm, ns)) {
+            Arc::make_mut(&mut self.dropped).insert((realm, ns));
             self.bump();
         }
     }
@@ -1085,8 +1089,9 @@ pub struct SessionPolicy {
     denied: BTreeMap<Action, BTreeMap<Resource, usize>>,
     shredded: BTreeSet<Realm>,
     /// Namespaces dropped (`DROP NAMESPACE`, remediation plan NEW-3): their
-    /// keys are destroyed, and nothing in them is granted again.
-    dropped: BTreeSet<(Realm, Namespace)>,
+    /// keys are destroyed, and nothing in them is granted again. The
+    /// snapshot's own.
+    dropped: Arc<BTreeSet<(Realm, Namespace)>>,
 }
 
 impl SessionPolicy {
@@ -1273,7 +1278,7 @@ impl SessionPolicy {
             denies,
             denied,
             shredded: snapshot.shredded.clone(),
-            dropped: snapshot.dropped.clone(),
+            dropped: Arc::clone(&snapshot.dropped),
         })
     }
 

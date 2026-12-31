@@ -19,7 +19,7 @@
 //!   a key holding both classes, which decline;
 //! - a float key that takes an integer by a write, which declines until the
 //!   integer is deleted;
-//! - a NaN bound and a temporal bound, which decline;
+//! - a NaN bound, which declines, and a temporal bound, whose range holds no number;
 //! - with the seek off no numeric bound is probed, and a string bound still
 //!   is; a narrow numeric range is the seek of a listing.
 
@@ -408,10 +408,11 @@ fn a_float_key_that_takes_an_integer_declines_until_the_integer_is_gone() {
     assert_sought(&on, &off, "after the delete");
 }
 
-/// A NaN bound and a temporal bound are no range of a numeric class: they
-/// decline before the index is looked at, and nothing qualifies.
+/// A NaN bound is no range of any class: it declines before the index is
+/// looked at. A temporal bound is a range of its own kind, which holds no
+/// number and no string. Nothing qualifies for either.
 #[test]
-fn a_nan_bound_and_a_temporal_bound_decline() {
+fn a_nan_bound_declines_and_a_temporal_bound_seeks_no_number() {
     let (ingot, pebble) = (ingots(), pebbles());
     let g = graph_of(&[&ingot, &pebble]);
     for c in [&ingot, &pebble] {
@@ -422,7 +423,7 @@ fn a_nan_bound_and_a_temporal_bound_decline() {
             let src = format!("MATCH (n:{}) WHERE n.{} {op} date('2026-01-01') RETURN count(n) AS c", c.label, c.prop);
             let (rows, tc) = traced(&g, &src, &Value::Null);
             assert_eq!(rows, vec![vec![Value::Int(0)]], "`{src}`");
-            assert_eq!(count_of(&tc, NUMERIC) + count_of(&tc, OTHER) + count_of(&tc, COVERED), 0, "`{src}`: {tc:?}");
+            assert_eq!((count_of(&tc, NUMERIC) + count_of(&tc, OTHER), count_of(&tc, COVERED) > 0), (0, true), "`{src}`: {tc:?}");
         }
     }
 }

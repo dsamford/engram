@@ -1,0 +1,93 @@
+# Rows told apart by one id or two, sorted where there are many.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-of-the-rows-with-one-key-the-last-is-kept"
+gate = "D3"
+what = "of the rows with one key the last is kept and not the first, and the rows of a WITH DISTINCT stand in another order"
+file = "crates/engram-graph/src/sorted_keys.rs"
+old = """
+        rest.sort_unstable();
+"""
+new = """
+        rest.sort_unstable_by(|a, b| b.cmp(a));
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "sorted_keys::tests::the_rows_first_seen_are_the_trees_in_its_order"
+expect = "the pairs first seen"
+
+[[canary]]
+name = "d3-a-key-held-in-the-tree-is-sorted-too"
+gate = "D3"
+what = "a row whose key the tree holds already is sorted with the rest, and is given twice"
+file = "crates/engram-graph/src/sorted_keys.rs"
+old = """
+        } else if !first.contains(&k) {
+"""
+new = """
+        } else if !first.is_empty() {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "sorted_keys::tests::the_rows_first_seen_are_the_trees_in_its_order"
+expect = "the ids first seen"
+
+[[canary]]
+name = "d3-a-sorted-join-gives-each-row-one-match"
+gate = "D3"
+what = "a row of the larger side is joined with one row of its key and not with every one, and counts are too small"
+file = "crates/engram-graph/src/sorted_keys.rs"
+old = """
+        for (_, at) in keys[from..].iter().take_while(|e| e.0 == k) {
+"""
+new = """
+        for (_, at) in keys[from..].iter().take(1).take_while(|e| e.0 == k) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "sorted_keys::tests::the_rows_matched_are_the_trees_in_its_order"
+expect = "the rows matched"
+
+[[canary]]
+name = "d3-a-sorted-join-hands-over-in-the-order-of-the-keys"
+gate = "D3"
+what = "the rows of one key are handed over last first, and not as they stand"
+file = "crates/engram-graph/src/sorted_keys.rs"
+old = """
+    keys.sort_unstable();
+"""
+new = """
+    keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "sorted_keys::tests::the_rows_matched_are_the_trees_in_its_order"
+expect = "the rows matched"
+
+[[canary]]
+name = "d3-sorted-keys-pass-a-statements-share"
+gate = "D3"
+what = "the keys to sort are held past what the statement may take, where the tree would have been taken"
+file = "crates/engram-graph/src/sorted_keys.rs"
+old = """
+        if !self.held.hold_for_a_memo((more * std::mem::size_of::<T>()) as u64) {
+"""
+new = """
+        if !self.held.hold_for_a_memo((more * std::mem::size_of::<T>()) as u64) && more == 0 {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "sorted_keys::tests::keys_that_would_take_too_much_of_a_share_are_left_to_the_tree"
+expect = "sorted all the same"

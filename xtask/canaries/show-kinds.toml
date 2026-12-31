@@ -1,0 +1,38 @@
+# SHOW with a kind before CONSTRAINTS or INDEXES. Each change builds without a warning, as
+# CI builds.
+
+[[canary]]
+name = "d3-a-listing-of-one-kind-of-constraint-lists-them-all"
+gate = "D3"
+what = "SHOW NODE KEY CONSTRAINTS lists the relationships' keys too"
+file = "crates/engram-graph/src/show_columns.rs"
+old = '''
+        "NODE" => !def.on_relationships,
+'''
+new = '''
+        "NODE" => true,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_listing_of_one_kind_lists_that_kind_alone"
+fn = "each_kind_of_constraint_is_listed_by_every_name_it_has"
+expect = "the constraints of `SHOW NODE UNIQUENESS CONSTRAINTS`"
+
+[[canary]]
+name = "d3-a-text-index-is-listed-under-a-name-of-engrams-own"
+gate = "D3"
+what = "what CREATE TEXT INDEX makes is no TEXT index to SHOW INDEXES, so SHOW TEXT INDEXES lists none"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+        IndexDef::Trigram { .. } => "TEXT",
+'''
+new = '''
+        IndexDef::Trigram { .. } => "TRIGRAM",
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_listing_of_one_kind_lists_that_kind_alone"
+fn = "each_kind_of_index_is_listed_by_its_name"
+expect = "the indexes of `SHOW TEXT INDEXES`"

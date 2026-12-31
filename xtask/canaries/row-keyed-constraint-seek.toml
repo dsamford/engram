@@ -9,10 +9,10 @@ gate = "D3"
 what = "a correlated map's key a uniqueness constraint's markers serve is not taken for a declared one, so from the second row on the stage reads the whole label into a memo, once a statement and once a morsel"
 file = "crates/engram-graph/src/interp.rs"
 old = '''
-                        } else if served_by_markers(graph, labels, entries.iter().map(|(k, _)| k.as_str()))? {
+                } else if served_by_markers(graph, labels, entries.iter().map(|(k, _)| k.as_str()))? {
 '''
 new = '''
-                        } else if served_by_markers(graph, labels, entries.iter().map(|(k, _)| k.as_str()))? && labels.is_empty() {
+                } else if served_by_markers(graph, labels, entries.iter().map(|(k, _)| k.as_str()))? && labels.is_empty() {
 '''
 
 [[canary.must_fail]]

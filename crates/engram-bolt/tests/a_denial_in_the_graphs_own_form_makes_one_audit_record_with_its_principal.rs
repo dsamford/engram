@@ -291,3 +291,39 @@ fn a_denial_in_the_graphs_own_form_makes_exactly_one_audit_record_with_its_princ
         "the server's own denial is not one record, with alice, repeating by its actor"
     );
 }
+
+/// A DENIAL IN THE SECOND BATCH ENDS THE STATEMENT, WITH ONE RECORD. A
+/// `CALL { .. } IN TRANSACTIONS ON ERROR CONTINUE` that went on past it could
+/// try a thousand nodes and read off which are refused, a record for each or
+/// one for all. The first batch stands, the denied node is as it was, and no
+/// batch is begun after it.
+#[test]
+fn a_denial_in_a_second_batch_ends_the_statement_with_one_record() {
+    for mode in ["CONTINUE", "BREAK"] {
+        let audit = Arc::new(Recorded::default());
+        let (mut s, graph) = alice(&audit);
+        for q in ["MATCH (p:Payroll) SET p.k = 2", "CREATE (:Clerk {k: 1, age: 1}), (:Clerk {k: 3, age: 1})"] {
+            run_stmt(&graph, &parse_any(q).expect("parses"), BTreeMap::new()).expect("the fixture");
+        }
+        let from = audit.len();
+        let (failed, _) = answer(
+            &mut s,
+            &format!(
+                "UNWIND [1, 2, 3] AS i CALL {{ WITH i MATCH (n) WHERE n.k = i SET n.age = 30 }} IN TRANSACTIONS OF 1 ROW \
+                 ON ERROR {mode} REPORT STATUS AS s RETURN i, s.committed AS c, s.errorMessage AS m"
+            ),
+        );
+        let (code, message) = failed.unwrap_or_else(|| panic!("{mode} went on past a denial"));
+        assert_eq!(code, FORBIDDEN, "{mode}: a denial in a batch was answered {code}: {message}");
+        let one = Taken {
+            actor: Some("alice".to_string()),
+            denied: Some(("WRITE".to_string(), "1/1".to_string())),
+            repeats: "by actor",
+        };
+        assert_eq!(audit.denials_since(from), vec![one], "{mode}: not exactly one denial record");
+        let ages = run_stmt(&graph, &parse_any("MATCH (n) RETURN n.age AS age ORDER BY n.k").expect("parses"), BTreeMap::new());
+        let ages = ages.expect("a read").rows;
+        let age = |n: i64| vec![Value::Int(n)];
+        assert_eq!(ages, vec![age(30), age(1), age(1)], "{mode}: the first batch alone wrote");
+    }
+}

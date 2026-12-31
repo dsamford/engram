@@ -1,0 +1,57 @@
+# `db.awaitIndex`. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-index-in-its-build-is-told-as-built"
+gate = "D3"
+what = "a full-text index a start still owes is told as built"
+file = "crates/engram-graph/src/await_index.rs"
+old = '''
+            Ok(if awaited { Look::Awaited } else { Look::Built })
+'''
+new = '''
+            Ok(if awaited && name.is_empty() { Look::Awaited } else { Look::Built })
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_is_awaited_until_it_is_built"
+fn = "an_index_in_its_build_is_waited_for"
+expect = "it answered before the index was built"
+
+[[canary]]
+name = "d3-a-wait-for-an-index-hears-no-stop"
+gate = "D3"
+what = "a wait for an index goes on whoever stopped its statement: a worker sleeps for nobody"
+file = "crates/engram-graph/src/await_index.rs"
+old = '''
+        crate::cancel::check()?;
+'''
+new = '''
+        if name.is_empty() {
+            crate::cancel::check()?;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_is_awaited_until_it_is_built"
+fn = "a_wait_hears_its_stop"
+expect = "it was stopped, and waited on until the index was built"
+
+[[canary]]
+name = "d3-an-index-not-there-is-told-as-built"
+gate = "D3"
+what = "a name no index has is told as built"
+file = "crates/engram-graph/src/await_index.rs"
+old = '''
+                None => Look::None,
+'''
+new = '''
+                None => Look::Built,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_is_awaited_until_it_is_built"
+fn = "a_name_no_index_has_is_refused_with_neo4js_code"
+expect = "IndexNotFound: No such index"

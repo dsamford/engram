@@ -1,0 +1,58 @@
+# What a transaction older than the commit window read is compared with the
+# newest version of it (ledger L-2774), under one gate of GraphSeam's.
+#
+# The changes build without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2774-the-comparisons-ask-no-clock"
+gate = "D3"
+what = "a commit compares version after version under the commit latch whatever the clock says, and every writer of every tenant waits for them (ledger L-2774)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        if made > self.cap || self.compared_ns.get() >= RANGE_DELETE_LATCH_BUDGET_NS as u64 {
+'''
+new = '''
+        if made > self.cap {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "an_old_transactions_reads_are_compared_within_the_latchs_budget"
+fn = "past_the_budget_no_further_version_is_read"
+expect = "versions compared in the first hold"
+
+[[canary]]
+name = "d3-l2774-the-comparisons-and-the-deletes-have-a-budget-each"
+gate = "D3"
+what = "what the comparisons took of the latch is not taken from what the reads of deleted rows may take, so one commit holds it for both (ledger L-2774)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            if self.compared_ns.get().saturating_add(took) >= RANGE_DELETE_LATCH_BUDGET_NS as u64 {
+'''
+new = '''
+            if took >= RANGE_DELETE_LATCH_BUDGET_NS as u64 {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "an_old_transactions_reads_are_compared_within_the_latchs_budget"
+fn = "the_comparisons_and_the_deletes_share_one_budget"
+expect = "a comparison and deletes together"
+
+[[canary]]
+name = "d3-l2774-a-comparison-speaks-for-a-later-version"
+gate = "D3"
+what = "a comparison made before the commit latch is taken for whatever was committed to the key since, so a commit stands on a value another replaced (ledger L-2774)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            if let Some(c) = compared.get(key).filter(|c| c.newest == ts && c.from == read.at) {
+'''
+new = '''
+            if let Some(c) = compared.get(key).filter(|c| c.newest <= ts && c.from == read.at) {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "an_old_transactions_reads_are_compared_within_the_latchs_budget"
+fn = "what_was_compared_ahead_speaks_for_that_version_alone"
+expect = "changed again in what was read"

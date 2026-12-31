@@ -11,6 +11,7 @@
 - [How Engram is different](./intro/how-its-different.md)
 - [Using this book as an agent](./intro/for-agents.md)
 - [Announcing 0.3.0](./announcement.md)
+- [Release notes: 0.3.2](./release-notes-0-3-2.md)
 - [Release notes: 0.3](./release-notes.md)
 
 # Using Engram
@@ -21,6 +22,7 @@
 - [Cypher support](./using/cypher-support.md)
   - [Cypher clauses](./using/cypher-support-clauses.md)
   - [Patterns and subquery expressions](./using/cypher-support-patterns.md)
+  - [Repeated parts and path selectors](./using/cypher-support-paths.md)
   - [Operators and functions](./using/cypher-support-functions.md)
   - [Types and values](./using/cypher-support-types.md)
   - [Search from Cypher](./using/cypher-support-search.md)
@@ -43,6 +45,10 @@
   - [The benchmark loaders](./using/bulk-loading-corpora.md)
 - [Datasets: Parquet and Arrow](./using/datasets.md)
 - [Imported identity](./using/imported-identity.md)
+- [Turn text into vectors](./using/text-to-vectors.md)
+  - [Embedding providers](./using/operations-embedding-providers.md)
+  - [The built-in embedder](./using/operations-built-in-embedder.md)
+- [Several databases](./using/databases.md)
 - [Shared namespaces](./using/shared-namespaces.md)
 
 # Operating Engram
@@ -51,7 +57,6 @@
   - [Backup and restore](./using/backup-restore.md)
 - [Operations](./using/operations.md)
   - [Background work](./using/operations-maintenance.md)
-  - [Embedding providers](./using/operations-embedding-providers.md)
 
 # Security
 

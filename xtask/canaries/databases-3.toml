@@ -1,0 +1,190 @@
+# A database's drop: on whose word, what is left, and what a stop leaves.
+
+[[canary]]
+name = "d3-databases-one-is-dropped-for-one-that-is-refused"
+gate = "D3"
+what = "CREATE OR REPLACE destroys the database there is, and then is refused the new one: the namespace is full, or has a closed one"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+                        self.registry.databases().may_replace(realm, home).map_err(not_made)?;
+'''
+new = '''
+                        let _ = self.registry.databases().may_replace(realm, home);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "none_is_dropped_for_one_that_cannot_be_made"
+expect = "a database was dropped for one that was refused"
+
+[[canary]]
+name = "d3-databases-a-drop-leaves-the-key"
+gate = "D3"
+what = "DROP DATABASE takes the name off the list and leaves the key, so everything the database sealed still opens"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        if self.store.at_rest().is_some() && !self.live.load().is_shredded(realm) {
+'''
+new = '''
+        if self.store.at_rest().is_some() && self.live.load().is_shredded(realm) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "nothing_of_it_is_left_and_its_neighbour_is_whole"
+expect = "a dropped database's key is live"
+
+[[canary]]
+name = "d3-databases-one-principal-drops-a-database"
+gate = "D3"
+what = "where a second principal is to approve what cannot be undone, one drops a database alone"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+                self.may_drop_one(realm, cx.caller.now_ms)?;
+                if self.options.dual_control {
+'''
+new = '''
+                self.may_drop_one(realm, cx.caller.now_ms)?;
+                if self.options.dual_control && name.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "it_waits_for_a_second_principal"
+expect = "a database was dropped on one principal's word"
+
+[[canary]]
+name = "d3-databases-a-drops-name-is-looked-up-before-the-right"
+gate = "D3"
+what = "a session that may drop no database is told whether there is one of the name"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+                if !cx.caller.policy.has_right(AdminRight::TenantSchema(realm)) {
+                    let on = format!("{}/{}", realm.0, home.0);
+                    return Err(deny(cx, word, on, "this session may not drop databases".into()));
+'''
+new = '''
+                if !cx.caller.policy.has_right(AdminRight::TenantSchema(realm)) {
+                    let on = format!("{}/{}", realm.0, home.0);
+                    if self.registry.databases().find(realm, home, name).is_none() {
+                        return Ok(done());
+                    }
+                    return Err(deny(cx, word, on, "this session may not drop databases".into()));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "who_may_not_drop_one_learns_nothing_of_the_names"
+expect = "a session without the right is told whether a name is taken"
+
+[[canary]]
+name = "d3-databases-another-realms-administrator-approves-a-drop"
+gate = "D3"
+what = "a drop of one tenant's database is approved by another tenant's administrator"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+                && cx.caller.policy.has_right(AdminRight::TenantSchema(*realm)))
+'''
+new = '''
+                && (realm.0 > 0 || cx.caller.policy.has_right(AdminRight::TenantSchema(*realm))))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "it_waits_for_a_second_principal"
+expect = "a database's drop was approved by somebody who may not"
+
+[[canary]]
+name = "d3-databases-a-start-forgets-a-drop-that-was-begun"
+gate = "D3"
+what = "a drop that stopped after the list said so is never finished: its keys stay live and nobody names it"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        for (realm, number) in databases.unfinished() {
+'''
+new = '''
+        for (realm, number) in databases.unfinished().into_iter().take(0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "a_drop_a_stop_left_is_finished_by_the_next_start"
+expect = "a drop is not gone on with at the next start"
+
+[[canary]]
+name = "d3-databases-a-drop-is-done-while-its-rows-are-held"
+gate = "D3"
+what = "a start says a drop is finished while rows of it are in the files, so no later start asks for them again and they stay for good"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+            if destroyed && ended && !store.may_hold_namespace(realm, number) {
+'''
+new = '''
+            if destroyed && ended {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "a_drop_in_the_clear_is_not_done_while_its_rows_are_held"
+expect = "a drop is said to be done while its rows are held"
+
+[[canary]]
+name = "d3-databases-a-closed-database-cannot-be-dropped"
+gate = "D3"
+what = "a database whose row cannot be read stays for good, and its namespace takes no new one"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        if self.registry.databases().is_closed(realm, ns) {
+'''
+new = '''
+        if self.registry.databases().is_closed(realm, ns) && ns.0 == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "a_closed_one_is_dropped_by_its_number_and_its_namespace_goes_on"
+expect = "a closed database cannot be dropped"
+
+[[canary]]
+name = "d3-databases-dropped-databases-rows-have-no-bound"
+gate = "D3"
+what = "each database made and dropped leaves a row that every start reads, for ever"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+into_values().filter(|rows| rows.len() > MOST_DROPPED) {
+'''
+new = '''
+into_values().filter(|rows| rows.len() > MOST_DROPPED * 1000) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "the_rows_of_dropped_databases_are_bounded"
+expect = "the rows of dropped databases have no bound"
+
+[[canary]]
+name = "d3-databases-a-closed-row-stops-its-neighbours"
+gate = "D3"
+what = "a row that cannot be read stops new databases in every namespace of its realm"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+        if next.closed.iter().any(|(r, h, _)| (*r, *h) == (new.realm, new.home)) {
+'''
+new = '''
+        if next.closed.iter().any(|(r, _, _)| *r == new.realm) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_list_of_databases_is_read_as_it_was_written"
+fn = "a_row_that_cannot_be_served_closes_its_database_and_no_more"
+expect = "one namespace's closed row stops its neighbour"

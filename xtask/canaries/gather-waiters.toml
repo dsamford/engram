@@ -1,0 +1,57 @@
+# Half of the workers AND the standby workers may wait for one gather, and half of the workers alone while memory is short.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-the-standby-workers-do-not-count-among-those-that-may-wait"
+gate = "D3"
+what = "ten statements want one column, three of them wait for it and six read the whole label for themselves"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    engram_graph::serve_with_standby(workers, standby);
+'''
+new = '''
+    engram_graph::serve_with(workers);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_gather_in_turn_leaves_workers_and_ends_at_a_stop"
+fn = "ten_statements_that_want_one_cold_column_gather_it_once"
+expect = "of ten statements that want one column nine wait for the first"
+
+[[canary]]
+name = "d3-nobody-stands-in-for-those-asleep-once-memory-is-short"
+gate = "D3"
+what = "memory gets short while all on duty sleep or gather, and nobody is answered until the gather ends"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        if engram_graph::memory_is_short() && !self.too_few_awake() {
+'''
+new = '''
+        if engram_graph::memory_is_short() && (self.workers == 0 || !self.too_few_awake() || self.standby > 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_gather_in_turn_leaves_workers_and_ends_at_a_stop"
+fn = "a_seek_is_answered_once_memory_is_short_and_no_more_begin_to_wait"
+expect = "nobody stood in for the workers asleep"
+
+[[canary]]
+name = "d3-as-many-wait-while-memory-is-short"
+gate = "D3"
+what = "as many statements begin to wait while memory is short, though no standby worker is called to add one"
+file = "crates/engram-graph/src/waits.rs"
+old = '''
+        if short { self.most.load(Relaxed) } else { self.with_standby.load(Relaxed) }
+'''
+new = '''
+        if short && self.most.load(Relaxed) == 0 { 0 } else { self.with_standby.load(Relaxed) }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_gather_in_turn_leaves_workers_and_ends_at_a_stop"
+fn = "a_seek_is_answered_once_memory_is_short_and_no_more_begin_to_wait"
+expect = "a statement began to wait beside nine while memory was short"

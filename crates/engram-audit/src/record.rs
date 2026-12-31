@@ -446,6 +446,10 @@ pub enum AuditEvent {
     /// the encrypted properties that left decrypted. Boxed: the rarest event
     /// is not what every queued record is sized by.
     Export(Box<ExportAccess>),
+    /// A statement opened a CSV file of the server's (`LOAD CSV`), or was
+    /// refused one, however often: which, how much of it was read and how that ended, and
+    /// nothing of what it holds. Boxed, as an export is.
+    Import(Box<ImportAccess>),
     /// The chain is about to be rotated below `below`. Written BEFORE the
     /// rotation, in a record the rotation keeps, so a chain file that starts
     /// at `below` names its own start (see [`AuditLog::open`]'s anchor
@@ -504,6 +508,31 @@ pub enum AuditEvent {
         out_ms: u64,
         /// Whether it delivers again: the outage's end, not its start.
         recovered: bool,
+    },
+    /// The chain is about to be rotated past records an export target was not
+    /// sent (ledger L-2766): the oldest of them, let go of because what waits
+    /// for the target past its retention came to the bound it may take.
+    /// Written BEFORE the rotation, as [`AuditEvent::Rotated`] is, once for
+    /// each target that was not sent them.
+    ExportLost {
+        /// The target, by its place among the trail's exports, from 0.
+        target: u32,
+        /// The first record let go of that it was not sent.
+        from: u64,
+        /// The first record the rotation keeps: every one from `from` up to
+        /// it is let go of.
+        below: u64,
+    },
+    /// A quarantine started this chain past numbers the chain it set aside
+    /// never held (ledger L-2766): its exports may have sent some of them on,
+    /// and none is given twice. The record after the quarantine's own, which
+    /// names the chain's start and so stays one every build reads.
+    NumbersSkipped {
+        /// The first number the old chain, and what attested it, did not
+        /// hold: where the new one would have begun.
+        from: u64,
+        /// The new chain's first number: none from `from` up to it is used.
+        below: u64,
     },
     /// The subject table let parties go for room (remediation plan M31):
     /// sources and claimed principals whose pseudonyms, on the records
@@ -703,6 +732,29 @@ pub struct ExportAccess {
     pub to: String,
     /// The encrypted properties that left decrypted.
     pub decrypted: Vec<SchemaName>,
+    /// The statement.
+    pub statement: StatementDigest,
+}
+
+/// What an [`AuditEvent::Import`] records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportAccess {
+    /// The graph, `realm/namespace`.
+    pub graph: SchemaName,
+    /// The file's name; empty where the statement gave none that is one.
+    pub file: String,
+    /// How often it was opened, or refused, with this end.
+    pub openings: u64,
+    /// The bytes read of it, all openings together, as the records are.
+    pub bytes: u64,
+    /// The records read of it.
+    pub records: u64,
+    /// How many of them had more fields than the headers.
+    pub left_out: u64,
+    /// How many headers are the same as a later one.
+    pub same_headers: u64,
+    /// How it ended.
+    pub ended: String,
     /// The statement.
     pub statement: StatementDigest,
 }
@@ -1002,8 +1054,10 @@ impl AuditEvent {
             | AuditEvent::LegalHold { .. }
             | AuditEvent::Quarantined { .. }
             | AuditEvent::ExportOutage { .. }
+            | AuditEvent::ExportLost { .. }
+            | AuditEvent::NumbersSkipped { .. }
             | AuditEvent::PartiesLetGo { .. } => EventClass::Privileged,
-            AuditEvent::DataAccess { .. } | AuditEvent::Export(_) => EventClass::DataAccess,
+            AuditEvent::DataAccess { .. } | AuditEvent::Export(_) | AuditEvent::Import(_) => EventClass::DataAccess,
         }
     }
 
@@ -1024,11 +1078,14 @@ impl AuditEvent {
             AuditEvent::Privileged { .. } => "privileged",
             AuditEvent::DataAccess { .. } => "data_access",
             AuditEvent::Export(_) => "export",
+            AuditEvent::Import(_) => "import",
             AuditEvent::Rotated { .. } => "rotated",
             AuditEvent::Erased { .. } => "erased",
             AuditEvent::LegalHold { .. } => "legal_hold",
             AuditEvent::Quarantined { .. } => "quarantined",
             AuditEvent::ExportOutage { .. } => "export_outage",
+            AuditEvent::ExportLost { .. } => "export_lost",
+            AuditEvent::NumbersSkipped { .. } => "numbers_skipped",
             AuditEvent::PartiesLetGo { .. } => "parties_let_go",
         }
     }
@@ -1573,6 +1630,17 @@ impl AuditRecord {
                 }
                 w.0.extend_from_slice(&statement.0);
             }
+            AuditEvent::Import(x) => {
+                let ImportAccess { graph, file, openings, bytes, records, left_out, same_headers, ended, statement } = &**x;
+                w.u8(36);
+                w.str(&graph.0);
+                w.str(file);
+                for n in [openings, bytes, records, left_out, same_headers] {
+                    w.u64(*n);
+                }
+                w.str(ended);
+                w.0.extend_from_slice(&statement.0);
+            }
             AuditEvent::Erased { pseudonym } => {
                 w.u8(15);
                 w.0.extend_from_slice(&pseudonym.0);
@@ -1614,6 +1682,17 @@ impl AuditRecord {
                 w.u32(*target);
                 w.u64(*out_ms);
                 w.u8(u8::from(*recovered));
+            }
+            AuditEvent::ExportLost { target, from, below } => {
+                w.u8(34);
+                w.u32(*target);
+                w.u64(*from);
+                w.u64(*below);
+            }
+            AuditEvent::NumbersSkipped { from, below } => {
+                w.u8(35);
+                w.u64(*from);
+                w.u64(*below);
             }
             AuditEvent::PartiesLetGo { sessions, logins } => {
                 w.u8(27);
@@ -1879,6 +1958,17 @@ impl AuditRecord {
                     statement: StatementDigest(r.arr()?),
                 }))
             }
+            36 => AuditEvent::Import(Box::new(ImportAccess {
+                graph: SchemaName(r.string()?),
+                file: r.string()?,
+                openings: r.u64()?,
+                bytes: r.u64()?,
+                records: r.u64()?,
+                left_out: r.u64()?,
+                same_headers: r.u64()?,
+                ended: r.string()?,
+                statement: StatementDigest(r.arr()?),
+            })),
             15 => AuditEvent::Erased {
                 pseudonym: Pseudonym(r.arr()?),
             },
@@ -1909,6 +1999,15 @@ impl AuditRecord {
                     1 => true,
                     _ => return None,
                 },
+            },
+            // A loss of none is one no build writes.
+            34 => match (r.u32()?, r.u64()?, r.u64()?) {
+                (_, from, below) if below <= from => return None,
+                (target, from, below) => AuditEvent::ExportLost { target, from, below },
+            },
+            35 => match (r.u64()?, r.u64()?) {
+                (from, below) if below <= from => return None,
+                (from, below) => AuditEvent::NumbersSkipped { from, below },
             },
             // A report of none is one no build writes.
             27 => match (r.u64()?, r.u64()?) {

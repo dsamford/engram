@@ -1,0 +1,174 @@
+# shortestPath(..) and allShortestPaths(..) where an expression stands: what each is read as,
+# and what the search of one is held to, under gates of CypherFrontend's and GraphLayer's.
+#
+# Not planted: what a commit is held to and what the statement's memory is charged. Both are
+# a pattern comprehension's, whose own entries stand for them.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-shortest-expr-takes-an-end-without-a-name"
+gate = "D3"
+what = "a shortest path is read between ends the row does not name, so an end is any node there is"
+file = "crates/engram-cypher/src/clause/shortest.rs"
+old = '''
+    n.var.as_ref().filter(|v| !v.starts_with('\u{0}'))
+'''
+new = '''
+    static ANY: String = String::new();
+    Some(n.var.as_ref().filter(|v| !v.starts_with('\u{0}')).unwrap_or(&ANY))
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_shortest_path_is_read_as_an_expression"
+fn = "what_it_cannot_be_is_refused_by_name"
+expect = "`shortestPath((:A)-[:R*]->(b))` is read as"
+
+[[canary]]
+name = "d3-shortest-expr-gives-no-null-for-a-null-end"
+gate = "D3"
+what = "allShortestPaths from or to a null is an empty list, as if there were two nodes and no path between them"
+file = "crates/engram-cypher/src/clause/shortest.rs"
+old = '''
+        let no_end = Expr::Or(Box::new(is_null(from)), Box::new(is_null(to)));
+'''
+new = '''
+        let no_end = Expr::And(Box::new(is_null(from)), Box::new(is_null(to)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_shortest_path_is_an_expression"
+fn = "no_path_is_null_and_no_paths_are_an_empty_list"
+expect = "a null end:"
+
+[[canary]]
+name = "d3-shortest-expr-searches-for-an-unbound-end"
+gate = "D3"
+what = "a shortest path whose end the row does not bind is searched to every node, and not refused by the end's name"
+file = "crates/engram-graph/src/interp/shortest_expr.rs"
+old = '''
+        None => Err(EvalError::UnknownVar(name.to_string())),
+'''
+new = '''
+        None if name.is_empty() => Err(EvalError::UnknownVar(name.to_string())),
+        None => Ok(None),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_shortest_path_is_an_expression"
+fn = "an_unbound_end_is_refused_by_its_name"
+expect = "a search with no end was made"
+
+[[canary]]
+name = "d3-shortest-expr-is-answered-to-a-session-that-sees-part"
+gate = "D3"
+what = "a shortest path with a name is not refused to a session some labels or types are hidden from"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+        if path.shortest.is_some() {
+            return Err(self.row_refused("a shortest path"));
+'''
+new = '''
+        if path.shortest.is_some() && path.var.is_none() {
+            return Err(self.row_refused("a shortest path"));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_shortest_path_is_an_expression"
+fn = "a_session_that_sees_part_is_refused_it"
+expect = "a session that sees part was answered"
+
+[[canary]]
+name = "d3-shortest-expr-leaves-an-end-open-for-many-rows"
+gate = "D3"
+what = "a shortest path asked for row after row is searched once from one end to every node"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if path.shortest.is_some() {
+        return None;
+    }
+    if decorr_repeats(site) < DECORR_MIN_REPEATS {
+'''
+new = '''
+    if decorr_repeats(site) < DECORR_MIN_REPEATS {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_shortest_path_is_an_expression"
+fn = "many_rows_do_not_leave_an_end_open"
+expect = "a shortest path was searched with an end left open"
+
+[[canary]]
+name = "d3-shortest-expr-walks-every-way-to-an-end-none-leads-to"
+gate = "D3"
+what = "allShortestPaths walks every way there is where its first search found no path"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                            None if rows.is_empty() && !graph.records_hop_reads() => Some(0),
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_shortest_path_is_an_expression"
+fn = "no_way_to_an_end_is_known_from_one_search"
+expect = "every way was walked to an end none leads to"
+
+[[canary]]
+name = "d3-shortest-expr-written-twice-is-two"
+gate = "D3"
+what = "a shortest path is named by where it stands, so an ORDER BY that repeats a grouping key is not known as it"
+file = "crates/engram-cypher/src/clause/shortest.rs"
+old = '''
+        path.var = Some(PATH.to_string());
+'''
+new = '''
+        path.var = Some(format!("{PATH}{at}"));
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_shortest_path_is_read_as_an_expression"
+fn = "written_twice_it_is_one_expression"
+expect = "one expression written twice is read as two"
+
+[[canary]]
+name = "d3-shortest-expr-looks-for-a-way-from-a-node-to-itself"
+gate = "D3"
+what = "a shortest path whose two ends are one node is searched for, over every way from it, and not refused"
+file = "crates/engram-graph/src/interp/shortest_expr.rs"
+old = '''
+    if first.is_some() && first == second && !may_have_no_step {
+'''
+new = '''
+    if first.is_some() && first == second && !may_have_no_step && from.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_shortest_path_is_an_expression"
+fn = "an_end_is_a_node_and_not_the_other_end"
+expect = "a way from a node to itself was searched for"
+
+[[canary]]
+name = "d3-shortest-expr-walks-on-from-a-path-of-no-step"
+gate = "D3"
+what = "a shortest path that may have no relationship walks every way from a node back to itself"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let max = if min == 0 && shortest_expr::begins_where_it_ends(path, seed) { Some(0) } else { max };
+'''
+new = '''
+        let max = if min == 0 && max == Some(0) && shortest_expr::begins_where_it_ends(path, seed) { Some(0) } else { max };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_shortest_path_is_an_expression"
+fn = "a_node_is_its_own_path_of_no_step"
+expect = "every way back was walked"

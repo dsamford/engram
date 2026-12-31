@@ -33,10 +33,10 @@ gate = "D3"
 what = "nullIf answers its first argument where the two are equal, never null"
 file = "crates/engram-cypher/src/parser.rs"
 old = '''
-                arms: vec![(Expr::Bin(BinOp::Eq, Box::new(a.clone()), Box::new(b)), Expr::Null)],
+                arms: vec![(Expr::Bin(BinOp::Eq, Box::new(compared), Box::new(b)), Expr::Null)],
 '''
 new = '''
-                arms: vec![(Expr::Bin(BinOp::Eq, Box::new(a.clone()), Box::new(b)), a.clone())],
+                arms: vec![(Expr::Bin(BinOp::Eq, Box::new(compared), Box::new(b)), a.clone())],
 '''
 
 [[canary.must_fail]]

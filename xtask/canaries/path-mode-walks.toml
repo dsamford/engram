@@ -1,0 +1,117 @@
+# What a path that is walked may pass again, by its mode, and what the paths of a MATCH may
+# share.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-path-modes-a-walk-looks-back"
+gate = "D3"
+what = "a path under REPEATABLE ELEMENTS goes over no relationship twice"
+file = "crates/engram-graph/src/interp/match_paths/path_modes.rs"
+old = '''
+            PathMode::Walk => Vec::new(),
+            PathMode::Trail | PathMode::Acyclic => self.chain(at),
+'''
+new = '''
+            PathMode::Walk | PathMode::Trail | PathMode::Acyclic => self.chain(at),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_mode_walks_what_its_definition_says"
+fn = "each_mode_answers_what_its_definition_says"
+expect = "every path of graph"
+
+[[canary]]
+name = "d3-path-modes-repeatable-paths-share-nothing"
+gate = "D3"
+what = "the paths of a MATCH under REPEATABLE ELEMENTS go over no relationship of one another"
+file = "crates/engram-graph/src/interp/match_paths/path_modes.rs"
+old = '''
+    if path.mode == PathMode::Walk {
+        return Vec::new();
+    }
+'''
+new = '''
+    if path.mode == PathMode::Walk && own.is_empty() {
+        return Vec::new();
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_mode_walks_what_its_definition_says"
+fn = "the_paths_of_a_match_share_what_its_mode_lets_them"
+expect = "each path goes over any"
+
+[[canary]]
+name = "d3-path-modes-a-third-path-goes-over-the-first"
+gate = "D3"
+what = "a path of a MATCH is kept off the relationships of the path before it alone"
+file = "crates/engram-graph/src/interp/match_paths/path_modes.rs"
+old = '''
+    own.extend_from_slice(before);
+'''
+new = '''
+    own.extend_from_slice(&before[..0]);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_mode_walks_what_its_definition_says"
+fn = "the_paths_of_a_match_share_what_its_mode_lets_them"
+expect = "the third path goes over none of the first's"
+
+[[canary]]
+name = "d3-path-modes-an-acyclic-path-comes-back-to-its-first-node"
+gate = "D3"
+what = "an ACYCLIC path passes no node twice but its first, at which it may end"
+file = "crates/engram-graph/src/interp/match_paths/path_modes.rs"
+old = '''
+        let mut nodes: Vec<u64> = before.iter().map(|i| self.links[*i].node).collect();
+'''
+new = '''
+        let mut nodes: Vec<u64> = before.iter().skip(1).map(|i| self.links[*i].node).collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_mode_walks_what_its_definition_says"
+fn = "an_acyclic_path_does_not_end_where_it_began"
+expect = "none back to its first node"
+
+[[canary]]
+name = "d3-path-modes-an-acyclic-path-passes-a-node-again"
+gate = "D3"
+what = "an ACYCLIC path passes a node it has passed"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+            if passed.binary_search(&e.peer).is_ok() {
+'''
+new = '''
+            if passed.binary_search(&e.peer).is_ok() && passed.len() > 2 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_mode_walks_what_its_definition_says"
+fn = "each_mode_answers_what_its_definition_says"
+expect = "every path of graph"
+
+[[canary]]
+name = "d3-path-modes-a-row-is-made-on-no-meter"
+gate = "D3"
+what = "what the row of a walked path copies is not charged while the row is made"
+file = "crates/engram-graph/src/interp/match_paths/path_modes.rs"
+old = '''
+        self.making.meter.to(self.making.bytes)
+'''
+new = '''
+        self.making.meter.to(0)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walk_that_may_recur_is_ended_by_its_share"
+fn = "a_walk_is_refused_past_its_share_by_its_links_and_by_its_row"
+expect = "the row of a path is charged as it is made"

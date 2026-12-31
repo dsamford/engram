@@ -1,0 +1,39 @@
+# A connection the server has closed runs nothing more (ledger L-2769), under
+# one gate of ServerSeam's: each reader looks for the close last before it
+# hands on what it read.
+
+[[canary]]
+name = "d3-l2769-a-closed-connections-reader-hands-on-what-it-read"
+gate = "D3"
+what = "a plaintext connection's reader does not look for a close before it hands on what it read, so one more statement is run, committed and answered after the close returned (ledger L-2769)"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                    if registered.closed() {
+'''
+new = '''
+                    if registered.closed() && n == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "a_connection_closed_by_its_server::a_message_a_plaintext_reader_holds_as_its_connection_is_closed_is_not_run"
+expect = "a closed connection's statement was run"
+
+[[canary]]
+name = "d3-l2769-a-closed-tls-connections-reader-hands-on-what-it-read"
+gate = "D3"
+what = "a TLS connection's reader does not look for a close before it hands on what it decrypted, so one more statement is run, committed and answered after the close returned (ledger L-2769)"
+file = "crates/engram-server/src/tls.rs"
+old = '''
+                if registered.closed() {
+'''
+new = '''
+                if registered.closed() && plain.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "a_connection_closed_by_its_server::a_message_a_tls_reader_holds_as_its_connection_is_closed_is_not_run"
+expect = "a closed connection's statement was run"

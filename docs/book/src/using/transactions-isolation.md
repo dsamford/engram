@@ -9,25 +9,31 @@ under a limit".
 
 The commit check catches changes to rows you **read**. It catches rows that appear
 later only for some conditions. These are the cases it misses. In each one, two
-transactions both check, both find nothing, both write, and **both commit**:
+transactions check, both write something the other's check would have found, and
+**both commit**:
 
 | the check | why it is missed |
 |---|---|
-| `MATCH (b:Booking) WHERE b.day = 3 RETURN b` in a statement that only reads, then a write | an equality or `IN` list in `WHERE` is recorded only by a statement that writes |
-| `MATCH (b:Booking) WHERE b.day = $day` in a statement that **writes**, when `day` has a range index and the label has 512 nodes or more | a single equality that a declared range index answers is not recorded. An `IN` list, a value taken from an earlier row, and a map are |
+| `MATCH (b:Booking) WHERE b.day = 3 RETURN b` in a statement that only reads and finds some, then a write that rests on **how many** there are | bookings added meanwhile are not noticed. Use a map, or count and write in one statement |
 | `UNWIND $rows AS r MATCH (b:Booking {day: r.day}) RETURN b` in a statement that only reads, then a write | a map whose value comes from a row is recorded only by a statement that writes. So another session can create that key meanwhile. A plain index on `day` does not change this, and neither does writing it as `WHERE b.day = r.day`. With a uniqueness constraint on `day`, the map is checked |
-| `WHERE b.day = 3 OR b.room = 7`, in any statement | an `OR` is recorded only if every branch fixes the same property |
-| `MATCH (b:Booking) WHERE b.start > 9 …`, in any statement | a range or other comparison is not recorded |
+| `WHERE b.day = 3 OR b.room = 7`, in any statement | an `OR` is recorded only if every branch fixes the same property, unless another equality stands beside it with `AND`. In a statement that only reads, it also needs a range index on that property. For several values of one property write a list, `b.day IN [3, 4]`, which is recorded where it finds none |
+| `MATCH (b:Booking) WHERE b.start > 9 …`, in any statement. The same for `STARTS WITH`, `CONTAINS`, `IS NULL` and `<>` | a range or other comparison **alone** is not recorded. Only `=` and a list of values are |
 | `WHERE NOT EXISTS { (:Lock) }` | a label with no property values is not recorded there |
-| `MATCH (d:Depot {n: 9}) WHERE d.open = true`, and the same with `OPTIONAL MATCH` or in a subquery | a map beside a `WHERE` in the same clause is not recorded |
+| `EXISTS { MATCH (d:Depot {n: 9}) WHERE d.open = true }`, and the same in `COUNT { }` or a pattern comprehension | a map beside a `WHERE` inside such a body is not recorded |
 | `MATCH (x)-[:STOWED_IN]->(:Depot {n: 9})`, while no such depot exists and other `STOWED_IN` relationships do | the search starts from the depot, finds none and records nothing |
 
 What to do, best first:
 
 1. **Declare a uniqueness constraint** on what must not appear twice. However each
-   session looked first, only one of them can commit the value.
-2. **Write the condition as a map in the pattern**, with a literal or a parameter and no
-   `WHERE` beside it: `MATCH (b:Booking {day: $day})`. This is recorded.
+   session looked first, only one of them can commit the value. Two exceptions: on
+   relationships it has [gaps](./schema-constraints.md#on-relationships), and under
+   [`--bulk-ingest`](./bulk-loading-bulk-ingest.md#what-changes) it does not protect
+   writes that overlap.
+2. **Write the condition in a form that is [recorded](#conditions-that-are-recorded)**,
+   with a literal or a parameter. If your write rests on there being none, any of these
+   forms is recorded. If it rests on how many there are, write the condition as a map with
+   no `WHERE` beside it, `MATCH (b:Booking {day: $day})`, or look and write in one
+   statement.
 3. **`MERGE` the thing** instead of checking and creating.
 4. **Make both transactions write one common node**, such as a counter for the day.
    Two writes to one node always conflict.
@@ -66,7 +72,7 @@ How much of a node a read holds depends on the statement:
 |---|---|
 | in a statement that also writes, a node its `MATCH` starts from | the properties and labels the statement uses |
 | either end of a relationship that `CREATE` or `MERGE` adds between two matched nodes | the properties the statement uses, the pattern's label, or a delete of the node |
-| any other read: a statement that only reads, or a node reached by a hop | anything on the node |
+| any other read: a node that `MERGE` finds, a node reached by a hop, or a statement that only reads | anything on the node |
 
 A statement uses the whole node if it returns, passes on or inspects it as a whole:
 `n`, `properties(n)`, `keys(n)`, `n[$k]`, `n {.*}`, `SET n = map`, `labels(n)` or
@@ -81,6 +87,9 @@ CREATE (:Audit {account: a.id})
 
 The same work in two statements of one transaction does conflict, because the first
 only reads.
+
+A `MERGE` that finds its node conflicts with any change to that node, even to a
+property it does not name. The retry gets through when the transaction is short.
 
 ### Relationships
 
@@ -136,7 +145,9 @@ default. These forms are recorded:
 | the start of an `EXISTS { }`, `COUNT { }` or pattern comprehension that is not bound outside, with a map, and with no `WHERE` of its own | the label and the values |
 | the far end of such a path, or of a `WHERE` pattern, when an index on that end is used to start from it | the end's label and values. A new node that matches refuses the commit even if nothing connects to it |
 | `MERGE (n:P {id: 1})` | the label and the values, for each row |
-| in a statement that **writes**: an equality or `IN` list on the start in `WHERE`, or `OR`s in which every branch fixes the same property. The [equality that an index answers](#what-can-still-go-wrong) is the exception | one condition for each value. More values than fit hold the whole label |
+| in a statement that **writes**: an equality or `IN` list on the start in `WHERE`, or `OR`s in which every branch fixes the same property | one condition for each value. More values than fit hold the whole label |
+| in a statement that **writes**: a map with a `WHERE` beside it, in `MATCH` or `OPTIONAL MATCH` | the map's values and the equalities and lists of the `WHERE`, whatever it found |
+| in a statement that **only reads**: an equality or `IN` list in `WHERE`, or a map with a `WHERE` beside it, that found nothing | recorded. A new node that matches refuses the commit |
 | in a statement that **only reads**: `OR`s in which every branch fixes the same property, when a range index on it answers the lookup | one condition for each value, if they fit. Otherwise nothing |
 
 A change to an existing node counts too, if the node comes to match. A changed node
@@ -165,26 +176,47 @@ In the last form, a map on the relationship is not part of the check. Another
 session's relationship of that type to a matching end refuses the commit even if its
 map differs. The retry then creates its own.
 
-## When the check is skipped
+## Large transactions, and large loads beside them
 
-Conditions are **not tested**, and only reads and ranges are, when:
+**A transaction holds up to 10,000 conditions one by one**, over all its statements, and
+many more [in a compact form](../reference/constants.md#storage). The compact form can refuse a commit without
+need, and never misses one. So a `MERGE` of 50,000 new keys is refused if another
+session created one of them meanwhile, and not for some other key of the label. Past
+both numbers it holds the whole label: any new node of the label then refuses it.
 
-- other sessions have committed more than 4,096 changed node records in your
-  database since the transaction began; or
-- the transaction is older than the last 65,536 keys committed in the whole store,
-  across all tenants.
+Numbers, strings, booleans, dates, times and durations have a compact form, and so do
+lists of them. A map, a vector, NaN, and a list that holds a null do not. Past the first
+10,000, a condition on such a value alone holds the whole label.
 
-Also, one transaction records at most 10,000 conditions. A transaction that looks up
-more than 10,000 different values by a map, such as one long `UNWIND … MATCH (n:P {id: r.id})`,
-is not protected against another session creating one of the rest. Split such work into
-smaller transactions, or declare a uniqueness constraint.
+**Beside a large load**, a commit tests its conditions in a few rounds, each over
+what was committed since the last. If the last round still leaves more than 4,096 new node
+records to test, the commit is refused with an error that drivers retry.
 
-So **a long transaction on a busy store is not protected from phantoms**. Keep
-transactions short, and use a constraint for what must hold. The skips are counted:
+## A transaction older than the commit window
 
-- `engram_store_precision_skipped_over_the_cap_total`
-- `engram_store_precision_skipped_no_window_total`
-- `engram_store_precision_skipped_predicates_total`
+The store remembers the last 65,536 keys committed, across all tenants. This is the
+**commit window**. A transaction that began before it is checked too. **What it recorded is
+checked, or the commit is refused.** Its commit finds what changed in the store itself,
+which takes longer:
+
+- To test its conditions, it reads the node records of its namespace that are in memory, or
+  in a file that holds anything written since it began. After a full compaction that is all
+  of them.
+- One such commit reads at a time for each database. Together they take at most a quarter of
+  the server's workers, and at least one. The others wait their turn. If half the workers
+  already wait, the commit is refused with an error that drivers retry.
+- A `COMMIT` that reads or waits this way ends at its timeout, or when its client goes
+  away. Nothing is then published.
+- If too much is still left to compare, the commit is refused with an error that drivers
+  retry.
+
+So keep transactions short for speed. For a key that must stay unique, declare a
+uniqueness constraint. On relationships it has [gaps](./schema-constraints.md#on-relationships).
+
+Two counters show what old ones cost:
+
+- `engram_store_commits_that_walked_total`: the commits that read the store this way
+- `engram_store_records_walked_by_commits_total`: the records they read
 
 See [Counters](../reference/observability.md).
 

@@ -43,6 +43,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+pub(crate) mod ends;
+pub(crate) mod listing;
+
 use engram_authz::{PeerCert, PolicySnapshot, Standing, Validity};
 use engram_key::Realm;
 use engram_observe::sometimes;
@@ -87,6 +90,10 @@ pub enum StopReason {
     /// (ledger L-1743). A session the certificate logged on has expired with
     /// it ([`StopReason::Expired`]).
     CertificateExpired,
+    /// Somebody ended its transaction with `TERMINATE TRANSACTIONS`.
+    Terminated,
+    /// A graph it stood on was dropped, or its keys destroyed.
+    GraphGone,
 }
 
 impl StopReason {
@@ -102,6 +109,8 @@ impl StopReason {
             StopReason::ReadTimeout => 8,
             StopReason::CertificateRevoked => 9,
             StopReason::CertificateExpired => 10,
+            StopReason::Terminated => 11,
+            StopReason::GraphGone => 12,
         }
     }
 
@@ -117,6 +126,8 @@ impl StopReason {
             8 => StopReason::ReadTimeout,
             9 => StopReason::CertificateRevoked,
             10 => StopReason::CertificateExpired,
+            11 => StopReason::Terminated,
+            12 => StopReason::GraphGone,
             _ => return None,
         })
     }
@@ -137,6 +148,8 @@ impl StopReason {
             StopReason::ReadTimeout => "stopped: read timeout",
             StopReason::CertificateRevoked => "stopped: certificate revoked",
             StopReason::CertificateExpired => "stopped: certificate expired",
+            StopReason::Terminated => "stopped: terminated",
+            StopReason::GraphGone => "stopped: graph gone",
         }
     }
 
@@ -192,7 +205,7 @@ impl StopReason {
             StopReason::ReadTimeout => (
                 "Neo.ClientError.Transaction.Terminated",
                 "the statement was cancelled: the server's read timeout closed its connection, which had sent \
-                 nothing for that long with nothing running (--read-timeout-secs)",
+                 nothing for that long with nothing running (--read-timeout-secs, the setting `read_timeout`)",
             ),
             StopReason::CertificateRevoked => (
                 "Neo.ClientError.Security.Unauthorized",
@@ -204,7 +217,41 @@ impl StopReason {
                 "this connection's client certificate expired while the statement ran, and it was cancelled: \
                  the session has ended",
             ),
+            // Neo4j's words for one ended by TERMINATE TRANSACTIONS.
+            StopReason::Terminated => (
+                "Neo.ClientError.Transaction.Terminated",
+                "The transaction has been terminated. Retry your operation in a new transaction, and you should \
+                 see a successful result. Explicitly terminated by the user.",
+            ),
+            StopReason::GraphGone => (
+                "Neo.ClientError.Transaction.Terminated",
+                "The transaction has been terminated: a graph it stood on is served no more. Nothing it had not \
+                 committed took effect.",
+            ),
         }
+    }
+}
+
+impl StopReason {
+    /// [`StopReason::failure`] of a statement that had committed some of what it
+    /// wrote before it was stopped, `stands` saying what: without advice to run it
+    /// again, and with a code no driver does. A code that says the credential ran
+    /// out is one a driver may run again with another, and the transient one of a
+    /// close is to some: such a statement is answered as terminated.
+    #[must_use]
+    pub fn failure_where_some_stands(self, stands: &str) -> (&'static str, String) {
+        let (code, said) = match self {
+            StopReason::Terminated => {
+                (self.failure().0, "The transaction has been terminated. Explicitly terminated by the user.")
+            }
+            _ => self.failure(),
+        };
+        let code = if code.starts_with("Neo.ClientError.Transaction.") {
+            code
+        } else {
+            StopReason::Terminated.failure().0
+        };
+        (code, format!("{}. {stands}", said.trim_end_matches('.')))
     }
 }
 
@@ -273,6 +320,16 @@ struct Now {
     opened: bool,
     /// The place is in the registry.
     registered: bool,
+    /// The transactions the connection has had, and the statements: what
+    /// their ids are made from.
+    transactions: u64,
+    statements: u64,
+    /// The transaction its BEGIN opened, until it ends.
+    open: Option<listing::Open>,
+    /// What its session says of itself, for a listing; `None` until it has.
+    told: Option<Arc<listing::Told>>,
+    /// The results its client has not read, each until its session ends it.
+    unread: Vec<ends::Unread>,
 }
 
 /// The statement a connection is running.
@@ -282,6 +339,10 @@ struct Running {
     deadline: Option<Deadline>,
     realm: Realm,
     standing: Option<Arc<Standing>>,
+    /// The number of the transaction it runs in, among its connection's.
+    transaction: u64,
+    /// Its text, once its session has told it.
+    says: Option<listing::Says>,
 }
 
 impl StatementHandle {
@@ -430,6 +491,9 @@ pub struct StatementRegistry {
     /// Why every statement stops from now on, once the server has stopped
     /// waiting for them ([`StatementRegistry::stop_all`]); `0` until then.
     closed: AtomicU8,
+    /// What the ids of its transactions are made under
+    /// ([`StatementRegistry::with_transaction_ids`]).
+    ids: Option<listing::IdKey>,
 }
 
 impl std::fmt::Debug for StatementRegistry {
@@ -453,6 +517,7 @@ impl StatementRegistry {
             timeout_ms: statement_timeout_ms,
             realm_timeout_ms: BTreeMap::new(),
             closed: AtomicU8::new(0),
+            ids: None,
         }
     }
 
@@ -565,12 +630,20 @@ impl StatementRegistry {
             }
             handle.reason.store(0, Ordering::Release);
             handle.cancel.store(false, Ordering::Release);
+            let transaction = now.transaction_of_the_next();
+            now.statements += 1;
             now.running = Some(Running {
                 started_ms,
                 deadline,
                 realm: start.realm,
                 standing: start.standing,
+                transaction,
+                says: None,
             });
+            // Its transaction was terminated since its session last looked.
+            if now.open.as_ref().is_some_and(|o| o.terminated) {
+                handle.stop_running(&now, StopReason::Terminated);
+            }
             // Its transaction may have run out before it began.
             if let Some(d) = deadline.filter(|d| started_ms >= d.at_ms) {
                 handle.stop_running(&now, d.why);
@@ -684,6 +757,13 @@ impl StatementRegistry {
             sometimes!("bolt.a disconnect stopped its connection's running statement", true);
         }
         n
+    }
+
+    /// The program that holds `connection` stops the statement it is running,
+    /// for `why`. `false` where none is, and then the next one is not touched.
+    pub fn stop_on(&self, connection: u64, why: StopReason) -> bool {
+        let handle = self.shard(connection).connections.get(&connection).map(Arc::clone);
+        handle.is_some_and(|h| h.stop(why))
     }
 
     /// Whether `connection` has a statement running now: its client is
@@ -866,23 +946,36 @@ impl Drop for RunningStatement {
         let leaves = {
             let mut now = self.handle.lock();
             now.running = None;
-            !now.opened && now.registered
+            now.done()
         };
-        // A place no server opened, or one it has forgotten since, leaves
-        // the registry with its statement: under the shard's lock and then
-        // the place's, the order every other path takes them in.
         if leaves {
-            if let Some(registry) = self.handle.registry.upgrade() {
-                let connection = self.handle.connection;
-                let mut shard = registry.shard(connection);
-                let mut now = self.handle.lock();
-                let ours = shard.connections.get(&connection).is_some_and(|h| Arc::ptr_eq(h, &self.handle));
-                if ours && !now.opened && now.running.is_none() {
-                    now.registered = false;
-                    drop(now);
-                    shard.connections.remove(&connection);
-                }
-            }
+            self.handle.leave();
+        }
+    }
+}
+
+impl Now {
+    /// Whether the place has nothing left to be kept for: no server opened it,
+    /// or one has forgotten it since, and no statement runs on it nor is a
+    /// transaction open.
+    fn done(&self) -> bool {
+        !self.opened && self.registered && self.running.is_none() && self.open.is_none()
+    }
+}
+
+impl StatementHandle {
+    /// Take a place that is [`Now::done`] out of the registry: under the
+    /// shard's lock and then the place's, the order every other path takes
+    /// them in.
+    fn leave(self: &Arc<Self>) {
+        let Some(registry) = self.registry.upgrade() else { return };
+        let mut shard = registry.shard(self.connection);
+        let mut now = self.lock();
+        let ours = shard.connections.get(&self.connection).is_some_and(|h| Arc::ptr_eq(h, self));
+        if ours && now.done() {
+            now.registered = false;
+            drop(now);
+            shard.connections.remove(&self.connection);
         }
     }
 }
@@ -1013,7 +1106,10 @@ pub enum LaneClass {
     /// A connection's handshake, a session's setup and end (HELLO, LOGON,
     /// LOGOFF, GOODBYE, RESET, ROUTE, TELEMETRY), a transaction's BEGIN and
     /// ROLLBACK, and the COMMIT of a transaction that ran no statement or
-    /// reads alone: what runs no statement and publishes nothing. Not a
+    /// reads alone: what runs no statement and publishes nothing. And the
+    /// two statements that ask what the server runs, or stop it, where they
+    /// end as soon as they have looked
+    /// ([`engram_cypher::asks_of_transactions_alone`]). Not a
     /// BEGIN naming `engram.asOf`, which builds its point-in-time view as it
     /// begins: heavy.
     Setup,
@@ -1313,6 +1409,12 @@ impl LaneWatch {
     /// The class of the RUN whose text `text` holds whole: lexed once, or
     /// taken from the last text classed when it is the same.
     fn text_class(&mut self) -> LaneClass {
+        // Who asks what runs, or stops it, asks when every worker is taken.
+        // Neither runs a query, nor publishes anything of its transaction's.
+        if std::str::from_utf8(&self.text).is_ok_and(engram_cypher::asks_of_transactions_alone) {
+            self.last_run = LaneClass::Setup;
+            return LaneClass::Setup;
+        }
         let digest = blake3::hash(&self.text);
         let mut key = [0u8; 16];
         key.copy_from_slice(&digest.as_bytes()[..16]);

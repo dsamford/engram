@@ -598,6 +598,8 @@ fn serve_paged_keyed(sec: SecurityConfig, data: &Path) -> (Served, Store, Arc<At
         paged_dir: Some(data.to_path_buf()),
         paged_spill_cache: Some(cache),
         maintenance_tick: Duration::from_millis(150),
+        // The test's volume is whatever it is.
+        backup_reserve_mb: Some(0),
         ..ServerConfig::default()
     };
     let served = store.clone();

@@ -1,0 +1,109 @@
+# A purge that fails: what is counted, what is said, and what still waits.
+
+[[canary]]
+name = "d3-purge-a-dropped-database-is-told-as-purged-once-one-is-asked"
+gate = "D3"
+what = "the figure of dropped databases whose rows are still in the files falls to 0 as their purge is asked, and stays there while it fails"
+file = "crates/engram-server/src/databases/drops.rs"
+old = '''
+        waiting.asked.extend(asked);
+'''
+new = '''
+        waiting.asked.extend(asked.into_iter().take(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_purge_that_fails_is_seen"
+fn = "a_purge_that_fails_is_counted_says_why_and_leaves_what_waits_for_it_counted"
+expect = "a dropped database counts as purged though its purge failed"
+
+[[canary]]
+name = "d3-purge-a-failed-try-is-not-counted"
+gate = "D3"
+what = "a purge that failed is tried again with nothing counted and no line that says so"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                        if let Some(why) = PagedPurge::why_it_failed(p) {
+'''
+new = '''
+                        if let Some(why) = PagedPurge::why_it_failed(p).filter(|_| purge_wait.is_zero()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_purge_that_fails_is_seen"
+fn = "a_purge_that_fails_is_counted_says_why_and_leaves_what_waits_for_it_counted"
+expect = "a try of a purge that failed is not counted"
+
+[[canary]]
+name = "d3-purge-one-owed-has-no-age"
+gate = "D3"
+what = "a purge that hangs or fails for hours reads as one that was asked just now"
+file = "crates/engram-server/src/purge_age.rs"
+old = '''
+        at_ms.saturating_sub(*self.since.get_or_insert(at_ms)).max(1)
+'''
+new = '''
+        at_ms.saturating_sub(*self.since.insert(at_ms)).max(1)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "purge_age::tests::the_age_grows_while_a_purge_is_owed_and_begins_anew_once_one_finishes"
+expect = "one that is not done grows old"
+
+[[canary]]
+name = "d3-purge-one-that-ended-in-a-panic-is-tried-by-nobody"
+gate = "D3"
+what = "a purge whose compaction panicked stays owed until somebody drops another database or the server is started anew"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                        purge_hand.ask_again(n);
+'''
+new = '''
+                        let _ = n;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_purge_nobody_tries_is_asked_again"
+fn = "a_purge_whose_pass_panicked_is_done_by_the_second_try_and_there_is_no_third"
+expect = "a purge whose pass ended in a panic is tried by nobody"
+
+[[canary]]
+name = "d3-purge-one-is-asked-again-beside-a-merge"
+gate = "D3"
+what = "a purge is asked again while a merge runs or the server stops, and the store is sealed and spilled for it at every wake"
+file = "crates/engram-server/src/purge_age.rs"
+old = '''
+        if !may || at_ms.saturating_sub(since) < self.pause() {
+'''
+new = '''
+        if (!may && at_ms == 0) || at_ms.saturating_sub(since) < self.pause() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "purge_age::tests::no_try_comes_beside_a_merge_or_as_the_server_stops"
+expect = "a purge was asked again beside a merge or a stop"
+
+[[canary]]
+name = "d3-purge-a-callers-is-taken-for-lost"
+gate = "D3"
+what = "a caller that deletes for longer than a minute has the whole store rewritten beside it, again and again until it is done"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let due = |graph: &(engram_key::Realm, engram_key::Namespace)| !owed.unasked.contains_key(graph);
+'''
+new = '''
+        let due = |_: &(engram_key::Realm, engram_key::Namespace)| true;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "purge_age::tests::a_purge_whose_caller_still_works_is_not_lost"
+expect = "a purge was taken for lost while its caller still works"

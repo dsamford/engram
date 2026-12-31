@@ -1,0 +1,20 @@
+# An index built again and given up is counted and said, under the gate of the
+# indexes built again in the background.
+
+[[canary]]
+name = "d3-recount-an-index-given-up-is-not-told-of"
+gate = "D3"
+what = "an index that is given up until the next start is counted as one still to be built, and nothing says that it is not"
+file = "crates/engram-graph/src/recount.rs"
+old = '''
+        out.given_up = self.note_given_up_among(&owed);
+'''
+new = '''
+        let _ = self.note_given_up_among(&owed);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "recount_tests::an_index_that_is_given_up_is_not_tried_for_ever"
+expect = "an index that is given up is not told of, or at every visit"

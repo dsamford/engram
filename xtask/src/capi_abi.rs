@@ -116,6 +116,26 @@ const SCALARS: &[(&str, &str)] = &[
 /// A parameter list: each parameter's C type, and its name.
 type Params = Vec<(String, String)>;
 
+/// A function of the host's that the ABI takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Callback {
+    /// The C name of its type.
+    name: &'static str,
+    /// The C return type.
+    ret: &'static str,
+    /// The heading it stands under in the header.
+    title: &'static str,
+    params: Params,
+    docs: Vec<String>,
+}
+
+/// The callbacks there are: the Rust name of each one's type, its C name, its
+/// return type as Rust writes it and as C does, and its heading.
+const CALLBACKS: &[(&str, &str, Option<&str>, &str, &str)] = &[
+    ("EngramLogCallback", "engram_log_callback", None, "void", "The log callback"),
+    ("EngramEmbedCallback", "engram_embed_callback", Some("i32"), "int32_t", "The embedding callback"),
+];
+
 /// A canary for the error codes: what it is, the codes after the change, and
 /// whether the change is one the rule allows.
 type CodeCase = (&'static str, Vec<(String, u32)>, bool);
@@ -160,9 +180,7 @@ struct Code {
 struct Source {
     preamble: Vec<String>,
     aliases: Vec<Alias>,
-    /// The log callback's C parameter list.
-    callback: Vec<(String, String)>,
-    callback_docs: Vec<String>,
+    callbacks: Vec<Callback>,
     constants: Vec<Constant>,
     codes: Vec<Code>,
     /// `(title, the file's own documentation, its functions)`.
@@ -232,14 +250,18 @@ fn c_type(ty: &[(RustToken, usize)], aliases: &BTreeMap<String, String>) -> Resu
     let refused = || {
         format!(
             "`{}` is outside the ABI's vocabulary: the scalars u8 i32 u32 i64 u64 f64 usize, `*const u8`, `*const \
-             f32`, `*mut` of a scalar or a handle, `*mut *const u8`, `*mut c_void`, a handle type, and the log \
-             callback",
+             f32`, `*mut` of a scalar or a handle, `*mut *const u8`, `*mut c_void`, a handle type, and the \
+             callbacks",
             words.join(" ")
         )
     };
     match words.as_slice() {
-        ["EngramLogCallback"] => Ok("engram_log_callback".to_string()),
-        [w] => named(w).ok_or_else(refused),
+        [w] => CALLBACKS
+            .iter()
+            .find(|(rust, ..)| rust == w)
+            .map(|(_, c, ..)| (*c).to_string())
+            .or_else(|| named(w))
+            .ok_or_else(refused),
         ["*", "const", "u8"] => Ok("const uint8_t *".to_string()),
         ["*", "const", "f32"] => Ok("const float *".to_string()),
         ["*", "mut", "c_void"] => Ok("void *".to_string()),
@@ -249,12 +271,41 @@ fn c_type(ty: &[(RustToken, usize)], aliases: &BTreeMap<String, String>) -> Resu
     }
 }
 
+/// What a callback may take besides the vocabulary: arrays of the library's
+/// it reads, and room of the library's it writes numbers to. Never an
+/// export's, which hands a caller no array of pointers and takes no room for
+/// floats.
+fn callback_type(ty: &[(RustToken, usize)], aliases: &BTreeMap<String, String>) -> Result<String, String> {
+    let star = |i: usize| punct(ty.get(i), '*');
+    let word = |i: usize| ident(ty.get(i));
+    if ty.len() == 5 && star(0) && word(1) == Some("const") && star(2) && word(3) == Some("const") && word(4) == Some("u8")
+    {
+        return Ok("const uint8_t *const *".to_string());
+    }
+    if ty.len() == 3 && star(0) && word(1) == Some("const") && word(2) == Some("usize") {
+        return Ok("const size_t *".to_string());
+    }
+    if ty.len() == 3 && star(0) && word(1) == Some("mut") && word(2) == Some("f32") {
+        return Ok("float *".to_string());
+    }
+    c_type(ty, aliases)
+}
+
 /// A parameter list's tokens — what is between the parentheses — as
 /// `(C type, name)`.
-fn params(
+fn params(tokens: &[(RustToken, usize)], aliases: &BTreeMap<String, String>) -> Result<Params, String> {
+    params_by(tokens, aliases, c_type)
+}
+
+/// Reads one type's tokens, by the aliases there are.
+type TypeReader = fn(&[(RustToken, usize)], &BTreeMap<String, String>) -> Result<String, String>;
+
+/// [`params`], each type read by `read`.
+fn params_by(
     tokens: &[(RustToken, usize)],
     aliases: &BTreeMap<String, String>,
-) -> Result<Vec<(String, String)>, String> {
+    read: TypeReader,
+) -> Result<Params, String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -276,7 +327,7 @@ fn params(
             }
             end += 1;
         }
-        let ty = c_type(&tokens[start..end], aliases).map_err(|e| format!("parameter `{name}`: {e}"))?;
+        let ty = read(&tokens[start..end], aliases).map_err(|e| format!("parameter `{name}`: {e}"))?;
         out.push((ty, name.to_string()));
         i = end + 1;
     }
@@ -688,11 +739,18 @@ fn aliases(text: &str) -> (Vec<Alias>, BTreeMap<String, String>, Vec<String>) {
     (out, map, findings)
 }
 
-/// The log callback's parameters, from its `pub type … = Option<unsafe extern "C" fn(…)>;`.
-fn callback(text: &str, aliases: &BTreeMap<String, String>) -> Result<(Params, Vec<String>), String> {
+/// A callback's parameters and documentation, from its
+/// `pub type rust = Option<unsafe extern "C" fn(…)>;`, or with `-> returns`.
+fn callback(
+    text: &str,
+    aliases: &BTreeMap<String, String>,
+    rust: &str,
+    returns: Option<&str>,
+) -> Result<(Params, Vec<String>), String> {
     let lines: Vec<&str> = text.lines().collect();
-    let Some(at) = lines.iter().position(|l| l.trim_start().starts_with("pub type EngramLogCallback")) else {
-        return Err("no `pub type EngramLogCallback` in the callback module".to_string());
+    let declared = format!("pub type {rust} ");
+    let Some(at) = lines.iter().position(|l| l.trim_start().starts_with(&declared)) else {
+        return Err(format!("no `pub type {rust}` in the callback module"));
     };
     let docs: Vec<String> = lines[..at]
         .iter()
@@ -713,6 +771,7 @@ fn callback(text: &str, aliases: &BTreeMap<String, String>) -> Result<(Params, V
     }
     let tokens = rust_tokens(&decl);
     // pub type EngramLogCallback = Option < unsafe extern "C" fn ( … ) > ;
+    // and with a return type, -> i32 before the `>`.
     let shape = punct(tokens.get(3), '=')
         && ident(tokens.get(4)) == Some("Option")
         && punct(tokens.get(5), '<')
@@ -722,13 +781,23 @@ fn callback(text: &str, aliases: &BTreeMap<String, String>) -> Result<(Params, V
         && ident(tokens.get(9)) == Some("fn")
         && punct(tokens.get(10), '(');
     if !shape {
-        return Err("the log callback is written `Option<unsafe extern \"C\" fn(…)>`".to_string());
+        return Err(format!("`{rust}` is written `Option<unsafe extern \"C\" fn(…)>`"));
     }
     let close = closing(&tokens, 10);
-    if !punct(tokens.get(close + 1), '>') {
-        return Err("the log callback returns something: it returns nothing".to_string());
+    let mut end = close + 1;
+    if let Some(ty) = returns {
+        let it_does = punct(tokens.get(end), '-') && punct(tokens.get(end + 1), '>') && ident(tokens.get(end + 2)) == Some(ty);
+        if !it_does {
+            return Err(format!("`{rust}` does not return `{ty}`"));
+        }
+        end += 3;
+        // A comma may follow, where the type is spread over lines.
+        end += usize::from(punct(tokens.get(end), ','));
     }
-    Ok((params(&tokens[11..close], aliases)?, docs))
+    if !punct(tokens.get(end), '>') {
+        return Err(format!("`{rust}` returns something else than it is known to"));
+    }
+    Ok((params_by(&tokens[11..close], aliases, callback_type)?, docs))
 }
 
 /// The library's error codes: each variant of `ErrorCode`, its number, its
@@ -909,8 +978,8 @@ fn prototype(f: &Function) -> String {
     format!("{} {}({});", f.ret, f.name, param_list(&f.params))
 }
 
-fn callback_typedef(params: &[(String, String)]) -> String {
-    format!("typedef void (*engram_log_callback)({});", param_list(params))
+fn callback_typedef(c: &Callback) -> String {
+    format!("typedef {} (*{})({});", c.ret, c.name, param_list(&c.params))
 }
 
 /// The header.
@@ -959,9 +1028,11 @@ fn header(source: &Source) -> Result<String, String> {
         let _ = writeln!(out, "#define ENGRAM_ERR_{} {}\n", code.name.to_ascii_uppercase(), code.number);
     }
 
-    banner("The log callback", &mut out);
-    comment(&source.callback_docs, &mut out);
-    let _ = writeln!(out, "{}", callback_typedef(&source.callback));
+    for c in &source.callbacks {
+        banner(c.title, &mut out);
+        comment(&c.docs, &mut out);
+        let _ = writeln!(out, "{}", callback_typedef(c));
+    }
 
     for (title, docs, functions) in &source.sections {
         banner(title, &mut out);
@@ -992,7 +1063,7 @@ fn header(source: &Source) -> Result<String, String> {
 fn source_has_comment_end(source: &Source) -> bool {
     let has = |docs: &[String]| docs.iter().any(|l| l.contains("*/"));
     has(&source.preamble)
-        || has(&source.callback_docs)
+        || source.callbacks.iter().any(|c| has(&c.docs))
         || source.aliases.iter().any(|a| has(&a.docs))
         || source.constants.iter().any(|c| has(&c.docs))
         || source.codes.iter().any(|c| has(&c.docs))
@@ -1014,7 +1085,9 @@ fn snapshot(source: &Source) -> Result<String, String> {
     for a in &source.aliases {
         entries.push(format!("type {} uint64_t", a.name));
     }
-    entries.push(format!("callback {}", callback_typedef(&source.callback)));
+    for c in &source.callbacks {
+        entries.push(format!("callback {}", callback_typedef(c)));
+    }
     for f in source.functions() {
         entries.push(format!("fn {}", prototype(f)));
     }
@@ -1067,10 +1140,10 @@ struct Snapshot {
     entries: BTreeMap<String, String>,
 }
 
-/// Whether a snapshot entry is a function's or the callback's: one whose
+/// Whether a snapshot entry is a function's or a callback's: one whose
 /// signature is a parameter list.
 fn has_parameters(key: &str) -> bool {
-    key.starts_with("function ") || key == "type engram_log_callback"
+    key.starts_with("function ") || CALLBACKS.iter().any(|(_, c, ..)| key.strip_prefix("type ") == Some(*c))
 }
 
 /// `const uint8_t *statement` → `const uint8_t *`.
@@ -1175,7 +1248,13 @@ fn parse_snapshot(text: &str) -> Result<Snapshot, String> {
                 let name = head.rsplit(' ').next().unwrap_or(head);
                 (format!("function {name}"), head.trim_end_matches(name).trim().to_string())
             } else {
-                ("type engram_log_callback".to_string(), "callback".to_string())
+                // typedef RETURNS (*NAME) — what it returns is judged too.
+                let (returns, name) = rest[..open]
+                    .trim()
+                    .strip_suffix(')')
+                    .and_then(|head| head.split_once("(*"))
+                    .ok_or_else(|| format!("`{t}` is not `callback typedef TYPE (*NAME)(…);`"))?;
+                (format!("type {name}"), returns.trim().to_string())
             };
             entries.insert(key, format!("{head} ({})", params.join(", ")));
         } else {
@@ -1285,12 +1364,18 @@ fn parse(root: &Path, findings: &mut Vec<String>) -> Source {
     findings.extend(found);
     findings.extend(export_modules(&module));
 
-    match callback(&read(root, &format!("{FFI}/callback.rs"), findings), &alias_map) {
-        Ok((params, docs)) => {
-            source.callback = params;
-            source.callback_docs = docs;
+    let called = read(root, &format!("{FFI}/callback.rs"), findings);
+    for &(rust, name, returns, ret, title) in CALLBACKS {
+        match callback(&called, &alias_map, rust, returns) {
+            Ok((params, docs)) => source.callbacks.push(Callback {
+                name,
+                ret,
+                title,
+                params,
+                docs,
+            }),
+            Err(e) => findings.push(format!("{FFI}/callback.rs: {e}")),
         }
-        Err(e) => findings.push(format!("{FFI}/callback.rs: {e}")),
     }
 
     let (consts, found) = constants(&read(root, CONSTS, findings));
@@ -2194,6 +2279,9 @@ mod tests {
     fn a_camel_name_is_its_c_name() {
         assert_eq!(snake("EngramDatabase"), "engram_database");
         assert_eq!(snake("EngramLogCallback"), "engram_log_callback");
+        for (rust, c, ..) in CALLBACKS {
+            assert_eq!(snake(rust), *c);
+        }
     }
 
     #[test]
@@ -2277,6 +2365,23 @@ mod tests {
             let text = self.read(rel);
             assert_eq!(text.matches(old).count(), 1, "`{old}` is in {rel} {} times", text.matches(old).count());
             fs::write(self.0.join(rel), text.replace(old, new)).expect("written");
+        }
+
+        /// The ABI's minor version is `minor`, whatever the tree's is.
+        fn at_minor(&self, minor: u32) {
+            let text = self.read(CONSTS);
+            let line = text.lines().find(|l| l.starts_with("pub const ENGRAM_ABI_MINOR: u32 = ")).expect("the ABI's minor version");
+            self.change(CONSTS, line, &format!("pub const ENGRAM_ABI_MINOR: u32 = {minor};"));
+        }
+
+        /// A tree whose ABI is the first, 0.1, and recorded as it is.
+        fn at_the_first_version(name: &str) -> Copy {
+            let copy = Copy::new(name);
+            copy.at_minor(1);
+            let recorded = copy.run(&["--bless", "--init"]);
+            assert!(recorded.passed, "{:#?}", recorded.findings);
+            assert!(copy.run(&[]).passed);
+            copy
         }
 
         fn remove(&self, rel: &str) {
@@ -2436,7 +2541,7 @@ mod tests {
     #[test]
     fn a_baseline_is_recorded_only_for_the_first_version_of_an_unpublished_abi() {
         // What it is for: an addition to an ABI nobody has been handed.
-        let copy = Copy::new("init");
+        let copy = Copy::at_the_first_version("init");
         let mut text = copy.read(LIBRARY);
         text.push_str(
             "\n/// One more.\n///\n/// # Safety\n///\n/// None.\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn \
@@ -2451,18 +2556,18 @@ mod tests {
         assert!(copy.run(&[]).passed);
 
         // Not once the manifest stops saying the crate is unpublished.
-        let copy = Copy::new("init-published");
+        let copy = Copy::at_the_first_version("init-published");
         copy.change("crates/engram-capi/Cargo.toml", "publish = false", "publish = true");
         copy.refused(&["--bless", "--init"], "does not say `publish = false`");
 
         // Not for a version after the first.
-        let copy = Copy::new("init-later");
-        copy.change(CONSTS, "pub const ENGRAM_ABI_MINOR: u32 = 1;", "pub const ENGRAM_ABI_MINOR: u32 = 2;");
+        let copy = Copy::at_the_first_version("init-later");
+        copy.at_minor(2);
         copy.refused(&["--bless", "--init"], "`--init` records the FIRST baseline, ABI 0.1");
 
         // And never for an error code: renumbering one is refused however
         // the files are being written.
-        let copy = Copy::new("init-code");
+        let copy = Copy::at_the_first_version("init-code");
         copy.change(ERRORS, "Busy = 1014,", "Busy = 1019,");
         copy.refused(&["--bless", "--init"], "the error code `busy` was RENUMBERED");
     }

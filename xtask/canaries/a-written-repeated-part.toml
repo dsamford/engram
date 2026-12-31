@@ -1,0 +1,57 @@
+# What is read of a MATCH that repeats a part or chooses among its paths.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-paths-a-selector-is-read-over"
+gate = "D3"
+what = "SHORTEST, ALL SHORTEST and ANY are read and dropped, and every path is answered"
+file = "crates/engram-cypher/src/clause/paths.rs"
+old = '''
+        path.selector = selector;
+'''
+new = '''
+        path.selector = selector.filter(|_| false);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_pattern_repeats_a_part_and_chooses_among_its_paths"
+fn = "a_selector_says_how_many_it_takes"
+expect = "is another clause"
+
+[[canary]]
+name = "d3-paths-the-condition-inside-a-paths-brackets-is-lost"
+gate = "D3"
+what = "a condition inside the brackets around a path is read and dropped, and a selector takes paths it does not allow"
+file = "crates/engram-cypher/src/clause/paths.rs"
+old = '''
+                inner.where_ = Expr::join(inner.where_.take().into_iter().chain([asked]), Expr::And);
+'''
+new = '''
+                inner.where_ = inner.where_.take().filter(|_| asked != Expr::Null);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_pattern_repeats_a_part_and_chooses_among_its_paths"
+fn = "a_selector_says_how_many_it_takes"
+expect = "the condition inside and the one outside"
+
+[[canary]]
+name = "d3-paths-a-choice-is-let-in-beside-another-path"
+gate = "D3"
+what = "a MATCH that chooses among paths is let through with a second path"
+file = "crates/engram-cypher/src/clause/paths.rs"
+old = '''
+        if paths.len() > 1 && paths.iter().any(|p| p.selector.is_some()) {
+'''
+new = '''
+        if paths.len() > usize::MAX / 2 && paths.iter().any(|p| p.selector.is_some()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_pattern_repeats_a_part_and_chooses_among_its_paths"
+fn = "what_is_not_read_is_refused_by_name"
+expect = "(c)` parses"

@@ -489,7 +489,7 @@ fn refusals_are_NAMED_never_null() {
         matches!(err("count(*)"), EvalError::AggregateInScalarContext(_)),
         "count(*) parses and is refused HERE, not at the parser"
     );
-    assert!(matches!(err("size(1)"), EvalError::Function { .. }));
+    assert!(matches!(err("size(1)"), EvalError::Type { .. }));
     // `=~` used to be parsed and then refused; it now evaluates. The full
     // semantics live in `a_regex_match_is_a_full_match_not_a_search.rs`; this
     // line stays as the one that would notice the operator going away again.

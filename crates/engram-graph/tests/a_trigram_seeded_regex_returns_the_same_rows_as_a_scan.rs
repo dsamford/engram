@@ -347,14 +347,14 @@ fn a_declared_trigram_index_is_listed_by_show_indexes() {
     declare(&g);
     let rows = run_stmt(
         &g,
-        &parse_any("SHOW INDEXES").expect("parses"),
+        &parse_any("SHOW INDEXES YIELD name, type").expect("parses"),
         BTreeMap::new(),
     )
     .expect("show")
     .rows;
     let found = rows.iter().any(|r| {
         matches!(&r[0], Value::Str(n) if n == "file_content")
-            && matches!(&r[1], Value::Str(t) if t == "TRIGRAM")
+            && matches!(&r[1], Value::Str(t) if t == "TEXT")
     });
     assert!(
         found,

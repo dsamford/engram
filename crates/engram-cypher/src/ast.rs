@@ -177,6 +177,9 @@ pub enum Expr {
     ExistsSub(Box<crate::stmt::SubqueryBody>),
     /// `COUNT { … }`.
     CountSub(Box<crate::stmt::SubqueryBody>),
+    /// `COLLECT { … }`, and a `COUNT { … UNION … }` whose arms' equal rows are
+    /// one: a whole query whose rows are gathered. Graph-dependent.
+    RowsSub(Box<crate::stmt::RowsBody>),
     /// A pattern comprehension: `[ (n)-[:T]->(m) WHERE p | expr ]`.
     PatternComp {
         /// The path (relationship required — that is what disambiguates it
@@ -312,6 +315,17 @@ impl Expr {
         well_formed.then_some(Fold { operators, operands })
     }
 
+    /// The operands of `a || b || …`, in order, when this is one: a call of a
+    /// function only the parser can name. It is an operator, not a wrapper
+    /// over its operands, so a pass that asks what an expression IS asks this
+    /// too, beside [`Expr::as_fold`].
+    pub fn as_concat(&self) -> Option<&[Expr]> {
+        match self {
+            Expr::Call { name, args, .. } if name == crate::stack::CONCAT_FN => Some(args),
+            _ => None,
+        }
+    }
+
     /// Whether the tree holds a GRAPH-DEPENDENT shape anywhere — a subquery
     /// (`EXISTS { … }`, `COUNT { … }`), a bare pattern predicate or a
     /// pattern comprehension. The scalar evaluator cannot answer one without
@@ -321,36 +335,59 @@ impl Expr {
     /// undecided by its cheap side. Exhaustive on purpose: a new variant must
     /// say which side of that line it falls on.
     pub fn has_subquery(&self) -> bool {
+        self.runs_or_asks(false)
+    }
+
+    /// Whether the tree holds what only the graph answers: a subquery or a
+    /// pattern ([`Expr::has_subquery`]), or a call of `ai.text.embed`, which
+    /// sends a text to the provider the graph holds. An operand that does is
+    /// left out once those before it have decided their AND or OR, and is
+    /// never asked ahead of its place.
+    ///
+    /// Beside `has_subquery` and not part of it: an operand that holds a
+    /// subquery is also MOVED behind the others, and its names are read as a
+    /// body's are. A call of `ai.text.embed` stays where it is written, and
+    /// its arguments are read as any call's are.
+    pub fn asks_the_graph(&self) -> bool {
+        self.runs_or_asks(true)
+    }
+
+    /// [`Expr::has_subquery`], or with `asks` [`Expr::asks_the_graph`].
+    fn runs_or_asks(&self, asks: bool) -> bool {
         match self {
             Expr::ExistsSub(_)
             | Expr::CountSub(_)
+            | Expr::RowsSub(_)
             | Expr::PatternPredicate(_)
             | Expr::PatternComp { .. } => true,
-            Expr::Call { args, .. } | Expr::List(args) => args.iter().any(Expr::has_subquery),
-            Expr::Map(entries) => entries.iter().any(|(_, v)| v.has_subquery()),
+            Expr::Call { name, args, .. } => {
+                (asks && name == "ai.text.embed") || args.iter().any(|a| a.runs_or_asks(asks))
+            }
+            Expr::List(args) => args.iter().any(|a| a.runs_or_asks(asks)),
+            Expr::Map(entries) => entries.iter().any(|(_, v)| v.runs_or_asks(asks)),
             Expr::Bin(_, a, b)
             | Expr::And(a, b)
             | Expr::Or(a, b)
             | Expr::Xor(a, b)
             | Expr::In(a, b)
-            | Expr::Index(a, b) => a.has_subquery() || b.has_subquery(),
-            Expr::Not(a) | Expr::Neg(a) | Expr::Prop(a, _) => a.has_subquery(),
-            Expr::IsNull { of, .. } | Expr::HasLabels { of, .. } => of.has_subquery(),
+            | Expr::Index(a, b) => a.runs_or_asks(asks) || b.runs_or_asks(asks),
+            Expr::Not(a) | Expr::Neg(a) | Expr::Prop(a, _) => a.runs_or_asks(asks),
+            Expr::IsNull { of, .. } | Expr::HasLabels { of, .. } => of.runs_or_asks(asks),
             Expr::Slice { of, from, to } => {
-                of.has_subquery()
-                    || from.as_deref().is_some_and(Expr::has_subquery)
-                    || to.as_deref().is_some_and(Expr::has_subquery)
+                of.runs_or_asks(asks)
+                    || from.as_deref().is_some_and(|x| x.runs_or_asks(asks))
+                    || to.as_deref().is_some_and(|x| x.runs_or_asks(asks))
             }
             Expr::Case {
                 subject,
                 arms,
                 otherwise,
             } => {
-                subject.as_deref().is_some_and(Expr::has_subquery)
+                subject.as_deref().is_some_and(|x| x.runs_or_asks(asks))
                     || arms
                         .iter()
-                        .any(|(w, t)| w.has_subquery() || t.has_subquery())
-                    || otherwise.as_deref().is_some_and(Expr::has_subquery)
+                        .any(|(w, t)| w.runs_or_asks(asks) || t.runs_or_asks(asks))
+                    || otherwise.as_deref().is_some_and(|x| x.runs_or_asks(asks))
             }
             Expr::ListComp {
                 source,
@@ -358,21 +395,21 @@ impl Expr {
                 map,
                 ..
             } => {
-                source.has_subquery()
-                    || filter.as_deref().is_some_and(Expr::has_subquery)
-                    || map.as_deref().is_some_and(Expr::has_subquery)
+                source.runs_or_asks(asks)
+                    || filter.as_deref().is_some_and(|x| x.runs_or_asks(asks))
+                    || map.as_deref().is_some_and(|x| x.runs_or_asks(asks))
             }
             Expr::Reduce {
                 init, source, step, ..
-            } => init.has_subquery() || source.has_subquery() || step.has_subquery(),
+            } => init.runs_or_asks(asks) || source.runs_or_asks(asks) || step.runs_or_asks(asks),
             Expr::ListPredicate { source, filter, .. } => {
-                source.has_subquery() || filter.has_subquery()
+                source.runs_or_asks(asks) || filter.runs_or_asks(asks)
             }
             Expr::MapProjection { of, items } => {
-                of.has_subquery()
+                of.runs_or_asks(asks)
                     || items
                         .iter()
-                        .any(|it| matches!(it, MapProjectionItem::Entry(_, x) if x.has_subquery()))
+                        .any(|it| matches!(it, MapProjectionItem::Entry(_, x) if x.runs_or_asks(asks)))
             }
             Expr::Null
             | Expr::Bool(_)
@@ -381,6 +418,47 @@ impl Expr {
             | Expr::Str(_)
             | Expr::Param(_)
             | Expr::Var(_) => false,
+        }
+    }
+
+    /// Whether the tree names a variable anywhere, one it binds itself (a
+    /// comprehension's) among them; true of a subquery or a pattern, whose
+    /// names this does not read. What is `false` here has one value for a
+    /// whole statement, but for a draw ([`Expr::draws`]). Exhaustive on
+    /// purpose, as [`Expr::has_subquery`] is.
+    pub fn names_a_variable(&self) -> bool {
+        match self {
+            Expr::Var(_)
+            | Expr::ExistsSub(_)
+            | Expr::CountSub(_)
+            | Expr::RowsSub(_)
+            | Expr::PatternPredicate(_)
+            | Expr::PatternComp { .. }
+            | Expr::ListComp { .. }
+            | Expr::Reduce { .. }
+            | Expr::ListPredicate { .. }
+            | Expr::MapProjection { .. } => true,
+            Expr::Call { args, .. } | Expr::List(args) => args.iter().any(Expr::names_a_variable),
+            Expr::Map(entries) => entries.iter().any(|(_, v)| v.names_a_variable()),
+            Expr::Bin(_, a, b)
+            | Expr::And(a, b)
+            | Expr::Or(a, b)
+            | Expr::Xor(a, b)
+            | Expr::In(a, b)
+            | Expr::Index(a, b) => a.names_a_variable() || b.names_a_variable(),
+            Expr::Not(a) | Expr::Neg(a) | Expr::Prop(a, _) => a.names_a_variable(),
+            Expr::IsNull { of, .. } | Expr::HasLabels { of, .. } => of.names_a_variable(),
+            Expr::Slice { of, from, to } => {
+                of.names_a_variable()
+                    || from.as_deref().is_some_and(Expr::names_a_variable)
+                    || to.as_deref().is_some_and(Expr::names_a_variable)
+            }
+            Expr::Case { subject, arms, otherwise } => {
+                subject.as_deref().is_some_and(Expr::names_a_variable)
+                    || arms.iter().any(|(w, t)| w.names_a_variable() || t.names_a_variable())
+                    || otherwise.as_deref().is_some_and(Expr::names_a_variable)
+            }
+            Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Param(_) => false,
         }
     }
 
@@ -393,35 +471,70 @@ impl Expr {
     /// purpose, as [`Expr::has_subquery`] is: a new variant must say whether
     /// it can hold a call.
     pub fn calls_nondeterministic(&self) -> bool {
+        // A subquery or a pattern is judged where it runs, by its own
+        // clauses; as an expression here it is graph-dependent already
+        // (`has_subquery`), and nothing folds, hoists or pushes it. What
+        // REMEMBERS an answer asks [`Expr::draws`], which looks inside.
+        self.calls_one_of(&Expr::is_a_draw, &|_| false)
+    }
+
+    /// Whether the tree calls `rand()` or `randomUUID()` at any nesting,
+    /// inside a subquery, a pattern predicate or a pattern comprehension too
+    /// (ledger L-2760). An answer that rests on such a call is no function of
+    /// what it reads: it is not kept for another row, sought by, or judged
+    /// ahead of the place it is written.
+    pub fn draws(&self) -> bool {
+        self.calls_one_of(&Expr::is_a_draw, &crate::stmt::subquery_draws)
+    }
+
+    /// Whether it asks an embedding provider at any nesting, inside a subquery
+    /// too: `ai.text.embed`, or a body's `CALL ai.text.embedBatch`. What
+    /// moves a condition that may hold a subquery asks this;
+    /// [`Expr::asks_the_graph`] is true of every subquery and does not look
+    /// inside. Some ask it for each row: it stops at the first call it finds,
+    /// and gathers names only of a subquery.
+    pub fn asks_a_provider(&self) -> bool {
+        self.calls_one_of(&|name| name == "ai.text.embed", &crate::stmt::subquery_asks_a_provider)
+    }
+
+    /// A function `rand()` or `randomUUID()`, by the name the parser gives it.
+    fn is_a_draw(name: &str) -> bool {
+        matches!(name, "rand" | "randomuuid")
+    }
+
+    /// The walk of [`Expr::calls_nondeterministic`], [`Expr::draws`] and
+    /// [`Expr::asks_a_provider`]: whether it calls a function `named` is true of;
+    /// `nested` answers for a subquery or a pattern.
+    fn calls_one_of(&self, named: &dyn Fn(&str) -> bool, nested: &dyn Fn(&Expr) -> bool) -> bool {
         match self {
             Expr::Call { name, args, .. } => {
-                matches!(name.as_str(), "rand" | "randomuuid") || args.iter().any(Expr::calls_nondeterministic)
+                named(name) || args.iter().any(|x| x.calls_one_of(named, nested))
             }
-            Expr::List(args) => args.iter().any(Expr::calls_nondeterministic),
-            Expr::Map(entries) => entries.iter().any(|(_, v)| v.calls_nondeterministic()),
+            Expr::List(args) => args.iter().any(|x| x.calls_one_of(named, nested)),
+            Expr::Map(entries) => entries.iter().any(|(_, v)| v.calls_one_of(named, nested)),
             Expr::Bin(_, a, b)
             | Expr::And(a, b)
             | Expr::Or(a, b)
             | Expr::Xor(a, b)
             | Expr::In(a, b)
-            | Expr::Index(a, b) => a.calls_nondeterministic() || b.calls_nondeterministic(),
-            Expr::Not(a) | Expr::Neg(a) | Expr::Prop(a, _) => a.calls_nondeterministic(),
-            Expr::IsNull { of, .. } | Expr::HasLabels { of, .. } => of.calls_nondeterministic(),
+            | Expr::Index(a, b) => a.calls_one_of(named, nested) || b.calls_one_of(named, nested),
+            Expr::Not(a) | Expr::Neg(a) | Expr::Prop(a, _) => a.calls_one_of(named, nested),
+            Expr::IsNull { of, .. } | Expr::HasLabels { of, .. } => of.calls_one_of(named, nested),
             Expr::Slice { of, from, to } => {
-                of.calls_nondeterministic()
-                    || from.as_deref().is_some_and(Expr::calls_nondeterministic)
-                    || to.as_deref().is_some_and(Expr::calls_nondeterministic)
+                of.calls_one_of(named, nested)
+                    || from.as_deref().is_some_and(|x| x.calls_one_of(named, nested))
+                    || to.as_deref().is_some_and(|x| x.calls_one_of(named, nested))
             }
             Expr::Case {
                 subject,
                 arms,
                 otherwise,
             } => {
-                subject.as_deref().is_some_and(Expr::calls_nondeterministic)
+                subject.as_deref().is_some_and(|x| x.calls_one_of(named, nested))
                     || arms
                         .iter()
-                        .any(|(w, t)| w.calls_nondeterministic() || t.calls_nondeterministic())
-                    || otherwise.as_deref().is_some_and(Expr::calls_nondeterministic)
+                        .any(|(w, t)| w.calls_one_of(named, nested) || t.calls_one_of(named, nested))
+                    || otherwise.as_deref().is_some_and(|x| x.calls_one_of(named, nested))
             }
             Expr::ListComp {
                 source,
@@ -429,26 +542,28 @@ impl Expr {
                 map,
                 ..
             } => {
-                source.calls_nondeterministic()
-                    || filter.as_deref().is_some_and(Expr::calls_nondeterministic)
-                    || map.as_deref().is_some_and(Expr::calls_nondeterministic)
+                source.calls_one_of(named, nested)
+                    || filter.as_deref().is_some_and(|x| x.calls_one_of(named, nested))
+                    || map.as_deref().is_some_and(|x| x.calls_one_of(named, nested))
             }
             Expr::Reduce {
                 init, source, step, ..
-            } => init.calls_nondeterministic() || source.calls_nondeterministic() || step.calls_nondeterministic(),
+            } => init.calls_one_of(named, nested) || source.calls_one_of(named, nested) || step.calls_one_of(named, nested),
             Expr::ListPredicate { source, filter, .. } => {
-                source.calls_nondeterministic() || filter.calls_nondeterministic()
+                source.calls_one_of(named, nested) || filter.calls_one_of(named, nested)
             }
             Expr::MapProjection { of, items } => {
-                of.calls_nondeterministic()
+                of.calls_one_of(named, nested)
                     || items
                         .iter()
-                        .any(|it| matches!(it, MapProjectionItem::Entry(_, x) if x.calls_nondeterministic()))
+                        .any(|it| matches!(it, MapProjectionItem::Entry(_, x) if x.calls_one_of(named, nested)))
             }
-            // A subquery or a pattern is judged where it runs, by its own
-            // clauses; as an expression here it is graph-dependent already
-            // (`has_subquery`), and nothing folds, hoists or pushes it.
-            Expr::ExistsSub(_) | Expr::CountSub(_) | Expr::PatternPredicate(_) | Expr::PatternComp { .. } => false,
+            // A subquery or a pattern: the caller's to say.
+            Expr::ExistsSub(_)
+            | Expr::CountSub(_)
+            | Expr::RowsSub(_)
+            | Expr::PatternPredicate(_)
+            | Expr::PatternComp { .. } => nested(self),
             Expr::Null
             | Expr::Bool(_)
             | Expr::Int(_)

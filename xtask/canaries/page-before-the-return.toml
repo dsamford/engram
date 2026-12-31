@@ -1,0 +1,57 @@
+# A page written before the RETURN is moved into it, only where that changes no answer.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-row-the-page-left-out-raises"
+gate = "D3"
+what = "a RETURN after a page raises for a row the page left out"
+file = "crates/engram-graph/src/pipeline/page_first.rs"
+old = """
+    if page.skip.is_none() && page.limit.is_none() {
+"""
+new = """
+    if page.skip.is_none() && page.limit.is_none() || !returns.items.is_empty() {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_written_before_the_return"
+fn = "an_item_is_evaluated_for_the_page_alone_where_it_could_raise"
+expect = "a row the page left out raised"
+
+[[canary]]
+name = "d3-a-page-on-a-second-with-reads-every-group"
+gate = "D3"
+what = "a page on a second WITH that carries names of the first is not moved into the RETURN, and every group has its properties read"
+file = "crates/engram-graph/src/pipeline/page_first.rs"
+old = """
+    if !with.items.iter().any(|it| expr_has_aggregate(&it.expr)) {
+"""
+new = """
+    if with.items.iter().any(|it| expr_has_aggregate(&it.expr)) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_written_before_the_return"
+fn = "a_page_on_a_second_with_chooses_its_groups_first"
+expect = "the page was moved into the RETURN"
+
+[[canary]]
+name = "d3-a-name-given-anew-is-taken-for-the-old-one"
+gate = "D3"
+what = "a second WITH that gives one of its names to another value is taken for one that carries them as they are"
+file = "crates/engram-graph/src/pipeline/page_first.rs"
+old = """
+        if known_as(it) != Some(v.as_str()) || !made.contains(v.as_str()) || !carried.insert(v.as_str()) {
+"""
+new = """
+        if !made.contains(v.as_str()) || !carried.insert(v.as_str()) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_written_before_the_return"
+fn = "a_second_with_that_does_more_than_carry_names_is_left_as_it_is"
+expect = "the general plan's rows"

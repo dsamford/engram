@@ -1,0 +1,201 @@
+# The database a transaction or a statement names: where it runs, for how long,
+# and what is told of one the session may not open.
+
+[[canary]]
+name = "d3-databases-a-choice-outlives-its-statement"
+gate = "D3"
+what = "the database one statement named is the next one's too, so a statement that names none reads and writes the last one's"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if !self.transaction_is_open() {
+            self.at.leave();
+        }
+'''
+new = '''
+        if !self.transaction_is_open() && tag == MSG_LOGOFF {
+            self.at.leave();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "a_statement_runs_where_it_says_and_the_next_one_at_home"
+expect = "a statement that names no database ran on the last one's"
+
+[[canary]]
+name = "d3-databases-a-choice-ends-before-its-transaction"
+gate = "D3"
+what = "the session goes home while its transaction is open, and the transaction's statements write to the home"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if !self.transaction_is_open() {
+            self.at.leave();
+        }
+'''
+new = '''
+        if !self.transaction_is_open() || tag == MSG_RUN {
+            self.at.leave();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "a_transaction_keeps_its_database_until_it_ends_and_no_longer"
+expect = "a statement of a transaction is not on its database"
+
+[[canary]]
+name = "d3-databases-what-one-graph-grants-is-seen-in-the-next"
+gate = "D3"
+what = "what a session may see is resolved once and kept for whichever database it goes to, so a label withheld in one is read there by the rights of the other"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        if let Some(resolved) = kept.by_graph.get(&key) {
+'''
+new = '''
+        if let Some(resolved) = kept.by_graph.values().next() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_second_database_encrypts_its_properties"
+fn = "what_is_granted_in_one_database_holds_in_no_other"
+expect = "a session is held to what another database grants it"
+
+[[canary]]
+name = "d3-databases-a-second-begin-moves-the-first"
+gate = "D3"
+what = "a BEGIN with a transaction open chooses its database before it is refused, and moves the graph from under the first"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                if self.transaction_is_open() {
+                    return self.fail(
+                        out,
+                        "Neo.ClientError.Transaction.TransactionStartFailed",
+'''
+new = '''
+                if self.transaction_is_open() && !matches!(fields.first(), Some(Pack::Value(Value::Map(extra))) if extra.contains_key("db")) {
+                    return self.fail(
+                        out,
+                        "Neo.ClientError.Transaction.TransactionStartFailed",
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "a_transaction_keeps_its_database_until_it_ends_and_no_longer"
+expect = "a second BEGIN was let in by the database it names"
+
+[[canary]]
+name = "d3-databases-a-statement-leaves-its-transaction"
+gate = "D3"
+what = "a statement of an open transaction that names another database is taken, and what it says it runs on is not what it runs on"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+            if self.is_in_use(given) {
+                return Ok(true);
+            }
+'''
+new = '''
+            if self.is_in_use(given) || matches!(given, Value::Str(_)) {
+                return Ok(true);
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "a_transaction_keeps_its_database_until_it_ends_and_no_longer"
+expect = "it was answered"
+
+[[canary]]
+name = "d3-databases-a-database-is-opened-without-asking-the-policy"
+gate = "D3"
+what = "a session opens any database of its namespace by its name, granted or not"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+                let opens = may_open(policy, home.0, number);
+'''
+new = '''
+                let opens = may_open(policy, home.0, number) || self.security.is_some();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "a_database_it_may_not_open_is_one_there_is_not"
+expect = "it was answered"
+
+[[canary]]
+name = "d3-databases-the-last-pull-names-where-the-session-is"
+gate = "D3"
+what = "the SUCCESS after the last record names the database the session stands on by then, and not the one the records came from"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                meta.insert("db".to_string(), Value::Str(std::mem::take(&mut ended.database)));
+'''
+new = '''
+                ended.database = self.database_in_use();
+                meta.insert("db".to_string(), Value::Str(std::mem::take(&mut ended.database)));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "what_comes_back_names_the_database_it_came_from"
+expect = "the last PULL names the database the session is at"
+
+[[canary]]
+name = "d3-databases-an-element-id-is-every-databases"
+gate = "D3"
+what = "an element id kept from one database finds another node in the next"
+file = "crates/engram-graph/src/own_ids.rs"
+old = '''
+        self.ids_name_the_graph.get().then(|| self.namespace().0)
+'''
+new = '''
+        self.ids_name_the_graph.get().then(|| self.namespace().0).filter(|n| *n == 0)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "an_element_id_finds_nothing_in_another_database"
+expect = "an element id of one database found a relationship of another"
+
+[[canary]]
+name = "d3-databases-a-node-goes-out-under-a-plain-id"
+gate = "D3"
+what = "a node leaves a database under an element id that is another than elementId() gives it, and finds nothing when it is sent back"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+OwnNumber::install(stream_number.filter(|_| emit));
+'''
+new = '''
+OwnNumber::install(stream_number.filter(|_| !emit));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_session_stands_where_its_transaction_does"
+fn = "an_element_id_finds_nothing_in_another_database"
+expect = "a node goes out with another id than elementId() gives it"
+
+[[canary]]
+name = "d3-databases-a-transaction-outlives-its-database"
+gate = "D3"
+what = "a database the list no longer has is taken for one that stands: one that went as it was opened is stood on. A transaction asks the same between the list's word and the graph's mark; from the mark on its_graph_goes refuses it first"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+        self.list.at(realm, number).is_some_and(|d| d.state == State::Online)
+'''
+new = '''
+        self.list.at(realm, number).is_none_or(|d| d.state == State::Online)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "databases::drops::tests::a_database_that_goes_as_it_is_opened_is_not_stood_on"
+expect = "a database that went as it was opened is stood on"

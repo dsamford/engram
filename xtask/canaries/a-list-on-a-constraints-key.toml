@@ -64,10 +64,10 @@ gate = "D3"
 what = "a row's value on a constraint's key, written after a conjunct on a declared key, is left out of what the read's seed offers the markers, so each row reads the declared key's range"
 file = "crates/engram-graph/src/interp.rs"
 old = '''
-                            if !all.iter().any(|(have, _)| *have == k) {
+                    if !all.iter().any(|(have, _)| *have == k) {
 '''
 new = '''
-                            if false && !all.iter().any(|(have, _)| *have == k) {
+                    if false && !all.iter().any(|(have, _)| *have == k) {
 '''
 
 [[canary.must_fail]]

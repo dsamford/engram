@@ -1,0 +1,96 @@
+# A statement waits for a commit that publishes at the most as long as the walk it
+# would take instead, and once (commit_ends.rs).
+
+[[canary]]
+name = "d3-a-statement-walks-at-once-beside-a-commit"
+gate = "D3"
+what = "a statement whose columns are held walks its label where a commit publishes for a moment, and waits only then"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = '''
+    if !graph.wait_by_price_enabled() || NOT_LINED_UP.with(Cell::take) != Some(WhyNot::Publishing) {
+'''
+new = '''
+    if !graph.wait_by_price_enabled() || NOT_LINED_UP.with(Cell::take) != Some(WhyNot::KeepsNothing) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_statement_waits_for_the_commit_and_asks_over_the_held_columns"
+expect = "the road it took, switched true"
+
+[[canary]]
+name = "d3-a-statement-waits-for-a-commit-again-and-again"
+gate = "D3"
+what = "a commit that hangs is waited for before a statement's columns, and again before its records"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = '''
+        (Some(run), (Some(of), looks)) if run == of => looks,
+'''
+new = '''
+        (Some(run), (Some(of), looks)) if run == of => looks.min(0),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_commit_that_hangs_is_waited_for_once"
+expect = "the looks a statement took, of 5 it may in all"
+
+[[canary]]
+name = "d3-a-wait-for-a-commit-has-no-clock"
+gate = "D3"
+what = "a wait counts its looks alone, which come late on a busy machine, and lasts many times what it may"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = '''
+                self.looks = self.looks.min(had.saturating_sub(gone));
+'''
+new = '''
+                self.looks = self.looks.max(had.saturating_sub(gone).min(1));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_wait_ends_by_the_clock_too"
+expect = "the looks a statement took once its time was up"
+
+[[canary]]
+name = "d3-a-wait-for-a-commit-hears-no-stop"
+gate = "D3"
+what = "a statement stopped as it waits for a commit waits on to the end of its bound"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = '''
+            if crate::cancel::cancel_requested() {
+                break None;
+            }
+'''
+new = '''
+            if crate::cancel::cancel_requested() && self.looks == 0 {
+                break None;
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_statement_stopped_as_it_waits_waits_no_more"
+expect = "a stopped statement waited on"
+
+[[canary]]
+name = "d3-every-worker-may-wait-for-a-commit"
+gate = "D3"
+what = "a statement waits for a commit whether or not a worker is left awake"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = '''
+        let Some(_place) = waits::place() else {
+'''
+new = '''
+        let Some(_place) = waits::place_within(usize::MAX) else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_statement_with_no_place_to_wait_in_walks"
+expect = "a statement waited with no place left"

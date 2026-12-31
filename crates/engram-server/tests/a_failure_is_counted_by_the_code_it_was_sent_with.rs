@@ -183,8 +183,11 @@ fn each_failure_moves_the_series_of_its_code_by_one_and_no_other() {
     let provoked = [
         ("RETURN (", vec![], "Neo.ClientError.Statement.SyntaxError"),
         ("MERGE (n:L {k: null})", vec![], "Neo.ClientError.Statement.SemanticError"),
-        ("RETURN 1 / $z AS r", vec![("z", Value::Int(0))], "Neo.ClientError.Statement.ArgumentError"),
-        ("CREATE POINT INDEX FOR (n:L) ON (n.k)", vec![], "Neo.ClientError.Statement.NotSupported"),
+        ("RETURN 1 / $z AS r", vec![("z", Value::Int(0))], "Neo.ClientError.Statement.ArithmeticError"),
+        // A map's value has no type before it is read, so the type check passes it.
+        ("WITH {v: $z} AS m RETURN 1 + m.v AS r", vec![("z", Value::Bool(true))], "Neo.ClientError.Statement.TypeError"),
+        ("RETURN left('a', $z) AS r", vec![("z", Value::Int(-1))], "Neo.ClientError.Statement.ArgumentError"),
+        ("CREATE LOOKUP INDEX FOR (n) ON EACH labels(n)", vec![], "Neo.ClientError.Statement.NotSupported"),
     ];
     for (q, params, code) in &provoked {
         assert_eq!(refused(&mut sock, q, params), *code, "`{q}`");

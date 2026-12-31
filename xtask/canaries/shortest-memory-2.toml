@@ -1,0 +1,77 @@
+# A statement keeps the last tree of a shortest path that its graph could not, for its rows from the same
+# start, and lets go of it as it ends.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-shortest-memory-2-every-row-walks-again"
+gate = "D3"
+what = "a tree its graph could not keep serves one row, and every row from one start walks anew"
+file = "crates/engram-graph/src/interp/last_tree.rs"
+old = '''
+        && !tree.was_kept()
+'''
+new = '''
+        && tree.was_kept()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_statement_keeps_the_last_shortest_path_tree_its_graph_could_not"
+fn = "a_thousand_rows_from_one_start_walk_once_past_the_bound_and_leave_nothing"
+expect = "a thousand rows from one start walk once"
+
+[[canary]]
+name = "d3-shortest-memory-2-a-tree-from-before-a-write-serves"
+gate = "D3"
+what = "a statement that writes is served a tree from before what it wrote"
+file = "crates/engram-graph/src/interp/last_tree.rs"
+old = '''
+            && last.epoch >= epoch;
+'''
+new = '''
+            && last.epoch.max(epoch) >= epoch;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::last_tree::tests::a_statement_is_served_its_last_tree_until_it_ends"
+expect = "a tree from before a write is not served after it"
+
+[[canary]]
+name = "d3-shortest-memory-2-the-last-tree-stays-past-its-statement"
+gate = "D3"
+what = "a statement ends and the last tree it was served stands on its thread"
+file = "crates/engram-graph/src/interp/run_memos.rs"
+old = '''
+    super::let_go_of_statement_memos();
+    KEPT_FOR.with(|k| k.set(part_of.unwrap_or(0)));
+'''
+new = '''
+    KEPT_FOR.with(|k| k.set(part_of.unwrap_or(0)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::last_tree::tests::a_statement_is_served_its_last_tree_until_it_ends"
+expect = "a tree goes with its statement"
+
+[[canary]]
+name = "d3-shortest-memory-2-a-tree-put-out-is-taken-for-the-statements"
+gate = "D3"
+what = "a tree nothing else holds is taken for one the graph did not keep, and is held on no meter"
+file = "crates/engram-graph/src/interp/last_tree.rs"
+old = '''
+        && !tree.was_kept()
+'''
+new = '''
+        && (!tree.was_kept() || Arc::strong_count(&tree) == 1)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::last_tree::tests::a_tree_put_out_as_it_is_served_is_not_taken_for_the_statements"
+expect = "a tree its graph kept and let go of is not kept by the statement"

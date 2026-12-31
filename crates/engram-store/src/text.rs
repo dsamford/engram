@@ -1,4 +1,6 @@
-//! The full-text analyzer — ONE of it, below every consumer.
+//! The default full-text analyzer — ONE of it, below every consumer. An index
+//! that names another is read by that one everywhere
+//! ([`crate::fulltext::analyzers`]).
 //!
 //! Three things tokenise text in this engine: the index build, the incremental
 //! catch-up, and the fallback scan that answers when the index declines. If any
@@ -15,9 +17,9 @@
 //! # What it does, and what it does not
 //!
 //! Split on anything that is not alphanumeric, drop the empties, lowercase.
-//! That is all. **No stemming, no stop list, no synonyms, no length cap, no
-//! configurable analyzer**, and the absences are stated here rather than
-//! discovered: a user expecting `running` to match `run` will not get it.
+//! That is all. **No stemming, no stop list, no synonyms, no length cap**,
+//! and the absences are stated here rather than discovered: a user expecting
+//! `running` to match `run` names the analyzer `english`.
 //!
 //! `char::is_alphanumeric` is Alphabetic, Nd, Nl or No — so `_` and `-` are
 //! separators, and `é`, `Ω` and `٣` are token characters.
@@ -34,10 +36,14 @@
 /// nobody reorders these two lines for tidiness.
 #[must_use]
 pub fn analyse(text: &str) -> Vec<String> {
+    pieces(text).filter(|t| !t.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// What stands between `text`'s separators, in order and as written: each
+/// token before it is lowercased, and an empty piece where two separators
+/// meet, so a caller that takes them one at a time is never long without one.
+pub fn pieces(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(str::to_lowercase)
-        .collect()
 }
 
 /// The distinct terms of `text` with their counts, ascending, and the field's
@@ -51,10 +57,7 @@ pub fn analyse(text: &str) -> Vec<String> {
 pub fn term_freqs(text: &str) -> (Vec<(String, u32)>, u32) {
     let mut terms: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
     let mut len = 0u32;
-    for t in text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-    {
+    for t in pieces(text).filter(|t| !t.is_empty()) {
         len = len.saturating_add(1);
         *terms.entry(t.to_lowercase()).or_insert(0) += 1;
     }

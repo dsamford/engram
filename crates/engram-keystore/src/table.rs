@@ -1163,13 +1163,25 @@ impl FileKeyTable {
                 close_for_restore(&mut s, l.generation, l.columns_told.then_some(&l.columns_made));
             }
         }
+        Ok(Self::to_read(path, s, ledger.unwrap_or_default()))
+    }
+
+    /// The copy of a key table `bytes` holds, to read it and nothing else, as
+    /// [`FileKeyTable::open_read_only`] reads a file kept apart from its ledger:
+    /// a backup being verified. No file is read.
+    pub fn of_copy(bytes: &[u8]) -> Result<Self, KeyError> {
+        let (s, _) = decode(bytes).ok_or_else(|| unavailable("the key table", "not one this build wrote"))?;
+        Ok(Self::to_read(Path::new(""), s, Ledger::default()))
+    }
+
+    fn to_read(path: &Path, s: State, ledger: Ledger) -> Self {
         let found_at = s.generation;
         let shown = RwLock::new(s.clone());
-        Ok(FileKeyTable {
+        FileKeyTable {
             path: path.to_path_buf(),
             inner: Mutex::new(Inner {
                 s,
-                ledger: ledger.unwrap_or_default(),
+                ledger,
                 hold: Hold::ReadOnly,
                 lock: None,
                 witnesses: Vec::new(),
@@ -1181,7 +1193,7 @@ impl FileKeyTable {
             shown,
             reserving: Mutex::new(Reserving::default()),
             reserved: Condvar::new(),
-        })
+        }
     }
 
     /// Hold the table to its witness at `at` — a file in the data directory

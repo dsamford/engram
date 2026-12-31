@@ -1,0 +1,39 @@
+# A kind of statement stopped for memory three times in a minute.
+
+[[canary]]
+name = "d3-a-kind-stopped-too-often-is-told-that-it-is-at-fault"
+gate = "D3"
+what = "a statement whose kind the server refuses for a while, for its own want of memory, is answered with a client's error, which no driver runs again"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                let told = RunError::StoppedTooOften.to_string();
+                self.fail(out, "Neo.TransientError.General.MemoryPoolOutOfMemoryError", &told)
+'''
+new = '''
+                let told = RunError::StoppedTooOften.to_string();
+                self.fail(out, "Neo.ClientError.Statement.ExecutionFailed", &told)
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+lib = true
+fn = "server::stopped_too_often_tests::a_kind_stopped_too_often_is_told_when_to_come_back"
+expect = "a kind stopped too often was told that it is at fault"
+
+[[canary]]
+name = "d3-a-kind-stopped-too-often-is-refused-past-its-wait"
+gate = "D3"
+what = "a kind of statement stopped for memory too often is refused for a minute, longer than its refusal says to wait and than any driver goes on asking"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+        self.refused.insert((realm, key), wake + STORM_REFUSED);
+'''
+new = '''
+        self.refused.insert((realm, key), wake + MINUTE.max(STORM_REFUSED));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::a_digest_stopped_three_times_is_refused_only_in_its_own_realm"
+expect = "refused for longer than its refusal says to wait"

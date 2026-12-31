@@ -263,6 +263,73 @@ fn a_write_and_a_new_connections_hello_are_answered_while_reads_hold_every_worke
     assert_eq!(rows(&mut reader, "the read that waited"), vec![vec![Value::Int(20)]]);
 }
 
+/// WHAT A NEW CONNECTION SENDS NEXT IS ANSWERED TOO: its first write, once its
+/// `LOGON` is, while reads hold every worker. A read it sends behind its
+/// `LOGON` in one go still waits for a worker.
+#[test]
+fn a_new_connections_first_write_is_answered_while_reads_hold_every_worker() {
+    let addr = serve(2);
+    let mut slow = holding_every_worker(addr, 2);
+    let mut fresh = open(addr, BOUND);
+    fresh.write_all(&run("CREATE (:First) RETURN 1 AS one", &[])).expect("a write");
+    assert_eq!(rows(&mut fresh, "a new connection's first write"), vec![vec![Value::Int(1)]]);
+
+    let mut reads = handshaken(addr, BOUND);
+    reads.write_all(&msg(HELLO, vec![map(&[("user_agent", s("lane-test/1"))])])).expect("hello");
+    expect(&mut reads, SUCCESS, "HELLO");
+    let mut together = msg(LOGON, vec![map(&[("scheme", s("none"))])]);
+    together.extend(run("MATCH (n:First) RETURN count(n) AS n", &[]));
+    reads.write_all(&together).expect("a LOGON and a read");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(unanswered(&mut reads), "a read sent behind a LOGON was answered on the lane");
+    for (i, sock) in slow.iter_mut().enumerate() {
+        assert!(unanswered(sock), "slow read {i} was answered: it did not hold its worker throughout");
+    }
+    drop(slow);
+    reads.set_read_timeout(Some(PATIENCE)).expect("timeout");
+    expect(&mut reads, SUCCESS, "the LOGON a read is behind");
+    assert_eq!(rows(&mut reads, "the read behind the LOGON"), vec![vec![Value::Int(1)]]);
+}
+
+/// THE SAME WHERE TWO REALMS SHARE THE WORKERS: a new connection's first write
+/// is answered at its realm's share, a worker standing idle for the other
+/// realm, and with the reads of both holding all three; in either realm.
+#[test]
+fn a_new_connections_first_write_is_answered_while_two_realms_reads_hold_every_worker() {
+    let connect = |addr, realm: i64, patience| {
+        let mut sock = handshaken(addr, patience);
+        let hello = [("user_agent", s("lane-test/1")), ("realm", Value::Int(realm)), ("namespace", Value::Int(1))];
+        sock.write_all(&msg(HELLO, vec![map(&hello)])).expect("hello");
+        expect(&mut sock, SUCCESS, "HELLO");
+        sock.write_all(&msg(LOGON, vec![map(&[("scheme", s("none"))])])).expect("logon");
+        expect(&mut sock, SUCCESS, "LOGON");
+        sock
+    };
+    let first_write = |addr, realm| {
+        let mut fresh = connect(addr, realm, BOUND);
+        fresh.write_all(&run("CREATE (:First) RETURN 1 AS one", &[])).expect("a write");
+        assert_eq!(rows(&mut fresh, "a new connection's first write"), vec![vec![Value::Int(1)]], "realm {realm}");
+    };
+    let addr = serve_two_realms(3);
+    let mut reader = connect(addr, 1, PATIENCE);
+    let mut slow = holding_every_worker(addr, 2);
+    reader.write_all(&run("RETURN 1 AS one", &[])).expect("a read");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(unanswered(&mut reader), "the premise: the realm's reads hold its share, two of the three workers");
+    first_write(addr, 1);
+
+    let mut other = connect(addr, 2, PATIENCE);
+    other.write_all(&run(SLOW, &[])).expect("the other realm's slow read");
+    std::thread::sleep(Duration::from_millis(500));
+    first_write(addr, 1);
+    first_write(addr, 2);
+    slow.push(other);
+    for (i, sock) in slow.iter_mut().enumerate() {
+        assert!(unanswered(sock), "slow read {i} was answered: it did not hold its worker throughout");
+    }
+    assert!(unanswered(&mut reader), "the read of the realm at its share was answered on the lane");
+}
+
 /// A write that streams for longer than any test waits, as [`SLOW`] reads:
 /// its CREATE makes it a write, which the lane may answer, and holds the
 /// lane's worker it runs on until its client goes away.

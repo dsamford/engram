@@ -1,0 +1,73 @@
+# The relationships `write` makes of pairs of nodes, under a gate of GraphLayer's.
+
+[[canary]]
+name = "d3-similarity-write-each-relationship-is-kept-by-itself"
+gate = "D3"
+what = "the relationships a `write` makes of its pairs are committed one by one where its statement has no transaction, so a refusal at one leaves those before it"
+file = "crates/engram-graph/src/algo/pairs_write.rs"
+old = '''
+        if self.in_txn() || self.bulk_ingest.get() {
+'''
+new = '''
+        if self.in_txn() || !self.bulk_ingest.get() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "alike_nodes_are_related_as_one_write"
+fn = "a_rule_broken_midway_leaves_none"
+expect = "a write that was refused left some"
+
+[[canary]]
+name = "d3-similarity-write-what-it-makes-is-not-priced"
+gate = "D3"
+what = "the relationships a `write` would make are held to no ceiling, so `topK` multiplies what its transaction buffers past anything that was asked about"
+file = "crates/engram-graph/src/algo/pairs_write.rs"
+old = '''
+        self.algo_hold_bytes(&of.algorithm, "bytes of relationships to write", count.saturating_mul(BUFFERED))
+'''
+new = '''
+        self.algo_hold_bytes(&of.algorithm, "bytes of relationships to write", count.saturating_mul(BUFFERED) * 0)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "alike_nodes_are_related_as_one_write"
+fn = "what_it_would_hold_is_asked_before_the_first"
+expect = "was answered"
+
+[[canary]]
+name = "d3-similarity-write-hears-no-stop"
+gate = "D3"
+what = "a `write` told to stop among its relationships makes all of them and commits them"
+file = "crates/engram-graph/src/algo/pairs_write.rs"
+old = '''
+                if every(made as u32) && cancel_requested() {
+'''
+new = '''
+                if every(made as u32) && made == 0 && cancel_requested() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "algo::pairs_write::tests::a_write_stopped_midway_leaves_none"
+expect = "stopped among the relationships"
+
+[[canary]]
+name = "d3-similarity-write-rows-that-ask-the-same-share-one"
+gate = "D3"
+what = "two rows that call `engram.algo.knn.write` with one configuration share its run, so each is answered with relationships that were made once"
+file = "crates/engram-graph/src/algo/pairs_write.rs"
+old = '''
+    matches!(name, "engram.algo.nodesimilarity.write" | "engram.algo.knn.write")
+'''
+new = '''
+    matches!(name, "engram.algo.nodesimilarity.write")
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "alike_nodes_are_related_as_one_write"
+fn = "each_row_it_is_called_for_makes_them_again"
+expect = "fewer are there than the answer says were made"

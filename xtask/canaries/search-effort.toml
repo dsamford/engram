@@ -1,0 +1,88 @@
+[[canary]]
+name = "d3-search-effort-exact-walks-the-index"
+gate = "D3"
+what = "a search that asks for an exact answer walks the index as any other"
+file = "crates/engram-graph/src/vector_index.rs"
+old = '''
+        let exact_max = if look.exact { usize::MAX } else { exact_max };
+'''
+new = '''
+        let exact_max = if look.exact && self.base.hnsw.is_none() { usize::MAX } else { exact_max };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_vector_search_looks_as_hard_as_it_is_asked_to"
+fn = "the_plan_says_how_it_was_answered_and_a_wider_walk_finds_all"
+expect = "an exact search walked the index"
+
+[[canary]]
+name = "d3-search-effort-exact-trusts-the-codes"
+gate = "D3"
+what = "an exact search over an index of signs scores only those the signs rank first"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+        let want = if restrict.look.exact && config.codes() != Quantization::None { want.max(view.snap.live()) } else { want };
+'''
+new = '''
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_vector_search_looks_as_hard_as_it_is_asked_to"
+fn = "an_exact_search_finds_the_nearest_there_are_whatever_the_index_holds"
+expect = "an exact search misses one, held as binary"
+
+[[canary]]
+name = "d3-search-effort-the-width-is-not-used"
+gate = "D3"
+what = "a search walks as widely as ever, whatever it was told"
+file = "crates/engram-graph/src/search_effort.rs"
+old = '''
+        self.ef.unwrap_or_else(|| crate::hnsw::beam(k))
+'''
+new = '''
+        self.ef.unwrap_or(0).max(crate::hnsw::beam(k))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_vector_search_looks_as_hard_as_it_is_asked_to"
+fn = "a_narrow_walk_finds_fewer_of_the_nearest_than_a_wide_one"
+expect = "efSearch changes nothing"
+
+[[canary]]
+name = "d3-search-effort-the-first-pass-hears-no-stop"
+gate = "D3"
+what = "an exact search goes on over the whole index after its statement was told to stop"
+file = "crates/engram-graph/src/vector_index.rs"
+old = '''
+    at.is_multiple_of(4096) && crate::cancel::check().is_err()
+'''
+new = '''
+    at == usize::MAX && crate::cancel::check().is_err()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "vector_index::tests::an_exact_pass_hears_its_statements_stop"
+expect = "an exact pass goes on after a stop"
+
+[[canary]]
+name = "d3-search-effort-a-growing-list-is-charged-once"
+gate = "D3"
+what = "an exact search among some holds nearly twice what its statement is charged for"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            let row = if restrict.is_open() { 16 } else { 72 };
+'''
+new = '''
+            let row = if restrict.is_open() { 16 } else { 40 };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_vector_search_looks_as_hard_as_it_is_asked_to"
+fn = "an_exact_search_is_charged_for_all_it_ranks"
+expect = "as their list grows"

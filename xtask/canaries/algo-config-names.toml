@@ -1,0 +1,50 @@
+# Which properties a call's configuration names is one rule, in config_names.rs,
+# under a gate of GraphLayer's.
+
+[[canary]]
+name = "g2-a-map-of-properties-names-none"
+gate = "G2"
+what = "a map in a call's configuration is passed over where the properties it names are held to the session, so `{fee: 'DEFAULT'}` names nothing"
+file = "crates/engram-graph/src/config_names.rs"
+old = '''
+                for (k, v) in entries {
+                    self.names.insert(k.clone());
+                    self.value(v, true);
+                }
+'''
+new = '''
+                let _ = entries;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_configuration_names_a_property_in_every_form"
+fn = "a_denied_property_is_refused_in_every_form"
+expect = "the session's hold let"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "config_names::tests::a_name_is_read_alike_however_it_is_handed"
+expect = "DEFAULT"
+
+[[canary]]
+name = "g2-an-unread-configuration-is-let-by"
+gate = "G2"
+what = "a value in a call's configuration that is no name, no list and no map of them is let by the hold of the session, as if it named nothing"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+                    if named.unread
+                        && (scope.is_some() || !withheld.is_empty() || crate::columns::config_key_reads(key))
+'''
+new = '''
+                    if named.unread
+                        && false
+                        && (scope.is_some() || !withheld.is_empty() || crate::columns::config_key_reads(key))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_configuration_names_a_property_in_every_form"
+fn = "a_denied_property_is_refused_in_every_form"
+expect = "the hold let by what it could not read"

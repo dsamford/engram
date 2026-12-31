@@ -1,0 +1,21 @@
+# A condition of a stage gives up at its statement's share as it reads its columns.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-stages-condition-is-refused-for-its-columns"
+gate = "D3"
+what = "a condition asked before the hop that cuts its rows reads a wide column of its whole label, and its statement is refused for memory where one asked after the hop is answered"
+file = "crates/engram-graph/src/pipeline.rs"
+old = """
+                let (asked, given_up) = if crate::stmt_memory::gives_up_for_its_room() {
+"""
+new = """
+                let (asked, given_up) = if crate::stmt_memory::gives_up_for_its_room() && distinct.is_empty() {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_gathering_past_its_room_is_given_up_never_refused"
+fn = "a_condition_asked_before_a_rare_hop_gives_up_past_its_room_and_the_rows_are_the_same"
+expect = "run 1: a condition asked early was refused for its columns"

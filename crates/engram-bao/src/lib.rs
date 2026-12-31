@@ -86,6 +86,19 @@ impl Subsystem for BaoSeam {
             )
             .gate(
                 Gate::new(
+                    "a client is sent to the host its address names and to no other: by no user's name taken for it, no \
+                     proxy where it is this machine, and no redirect",
+                    Canary::new("d3-an-address-names-a-user"),
+                )
+                .and_canary(Canary::new("d3-this-machine-is-what-a-host-begins-with"))
+                .and_canary(Canary::new("d3-an-openbao-on-this-machine-is-asked-by-a-proxy"))
+                .and_canary(Canary::new("d3-openbaos-redirect-is-followed"))
+                .and_canary(Canary::new("d3-localhost-is-where-a-resolver-says"))
+                .and_canary(Canary::new("d3-localhost-at-its-other-address-is-not-reached"))
+                .and_canary(Canary::new("d3-openbao-is-told-another-host-than-its-own")),
+            )
+            .gate(
+                Gate::new(
                     "a certificate's private key never leaves the process",
                     Canary::new("d3-a-certificate-is-issued-by-openbao"),
                 ),

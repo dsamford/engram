@@ -1,6 +1,6 @@
 //! The property working set across a start (ledger L-2657): what the stats
 //! cycle writes of the default graph's property columns, and what a start
-//! warms of it once it listens.
+//! warms of it once it listens, what is asked for first.
 //!
 //! Two files beside the store. `warmset.tsv` names the columns the cache
 //! holds at the write that a statement asked for, three fields a line (label,
@@ -24,6 +24,30 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use engram_graph::{Graph, ListedColumn};
+
+/// The warms after listening that run in this process.
+static WARMING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One of them, from before its thread starts to its end, however it ends.
+struct Warming;
+
+impl Warming {
+    fn begun() -> Warming {
+        WARMING.fetch_add(1, Relaxed);
+        Warming
+    }
+}
+
+impl Drop for Warming {
+    fn drop(&mut self) {
+        WARMING.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Whether a start still warms what it left until it listened.
+pub(crate) fn is_warming() -> bool {
+    WARMING.load(Relaxed) > 0
+}
 
 /// The carried list's file, beside `warmset.tsv`.
 pub(crate) const CARRIED_FILE: &str = "warmset-carried.tsv";
@@ -258,22 +282,19 @@ pub(crate) fn by_label(columns: Vec<Carried>, room: u64, members: impl Fn(&str) 
     out.into_iter().map(|(.., label)| label).collect()
 }
 
-/// The work a start does once it listens ahead of the working set's columns
-/// (ledger L-2657), on the warm's thread, handed the server's control to
-/// look at its stop as it goes: the fulltext indexes the warm left (ledger
-/// L-2664), one at a time, under the server's stop, which is read before
-/// each index and every 1,024 documents of a build, so the two never run at
-/// once.
-fn before_the_columns(graph: &Graph, stop: &crate::control::Control) {
-    crate::fulltext_after::build_owed(stop, graph);
-}
-
 /// THE START'S WARM ONCE IT LISTENS (ledger L-2657), on a thread of its own,
 /// once the server has begun serving and `persisted` says the start's derived
-/// bases are written: [`before_the_columns`], then the working set's
-/// `columns` ([`to_warm`]), a label at a time ([`by_label`]), its records
-/// read once for all of them (ledger L-2701). It ends when the server is
-/// asked to stop, between the two too.
+/// bases are written: the fulltext indexes the warm left (ledger L-2664),
+/// one at a time, then the working set's `columns` ([`to_warm`]), a label at
+/// a time ([`by_label`]), its records read once for all of them (ledger
+/// L-2701). It ends when the server is asked to stop, between the two too.
+///
+/// WHAT IS ASKED FOR COMES FIRST. A label statements have asked for cold
+/// columns of within the last minute ([`Graph::labels_wanted`]) is read next,
+/// the most asked first ([`next_label`]), and before each fulltext index as
+/// well. In the files' own order the label with the most members comes last,
+/// and after a start with every client back at once it is the one they wait
+/// for longest.
 ///
 /// Each column is rebuilt only into the room the column cache has beside the
 /// columns it holds ([`Graph::warm_label_columns_within_room`]): one whose
@@ -283,9 +304,10 @@ fn before_the_columns(graph: &Graph, stop: &crate::control::Control) {
 /// read on this thread alone, never split over the statements' workers,
 /// and none past the process's build line; while it is read, a statement
 /// that wants one of its columns reads its rows, or with `--gathers-in-turn`
-/// waits for it (ledger L-2708), unless half the workers wait already. After a label beside which
-/// other work read from disk the warm gives way as long as the label took. One
-/// line once the set is through: how many columns and bytes were rebuilt,
+/// waits for it (ledger L-2708), unless half the workers wait already. After a
+/// label beside which other work read from disk the warm gives way as long as
+/// the label took, but not while a label left to read is asked for
+/// ([`give_way`]). One line once the set is through: how many columns and bytes were rebuilt,
 /// how many were left out and why, and the time since the boot ended, when
 /// the server goes on to listen. The time beside a column it names is its
 /// label's reading, which brought the label's other columns too.
@@ -297,91 +319,275 @@ pub(crate) fn warm_after_listening(
 ) {
     let boot_ended = crate::mono_ms();
     let stop = Arc::clone(ctl);
+    let warming = Warming::begun();
     ctl.must_spawn("warm-after-listening", None, move || {
+        let _warming = warming;
         while !(serving_began() && persisted()) {
             if stop.wait(stop.stop_poll()) {
                 return;
             }
         }
-        before_the_columns(&graph, &stop);
-        if stop.stopping() || columns.is_empty() {
+        let asked = columns.len();
+        let mut rebuild = Rebuild::of(&graph, &stop, columns);
+        // Under the server's stop, which is read before each index and every
+        // 1,024 documents of a build.
+        crate::fulltext_after::build_owed(&stop, &graph, &mut || rebuild.read_what_is_wanted());
+        if stop.stopping() || asked == 0 {
             return;
         }
-        let mut columns = columns;
+        rebuild.read_the_rest();
+        rebuild.say(asked, boot_ended);
+    });
+}
+
+/// The most a pause sleeps before it looks whether a label is asked for.
+const PAUSE_LOOKS_MS: u64 = 50;
+
+/// Which of the labels `left` is read next, by how many statements asked for
+/// each lately (`wanted`): the most asked, and of as many, or where none was,
+/// the first. Only among those whose columns were listed unasked for as few
+/// starts as the first's: the column cache's room is theirs before the others'.
+fn next_label(left: &[LabelColumns], wanted: &[u64]) -> usize {
+    let unasked = |l: &LabelColumns| l.1.iter().map(|c| c.unasked).min().unwrap_or(0);
+    let first = left.first().map_or(0, unasked);
+    let mut next = 0;
+    for (at, (label, asked)) in left.iter().zip(wanted).enumerate() {
+        if unasked(label) == first && *asked > wanted[next] {
+            next = at;
+        }
+    }
+    next
+}
+
+/// Give way to other work for `took` milliseconds, or until `wanted` says that
+/// somebody asks for what is left to read. `true`: the server stops.
+fn give_way(stop: &crate::control::Control, took: u64, wanted: &dyn Fn() -> bool) -> bool {
+    let mut left = took;
+    while left > 0 && !wanted() {
+        let sleeps = left.min(PAUSE_LOOKS_MS);
+        if stop.wait(Duration::from_millis(sleeps)) {
+            return true;
+        }
+        left -= sleeps;
+    }
+    stop.stopping()
+}
+
+/// The working set's rebuild: the labels left to read, and what came of those
+/// read.
+struct Rebuild<'a> {
+    graph: &'a Graph,
+    stop: &'a crate::control::Control,
+    left: Vec<LabelColumns>,
+    reading: u64,
+    kept: usize,
+    kept_bytes: u64,
+    held: usize,
+    no_room: usize,
+    not_kept: usize,
+    /// Labels read before their place, as they were asked for.
+    wanted_first: usize,
+    named: Vec<String>,
+    ended: Option<&'static str>,
+}
+
+impl<'a> Rebuild<'a> {
+    fn of(graph: &'a Graph, stop: &'a crate::control::Control, mut columns: Vec<Carried>) -> Rebuild<'a> {
         in_warm_order(&mut columns, |k| graph.prop_column_bytes_at_hand(&k.0, &k.1, k.2));
-        let (mut reading, mut kept, mut kept_bytes) = (0u64, 0usize, 0u64);
-        let (mut held, mut no_room, mut not_kept) = (0usize, 0usize, 0usize);
-        let mut named: Vec<String> = Vec::new();
-        let mut ended = "every column was read";
-        let stopping = || stop.stopping();
-        let asked = columns.len();
-        let labels = by_label(columns, graph.prop_column_budget() as u64, |l| {
+        let left = by_label(columns, graph.prop_column_budget() as u64, |l| {
             graph.under_maintenance_view(|| graph.count_label_nodes(l)).unwrap_or(u64::MAX)
         });
-        for (label, columns) in &labels {
-            if stop.stopping() {
-                ended = "the server is stopping";
-                break;
+        Rebuild {
+            graph,
+            stop,
+            left,
+            reading: 0,
+            kept: 0,
+            kept_bytes: 0,
+            held: 0,
+            no_room: 0,
+            not_kept: 0,
+            wanted_first: 0,
+            named: Vec::new(),
+            ended: None,
+        }
+    }
+
+    /// How many statements asked lately for each label left.
+    fn wanted(&self) -> Vec<u64> {
+        let labels: Vec<&str> = self.left.iter().map(|(label, _)| label.as_str()).collect();
+        self.graph.labels_wanted(&labels)
+    }
+
+    /// Read every label left that is asked for, the most asked first, and no
+    /// other.
+    fn read_what_is_wanted(&mut self) {
+        loop {
+            let wanted = self.wanted();
+            let next = next_label(&self.left, &wanted);
+            if self.ended.is_some() || wanted.get(next).is_none_or(|n| *n == 0) {
+                return;
             }
-            if engram_graph::build_budget::past_the_build_line() {
-                ended = "the process is past its build line";
-                break;
-            }
-            let before = engram_store::PAGED_PREADS.load(Relaxed);
-            let at = crate::mono_ms();
-            // Its own block reads counted on its thread; the process's from
-            // the store's count.
-            let (warmed, counters) = engram_observe::with_counters(|| {
-                let wants: Vec<(String, bool, u64)> =
-                    columns.iter().map(|c| (c.key.1.clone(), c.key.2, c.bytes)).collect();
-                graph.warm_label_columns_within_room(label, &wants, &stopping)
-            });
-            let took = crate::mono_ms().saturating_sub(at);
-            reading = reading.saturating_add(took);
-            let own = counters.get("paged.pread").copied().unwrap_or(0);
-            let others = engram_store::PAGED_PREADS.load(Relaxed).saturating_sub(before).saturating_sub(own);
-            for (c, warmed) in columns.iter().zip(warmed) {
-                match warmed {
-                    engram_graph::WarmedColumn::Kept(bytes) => {
-                        kept += 1;
-                        kept_bytes = kept_bytes.saturating_add(bytes);
-                        if named.len() < crate::KEPT_COLUMNS_IN_A_LINE {
-                            named.push(format!(
-                                "{}.{} {} MB in {} ms",
-                                engram_observe::escape_for_log(&c.key.0),
-                                engram_observe::escape_for_log(&c.key.1),
-                                bytes >> 20,
-                                took
-                            ));
-                        }
-                    }
-                    engram_graph::WarmedColumn::Held => held += 1,
-                    engram_graph::WarmedColumn::NoRoom => no_room += 1,
-                    engram_graph::WarmedColumn::NotKept => not_kept += 1,
-                }
-            }
-            if others > 0 && took > 0 && stop.wait(Duration::from_millis(took)) {
-                ended = "the server is stopping";
-                break;
+            self.read(next);
+        }
+    }
+
+    /// Read every label left, giving way after each.
+    fn read_the_rest(&mut self) {
+        while self.ended.is_none() && !self.left.is_empty() {
+            let next = next_label(&self.left, &self.wanted());
+            let (took, others) = self.read(next);
+            let wanted = || self.wanted().iter().any(|n| *n > 0);
+            if others && give_way(self.stop, took, &wanted) {
+                self.ended = Some("the server is stopping");
             }
         }
+    }
+
+    /// Read the label at `at`: how long that took, and whether other work read
+    /// from disk meanwhile.
+    fn read(&mut self, at: usize) -> (u64, bool) {
+        if self.stop.stopping() {
+            self.ended = Some("the server is stopping");
+            return (0, false);
+        }
+        if engram_graph::build_budget::past_the_build_line() {
+            self.ended = Some("the process is past its build line");
+            return (0, false);
+        }
+        self.wanted_first += usize::from(at > 0);
+        let (label, columns) = self.left.remove(at);
+        let (graph, stop) = (self.graph, self.stop);
+        let before = engram_store::PAGED_PREADS.load(Relaxed);
+        let began = crate::mono_ms();
+        // Its own block reads counted on its thread; the process's from
+        // the store's count.
+        let (warmed, counters) = engram_observe::with_counters(|| {
+            let wants: Vec<(String, bool, u64)> = columns.iter().map(|c| (c.key.1.clone(), c.key.2, c.bytes)).collect();
+            graph.warm_label_columns_within_room(&label, &wants, &|| stop.stopping())
+        });
+        let took = crate::mono_ms().saturating_sub(began);
+        self.reading = self.reading.saturating_add(took);
+        let own = counters.get("paged.pread").copied().unwrap_or(0);
+        let others = engram_store::PAGED_PREADS.load(Relaxed).saturating_sub(before).saturating_sub(own);
+        for (c, warmed) in columns.iter().zip(warmed) {
+            match warmed {
+                engram_graph::WarmedColumn::Kept(bytes) => {
+                    self.kept += 1;
+                    self.kept_bytes = self.kept_bytes.saturating_add(bytes);
+                    if self.named.len() < crate::KEPT_COLUMNS_IN_A_LINE {
+                        self.named.push(format!(
+                            "{}.{} {} MB in {} ms",
+                            engram_observe::escape_for_log(&c.key.0),
+                            engram_observe::escape_for_log(&c.key.1),
+                            bytes >> 20,
+                            took
+                        ));
+                    }
+                }
+                engram_graph::WarmedColumn::Held => self.held += 1,
+                engram_graph::WarmedColumn::NoRoom => self.no_room += 1,
+                engram_graph::WarmedColumn::NotKept => self.not_kept += 1,
+            }
+        }
+        (took, others > 0)
+    }
+
+    /// The set's one line, of `asked` columns.
+    fn say(&self, asked: usize, boot_ended: u64) {
         engram_observe::log_line!(
-            "[engram-server] property working set after listening: {kept} of {} column(s) rebuilt, {} MB; {held} \
-             held current already; {no_room} left out, their bytes past the room the column cache had beside the \
-             columns it held; {not_kept} not kept, grown past that room as gathered, past the build line, stopped \
-             or refused by the cache; {} ms since the boot ended, reading {} ms; {}; ended: {ended}",
-            asked,
-            kept_bytes >> 20,
+            "[engram-server] property working set after listening: {} of {asked} column(s) rebuilt, {} MB; {} \
+             held current already; {} left out, their bytes past the room the column cache had beside the \
+             columns it held; {} not kept, grown past that room as gathered, past the build line, stopped \
+             or refused by the cache; {} label(s) read before their place, as statements asked for them; {} ms \
+             since the boot ended, reading {} ms; {}; ended: {}",
+            self.kept,
+            self.kept_bytes >> 20,
+            self.held,
+            self.no_room,
+            self.not_kept,
+            self.wanted_first,
             crate::mono_ms().saturating_sub(boot_ended),
-            reading,
-            if named.is_empty() { "none".to_string() } else { named.join(", ") }
+            self.reading,
+            if self.named.is_empty() { "none".to_string() } else { self.named.join(", ") },
+            self.ended.unwrap_or("every column was read")
         );
-    });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// THE MOST ASKED FOR NEXT, else the first: and never one no statement of
+    /// the last process asked for before one it did, whose room it would take.
+    #[test]
+    fn a_label_asked_for_is_read_before_its_place() {
+        let of = |l: &str, unasked| (l.to_string(), vec![Carried { key: key(l, "a"), bytes: 1, unasked }]);
+        let left = [of("Few", 0), of("Some", 0), of("Many", 0), of("Old", 1)];
+        assert_eq!(next_label(&left, &[0, 0, 0, 0]), 0, "with nobody asking the order is the files'");
+        assert_eq!(next_label(&left, &[1, 3, 9, 0]), 2, "the label most asked for was not read next");
+        assert_eq!(next_label(&left, &[2, 2, 0, 0]), 0, "of two asked for as often the first");
+        assert_eq!(next_label(&left, &[0, 0, 0, 50]), 0, "a label of an earlier start took the room of the last one's");
+        assert_eq!(next_label(&[], &[]), 0);
+    }
+
+    /// NO PAUSE WHILE SOMEBODY ASKS for what is left, and the whole of it where
+    /// nobody does.
+    #[test]
+    fn the_warm_gives_way_only_while_nobody_asks_for_what_is_left() {
+        let stop = crate::control::Control::new();
+        let began = std::time::Instant::now();
+        assert!(!give_way(&stop, 60_000, &|| true));
+        assert!(began.elapsed() < Duration::from_secs(10), "the warm paused while a label was asked for");
+        let looks = std::cell::Cell::new(0);
+        let third = || {
+            looks.set(looks.get() + 1);
+            looks.get() == 3
+        };
+        assert!(!give_way(&stop, 60_000, &third), "it goes on as somebody begins to ask");
+        assert!(began.elapsed() < Duration::from_secs(20) && looks.get() == 3);
+        let began = std::time::Instant::now();
+        assert!(!give_way(&stop, 120, &|| false));
+        assert!(began.elapsed() >= Duration::from_millis(120), "the warm gave no way to other work");
+    }
+
+    /// THE LABEL A STATEMENT WANTS A COLUMN OF, though it has the most members and
+    /// so comes last: read before the first fulltext index, with every column the
+    /// files name of it; and the others not until the indexes are built.
+    #[test]
+    fn a_label_asked_for_is_read_before_the_fulltext_indexes() {
+        // Its statements may hold more than a share the reclaim's tests set.
+        let _figures = crate::memory_reclaim::MEMORY_FIGURES_SET.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Graph::new(engram_store::Store::new(), engram_key::Realm(1), engram_key::Namespace(1));
+        g.set_gathers_in_turn(true);
+        g.set_columnar_scans(true);
+        let run = |q: &str| {
+            let s = engram_cypher::parse_any(q).unwrap_or_else(|e| panic!("parse {q}: {e}"));
+            engram_graph::run_stmt(&g, &s, BTreeMap::new()).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        };
+        run("CREATE FULLTEXT INDEX notes FOR (n:Note) ON EACH [n.text]");
+        run("UNWIND range(1, 20) AS i CREATE (:Note {text: 'a lantern ' + toString(i)})");
+        run("UNWIND range(1, 1100) AS i CREATE (:Few {a: i})");
+        run("UNWIND range(1, 3000) AS i CREATE (:Many {a: i, b: i, c: i})");
+        g.set_fulltext_after_listening(true);
+        let column = |l: &str, p: &str| Carried { key: key(l, p), bytes: 1, unasked: 0 };
+        let columns = vec![column("Few", "a"), column("Many", "b"), column("Many", "c")];
+        let stop = crate::control::Control::new();
+        let mut rebuild = Rebuild::of(&g, &stop, columns);
+        let order = |r: &Rebuild<'_>| -> Vec<String> { r.left.iter().map(|(l, _)| l.clone()).collect() };
+        assert_eq!(order(&rebuild), ["Few", "Many"], "the premise: the label of the most members comes last");
+        // A statement asks for a column of it no file names, and gathers that itself.
+        run("MATCH (n:Many) RETURN max(n.a) AS m");
+        crate::fulltext_after::build_owed(&stop, &g, &mut || {
+            rebuild.read_what_is_wanted();
+        });
+        assert!(g.fulltext_index_stats("notes").is_some(), "the premise: the index was built");
+        assert_eq!(order(&rebuild), ["Few"], "what a statement asked for was not read before the fulltext indexes");
+        assert_eq!((rebuild.kept, rebuild.wanted_first), (2, 1), "the label's columns were read together and kept");
+        rebuild.read_the_rest();
+        assert_eq!((order(&rebuild).len(), rebuild.kept, rebuild.ended), (0, 3, None));
+    }
 
     fn col(label: &str, prop: &str, bytes: u64, held: bool, asked: bool) -> ListedColumn {
         ListedColumn { label: label.to_string(), prop: prop.to_string(), presence: false, bytes, held, asked }

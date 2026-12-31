@@ -32,7 +32,7 @@ const ITEMS: i64 = 3_000;
 
 /// The column cache's budget: under it the warm gathers 1,024 members a
 /// part, so the items' column is three parts.
-const BUDGET: usize = 320 * 1_024;
+const BUDGET: usize = 640 * 1_024;
 
 /// A column's keep, as a statement's trace counts it.
 const KEPT: &str = "graph.property column kept";

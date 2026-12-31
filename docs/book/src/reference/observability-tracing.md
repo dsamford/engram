@@ -48,7 +48,7 @@ A statement whose total reaches `slow_statement_ms` under [`[diagnostics]`](conf
 the log. The default is 1,000 ms, and `0` names none. One line is written a second at most:
 
 ```text
-[engram-server] t=<ms> slow statement <total> ms: queue <ms> ms, behind its session <ms> ms, parse <ms> ms, execute <ms> ms, commit <ms> ms (<n> attempt(s)), durable <ms> ms; <kind> in realm <realm> namespace <namespace>; ended: <ended> (<n> more passed over since the last line); built or waited for <kind> <ms> ms, <kind> <ms> ms: <shape> [<digest>]
+[engram-server] t=<ms> slow statement <total> ms: queue <ms> ms, behind its session <ms> ms, parse <ms> ms, execute <ms> ms, commit <ms> ms (<n> attempt(s)), durable <ms> ms; <kind> in realm <realm> namespace <namespace>; ended: <ended> (<n> more passed over since the last line); built or waited for <kind> <ms> ms, <kind> <ms> ms; blocks from disk <n>, <ms> ms: <shape> [<digest>]
 ```
 
 `<ended>` says how it ended:
@@ -63,8 +63,15 @@ the log. The default is 1,000 ms, and `0` names none. One line is written a seco
 `built or waited for` says how much of `execute` went into structures the statement reads, whether it built them itself
 or waited for another statement to. It is left out when there were none of a millisecond or more. The times do not
 overlap. The kinds are `undeclared range index`, `declared range index`, `composite index`, `adjacency table`,
-`membership`, `column gather`, `full-text index` and `trigram index`. With `--gathers-in-turn` there are two more: `its
+`membership`, `column gather`, `full-text index`, `trigram index`, `relationship population` (every relationship of a
+type), `adjacency rows with no table` (rows read from the store because no current table held them), and `a commit that
+published` (the wait for a commit of the graph to end before reading cached columns). With `--gathers-in-turn` there are two more: `its
 turn to gather`, and `a turn to gather that never came` for a statement stopped while it waited.
+
+`blocks from disk` says how many blocks the statement read from the paged store's files because the block cache did not
+hold them, and the time those reads took. It is left out below a millisecond. This time is part of the times before it.
+It is summed over all the statement's threads, so it can be more than `execute`. Many blocks in little time came from the
+operating system's cache, not from the disk.
 
 A statement slowed only by the wait for durability has no shape on its line, which then ends `its shape is not kept,
 being under the threshold when its handler ended`. Statements passed over between lines are counted on the next line and

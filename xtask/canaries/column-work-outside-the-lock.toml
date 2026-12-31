@@ -1,0 +1,137 @@
+# Work the size of a cached column, done with the cache's lock let go (lib.rs,
+# line_up_outside_the_lock, keep_lined_up, ColumnsGuard).
+
+[[canary]]
+name = "d3-a-copy-is-put-back-over-another-column"
+gate = "D3"
+what = "a column lined up with the lock let go is kept beside whatever column the cache holds by then: readers after a commit are answered from before it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if !matches!(&e.col, PropColumn::Values(now) if std::sync::Arc::ptr_eq(now, of)) {
+'''
+new = '''
+        if !matches!(&e.col, PropColumn::Values(now) if std::sync::Arc::ptr_eq(now, of) || !now.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_copy_of_an_older_column_is_not_put_back"
+expect = "an answer from an older commit"
+
+[[canary]]
+name = "d3-a-column-is-lined-up-under-the-lock-again"
+gate = "D3"
+what = "a cached column is lined up under the cache's lock whatever the switch says, and every short read and commit of the graph waits"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let aligned = std::sync::Arc::new(crate::vectorized::align_with_room(members, &asked));
+        counted!("graph.property column aligned");
+'''
+new = '''
+        let _locked = self.columns_lock();
+        let aligned = std::sync::Arc::new(crate::vectorized::align_with_room(members, &asked));
+        counted!("graph.property column aligned");
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_commit_goes_on_while_a_column_is_lined_up"
+expect = "align ran with the property-column cache's lock held"
+
+[[canary]]
+name = "d3-a-reader-that-waited-its-turn-lines-the-column-up-again"
+gate = "D3"
+what = "readers take no turns: each that asks for a column at once lines it up for itself"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            None => match self.column_to_line_up(key, prop, members)? {
+'''
+new = '''
+            None => match self.column_to_line_up(key, prop, &[])? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_reader_that_waited_its_turn_is_given_the_others_copy"
+expect = "the second reader lined the column up again"
+
+[[canary]]
+name = "d3-a-commit-frees-what-it-let-go-of-before-it-ends"
+gate = "D3"
+what = "a commit frees the columns it retired while it publishes, and every reader of the graph's caches waits for that"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let let_go = cache.unlock();
+        p.finish();
+        drop(let_go);
+'''
+new = '''
+        let let_go = cache.unlock();
+        drop(let_go);
+        p.finish();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_commit_has_ended_as_the_column_it_retired_is_freed"
+expect = "the commit publishes still as it frees the column it retired"
+
+[[canary]]
+name = "d3-a-column-being-freed-is-counted-as-gone"
+gate = "D3"
+what = "a column let go of is told as gone before its memory is freed"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            r.prop_column_bytes = cache.bytes + self.columns_freeing.load(std::sync::atomic::Ordering::Relaxed);
+'''
+new = '''
+            r.prop_column_bytes = cache.bytes + self.columns_freeing.load(std::sync::atomic::Ordering::Relaxed).min(0);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_column_let_go_of_is_freed_outside_the_lock"
+expect = "a column being freed is counted as gone"
+
+[[canary]]
+name = "d3-a-reader-that-waits-its-turn-hears-no-stop"
+gate = "D3"
+what = "a statement stopped as it waits for its turn to line a column up waits on until the turn comes"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if cancel::cancel_requested() {
+                break false;
+'''
+new = '''
+            if cancel::cancel_requested() && !*taken {
+                break false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::a_reader_stopped_as_it_waits_its_turn_leaves_it_to_the_next"
+expect = "a stopped reader waited on for its turn"
+
+[[canary]]
+name = "d3-the-turn-may-be-asked-for-under-the-columns-lock"
+gate = "D3"
+what = "the turn to line a column up is let be asked for with the cache's lock held, which its holder needs to put a copy back: the two wait for each other for ever, and no test says so"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to"];
+'''
+new = '''
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to", "ask for the turn"];
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "column_lock_tests::asking_for_the_turn_panics_under_the_lock"
+expect = "the turn was asked for under the cache's lock without a panic"

@@ -1,0 +1,58 @@
+# A statement's first aggregate is offered to the recognisers apart from what
+# follows it (ledger L-2777).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2777-an-aggregate-over-an-aggregate-is-refused-whole"
+gate = "D3"
+what = "a MATCH whose aggregate feeds a second one is answered by the general road, a row for every relationship"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let whole = matches!(after, [Clause::Return { proj }] if !aggregates(proj));
+'''
+new = '''
+    let whole = matches!(after, [Clause::Return { .. }]);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_aggregate_of_a_relationships_property_takes_the_pipeline"
+fn = "an_aggregate_over_an_aggregate_has_its_first_claimed"
+expect = "was refused by the pipeline"
+
+[[canary]]
+name = "d3-l2777-the-first-aggregates-where-is-lost"
+gate = "D3"
+what = "the WHERE of the WITH that aggregates first is not asked of the rows it passes on"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                if let Some(w) = having {
+'''
+new = '''
+                if let Some(w) = having.filter(|_| left.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_aggregate_of_a_relationships_property_takes_the_pipeline"
+fn = "an_aggregate_over_an_aggregate_has_its_first_claimed"
+expect = "the general road answers otherwise"
+
+[[canary]]
+name = "d3-l2777-a-first-aggregate-reads-its-groups-whole"
+gate = "D3"
+what = "a first aggregate that passes its nodes on is answered apart, and each group's are read whole for the few a LIMIT leaves"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if reads_an_entity_whole(proj) {
+'''
+new = '''
+    if reads_an_entity_whole(proj) && proj.items.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_group_key_leaves_lean_for_the_next_with_to_hydrate"
+fn = "bi4s_prefix_keeps_its_forums_whole_after_binding_them_lean"
+expect = "the lever did not fire"

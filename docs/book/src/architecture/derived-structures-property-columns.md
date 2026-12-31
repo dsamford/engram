@@ -10,12 +10,13 @@ it?" matters, it is just the sorted ids.
 
 ## The budget
 
-The cache has a byte budget, 512 MiB by default (`--prop-column-budget-mb`). Past it, the column that was used
-longest ago is let go. One column of a label of 700,000 members is 40 to 75 MB.
+The cache has a byte budget, by default a sixteenth of the memory, at most 1 GiB (`--prop-column-budget-mb`). Past it, the column that was used
+longest ago is let go. A value takes 80
+bytes, and text more: a column of numbers over 700,000 members is 56 MB.
 
 **Is the budget large enough?** Compare two counters. If `engram_property_columns_let_go_for_room_total`
 climbs beside `engram_property_columns_kept_total`, the columns your queries read do not fit. Raise the
-budget.
+budget: the [tuning guide](../reference/tuning.md#analytical-queries-read-the-same-properties-again) says how far.
 
 On a server the budget belongs to the process and is divided between tenants:
 
@@ -141,7 +142,10 @@ kept with the changed nodes pending, and its next use reads only those again.
 
 ### When a column is still retired
 
-- More than an eighth of the label's members have notes waiting. Reading the label is then cheaper.
+- Too many of the label's members have notes waiting. The bound depends on what a note carries:
+  - **half** of the members, at most 262,144, where each note carries the new value and the cache's budget has room;
+  - an **eighth** of the members where the fold must read the nodes. Reading the label is then as cheap. On a label so
+    large that an eighth is more than 262,144, the eighth is the bound for both.
 - One commit changed more than 65,536 nodes of the label or the property.
 - The graph was written outside a transaction since the column was read.
 

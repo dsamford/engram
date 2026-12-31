@@ -1,0 +1,74 @@
+# SEARCH over relationships: what it binds is a relationship to whatever reads
+# it, and its pattern's types are asked of the hits as a MATCH asks them.
+
+[[canary]]
+name = "d3-a-searched-relationship-is-bound-as-a-node"
+gate = "D3"
+what = "the variable a SEARCH over relationships binds is taken for a node's by the statement's checks, so a MATCH that walks it is refused"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                types.insert(s.var.clone(), if s.on_relationships { 'r' } else { 'n' });
+'''
+new = '''
+                types.insert(s.var.clone(), 'n');
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_search_over_relationships_answers_as_the_procedures_do"
+fn = "what_it_binds_is_a_relationship_to_the_clauses_after_it"
+expect = "a MATCH after it doesn't take what it binds for a relationship"
+
+[[canary]]
+name = "g2-a-searched-relationships-equality-is-looked-up-as-a-nodes"
+gate = "G2"
+what = "an equality on an encrypted property of a relationship a SEARCH found is looked up among the nodes, so a session that may look it up is answered wrongly"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                    let holds = if s.on_relationships { Holds::Rel } else { Holds::Node };
+'''
+new = '''
+                    let holds = if s.on_relationships && s.optional { Holds::Rel } else { Holds::Node };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_search_over_relationships_answers_as_the_procedures_do"
+fn = "an_equality_on_an_encrypted_property_of_a_hit_is_looked_up_as_a_relationships"
+expect = "a hit's equality is looked up otherwise than a relationship's"
+
+[[canary]]
+name = "d3-a-searched-relationship-is-of-every-type-its-pattern-names"
+gate = "D3"
+what = "the types of a pattern before a SEARCH are asked as a node's labels are, all of them, which no relationship is of"
+file = "crates/engram-cypher/src/clause/search_rel.rs"
+old = '''
+            return Expr::join(self.names.iter().map(|t| has(vec![t.clone()])), Expr::Or);
+'''
+new = '''
+            return Expr::join(self.names.iter().map(|t| has(vec![t.clone()])), Expr::And);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_search_over_relationships_answers_as_the_procedures_do"
+fn = "each_hit_is_one_row_however_the_relationship_is_drawn"
+expect = "answers otherwise than the procedure"
+
+[[canary]]
+name = "d3-a-search-says-nothing-of-the-ends-it-was-given"
+gate = "D3"
+what = "a label or a name at the end of a relationship before a SEARCH is passed over in silence, so the answer holds relationships whose end isn't what was asked"
+file = "crates/engram-cypher/src/clause/search_rel.rs"
+old = '''
+                if rel.length.is_some() || !silent(&path.start) || !silent(end) {
+'''
+new = '''
+                if rel.length.is_some() || !silent(&path.start) || (!silent(end) && end.var.is_some()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_search_over_relationships_answers_as_the_procedures_do"
+fn = "what_no_search_over_relationships_is_is_refused_by_name"
+expect = "`MATCH ()-[r]->(:Depot) SEARCH"

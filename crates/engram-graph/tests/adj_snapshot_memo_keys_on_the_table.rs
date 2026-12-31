@@ -313,7 +313,12 @@ fn a_write_is_visible_to_the_thread_that_wrote_it() {
 /// NEVER filed and missed forever. The pod named the victims on LSQB q2 —
 /// hop 2's table and both close tables, `declined to file` × 3,029,508 on one
 /// execution, every one a full-cost map walk. This test fails against that
-/// build with `holds no entry` still firing on the second run.
+/// build with `holds no entry` still firing on the third run.
+///
+/// The visit that builds a table is served by what it built and files
+/// nothing: the next visit finds the table and files it. The chain visits the
+/// deep table once a run, so the first run builds it, the second files it,
+/// nested under two serves that hit, and the third asks for nothing.
 #[test]
 fn deep_tables_file_under_an_outer_hit() {
     let g = fixture();
@@ -329,6 +334,20 @@ fn deep_tables_file_under_an_outer_hit() {
     let warm = count(&g, chain);
     assert!(warm > 0, "the fixture must give this chain rows to walk");
 
+    const NO_ENTRY: &str = "graph.adjacency memo holds no entry for this table";
+    let (_, filing) = engram_observe::with_trace(|| {
+        assert_eq!(count(&g, chain), warm, "the filing repeat must agree");
+    });
+    assert!(
+        served(&filing) > 0,
+        "the outer tables were not served as the deep one was filed. counters:{}",
+        dump(&filing)
+    );
+    assert!(
+        filing.counters().get(NO_ENTRY).copied().unwrap_or(0) <= 1,
+        "only the deep table, visited once a run, may be left to file. counters:{}",
+        dump(&filing)
+    );
     let (_, trace) = engram_observe::with_trace(|| {
         assert_eq!(count(&g, chain), warm, "the warm repeat must agree");
     });
@@ -339,10 +358,10 @@ fn deep_tables_file_under_an_outer_hit() {
         dump(&trace)
     );
     assert_eq!(
-        miss("graph.adjacency memo holds no entry for this table"),
+        miss(NO_ENTRY),
         0,
-        "every table this chain touches was resolved on the first run, so a \
-         second-run miss means a nested table could not FILE. counters:{}",
+        "every table this chain touches was found on the second run, so a \
+         third-run miss means a nested table could not FILE. counters:{}",
         dump(&trace)
     );
     assert_eq!(

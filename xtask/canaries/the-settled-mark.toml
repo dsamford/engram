@@ -1,0 +1,162 @@
+# A transaction's looks are held from below every commit that was visible and not recorded
+# as it began, under one gate of GraphSeam's.
+
+[[canary]]
+name = "d3-a-look-is-held-from-the-snapshot"
+gate = "D3"
+what = "a transaction's looks are held from its snapshot, so one told there was no such node by an index that had not heard of a commit the snapshot covers makes a second"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        inner.hold_from(settled);
+'''
+new = '''
+        inner.hold_from(settled.max(inner.snapshot_ts()));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_that_found_none_is_held_whatever_stood_between"
+fn = "a_node_the_look_could_not_see_yet_is_no_none"
+expect = "told there was none beside one that was there, and made a second"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_that_found_none_is_held_whatever_stood_between"
+fn = "a_merge_beside_a_commit_on_another_thread_makes_no_second_node"
+expect = "a MERGE by a declared index beside a commit on another thread left 2 nodes of one value"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_that_found_none_is_held_whatever_stood_between"
+fn = "a_merge_between_two_bound_nodes_makes_no_second_relationship"
+expect = "a MERGE between two bound nodes made a second relationship"
+
+[[canary]]
+name = "d3-the-settled-mark-is-the-last-commit-under-way"
+gate = "D3"
+what = "the settled mark is taken from the last of the commits under way and not from the lowest, so it passes an earlier one that is visible and not recorded"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        unrecorded.keys().next().copied()
+'''
+new = '''
+        unrecorded.keys().next_back().copied()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_that_found_none_is_held_whatever_stood_between"
+fn = "of_two_commits_under_way_the_earlier_is_the_mark"
+expect = "held from past a commit still under way, and made a second"
+
+[[canary]]
+name = "d3-the-settled-mark-reads-the-clock-last"
+gate = "D3"
+what = "the settled mark is the clock as it stands after the commits under way were looked at, so it passes one that landed between the two"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                low
+            }
+            _ => now,
+'''
+new = '''
+                low
+            }
+            _ => self.store.now_ts(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "cache_vintage_tests::a_commit_that_lands_as_the_settled_mark_is_read_is_above_it"
+expect = "the mark passed a commit that was not looked for"
+
+[[canary]]
+name = "d3-what-is-below-the-snapshot-counts-as-tested"
+gate = "D3"
+what = "a commit takes everything up to its snapshot as tested against its predicates, so what was visible and not recorded as it began is never held against them"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        self.tested_to = self.held_from;
+'''
+new = '''
+        self.tested_to = self.snapshot_ts;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_that_found_none_is_held_whatever_stood_between"
+fn = "a_node_the_look_could_not_see_yet_is_no_none"
+expect = "told there was none beside one that was there, and made a second"
+
+[[canary]]
+name = "d3-a-retired-delete-below-the-snapshot-is-forgotten"
+gate = "D3"
+what = "a commit whose holds begin below its snapshot stands on a range a row was deleted from there, once a compaction has retired the delete and the window does not reach"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        if window_view.is_none() && held_from < snapshot_ts.min(floor) && by_deletes() {
+'''
+new = '''
+        if window_view.is_none() && held_from < snapshot_ts.min(floor) && by_deletes() && writes.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "range_reads::a_delete_from_before_the_snapshot_refuses_though_it_was_retired"
+expect = "a delete from before the snapshot, its tombstone is gone"
+
+[[canary]]
+name = "d3-a-compaction-refuses-every-old-range"
+gate = "D3"
+what = "a transaction older than the window that holds a range is refused wherever a compaction has retired up to its snapshot, though the snapshot's pin keeps all it is held from"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        if window_view.is_none() && held_from < snapshot_ts.min(floor) && by_deletes() {
+'''
+new = '''
+        if window_view.is_none() && held_from <= snapshot_ts.min(floor) && by_deletes() {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "range_reads::a_delete_from_before_the_snapshot_refuses_though_it_was_retired"
+expect = "a delete from before the snapshot, held from the snapshot"
+
+[[canary]]
+name = "d3-what-was-told-of-a-node-is-held-from-the-snapshot"
+gate = "D3"
+what = "a node told by its label's members to be no end of a hop, its record not read, is held from the snapshot, so a label another's commit gave it, visible and not yet recorded, is not noticed"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            held.at = held.at.min(self.held_from);
+'''
+new = '''
+            held.at = held.at.min(self.snapshot_ts.max(self.held_from));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_node_with_an_open_note_is_not_cleared"
+fn = "a_note_not_yet_recorded_as_the_statement_looks_keeps_them"
+expect = "an open node of it is made a note, an index: false: deleted 5, refused false, 0 left"
+
+[[canary]]
+name = "d3-a-retired-delete-of-a-key-told-is-forgotten"
+gate = "D3"
+what = "a commit stands on a key it was told of and did not read, deleted from below its snapshot, once a compaction has retired the delete and the window does not reach"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let told = || reads.values().any(|read| read.at < snapshot_ts);
+'''
+new = '''
+        let told = || reads.values().any(|read| read.at < held_from);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+lib = true
+fn = "range_reads::a_key_told_and_not_read_is_held_from_below_the_snapshot"
+expect = "deleted, and told, the window: false, compacted: true: Ok"

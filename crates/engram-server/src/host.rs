@@ -190,6 +190,8 @@ struct Inner {
     vector_sidecar_passes: Arc<std::sync::atomic::AtomicU64>,
     /// What the boot gave its workers' statement caches together.
     statement_cache_budget: Option<u64>,
+    /// The program's own backups ([`Host::backup`]), one at a time.
+    own_backups: Option<crate::admin::OwnBackups>,
     /// Set by the first shutdown: nothing new is started after it.
     closing: AtomicBool,
     /// The graphs, the log, the segment files and the key table are let go of
@@ -277,6 +279,7 @@ impl Host {
             range_files_at_stop,
             vector_sidecar_passes,
             statement_cache_budget,
+            own_backups,
         } = booted;
         // A poisoning fails the log, whoever does the poisoning: the flusher
         // on a refused sync, a worker on a refused write, the program itself.
@@ -304,6 +307,7 @@ impl Host {
                 range_files_at_stop,
                 vector_sidecar_passes,
                 statement_cache_budget,
+                own_backups,
                 closing: AtomicBool::new(false),
                 let_go: AtomicBool::new(false),
                 report: Mutex::new(None),
@@ -577,6 +581,27 @@ impl Host {
         Ok(())
     }
 
+    /// Back the paged store up to the new or empty directory `to` while it
+    /// runs, and answer what the backup holds once it is whole: what `BACKUP
+    /// STORE` does, for the program that holds the database. One at a time.
+    ///
+    /// Refused where sessions authenticate: there a backup is a right, and on
+    /// the record as whoever asked for it. A close ends a backup that runs, and
+    /// leaves it marked incomplete.
+    pub fn backup(&self, to: &str) -> Result<crate::paged_backup::PagedManifest, crate::admin::NotBackedUp> {
+        use crate::admin::NotBackedUp;
+        self.admit().map_err(NotBackedUp::Refused)?;
+        if self.inner.authenticates {
+            return Err(NotBackedUp::Authenticates);
+        }
+        let own = self.inner.own_backups.as_ref().ok_or(NotBackedUp::NotPaged)?;
+        own.run(to).map_err(|e| match e {
+            // What a close cut short is told as the close.
+            NotBackedUp::Failed(_) if self.closing() => NotBackedUp::Refused(Refused::Closed),
+            other => other,
+        })
+    }
+
     /// Open an in-process connection: a session on an engine worker, fed
     /// protocol bytes ([`Connection::send`]) and typed calls
     /// ([`Connection::call`]) over a channel.
@@ -745,14 +770,10 @@ impl Host {
         }
         if let Some(audit) = self.inner.serving.audit.as_ref() {
             let source = format!("{}, served on {addr}", sec.source_name());
-            audit
-                .durable(
-                    engram_authz::SYSTEM_REALM,
-                    None,
-                    None,
-                    engram_audit::AuditEvent::config(source, sec.digest(), lines.clone()),
-                    crate::STOP_WITHIN,
-                )
+            let event = engram_audit::AuditEvent::config(source, sec.digest(), lines.clone());
+            crate::unmade::before_the_act(|| {
+                audit.durable(engram_authz::SYSTEM_REALM, None, None, event, crate::STOP_WITHIN)
+            })
                 .map_err(|e| {
                     std::io::Error::other(format!(
                         "refusing to serve {addr}: the audit trail did not take the record of what serving \
@@ -1023,6 +1044,13 @@ impl Connection {
         self.id
     }
 
+    /// Whether the calling thread runs an embedding function of this
+    /// connection's own database, whose worker waits for it: a message sent
+    /// from there could wait for that worker for ever.
+    pub fn called_from_its_embedder(&self) -> bool {
+        crate::own_embedder::called_from_an_embedder_of(&self.host.ctl)
+    }
+
     fn refused(&self) -> Refused {
         if self.host.ctl.poisoned() {
             return Refused::Poisoned(self.host.ctl.poison_reason().unwrap_or_default());
@@ -1155,6 +1183,38 @@ impl Connection {
     }
 }
 
+/// Stops what an in-process connection runs, from another thread than the one
+/// that waits for it ([`Connection::stopper`]). It keeps neither the
+/// connection nor its database.
+#[derive(Clone)]
+pub struct Stopper {
+    id: u64,
+    statements: std::sync::Weak<engram_bolt::StatementRegistry>,
+}
+
+impl Stopper {
+    /// Stop the statement the connection runs now: `false` where it runs none,
+    /// or was told to stop already. It ends at the engine's next look, and is
+    /// answered as terminated; the one after it runs as any.
+    pub fn stop(&self) -> bool {
+        // The statements' list alone, for as long as this takes: a database let
+        // go of meanwhile does not end on this thread.
+        self.statements
+            .upgrade()
+            .is_some_and(|statements| statements.stop_on(self.id, engram_bolt::StopReason::Terminated))
+    }
+}
+
+impl Connection {
+    /// What stops this connection's statement from another thread.
+    pub fn stopper(&self) -> Stopper {
+        Stopper {
+            id: self.id,
+            statements: Arc::downgrade(&self.host.serving.statements),
+        }
+    }
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         // What a socket's reader says when its client goes: the worker drops
@@ -1219,7 +1279,9 @@ impl ServerHandle {
     /// Close one of this listener's connections, by the id
     /// [`ServerHandle::connections`] lists it under: its reader is ended,
     /// its session is dropped and its closing audit record is filed, as
-    /// when its client goes. `false` when this listener has no such
+    /// when its client goes. Nothing the client sends after this returns is
+    /// run; a statement its session had been given is stopped, unless it
+    /// finishes first ([`Control::close_connection`]). `false` when this listener has no such
     /// connection open — another listener's is not this one's to close.
     pub fn close_connection(&self, id: u64) -> bool {
         self.connections().iter().any(|(c, _)| *c == id) && self.ctl.close_connection(id)

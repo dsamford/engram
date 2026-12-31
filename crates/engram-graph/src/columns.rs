@@ -99,7 +99,10 @@ use engram_crypto::column::{self, Mode, Shape};
 use engram_crypto::{Dek, KeyEpoch, KeyError, KeyId, KeyRing, Sealer};
 use engram_cypher::Value;
 use engram_cypher::ast::{BinOp, Expr, MapProjectionItem};
-use engram_cypher::stmt::{Clause, NodePattern, PathPattern, Pattern, Query, RelPattern, RemoveItem, SetItem, SingleQuery};
+use engram_cypher::stmt::{
+    Clause, MatchPaths, NodePattern, PathMatch, PathPattern, PathSelector, PathStep, Pattern, Query, RelDir, RelPattern,
+    RemoveItem, SetItem, SingleQuery,
+};
 use engram_key::{Kind, KeyPrefix, Namespace, Realm};
 use engram_observe::{Canary, Gate, Registration, Subsystem, counted, sometimes};
 use engram_store::StoredValue;
@@ -334,6 +337,19 @@ impl ColumnGrants {
 pub struct ColumnReport {
     /// Values decrypted, by property.
     pub decrypted: BTreeMap<String, u64>,
+    /// The properties under `AUDIT READS` as the statement began, whatever
+    /// the catalogue says once it is done.
+    pub audited: BTreeSet<String>,
+}
+
+impl ColumnReport {
+    /// Adds what another part of the statement decrypted.
+    pub fn add(&mut self, other: ColumnReport) {
+        for (property, n) in other.decrypted {
+            *self.decrypted.entry(property).or_default() += n;
+        }
+        self.audited.extend(other.audited);
+    }
 }
 
 /// A graph's installed catalogue, resolved to its dictionary's tokens.
@@ -398,6 +414,7 @@ impl Withheld {
     pub(crate) fn hides(&self, t: u32) -> bool {
         let hidden = self.hidden(t);
         if hidden {
+            note_unopened();
             sometimes!("columns.an encrypted property was withheld by the catalogue whatever its stored form", true);
             if let Some(reader) = self.reader.as_ref().filter(|_| self.outdates) {
                 if !reader.state.by_token.contains_key(&t) {
@@ -628,6 +645,20 @@ pub(crate) struct ColumnReader {
 
 thread_local! {
     static READER: RefCell<Option<Arc<ColumnReader>>> = const { RefCell::new(None) };
+    /// How often a read on this thread took an encrypted value as absent ([`unopened`]).
+    static UNOPENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often a read on this thread left out an encrypted value, or a property withheld whole. For
+/// a caller to whom an absent value means something: a count that moved over its reads says that
+/// one of them was there and not opened.
+pub(crate) fn unopened() -> u64 {
+    UNOPENED.with(std::cell::Cell::get)
+}
+
+/// An encrypted value is taken as absent.
+pub(crate) fn note_unopened() {
+    UNOPENED.with(|n| n.set(n.get().wrapping_add(1)));
 }
 
 /// The reader installed on this thread, if a statement runs under one.
@@ -841,6 +872,7 @@ impl ColumnReader {
     }
 
     fn report(&self) -> ColumnReport {
+        let audited = |(_, def): &&(String, ColumnDef)| def.audit_reads;
         ColumnReport {
             decrypted: self
                 .opened
@@ -849,6 +881,7 @@ impl ColumnReader {
                 .filter(|(_, n)| *n > 0)
                 .filter_map(|(t, n)| Some((self.state.by_token.get(&t)?.0.clone(), n)))
                 .collect(),
+            audited: self.state.by_token.values().filter(audited).map(|(name, _)| name.clone()).collect(),
         }
     }
 }
@@ -1178,6 +1211,17 @@ impl Graph {
         Ok(())
     }
 
+    /// [`Graph::set_columns`] of a graph that is being opened, before it serves a
+    /// statement: what is named was encrypted before. A kept algorithm result
+    /// whose file can't be read now is left for the next opening, where an
+    /// `ENCRYPT` deletes it.
+    pub fn set_columns_at_opening(&self, catalog: ColumnCatalog) -> Result<(), GraphError> {
+        self.kept_results_while_opening(true);
+        let installed = self.set_columns(catalog);
+        self.kept_results_while_opening(false);
+        installed
+    }
+
     /// Drop every cache that outlives a statement and may hold values of
     /// property `t`: it has just been encrypted, and what was cached of it
     /// is plaintext.
@@ -1188,6 +1232,7 @@ impl Graph {
             for k in gone {
                 if let Some(e) = c.entries.remove(&k) {
                     c.bytes = c.bytes.saturating_sub(e.bytes);
+                    c.free_later(e);
                 }
             }
             // A column of it still being gathered keeps no note either: a
@@ -1195,11 +1240,8 @@ impl Graph {
             // L-2340), and the gather, out of step, is not kept.
             c.forget_gathers_of(t);
         }
-        {
-            let mut m = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner());
-            m.cols.clear();
-            m.bytes = 0;
-        }
+        let gone = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner()).emptied();
+        self.free_rel_props(gone);
         self.end_set_memo.borrow_mut().clear();
         self.range_cache.rcu(|old| {
             let mut n = (**old).clone();
@@ -1233,6 +1275,11 @@ impl Graph {
             // the log just removed, and that is kept after that drop, would
             // have no log to be judged stale by (`Graph::property_stats`).
             self.prop_logs_forgotten.fetch_add(1, Ordering::SeqCst);
+            // The pins taken before it, which the live `snapshots` holds, and
+            // the patterns the threads compiled, one of which may be a value
+            // of it.
+            self.end_the_pins();
+            engram_cypher::regex::outdate_patterns();
         }
         self.trigram_cache.rcu(|old| {
             let mut n = (**old).clone();
@@ -1255,22 +1302,30 @@ impl Graph {
         });
         let name = self.columns.load().by_token.get(&t).map(|(n, _)| n.clone());
         if let Some(name) = name {
-            self.forget_retrieval_structures(&name);
-            // And the algorithm results computed from its values — weighted
-            // by it, or built from rows by a statement that could read it —
-            // and the projections kept weighted by it: each holds its
-            // plaintext, or an order over it, which no session is served
-            // once it is encrypted (`access::hold_result` would hand such a
-            // result to a session holding DECRYPT, which may no longer run
-            // the algorithm that computed it).
-            self.algo_cache.borrow_mut().drop_computed_from(&name, crate::interp::statement_seq_now());
-            crate::algo::graph::forget_kept_projections_weighted_by(self.graph_id, &name);
+            self.forget_what_goes_by_name(&name);
         }
         // And its range index persisted beside the segments, on disk and as
         // the store holds it in memory: its values in sorted order, which an
         // encrypted property must not leave anywhere (the #28 review, major 4).
         self.remove_range_sidecar(t);
         sometimes!("columns.caches of a newly encrypted property were dropped", true);
+    }
+
+    /// [`Graph::forget_property`]'s part that goes by the property's NAME: its
+    /// retrieval structures, and what was computed from it. A property the
+    /// catalogue names no more is told by its caller.
+    fn forget_what_goes_by_name(&self, name: &str) {
+        self.forget_retrieval_structures(name);
+        // And the algorithm results computed from its values — weighted
+        // by it, or built from rows by a statement that could read it —
+        // and the projections kept weighted by it: each holds its
+        // plaintext, or an order over it, which no session is served
+        // once it is encrypted (`access::hold_result` would hand such a
+        // result to a session holding DECRYPT, which may no longer run
+        // the algorithm that computed it).
+        // A result that was kept goes from the disk with them.
+        self.forget_results_of(name);
+        crate::algo::graph::forget_kept_projections_weighted_by(self.graph_id, name);
     }
 
     /// Drop every cache this graph keeps between statements that may hold
@@ -1282,14 +1337,26 @@ impl Graph {
     pub fn forget_all_cached(&self) {
         {
             let mut c = self.columns_lock();
-            c.entries.clear();
+            for e in std::mem::take(&mut c.entries).into_values() {
+                c.free_later(e);
+            }
             c.bytes = 0;
+            // With what the commits since noted for a column being gathered.
+            c.forget_gathers(|_| true);
         }
-        {
-            let mut m = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner());
-            m.cols.clear();
-            m.bytes = 0;
-        }
+        // The pins, each a view with caches of its own, and the keys the
+        // graph seals a column under.
+        let pins = {
+            let mut pins = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            self.note_pins(std::iter::empty());
+            std::mem::take(&mut *pins)
+        };
+        drop(pins);
+        self.column_sealers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.dict.let_go();
+        self.marker_keys.let_go();
+        let gone = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner()).emptied();
+        self.free_rel_props(gone);
         self.end_set_memo.borrow_mut().clear();
         self.range_cache.store(Arc::new(BTreeMap::new()));
         // And a range fold in flight, which holds the index it took — values
@@ -1312,8 +1379,15 @@ impl Graph {
         self.stats_cache.store(Arc::new(BTreeMap::new()));
         self.vector_cache.store(Arc::new(BTreeMap::new()));
         self.rel_vector_cache.store(Arc::new(BTreeMap::new()));
+        // With the slot of one being made: what its build publishes into then is
+        // in no cache, and goes with the build.
+        self.rel_index_cache.store(Arc::new(BTreeMap::new()));
+        self.point_index_cache.store(Arc::new(BTreeMap::new()));
         self.sparse_cache.store(Arc::new(BTreeMap::new()));
+        // What reads have paid for an index, by the names of its label and property.
+        self.walk_rents.forget();
         self.term_cache.borrow_mut().clear();
+        self.rel_term_cache.borrow_mut().clear();
         self.algo_cache.borrow_mut().forget_all(crate::interp::statement_seq_now());
         // And the projections it keeps between statements, held outside the
         // graph and keyed by it (`algo::graph::KEPT`): a weighted one's
@@ -1380,7 +1454,7 @@ impl Graph {
     }
 
     /// Whether this graph encrypts any property.
-    pub(crate) fn encrypts_any(&self) -> bool {
+    pub fn encrypts_any(&self) -> bool {
         !self.columns.load().is_empty()
     }
 
@@ -1402,6 +1476,12 @@ impl Graph {
     /// across an `ENCRYPT` leaves a snapshot in a slot the `ENCRYPT` did not
     /// see.
     pub(crate) fn may_keep_build_over(&self, tokens: impl IntoIterator<Item = u32>) -> bool {
+        // Nor anything of a graph that goes, whatever its properties: the
+        // mark is set before its caches are dropped.
+        if self.mark().goes() {
+            counted!("columns.a structure of a graph that goes was not kept");
+            return false;
+        }
         let state = self.columns.load();
         if state.is_empty() || !tokens.into_iter().any(|t| state.by_token.contains_key(&t)) {
             return true;
@@ -1438,7 +1518,8 @@ impl Graph {
     }
 
     /// How many term, trigram, range and composite index slots over property
-    /// `prop` hold a snapshot: what later statements would answer from. For
+    /// `prop` hold a snapshot, range index slots over relationships' (the first
+    /// of an index's properties) and the point index: what later statements would answer from. For
     /// the tests of a build an `ENCRYPT` lands in.
     #[doc(hidden)]
     #[cfg(any(test, feature = "race-hooks-for-test"))]
@@ -1446,12 +1527,13 @@ impl Graph {
         let Some(t) = self.token_peek("prop:", &self.props, prop) else {
             return 0;
         };
-        let terms = self
-            .term_cache
-            .borrow()
-            .iter()
-            .filter(|((_, _, props), slot)| props.iter().any(|p| p == prop) && slot.load().is_some())
-            .count();
+        let over_prop = |cache: &crate::TermCache| {
+            cache
+                .iter()
+                .filter(|((_, _, props), slot)| props.iter().any(|p| p == prop) && slot.load().is_some())
+                .count()
+        };
+        let terms = over_prop(&self.term_cache.borrow()) + over_prop(&self.rel_term_cache.borrow());
         let over_t = |k: &u64| (*k & 0xFFFF_FFFF) as u32 == t;
         let trigrams = self.trigram_cache.load().iter().filter(|(k, slot)| over_t(k) && slot.load().is_some()).count();
         let ranges = self.range_cache.load().iter().filter(|(k, slot)| over_t(k) && slot.load().is_some()).count();
@@ -1461,7 +1543,9 @@ impl Graph {
             .iter()
             .filter(|(k, slot)| k.iter().skip(1).any(|x| *x == t) && slot.load().is_some())
             .count();
-        terms + trigrams + ranges + composites
+        let of_relationships = self.rel_index_cache.load().iter().filter(|((_, p), slot)| *p == t && slot.load().is_some()).count();
+        let points = usize::from(self.point_index_cache.load().get(&t).is_some_and(|slot| slot.load().is_some()));
+        terms + trigrams + ranges + composites + of_relationships + points
     }
 
     /// The encrypted properties the statement on this thread may not read —
@@ -1512,6 +1596,13 @@ impl Graph {
         self.withheld().names()
     }
 
+    /// Whether the statement on this thread began before property `name`, which
+    /// is encrypted now, was: its session was never asked about `DECRYPT` on it,
+    /// so that it holds none is not to be said of it.
+    pub(crate) fn encrypted_since_the_statement_began(&self, name: &str) -> bool {
+        self.statement_reader().is_some_and(|r| !r.state.catalog.columns.contains_key(name))
+    }
+
     /// A commit refused because the column rules moved while its
     /// transaction was open — counted where it is decided, in
     /// `commit_owned_reporting`, the commit `commit_txn` hands over to.
@@ -1550,19 +1641,24 @@ impl Graph {
         grants: &ColumnGrants,
         f: impl FnOnce() -> R,
     ) -> Result<(R, ColumnReport), GraphError> {
-        self.with_columns_in(grants, None, f)
+        let mut report = ColumnReport::default();
+        let out = self.with_columns_in(grants, None, &mut report, f)?;
+        Ok((out, report))
     }
 
-    /// [`with_columns`](Self::with_columns) for a read of this graph from
-    /// another namespace's statement, whose view names `realms`: a column key
-    /// of any other realm is refused rather than opened
-    /// (`KeyRing::key_for`, security milestone §7).
-    pub(crate) fn with_columns_in<R>(
+    /// [`with_columns`](Self::with_columns), what the statement decrypted
+    /// added to `kept` whatever comes of it: one refused as to be run again
+    /// ([`GraphError::ColumnsChanged`]) has read what it read, and may have
+    /// sent it on. For a read of this graph from another namespace's
+    /// statement, its view names `realms`: a column key of any other realm is
+    /// refused rather than opened (`KeyRing::key_for`, security milestone §7).
+    pub fn with_columns_in<R>(
         &self,
         grants: &ColumnGrants,
         realms: Option<&[Realm]>,
+        kept: &mut ColumnReport,
         f: impl FnOnce() -> R,
-    ) -> Result<(R, ColumnReport), GraphError> {
+    ) -> Result<R, GraphError> {
         let state = self.columns.load_full();
         if state.is_empty() {
             // Nothing encrypted as the statement begins: it holds no key, but
@@ -1571,14 +1667,14 @@ impl Graph {
             // read (ledger L-1899). A store that does not seal encrypts
             // nothing, ever.
             let Some(ring) = self.store.at_rest().map(|a| Arc::clone(a.ring())) else {
-                return Ok((with_reader(None, f), ColumnReport::default()));
+                return Ok(with_reader(None, f));
             };
             let reader = Arc::new(self.column_reader(ring, state));
             let out = with_reader(Some(Arc::clone(&reader)), f);
             if reader.is_outdated() {
                 return Err(GraphError::ColumnsChanged);
             }
-            return Ok((out, ColumnReport::default()));
+            return Ok(out);
         }
         let ring = self.key_ring()?;
         // Work with no key view, once the store requires one, opens no column
@@ -1627,12 +1723,13 @@ impl Graph {
         }
         let reader = Arc::new(reader);
         let out = with_reader(Some(Arc::clone(&reader)), f);
+        kept.add(reader.report());
         // A value it read as absent that its catalogue could not answer for:
         // what it answered is not the answer (ledger L-1899).
         if reader.is_outdated() {
             return Err(GraphError::ColumnsChanged);
         }
-        Ok((out, reader.report()))
+        Ok(out)
     }
 
     /// A statement's reader under `state`, the catalogue as it begins, its
@@ -2095,8 +2192,9 @@ impl Graph {
         // A cache built over the property while its values were still
         // encrypted read them as absent. Each rewrite told the property's
         // log, which brings an index forward; whatever else was built is
-        // dropped.
+        // dropped, by the name given here: the catalogue has it no more.
         self.forget_property(t);
+        self.forget_what_goes_by_name(property);
         Ok(n)
     }
 
@@ -2488,8 +2586,7 @@ impl Graph {
                         // column built over the property meanwhile — as one
                         // may be once DECRYPT FORCE took it out of the
                         // catalogue — is brought forward, not judged current
-                        // over values it read as absent. A relationship's
-                        // property keeps no such log. Neither key is ever
+                        // over values it read as absent. Neither key is ever
                         // read off a sealed value, and the log drops both
                         // while the property is in the catalogue
                         // (`Graph::note_prop_change`): no plaintext of an
@@ -2508,6 +2605,7 @@ impl Graph {
                             crate::PropChange {
                                 id: *id,
                                 old: old_key,
+                                unordered: key.is_none() && new.is_some(),
                                 new: key,
                                 ts: 0,
                                 replaced,
@@ -2515,6 +2613,11 @@ impl Graph {
                                 labels_after: labels,
                             },
                         );
+                    } else {
+                        // And a relationship's into its property's log, which
+                        // its indexes are carried on from: its id alone, no
+                        // value.
+                        self.note_rel_prop_change(t, *id, 0);
                     }
                     olds.push(old);
                 }
@@ -2847,7 +2950,9 @@ impl Holds {
 struct Flow {
     kind: Holds,
     taint: BTreeSet<Col>,
-    entries: Option<BTreeMap<String, Flow>>,
+    /// Shared, not copied, with every value that is this one: a map that holds
+    /// one value twice holds one description of it.
+    entries: Option<Arc<BTreeMap<String, Flow>>>,
     /// The value is a property's stored value as read, nothing computed from
     /// it: whether it is null says only whether its row has the property —
     /// record structure, which both modes answer. Whether a value computed
@@ -2910,6 +3015,12 @@ impl Flow {
         out
     }
 
+    /// A map of `entries`: computed from all of them, each known.
+    fn map(entries: BTreeMap<String, Flow>) -> Flow {
+        let of = Flow::of_parts(entries.values());
+        Flow { entries: Some(Arc::new(entries)), ..of }
+    }
+
     /// Hold `pins` of it as well as its own.
     fn pin_all(&mut self, pins: &BTreeMap<String, BTreeSet<Col>>) {
         for (k, t) in pins {
@@ -2956,39 +3067,179 @@ impl Flow {
 /// `f` as a column of an arm read from another namespace: a node or
 /// relationship it holds is that namespace's, a peer here, never one of this
 /// graph's.
-fn peer(f: Flow) -> Flow {
+///
+/// Each entry is a step ([`Steps`]): a description shared by two entries is
+/// walked for each. Past the bound no entry is known, and the statement is
+/// refused where its check ends.
+fn peer(f: Flow, steps: &Steps) -> Flow {
+    let known = |m: &BTreeMap<String, Flow>| -> Option<Arc<BTreeMap<String, Flow>>> {
+        let mut out = BTreeMap::new();
+        for (k, e) in m {
+            steps.step().ok()?;
+            out.insert(k.clone(), peer(e.clone(), steps));
+        }
+        Some(Arc::new(out))
+    };
     Flow {
         kind: if f.kind == Holds::Value { Holds::Value } else { Holds::Unknown },
-        entries: f.entries.map(|m| m.into_iter().map(|(k, e)| (k, peer(e))).collect()),
+        entries: f.entries.as_deref().and_then(known),
         ..f
     }
+}
+
+/// The steps a statement's check may take beside one for each byte the
+/// parsed statement holds ([`Steps`]).
+const STEPS_AT_LEAST: u64 = 4_000_000;
+
+/// How many steps pass between two looks at the statement's flag.
+const STEPS_A_LOOK: u64 = 1024;
+
+/// How far the check of one statement has gone, and may go: a step for each
+/// expression it describes, and as many as it copies for what it copies.
+///
+/// What a filter holds equal is learned by walking it before it is checked,
+/// and what a `reduce` carries by walking its step twice, so a statement that
+/// nests them is walked more than once a level. The work is held to a
+/// multiple of the statement's own size and a floor no ordinary statement
+/// comes near. FAIL CLOSED: past the bound every description fails, one that
+/// a look ahead would pass over too, and [`Steps::ended`] refuses the
+/// statement whatever the walk made of it. Nothing under the bound is
+/// answered or refused otherwise than without one.
+struct Steps {
+    most: u64,
+    used: std::cell::Cell<u64>,
+    /// The count at the last look at the statement's flag, and whether it was
+    /// set: carried to the end, past the looks ahead that pass over it.
+    looked: std::cell::Cell<u64>,
+    stopped: std::cell::Cell<bool>,
+}
+
+impl Steps {
+    fn of(query: &Query) -> std::rc::Rc<Steps> {
+        let bytes = engram_cypher::StatementCache::query_bytes(query) as u64;
+        #[cfg(test)]
+        let most = STEPS_MOST_FOR_TEST.with(std::cell::Cell::get).unwrap_or(STEPS_AT_LEAST.saturating_add(bytes));
+        #[cfg(not(test))]
+        let most = STEPS_AT_LEAST.saturating_add(bytes);
+        std::rc::Rc::new(Steps {
+            most,
+            used: std::cell::Cell::new(0),
+            looked: std::cell::Cell::new(0),
+            stopped: std::cell::Cell::new(false),
+        })
+    }
+
+    /// Count `n` steps. The next [`Steps::step`] says whether they were too
+    /// many.
+    fn spend(&self, n: usize) {
+        self.used.set(self.used.get().saturating_add(n as u64));
+    }
+
+    /// Count the copying of `bytes`, a step for each 64.
+    fn spend_a_copy(&self, bytes: usize) {
+        self.spend(bytes / 64);
+    }
+
+    /// One step more, or why there is none.
+    fn step(&self) -> Result<(), RunError> {
+        self.spend(1);
+        #[cfg(test)]
+        if self.used.get() >= STOP_AT_FOR_TEST.with(std::cell::Cell::get) {
+            if let Some(flag) = crate::cancel::current() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        if self.used.get() - self.looked.get() >= STEPS_A_LOOK {
+            self.looked.set(self.used.get());
+            if crate::cancel::cancel_requested() {
+                self.stopped.set(true);
+            }
+        }
+        self.ended()
+    }
+
+    /// Whether the check went as far as the statement asked.
+    fn ended(&self) -> Result<(), RunError> {
+        if self.stopped.get() {
+            return Err(RunError::Cancelled);
+        }
+        if self.used.get() > self.most {
+            counted!("columns.steps asked past the bound of a statement's check");
+            return Err(RunError::Semantic(
+                "the statement is refused: this graph holds encrypted properties, and the subqueries, filters or \
+                 reduces the statement nests in one another take more steps to check for them than one statement may. \
+                 Nest fewer of them."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bound a test puts in the place of a statement's own.
+    static STEPS_MOST_FOR_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The step from which a test has the statement's flag set.
+    static STOP_AT_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    /// The steps the last check on this thread took.
+    static STEPS_USED_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Functions whose result holds no node or relationship, whatever they are
 /// handed. A function named in neither list may return one.
 const ENTITY_FREE_FNS: &[&str] = &[
-    "abs", "acos", "apoc.convert.fromjsonlist", "apoc.convert.fromjsonmap", "apoc.convert.tojson", "asin", "atan", "atan2",
+    "abs", "acos", "apoc.coll.avg", "apoc.coll.contains", "apoc.coll.indexof", "apoc.coll.sum", "apoc.convert.fromjsonlist", "apoc.convert.fromjsonmap", "apoc.convert.tojson", "apoc.date.format", "apoc.date.parse", "apoc.number.format", "apoc.text.capitalize", "apoc.text.clean", "apoc.text.join",
+    "apoc.text.regexgroups", "apoc.text.replace", "apoc.text.split", "apoc.util.sha256", "asin", "atan", "atan2",
     "avg", "ceil", "cos", "cot", "count", "date", "datetime", "degrees", "duration", "e", "elementid", "exists", "exp",
     "floor", "haversin", "id", "isempty", "keys", "labels", "left", "length", "localdatetime", "localtime", "log", "log10",
-    "ltrim", "percentilecont", "percentiledisc", "pi", "radians", "rand", "randomuuid", "range", "replace", "right", "round", "rtrim",
+    "ltrim", "percentilecont", "percentiledisc", "pi", "point", "point.distance", "point.withinbbox", "radians", "rand", "randomuuid",
+    "range", "replace", "right", "round", "rtrim",
     "sign", "sin", "size", "split", "sqrt", "stdev", "stdevp", "substring", "sum", "tan", "time", "timestamp",
     "toboolean", "tobooleanornull", "tofloat", "tofloatornull", "tointeger", "tointegerornull", "tolower", "tostring",
     "tostringornull", "toupper", "trim", "type", "valuetype",
+    "btrim", "char_length", "character_length", "cosh", "coth", "engram.Trim", "isnan", "sinh", "tanh", "tobooleanlist",
+    "tostringlist",
     // A type predicate, `x IS :: T` (ledger L-2359): a boolean.
     "__type_predicate",
+    "normalize",
+    // `x IS NORMALIZED`: a boolean too.
+    "__is_normalized",
 ];
 
 /// Functions whose result holds an entity only where what they are handed
 /// does: an element, a sublist, the first non-null.
-const CARRYING_FNS: &[&str] = &["apoc.coll.min", "apoc.coll.toset", "coalesce", "collect", "head", "last", "max", "min", "reverse", "tail"];
+const CARRYING_FNS: &[&str] = &[
+    // `apoc.any.properties(x, keys)`: entries of a map.
+    "__only_entries",
+    "engram.Concat", "apoc.coll.flatten", "apoc.coll.frequencies", "apoc.coll.intersection", "apoc.coll.max", "apoc.coll.min",
+    "apoc.coll.pairs", "apoc.coll.sort", "apoc.coll.subtract", "apoc.coll.toset", "apoc.coll.union", "apoc.coll.zip",
+    "apoc.map.fromlists", "apoc.map.frompairs", "apoc.map.groupby", "apoc.map.merge", "apoc.map.mergelist", "apoc.map.removekey",
+    "apoc.map.removekeys", "apoc.map.setkey", "apoc.map.submap", "apoc.map.values", "coalesce", "collect", "head", "last",
+    "max", "min", "reverse", "tail",
+];
 
 /// Functions that order their argument's values: `MIN`, `MAX`, a
 /// percentile, and the list forms of them.
-const ORDERING_FNS: &[&str] = &["apoc.coll.min", "max", "min", "percentilecont", "percentiledisc"];
+const ORDERING_FNS: &[&str] = &["apoc.coll.max", "apoc.coll.min", "apoc.coll.sort", "max", "min", "percentilecont", "percentiledisc"];
 
-/// Functions that tell their argument's values apart, keeping one of each,
-/// as `DISTINCT` does.
-const DEDUPLICATING_FNS: &[&str] = &["apoc.coll.toset"];
+/// Functions that tell their first argument's values apart, keeping one of
+/// each, as `DISTINCT` does: a map keeps one entry of a name.
+const DEDUPLICATING_FNS: &[&str] = &["apoc.coll.toset", "apoc.map.fromlists"];
+
+/// Functions that tell the values of EVERY argument apart, one argument's
+/// from another's among them: a set of two lists, a search for a value in a
+/// list, and a map whose entries are named by a value beside it.
+const COMPARING_FNS: &[&str] = &[
+    "apoc.coll.contains", "apoc.coll.frequencies", "apoc.coll.indexof", "apoc.coll.intersection", "apoc.coll.subtract",
+    "apoc.coll.union", "apoc.map.frompairs", "apoc.map.groupby",
+];
+
+/// Functions whose SECOND argument is a pattern searched for in the first: a
+/// use of it as `=~` makes of its right side, which no mode answers. So no
+/// encrypted value is compiled, or told in the refusal of one that does not
+/// compile.
+const PATTERN_FNS: &[&str] = &["apoc.text.regexgroups", "apoc.text.replace", "apoc.text.split"];
 
 /// The configuration keys that name a property a call WRITES its answer
 /// into, not one it reads: an algorithm's `writeProperty`. Every other key a
@@ -2996,6 +3247,12 @@ const DEDUPLICATING_FNS: &[&str] = &["apoc.coll.toset"];
 /// the call reads and computes over — an algorithm's weight, a rerank's token
 /// matrices.
 const WRITTEN_CONFIG_KEYS: &[&str] = &["writeProperty"];
+
+/// Whether a call reads the property its configuration names as `key`, and
+/// does not only write it.
+pub(crate) fn config_key_reads(key: &str) -> bool {
+    !WRITTEN_CONFIG_KEYS.contains(&key)
+}
 
 /// The argument a search is asked for, and ranks what it answers by: a query
 /// vector, a query text, a hybrid search's specification.
@@ -3168,6 +3425,9 @@ struct Checker<'a> {
     /// after it. One that only computes a value, a `CASE` in a `RETURN`,
     /// holds nothing.
     keeping: bool,
+    /// How far the whole check has gone: one count for the statement, the
+    /// looks ahead at what it runs or reads elsewhere among it.
+    steps: std::rc::Rc<Steps>,
 }
 
 /// The `WHERE` parts of a conjunction, taken apart in order. A list of
@@ -3230,11 +3490,12 @@ fn names_in(e: &Expr, out: &mut BTreeSet<String>) -> bool {
             path_names(path, out) && filter.as_ref().is_none_or(|f| names_in(f, out)) && names_in(map, out)
         }
         Expr::ExistsSub(body) | Expr::CountSub(body) => match body.as_ref() {
-            engram_cypher::stmt::SubqueryBody::Pattern { pattern, where_ } => {
+            engram_cypher::stmt::SubqueryBody::Pattern { pattern, where_, bare: _ } => {
                 pattern.paths.iter().all(|p| path_names(p, out)) && where_.as_ref().is_none_or(|w| names_in(w, out))
             }
             engram_cypher::stmt::SubqueryBody::Query(_) => false,
         },
+        Expr::RowsSub(_) => false,
         Expr::ListPredicate { source, filter, .. } => names_in(source, out) && names_in(filter, out),
         Expr::HasLabels { of, .. } => names_in(of, out),
         Expr::MapProjection { of, items } => {
@@ -3282,15 +3543,7 @@ fn returned_names(arm: &SingleQuery, flow: Flow) -> BTreeMap<String, Flow> {
     let Some(Clause::Return { proj }) = arm.clauses.last() else {
         return BTreeMap::new();
     };
-    proj.items
-        .iter()
-        .filter_map(|it| match (&it.alias, &it.expr) {
-            (Some(a), _) => Some(a.clone()),
-            (None, Expr::Var(v)) => Some(v.clone()),
-            _ => None,
-        })
-        .map(|n| (n, flow.clone()))
-        .collect()
+    proj.items.iter().enumerate().map(|(i, it)| (crate::federation::item_name(it, i), flow.clone())).collect()
 }
 
 /// Two arms' bindings, as a UNION hands them on: each name either arm's.
@@ -3405,7 +3658,7 @@ impl Checker<'_> {
         // A shredded property opens for no one, so a value computed from it
         // was computed from nothing it held.
         let chosen = of.taint.iter().any(|c| self.column(*c).is_none_or(|(_, d, ..)| d.state != ColumnPhase::Shredded));
-        let entries = (!chosen).then_some(entries);
+        let entries = (!chosen).then(|| Arc::new(entries));
         Flow { kind: Holds::Unknown, taint, entries, ..Flow::of(Holds::Unknown) }
     }
 
@@ -3598,7 +3851,7 @@ impl Checker<'_> {
             };
             entries.insert(k.clone(), f);
         }
-        Ok(Flow { entries: Some(entries.clone()), ..Flow::of_parts(entries.values()) })
+        Ok(Flow::map(entries))
     }
 
     /// One in-index filter of [`Checker::search_options`]: a map of property
@@ -3612,7 +3865,7 @@ impl Checker<'_> {
                 for (k, x) in eqs.iter_mut() {
                     entries.insert(k.clone(), self.operand(x, Shape::Equality)?);
                 }
-                Ok(Flow { entries: Some(entries.clone()), ..Flow::of_parts(entries.values()) })
+                Ok(Flow::map(entries))
             }
             Expr::List(items) => {
                 let mut flows = Vec::with_capacity(items.len());
@@ -3674,6 +3927,21 @@ impl Checker<'_> {
             return Ok(());
         }
         for (arg, f) in sig.args.iter().zip(flows) {
+            // The analyzer a full-text question names says which words are
+            // scored, so the ranking is computed from it too.
+            let analyzer = (arg.name == "options" && sig.name.contains("fulltext"))
+                .then(|| f.entries.as_ref().map_or(Some(f), |known| known.get("analyzer")))
+                .flatten();
+            if let Some(analyzer) = analyzer {
+                self.ordered_by(
+                    analyzer,
+                    &format!(
+                        "`{}` ranks what it answers by a score computed from the `analyzer` of its `options`, which is \
+                         computed from an encrypted property, and keeps the best",
+                        sig.display
+                    ),
+                )?;
+            }
             if QUERY_ARGS.contains(&arg.name) {
                 self.ordered_by(
                     f,
@@ -3707,75 +3975,33 @@ impl Checker<'_> {
     /// runs is refused here, since the check where the call runs knows
     /// nothing of the statement's writes.
     fn config_reads(&self, sig: &engram_proc::ProcedureSignature, args: &[Expr]) -> Result<BTreeSet<Col>, RunError> {
-        let engram_proc::PropertyReads::ConfigKeys(keys) = sig.properties else {
-            return Ok(BTreeSet::new());
-        };
-        let read_key = |k: &str| keys.contains(&k) && !WRITTEN_CONFIG_KEYS.contains(&k);
-        let mut out = BTreeSet::new();
-        for (i, arg) in args.iter().enumerate() {
-            // A configuration this check cannot read: a read key whose value,
-            // or a whole configuration, the statement computes.
-            let mut unread = false;
-            let config: Vec<(String, Value)> = match arg {
-                Expr::Map(kv) => kv
-                    .iter()
-                    .filter(|(k, _)| read_key(k.as_str()))
-                    .filter_map(|(k, v)| match self.literal(v) {
-                        Some(x) => Some((k.clone(), x)),
-                        None => {
-                            unread = true;
-                            None
-                        }
-                    })
-                    .collect(),
-                Expr::Param(p) => match self.param_value(p) {
-                    Some(Value::Map(m)) => m.into_iter().filter(|(k, _)| read_key(k.as_str())).collect(),
-                    Some(_) => Vec::new(),
-                    None => {
-                        unread = self.dry;
-                        Vec::new()
-                    }
-                },
-                Expr::Null => Vec::new(),
-                _ => {
-                    unread = sig.args.get(i).is_some_and(|a| a.ty == engram_proc::ProcType::Map);
-                    Vec::new()
-                }
-            };
-            if unread {
-                if let Some(c) = self.written.values().flatten().next() {
-                    return Err(self.written_config_refusal(sig.display, None, *c));
-                }
+        let mut config = crate::config_names::of_call(sig, args, &|p| self.param_value(p));
+        config.keys.retain(|(key, _)| config_key_reads(key));
+        // A configuration this check cannot read: what stands under a key the
+        // call reads by, or the whole of it, the statement computes.
+        if config.unread || config.keys.iter().any(|(_, named)| named.unread) {
+            if let Some(c) = self.written.values().flatten().next() {
+                return Err(self.written_config_refusal(sig.display, None, *c));
             }
-            for (key, v) in config {
-                let named: Vec<String> = match v {
-                    Value::Str(p) => vec![p],
-                    Value::List(xs) => xs
-                        .iter()
-                        .filter_map(|x| match x {
-                            Value::Str(p) => Some(p.clone()),
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                for p in named {
-                    if let Some(c) = self.written.get(&p).and_then(|from| from.iter().next()) {
-                        return Err(self.written_config_refusal(sig.display, Some((&key, &p)), *c));
-                    }
-                    let Some((t, def)) = self.encrypted(&p) else {
-                        continue;
-                    };
-                    out.insert(self.col(t));
-                    if def.state == ColumnPhase::Shredded {
-                        continue;
-                    }
-                    if !self.decrypt.contains(&t) {
-                        sometimes!("columns.a use of an encrypted property without DECRYPT was refused", true);
-                        return Err(config_read_withheld(sig.display, &key, &p, false));
-                    }
-                    return Err(config_read_refusal(sig.display, &key, &p, def));
+        }
+        let mut out = BTreeSet::new();
+        for (key, named) in &config.keys {
+            for p in &named.names {
+                if let Some(c) = self.written.get(p).and_then(|from| from.iter().next()) {
+                    return Err(self.written_config_refusal(sig.display, Some((key, p)), *c));
                 }
+                let Some((t, def)) = self.encrypted(p) else {
+                    continue;
+                };
+                out.insert(self.col(t));
+                if def.state == ColumnPhase::Shredded {
+                    continue;
+                }
+                if !self.decrypt.contains(&t) {
+                    sometimes!("columns.a use of an encrypted property without DECRYPT was refused", true);
+                    return Err(config_read_withheld(sig.display, key, p, false));
+                }
+                return Err(config_read_refusal(sig.display, key, p, def));
             }
         }
         Ok(out)
@@ -4056,6 +4282,7 @@ impl Checker<'_> {
     /// filter computed from an encrypted property holds everything inside it
     /// to that property too.
     fn holding(&mut self, e: &mut Expr) -> Result<Flow, RunError> {
+        self.steps.step()?;
         Ok(match e {
             Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
                 let (fa, fb) = (self.holding(a)?, self.holding(b)?);
@@ -4140,7 +4367,11 @@ impl Checker<'_> {
                 new |= self.pin(source, to, other);
                 new |= self.pin(filter, to, other);
             }
-            Expr::PatternPredicate(_) | Expr::PatternComp { .. } | Expr::ExistsSub(_) | Expr::CountSub(_) => {
+            Expr::PatternPredicate(_)
+            | Expr::PatternComp { .. }
+            | Expr::ExistsSub(_)
+            | Expr::CountSub(_)
+            | Expr::RowsSub(_) => {
                 if other.taint.is_empty() {
                     return false;
                 }
@@ -4180,6 +4411,7 @@ impl Checker<'_> {
             let by = Flow { taint: to.taint.clone(), ..Flow::of(Holds::Value) };
             let entities: Vec<String> =
                 self.vars.iter().filter(|(_, f)| f.kind != Holds::Value).map(|(n, _)| n.clone()).collect();
+            self.steps.spend(entities.len().saturating_mul(read_as.len()));
             for w in &entities {
                 for p in &read_as {
                     new |= self.pin_one(w, Some(p), &by);
@@ -4278,6 +4510,12 @@ impl Checker<'_> {
         if entries.is_empty() && parts.is_empty() {
             return;
         }
+        // What a walk copies: every entry and conjunct, whole.
+        let bytes_of = engram_cypher::expr_bytes;
+        let bytes: usize =
+            entries.iter().map(|(_, _, v)| bytes_of(v)).sum::<usize>() + parts.iter().map(bytes_of).sum::<usize>();
+        // Copied above, and walked to be sized.
+        self.steps.spend_a_copy(bytes.saturating_mul(2));
         let dry = std::mem::replace(&mut self.dry, true);
         let keeping = std::mem::replace(&mut self.keeping, true);
         let rows = self.rows.clone();
@@ -4286,6 +4524,7 @@ impl Checker<'_> {
         // there are links, and one that holds nothing new ends it.
         for _ in 0..=(entries.len() + parts.len()) {
             let before = self.learned;
+            self.steps.spend_a_copy(bytes);
             for (var, k, v) in &entries {
                 if let Ok(f) = self.expr(&mut v.clone()) {
                     self.hold_entry(var.as_deref(), k, v, &f);
@@ -4401,8 +4640,8 @@ impl Checker<'_> {
     fn wrote_map(&mut self, var: &str, f: &Flow) {
         match &f.entries {
             Some(entries) => {
-                for (k, e) in entries.clone() {
-                    self.wrote(&k, &e);
+                for (k, e) in entries.iter() {
+                    self.wrote(k, e);
                 }
             }
             None => {
@@ -4451,6 +4690,7 @@ impl Checker<'_> {
     /// { MATCH (m) WHERE m.copy = n.score }` keeps the row only where
     /// `m.copy` is the score.
     fn own_rows<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, RunError>) -> Result<(R, BTreeSet<Col>), RunError> {
+        self.steps.spend(self.vars.len());
         let outer_vars = self.vars.clone();
         let outer_rows = std::mem::take(&mut self.rows);
         let outer_pinned = std::mem::take(&mut self.pinned);
@@ -4539,6 +4779,7 @@ impl Checker<'_> {
     }
 
     fn expr(&mut self, e: &mut Expr) -> Result<Flow, RunError> {
+        self.steps.step()?;
         let shape_of_bin = |op: &BinOp| match op {
             BinOp::Eq | BinOp::Neq => Some(Shape::Equality),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some(Shape::Range),
@@ -4628,8 +4869,18 @@ impl Checker<'_> {
                 let orders = ORDERING_FNS.contains(&name.as_str());
                 let tells_apart = *distinct || DEDUPLICATING_FNS.contains(&name.as_str());
                 let present = matches!(name.as_str(), "count" | "exists");
+                let compares = COMPARING_FNS.contains(&name.as_str());
+                let patterned = PATTERN_FNS.contains(&name.as_str());
                 let mut flows = Vec::with_capacity(args.len());
                 for (i, a) in args.iter_mut().enumerate() {
+                    if compares {
+                        flows.push(self.operand(a, Shape::Distinct)?);
+                        continue;
+                    }
+                    if patterned && i == 1 {
+                        flows.push(self.operand(a, Shape::Regex)?);
+                        continue;
+                    }
                     flows.push(match (i, orders, tells_apart, present) {
                         (0, true, _, _) => self.operand(a, Shape::MinMax)?,
                         (0, false, true, _) => self.operand(a, Shape::Distinct)?,
@@ -4676,7 +4927,7 @@ impl Checker<'_> {
             }
             Expr::MapProjection { of, items } => {
                 let base = self.expr(of)?;
-                let mut out = Flow { entries: Some(BTreeMap::new()), ..Flow::of(Holds::Value) };
+                let mut out = Flow::map(BTreeMap::new());
                 let mut listed = Vec::with_capacity(items.len());
                 for it in items.iter_mut() {
                     match it {
@@ -4697,7 +4948,7 @@ impl Checker<'_> {
                     out.taint.extend(&f.taint);
                     out.read_as.extend(f.read_as.iter().cloned());
                     if let Some(m) = out.entries.as_mut() {
-                        m.insert(k, f);
+                        Arc::make_mut(m).insert(k, f);
                     }
                 }
                 out
@@ -4714,7 +4965,7 @@ impl Checker<'_> {
                 for (k, x) in kv.iter_mut() {
                     entries.insert(k.clone(), self.expr(x)?);
                 }
-                Flow { entries: Some(entries.clone()), ..Flow::of_parts(entries.values()) }
+                Flow::map(entries)
             }
             Expr::Slice { of, from, to } => {
                 let mut f = self.expr(of)?;
@@ -4818,13 +5069,31 @@ impl Checker<'_> {
                 // what kept them: `COUNT { UNWIND range(1, n.score) AS i
                 // RETURN i }` is the score.
                 let ((), kept) = self.own_rows(|c| match body.as_mut() {
-                    engram_cypher::stmt::SubqueryBody::Pattern { pattern, where_ } => {
+                    engram_cypher::stmt::SubqueryBody::Pattern { pattern, where_, bare: _ } => {
                         c.pin_ahead(&pattern.paths, where_.as_ref());
                         c.pattern(pattern, Shape::Equality).and_then(|()| c.filter_rows(where_))
                     }
                     engram_cypher::stmt::SubqueryBody::Query(q) => c.single(q).map(|(_, rows)| c.rows.extend(rows)),
                 })?;
                 Flow::of(Holds::Value).decided_by(kept)
+            }
+            Expr::RowsSub(body) => {
+                // A UNION tells its rows apart by their column, a use of it
+                // (`Checker::query`).
+                let (returned, kept) = self.own_rows(|c| {
+                    let (returned, rows) = c.query(&mut body.query, None)?;
+                    c.rows.extend(rows);
+                    Ok(returned)
+                })?;
+                match body.gives {
+                    engram_cypher::Gives::Count => Flow::of(Holds::Value).decided_by(kept),
+                    // The list of the one column's values, and which are in it
+                    // is computed from what kept the rows.
+                    engram_cypher::Gives::List => {
+                        let value = returned.into_values().reduce(Flow::or).unwrap_or_else(|| Flow::of(Holds::Unknown));
+                        Flow { kind: value.kind.element(), entries: None, stored: false, ..value }.decided_by(kept)
+                    }
+                }
             }
         })
     }
@@ -4933,8 +5202,8 @@ impl Checker<'_> {
                 match var {
                     Some(var) if writes => self.wrote_map(var, &f),
                     Some(var) => {
-                        for (k, e) in f.entries.clone().unwrap_or_default() {
-                            self.pin_to(var, Some(k.as_str()), &e);
+                        for (k, e) in f.entries.iter().flat_map(|m| m.iter()) {
+                            self.pin_to(var, Some(k.as_str()), e);
                         }
                     }
                     None => {}
@@ -4971,25 +5240,7 @@ impl Checker<'_> {
                 elements.push((&mut rel.props, rel.var.clone()));
                 elements.push((&mut node.props, node.var.clone()));
             }
-            for (props, var) in elements {
-                if let Some(Expr::Map(entries)) = props {
-                    let mut kept = Vec::new();
-                    for (k, v) in std::mem::take(entries) {
-                        let answer = match (&var, self.encrypted(&k).is_some()) {
-                            (Some(var), true) => match (self.searchable(&k, Some(var)), self.constant(&v, Shape::Equality)) {
-                                (Some((t, is_node)), Some(values)) => Some(self.membership(t, is_node, var, &values)?),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        match answer {
-                            Some(m) => moved.push(m),
-                            None => kept.push((k, v)),
-                        }
-                    }
-                    *entries = kept;
-                }
-            }
+            moved.extend(self.blind_maps(elements)?);
         }
         // What its maps and its WHERE hold equal, learned before either is
         // checked (C2.1).
@@ -5006,6 +5257,177 @@ impl Checker<'_> {
         Ok(())
     }
 
+    /// The inline equalities of `elements`, each a map and the name of what it stands
+    /// on, that a session may only search: taken out of their maps, as blind-index
+    /// memberships for the `WHERE` asked over the same names.
+    fn blind_maps(&mut self, elements: Vec<(&mut Option<Expr>, Option<String>)>) -> Result<Vec<Expr>, RunError> {
+        let mut moved = Vec::new();
+        for (props, var) in elements {
+            if let Some(Expr::Map(entries)) = props {
+                let mut kept = Vec::new();
+                for (k, v) in std::mem::take(entries) {
+                    let answer = match (&var, self.encrypted(&k).is_some()) {
+                        (Some(var), true) => match (self.searchable(&k, Some(var)), self.constant(&v, Shape::Equality)) {
+                            (Some((t, is_node)), Some(values)) => Some(self.membership(t, is_node, var, &values)?),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match answer {
+                        Some(m) => moved.push(m),
+                        None => kept.push((k, v)),
+                    }
+                }
+                *entries = kept;
+            }
+        }
+        Ok(moved)
+    }
+
+    /// A MATCH of repeated paths, as [`Checker::match_clause`] checks a `MATCH`: a
+    /// repeated part's names are one node or relationship each in what the part itself
+    /// asks, and lists in what is asked of the paths. What either holds equal is learned
+    /// of both before either is checked (C2.1).
+    fn match_paths(&mut self, m: &mut MatchPaths) -> Result<(), RunError> {
+        let mut inner: Vec<(String, Holds)> = Vec::new();
+        for p in &m.paths {
+            if let Some(v) = &p.var {
+                self.bind(v, Holds::Unknown);
+            }
+            for n in std::iter::once(&p.start).chain(p.steps.iter().map(|(_, n)| n)) {
+                if let Some(v) = &n.var {
+                    self.bind(v, Holds::Node);
+                }
+            }
+            for (step, _) in &p.steps {
+                match step {
+                    PathStep::Hop(r) => {
+                        if let Some(v) = &r.var {
+                            self.bind(v, Self::rel_kind(r));
+                        }
+                    }
+                    PathStep::Group(g) => {
+                        let nodes = std::iter::once(&g.start).chain(g.hops.iter().map(|(_, n)| n));
+                        inner.extend(nodes.filter_map(|n| n.var.clone()).map(|v| (v, Holds::Node)));
+                        inner.extend(g.hops.iter().filter_map(|(r, _)| r.var.clone().map(|v| (v, Self::rel_kind(r)))));
+                    }
+                }
+            }
+        }
+        // Names of their own: one the clause met before is hidden by them.
+        for (v, kind) in &inner {
+            self.vars.insert(v.clone(), Flow::of(*kind));
+        }
+        for p in m.paths.iter_mut() {
+            let mut own: Vec<(&mut Option<Expr>, Option<String>)> = vec![(&mut p.start.props, p.start.var.clone())];
+            for (step, node) in p.steps.iter_mut() {
+                match step {
+                    PathStep::Hop(r) => own.push((&mut r.props, r.var.clone())),
+                    PathStep::Group(g) => {
+                        let g = g.as_mut();
+                        let mut inside = vec![(&mut g.start.props, g.start.var.clone())];
+                        for (r, n) in g.hops.iter_mut() {
+                            inside.push((&mut r.props, r.var.clone()));
+                            inside.push((&mut n.props, n.var.clone()));
+                        }
+                        let moved = self.blind_maps(inside)?;
+                        g.where_ = join_and(moved.into_iter().chain(g.where_.take()).collect());
+                    }
+                }
+                own.push((&mut node.props, node.var.clone()));
+            }
+            let moved = self.blind_maps(own)?;
+            p.where_ = join_and(moved.into_iter().chain(p.where_.take()).collect());
+        }
+        let plain = |start: &NodePattern, hops: Vec<(RelPattern, NodePattern)>| PathPattern {
+            var: None,
+            shortest: None,
+            start: start.clone(),
+            hops,
+        };
+        let none = RelPattern {
+            var: None,
+            types: Vec::new(),
+            dir: RelDir::Undirected,
+            props: None,
+            length: None,
+            each: None,
+        };
+        let groups = || m.paths.iter().flat_map(PathMatch::groups);
+        let inside: Vec<PathPattern> = groups().map(|g| plain(&g.start, g.hops.clone())).collect();
+        let outside: Vec<PathPattern> = m
+            .paths
+            .iter()
+            .map(|p| {
+                let hops = p.steps.iter().map(|(step, node)| match step {
+                    PathStep::Hop(r) => (r.clone(), node.clone()),
+                    PathStep::Group(_) => (none.clone(), node.clone()),
+                });
+                plain(&p.start, hops.collect())
+            })
+            .collect();
+        let asked_inside = join_and(groups().filter_map(|g| g.where_.clone()).collect());
+        let asked_outside = join_and(m.paths.iter().filter_map(|p| p.where_.clone()).chain(m.where_.clone()).collect());
+        loop {
+            let before = self.learned;
+            self.pin_ahead(&inside, asked_inside.as_ref());
+            self.lists(&inner, true);
+            self.pin_ahead(&outside, asked_outside.as_ref());
+            self.lists(&inner, false);
+            if self.learned == before {
+                break;
+            }
+        }
+        for p in m.paths.iter_mut() {
+            for (step, _) in p.steps.iter_mut() {
+                if let PathStep::Group(g) = step {
+                    let g = g.as_mut();
+                    self.node(&mut g.start, Shape::Equality, false)?;
+                    for (r, n) in g.hops.iter_mut() {
+                        self.rel(r, Shape::Equality, false)?;
+                        self.node(n, Shape::Equality, false)?;
+                        if let Some((_, e)) = &mut r.each {
+                            self.expr(e)?;
+                        }
+                    }
+                    self.filter_rows(&mut g.where_)?;
+                }
+            }
+        }
+        self.lists(&inner, true);
+        for p in m.paths.iter_mut() {
+            self.node(&mut p.start, Shape::Equality, false)?;
+            for (step, node) in p.steps.iter_mut() {
+                if let PathStep::Hop(r) = step {
+                    self.rel(r, Shape::Equality, false)?;
+                    if let Some((_, e)) = &mut r.each {
+                        self.expr(e)?;
+                    }
+                }
+                self.node(node, Shape::Equality, false)?;
+            }
+            // How many paths it takes decides which rows there are.
+            if let Some(PathSelector::Paths(k) | PathSelector::Lengths(k)) = &mut p.selector {
+                let f = self.expr(k)?;
+                self.rows.extend(f.taint);
+            }
+            self.filter_rows(&mut p.where_)?;
+        }
+        self.filter_rows(&mut m.where_)
+    }
+
+    /// The names of repeated parts as lists of what they are, or as one of it again. What
+    /// is held of one is held of each in the list.
+    fn lists(&mut self, inner: &[(String, Holds)], as_lists: bool) {
+        for (v, kind) in inner {
+            if let Some(f) = self.vars.get_mut(v) {
+                f.kind = if as_lists { Holds::Unknown } else { *kind };
+                f.entries = None;
+                f.stored = false;
+            }
+        }
+    }
+
     fn projection(&mut self, proj: &mut engram_cypher::stmt::Projection) -> Result<(), RunError> {
         let aggregating = proj.items.iter().any(|it| crate::interp::contains_aggregate(&it.expr));
         // What it tells its rows apart by — a DISTINCT's items, a grouping's
@@ -5020,13 +5442,18 @@ impl Checker<'_> {
                 keys.extend(f.taint.iter().copied());
             }
         }
+        // The name each item's column has, one written without `AS` too: taken
+        // before its expression is rewritten.
+        let names: Vec<String> = proj.items.iter().enumerate().map(|(i, it)| crate::federation::item_name(it, i)).collect();
         let mut flows = Vec::with_capacity(proj.items.len());
         for it in proj.items.iter_mut() {
-            let key = proj.distinct || (aggregating && !crate::interp::contains_aggregate(&it.expr));
+            // A name the parser hands on beside an aggregate is held as one that a statement hands on there: as a key.
+            let key = proj.distinct
+                || (aggregating && (it.hands_on().is_some() || !crate::interp::contains_aggregate(&it.expr)));
             let f = if proj.distinct {
-                self.operand(&mut it.expr, Shape::Distinct)?
+                self.operand(it.reads_mut(), Shape::Distinct)?
             } else if key {
-                self.operand(&mut it.expr, Shape::GroupBy)?
+                self.operand(it.reads_mut(), Shape::GroupBy)?
             } else {
                 self.expr(&mut it.expr)?
             };
@@ -5037,17 +5464,22 @@ impl Checker<'_> {
         }
         // What the projection binds: each item's value under its name.
         let mut next = if proj.star { self.vars.clone() } else { BTreeMap::new() };
-        for (it, f) in proj.items.iter().zip(flows) {
-            match (&it.alias, &it.expr) {
-                (Some(a), _) => {
-                    next.insert(a.clone(), f);
-                }
-                (None, Expr::Var(v)) => {
-                    next.insert(v.clone(), f);
-                }
-                _ => {}
-            }
+        // One with no name of its own is bound by its column's: a COLLECT
+        // hands it on, a UNION tells it apart and a map of the row holds it,
+        // as they do a named one. Two items of one name are either's, and so
+        // is an unnamed one and a variable `*` carries under that name; a
+        // name given with `AS` stands in the place of such a variable.
+        let mut bound: BTreeMap<String, Flow> = BTreeMap::new();
+        for ((it, name), f) in proj.items.iter().zip(names).zip(flows) {
+            let named = it.alias.is_some() || matches!(it.expr, Expr::Var(_));
+            let before = bound.remove(&name).or_else(|| if named { None } else { next.get(&name).cloned() });
+            let f = match before {
+                Some(other) => other.or(f),
+                None => f,
+            };
+            bound.insert(name, f);
         }
+        next.extend(bound);
         // ORDER BY sees the projection's names over the clause's own: an
         // order by an alias is an order by what it names.
         let mut scope = self.vars.clone();
@@ -5172,7 +5604,7 @@ impl Checker<'_> {
             None | Some(Expr::Null) => (BTreeMap::new(), None, BTreeMap::new()),
             Some(Expr::Map(kv)) => {
                 let values = kv.iter().filter_map(|(k, v)| self.literal(v).map(|x| (k.clone(), x))).collect();
-                (handed.entries.clone().unwrap_or_default(), None, values)
+                (handed.entries.as_deref().cloned().unwrap_or_default(), None, values)
             }
             Some(Expr::Param(p)) => {
                 let values = match self.params.get(p) {
@@ -5206,10 +5638,11 @@ impl Checker<'_> {
             pinned: BTreeMap::new(),
             learned: 0,
             keeping: false,
+            steps: std::rc::Rc::clone(&self.steps),
         };
         // One row per row it returns: a map of its columns.
         let (columns, rows) = ahead.query(&mut q, None)?;
-        Ok((Flow { entries: Some(columns.clone()), ..Flow::of_parts(columns.values()) }, rows))
+        Ok((Flow::map(columns), rows))
     }
 
     /// What an arm read from another namespace hands the clauses after it,
@@ -5292,15 +5725,54 @@ impl Checker<'_> {
             pinned: BTreeMap::new(),
             learned: 0,
             keeping: false,
+            steps: std::rc::Rc::clone(&self.steps),
         };
         let (returned, rows) = ahead.single(&mut body)?;
-        Ok((returned.into_iter().map(|(k, f)| (k, peer(f))).collect(), rows))
+        Ok((returned.into_iter().map(|(k, f)| (k, peer(f, &self.steps))).collect(), rows))
     }
 
     fn clauses(&mut self, clauses: &mut [Clause]) -> Result<(), RunError> {
         for c in clauses.iter_mut() {
             match c {
                 Clause::Match { pattern, where_, .. } => self.match_clause(pattern, where_)?,
+                Clause::MatchPaths(m) => self.match_paths(m)?,
+                Clause::Named(n) => {
+                    for p in &mut n.places {
+                        // A name is stored in the open, for good, and asking
+                        // for one tells whether it is there.
+                        let f = self.expr(&mut p.name)?;
+                        if let Some(c) = f.taint.iter().next() {
+                            let from = self.column(*c).map_or_else(
+                                || format!("an encrypted property of namespace {}", c.ns),
+                                |(k, ..)| format!("the encrypted property `{k}`"),
+                            );
+                            return Err(RunError::Forbidden(format!(
+                                "{} chosen by an expression is refused: it is computed from {from}, and a name is stored \
+                                 in the clear",
+                                p.at.what()
+                            )));
+                        }
+                        // As a map a statement does not spell out: it may take
+                        // away an encrypted property unknowingly.
+                        if matches!(p.at, engram_cypher::NameAt::RemoveKey(_)) {
+                            let hidden = self
+                                .by_name
+                                .iter()
+                                .find(|(_, (t, d))| !self.decrypt.contains(t) && d.state != ColumnPhase::Shredded)
+                                .map(|(k, _)| k.to_string());
+                            if let Some(k) = hidden {
+                                return Err(RunError::Forbidden(format!(
+                                    "REMOVE of a property named by a row is refused: it could remove the encrypted property \
+                                     `{k}`, which this session holds no DECRYPT on. Name the property."
+                                )));
+                            }
+                        }
+                    }
+                    // The property such a SET writes is named nowhere: what it
+                    // is given is held to an ordinary one, which no value
+                    // computed from an encrypted property may go into.
+                    self.clauses(std::slice::from_mut(&mut n.clause))?;
+                }
                 Clause::Unwind { expr, alias } => {
                     // Its rows are its list's elements: how many is computed
                     // from the list.
@@ -5350,7 +5822,10 @@ impl Checker<'_> {
                     self.rows = rows;
                     r?;
                 }
-                Clause::CallSubquery { query, imports, .. } => {
+                Clause::CallSubquery { query, imports, batches, optional } => {
+                    for e in batches.iter_mut().flat_map(|b| b.exprs_mut()) {
+                        self.expr(e)?;
+                    }
                     // What its RETURN binds is the clauses' after it, and the
                     // rows it makes for each row are theirs.
                     let (returned, rows) = self.query(query, Some(imports))?;
@@ -5366,10 +5841,19 @@ impl Checker<'_> {
                             f.pin_all(&held.pins);
                         }
                     }
-                    self.vars.extend(returned);
+                    // Of an OPTIONAL CALL, a null says that its body gave no
+                    // row: computed from what kept them.
+                    let keeps: Vec<Col> = if *optional { rows.iter().copied().collect() } else { Vec::new() };
+                    self.vars.extend(returned.into_iter().map(|(name, f)| (name, f.decided_by(keeps.iter().copied()))));
                     self.rows.extend(rows);
+                    // Its batches' status holds no value of theirs: on a graph
+                    // with an encrypted property an error is told by its kind
+                    // alone (`interp::told_of`).
+                    if let Some(status) = batches.as_ref().and_then(|b| b.status.as_ref()) {
+                        self.vars.insert(status.clone(), Flow::of(Holds::Value));
+                    }
                 }
-                Clause::Use { .. } => {}
+                Clause::Use { .. } | Clause::Finish => {}
                 Clause::Search(s) => {
                     for f in s.filters.iter_mut() {
                         if self.encrypted(&f.prop).is_some() {
@@ -5404,7 +5888,10 @@ impl Checker<'_> {
                         let f = self.expr(e)?;
                         self.rows.extend(f.taint);
                     }
-                    self.vars.insert(s.var.clone(), Flow::of(Holds::Node));
+                    // A blind index answers an equality on it by ids, a node's
+                    // or a relationship's.
+                    let holds = if s.on_relationships { Holds::Rel } else { Holds::Node };
+                    self.vars.insert(s.var.clone(), Flow::of(holds));
                     // A score is computed from the query it was asked for.
                     if let Some(alias) = &s.score {
                         self.vars.insert(alias.clone(), Flow { taint: query.taint, ..Flow::of(Holds::Value) });
@@ -5508,6 +5995,7 @@ impl Checker<'_> {
     /// `CALL` subquery hands the clauses after it — and what the rows it
     /// made were kept by.
     fn single(&mut self, q: &mut SingleQuery) -> Result<Handed, RunError> {
+        self.steps.spend(self.vars.len());
         let outer = self.vars.clone();
         let outer_rows = std::mem::take(&mut self.rows);
         let r = self.clauses(&mut q.clauses);
@@ -5578,6 +6066,7 @@ impl Mentions<'_> {
             Expr::Map(kv) if kv.iter().any(|(k, _)| self.names.contains(k.as_str())) => true,
             Expr::ExistsSub(_)
             | Expr::CountSub(_)
+            | Expr::RowsSub(_)
             | Expr::PatternPredicate(_)
             | Expr::PatternComp { .. }
             | Expr::MapProjection { .. }
@@ -5601,31 +6090,17 @@ impl Mentions<'_> {
     }
 
     /// Whether a call of procedure `name` names one of these properties in
-    /// its configuration, as a literal or a parameter, for it to read or
-    /// write ([`engram_proc::PropertyReads::ConfigKeys`]): an algorithm's
-    /// weight names no property in an expression.
+    /// its configuration, for it to read or write
+    /// ([`engram_proc::PropertyReads::ConfigKeys`]): an algorithm's weight
+    /// names no property in an expression. One the statement computes as it
+    /// runs may name any.
     fn config(&self, name: &str, args: &[Expr]) -> bool {
-        let Some(engram_proc::PropertyReads::ConfigKeys(keys)) = engram_proc::lookup(name).map(|s| s.properties) else {
+        let Some(sig) = engram_proc::lookup(name) else {
             return false;
         };
-        let names_one = |v: &Value| match v {
-            Value::Str(p) => self.names.contains(p.as_str()),
-            Value::List(xs) => xs.iter().any(|x| matches!(x, Value::Str(p) if self.names.contains(p.as_str()))),
-            _ => false,
-        };
-        let named = |e: &Expr| match e {
-            Expr::Str(p) => self.names.contains(p.as_str()),
-            Expr::List(xs) => xs.iter().any(|x| matches!(x, Expr::Str(p) if self.names.contains(p.as_str()))),
-            Expr::Param(p) => self.params.get(p).is_some_and(names_one),
-            _ => false,
-        };
-        args.iter().any(|a| match a {
-            Expr::Map(kv) => kv.iter().any(|(k, v)| keys.contains(&k.as_str()) && named(v)),
-            Expr::Param(p) => {
-                matches!(self.params.get(p), Some(Value::Map(m)) if m.iter().any(|(k, v)| keys.contains(&k.as_str()) && names_one(v)))
-            }
-            _ => false,
-        })
+        let config = crate::config_names::of_call(sig, args, &|p| self.params.get(p).cloned());
+        config.unread
+            || config.keys.iter().any(|(_, named)| named.unread || named.names.iter().any(|p| self.names.contains(p)))
     }
 
     fn props(&self, p: &Option<Expr>) -> bool {
@@ -5674,8 +6149,12 @@ impl Mentions<'_> {
             }),
             Clause::Delete { exprs, .. } => exprs.iter().any(|e| self.expr(e)),
             Clause::Foreach { source, updates, .. } => self.expr(source) || self.clauses(updates),
-            Clause::CallSubquery { .. } => true,
-            Clause::Use { .. } => false,
+            Clause::MatchPaths(m) => m.exprs().into_iter().any(|(e, _)| match e {
+                Expr::Param(_) => self.props(&Some(e.clone())),
+                e => self.expr(e),
+            }),
+            Clause::CallSubquery { .. } | Clause::Named(_) => true,
+            Clause::Use { .. } | Clause::Finish => false,
             Clause::Search(s) => {
                 s.filters.iter().any(|f| self.names.contains(f.prop.as_str()) || self.expr(&f.operand))
                     || self.expr(&s.query)
@@ -5833,8 +6312,15 @@ fn check_with(
         pinned: BTreeMap::new(),
         learned: 0,
         keeping: false,
+        steps: Steps::of(query),
     };
-    c.query(&mut q, None)?;
+    let checked = c.query(&mut q, None);
+    #[cfg(test)]
+    STEPS_USED_FOR_TEST.with(|used| used.set(c.steps.used.get()));
+    // Before anything the walk says: a look ahead passes over what fails in
+    // it, the bound and the statement's stop among it.
+    c.steps.ended()?;
+    checked?;
     Ok((c.rewrites > 0).then_some(q))
 }
 
@@ -5883,6 +6369,7 @@ impl Subsystem for ColumnCrypto {
             .sometimes("columns.a shredded property's blind rows were deleted with its catalogue row")
             .sometimes("columns.a value under a retiring generation was resealed under the newest")
             .counter("columns.values encrypted")
+            .counter("columns.steps asked past the bound of a statement's check")
             .counter("columns.caches of a shredded realm's graph dropped")
             .counter("columns.values decrypted")
             .counter("columns.encrypted values refused")
@@ -5904,6 +6391,7 @@ impl Subsystem for ColumnCrypto {
             .counter("columns.shredded values deleted from the clear")
             .counter("columns.values resealed")
             .counter("columns.retrieval structures built across an ENCRYPT of a property they hold not kept")
+            .counter("columns.a structure of a graph that goes was not kept")
             .counter("columns.statements checked against the columns of every namespace in their view")
             .counter("columns.writes refused under a column key a restored key table closed")
             .counter("columns.plaintext values of an encrypted column read")
@@ -5965,7 +6453,8 @@ impl Subsystem for ColumnCrypto {
                     "an algorithm handed, or a search ranked by, a value computed from an encrypted property is \
                      refused to every session",
                     Canary::new("d3-a-calls-arguments-order-nothing"),
-                ),
+                )
+                .and_canary(Canary::new("d3-a-full-text-questions-analyzer-orders-nothing")),
             )
             .gate(
                 Gate::new(
@@ -6138,7 +6627,7 @@ mod tests {
     }
 
     /// Every statement of the vendored openCypher TCK that parses as a query.
-    fn tck_corpus() -> Vec<Query> {
+    pub(super) fn tck_corpus() -> Vec<Query> {
         fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for e in std::fs::read_dir(dir).expect("the TCK's features").flatten() {
                 let p = e.path();
@@ -6280,3 +6769,7 @@ mod tests {
         println!("the fix stage's probes: {}", outcomes.join(", "));
     }
 }
+
+#[cfg(test)]
+#[path = "column_check_steps_tests.rs"]
+pub(crate) mod step_tests;

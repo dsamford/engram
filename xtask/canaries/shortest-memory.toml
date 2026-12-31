@@ -1,0 +1,94 @@
+# What a shortest path with an upper bound holds is its statement's, a stop is heard as it looks, and the
+# trees kept for the next are bounded by their bytes and within the memory reclaim's reach.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-shortest-memory-a-stop-waits-for-the-end-of-a-node"
+gate = "D3"
+what = "a stop is not asked while the relationships of one node are gone over"
+file = "crates/engram-graph/src/bfs_trees.rs"
+old = '''
+        if self.looked.is_multiple_of(LOOK) {
+'''
+new = '''
+        if self.looked.is_multiple_of(LOOK * 1_000) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "bfs_trees::tests::a_stop_is_heard_inside_a_nodes_relationships_and_nothing_is_kept"
+expect = "a stop is heard"
+
+[[canary]]
+name = "d3-shortest-memory-the-kept-trees-have-no-bound"
+gate = "D3"
+what = "the trees a graph keeps are bounded by their number and not by what they hold"
+file = "crates/engram-graph/src/bfs_trees.rs"
+old = '''
+        self.kept.len() < TREES_MAX && self.bytes.saturating_add(bytes) <= bound
+'''
+new = '''
+        self.kept.len() < TREES_MAX && self.bytes.saturating_add(bytes) <= bound.max(u64::MAX)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "bfs_trees::tests::the_kept_trees_hold_no_more_than_their_bound"
+expect = "made room, and the others stay"
+
+[[canary]]
+name = "d3-shortest-memory-a-tree-let-go-of-stays-counted"
+gate = "D3"
+what = "a kept tree that no longer stands goes and its bytes are counted on"
+file = "crates/engram-graph/src/bfs_trees.rs"
+old = '''
+        self.bytes = self.bytes.saturating_sub(tree.bytes());
+'''
+new = '''
+        self.bytes = self.bytes.saturating_sub(tree.bytes().min(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "bfs_trees::tests::the_kept_trees_hold_no_more_than_their_bound"
+expect = "made room, and the others stay"
+
+[[canary]]
+name = "d3-shortest-memory-another-of-the-equal-paths"
+gate = "D3"
+what = "of the shortest paths to a node the one by the other side is held"
+file = "crates/engram-graph/src/bfs_trees.rs"
+old = '''
+            Dir::Both => b"OI",
+'''
+new = '''
+            Dir::Both => b"IO",
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "bfs_trees::tests::a_tree_holds_what_is_met_first_in_the_order_of_the_relationships"
+expect = "is what is met first"
+
+[[canary]]
+name = "d3-shortest-memory-a-transactions-tree-is-kept"
+gate = "D3"
+what = "a tree with a transaction's own writes in it is kept for everybody"
+file = "crates/engram-graph/src/bfs_trees.rs"
+old = '''
+        let bound = if private || !statement_view::keeps() {
+'''
+new = '''
+        let bound = if !statement_view::keeps() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "bfs_trees::tests::a_transactions_own_writes_are_in_its_trees_and_in_no_others"
+expect = "a transaction with writes keeps none"

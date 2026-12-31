@@ -6,7 +6,7 @@ a dependency or a cargo feature of one.
 
 ## The workspace
 
-The workspace has 26 members: the 25 crates under `crates/`, and `xtask`, which
+The workspace has 27 members: the 26 crates under `crates/`, and `xtask`, which
 holds the [gates](./gates.md). What each crate does and which may depend on
 which is on [Crate map and dependency rules](../architecture/crate-map.md).
 
@@ -59,7 +59,7 @@ into musl builds.
 
 ## Direct dependencies
 
-`Cargo.lock` resolves **229 third-party packages**, development dependencies and
+`Cargo.lock` resolves **231 third-party packages**, development dependencies and
 every target included. All are permissively licensed, with no copyleft. The
 first figure `cargo xtask c-deps` prints is the current count.
 

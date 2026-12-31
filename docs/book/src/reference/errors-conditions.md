@@ -12,11 +12,17 @@ that depends on the difference. Codes are shortened: `Statement.SyntaxError` wit
 | the text does not parse, nests more than 64 deep, or is estimated to need more than [3 MiB of stack](../known-limits-engine.md#statement-size) | client | `Statement.SyntaxError` |
 | a planner hint names a label its variable has neither in the `MATCH` pattern nor in a label predicate joined by `AND` at the top of the `WHERE` | client | `Statement.SyntaxError` |
 | a planner hint names an index the graph being read does not hold, or one on a label, type or property you may not see. The graph is the one a `USE NAMESPACE` names, or the graph at its point for a point-in-time read. Nothing runs | client | `Schema.IndexNotFound` |
-| an unsupported construct or an unknown procedure; `EXPLAIN` or `PROFILE` of an administrative statement | client | `Statement.NotSupported` |
-| a semantic error, the row budget included | client | `Statement.SemanticError` |
-| a bad argument or a failed evaluation, a type that does not fit its operator included | client | `Statement.ArgumentError` |
+| the types of the statement cannot fit, [found before it runs](../using/cypher-support-gaps.md#the-type-check-before-a-statement-runs); a function that does not exist | client | `Statement.SyntaxError` |
+| an unsupported construct; `EXPLAIN` or `PROFILE` of an administrative statement, or of a plan more than 512 operators deep | client | `Statement.NotSupported` |
+| an unknown procedure | client | `Procedure.ProcedureNotFound` |
+| an APOC function or procedure that fails. One that a constraint refuses keeps the constraint's code | client | `Procedure.ProcedureCallFailed` |
+| a semantic error, the row budget included. A regular expression that is malformed or uses what Engram lacks: the message begins `Invalid Regex:` | client | `Statement.SemanticError` |
+| an argument of the right type that will not do, or the wrong number of arguments | client | `Statement.ArgumentError` |
+| a value of a type that does not fit where it stands, such as `toUpper(n.age)` where `n.age` is a number, or that no property can hold | client | `Statement.TypeError` |
+| a division of integers by zero, or an integer past 64 bits | client | `Statement.ArithmeticError` |
+| a node or relationship that was deleted or is not there | client | `Statement.EntityNotFound` |
 | a parameter the statement names was not sent, wherever it stands. Refused before anything runs, naming every missing one. `EXPLAIN` does not need parameters | client | `Statement.ParameterMissing` |
-| a node, relationship, path, point or unknown structure in the parameters or extras, at any depth | client | `Statement.TypeError` |
+| a node, relationship, path or unknown structure in the parameters or extras, at any depth | client | `Statement.TypeError` |
 | a date, time, offset, zone or duration in the parameters or extras that is out of range. The message names the structure and field | client | `Statement.ArgumentError` |
 | a write in a transaction or statement opened with `mode: "r"` | client | `Statement.AccessMode` |
 | a node or relationship record larger than 1 GiB | client | `Statement.ExecutionFailed` |
@@ -26,14 +32,16 @@ that depends on the difference. Codes are shortened: `Statement.SyntaxError` wit
 | the statement ended in a panic | database | `General.UnknownError`. The session closes and its transaction is rolled back. Counted in `engram_server_connection_panics_total` |
 
 The row budget is a *client* error because the statement asked for more than the server will build, and
-rewriting it is the fix. A constraint message names the label and properties, unless you may not read them, and
-never the entity that holds the value.
+rewriting it is the fix. A constraint message names the label and properties if `SHOW CONSTRAINTS` lists the constraint to
+you, and never the entity that holds the value.
 
 ### Constraints and schema
 
 | situation | class | code |
 |---|---|---|
-| a write breaks a uniqueness, key or existence constraint, on `RUN` or at `COMMIT` | client | `Schema.ConstraintValidationFailed` |
+| a write breaks a constraint. In an explicit transaction a taken value is refused at the `RUN`, a missing property or a wrong type at the `COMMIT` | client | `Schema.ConstraintValidationFailed` |
+| `DELETE` of a node that still has relationships | client | `Schema.ConstraintValidationFailed` |
+| `DROP INDEX` or `DROP CONSTRAINT` of a name that does not exist | database | `Schema.IndexDropFailed` or `Schema.ConstraintDropFailed` |
 | `CREATE CONSTRAINT` over data that breaks it | client | `Schema.ConstraintCreationFailed` |
 | the same, found at the `COMMIT` of an explicit transaction | database | `Schema.ConstraintCreationFailed` |
 | `CREATE CONSTRAINT` or `CREATE INDEX` whose rule, an equivalent one, or name exists, at `RUN` or decided again at `COMMIT` | client | `Schema.EquivalentSchemaRuleAlreadyExists`, `Schema.ConstraintAlreadyExists`, `Schema.IndexAlreadyExists`, `Schema.ConstraintWithNameAlreadyExists` or `Schema.IndexWithNameAlreadyExists` |
@@ -44,6 +52,9 @@ never the entity that holds the value.
 Nothing a stopped statement computed is answered. In an explicit transaction the session fails, and `RESET`
 rolls the transaction back.
 
+**A stopped `CALL { … } IN TRANSACTIONS` keeps the batches it committed.** The message says how many batches and rows. Its
+code is then a timeout's own, or client `Transaction.Terminated` for every other cause below, so no driver runs it again.
+
 | what stopped it | class | code |
 |---|---|---|
 | the server's statement timeout | client | `Transaction.TransactionTimedOut` |
@@ -53,6 +64,7 @@ rolls the transaction back.
 | the credential, or the connection's client certificate, expired | client | `Security.TokenExpired` |
 | the session was revoked | client | `Security.Unauthorized` |
 | a reloaded revocation list names the connection's certificate or an intermediate it was verified through | client | `Security.Unauthorized`, saying so |
+| an administrator's `TERMINATE TRANSACTIONS`, or the graph was dropped or its keys destroyed | client | `Transaction.Terminated` |
 | the server closed and its grace period ended | transient | `Transaction.Terminated` |
 
 ### Memory
@@ -69,7 +81,7 @@ transaction wrote took effect. [Tuning](tuning-memory.md#statements-are-refused-
 | the `COMMIT` of a writing transaction, one of whose unread results was dropped | the transaction is rolled back |
 | your unread results leave no room for another. On a server that authenticates nobody, all its sessions share one allowance | read or discard results, then retry |
 | one result is larger than the whole allowance | client `Statement.ExecutionFailed` |
-| the same text from the same identity was stopped for memory three times in a minute. It is refused for the next minute, and not run | client `Statement.ExecutionFailed` |
+| the same kind of statement from the same identity was stopped for memory three times in a minute. It is refused for ten seconds, and not run | carries `retry_after_ms` |
 
 ### Conflicts
 
@@ -114,7 +126,9 @@ A statement is stopped or refused for memory only while nothing it wrote has tak
 | situation | class | code |
 |---|---|---|
 | the session names a realm or namespace that is not served, or whose graph cannot be made ready. One message covers every case. The connection closes, at `HELLO` without authentication and at `LOGON` with it | client | `Database.DatabaseNotFound` |
-| a `db` extra names anything but `neo4j`. The session goes on | client | `Database.DatabaseNotFound` |
+| a `db` extra or a `USE` names a database that does not exist, or that the session may not open. Both get the same words, and the session goes on | client | `Database.DatabaseNotFound` |
+| the database is stopped, and `SHOW DATABASES` lists it to the session, or the session had a transaction open on it. The message says so | client | `Database.DatabaseNotFound` |
+| a write to a database that is `READ ONLY` | client | `General.WriteOnReadOnlyAccessDatabase` |
 | an `imp_user` extra: impersonation is not supported | client | `Security.Forbidden` |
 | a `mode` other than `"r"` or `"w"`, or a `tx_timeout` that is not a whole number of milliseconds | client | `Request.Invalid` |
 | `engram.asOf` on `RUN`, or given twice on `BEGIN` | client | `Request.Invalid` |

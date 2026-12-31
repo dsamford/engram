@@ -1,0 +1,444 @@
+# COLLECT { .. } and a UNION inside COUNT { .. } are one kind of expression, and
+# each reader of an expression knows it, under gates of GraphLayer's and
+# CypherLayer's.
+#
+# Not planted, for nothing a test can see tells them: the form that
+# `gives_more_than_a_plain_value` names (the value tells it again below), and
+# an arm's rows held while they are taken (what is kept beside them grows as
+# they are let go of, so the statement's sum is the same).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-collect-is-not-rewritten-for-access"
+gate = "D3"
+what = "the body of a COLLECT is run as it was written, whatever the session may not see"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+            Expr::RowsSub(body) => self.query(&mut body.query, false),
+'''
+new = '''
+            Expr::RowsSub(_) => Ok(()),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "a_hidden_node_is_in_no_list_and_a_denied_property_is_refused"
+expect = "COLLECT { MATCH (d:Dog) RETURN d.name }"
+
+[[canary]]
+name = "d3-collect-reads-a-denied-property-as-absent"
+gate = "D3"
+what = "the RETURN of a COLLECT is taken for the statement's last, where a denied property reads as absent and is not refused"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+            Expr::RowsSub(body) => self.query(&mut body.query, false),
+'''
+new = '''
+            Expr::RowsSub(body) => self.query(&mut body.query, true),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "a_hidden_node_is_in_no_list_and_a_denied_property_is_refused"
+expect = "COLLECT { MATCH (d:Dog) RETURN d.name }"
+
+[[canary]]
+name = "d3-collect-of-an-encrypted-value-is-plain"
+gate = "D3"
+what = "the list of a COLLECT is computed from nothing, so an encrypted value leaves through it"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                        Flow { kind: value.kind.element(), entries: None, stored: false, ..value }.decided_by(kept)
+'''
+new = '''
+                        let _ = (value, kept);
+                        Flow::of(Holds::Value)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "an_encrypted_value_stays_one_through_the_list"
+expect = "against"
+
+[[canary]]
+name = "d3-collect-hides-the-names-it-reads-from-a-pin"
+gate = "D3"
+what = "a name read inside a COLLECT that is held equal to an encrypted value is not held to it"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        Expr::RowsSub(_) => false,
+        Expr::ListPredicate { source, filter, .. } => names_in(source, out) && names_in(filter, out),
+'''
+new = '''
+        Expr::RowsSub(_) => true,
+        Expr::ListPredicate { source, filter, .. } => names_in(source, out) && names_in(filter, out),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "a_name_read_inside_is_held_to_what_the_list_is_compared_with"
+expect = "the name IS the code there"
+
+[[canary]]
+name = "d3-collect-is-passed-by-in-a-pin"
+gate = "D3"
+what = "a comparison with a COLLECT holds nothing inside it"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            | Expr::CountSub(_)
+            | Expr::RowsSub(_) => {
+                if other.taint.is_empty() {
+'''
+new = '''
+            | Expr::CountSub(_) => {
+                if other.taint.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "a_name_read_inside_is_held_to_what_the_list_is_compared_with"
+expect = "the name IS the code there"
+
+[[canary]]
+name = "d3-collect-touches-no-encrypted-property"
+gate = "D3"
+what = "a statement whose encrypted reads all stand in a COLLECT is taken for one that touches none"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            | Expr::RowsSub(_)
+            | Expr::PatternPredicate(_)
+            | Expr::PatternComp { .. }
+            | Expr::MapProjection { .. }
+            | Expr::ListPredicate { .. } => true,
+'''
+new = '''
+            | Expr::PatternPredicate(_)
+            | Expr::PatternComp { .. }
+            | Expr::MapProjection { .. }
+            | Expr::ListPredicate { .. } => true,
+            Expr::RowsSub(_) => false,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "an_encrypted_value_stays_one_through_the_list"
+expect = "against"
+
+[[canary]]
+name = "d3-collect-walks-from-another-namespaces-node"
+gate = "D3"
+what = "what a COLLECT does with a node of another namespace is not looked at"
+file = "crates/engram-graph/src/federation.rs"
+old = '''
+            for arm in body.query.arms() {
+                let mut inner = tainted.clone();
+                clauses(graph, &arm.clauses, &mut inner)?;
+'''
+new = '''
+            for arm in body.query.arms() {
+                let _ = &arm.clauses;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "reading_another_namespace"
+fn = "an_entity_read_from_another_namespace_is_never_matched_written_or_traversed_here"
+expect = "COLLECT {"
+
+[[canary]]
+name = "d3-collect-reads-names-nobody-is-told-of"
+gate = "D3"
+what = "the names a COLLECT reads are not told, so what a row carries to it and what its list may hold are missed"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            for c in body.query.arms().iter().flat_map(|a| &a.clauses) {
+                out.extend(clause_mentions(c)?);
+            }
+'''
+new = '''
+            let _ = (body, &out);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "reading_another_namespace"
+fn = "an_entity_read_from_another_namespace_is_never_matched_written_or_traversed_here"
+expect = "COLLECT {"
+
+[[canary]]
+name = "d3-collect-demands-nothing-of-its-row"
+gate = "D3"
+what = "an outer node is bound without the properties a COLLECT reads of it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            for c in body.query.arms().iter().flat_map(|a| &a.clauses) {
+                demand_what_it_mentions(c, locals, demands);
+            }
+'''
+new = '''
+            let _ = body;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "it_reads_what_it_names_of_the_row"
+expect = "COLLECT {"
+
+[[canary]]
+name = "d3-an-arm-of-a-count-may-write"
+gate = "D3"
+what = "an update in an arm of a COUNT over a UNION is run from a condition"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Expr::RowsSub(b) => b.query.arms().iter().any(updates),
+'''
+new = '''
+        Expr::RowsSub(_) => false,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "an_update_inside_a_condition_is_refused_by_the_engine_too"
+expect = "refused as what it is"
+
+[[canary]]
+name = "d3-collect-draws-once-for-every-row"
+gate = "D3"
+what = "a rand() in an arm of a COLLECT is not told, and one draw may stand for every row"
+file = "crates/engram-cypher/src/stmt.rs"
+old = '''
+        Expr::RowsSub(body) => body.query.arms().iter().any(SingleQuery::draws),
+'''
+new = '''
+        Expr::RowsSub(_) => false,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_collect_subquery_is_read_and_a_projection_stays_one"
+fn = "every_arm_is_looked_into"
+expect = "rand()"
+
+[[canary]]
+name = "d3-collect-calls-nothing"
+gate = "D3"
+what = "what a COLLECT calls is not told, so a procedure in it is run by who may not call it"
+file = "crates/engram-cypher/src/stmt.rs"
+old = '''
+            Expr::RowsSub(body) => self.query(&body.query),
+'''
+new = '''
+            Expr::RowsSub(_) => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_collect_subquery_is_read_and_a_projection_stays_one"
+fn = "every_arm_is_looked_into"
+expect = "CALL db.labels()"
+
+[[canary]]
+name = "d3-collect-is-remembered-without-its-parameters"
+gate = "D3"
+what = "the parameters a COLLECT reads are no part of what a memo is kept by"
+file = "crates/engram-cypher/src/reads.rs"
+old = '''
+                self.query(query);
+            }
+'''
+new = '''
+                let _ = query;
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_collect_subquery_is_read_and_a_projection_stays_one"
+fn = "every_arm_is_looked_into"
+expect = "$a"
+
+[[canary]]
+name = "d3-collect-takes-a-projection-for-a-query"
+gate = "D3"
+what = "`collect {match: 1}`, a projection, is read as a subquery"
+file = "crates/engram-cypher/src/clause.rs"
+old = '''
+                || (starts_clause(self.peek_at(2))
+                    && !matches!(self.peek_at(3), TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace)))
+'''
+new = '''
+                || starts_clause(self.peek_at(2)))
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_collect_subquery_is_read_and_a_projection_stays_one"
+fn = "collect_is_still_a_name"
+expect = "collect {MATCH: 1}"
+
+[[canary]]
+name = "d3-collect-union-keeps-equal-rows"
+gate = "D3"
+what = "a UNION in a COLLECT or a COUNT keeps each row, as a UNION ALL"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let tells_apart = matches!(&body.query, Query::Union { all: false, .. });
+'''
+new = '''
+        let tells_apart = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "a_union_inside"
+expect = "UNION"
+
+[[canary]]
+name = "d3-collect-union-tells-by-one-column"
+gate = "D3"
+what = "a UNION in a COUNT tells its rows apart by their first column alone"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    let key = agg_key_of(&values, &mut nonce);
+                    let bytes = (key.capacity() + std::mem::size_of::<Vec<u8>>()) as u64;
+'''
+new = '''
+                    let key = agg_key_of(&values[..1], &mut nonce);
+                    let bytes = (key.capacity() + std::mem::size_of::<Vec<u8>>()) as u64;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "a_union_inside"
+expect = "RETURN COUNT { UNWIND [[1, 1], [1, 2]]"
+
+[[canary]]
+name = "d3-collect-union-of-encrypted-values-is-no-use"
+gate = "D3"
+what = "a UNION of encrypted values in a COLLECT is checked as each arm by itself, and telling them apart goes unasked"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                    let (returned, rows) = c.query(&mut body.query, None)?;
+                    c.rows.extend(rows);
+'''
+new = '''
+                    let mut returned = BTreeMap::new();
+                    let arms = match &mut body.query {
+                        Query::Single(s) => std::slice::from_mut(s),
+                        Query::Union { arms, .. } => arms.as_mut_slice(),
+                    };
+                    for a in arms {
+                        let (r, rows) = c.single(a)?;
+                        c.rows.extend(rows);
+                        returned.extend(r);
+                    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "a_union_of_encrypted_values_is_a_use_of_them"
+expect = "UNION MATCH (c:Chief) RETURN c.pay"
+
+[[canary]]
+name = "d3-collect-keeps-its-values-uncounted"
+gate = "D3"
+what = "the values a COLLECT gathers are counted nowhere"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    gathered.keep(&v)?;
+'''
+new = '''
+                    let _ = &mut gathered;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "many_lists_past_the_share_are_refused_while_they_are_made"
+expect = "at its most"
+
+[[canary]]
+name = "d3-collect-counts-a-node-as-its-place"
+gate = "D3"
+what = "a node in a COLLECT counts as its place in the list, whatever its properties hold"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+        self.bytes = self.bytes.saturating_add(copy_bytes(v, true, true));
+'''
+new = '''
+        self.bytes = self.bytes.saturating_add(if matches!(v, Value::Node { .. }) { 0 } else { copy_bytes(v, true, true) });
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "many_lists_past_the_share_are_refused_while_they_are_made"
+expect = "at its most"
+
+[[canary]]
+name = "d3-collect-union-remembers-uncounted"
+gate = "D3"
+what = "the rows a UNION remembers to tell the next apart are counted nowhere"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    met_held.add(bytes).map_err(run_to_eval)?;
+'''
+new = '''
+                    let _ = (bytes, &mut met_held);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "the_rows_a_union_met_are_charged"
+expect = "counted nowhere"
+
+[[canary]]
+name = "d3-a-column-with-no-name-is-computed-from-nothing"
+gate = "D3"
+what = "a returned column with no name of its own is forgotten with what it was computed from, so an encrypted value leaves through it"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            bound.insert(name, f);
+'''
+new = '''
+            if named {
+                bound.insert(name, f);
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "an_encrypted_value_stays_one_through_the_list"
+expect = "against"
+
+[[canary]]
+name = "d3-the-arms-of-a-collect-are-each-within-the-budget"
+gate = "D3"
+what = "the arms of a UNION ALL in a COLLECT are each held to the row budget, and not together"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            stood = stood.saturating_add(ran.rows.len());
+'''
+new = '''
+            stood = stood.max(ran.rows.len());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_collect_subquery_answers"
+fn = "the_row_budget_ends_a_long_list"
+expect = "passed the budget"

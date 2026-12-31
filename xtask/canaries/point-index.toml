@@ -1,0 +1,193 @@
+# A point index names every node the walk of the label would find near a place or in a box.
+
+[[canary]]
+name = "d3-a-point-past-the-last-step-is-at-the-first"
+gate = "D3"
+what = "a point that came to lie further out in a plane than any there was as its index was made is filed at the near end of it, and a box about it misses it"
+file = "crates/engram-graph/src/point_index.rs"
+old = '''
+        if c >= self.to {
+            return LAST;
+        }
+'''
+new = '''
+        if c >= self.to {
+            return 0;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "point_index::tests::a_lesser_coordinate_is_never_at_a_later_step"
+expect = "a lesser number is at a later step"
+
+[[canary]]
+name = "d3-a-reach-at-the-180th-meridian-ends-there"
+gate = "D3"
+what = "what is near a place just west of the 180th meridian is looked for on its own side of it alone, and a node a few metres to the east is not found"
+file = "crates/engram-graph/src/point_index.rs"
+old = '''
+        vec![(west, 180.0), (-180.0, east - 360.0 + OUT_BY)]
+'''
+new = '''
+        vec![(west, 180.0)]
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_index_answers_as_the_walk_of_the_label_does"
+fn = "a_point_index_answers_as_the_walk_does"
+expect = "the point index answers otherwise than the walk"
+
+[[canary]]
+name = "d3-a-point-that-moved-since-a-transaction-began-is-missed"
+gate = "D3"
+what = "a transaction seeks what is near by an index carried past its snapshot, and a node that was near as it began and has moved since is not among its candidates"
+file = "crates/engram-graph/src/point_index.rs"
+old = '''
+            ids.extend(changed);
+'''
+new = '''
+            ids.extend(changed.into_iter().take(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_index_answers_as_the_walk_of_the_label_does"
+fn = "a_transaction_finds_what_was_near_as_it_began"
+expect = "the point index answers otherwise than the walk"
+
+[[canary]]
+name = "d3-a-point-index-is-sought-where-no-point-is-an-answer"
+gate = "D3"
+what = "a box is sought by the index where its being null is asked for, and the nodes that have no point, of which it is null, are missed"
+file = "crates/engram-graph/src/interp/point_seek.rs"
+old = '''
+    for c in where_.map(Expr::conjuncts).into_iter().flatten() {
+'''
+new = '''
+    for c in where_.map(Expr::conjuncts).into_iter().flatten().map(|c| if let Expr::IsNull { of, .. } = c { of.as_ref() } else { c }) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_index_answers_as_the_walk_of_the_label_does"
+fn = "a_node_with_no_point_is_answered_as_without_an_index"
+expect = "the point index answers otherwise than the walk"
+
+[[canary]]
+name = "d3-a-measure-of-what-is-no-point-is-an-error"
+gate = "D3"
+what = "a distance from a text or a number is an error, and one such value under a property ends every question of its label"
+file = "crates/engram-cypher/src/eval.rs"
+old = '''
+            let points: Vec<crate::PointValue> = args.iter().filter_map(point).collect();
+'''
+new = '''
+            let points: Vec<crate::PointValue> = args.iter().filter_map(point).collect();
+            if points.len() < wants && !args.contains(&Value::Null) {
+                return Err(EvalError::Function { name: name.to_string(), detail: "takes points".to_string() });
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_in_a_statement_is_a_value_like_another"
+fn = "a_statement_makes_points_and_measures_between_them"
+expect = "takes points"
+
+[[canary]]
+name = "d3-a-measure-is-refused-by-its-signature"
+gate = "D3"
+what = "point.distance('here', n.at) is refused before it runs for what the function's signature says, where Neo4j compiles it"
+file = "crates/engram-cypher/src/typecheck/mod.rs"
+old = '''
+                let t = ty(a, sc, cx)?;
+                let site = measured::FN_ARGS
+'''
+new = '''
+                let t = ty(a, sc, cx)?;
+                if name.starts_with("point.") {
+                    at(|| format!("an argument of {name}()"), t, u32::MAX, NULL | 1 << 17)?;
+                }
+                let site = measured::FN_ARGS
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_measure_of_what_is_no_point_is_refused_by_no_type_check"
+fn = "a_value_written_out_is_refused_no_more_than_another"
+expect = "refused, and Neo4j compiles it"
+
+[[canary]]
+name = "d3-a-shred-leaves-a-point-index"
+gate = "D3"
+what = "a shred empties every cache but that of the point indexes, and where every node was stays in memory in the clear for as long as a session holds the graph"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        self.point_index_cache.store(Arc::new(BTreeMap::new()));
+'''
+new = '''
+        let _ = &self.point_index_cache;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_index_answers_as_the_walk_of_the_label_does"
+fn = "a_point_index_is_declared_listed_and_let_go_of"
+expect = "a shred left the points in memory"
+
+[[canary]]
+name = "d3-a-statement-is-cut-for-a-point-index-no-one-asks"
+gate = "D3"
+what = "a statement is cut before its place though its label is small and the index is not asked, and what is left is walked with no columnar road offered it"
+file = "crates/engram-graph/src/interp/point_seek.rs"
+old = '''
+                    if members >= crate::PROPERTY_SEEK_MIN_LABEL && graph.has_a_point_index(c.prop)? {
+'''
+new = '''
+                    if members > 0 && graph.has_a_point_index(c.prop)? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_index_answers_as_the_walk_of_the_label_does"
+fn = "what_stands_before_a_place_is_run_as_the_statement_has_it"
+expect = "cut for an index that is not asked"
+
+[[canary]]
+name = "d3-a-point-index-far-from-its-points-is-kept"
+gate = "D3"
+what = "most points of a plane came to lie past what the index's steps are laid over, all under one key, and the index is never made again: each question there is answered by the walk for good"
+file = "crates/engram-graph/src/point_index.rs"
+old = '''
+        self.outside > FEW_OUTSIDE && self.outside > self.index.len_at_most() / 8
+'''
+new = '''
+        self.outside > FEW_OUTSIDE.saturating_add(usize::MAX) && self.outside > self.index.len_at_most() / 8
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_index_answers_as_the_walk_of_the_label_does"
+fn = "an_index_whose_points_went_elsewhere_is_made_again"
+expect = "points that came to lie far away are not told apart"
+
+[[canary]]
+name = "d3-every-row-is-asked-of-the-first-rows-place"
+gate = "D3"
+what = "of several places an earlier clause gives, the nodes near the first are sought for each of them, and what is near the others is not found"
+file = "crates/engram-graph/src/interp/point_seek.rs"
+old = '''
+        let Some((var, ids)) = sought(graph, pattern, where_, params, seed)? else {
+'''
+new = '''
+        let Some((var, ids)) = sought(graph, pattern, where_, params, &seeds[0])? else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_point_index_answers_as_the_walk_of_the_label_does"
+fn = "a_point_index_answers_as_the_walk_does"
+expect = "a place given before: the point index answers otherwise than the walk"

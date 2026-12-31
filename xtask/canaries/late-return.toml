@@ -1,0 +1,58 @@
+# Memory freed by the last statement is asked back from the allocator while memory is short and nobody works,
+# so that it does not stand against the ceiling until the next one, and not for ever.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-freed-memory-stands-until-the-next-statement"
+gate = "D3"
+what = "nobody asks for freed memory, so what the last statement freed stands against the ceiling until another runs"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+        self.handed_back.wake(seen);
+'''
+new = '''
+        let _ = (&mut self.handed_back, seen);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::freed_memory_is_asked_for_by_the_reclaims_wakes"
+expect = "no wake of the reclaim asked for freed memory"
+
+[[canary]]
+name = "d3-freed-memory-is-asked-for-ever"
+gate = "D3"
+what = "freed memory is asked for every second for as long as memory is short, though nothing comes of it"
+file = "crates/engram-server/src/handed_back.rs"
+old = '''
+            self.turns += 1;
+'''
+new = '''
+            self.turns += 0;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "handed_back::tests::it_is_asked_for_only_while_memory_is_short_and_nobody_works_and_not_for_ever"
+expect = "a minute of nobody asked as often as it would bring nothing"
+
+[[canary]]
+name = "d3-freed-memory-is-asked-for-beside-a-statement"
+gate = "D3"
+what = "freed memory is asked for while statements run, whose own threads see to it"
+file = "crates/engram-server/src/handed_back.rs"
+old = '''
+        if !seen.short || seen.works {
+'''
+new = '''
+        if !seen.short || (seen.works && !seen.asks) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "handed_back::tests::it_is_asked_for_only_while_memory_is_short_and_nobody_works_and_not_for_ever"
+expect = "it was asked for beside a statement"

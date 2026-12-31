@@ -1,0 +1,19 @@
+# The name an UNWIND gives its rows. The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-unwind-takes-a-held-name"
+gate = "D3"
+what = "an UNWIND gives its rows a name the row holds, which they take the place of"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            Clause::Unwind { alias, .. } => new(alias, &held)?,
+'''
+new = '''
+            Clause::Unwind { alias, .. } if alias.is_empty() => new(alias, &held)?,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_unwinds_name_is_a_new_name"
+fn = "an_unwind_as_a_name_that_is_held_is_refused"
+expect = "answered"

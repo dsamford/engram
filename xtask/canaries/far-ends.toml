@@ -1,0 +1,147 @@
+# The nodes a hop may end at, learnt before it: they only skip.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-node-that-stands-twice-is-walked-to-once"
+gate = "D3"
+what = "a hop made from its ends gives one row a node it began at, not one a row, so a node that stands twice loses its second row"
+file = "crates/engram-graph/src/far_ends/stage.rs"
+old = """
+            let its = &rows[from..from + rows[from..].partition_point(|(id, _)| *id == e.peer)];
+"""
+new = """
+            let its = &rows[from..from + rows[from..].partition_point(|(id, _)| *id == e.peer).min(1)];
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_nodes_a_hop_may_end_at_only_skip"
+fn = "a_hop_made_from_its_ends_gives_the_rows_of_the_hop_from_its_starts"
+expect = "rows of the hop from its ends"
+
+[[canary]]
+name = "d3-a-hop-from-its-ends-keeps-the-ends-order"
+gate = "D3"
+what = "the rows of a hop made from its ends stand in another order than the hop from its rows makes them, and a LIMIT with no ORDER BY gives others"
+file = "crates/engram-graph/src/far_ends/stage.rs"
+old = """
+    made.sort_unstable_by(|a, b| a.row.cmp(&b.row).then(b.end.cmp(&a.end)).then(b.rel.cmp(&a.rel)));
+"""
+new = """
+    made.sort_unstable();
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_nodes_a_hop_may_end_at_only_skip"
+fn = "a_hop_made_from_its_ends_gives_the_rows_of_the_hop_from_its_starts"
+expect = "rows of the hop from its ends"
+
+[[canary]]
+name = "d3-a-set-is-carried-back-the-wrong-way-round"
+gate = "D3"
+what = "the ends of a hop are carried back over its own direction, so the hop before is held to nodes that lead nowhere and rows are lost"
+file = "crates/engram-graph/src/far_ends/stage.rs"
+old = """
+    let back = step.dir.flipped();
+"""
+new = """
+    let back = step.dir;
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_nodes_a_hop_may_end_at_only_skip"
+fn = "a_stage_with_the_sets_gives_the_rows_it_gives_without_them"
+expect = "a set lost, added or moved a row"
+
+[[canary]]
+name = "d3-a-set-is-learnt-past-a-condition-that-could-fail"
+gate = "D3"
+what = "a row on which another condition would have failed the statement is skipped, and the statement answers"
+file = "crates/engram-graph/src/far_ends/stage.rs"
+old = """
+    if !all.into_iter().all(|c| cannot_raise(c, params)) {
+"""
+new = """
+    if !all.into_iter().any(|c| cannot_raise(c, params)) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_nodes_a_hop_may_end_at_only_skip"
+fn = "near_stages_learn_nothing"
+expect = "a row whose condition fails was skipped"
+
+[[canary]]
+name = "d3-a-set-is-carried-through-an-optional-leg"
+gate = "D3"
+what = "the ends of a hop hold the end of an optional leg before it, whose rows with nothing are then lost"
+file = "crates/engram-graph/src/far_ends/stage.rs"
+old = """
+        if out.sets[at].is_none() || before >= at || !steps[before].plain {
+"""
+new = """
+        if out.sets[at].is_none() || before >= at {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_nodes_a_hop_may_end_at_only_skip"
+fn = "near_stages_learn_nothing"
+expect = "a set was carried through an optional leg"
+
+[[canary]]
+name = "d3-the-way-back-is-walked-whatever-it-costs"
+gate = "D3"
+what = "the nodes that lead to an end are found from it even where it has many times the relationships the rows in hand have"
+file = "crates/engram-graph/src/far_ends/stage.rs"
+old = """
+    let taken = by == By::Force || choice.pick() == Pick::Other;
+"""
+new = """
+    let taken = by == By::Force || choice.pick() == Pick::Other || choice.other_side.is_some();
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_nodes_a_hop_may_end_at_only_skip"
+fn = "a_far_side_with_more_to_walk_is_left_and_says_why"
+expect = "were walked to skip some of a thousand"
+
+[[canary]]
+name = "d3-the-rows-of-a-hop-from-its-ends-pass-the-share"
+gate = "D3"
+what = "the rows a hop from its ends makes are made whatever they take of the statement's memory"
+file = "crates/engram-graph/src/far_ends/stage.rs"
+old = """
+                if !held.hold_for_a_memo((more * std::mem::size_of::<Made>()) as u64) {
+"""
+new = """
+                if !held.hold_for_a_memo((more * std::mem::size_of::<Made>()) as u64) && more == 0 {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "far_ends::stage::tests::rows_that_would_take_too_much_of_a_share_are_not_made"
+expect = "the rows passed the statement's share"
+
+[[canary]]
+name = "d3-an-allowance-pays-for-entries-alone"
+gate = "D3"
+what = "a node that stands in many rows makes one of each for one entry, and the allowance ends nothing"
+file = "crates/engram-graph/src/far_ends/stage.rs"
+old = """
+            if !allowance.spend(Work::NONE.rows_made(its.len() as u64, 3)) {
+"""
+new = """
+            if !allowance.spend(Work::NONE.rows_made(u64::from(its.is_empty()), 3)) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "far_ends::stage::tests::an_allowance_ends_the_rows_a_node_in_many_rows_makes"
+expect = "an allowance for few rows paid for a million"

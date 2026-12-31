@@ -1,0 +1,30 @@
+# A read makes no name (ledger L-2771).
+
+[[canary]]
+name = "d3-l2771-a-walk-makes-the-types-it-asks-for"
+gate = "D3"
+what = "a walk that reads whole relationships mints the types its pattern names, so a read, in a session that may only read too, writes each new name to the dictionary and the log for good (ledger L-2771)"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        types.map(|ts| self.type_tokens_peek(ts).unwrap_or_default())
+'''
+new = '''
+        types.map(|ts| {
+            let mut made: Vec<u32> = ts.iter().filter_map(|t| self.token("typ:", &self.types, t).ok()).collect();
+            made.sort_unstable();
+            made.dedup();
+            made
+        })
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_read_makes_no_name"
+fn = "a_read_of_names_nothing_carries_leaves_the_dictionary_and_the_log_alone"
+expect = "a read wrote to the store"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_read_makes_no_name"
+fn = "only_the_listed_functions_make_a_name"
+expect = "functions that make a name"

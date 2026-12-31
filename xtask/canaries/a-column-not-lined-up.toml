@@ -1,0 +1,41 @@
+# Why a column was not given to a statement that asks its conditions a batch at a
+# time (lib.rs, prop_column_to_serve; commit_ends.rs, WhyNot).
+
+[[canary]]
+name = "d3-a-column-not-lined-up-is-told-without-its-reason"
+gate = "D3"
+what = "a statement walks its label for a column it was not given and nothing says why"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            Err(_) => {
+                copies.get().count_not_lined_up();
+                return None;
+            }
+'''
+new = '''
+            Err(_) => return None,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_not_lined_up_says_why"
+fn = "each_reason_is_told_as_itself"
+expect = "a column the cache doesn't hold"
+
+[[canary]]
+name = "d3-a-column-behind-a-publishing-commit-is-told-as-not-held"
+gate = "D3"
+what = "a column held back by a commit that publishes is told as one the cache doesn't hold"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                    copies.set(copies.get().because(commit_ends::WhyNot::Publishing));
+'''
+new = '''
+                    copies.set(copies.get().because(commit_ends::WhyNot::NotHeld));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_not_lined_up_says_why"
+fn = "each_reason_is_told_as_itself"
+expect = "a commit that published"

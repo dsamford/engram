@@ -656,7 +656,7 @@ fn undirected_with_directions(
 
 /// `0..n` in morsels for `exec`: sixteen a worker, so a hub's vertex does not
 /// hold the rest of a run up, and never fewer than 64 vertices to a morsel.
-fn vertex_morsels(n: usize, exec: &dyn ScopedExec) -> Vec<std::ops::Range<usize>> {
+pub(super) fn vertex_morsels(n: usize, exec: &dyn ScopedExec) -> Vec<std::ops::Range<usize>> {
     if n == 0 {
         return Vec::new();
     }
@@ -665,7 +665,7 @@ fn vertex_morsels(n: usize, exec: &dyn ScopedExec) -> Vec<std::ops::Range<usize>
 }
 
 /// The per-morsel results, in morsel order.
-fn concat_slots<T>(slots: Vec<Mutex<Option<Vec<T>>>>, n: usize) -> Vec<T> {
+pub(super) fn concat_slots<T>(slots: Vec<Mutex<Option<Vec<T>>>>, n: usize) -> Vec<T> {
     let mut out = Vec::with_capacity(n);
     for slot in slots {
         out.extend(
@@ -1056,7 +1056,13 @@ pub(crate) fn community_count(labels: &[u64]) -> usize {
 /// CSR — which is itself a pure function of the ascending member id set. The
 /// dependency accumulation then pops that stack in reverse, so every addition
 /// into every accumulator happens in the same order on every run.
-pub(crate) fn betweenness(g: &AlgoGraph, undirected: bool) -> Vec<f64> {
+///
+/// # From some sources only
+///
+/// With `sources`, ascending, the sum is over those as `s` and no others: the
+/// sampled form, whose scores are GDS's plain sums and are not scaled up to
+/// what every source would have given.
+pub(crate) fn betweenness(g: &AlgoGraph, undirected: bool, sources: Option<&[u32]>) -> Vec<f64> {
     let n = g.len();
     let mut score = vec![0.0f64; n];
     if n == 0 {
@@ -1073,7 +1079,8 @@ pub(crate) fn betweenness(g: &AlgoGraph, undirected: bool) -> Vec<f64> {
     let mut stack: Vec<u32> = Vec::with_capacity(n);
     let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
 
-    for s in 0..n as u32 {
+    for i in 0..sources.map_or(n, <[u32]>::len) {
+        let s = sources.map_or(i as u32, |of| of[i]);
         // One source's search at a time: this is the loop that runs for days
         // on a graph its ceilings admit.
         if cancel_requested() {

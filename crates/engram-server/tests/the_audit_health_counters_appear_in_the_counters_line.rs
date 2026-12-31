@@ -25,7 +25,7 @@ use engram_cypher::Value;
 use engram_test_tls::pki;
 
 /// The audit trail's health counters, as the line names them.
-const AUDIT: [&str; 10] = [
+const AUDIT: [&str; 12] = [
     "audit_records",
     "audit_lazy_dropped",
     "audit_durable_refused",
@@ -36,6 +36,8 @@ const AUDIT: [&str; 10] = [
     "audit_withheld",
     "audit_export_outages",
     "audit_exports_out",
+    "audit_export_lost",
+    "audit_export_unsent_bytes",
 ];
 
 /// What a record a held reply waits on waited behind (ledger L-2552): the

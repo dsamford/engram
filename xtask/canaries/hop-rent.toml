@@ -1,0 +1,55 @@
+# An adjacency table is built once the hops without it have read as much of the store (hop_rent.rs).
+
+[[canary]]
+name = "d3-an-adjacency-table-is-bought-by-questions-and-not-by-rows"
+gate = "D3"
+what = "an adjacency table is built as soon as enough nodes were asked about of anything, so three nodes' hops walk every relationship of the graph"
+file = "crates/engram-graph/src/hop_rent.rs"
+old = '''
+        if !rent.due_with(spans.saturating_mul(SPAN_ROWS), || self.degree_table_rows(Dir::Out)) {
+'''
+new = '''
+        if !rent.due_with(spans.saturating_mul(SPAN_ROWS), || self.degree_table_rows(Dir::Out)) && spans == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_adjacency_table_is_built_once_the_hops_without_it_have_paid_for_it"
+fn = "three_hops_after_eleven_hundred_build_nothing_and_those_that_pay_build_once"
+expect = "eleven hundred hops have not read what a build does"
+
+[[canary]]
+name = "d3-the-hops-without-a-table-pay-nothing"
+gate = "D3"
+what = "what a hop reads of the store for want of a table is not counted, so many thousands of them never come to one"
+file = "crates/engram-graph/src/hop_rent.rs"
+old = '''
+        self.hop_rent(tag, type_tokens).pay(rows.saturating_add(spans_of(type_tokens).saturating_mul(SPAN_ROWS)));
+'''
+new = '''
+        self.hop_rent(tag, type_tokens).pay(rows.min(spans_of(type_tokens)));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_adjacency_table_is_built_once_the_hops_without_it_have_paid_for_it"
+fn = "three_hops_after_eleven_hundred_build_nothing_and_those_that_pay_build_once"
+expect = "the hops paid for a table and it was never built"
+
+[[canary]]
+name = "d3-an-adjacency-table-past-the-budget-is-begun-again-and-again"
+gate = "D3"
+what = "a table that has more relationships than the budget keeps is walked for up to the budget and thrown away, and the next hops do it again"
+file = "crates/engram-graph/src/hop_rent.rs"
+old = '''
+        if self.counts_held(|st| Graph::edges_in(st, type_tokens)).is_some_and(|n| n > most) {
+'''
+new = '''
+        if self.counts_held(|st| Graph::edges_in(st, type_tokens)).is_some_and(|n| n > most.saturating_mul(1 << 40)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_adjacency_table_is_built_once_the_hops_without_it_have_paid_for_it"
+fn = "a_table_past_the_budget_is_not_begun"
+expect = "a table past the budget was begun"

@@ -477,8 +477,11 @@ fn a_provider_that_stops_answering_introspection_leaves_a_thread_for_a_password_
     let started = Instant::now();
     let mut alice = hello(addr);
     alice.write_all(&password_logon()).expect("logon");
-    let (tag, m) = read_one(&mut alice);
+    let answer = try_read_one(&mut alice);
     let waited = started.elapsed();
+    let Some((tag, m)) = answer else {
+        panic!("a password LOGON had no answer in {waited:?}: every thread verifying credentials waited on introspection");
+    };
     assert_eq!(tag, 0x70, "a password LOGON while introspection does not answer: {m:?}");
     assert!(
         waited < Duration::from_secs(1),

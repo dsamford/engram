@@ -100,6 +100,20 @@ fn every_mutation_primitive_is_held_to_the_write_scope() {
     }
     assert_eq!(everything(&g), before, "nothing was written");
     assert!(!g.has_imported_identities(), "no identity was adopted");
+    // A DETACH that would take a denied relationship takes none, where no transaction
+    // carries the statement as well: under bulk ingest each delete is made for good. An
+    // allowed one comes before the denied whichever way round they are taken, so that a
+    // refusal at the denied one's own delete would leave it gone.
+    let hub = Graph::new(Store::new(), Realm(7), Namespace(1));
+    for t in ["KNOWS", "MOORS_AT", "LIKES"] {
+        ok(&hub, None, &format!("MERGE (n:Person {{name: 'ann'}}) CREATE (n)-[:{t}]->(:Person {{name: '{t}'}})"));
+    }
+    let before = everything(&hub);
+    assert_eq!(before.iter().filter(|r| r[1] != Value::Null).count(), 3, "the premise: three relationships: {before:?}");
+    hub.set_bulk_ingest(true).expect("no transaction carries a delete");
+    refused(&hub, &w, "MATCH (n:Person {name: 'ann'}) DETACH DELETE n", "MOORS_AT");
+    hub.set_bulk_ingest(false).expect("as before");
+    assert_eq!(everything(&hub), before, "nothing was written by a DETACH refused at one of its relationships");
     // What the scope does not name, it writes.
     ok(&g, Some(&w), "MATCH (n:Person {name: 'bob'}) CALL engram.identity.adopt(n, '4:neo:2')");
     assert_eq!(ok(&g, None, "MATCH (n {name: 'bob'}) RETURN elementId(n)"), vec![vec![Value::Str("4:neo:2".into())]]);

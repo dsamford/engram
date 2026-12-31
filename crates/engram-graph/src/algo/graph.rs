@@ -2,9 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use engram_observe::{counted, sometimes};
+use engram_observe::counted;
 
 use super::Refusal;
+use super::build::{Built, forward_bytes, run_bytes};
+use super::kept_projections::KeptProjection;
+use super::proc::CallError;
+use crate::stmt_memory::Charge;
 use crate::{Dir, Graph, GraphError};
 
 /// Which slice of the graph an algorithm runs over.
@@ -39,7 +43,8 @@ pub struct AlgoGraph {
     pub ids: Vec<u64>,
     /// Row starts into [`AlgoGraph::targets`], length `n + 1`.
     pub offsets: Vec<u64>,
-    /// Neighbours as dense offsets, each row sorted.
+    /// Neighbours as dense offsets, each row sorted. A self-loop stands once
+    /// in its node's row, and twice where the projection is undirected.
     pub targets: Vec<u32>,
     /// Per-edge weight, parallel to `targets`.
     ///
@@ -50,6 +55,11 @@ pub struct AlgoGraph {
     /// Edges whose peer fell outside the projection. Reported, never dropped
     /// silently.
     pub outside: u64,
+    /// Whether it was projected UNDIRECTED, so that every edge stands in the
+    /// rows of both its ends. It is the projection that knows: one built from
+    /// rows is named by a later call whose configuration says nothing of an
+    /// orientation.
+    pub undirected: bool,
 }
 
 impl AlgoGraph {
@@ -160,6 +170,7 @@ impl AlgoGraph {
             targets,
             weights,
             outside: self.outside,
+            undirected: self.undirected,
         }
     }
 }
@@ -172,14 +183,76 @@ impl AlgoGraph {
 pub(crate) struct AlgoProjection {
     graph: std::sync::Arc<AlgoGraph>,
     reversed: std::sync::Arc<std::sync::OnceLock<AlgoGraph>>,
+    held: std::sync::Arc<std::sync::Mutex<Held>>,
+}
+
+/// Who answers for what a projection holds.
+#[derive(Debug)]
+struct Held {
+    /// What its statement does, on that statement's meter.
+    charge: Charge,
+    /// Of what it holds, the bytes that are charged elsewhere: those of one built from rows,
+    /// with the statement's hold of it.
+    apart: u64,
+    /// Whether its graph kept it. It stands under the bound of those then, and is on the
+    /// memory line as one of them: no statement that reads it is charged for it, or it stood
+    /// there twice.
+    kept: bool,
+    /// Whether a run has said that it asks for the reverse, and somebody answers for it.
+    turned: bool,
 }
 
 impl AlgoProjection {
+    /// A run's view of `graph`, whose own bytes somebody else is charged for.
     pub(crate) fn new(graph: std::sync::Arc<AlgoGraph>) -> Self {
+        let mut own = AlgoProjection::held_by(graph, Charge::new());
+        let apart = own.bytes();
+        if let Some(held) = std::sync::Arc::get_mut(&mut own.held) {
+            held.get_mut().unwrap_or_else(|e| e.into_inner()).apart = apart;
+        }
+        own
+    }
+
+    /// `graph`, which `charge` answers for until the last who holds it lets go.
+    fn held_by(graph: std::sync::Arc<AlgoGraph>, charge: Charge) -> Self {
         AlgoProjection {
             graph,
             reversed: std::sync::Arc::new(std::sync::OnceLock::new()),
+            held: std::sync::Arc::new(std::sync::Mutex::new(Held { charge, apart: 0, kept: false, turned: false })),
         }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A kernel is about to ask for the reverse: the statement is charged for it before it is
+    /// made, or refused. Once made it is held with the projection.
+    pub(super) fn hold_the_reverse(&self) -> Result<(), crate::RunError> {
+        let mut held = self.held();
+        if held.kept || held.turned {
+            held.turned = true;
+            return Ok(());
+        }
+        let bytes = self.most_bytes().saturating_sub(held.apart);
+        // Of one its graph has let go of nobody has a charge: the statement that turns it
+        // around answers for what that makes.
+        if !held.charge.counting() {
+            held.charge = Charge::new();
+        }
+        let told = held.charge.set(bytes);
+        held.turned = told.is_ok();
+        if told.is_err() && held.apart > 0 {
+            held.charge = Charge::none();
+        }
+        told
+    }
+
+    /// Its graph keeps it from here, and its statement answers for it no more.
+    pub(super) fn note_kept(&self) {
+        let mut held = self.held();
+        held.charge = Charge::none();
+        held.kept = true;
     }
 
     /// Every edge turned around ([`AlgoGraph::reversed`]), built on first use
@@ -200,11 +273,36 @@ impl AlgoProjection {
     /// once built).
     pub(crate) fn bytes(&self) -> u64 {
         let g = &self.graph;
-        let arrays = g.ids.len() * 8
-            + g.offsets.len() * 8
-            + g.targets.len() * 4
-            + g.weights.as_ref().map_or(0, |w| w.len() * 8);
-        arrays as u64
+        forward_bytes(g.ids.len() as u64, g.targets.len() as u64, g.weights.is_some())
+    }
+
+    /// The bytes it holds now, its reverse among them once that is built.
+    pub(super) fn held_bytes(&self) -> u64 {
+        if self.reversed_built() { self.most_bytes() } else { self.bytes() }
+    }
+
+    /// The most it can hold: itself and its reverse.
+    pub(super) fn most_bytes(&self) -> u64 {
+        self.bytes().saturating_mul(2)
+    }
+
+    /// Whether nothing else holds it.
+    pub(super) fn alone(&self) -> bool {
+        std::sync::Arc::strong_count(&self.graph) == 1
+    }
+
+    /// Whoever kept it lets go of it: where a statement reads it still, the memory line names
+    /// it until that ends.
+    pub(super) fn note_let_go(&self) {
+        let bytes = {
+            let mut held = self.held();
+            // With the reverse where a run was told that the graph answers for it, made yet or
+            // not; made for a later run, it is that one's.
+            let bytes = if held.turned { self.most_bytes() } else { self.held_bytes() };
+            (held.kept, held.apart) = (false, bytes);
+            bytes
+        };
+        crate::let_go_held::file(&self.graph, bytes);
     }
 }
 
@@ -215,16 +313,13 @@ impl std::ops::Deref for AlgoProjection {
     }
 }
 
-/// One projection kept between statements: built at its graph's vintage `at`
-/// (`Graph::cache_vintage`) for `key` ([`Graph::algo_graph`]).
-type KeptProjection = (u64, ProjectionKey, AlgoProjection);
-
 /// One graph's kept projections, under a lock of its own.
-type KeptSlot = std::sync::Arc<std::sync::Mutex<Vec<KeptProjection>>>;
+pub(super) type KeptSlot = std::sync::Arc<std::sync::Mutex<Vec<KeptProjection>>>;
 
 /// How many projections a graph keeps between statements: an unweighted one
-/// and a weighted one serve a Graphalytics graph's six kernels.
-const KEPT_PROJECTIONS: usize = 2;
+/// and a weighted one serve a Graphalytics graph's six kernels. What they may
+/// hold, all graphs' together, and when they go: `kept_projections.rs`.
+pub(super) const KEPT_PROJECTIONS: usize = 2;
 
 /// The projections kept between statements, of every graph in the process:
 /// each graph's under a lock of its own, found through a map read without a
@@ -265,12 +360,21 @@ fn kept_shard(graph_id: u64) -> &'static arc_swap::ArcSwap<BTreeMap<u64, KeptSlo
 }
 
 /// Graph `graph_id`'s kept projections, if it keeps any.
-fn kept_slot(graph_id: u64) -> Option<KeptSlot> {
+pub(super) fn kept_slot(graph_id: u64) -> Option<KeptSlot> {
     kept_shard(graph_id).load().get(&graph_id).cloned()
 }
 
+/// Every graph's kept projections, by its id: those of this moment.
+pub(super) fn kept_slots() -> Vec<(u64, KeptSlot)> {
+    KEPT.iter()
+        .flat_map(|shard| {
+            shard.load().iter().map(|(id, slot)| (*id, std::sync::Arc::clone(slot))).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Graph `graph_id`'s kept projections, made empty if it keeps none.
-fn kept_slot_made(graph_id: u64) -> KeptSlot {
+pub(super) fn kept_slot_made(graph_id: u64) -> KeptSlot {
     if let Some(slot) = kept_slot(graph_id) {
         return slot;
     }
@@ -295,15 +399,18 @@ fn kept_slot_made(graph_id: u64) -> KeptSlot {
 /// Forget graph `graph_id`'s kept projections: its `Drop`.
 pub(crate) fn forget_kept_projections(graph_id: u64) {
     let shard = kept_shard(graph_id);
-    if !shard.load().contains_key(&graph_id) {
+    let Some(slot) = kept_slot(graph_id) else {
         return;
-    }
+    };
     shard.rcu(|m| {
         counted!("algo.kept projections' map entries copied", m.len() as u64);
         let mut n = (**m).clone();
         n.remove(&graph_id);
         n
     });
+    // Out of it now, whoever looks over the graphs' slots this moment.
+    let gone = std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()));
+    super::kept_projections::free(gone);
 }
 
 /// Forget graph `graph_id`'s kept projections weighted by property `name`:
@@ -312,12 +419,19 @@ pub(crate) fn forget_kept_projections(graph_id: u64) {
 /// weight again, so none weighted by it is kept after this.
 pub(crate) fn forget_kept_projections_weighted_by(graph_id: u64, name: &str) {
     if let Some(slot) = kept_slot(graph_id) {
-        let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-        kept.retain(|(_, k, _)| k.weight.as_deref() != Some(name));
+        let gone: Vec<KeptProjection> = {
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let (gone, stay) =
+                std::mem::take(&mut *kept).into_iter().partition(|k| k.key.weight.as_deref() == Some(name));
+            *kept = stay;
+            gone
+        };
+        // Freed outside the lock, which every run on the graph waits on.
+        super::kept_projections::free(gone);
     }
 }
 
-/// The projection a statement built last: `(statement generation, graph_id,
+/// The projection a statement built last: `(the statement's era, graph_id,
 /// key, built)`.
 type StatementProjection = (u64, u64, ProjectionKey, AlgoProjection);
 
@@ -332,12 +446,16 @@ thread_local! {
     // calls 105 s, with `algo.graph built` equal to the call count each time.
     // Linear, and essentially all of it the build.
     //
-    // The memo is keyed by the STATEMENT generation, not by an epoch. A
-    // statement sees one snapshot, so a projection built inside it cannot go
-    // stale inside it — which is a far narrower claim than a cross-statement
-    // cache would need, and it is the whole win for a query that calls an
+    // The memo is keyed by the statement's ERA (`interp::Run::era`): unique to
+    // the statement and to what it has committed so far, so a batch of a
+    // `CALL {} IN TRANSACTIONS` is not handed what the batch before it ran
+    // over. Another session's commit begins none: an answer from earlier in a
+    // statement is still one. It is the whole win for a query that calls an
     // algorithm in a loop. (The cross-statement keep, `Graph::algo_graph`,
     // makes the wider claim on the graph's commit sequence.)
+    //
+    // Only on a statement's own thread while it runs: nothing would empty it
+    // elsewhere.
     //
     // A statement that WRITES is excluded: its own buffered writes could
     // change the projection under the next call.
@@ -483,6 +601,8 @@ impl StatementProjections {
 struct NamedEntry {
     graph: std::sync::Arc<AlgoGraph>,
     bytes: u64,
+    /// Those bytes on the building statement's meter, for as long as it holds it.
+    _held: Charge,
     /// The account its bytes are charged to, and refunded to when it goes:
     /// the building statement's realm's (`federation::primary_realm`), which
     /// a shared corpus's graph is not.
@@ -491,6 +611,10 @@ struct NamedEntry {
     charged: (u64, u32),
     /// Its index within the statement that built it: the `k` of `name#k`.
     index: u64,
+    /// Whether the transaction installed now is the one it was built in, and
+    /// had written by then, so that its rows and its nodes may be of writes
+    /// not committed ([`settle_projections_over_writes`]).
+    over_writes: bool,
 }
 
 impl Drop for NamedEntry {
@@ -589,6 +713,32 @@ pub(crate) fn release_named_projections() {
     drop(gone);
 }
 
+/// A transaction of this thread's statement ended and the statement goes on
+/// (`CALL { .. } IN TRANSACTIONS`): of the projections built over its writes,
+/// each stands as any other if it `committed`, and goes with the writes if it
+/// was undone. So no mode of an algorithm reads one of writes that never were.
+/// A statement that built none takes no lock.
+pub(crate) fn settle_projections_over_writes(committed: bool) {
+    if !BUILT_NAMED.try_with(std::cell::Cell::get).unwrap_or(false) {
+        return;
+    }
+    let Some(held) = own_projections(false) else {
+        return;
+    };
+    let mut named = held.named.lock().unwrap_or_else(|p| p.into_inner());
+    if committed {
+        for e in named.values_mut() {
+            e.over_writes = false;
+        }
+        return;
+    }
+    let undone: Vec<(u64, String)> = named.iter().filter(|(_, e)| e.over_writes).map(|(k, _)| k.clone()).collect();
+    let gone: Vec<NamedEntry> = undone.iter().filter_map(|k| named.remove(k)).collect();
+    // Freed, and refunded to their realms, outside the lock.
+    drop(named);
+    drop(gone);
+}
+
 impl Graph {
     /// Publish a row-built projection of this graph's as `name`, held by
     /// statement `generation` (this thread's own, or it is refused by name),
@@ -603,6 +753,7 @@ impl Graph {
         graph: AlgoGraph,
         bytes: u64,
         budget: u64,
+        charge_of_it: Charge,
     ) -> Result<String, String> {
         // Held by the statement, so built on its own thread: a worker's
         // statement is not its to hold a projection for.
@@ -653,6 +804,7 @@ impl Graph {
             .to_string());
         }
         let graph = std::sync::Arc::new(graph);
+        let over_writes = self.in_txn_with_writes();
         // Re-projecting a name keeps its index; a new name takes the next.
         let index = match named.get_mut(&key) {
             // Charged to the same account: the entry takes the new bytes in
@@ -660,6 +812,8 @@ impl Graph {
             Some(e) if std::sync::Arc::ptr_eq(&e.account, &account) => {
                 e.graph = graph;
                 e.bytes = bytes;
+                e._held = charge_of_it;
+                e.over_writes = over_writes;
                 e.index
             }
             found => {
@@ -674,9 +828,11 @@ impl Graph {
                     NamedEntry {
                         graph,
                         bytes,
+                        _held: charge_of_it,
                         account,
                         charged,
                         index,
+                        over_writes,
                     },
                 );
                 index
@@ -708,7 +864,7 @@ impl Graph {
             format!(
                 "no projection `{handle}` in this statement. A projection built by \
                  engram.algo.project opens only in the statement that built it, and lives \
-                 only until that statement ends."
+                 only until that statement ends, or until the batch it was built in is undone."
             )
         })
     }
@@ -717,13 +873,12 @@ impl Graph {
 /// The bytes a row-built projection holds: ids and offsets per vertex,
 /// targets and weights per edge.
 pub(crate) fn row_projection_bytes(nodes: u64, edges: u64) -> u64 {
-    nodes
-        .saturating_mul(8 + 8)
-        .saturating_add(edges.saturating_mul(4 + 8))
+    forward_bytes(nodes, edges, true)
 }
 
 impl Graph {
-    /// Build a projection from an EDGE LIST (`engram.algo.project`).
+    /// Build a projection from an EDGE LIST (`engram.algo.project`), and what it
+    /// holds, on the statement's meter.
     ///
     /// The vertices are the members of `labels` — not the edges' endpoints —
     /// so a node with no edge is still in the graph, and a route to it is
@@ -735,100 +890,44 @@ impl Graph {
     /// by weight bits for parallel edges — so the arrays are a pure function
     /// of the edge SET, whatever order the rows arrived in and whichever
     /// worker produced them.
-    ///
-    /// Priced before built, against the same ceilings as a stored projection.
     pub(crate) fn algo_graph_from_edges(
         &self,
         labels: &[String],
         dir: Dir,
         edges: &[(u64, u64, f64)],
-    ) -> Result<AlgoGraph, String> {
-        let full = "engram.algo.project".to_string();
-        let mut ids: Vec<u64> = Vec::new();
-        if labels.is_empty() {
-            ids.extend(self.members(None).map_err(|e| format!("{e:?}"))?.iter());
-        } else {
-            for l in labels {
-                ids.extend(self.members(Some(l)).map_err(|e| format!("{e:?}"))?.iter());
-            }
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        let n = ids.len() as u64;
-        if n > self.algo_node_ceiling() {
-            return Err(Refusal {
-                algorithm: full,
-                what: "nodes",
-                measured: n,
-                ceiling: self.algo_node_ceiling(),
-                lever: "ENGRAM_ALGO_NODE_CEILING",
-            }
-            .to_string());
-        }
-        let e = (edges.len() as u64).saturating_mul(if dir == Dir::Both { 2 } else { 1 });
-        if e > self.algo_edge_ceiling() {
-            return Err(Refusal {
-                algorithm: full,
-                what: "edges",
-                measured: e,
-                ceiling: self.algo_edge_ceiling(),
-                lever: "ENGRAM_ALGO_EDGE_CEILING",
-            }
-            .to_string());
-        }
-        let bytes = row_projection_bytes(n, e);
-        if bytes > self.algo_byte_ceiling() {
-            return Err(Refusal {
-                algorithm: full,
-                what: "bytes of working set",
-                measured: bytes,
-                ceiling: self.algo_byte_ceiling(),
-                lever: "ENGRAM_ALGO_BYTE_CEILING",
-            }
-            .to_string());
-        }
-        let mut rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); ids.len()];
-        let mut outside = 0u64;
-        for &(s, t, w) in edges {
-            let (Ok(si), Ok(ti)) = (ids.binary_search(&s), ids.binary_search(&t)) else {
-                // an endpoint outside `nodeLabels`: counted, never silently kept
-                outside += 1;
-                continue;
-            };
-            let (si, ti) = (si as u32, ti as u32);
-            match dir {
-                Dir::Out => rows[si as usize].push((ti, w)),
-                Dir::In => rows[ti as usize].push((si, w)),
-                Dir::Both => {
-                    rows[si as usize].push((ti, w));
-                    rows[ti as usize].push((si, w));
-                }
-            }
-        }
-        let mut offsets = Vec::with_capacity(ids.len() + 1);
-        let mut targets = Vec::with_capacity(e as usize);
-        let mut weights = Vec::with_capacity(e as usize);
-        offsets.push(0u64);
-        for row in &mut rows {
-            row.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.to_bits().cmp(&b.1.to_bits())));
-            for &(t, w) in row.iter() {
-                targets.push(t);
-                weights.push(w);
-            }
-            offsets.push(targets.len() as u64);
-        }
-        if outside > 0 {
-            sometimes!("algo.a row projection edge fell outside its nodeLabels", true);
-        }
+    ) -> Result<(AlgoGraph, Charge), CallError> {
+        // Read before what it is built of: a commit that lands meanwhile leaves
+        // it stale, never marked newer than what it was computed from.
+        let as_of = self.commit_seq();
+        let Built { ids, offsets, targets, weights, outside, held } = self.build_projection_of_rows(labels, dir, edges)?;
         counted!("algo.graph built from rows");
-        Ok(AlgoGraph {
-            as_of: self.commit_seq(),
+        let built = AlgoGraph {
+            as_of,
             ids,
             offsets,
             targets,
-            weights: Some(weights),
+            weights,
             outside,
-        })
+            undirected: dir == Dir::Both,
+        };
+        Ok((built, held))
+    }
+
+    /// Whether a projection of `n` nodes and at most `e` edges, from rows, is
+    /// within the ceilings a stored one is held to.
+    pub(super) fn rows_priced(&self, n: u64, e: u64) -> Result<(), String> {
+        let bytes = row_projection_bytes(n, e);
+        for (what, measured, ceiling, lever) in [
+            ("nodes", n, self.algo_node_ceiling(), "ENGRAM_ALGO_NODE_CEILING"),
+            ("edges", e, self.algo_edge_ceiling(), "ENGRAM_ALGO_EDGE_CEILING"),
+            ("bytes of working set", bytes, self.algo_byte_ceiling(), "ENGRAM_ALGO_BYTE_CEILING"),
+        ] {
+            if measured > ceiling {
+                let algorithm = "engram.algo.project".to_string();
+                return Err(Refusal { algorithm, what, measured, ceiling, lever }.to_string());
+            }
+        }
+        Ok(())
     }
 
     /// Price a projection, and refuse before building it if it is too large.
@@ -883,21 +982,6 @@ impl Graph {
         // work the exact figure would admit, which would be a behaviour change
         // rather than an optimisation.
         let type_tokens = self.algo_type_tokens(key);
-        let sample: Vec<u64> = if key.labels.is_empty() {
-            self.members(None)
-                .map(|m| m.iter().collect())
-                .unwrap_or_default()
-        } else {
-            let mut v: Vec<u64> = Vec::new();
-            for l in &key.labels {
-                if let Ok(m) = self.members(Some(l)) {
-                    v.extend(m.iter());
-                }
-            }
-            v.sort_unstable();
-            v.dedup();
-            v
-        };
         // `count_adjacent_memo`, NOT `edge_count_slim`.
         //
         // `edge_count_slim(from, dir, types, TO)` counts the edges between two
@@ -913,17 +997,9 @@ impl Graph {
         // and a pair probe and a degree differ by one argument's meaning,
         // which is exactly the kind of thing a type does not catch and a test
         // only catches if it sets the ceiling low enough to expect a refusal.
-        // ids + offsets + targets, doubled for the reverse view, plus per-node
-        // algorithm state — the same formula the exact path uses below.
-        let bytes_for = |e: u64| -> u64 {
-            n.saturating_mul(8 + 8 + state_bytes_per_node)
-                .saturating_add(e.saturating_mul(4 * 2))
-                .saturating_add(if key.weight.is_some() {
-                    e.saturating_mul(8 * 2)
-                } else {
-                    0
-                })
-        };
+        // The arrays, doubled for the reverse view, plus per-node algorithm
+        // state: what the build and the run are charged, at its most.
+        let bytes_for = |e: u64| run_bytes(n, e, key.weight.is_some(), state_bytes_per_node);
         let bound = {
             let per_type = self.type_edge_count(&type_tokens);
             match key.dir {
@@ -946,9 +1022,29 @@ impl Graph {
         }
 
         counted!("algo.priced by counting every node's degree");
-        let e: u64 = sample
-            .iter()
-            .map(|id| self.count_adjacent_memo(*id, key.dir, &type_tokens))
+        // Looked over where they stand, with no list made of them: each node once, under the
+        // first of the labels named that it has.
+        let of: Vec<Option<&str>> =
+            if key.labels.is_empty() { vec![None] } else { key.labels.iter().map(|l| Some(l.as_str())).collect() };
+        let members: Vec<_> = of.into_iter().filter_map(|l| self.members(l).ok()).collect();
+        let members = &members;
+        let each = || {
+            members.iter().enumerate().flat_map(move |(k, m)| {
+                m.iter().filter(move |id| !members[..k].iter().any(|before| before.contains(*id)))
+            })
+        };
+        let nodes = if let [one] = members.as_slice() { one.len() } else { each().count() };
+        self.degrees_asked_of(nodes, key.dir, &type_tokens);
+        // A stopped statement's sum is short and answers nothing.
+        let e: u64 = each()
+            .enumerate()
+            .take_while(|(at, _)| !(crate::cancel::every(*at as u32) && crate::cancel::cancel_requested()))
+            .map(|(_, id)| {
+                let degree = self.count_adjacent_memo(id, key.dir, &type_tokens);
+                // A degree counts a self-loop once, and the projection holds it twice.
+                let loops = if key.dir == Dir::Both { self.edge_count_slim(id, Dir::Out, &type_tokens, id) } else { 0 };
+                degree.saturating_add(loops)
+            })
             .sum();
         if e > self.algo_edge_ceiling() {
             return Err(Refusal {
@@ -972,7 +1068,7 @@ impl Graph {
         Ok((n, e))
     }
 
-    fn algo_type_tokens(&self, key: &ProjectionKey) -> Option<Vec<u32>> {
+    pub(super) fn algo_type_tokens(&self, key: &ProjectionKey) -> Option<Vec<u32>> {
         if key.types.is_empty() {
             return None;
         }
@@ -989,18 +1085,16 @@ impl Graph {
         Some(out)
     }
 
-    /// Build the projection.
-    ///
-    /// Vertices come from the labels' membership, ASCENDING and deduplicated;
-    /// edges from the adjacency the store already holds. No record is read: an
-    /// algorithm needs structure, not properties, unless it is weighted.
+    /// The projection of `key`: this statement's, or one the graph keeps, or
+    /// built now (`Graph::build_projection`). Its statement is charged for what
+    /// it builds until the graph keeps it, and for nothing the graph kept.
     pub(crate) fn algo_graph(&self, key: &ProjectionKey) -> Result<AlgoProjection, GraphError> {
-        let stmt_gen = crate::interp::statement_gen();
-        let memoable = stmt_gen != 0 && !self.in_txn_with_writes();
+        let memoable = crate::interp::on_a_statements_own_thread() && !self.in_txn_with_writes();
+        let era = if memoable { crate::interp::statement_run().map(|run| run.era) } else { None };
         let graph_id = self.graph_id;
-        if memoable {
+        if let Some(era) = era {
             let hit = STATEMENT_PROJECTION.with(|c| match &*c.borrow() {
-                Some((g, gid, k, built)) if *g == stmt_gen && *gid == graph_id && k == key => {
+                Some((of, gid, k, built)) if *of == era && *gid == graph_id && k == key => {
                     Some(built.clone())
                 }
                 _ => None,
@@ -1036,128 +1130,64 @@ impl Graph {
         // that asks is held to its own grants before it gets here
         // (`access::hold_call`); this keeps a projection built from values
         // one session may open from ever serving another.
-        let keep = !self.in_txn_with_writes()
-            && !key.weight.as_deref().is_some_and(|p| self.is_encrypted_property(p));
+        let encrypted = || key.weight.as_deref().filter(|p| self.is_encrypted_property(p));
+        let was_encrypted = encrypted().is_some();
+        let keep = !self.in_txn_with_writes() && !was_encrypted;
         let kept_at = vintage.filter(|_| keep);
-        if let Some((clock, slot)) = kept_at.and_then(|clock| kept_slot(graph_id).map(|slot| (clock, slot))) {
+        let kept = |at: Option<u64>| {
+            let clock = at?;
+            let slot = kept_slot(graph_id)?;
             let hit = {
                 let kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-                kept.iter().find(|(at, k, _)| *at == clock && k == key).map(|(_, _, built)| built.clone())
+                kept.iter().find_map(|k| k.read(clock, key))
             };
-            if let Some(built) = hit {
+            if let Some(built) = &hit {
                 counted!("algo.graph reused across statements: nothing committed since its build");
-                if memoable {
+                if let Some(era) = era {
                     STATEMENT_PROJECTION.with(|c| {
-                        *c.borrow_mut() = Some((stmt_gen, graph_id, key.clone(), built.clone()));
+                        *c.borrow_mut() = Some((era, graph_id, key.clone(), built.clone()));
                     });
                 }
-                return Ok(built);
             }
-        }
-        let mut ids: Vec<u64> = Vec::new();
-        if key.labels.is_empty() {
-            ids.extend(self.members(None)?.iter());
-        } else {
-            for l in &key.labels {
-                ids.extend(self.members(Some(l))?.iter());
-            }
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        // THE NUMBERING'S PRECONDITION, CHECKED. Everything below rests on the
-        // dense id being a pure function of this vector, so a vector that is
-        // not strictly ascending would make two builds disagree.
-        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
-
-        let n = ids.len();
-        let type_tokens = self.algo_type_tokens(key);
-        let weight_token = key
-            .weight
-            .as_ref()
-            .and_then(|p| self.token_peek("prop:", &self.props, p));
-
-        let mut rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
-        // A WEIGHTED projection keeps each edge's relationship id beside its
-        // target, so that each edge is given its own weight.
-        let mut rel_rows: Vec<Vec<(u32, u64)>> = if weight_token.is_some() {
-            vec![Vec::new(); n]
-        } else {
-            Vec::new()
+            hit
         };
-        let mut outside = 0u64;
-        for (v, id) in ids.iter().enumerate() {
-            // A statement told to stop leaves its projection unbuilt: one
-            // missing edges is never kept for the next (`crate::cancel`).
-            if crate::cancel::every(v as u32) && crate::cancel::cancel_requested() {
-                return Err(GraphError::Cancelled);
-            }
-            let row = &mut rows[v];
-            let mut rel_row = rel_rows.get_mut(v);
-            self.adjacent_slim_for_each(*id, key.dir, &type_tokens, |adj| {
-                match ids.binary_search(&adj.peer) {
-                    Ok(t) => {
-                        row.push((t as u32, 1.0));
-                        if let Some(rr) = rel_row.as_mut() {
-                            rr.push((t as u32, adj.rel));
-                        }
-                    }
-                    // An edge whose other end is not in the projection is not
-                    // an error — a label-scoped projection has a boundary — but
-                    // it is COUNTED, because a projection quietly losing most
-                    // of its edges is the kind of thing that looks like a bad
-                    // algorithm rather than a bad projection.
-                    Err(_) => outside += 1,
-                }
-            });
-            // THE ROW ORDER IS THE STORE'S, WHICH IS NOT A PROPERTY OF THE
-            // GRAPH: it depends on the relationship type layout and on which
-            // cached table served. Sorting makes it one. A weighted row sorts
-            // by target and then by relationship id, so parallel edges keep
-            // a fixed order too.
-            row.sort_by_key(|(t, _)| *t);
-            if let Some(rr) = rel_row {
-                rr.sort_unstable();
-            }
+        if let Some(built) = kept(kept_at) {
+            return Ok(built);
         }
-
-        if let Some(wt) = weight_token {
-            self.algo_fill_weights(&mut rows, &rel_rows, key, wt)?;
-        }
-
-        let mut offsets = Vec::with_capacity(n + 1);
-        let mut targets = Vec::new();
-        let mut weights = if key.weight.is_some() {
-            Some(Vec::new())
-        } else {
-            None
+        // Another run may be building the very one: what it keeps serves this one
+        // too. One that would not be kept is nobody's to wait for.
+        let turn = match kept_at {
+            Some(clock) => super::build_turn::turn(graph_id, clock, key)?,
+            None => None,
         };
-        offsets.push(0u64);
-        for row in &rows {
-            for (t, w) in row {
-                targets.push(*t);
-                if let Some(ws) = weights.as_mut() {
-                    ws.push(*w);
-                }
-            }
-            offsets.push(targets.len() as u64);
+        // After a wait the graph is read as it stands now: it may have committed
+        // meanwhile, and what is built at the vintage from before is kept for
+        // nobody.
+        let kept_at = if turn.is_some() { kept_at } else { self.cache_vintage().filter(|_| keep) };
+        if let Some(built) = kept(kept_at) {
+            return Ok(built);
         }
-        if outside > 0 {
-            sometimes!("algo.an edge left the projection", true);
+        // Nor is it built only to be refused, where the weight was encrypted during the wait.
+        if let Some(p) = encrypted().filter(|_| !was_encrypted) {
+            return Err(super::build::weight_unopened(p));
         }
+        // Read before the build, as the vintage it is kept under is.
+        let as_of = self.commit_seq();
+        let Built { ids, offsets, targets, weights, outside, held } = self.build_projection(key)?;
         counted!("algo.graph built");
-        let built = AlgoProjection::new(std::sync::Arc::new(AlgoGraph {
-            // The graph's own sequence, for the client; the kept copy is
-            // validated by the same sequence, read before the build.
-            as_of: self.commit_seq(),
+        let graph = std::sync::Arc::new(AlgoGraph {
+            as_of,
             ids,
             offsets,
             targets,
             weights,
             outside,
-        }));
-        if memoable {
+            undirected: key.dir == Dir::Both,
+        });
+        let built = AlgoProjection::held_by(graph, held);
+        if let Some(era) = era {
             STATEMENT_PROJECTION.with(|c| {
-                *c.borrow_mut() = Some((stmt_gen, graph_id, key.clone(), built.clone()));
+                *c.borrow_mut() = Some((era, graph_id, key.clone(), built.clone()));
             });
         }
         // Built while the statement's key view refused a read (remediation
@@ -1171,99 +1201,9 @@ impl Graph {
             counted!("algo.graph not kept: a read under its view was refused");
         }
         if let Some(clock) = kept_at.filter(|_| !refused) {
-            // A graph keeps at most `KEPT_PROJECTIONS`, within its algorithm
-            // byte ceiling twice over (a projection and its reverse); one from
-            // an older vintage can never be read again. Other graphs' entries
-            // are theirs.
-            let ceiling = self.algo_byte_ceiling().saturating_mul(2);
-            let slot = kept_slot_made(graph_id);
-            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // Its weight encrypted during the build, it is kept no more: an
-            // ENCRYPT drops what is kept weighted by the property under this
-            // lock (`forget_kept_projections_weighted_by`), after it installs.
-            if !key.weight.as_deref().is_some_and(|p| self.is_encrypted_property(p)) {
-                kept.retain(|(at, k, _)| *at == clock && k != key);
-                let mut total: u64 = kept.iter().map(|(_, _, p)| p.bytes() * 2).sum();
-                while !kept.is_empty() && (kept.len() >= KEPT_PROJECTIONS || total + built.bytes() * 2 > ceiling) {
-                    let (_, _, gone) = kept.remove(0);
-                    total -= gone.bytes() * 2;
-                }
-                if built.bytes() * 2 <= ceiling {
-                    kept.push((clock, key.clone(), built.clone()));
-                    counted!("algo.graph kept for the next statement");
-                }
-            }
+            self.keep_projection(clock, key, &built);
         }
         Ok(built)
-    }
-
-    /// Each edge's weight from its relationship property, as ONE sorted
-    /// gather for the whole projection (`column_entries_gather`): the
-    /// property is read off each record's bytes through a shared block
-    /// cursor, never the record decoded. It read one full relationship record
-    /// per edge (`rel`): 34,185,747 of them for Graphalytics SSSP on
-    /// datagen-7_5-fb, 163-190 s a call. `rel_rows` holds, per row, the
-    /// `(target, relationship)` pairs in the row's own order, so each edge
-    /// takes its own weight. The per-target map it replaces gave parallel
-    /// edges between one pair the weight of whichever was read last. Inside a
-    /// transaction with buffered writes the committed values cannot see them,
-    /// so each edge is read by a projected read at the transaction's snapshot.
-    fn algo_fill_weights(
-        &self,
-        rows: &mut [Vec<(u32, f64)>],
-        rel_rows: &[Vec<(u32, u64)>],
-        key: &ProjectionKey,
-        _weight_token: u32,
-    ) -> Result<(), GraphError> {
-        let prop = key.weight.as_deref().unwrap_or_default();
-        let gathered: Option<Vec<(u64, crate::Value)>> = if self.in_txn_with_writes() {
-            None
-        } else {
-            let mut all: Vec<u64> = rel_rows
-                .iter()
-                .flat_map(|r| r.iter().map(|&(_, rel)| rel))
-                .collect();
-            all.sort_unstable();
-            all.dedup();
-            counted!("algo.weights read in one gather", all.len() as u64);
-            // Sorted by id, a relationship without the property left out.
-            Some(self.column_entries_gather(crate::ColumnFamily::Rels, prop, &all)?)
-        };
-        let want: std::collections::BTreeSet<String> = std::iter::once(prop.to_string()).collect();
-        let mut missing = 0u64;
-        for (row, rel_row) in rows.iter_mut().zip(rel_rows) {
-            debug_assert_eq!(row.len(), rel_row.len());
-            // Both are sorted by target; `rel_row` then by relationship id.
-            // Parallel edges share their target, so the slots of one target
-            // take its relationships' weights in relationship order.
-            for ((t, w), &(rt, rel)) in row.iter_mut().zip(rel_row) {
-                debug_assert_eq!(*t, rt);
-                let value = match &gathered {
-                    Some(col) => col
-                        .binary_search_by_key(&rel, |(id, _)| *id)
-                        .ok()
-                        .map(|at| col[at].1.clone()),
-                    None => self.rel_projected(rel, &want)?.and_then(|r| r.props.get(prop).cloned()),
-                };
-                *w = match value {
-                    Some(crate::Value::Float(f)) => f,
-                    Some(crate::Value::Int(i)) => i as f64,
-                    // A relationship with no weight, or one whose weight is
-                    // not a number, contributes 1.0 — and is COUNTED, so a
-                    // projection whose weights are mostly absent is visible
-                    // rather than looking like a badly-weighted graph.
-                    _ => {
-                        missing += 1;
-                        1.0
-                    }
-                };
-            }
-        }
-        if missing > 0 {
-            sometimes!("algo.a weight property was missing", true);
-            counted!("algo.weights defaulted");
-        }
-        Ok(())
     }
 }
 
@@ -1303,6 +1243,7 @@ mod tests {
         g.set_exec(Some(std::sync::Arc::new(Threads)));
         let _statement = crate::interp::StatementScope::enter();
         let empty = AlgoGraph {
+            undirected: false,
             as_of: 0,
             ids: Vec::new(),
             offsets: vec![0],
@@ -1311,7 +1252,7 @@ mod tests {
             outside: 0,
         };
         let handle = g
-            .register_named_projection(crate::interp::statement_gen(), "g", empty, 0, u64::MAX)
+            .register_named_projection(crate::interp::statement_gen(), "g", empty, 0, u64::MAX, Charge::none())
             .expect("registered");
         assert_eq!(handle, "g#1");
         let here = std::thread::current().id();
@@ -1356,6 +1297,7 @@ mod tests {
         let two = std::sync::Arc::new(Graph::new(store, engram_key::Realm(2), engram_key::Namespace(1)));
         let _statement = crate::interp::StatementScope::enter();
         let empty = AlgoGraph {
+            undirected: false,
             as_of: 0,
             ids: Vec::new(),
             offsets: vec![0],
@@ -1363,7 +1305,7 @@ mod tests {
             weights: None,
             outside: 0,
         };
-        one.register_named_projection(crate::interp::statement_gen(), "g", empty, 0, u64::MAX)
+        one.register_named_projection(crate::interp::statement_gen(), "g", empty, 0, u64::MAX, Charge::none())
             .expect("registered");
         let (tx, rx) = std::sync::mpsc::channel();
         let ended = holding_this_statements_projections(|| {

@@ -1,0 +1,19 @@
+# A wait for another's gather is counted once (ledger L-2767).
+
+[[canary]]
+name = "d3-l2767-a-wait-is-counted-at-every-look"
+gate = "D3"
+what = "a statement's one wait for a gather is counted again each time another gather ends"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+                    warm.counted_for = anothers;
+'''
+new = '''
+                    warm.counted_for = None;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_statement_that_looks_again_as_others_end_waited_once"
+expect = "counted at every look"

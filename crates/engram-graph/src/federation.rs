@@ -18,8 +18,10 @@
 //! value that nothing on that path constructs. A peer compares equal only to a
 //! peer of the same source and id, never to a local node — which is the §2.6
 //! equality bug this closes — and goes out on the wire with an element id that
-//! names its namespace, `n:<ns>:<id>`. Peers are minted in exactly one place,
-//! `mint`, and are read, never resolved: a peer's properties are the ones its
+//! names its namespace, `n:<ns>:<id>`. Those of a namespace are minted in one
+//! place, `mint` (what `db.schema.visualization()` makes up is a peer of no
+//! namespace, `engram_cypher::made_up`), and are read, never resolved: a
+//! peer's properties are the ones its
 //! own namespace materialised, and anything that would need its graph —
 //! matching or traversing from it, writing it, `id()` of it — is refused by
 //! name before the statement runs (`check`), never evaluated against the
@@ -50,7 +52,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use engram_cypher::stmt::{
-    Clause, PathPattern, Projection, Query, RemoveItem, SetItem, SingleQuery, SubqueryBody,
+    Clause, MatchPaths, PathPattern, Projection, Query, RemoveItem, SetItem, SingleQuery, SubqueryBody,
 };
 use engram_cypher::{Expr, Value};
 use engram_key::{Namespace, Realm};
@@ -97,7 +99,8 @@ impl PeerRef {
 }
 
 /// Wrap every node and relationship in `v`, at any depth, as read from
-/// `(realm, ns)`. The one place a peer is made.
+/// `(realm, ns)`. The one place a peer of a namespace is made; one that is in no
+/// graph already names where it is from, and stays what it is.
 pub(crate) fn mint(realm: Realm, ns: Namespace, v: Value) -> Value {
     match v {
         Value::Node { .. } | Value::Rel { .. } => {
@@ -560,7 +563,8 @@ pub(crate) fn run_arm(
     counted!("federation.sources read");
     // The source is read under the session's scope THERE, and the body held
     // to it, never to the statement's own graph's.
-    let (result, report) = crate::access::with_access(src.scope.clone(), || {
+    let mut report = ColumnReport::default();
+    let result = crate::access::with_access(src.scope.clone(), || {
         // The statement's parameters too: a node value names an id in
         // whichever namespace reads it, and the scope here may hide it.
         crate::access::hold_params(params)?;
@@ -570,19 +574,16 @@ pub(crate) fn run_arm(
         let _inside = Inside::enter();
         let realms = fed.view.realms();
         src.graph
-            .with_columns_in(&src.grants, Some(&realms), || {
+            .with_columns_in(&src.grants, Some(&realms), &mut report, || {
                 crate::interp::run_single(&src.graph, body, params, seeds)
             })
             .map_err(RunError::Graph)
-    })?;
-    let mut result = result?;
+    });
+    // Before its failure is answered with: what it read there it has read.
     if !report.decrypted.is_empty() {
-        let mut kept = fed.reports.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = kept.entry((realm, sns)).or_default();
-        for (k, n) in report.decrypted {
-            *slot.decrypted.entry(k).or_default() += n;
-        }
+        fed.reports.lock().unwrap_or_else(|e| e.into_inner()).entry((realm, sns)).or_default().add(report);
     }
+    let mut result = result??;
     // Read, not yet returned: a crash here must leave no row half-minted and
     // nothing of the source installed on this thread.
     crash_point("federation.between_reading_a_source_and_returning_it");
@@ -621,8 +622,10 @@ fn checked_body(
             clauses: arm.clauses.iter().skip(1).cloned().collect(),
         },
     )?;
-    let (rewritten, _) = src
-        .with_columns_in(src_grants, Some(&realms), || crate::columns::check_single(src, &body, &mut p))
+    let rewritten = src
+        .with_columns_in(src_grants, Some(&realms), &mut ColumnReport::default(), || {
+            crate::columns::check_single(src, &body, &mut p)
+        })
         .map_err(RunError::Graph)?;
     let c: Checked = Arc::new((Box::new(rewritten?.unwrap_or(body)), p));
     let mut kept = fed.checked.lock().unwrap_or_else(|e| e.into_inner());
@@ -649,6 +652,7 @@ pub(crate) fn call(
     graph: &Graph,
     query: &Query,
     imports: &[String],
+    optional: bool,
     params: &BTreeMap<String, Value>,
     rows: Vec<Row>,
 ) -> Result<Vec<Row>, RunError> {
@@ -663,7 +667,7 @@ pub(crate) fn call(
         Query::Union { all, arms } => (*all, arms.as_slice()),
     };
     let mut out = Vec::new();
-    for row in rows {
+    for mut row in rows {
         let mut columns: Option<Vec<String>> = None;
         let mut sub_rows: Vec<Vec<Value>> = Vec::new();
         for arm in arms {
@@ -692,6 +696,11 @@ pub(crate) fn call(
             sub_rows.retain(|r| seen.insert(crate::interp::agg_key_of(r, &mut nonce)));
         }
         let columns = columns.unwrap_or_default();
+        if optional && sub_rows.is_empty() {
+            crate::interp::row_with_nulls_for(&mut row, &columns, query);
+            out.push(row);
+            continue;
+        }
         if columns.is_empty() {
             out.push(row);
             continue;
@@ -786,8 +795,10 @@ fn taint_refused(var: &str, what: &str) -> RunError {
 /// namespace is needed — a pattern's start, a write — at the use itself: the
 /// barrier behind [`check`], which refuses what it can see before anything
 /// runs. A peer is never resolved here, so this holds whatever the walk
-/// missed, and a parameter, which the walk does not see. The same refusal as
-/// the walk's, named by the variable where the use has one.
+/// missed, and a parameter, which the walk does not see. The same denial as
+/// the walk's, named by the variable where the use has one. It holds what
+/// `db.schema.visualization()` made up too, which no walk looks for: that one
+/// is in no graph at all, and the sentence says what is so of both.
 ///
 /// A peer bound as a pattern's END, or as its relationship, is not refused:
 /// it is no entity of this graph, so the pattern matches nothing, and
@@ -795,16 +806,12 @@ fn taint_refused(var: &str, what: &str) -> RunError {
 /// every lane). Only a start, which the matcher would walk from, and a
 /// write need the refusal.
 pub(crate) fn peer_refused(var: Option<&str>, what: &str) -> RunError {
-    match var {
-        Some(v) => taint_refused(v, what),
-        None => {
-            sometimes!("federation.a use of an entity from another namespace was refused", true);
-            refused(format!(
-                "a value was read from another namespace, and {what} needs it to be of this one — \
-                 traversal across namespaces is not supported"
-            ))
-        }
-    }
+    sometimes!("federation.a use of an entity from another namespace was refused", true);
+    let named = var.map_or_else(|| "a value".to_string(), |v| format!("`{v}`"));
+    refused(format!(
+        "{named} is no node or relationship stored in this namespace: it was read from another namespace, or made up by \
+         db.schema.visualization(), and {what} needs one that is stored here"
+    ))
 }
 
 /// Which tainted name `e` may read, over-approximated: its free variables and
@@ -827,7 +834,7 @@ fn mentions(e: &Expr, tainted: &BTreeSet<String>) -> Option<String> {
 fn clauses(graph: &Graph, cs: &[Clause], tainted: &mut BTreeSet<String>) -> Result<(), RunError> {
     for c in cs {
         match c {
-            Clause::Use { .. } => {}
+            Clause::Use { .. } | Clause::Finish => {}
             Clause::Search(sr) => {
                 expr(graph, &sr.query, tainted)?;
                 for f in &sr.filters {
@@ -849,6 +856,13 @@ fn clauses(graph: &Graph, cs: &[Clause], tainted: &mut BTreeSet<String>) -> Resu
                 if let Some(w) = where_ {
                     expr(graph, w, tainted)?;
                 }
+            }
+            Clause::MatchPaths(m) => match_paths(graph, m, tainted)?,
+            Clause::Named(n) => {
+                for p in &n.places {
+                    expr(graph, &p.name, tainted)?;
+                }
+                clauses(graph, std::slice::from_ref(&n.clause), tainted)?;
             }
             Clause::Create { pattern } => {
                 for p in &pattern.paths {
@@ -959,7 +973,8 @@ fn returned(arm: &SingleQuery) -> Vec<String> {
     }
 }
 
-fn item_name(it: &engram_cypher::stmt::ProjItem, i: usize) -> String {
+/// The name the run gives the column of item `i`: its alias, or else its text.
+pub(crate) fn item_name(it: &engram_cypher::stmt::ProjItem, i: usize) -> String {
     it.alias
         .clone()
         .or_else(|| it.text.clone())
@@ -1005,6 +1020,15 @@ fn set_items(graph: &Graph, items: &[SetItem], tainted: &BTreeSet<String>) -> Re
     Ok(())
 }
 
+/// A MATCH of repeated paths: its names, a repeated part's among them, and the patterns
+/// inside what it asks.
+fn match_paths(graph: &Graph, m: &MatchPaths, tainted: &BTreeSet<String>) -> Result<(), RunError> {
+    if let Some(v) = m.binds().find(|v| tainted.contains(*v)) {
+        return Err(taint_refused(v, "matching"));
+    }
+    m.exprs().into_iter().try_for_each(|(e, _)| expr(graph, e, tainted))
+}
+
 /// A path's variables, and the patterns inside its inline maps and its
 /// per-relationship predicates.
 fn path(graph: &Graph, p: &PathPattern, tainted: &BTreeSet<String>, what: &str) -> Result<(), RunError> {
@@ -1030,6 +1054,7 @@ fn path(graph: &Graph, p: &PathPattern, tainted: &BTreeSet<String>, what: &str) 
 /// Patterns inside an expression — a pattern predicate, a pattern
 /// comprehension, an EXISTS or COUNT body — at any depth.
 fn expr(graph: &Graph, e: &Expr, tainted: &BTreeSet<String>) -> Result<(), RunError> {
+    crate::cancel::check()?;
     if tainted.is_empty() {
         return Ok(());
     }
@@ -1045,7 +1070,7 @@ fn expr(graph: &Graph, e: &Expr, tainted: &BTreeSet<String>) -> Result<(), RunEr
             expr(graph, map, tainted)?;
         }
         Expr::ExistsSub(body) | Expr::CountSub(body) => match body.as_ref() {
-            SubqueryBody::Pattern { pattern, where_ } => {
+            SubqueryBody::Pattern { pattern, where_, bare: _ } => {
                 for p in &pattern.paths {
                     path(graph, p, tainted, "a subquery")?;
                 }
@@ -1058,6 +1083,12 @@ fn expr(graph: &Graph, e: &Expr, tainted: &BTreeSet<String>) -> Result<(), RunEr
                 clauses(graph, &q.clauses, &mut inner)?;
             }
         },
+        Expr::RowsSub(body) => {
+            for arm in body.query.arms() {
+                let mut inner = tainted.clone();
+                clauses(graph, &arm.clauses, &mut inner)?;
+            }
+        }
         _ => {}
     }
     let mut out = Ok(());

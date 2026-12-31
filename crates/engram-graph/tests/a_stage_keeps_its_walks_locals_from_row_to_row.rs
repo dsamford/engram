@@ -68,7 +68,13 @@ fn a_stages_rows_answer_as_the_general_path() {
         let (want, _) = counted(&g, src);
         g.set_columnar_scans(true);
         assert_eq!(got, want, "{src}");
-        assert!(count(&c, KEPT) >= 1, "{src}: {c:#?}");
+        // The stage's own, whatever takes the statement as written: an aggregate
+        // whose rows are aggregated again is answered by itself, over whole columns
+        // (ledger L-2777), but for a clause between the two.
+        let staged = src.replace(" AS s ORDER BY k RETURN ", " AS s ORDER BY k UNWIND [0] AS once RETURN ");
+        let (again, c) = if staged == src { (got, c) } else { counted(&g, &staged) };
+        assert_eq!(again, want, "{staged}");
+        assert!(count(&c, KEPT) >= 1, "{staged}: {c:#?}");
     }
 }
 

@@ -252,10 +252,10 @@ fn neo4j_5s_index_declarations_are_declared_or_refused_by_name() {
         .expect("a text index, declared as a trigram index");
     assert_eq!(
         c.query("SHOW INDEXES YIELD name, type WHERE name = 'heather_text' RETURN type").expect("the text index"),
-        vec![row(vec![s("TRIGRAM")])]
+        vec![row(vec![s("TEXT")])]
     );
     for (q, why) in [
-        ("CREATE POINT INDEX place_at IF NOT EXISTS FOR (p:Place) ON (p.location)", "no spatial index"),
+        ("CREATE POINT INDEX lies_at IF NOT EXISTS FOR ()-[r:LIES]-() ON (r.at)", "over nodes"),
         ("CREATE LOOKUP INDEX node_label_lookup IF NOT EXISTS FOR (n) ON EACH labels(n)", "memberships"),
     ] {
         let refused = c.query(q).expect_err(q).to_string();

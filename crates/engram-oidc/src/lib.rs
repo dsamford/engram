@@ -110,6 +110,15 @@ impl Subsystem for OidcSeam {
             )
             .gate(
                 Gate::new(
+                    "an identity provider is asked at its own address and nowhere else: by no proxy where it is this \
+                     machine, and no redirect",
+                    Canary::new("d3-an-identity-provider-on-this-machine-is-asked-by-a-proxy"),
+                )
+                .and_canary(Canary::new("d3-an-identity-providers-redirect-is-followed"))
+                .and_canary(Canary::new("d3-an-identity-provider-is-told-another-host-than-its-own")),
+            )
+            .gate(
+                Gate::new(
                     "introspection fails closed",
                     Canary::new("d3-an-unreachable-introspection-endpoint-says-active"),
                 ),

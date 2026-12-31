@@ -1,0 +1,101 @@
+# The statement-wide type check refuses, when it is told to, what Neo4j's
+# compiler was measured to refuse and nothing else (ledger L-2366).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-refusing-type-check-lets-a-statement-run"
+gate = "D3"
+what = "with type_check = \"refuse\", a statement whose types cannot fit runs, and what it writes is written"
+file = "crates/engram-bolt/src/type_check/refuse.rs"
+old = '''
+            Verdict::WouldRefuse(m) => Some(m.to_string()),
+'''
+new = '''
+            Verdict::WouldRefuse(_) => None,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_type_check_refuses_a_statement_before_it_runs"
+fn = "a_statement_whose_types_cannot_fit_is_refused_and_runs_nothing"
+expect = "a statement Neo4j refuses for its types ran"
+
+[[canary]]
+name = "d3-a-type-check-that-fails-refuses-the-statement"
+gate = "D3"
+what = "in refusing mode a panic in the type check is answered to the client as a refusal"
+file = "crates/engram-bolt/src/type_check/refuse.rs"
+old = '''
+                    );
+                }
+                None
+            }
+'''
+new = '''
+                    );
+                }
+                Some("the type check failed".to_string())
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+lib = true
+fn = "type_check::refuse::tests::a_check_that_panics_refuses_nothing"
+expect = "a check that failed refused the statement"
+
+[[canary]]
+name = "d3-a-unions-column-is-typed-by-its-last-arm"
+gate = "D3"
+what = "a UNION's column is typed by its last arm alone, so a statement another arm's values fit is refused"
+file = "crates/engram-cypher/src/typecheck/mod.rs"
+old = '''
+                    Some((name, t.union(other)))
+'''
+new = '''
+                    let _ = t;
+                    Some((name, other))
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "the_type_check_says_nothing_of_a_type_it_is_not_sure_of"
+fn = "a_unions_column_is_of_every_type_its_arms_give"
+expect = "a UNION's column was typed by one of its arms"
+
+[[canary]]
+name = "d3-a-subquerys-own-name-types-the-one-around-it"
+gate = "D3"
+what = "a subquery without a RETURN gives the names around it the types of its own"
+file = "crates/engram-cypher/src/typecheck/mod.rs"
+old = '''
+        let given = if matches!(arm.clauses.last(), Some(Clause::Return { .. })) { left } else { Scope::new() };
+'''
+new = '''
+        let given = if arm.clauses.last().is_some() { left } else { Scope::new() };
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "the_type_check_says_nothing_of_a_type_it_is_not_sure_of"
+fn = "a_subquery_without_a_return_leaves_the_names_around_it"
+expect = "a subquery's own name was taken for the one around it"
+
+[[canary]]
+name = "d3-a-worked-out-list-is-refused-as-a-literal-is"
+gate = "D3"
+what = "a function's list where a Boolean is wanted is refused by what Neo4j said of a literal list"
+file = "crates/engram-cypher/src/typecheck/mod.rs"
+old = '''
+    let taken = if ty.1 { also(k) } else { k };
+'''
+new = '''
+    let taken = if ty.1 { k | k } else { k };
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "the_type_check_says_nothing_of_a_type_it_is_not_sure_of"
+fn = "a_list_or_a_map_that_is_worked_out_is_not_held_to_a_literals_answer"
+expect = "a list or a map that is worked out was refused as a literal is"

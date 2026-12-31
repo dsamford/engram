@@ -219,10 +219,10 @@ gate = "D3"
 what = "a batch of CALL IN TRANSACTIONS whose write met a node committed after the batch began ends the statement instead of running again"
 file = "crates/engram-graph/src/interp.rs"
 old = '''
-                            if matches!(e, RunError::Graph(GraphError::TxnConflict)) && tries + 1 < limit {
+                let lost = !met_again && matches!(e, RunError::Graph(GraphError::TxnConflict));
 '''
 new = '''
-                            if matches!(e, RunError::Graph(GraphError::LogRewritten)) && tries + 1 < limit {
+                let lost = !met_again && matches!(e, RunError::Graph(GraphError::LogRewritten));
 '''
 
 [[canary.must_fail]]

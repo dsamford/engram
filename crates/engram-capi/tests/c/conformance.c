@@ -114,6 +114,92 @@ static void on_log(void *user, int32_t level, const uint8_t *line, size_t len)
     }
 }
 
+/* ---- The embedding callback ---------------------------------------------- */
+
+static int embed_bad = 0;
+static int embed_token = 11;
+
+/* Answers the length of each text and a one; "no" it refuses. Counts every
+ * call that was given something other than the header promises. */
+static int32_t on_embed(void *user, const uint8_t *const *texts, const size_t *text_lens, size_t count,
+                        float *vectors, size_t vectors_len, uint8_t *message, size_t message_len)
+{
+    size_t i;
+    if (user != &embed_token || count == 0 || vectors_len != count * 2 || message_len != ENGRAM_EMBED_MESSAGE_BYTES) {
+        embed_bad++;
+        return ENGRAM_EMBED_REFUSED;
+    }
+    for (i = 0; i < count; i++) {
+        if (text_lens[i] == 2 && memcmp(texts[i], "no", 2) == 0) {
+            memcpy(message, "it says no", 11);
+            return ENGRAM_EMBED_REFUSED;
+        }
+        vectors[i * 2] = (float)text_lens[i];
+        vectors[i * 2 + 1] = 1.0f;
+    }
+    return ENGRAM_OK;
+}
+
+static void embedding(void)
+{
+    engram_options options = 0;
+    engram_database db = 0;
+    engram_session session = 0;
+    engram_result r = 0;
+    engram_error kept = 0;
+    const uint8_t *text = NULL;
+    size_t len = 0;
+    int32_t has_row = 0;
+    int32_t same = 0;
+
+    OK(engram_options_new(&options, &err));
+    OK(engram_options_set(options, S("workers"), S("2"), &err));
+    FAILS(engram_options_set_embedder(options, S(""), S("lengths@1"), 2, on_embed, &embed_token, &err),
+          ENGRAM_ERR_BAD_OPTION_VALUE);
+    FAILS(engram_options_set_embedder(options, S("mine"), S("lengths@1"), 0, on_embed, &embed_token, &err),
+          ENGRAM_ERR_INVALID_ARGUMENT);
+    FAILS(engram_options_set_embedder(options, S("mine"), S("lengths@1"), 4097, on_embed, &embed_token, &err),
+          ENGRAM_ERR_INVALID_ARGUMENT);
+    OK(engram_options_set_embedder(options, S("gone"), S("lengths@1"), 2, on_embed, &embed_token, &err));
+    OK(engram_options_set_embedder(options, S("gone"), NULL, 0, 0, NULL, NULL, &err));
+    OK(engram_options_set_embedder(options, S("mine"), S("lengths@1"), 2, on_embed, &embed_token, &err));
+    /* Services outside the process: named, and asked nothing here. */
+    OK(engram_options_add_embed_provider(options, S("name=near,url=http://127.0.0.1:9/v1,space=s@1,model=m"),
+                                         ENGRAM_EMBED_KEY_NONE, NULL, 0, &err));
+    OK(engram_options_add_embed_provider(options, S("name=near,url=http://127.0.0.1:9/v1,space=s@1,model=m"),
+                                         ENGRAM_EMBED_KEY_BEARER, S("a-key"), &err));
+    OK(engram_options_set(options, S("embed_provider"), S("name=also,url=http://127.0.0.1:9/v1,space=s@1,model=m"),
+                          &err));
+    FAILS(engram_options_add_embed_provider(options, S("name=far,url=http://10.0.0.5/v1,space=s@1,model=m"),
+                                            ENGRAM_EMBED_KEY_BEARER, S("a-key"), &err),
+          ENGRAM_ERR_BAD_OPTION_VALUE);
+    FAILS(engram_options_add_embed_provider(options, S("name=near,url=http://127.0.0.1:9/v1,space=s@1,model=m"), 9,
+                                            S("a-key"), &err),
+          ENGRAM_ERR_INVALID_ARGUMENT);
+    OK(engram_database_open(options, &db, &err));
+    OK(engram_options_free(options));
+    OK(engram_session_open(db, &session, &err));
+
+    OK(engram_session_run(session, S("RETURN ai.text.embed('four', 'mine') = vector([4.0, 1.0], 2, FLOAT32)"), NULL, 0,
+                          0, &r, &err));
+    OK(engram_result_next_row(r, &has_row, &err));
+    OK(engram_read_bool(r, &same, &err));
+    CHECK(has_row == 1 && same == 1);
+    OK(engram_result_free(r));
+
+    CHECK(engram_session_run(session, S("RETURN ai.text.embed('no', 'mine')"), NULL, 0, 0, &r, &kept) ==
+          ENGRAM_ERR_ARGUMENT);
+    OK(engram_error_message(kept, &text, &len));
+    CHECK(strstr((const char *)text, "it says no") != NULL);
+    OK(engram_error_free(kept));
+    FAILS(engram_session_run(session, S("RETURN ai.text.embed('a', 'gone')"), NULL, 0, 0, &r, &err),
+          ENGRAM_ERR_ARGUMENT);
+
+    OK(engram_session_close(session));
+    OK(engram_database_close(db, 5000, &err));
+    CHECK(embed_bad == 0);
+}
+
 /* ---- The library, and errors --------------------------------------------- */
 
 static void library(void)
@@ -501,7 +587,7 @@ static void graph(engram_session session)
     OK(engram_result_free(r));
 
     /* Deleting. */
-    FAILS(engram_graph_node_delete(session, ada, 0, &found, &err), ENGRAM_ERR_EXECUTION_FAILED);
+    FAILS(engram_graph_node_delete(session, ada, 0, &found, &err), ENGRAM_ERR_CONSTRAINT_VIOLATION);
     OK(engram_graph_relationship_delete(session, knows, &found, &err));
     CHECK(found == 1);
     OK(engram_graph_node_delete(session, ada, 0, &found, &err));
@@ -523,6 +609,9 @@ static void transactions(engram_database db, engram_session session)
     size_t bookmark_len = 0;
     int32_t open = 9;
     uint64_t count = 0;
+    engram_writer w = 0;
+    const uint8_t *list = NULL;
+    size_t list_len = 0;
 
     OK(engram_session_open(db, &other, &err));
     OK(engram_session_in_transaction(session, &open, &err));
@@ -531,6 +620,11 @@ static void transactions(engram_database db, engram_session session)
     OK(engram_session_in_transaction(session, &open, &err));
     CHECK(open == 1);
     OK(engram_session_run(session, S("CREATE (:Draft)"), NULL, 0, 0, &r, &err));
+    OK(engram_result_change(r, ENGRAM_CHANGE_NODES_CREATED, &count, &err));
+    CHECK(count == 1);
+    OK(engram_result_change(r, ENGRAM_CHANGE_NODES_DELETED, &count, &err));
+    CHECK(count == 0);
+    FAILS(engram_result_change(r, 99, &count, &err), ENGRAM_ERR_INVALID_ARGUMENT);
     OK(engram_result_free(r));
     OK(engram_graph_count_nodes(other, S("Draft"), &count, &err));
     CHECK(count == 0);
@@ -541,6 +635,17 @@ static void transactions(engram_database db, engram_session session)
     OK(engram_session_last_bookmark(session, &bookmark, &bookmark_len, &err));
     CHECK(bookmark_len > 0);
 
+    /* The other session begins no earlier than that commit. */
+    OK(engram_writer_new(&w, &err));
+    OK(engram_write_list(w, 1, &err));
+    OK(engram_write_string(w, bookmark, bookmark_len, &err));
+    OK(engram_writer_bytes(w, &list, &list_len, &err));
+    OK(engram_session_begin_after(other, ENGRAM_TX_READ_ONLY, list, list_len, &err));
+    OK(engram_graph_count_nodes(other, S("Draft"), &count, &err));
+    CHECK(count == 1);
+    OK(engram_session_rollback(other, &err));
+    OK(engram_writer_free(w));
+
     OK(engram_session_begin(session, ENGRAM_TX_READ_ONLY, NULL, 0, &err));
     FAILS(engram_session_run(session, S("CREATE (:Draft)"), NULL, 0, 0, &r, &err), ENGRAM_ERR_ACCESS_MODE);
     OK(engram_session_rollback(session, &err));
@@ -550,7 +655,21 @@ static void transactions(engram_database db, engram_session session)
           ENGRAM_ERR_ACCESS_MODE);
     OK(engram_graph_count_nodes(other, S("Draft"), &count, &err));
     CHECK(count == 1);
+
+    /* A time for what is run from here on, and none again. Its being kept is
+     * what a transaction's own time shows: it is refused inside one. A stop
+     * with nothing running says so, and the next statement isn't touched. */
+    OK(engram_session_set_timeout(session, 60000, &err));
+    OK(engram_session_begin(session, 0, NULL, 0, &err));
+    FAILS(engram_session_set_timeout(session, 0, &err), ENGRAM_ERR_TRANSACTION_STATE);
+    OK(engram_session_rollback(session, &err));
+    OK(engram_session_set_timeout(session, 0, &err));
+    OK(engram_session_stop(session, &open, &err));
+    CHECK(open == 0);
+    FAILS(engram_session_stop(session, NULL, &err), ENGRAM_ERR_NULL_POINTER);
+    OK(engram_graph_count_nodes(session, S("Draft"), &count, &err));
     OK(engram_session_close(other));
+    FAILS(engram_session_stop(other, &open, &err), ENGRAM_ERR_INVALID_HANDLE);
 }
 
 /* ---- Serving -------------------------------------------------------------- */
@@ -642,6 +761,8 @@ static void in_memory(void)
     CHECK(segments >= 0);
     OK(engram_result_free(r));
     FAILS(engram_database_report(db, S("no such report"), &r, &err), ENGRAM_ERR_INVALID_ARGUMENT);
+    /* A paged database alone; that one is backed up is held in Rust. */
+    FAILS(engram_database_backup(db, S("nowhere"), &r, &err), ENGRAM_ERR_NOT_OFFERED);
 
     OK(engram_session_open(db, &session, &err));
     OK(engram_session_open_on(db, 1, 2, &on_graph, &err));
@@ -740,6 +861,14 @@ static void durable(const char *scratch)
     OK(engram_result_free(r));
     OK(engram_restore(Z(backup), Z(restored), 0, 0, &r, &err));
     OK(engram_result_free(r));
+    /* With keys to ask, where there are none to be asked for. */
+    OK(engram_verify_backup_with(options, Z(backup), &r, &err));
+    OK(engram_result_free(r));
+    FAILS(engram_backup_with(options, Z(data), Z(backup), &r, &err), ENGRAM_ERR_IO);
+    FAILS(engram_restore_with(options, Z(backup), Z(restored), 0, 0, 0, &r, &err), ENGRAM_ERR_IO);
+    /* No paged backup, and into a directory that holds data: refused, and the
+       directory is left as it was. */
+    FAILS(engram_restore_paged(options, Z(backup), Z(restored), NULL, 0, 0, 0, 0, &r, &err), ENGRAM_ERR_IO);
     OK(engram_export(Z(data), Z(dataset), S("Person"), NULL, 0, 0, 0, ENGRAM_FORMAT_ARROW, &r, &err));
     OK(engram_result_free(r));
     OK(engram_import(Z(imported), Z(dataset), S("Imported"), 1, &r, &err));
@@ -823,6 +952,7 @@ int main(int argc, char **argv)
     }
     library();
     in_memory();
+    embedding();
     serving(argv[2]);
     durable(argv[1]);
 

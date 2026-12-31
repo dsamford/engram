@@ -17,11 +17,16 @@ use std::collections::BTreeMap;
 use engram_cypher::Value;
 use engram_observe::{counted, sometimes};
 
-use super::cache::CACHE_BYTES;
-use super::modes::{AlgoConfig, AlgoResult, Mode, distribution};
+use super::astar::Coordinates;
+use super::calls::made_bytes;
+use super::kept::{EARLIER, as_of_value};
+use super::modes::{AlgoConfig, AlgoResult, AlgoValues, Mode, distribution};
+use super::pairs::{self, PairConfig};
 use super::run::{Algorithm, mode_of};
-use super::{ProjectionKey, Refusal, kernels};
+use super::{ProjectionKey, Refusal, kernels, knn};
+use crate::cancel::{check, every};
 use crate::scoped_exec::ScopedExec;
+use crate::stmt_memory::Charge;
 use crate::{Dir, Graph};
 
 /// A test's step, run once where a race lands (none in a build that serves).
@@ -56,12 +61,12 @@ fn take_publish_race_hook() -> Option<AlgoPublishRaceHook> {
     None
 }
 
-/// The config keys an algorithm accepts.
-const KEYS: &[&str] = &[
+/// The configuration keys an algorithm accepts that name no property: labels,
+/// relationship types, numbers, a cache key, a projection handle.
+const NAMES_NO_PROPERTY: &[&str] = &[
     "nodeLabels",
     "relationshipTypes",
     "orientation",
-    "relationshipWeightProperty",
     "maxIterations",
     "tolerance",
     "dampingFactor",
@@ -70,12 +75,67 @@ const KEYS: &[&str] = &[
     "targetNode",
     "k",
     "mutateKey",
-    "writeProperty",
+    "keep",
     "writeBatchSize",
     "concurrency",
     "graphalytics",
     "projection",
+    "samplingSize",
+    "samplingSeed",
+    "similarityMetric",
+    "topK",
+    "bottomK",
+    "topN",
+    "bottomN",
+    "similarityCutoff",
+    "degreeCutoff",
+    "upperDegreeCutoff",
+    "sampleRate",
+    "deltaThreshold",
+    "randomJoins",
+    "randomSeed",
+    "writeRelationshipType",
 ];
+
+/// Every configuration key an algorithm accepts: those above, and those the
+/// catalogue declares name a property. There is no third list, so a key is
+/// accepted only once it is said which of the two it is, and one that names a
+/// property is held to the session by where it stands (`access::hold_call`).
+fn accepted_keys() -> impl Iterator<Item = &'static str> {
+    NAMES_NO_PROPERTY.iter().chain(engram_proc::ALGO_PROPERTY_KEYS).copied()
+}
+
+/// A key that means something to one procedure alone, given to another: it
+/// would change nothing there and look as if it had.
+fn refuse_keys_of_another(name: &str, cfg: &AlgoConfig) -> Result<(), String> {
+    if cfg.keep && !name.ends_with(".mutate") {
+        return Err(format!("`keep` is `mutate`'s: `{name}` publishes no result that could stay"));
+    }
+    if cfg.sampling_size.is_none() && cfg.sampling_seed.is_some() {
+        return Err("`samplingSeed` says which sources are drawn, and `samplingSize` how many: it is lacking".into());
+    }
+    if cfg.sampling_size.is_some() && !name.starts_with("engram.algo.betweenness.") {
+        return Err(format!("`samplingSize` is engram.algo.betweenness's; `{name}` draws no sources"));
+    }
+    if cfg.coordinates.is_some() && name != "engram.algo.astar.stream" {
+        return Err(format!(
+            "`latitudeProperty`, `longitudeProperty` and `pointProperty` are engram.algo.astar.stream's; `{name}` \
+             reads no node's place"
+        ));
+    }
+    Ok(())
+}
+
+/// The whole number under `key`, if there is one: an integer, or a float with
+/// nothing after its point, which is how a client without integers sends one.
+pub(super) fn whole(key: &str, v: Option<&Value>) -> Result<Option<i64>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Int(i)) => Ok(Some(*i)),
+        Some(Value::Float(f)) if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 => Ok(Some(*f as i64)),
+        Some(other) => Err(format!("`{key}` must be a whole number, got {other:?}")),
+    }
+}
 
 /// Parse a configuration map.
 ///
@@ -92,13 +152,16 @@ pub(crate) fn parse_config(v: Option<&Value>) -> Result<AlgoConfig, String> {
         return Err("the configuration must be a map".into());
     };
     for k in m.keys() {
-        if !KEYS.contains(&k.as_str()) {
+        if !accepted_keys().any(|key| key == k.as_str()) {
+            if let Some(why) = pairs::not_offered(k) {
+                return Err(why);
+            }
             let hint = nearest(k);
             return Err(match hint {
                 Some(h) => format!("unknown config key `{k}`; did you mean `{h}`?"),
                 None => format!(
                     "unknown config key `{k}`; accepted keys are {}",
-                    KEYS.join(", ")
+                    accepted_keys().collect::<Vec<_>>().join(", ")
                 ),
             });
         }
@@ -185,18 +248,26 @@ pub(crate) fn parse_config(v: Option<&Value>) -> Result<AlgoConfig, String> {
     if let Some(n) = num("resolution")? {
         cfg.resolution = n;
     }
-    if let Some(n) = num("sourceNode")? {
-        cfg.source = Some(n as i64);
-    }
-    if let Some(n) = num("targetNode")? {
-        cfg.target = Some(n as i64);
-    }
+    // An id is taken as it stands: past 2^53 a float is some other node's.
+    cfg.source = whole("sourceNode", m.get("sourceNode"))?;
+    cfg.target = whole("targetNode", m.get("targetNode"))?;
     if let Some(n) = num("k")? {
         if n < 1.0 {
             return Err(format!("`k` must be at least 1, got {n}"));
         }
         cfg.k = n as usize;
     }
+    if let Some(n) = whole("samplingSize", m.get("samplingSize"))? {
+        if n < 1 {
+            return Err(format!("`samplingSize` must be at least 1, got {n}"));
+        }
+        cfg.sampling_size = Some(n as usize);
+    }
+    cfg.sampling_seed = whole("samplingSeed", m.get("samplingSeed"))?;
+    cfg.coordinates =
+        Coordinates::named(text("latitudeProperty")?, text("longitudeProperty")?, text("pointProperty")?)?;
+    cfg.pairs = PairConfig::parse(m)?;
+    cfg.node_properties = knn::parse(m)?;
     if let Some(n) = num("writeBatchSize")? {
         cfg.write_batch_size = (n.max(1.0)) as usize;
     }
@@ -207,6 +278,11 @@ pub(crate) fn parse_config(v: Option<&Value>) -> Result<AlgoConfig, String> {
         cfg.concurrency = Some(n as usize);
     }
     cfg.mutate_key = text("mutateKey")?;
+    cfg.keep = match m.get("keep") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(keep)) => *keep,
+        Some(_) => return Err("`keep` must be true or false".into()),
+    };
     cfg.write_property = text("writeProperty")?;
     Ok(cfg)
 }
@@ -214,7 +290,7 @@ pub(crate) fn parse_config(v: Option<&Value>) -> Result<AlgoConfig, String> {
 /// The accepted key closest to `k`, by edit distance.
 fn nearest(k: &str) -> Option<&'static str> {
     let mut best: Option<(usize, &'static str)> = None;
-    for cand in KEYS {
+    for cand in accepted_keys() {
         let d = edit_distance(k, cand);
         if d <= 3 && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, cand));
@@ -257,6 +333,10 @@ pub(crate) fn split_name(name: &str) -> Option<(Algorithm, Mode)> {
         "betweenness" => Algorithm::Betweenness,
         "scc" => Algorithm::Scc,
         "closeness" => Algorithm::Closeness,
+        "articlerank" => Algorithm::ArticleRank,
+        "eigenvector" => Algorithm::Eigenvector,
+        "nodesimilarity" => Algorithm::NodeSimilarity,
+        "knn" => Algorithm::Knn,
         _ => return None,
     };
     Some((alg, mode))
@@ -264,6 +344,17 @@ pub(crate) fn split_name(name: &str) -> Option<(Algorithm, Mode)> {
 
 /// One produced row, as `(field, value)` pairs.
 pub(crate) type Row = Vec<(&'static str, Value)>;
+
+/// The one row `mutate` answers of a result that is a value a node.
+fn values_receipt(key: String, nodes: i64, iterations: u32, converged: bool, as_of: u64) -> Row {
+    vec![
+        ("mutateKey", Value::Str(key)),
+        ("nodeCount", Value::Int(nodes)),
+        ("iterations", Value::Int(i64::from(iterations))),
+        ("converged", Value::Bool(converged)),
+        ("asOf", Value::Int(as_of as i64)),
+    ]
+}
 
 /// Why an algorithm procedure call failed: its call was wrong, or the write
 /// choke point refused its write-back (remediation plan H3) — which the
@@ -275,6 +366,8 @@ pub(crate) enum CallError {
     Semantic(String),
     /// The write-back, refused by the statement's scope.
     Forbidden(String),
+    /// A relationship `write` could not make, as the write path refused it.
+    Write(crate::GraphError),
     /// The run held more than its statement's share of what the server
     /// allows statements while it is short of memory.
     StatementMemory {
@@ -296,7 +389,8 @@ impl From<&str> for CallError {
 }
 
 impl Graph {
-    /// Run an algorithm procedure and produce its rows.
+    /// Run an algorithm procedure and produce its rows, charged to `held` as
+    /// they grow: the caller lets go of it with them.
     pub(crate) fn algo_procedure(
         &self,
         name: &str,
@@ -305,14 +399,20 @@ impl Graph {
         // A stream row carried the whole node whether or not anyone asked for
         // it — see [`Graph::algo_stream_rows`].
         wants_node: bool,
+        held: &mut Charge,
     ) -> Result<Vec<Row>, CallError> {
         if name == "engram.algo.result.list" {
-            return Ok(self.algo_result_list());
+            return self.algo_result_list();
         }
         if name == "engram.algo.project" {
-            return Ok(self.algo_project(config)?);
+            return self.algo_project(config);
         }
         let cfg = parse_config(config)?;
+        refuse_keys_of_another(name, &cfg)?;
+        pairs::refuse_keys(name, config)?;
+        if name == "engram.algo.astar.stream" {
+            return self.algo_astar(&cfg);
+        }
         if name == "engram.algo.result.drop" {
             let key = cfg
                 .mutate_key
@@ -320,9 +420,12 @@ impl Graph {
             // A result the session would not be streamed is answered as one
             // not cached, and left in place: dropped, `dropped` would say it
             // existed (as `result.stream` below).
-            let mut cache = self.algo_cache.borrow_mut();
-            let served = cache.get(&key).is_some_and(|r| crate::access::serves_result(self, &r.computed_from));
-            let dropped = served && cache.drop_key(&key);
+            let mut cache = self.results()?;
+            let dropped = cache.source(&key).is_some() && !self.withholds(&cache, &key);
+            if dropped {
+                self.let_go_of_kept(&mut cache, &key)?;
+                cache.drop_key(&key);
+            }
             drop(cache);
             return Ok(vec![vec![
                 ("mutateKey", Value::Str(key)),
@@ -330,25 +433,30 @@ impl Graph {
             ]]);
         }
         if name == "engram.algo.kshortestpaths.stream" {
-            return Ok(self.algo_k_shortest_paths(&cfg)?);
+            return self.algo_k_shortest_paths(&cfg);
         }
-        if name == "engram.algo.result.stream" {
+        let of_pairs = name == "engram.algo.result.pairs";
+        if of_pairs || name == "engram.algo.result.stream" {
             let key = cfg
                 .mutate_key
-                .ok_or("`engram.algo.result.stream` needs a `mutateKey`")?;
+                .ok_or_else(|| format!("`{name}` needs a `mutateKey`"))?;
             // AN ERROR, NOT AN EMPTY ANSWER. A result that was evicted for
             // budget, or never published, must not read as "the algorithm
             // found nothing" — those are different facts and only one of
             // them is about the graph.
             let missing = || -> CallError {
                 format!(
-                    "no cached result under `{key}`. It was never published, or it was \
-                     evicted under the {CACHE_BYTES}-byte cache budget; raise \
-                     ENGRAM_ALGO_CACHE_BYTES or recompute it."
+                    "no cached result under `{key}`. It was never published, or it was dropped, or it is gone: a \
+                     result is held in memory, and goes when the graph's results together pass {} bytes (raise \
+                     ENGRAM_ALGO_CACHE_BYTES), when the server lets go of a graph nobody uses, and when it stops, \
+                     unless its `mutate` said `keep: true`. Run the algorithm again.",
+                    self.algo_cache_bytes()
                 )
                 .into()
             };
-            let Some(result) = self.algo_cache.borrow().get(&key) else {
+            // Read from its file where it was kept and is not in memory: then
+            // the statement is charged for it until its rows are made.
+            let Some((result, _read)) = self.result_under(&key)? else {
                 return Err(missing());
             };
             // Cached for the graph, so perhaps computed by a session that
@@ -360,12 +468,36 @@ impl Graph {
                 return Err(missing());
             }
             counted!("algo.result served from the cache");
-            return Ok(self.algo_stream_rows(&result, "value", wants_node));
+            return match &result.values {
+                AlgoValues::Pairs(pairs) if of_pairs => self.algo_pair_rows(&result, pairs, held),
+                AlgoValues::Pairs(_) => {
+                    Err(format!("the result under `{key}` is pairs of nodes: read it by `engram.algo.result.pairs`").into())
+                }
+                _ if of_pairs => {
+                    Err(format!("the result under `{key}` is a value a node: read it by `engram.algo.result.stream`").into())
+                }
+                _ => self.algo_stream_rows(&result, "value", wants_node, held),
+            };
         }
 
         let Some((alg, mode)) = split_name(name) else {
             return Err(format!("`{name}` is not an algorithm procedure").into());
         };
+        // A result is every session's from the moment it is in the graph's
+        // cache, and no ROLLBACK takes one out: it is computed from what is
+        // committed. A projection from rows is too, where nothing is written
+        // now: one built over writes that were undone went with them
+        // (`algo::graph::settle_projections_over_writes`).
+        if mode == Mode::Mutate && self.in_txn_with_writes() {
+            return Err("an algorithm's `mutate` mode cannot run in a transaction that has written: every session is \
+                        served its result at once, so it is computed from what is committed. Use `stream` or `stats` \
+                        here, and `mutate` before the first write or after the commit."
+                .into());
+        }
+        if mode == Mode::Write && matches!(alg, Algorithm::NodeSimilarity | Algorithm::Knn) {
+            self.algo_pairs_writable(&cfg)?;
+        }
+        self.may_keep(&cfg)?;
         // The morsel seam, reached from the ONLY surface a user has. It was
         // hard-wired to `serial()` for a revision: the fixpoint driver's
         // parallel lane was correct, tested and unreachable, which makes it
@@ -409,16 +541,23 @@ impl Graph {
             super::run::AlgoError::StatementMemory { held_mb } => CallError::StatementMemory { held_mb },
             e => CallError::Semantic(e.to_string()),
         })?;
+        // The run gave back what it held as it returned, and its result stands
+        // while the rows are made of it.
+        let mut of_result = Charge::new();
+        of_result.set(result.bytes() as u64)?;
 
         match mode {
-            Mode::Stream => Ok(self.algo_stream_rows(&result, alg.value_column(), wants_node)),
+            Mode::Stream => match &result.values {
+                AlgoValues::Pairs(pairs) => self.algo_pair_rows(&result, pairs, held),
+                _ => self.algo_stream_rows(&result, alg.value_column(), wants_node, held),
+            },
             Mode::Stats => {
+                if let AlgoValues::Pairs(pairs) = &result.values {
+                    return self.algo_pair_stats(&result, pairs, held);
+                }
                 let mut row: Row = vec![
                     ("nodeCount", Value::Int(result.ids.len() as i64)),
-                    (
-                        "relationshipCount",
-                        Value::Int(self.algo_edge_count(&cfg.projection)),
-                    ),
+                    ("relationshipCount", Value::Int(result.relationships as i64)),
                     ("iterations", Value::Int(i64::from(result.iterations))),
                     ("converged", Value::Bool(result.converged)),
                     ("asOf", Value::Int(result.as_of as i64)),
@@ -441,6 +580,7 @@ impl Graph {
                     .mutate_key
                     .clone()
                     .ok_or("`mutate` needs a `mutateKey` in its configuration")?;
+                let receipt = pairs::receipt(&key, &result);
                 let n = result.ids.len() as i64;
                 let (iters, conv, as_of) = (result.iterations, result.converged, result.as_of);
                 // Computed while the statement's key view refused a read
@@ -456,7 +596,11 @@ impl Graph {
                     if let Some(hook) = take_publish_race_hook() {
                         hook(self);
                     }
-                    let mut cache = self.algo_cache.borrow_mut();
+                    if cfg.keep {
+                        self.keep_result(&key, result)?;
+                        return Ok(vec![receipt.unwrap_or_else(|| values_receipt(key, n, iters, conv, as_of))]);
+                    }
+                    let mut cache = self.results()?;
                     if cache.forgotten_since(&result.computed_from, crate::interp::statement_gen()) {
                         // Computed from a property an ENCRYPT, or a shred,
                         // took the results of while it ran: it read the
@@ -468,7 +612,7 @@ impl Graph {
                         // the publish and takes it. As KEPT is re-checked
                         // (`algo::graph`), it is not kept, and not refused.
                         counted!("algo.result not kept: a property it may be computed from was encrypted while it ran");
-                    } else if cache.get(&key).is_some_and(|held| !crate::access::serves_result(self, &held.computed_from)) {
+                    } else if self.withholds(&cache, &key) {
                         // The result under the key is one this session is
                         // not served: replaced, it would be gone for the
                         // session it is served to, or a result of this
@@ -479,18 +623,23 @@ impl Graph {
                         // withheld one as one not cached.
                         counted!("algo.result not kept: the result under its key is withheld from the session");
                     } else {
+                        // Refused while the result under the key stands whole.
+                        super::cache::ResultCache::takes(&result, self.algo_cache_bytes())?;
+                        // The file of a result kept under the key goes first:
+                        // left, a restart would bring back what this replaced.
+                        self.let_go_of_kept(&mut cache, &key)?;
                         cache.publish(&key, std::sync::Arc::new(result), self.algo_cache_bytes())?;
                     }
                 }
-                Ok(vec![vec![
-                    ("mutateKey", Value::Str(key)),
-                    ("nodeCount", Value::Int(n)),
-                    ("iterations", Value::Int(i64::from(iters))),
-                    ("converged", Value::Bool(conv)),
-                    ("asOf", Value::Int(as_of as i64)),
-                ]])
+                if let Some(row) = receipt {
+                    return Ok(vec![row]);
+                }
+                Ok(vec![values_receipt(key, n, iters, conv, as_of)])
             }
             Mode::Write => {
+                if let AlgoValues::Pairs(pairs) = &result.values {
+                    return self.algo_write_pairs(&result, pairs, &cfg);
+                }
                 let prop = cfg
                     .write_property
                     .clone()
@@ -536,12 +685,16 @@ impl Graph {
         result: &AlgoResult,
         column: &'static str,
         wants_node: bool,
-    ) -> Vec<Row> {
+        held: &mut Charge,
+    ) -> Result<Vec<Row>, CallError> {
         if !wants_node {
             counted!("algo.stream skipped the node column nobody yielded");
         }
         let mut out = Vec::with_capacity(result.ids.len());
         for (i, id) in result.ids.iter().enumerate() {
+            if every(i as u32) {
+                check()?;
+            }
             let node = if wants_node {
                 self.node(*id).ok().flatten().unwrap_or(Value::Null)
             } else {
@@ -561,43 +714,46 @@ impl Graph {
                 // Constant per row, and reported anyway: the alternative is a
                 // user joining a stream result to a stats result to learn its
                 // vintage.
-                ("asOf", Value::Int(result.as_of as i64)),
+                ("asOf", result.as_of_value()),
             ]);
+            held.rows(out.len(), || out.last().map_or(0, made_bytes))?;
         }
-        out
+        Ok(out)
     }
 
-    fn algo_result_list(&self) -> Vec<Row> {
+    fn algo_result_list(&self) -> Result<Vec<Row>, CallError> {
         // Stale against the graph's OWN commits, the unit `asOf` is in: the
         // store's clock would call a result stale because another tenant
         // wrote, and tell this one so.
         let now = self.commit_seq();
-        self.algo_cache
-            .borrow()
-            .list()
+        let cache = self.results()?;
+        Ok(cache
+            .known()
+            .into_iter()
             // Only what `engram.algo.result.stream` would serve this
             // statement (remediation plan M10): a result is cached for the
             // graph, whoever computed it, from whatever it could read.
-            .filter(|(_, c)| crate::access::serves_result(self, &c.result.computed_from))
+            .filter(|(_, c)| crate::access::serves_result(self, c.from))
             .map(|(k, c)| {
-                let stale = c.result.as_of < now;
+                let stale = c.as_of == EARLIER || c.as_of < now;
                 if stale {
                     sometimes!("algo.a cached result was served stale", true);
                 }
                 vec![
                     ("mutateKey", Value::Str(k.clone())),
-                    ("algorithm", Value::Str(c.result.algorithm.clone())),
-                    ("asOf", Value::Int(c.result.as_of as i64)),
-                    ("nodeCount", Value::Int(c.result.ids.len() as i64)),
+                    ("algorithm", Value::Str(c.algorithm.to_string())),
+                    ("asOf", as_of_value(c.as_of)),
+                    ("nodeCount", Value::Int(c.nodes as i64)),
                     ("bytes", Value::Int(c.bytes as i64)),
                     // REPORTED, NEVER ACTED ON. A cached result is a
                     // measurement of a past graph; deleting it because the
                     // graph moved would be destroying evidence rather than
                     // maintaining a cache.
                     ("stale", Value::Bool(stale)),
+                    ("kept", Value::Bool(c.kept)),
                 ]
             })
-            .collect()
+            .collect())
     }
 
     /// `engram.algo.project` — build an in-memory projection from rows.
@@ -608,7 +764,7 @@ impl Graph {
     /// join inside a writing statement, the shape that reached 109 GB for one
     /// slice of bi20's precomputation. LDBC's own bi15 writes nothing: GDS
     /// builds the graph in memory. This is that, scoped to the statement.
-    fn algo_project(&self, config: Option<&Value>) -> Result<Vec<Row>, String> {
+    fn algo_project(&self, config: Option<&Value>) -> Result<Vec<Row>, CallError> {
         const KEYS: &[&str] = &["name", "nodeLabels", "edges", "orientation"];
         let Some(Value::Map(m)) = config else {
             return Err("`engram.algo.project` needs a configuration map: \
@@ -620,7 +776,8 @@ impl Graph {
                 return Err(format!(
                     "`engram.algo.project` does not accept `{k}`; it takes `name`, \
                      `nodeLabels`, `edges` and `orientation`"
-                ));
+                )
+                .into());
             }
         }
         let name = match m.get("name") {
@@ -643,7 +800,7 @@ impl Graph {
                 })
                 .collect::<Result<_, _>>()?,
             Some(other) => {
-                return Err(format!("`nodeLabels` must be a list of strings, got {other:?}"));
+                return Err(format!("`nodeLabels` must be a list of strings, got {other:?}").into());
             }
         };
         let dir = match m.get("orientation") {
@@ -655,10 +812,11 @@ impl Graph {
                 other => {
                     return Err(format!(
                         "`orientation` must be NATURAL, REVERSE or UNDIRECTED, got `{other}`"
-                    ));
+                    )
+                    .into());
                 }
             },
-            Some(other) => return Err(format!("`orientation` must be a string, got {other:?}")),
+            Some(other) => return Err(format!("`orientation` must be a string, got {other:?}").into()),
         };
         let Some(Value::List(list)) = m.get("edges") else {
             return Err("`engram.algo.project` needs `edges`: a list of \
@@ -674,10 +832,16 @@ impl Graph {
                 )),
             }
         };
+        // The rows as the build reads them, on the meter while it does.
+        let mut of_rows = Charge::new();
+        of_rows.set((list.len() * std::mem::size_of::<(u64, u64, f64)>()) as u64)?;
         let mut edges = Vec::with_capacity(list.len());
         for (i, e) in list.iter().enumerate() {
+            if every(i as u32) {
+                check()?;
+            }
             let Value::Map(em) = e else {
-                return Err(format!("edge {i} must be a map {{source, target, weight}}, got {e:?}"));
+                return Err(format!("edge {i} must be a map {{source, target, weight}}, got {e:?}").into());
             };
             let s = node_id(em.get("source"), "source", i)?;
             let t = node_id(em.get("target"), "target", i)?;
@@ -691,7 +855,8 @@ impl Graph {
                     return Err(format!(
                         "edge {i}: `weight` must be a finite number, got {other:?}. A \
                          projection's weight is never defaulted."
-                    ));
+                    )
+                    .into());
                 }
             };
             edges.push((s, t, w));
@@ -703,11 +868,12 @@ impl Graph {
                  parallel stage"
                 .into());
         }
-        let g = self.algo_graph_from_edges(&labels, dir, &edges)?;
+        let (g, charge_of_it) = self.algo_graph_from_edges(&labels, dir, &edges)?;
+        drop((edges, of_rows));
         let (n, rels, outside, as_of) = (g.len(), g.edge_count(), g.outside, g.as_of);
         let bytes = super::graph::row_projection_bytes(n as u64, rels as u64);
         let handle =
-            self.register_named_projection(generation, &name, g, bytes, self.algo_byte_ceiling())?;
+            self.register_named_projection(generation, &name, g, bytes, self.algo_byte_ceiling(), charge_of_it)?;
         Ok(vec![vec![
             ("projection", Value::Str(handle)),
             ("nodeCount", Value::Int(n as i64)),
@@ -715,10 +881,6 @@ impl Graph {
             ("outsideProjection", Value::Int(outside as i64)),
             ("asOf", Value::Int(as_of as i64)),
         ]])
-    }
-
-    fn algo_edge_count(&self, key: &ProjectionKey) -> i64 {
-        self.algo_graph(key).map_or(0, |g| g.edge_count() as i64)
     }
 }
 
@@ -736,7 +898,9 @@ impl Graph {
     /// conclusion — `gds.shortestPath.yens` has a stream mode and no others —
     /// and forcing the shape would have produced two modes that error and one
     /// that lies.
-    pub(crate) fn algo_k_shortest_paths(&self, cfg: &AlgoConfig) -> Result<Vec<Row>, String> {
+    pub(crate) fn algo_k_shortest_paths(&self, cfg: &AlgoConfig) -> Result<Vec<Row>, CallError> {
+        /// What a search keeps for each node.
+        const PER_NODE: u64 = 32;
         let (Some(src_id), Some(dst_id)) = (cfg.source, cfg.target) else {
             return Err(
                 "`engram.algo.kshortestpaths.stream` needs both `sourceNode` and `targetNode`"
@@ -759,7 +923,7 @@ impl Graph {
             // priced when it was built
             Some(g) => (g.len() as u64, g.edge_count() as u64),
             None => self
-                .algo_price(&full, &cfg.projection, 32, all_pairs)
+                .algo_price(&full, &cfg.projection, PER_NODE, all_pairs)
                 .map_err(|r| r.to_string())?,
         };
         // From k = 2, Yen runs a Dijkstra per node of each accepted route, so
@@ -781,15 +945,18 @@ impl Graph {
                 ceiling: self.algo_work_ceiling(),
                 lever: "ENGRAM_ALGO_WORK_CEILING",
             }
-            .to_string());
+            .to_string()
+            .into());
         }
 
         let g = match named {
             Some(g) => super::graph::AlgoProjection::new(g),
             None => self
                 .algo_graph(&cfg.projection)
-                .map_err(|e| format!("{e:?}"))?,
+                .map_err(super::build::unread)?,
         };
+        let mut held = Charge::new();
+        held.set((g.len() as u64).saturating_mul(PER_NODE))?;
         // An endpoint outside the projection is a REFUSAL and not an empty
         // answer: "no route" and "you named a node this projection does not
         // contain" are different facts, and returning nothing for both leaves
@@ -852,45 +1019,37 @@ impl ScopedExec for Capped<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::KEYS;
-
-    /// The keys an algorithm configuration accepts that name no property:
-    /// labels, relationship types, numbers, a cache key, a projection handle.
-    const NAMES_NO_PROPERTY: &[&str] = &[
-        "nodeLabels",
-        "relationshipTypes",
-        "orientation",
-        "maxIterations",
-        "tolerance",
-        "dampingFactor",
-        "resolution",
-        "sourceNode",
-        "targetNode",
-        "k",
-        "mutateKey",
-        "writeBatchSize",
-        "concurrency",
-        "graphalytics",
-        "projection",
-    ];
+    use super::{NAMES_NO_PROPERTY, accepted_keys, parse_config};
+    use engram_cypher::Value;
 
     /// Every key the configuration parser accepts is either one the catalogue
     /// declares names a property — so a session that may not read it is
-    /// refused the call (remediation plan M10) — or one of the keys above,
-    /// which name none. A key added to the parser without a place in one of
-    /// the two fails here, rather than naming a property nothing holds.
+    /// refused the call (remediation plan M10) — or one listed as naming none:
+    /// it accepts what stands in one of the two lists and nothing else. None
+    /// stands in both, and none that says by its own name that it names a
+    /// property stands in the second.
     #[test]
     fn every_configuration_key_is_declared_to_name_a_property_or_to_name_none() {
-        for k in KEYS {
-            let names = engram_proc::ALGO_PROPERTY_KEYS.contains(k);
+        for k in accepted_keys() {
+            let names = engram_proc::ALGO_PROPERTY_KEYS.contains(&k);
             assert_ne!(
                 names,
-                NAMES_NO_PROPERTY.contains(k),
+                NAMES_NO_PROPERTY.contains(&k),
                 "`{k}` must be in exactly one of engram_proc::ALGO_PROPERTY_KEYS and NAMES_NO_PROPERTY"
             );
+            assert!(
+                names || !k.to_ascii_lowercase().contains("propert"),
+                "`{k}` names a property by its own name: declare it in engram_proc::ALGO_PROPERTY_KEYS"
+            );
+            // Null is no value of any key, so what is said of it is said of
+            // the key.
+            let config = Value::Map([(k.to_string(), Value::Null)].into());
+            if let Err(e) = parse_config(Some(&config)) {
+                panic!("`{k}` is listed, and the parser does not accept it: {e}");
+            }
         }
-        for k in engram_proc::ALGO_PROPERTY_KEYS {
-            assert!(KEYS.contains(k), "`{k}` is declared, and the parser does not accept it");
-        }
+        let undecided = Value::Map([("tieBreakerProperty".to_string(), Value::Str("w".into()))].into());
+        let e = parse_config(Some(&undecided)).err().unwrap_or_default();
+        assert!(e.contains("unknown config key"), "a key in neither list is accepted: {e}");
     }
 }

@@ -244,6 +244,12 @@ fn encode_value(v: &Value, out: &mut Vec<u8>, by_instant: bool) -> Option<()> {
             out.extend_from_slice(&seconds.to_be_bytes());
             out.extend_from_slice(&nanos.to_be_bytes());
         }
+        // Its system and its coordinates' bits, one form for equal points: a
+        // point has a marker, and no walk stands in for it.
+        Value::Point(p) => {
+            out.push(0x0F);
+            p.key_into(out);
+        }
         Value::List(items) => {
             out.push(0x0B);
             out.extend_from_slice(&(items.len() as u32).to_be_bytes());

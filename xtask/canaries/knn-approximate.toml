@@ -1,0 +1,91 @@
+# The approximate search for the nearest nodes, under a gate of GraphLayer's.
+
+[[canary]]
+name = "d3-knn-approximate-the-steps-of-the-rounds-are-not-added-up"
+gate = "D3"
+what = "each round of an approximate search is held to the work ceiling by itself, so a search of many rounds runs past it and hears nothing"
+file = "crates/engram-graph/src/algo/knn_descent.rs"
+old = '''
+            spent = spent.saturating_add(ahead);
+'''
+new = '''
+            spent = ahead;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_approximate_search_finds_the_nearest_nodes"
+fn = "it_is_refused_in_the_round_that_passes_the_ceiling"
+expect = "what the rounds before took was forgotten"
+
+[[canary]]
+name = "d3-knn-approximate-is-called-exact"
+gate = "D3"
+what = "an answer of an approximate search says that every pair was looked at"
+file = "crates/engram-graph/src/algo/knn.rs"
+old = '''
+                exact: search.is_none(),
+'''
+new = '''
+                exact: true,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_approximate_search_finds_the_nearest_nodes"
+fn = "it_finds_nine_in_ten_of_the_nearest"
+expect = "an approximate answer is called exact"
+
+[[canary]]
+name = "d3-knn-approximate-a-round-asks-no-neighbours"
+gate = "D3"
+what = "a round of an approximate search asks no neighbour of a neighbour and compares each node with those drawn for it alone"
+file = "crates/engram-graph/src/algo/knn_descent.rs"
+old = '''
+            let (new, known) = if round == 0 {
+'''
+new = '''
+            let (new, known) = if round < u32::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_approximate_search_finds_the_nearest_nodes"
+fn = "it_finds_nine_in_ten_of_the_nearest"
+expect = "of the 20000 nearest"
+
+[[canary]]
+name = "d3-knn-approximate-answers-under-the-cutoff"
+gate = "D3"
+what = "what an approximate search kept to lead it on is answered though it is less alike than the call asks for"
+file = "crates/engram-graph/src/algo/knn.rs"
+old = '''
+            found.rows.only_from(cutoff);
+'''
+new = '''
+            found.rows.only_from(cutoff.min(-2.0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_approximate_search_finds_the_nearest_nodes"
+fn = "what_is_too_little_alike_is_not_answered"
+expect = "a pair under the cutoff was answered"
+
+[[canary]]
+name = "d3-knn-approximate-draws-are-counted-before-they-are-refused"
+gate = "D3"
+what = "an approximate search over sets counts every draw `randomJoins` asks for before it holds their number to the work ceiling, so a large one keeps a worker busy before anything is refused"
+file = "crates/engram-graph/src/algo/knn_descent.rs"
+old = '''
+            if of.in_sets.is_some() {
+'''
+new = '''
+            if of.in_sets.is_some() && round == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_approximate_search_finds_the_nearest_nodes"
+fn = "more_draws_than_the_ceiling_are_refused_before_they_are_counted"
+expect = "every draw was counted before it was refused"

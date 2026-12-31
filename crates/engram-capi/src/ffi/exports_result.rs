@@ -108,6 +108,41 @@ pub unsafe extern "C" fn engram_result_row_count(
     )
 }
 
+/// How many of one thing the statement changed: `which` is an
+/// `ENGRAM_CHANGE_*`.
+///
+/// Counted as Neo4j counts them. A property is counted for each write of it,
+/// whatever was there. A statement in a transaction counts its own changes,
+/// whether the transaction then commits or not. A report changed nothing, and
+/// neither did a statement that only read. A number that names no change is
+/// refused with `ENGRAM_ERR_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `value` is a required out-parameter (rule 2). `error_out` may be null
+/// (rule 3).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engram_result_change(
+    result: EngramResult,
+    which: u32,
+    value: *mut u64,
+    error_out: *mut EngramError,
+) -> i32 {
+    guard::call(
+        result,
+        // SAFETY: `error_out` is null or writable, as this function's
+        // contract in engram.h requires (rule 3).
+        unsafe { ErrorOut::new(error_out) },
+        || {
+            // SAFETY: `value` is writable, as this function's contract in
+            // engram.h requires (rule 2).
+            let out = unsafe { Out::new("value", value) }?;
+            out.put(results::change(result, which)?);
+            Ok(())
+        },
+    )
+}
+
 /// Choose the encoding the result's rows are read in: `ENGRAM_ENC_FULL`,
 /// the default, or `ENGRAM_ENC_COMPAT`.
 ///

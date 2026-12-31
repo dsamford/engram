@@ -23,6 +23,61 @@ pub struct Token {
     pub end: usize,
 }
 
+/// A statement's tokens, as the parser reads them.
+///
+/// Their list is private to this type, so that a parse cannot look at one
+/// without the test build counting it: work that grows with the square of a
+/// statement's length is found by the count, and not by waiting for it.
+pub(crate) struct Tokens {
+    all: Vec<Token>,
+    #[cfg(test)]
+    looked: std::cell::Cell<u64>,
+}
+
+impl Tokens {
+    pub(crate) fn of(src: &str) -> Result<Tokens, LexError> {
+        Ok(Tokens::from(tokenize(src)?))
+    }
+
+    /// Those of a statement ([`crate::tokens_of_statement`]).
+    pub(crate) fn of_statement(src: &str) -> Result<Tokens, LexError> {
+        Ok(Tokens::from(crate::tokens_of_statement(src)?))
+    }
+
+    fn from(all: Vec<Token>) -> Tokens {
+        Tokens {
+            all,
+            #[cfg(test)]
+            looked: std::cell::Cell::new(0),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.all.len()
+    }
+
+    /// Those from the one at `at` on.
+    pub(crate) fn onward(&self, at: usize) -> impl Iterator<Item = &Token> {
+        (at..self.all.len()).map(|i| &self[i])
+    }
+
+    /// How many looks at a token there have been, the same one's counted each.
+    #[cfg(test)]
+    pub(crate) fn looked(&self) -> u64 {
+        self.looked.get()
+    }
+}
+
+impl std::ops::Index<usize> for Tokens {
+    type Output = Token;
+
+    fn index(&self, i: usize) -> &Token {
+        #[cfg(test)]
+        self.looked.set(self.looked.get() + 1);
+        &self.all[i]
+    }
+}
+
 /// The token kinds.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -35,10 +90,15 @@ pub enum TokenKind {
     Str(String),
     /// An integer literal.
     Int(i64),
+    /// `9223372036854775808` right after a `-`, or the same in hex or octal: one past the greatest integer, and with its sign the least. No other
+    /// sign makes an integer of it, so it is no [`TokenKind::Int`].
+    LeastInt,
     /// A float literal.
     Float(f64),
     /// A parameter: `$name` or `$0`.
     Param(String),
+    /// `$` before a `(`: a name chosen by an expression, `(n:$(x))`.
+    Dollar,
 
     // Punctuation and operators.
     /// `(`
@@ -65,6 +125,12 @@ pub enum TokenKind {
     DotDot,
     /// `|`
     Pipe,
+    /// `||`
+    Concat,
+    /// `&`, in a label expression.
+    Amp,
+    /// `!`, in a label expression.
+    Bang,
     /// `+`
     Plus,
     /// `-`
@@ -418,6 +484,14 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                     i += 1;
                 }
+                if start == i && b.get(i) == Some(&b'(') {
+                    out.push(Token {
+                        kind: TokenKind::Dollar,
+                        at,
+                        end: i,
+                    });
+                    continue;
+                }
                 if start == i {
                     return Err(LexError::EmptyParam { at });
                 }
@@ -431,12 +505,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 });
             }
             b'0'..=b'9' => {
-                let (kind, next) = lex_number(src, i)?;
+                let signed = matches!(out.last(), Some(Token { kind: TokenKind::Minus, .. }));
+                let (kind, next) = lex_number(src, i, signed)?;
                 out.push(Token { kind, at, end: next });
                 i = next;
             }
             b'.' if b.get(i + 1).is_some_and(u8::is_ascii_digit) => {
-                let (kind, next) = lex_number(src, i)?;
+                let (kind, next) = lex_number(src, i, false)?;
                 out.push(Token { kind, at, end: next });
                 i = next;
             }
@@ -470,6 +545,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     (b'+', Some(b'=')) => (TokenKind::PlusEq, 2),
                     (b'-', Some(b'>')) => (TokenKind::ArrowRight, 2),
                     (b'.', Some(b'.')) => (TokenKind::DotDot, 2),
+                    (b'|', Some(b'|')) => (TokenKind::Concat, 2),
                     (b'(', _) => (TokenKind::LParen, 1),
                     (b')', _) => (TokenKind::RParen, 1),
                     (b'[', _) => (TokenKind::LBracket, 1),
@@ -481,6 +557,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     (b';', _) => (TokenKind::Semicolon, 1),
                     (b'.', _) => (TokenKind::Dot, 1),
                     (b'|', _) => (TokenKind::Pipe, 1),
+                    (b'&', _) => (TokenKind::Amp, 1),
+                    (b'!', _) => (TokenKind::Bang, 1),
                     (b'+', _) => (TokenKind::Plus, 1),
                     (b'-', _) => (TokenKind::Minus, 1),
                     (b'*', _) => (TokenKind::Star, 1),
@@ -630,6 +708,11 @@ impl<'a> Iterator for ParameterNames<'a> {
                     while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
                         end += 1;
                     }
+                    if end == start && b.get(end) == Some(&b'(') {
+                        // `$(`, a name chosen by an expression: no parameter's.
+                        i = end;
+                        continue;
+                    }
                     if end == start {
                         // A `$` with no name: `tokenize` refuses the text.
                         self.at = b.len();
@@ -648,52 +731,73 @@ impl<'a> Iterator for ParameterNames<'a> {
     }
 }
 
+/// Past the digits of a number from `i`, `digit` telling them: one `_` may stand between two of them (`1_000`), and
+/// before the first where `leading`, as after `0x` and `0o`.
+fn past_digits(b: &[u8], mut i: usize, leading: bool, digit: impl Fn(&u8) -> bool) -> usize {
+    let from = i;
+    loop {
+        if b.get(i).is_some_and(&digit) {
+            i += 1;
+        } else if b.get(i) == Some(&b'_') && (leading || i > from) && b.get(i + 1).is_some_and(&digit) {
+            i += 2;
+        } else {
+            return i;
+        }
+    }
+}
+
+/// The digits of `text` without what sets them apart.
+fn without_underscores(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('_') { text.replace('_', "").into() } else { text.into() }
+}
+
+/// The integer whose digits these are, `signed` where a `-` stands before it. None where there is none: one past the
+/// greatest has no sign but that.
+fn integer(digits: &str, radix: u32, signed: bool) -> Option<TokenKind> {
+    match i64::from_str_radix(digits, radix) {
+        Ok(v) => Some(TokenKind::Int(v)),
+        // As a number and not as a text: zeros may stand before it.
+        Err(_) if signed && u64::from_str_radix(digits, radix) == Ok(i64::MIN.unsigned_abs()) => Some(TokenKind::LeastInt),
+        Err(_) => None,
+    }
+}
+
 /// Lex a number starting at `start`. Handles ints, floats, exponents, hex
-/// (`0x…`) and octal (`0o…`). Returns the token and the index after it.
-fn lex_number(src: &str, start: usize) -> Result<(TokenKind, usize), LexError> {
+/// (`0x…`) and octal (`0o…`), a `_` between their digits. `signed`: a `-`
+/// stands before it. Returns the token and the index after it.
+fn lex_number(src: &str, start: usize, signed: bool) -> Result<(TokenKind, usize), LexError> {
     let b = src.as_bytes();
     let mut i = start;
 
     if b[i] == b'0' && matches!(b.get(i + 1), Some(b'x') | Some(b'X')) {
         i += 2;
         let digits = i;
-        while i < b.len() && b[i].is_ascii_hexdigit() {
-            i += 1;
-        }
-        let text = &src[digits..i];
-        let v = i64::from_str_radix(text, 16).map_err(|_| LexError::BadNumber {
+        i = past_digits(b, i, true, u8::is_ascii_hexdigit);
+        let kind = integer(&without_underscores(&src[digits..i]), 16, signed);
+        return kind.map(|k| (k, i)).ok_or_else(|| LexError::BadNumber {
             at: start,
             text: src[start..i].to_string(),
-        })?;
-        return Ok((TokenKind::Int(v), i));
+        });
     }
     if b[i] == b'0' && matches!(b.get(i + 1), Some(b'o') | Some(b'O')) {
         i += 2;
         let digits = i;
-        while i < b.len() && (b'0'..=b'7').contains(&b[i]) {
-            i += 1;
-        }
-        let text = &src[digits..i];
-        let v = i64::from_str_radix(text, 8).map_err(|_| LexError::BadNumber {
+        i = past_digits(b, i, true, |c| (b'0'..=b'7').contains(c));
+        let kind = integer(&without_underscores(&src[digits..i]), 8, signed);
+        return kind.map(|k| (k, i)).ok_or_else(|| LexError::BadNumber {
             at: start,
             text: src[start..i].to_string(),
-        })?;
-        return Ok((TokenKind::Int(v), i));
+        });
     }
 
     let mut is_float = false;
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-    }
+    i = past_digits(b, i, false, u8::is_ascii_digit);
     // A fractional part — but NOT `..` (the range operator) and not a
     // property access like `1 .foo` (which is a lex-then-parse error anyway;
     // digits after the dot are what commits us).
     if i < b.len() && b[i] == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
         is_float = true;
-        i += 1;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
+        i = past_digits(b, i + 1, false, u8::is_ascii_digit);
     }
     if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
         let mut j = i + 1;
@@ -702,15 +806,13 @@ fn lex_number(src: &str, start: usize) -> Result<(TokenKind, usize), LexError> {
         }
         if j < b.len() && b[j].is_ascii_digit() {
             is_float = true;
-            i = j;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
+            i = past_digits(b, j, false, u8::is_ascii_digit);
         }
     }
     let text = &src[start..i];
+    let digits = without_underscores(text);
     if is_float {
-        let v: f64 = text.parse().map_err(|_| LexError::BadNumber {
+        let v: f64 = digits.parse().map_err(|_| LexError::BadNumber {
             at: start,
             text: text.to_string(),
         })?;
@@ -726,10 +828,8 @@ fn lex_number(src: &str, start: usize) -> Result<(TokenKind, usize), LexError> {
     } else {
         // Integer overflow is a REFUSAL, not a silent float: a literal that
         // does not fit i64 quietly becoming imprecise is how ids corrupt.
-        let v: i64 = text.parse().map_err(|_| LexError::BadNumber {
-            at: start,
-            text: text.to_string(),
-        })?;
-        Ok((TokenKind::Int(v), i))
+        integer(&digits, 10, signed)
+            .map(|kind| (kind, i))
+            .ok_or_else(|| LexError::BadNumber { at: start, text: text.to_string() })
     }
 }

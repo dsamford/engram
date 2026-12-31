@@ -70,10 +70,14 @@
 //!
 //! **Export is downstream and never authoritative.** JSON Lines are written
 //! after the batch is durable, from a durable cursor, so a restart resumes
-//! where it stopped (at least once). Syslog runs on its own thread with a
-//! bounded backlog; an outage there never blocks the chain or a reply, and
+//! where it stopped (at least once), and the file is forced to the disk
+//! before the cursor is. Syslog runs on its own thread with a bounded
+//! backlog, and its cursor moves only past what stood two seconds with the
+//! collector; an outage there never blocks the chain or a reply, and
 //! every line carries `seq` and the chain hash, so the collector can see a
-//! gap for itself. An outage past `export_outage_secs` is on the chain
+//! gap for itself. A record a target was not sent is not rotated away, up to
+//! a bound of the chain (ledger L-2766): past it the oldest go, named on the
+//! chain, but never one a legal hold keeps. An outage past `export_outage_secs` is on the chain
 //! itself (remediation plan M34): a record as it passes the threshold, and
 //! one as its target delivers again.
 //!
@@ -88,14 +92,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TrySendError, channel};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use engram_audit::{
     Actor, AuditCipher, AuditError, AuditEvent, AuditLog, BeaconCheck, ChainReport,
-    EventClass, FileBeacons, KeyRingCipher, Retention, SubjectExport, SubjectRoll, Subjects, SubjectsAtLimit, TableIndex,
-    json_line, open_entry, syslog_frame, verify_chain,
+    EventClass, FileBeacons, KeyRingCipher, Retention, Rotation, SubjectExport, SubjectRoll, Subjects, SubjectsAtLimit, TableIndex,
+    json_line, open_entry, stored_bytes, syslog_frame, verify_chain,
 };
 use engram_log::WalTail;
 use engram_authz::SYSTEM_REALM;
@@ -124,9 +128,9 @@ pub mod counters {
     pub static LAZY_DROPPED: AtomicU64 = AtomicU64::new(0);
     /// Durable events that could not be recorded before their deadline.
     pub static DURABLE_REFUSED: AtomicU64 = AtomicU64::new(0);
-    /// Syslog lines dropped: from a full backlog, or still owed to a
-    /// collector that did not come back within a bound of their trail's
-    /// stop.
+    /// Syslog lines given up: still owed to a collector that did not come
+    /// back within a bound of their trail's stop. The cursor stands before
+    /// them, so the next start sends them from the chain.
     pub static EXPORT_DROPPED: AtomicU64 = AtomicU64::new(0);
     /// Records refused because their share of the channel was full — each a
     /// refusal of its own share's, never of anyone else's.
@@ -160,6 +164,14 @@ pub mod counters {
     /// count: up as an outage passes its threshold, down as its target
     /// delivers again or its trail stops.
     pub static EXPORTS_OUT: AtomicU64 = AtomicU64::new(0);
+    /// Records rotated away that an export target was not sent, counted once
+    /// for each target (ledger L-2766).
+    pub static EXPORT_LOST: AtomicU64 = AtomicU64::new(0);
+    /// Bytes of the chain kept past their retention with a target waiting
+    /// for them, as the last rotation left them: a gauge.
+    pub static EXPORT_UNSENT_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// The bound on those: a gauge.
+    pub static EXPORT_UNSENT_MAX_BYTES: AtomicU64 = AtomicU64::new(0);
     /// Microseconds the audit thread spent in its passes' syncs: the chain's
     /// fsync, and the beacon's when one was due. Every record a pass answers
     /// waits on its sync (ledger L-2552).
@@ -484,6 +496,9 @@ struct Msg {
     /// first carries one, and every record crosses the channel.
     claim: Option<Box<Pending>>,
     done: Option<Answer>,
+    /// What comes of the act it is written before, where its caller waits to
+    /// go on to one ([`crate::unmade`]).
+    act: Option<Arc<crate::unmade::Act>>,
     /// When it was offered, in monotonic microseconds: how long a record a
     /// caller waits on took to answer is counted from it (ledger L-2552).
     offered_us: u64,
@@ -524,6 +539,7 @@ impl KeyRecord {
             share: self.share,
             claim: None,
             done: None,
+            act: None,
             offered_us: crate::mono_micros(),
         }
     }
@@ -2233,6 +2249,7 @@ impl AuditHandle {
             share: None,
             claim: None,
             done: None,
+            act: None,
             offered_us: crate::mono_micros(),
         };
         let given_back = || self.lazy_room.release(1);
@@ -2347,6 +2364,7 @@ impl AuditHandle {
             share: None,
             claim: None,
             done: Some(done_tx),
+            act: crate::unmade::act_here(),
             offered_us: crate::mono_micros(),
         }));
         let deadline = std::time::Instant::now() + wait;
@@ -2415,6 +2433,7 @@ impl AuditHandle {
             share: None,
             claim: None,
             done: Some(done_tx),
+            act: crate::unmade::act_here(),
             offered_us: crate::mono_micros(),
         };
         if let Err(e) = self.tx.try_send(Cmd::Record(m)) {
@@ -2478,6 +2497,7 @@ impl AuditHandle {
             share: Some(share),
             claim: None,
             done: None,
+            act: None,
             offered_us: crate::mono_micros(),
         };
         match self.offer(share, m, true) {
@@ -2523,6 +2543,7 @@ impl AuditHandle {
             share: Some(charge.share),
             claim: pending.clone().map(Box::new),
             done: Some(done_tx),
+            act: crate::unmade::act_here(),
             offered_us: crate::mono_micros(),
         };
         match self.offer(charge.share, m, false) {
@@ -2593,6 +2614,7 @@ impl AuditHandle {
             share: Some(charge.share),
             claim: pending.clone().map(Box::new),
             done: Some(done_tx),
+            act: crate::unmade::act_here(),
             offered_us: crate::mono_micros(),
         }));
         let deadline = std::time::Instant::now() + wait;
@@ -3500,6 +3522,7 @@ impl KeysOnTheTrail {
             share: r.share,
             claim: None,
             done: None,
+            act: None,
             offered_us: crate::mono_micros(),
         };
         steps.reached(TellStep::Built);
@@ -4336,6 +4359,7 @@ pub fn start_holding(
         sync_delay: Arc::clone(&sync_delay),
         fail_open: a.full_policy == FullPolicy::FailOpen,
         rotate_every_ms: a.rotation_interval_secs.saturating_mul(1000),
+        unsent_max_mb: a.export_unsent_max_mb,
         #[cfg(test)]
         fail_sync: Arc::clone(&fail_sync),
         #[cfg(test)]
@@ -4415,6 +4439,9 @@ struct Health {
     /// How often the trail drops what is past its retention
     /// (`[audit] rotation_interval_secs`).
     rotate_every_ms: u64,
+    /// The MiB of the chain that may wait past their retention for an export
+    /// (`[audit] export_unsent_max_mb`), where the setting says.
+    unsent_max_mb: Option<u64>,
     /// Fail the next batch's fsync, as a disk refusing one would (tests
     /// only: [`fault_before_sync`]).
     #[cfg(test)]
@@ -6241,7 +6268,7 @@ fn run(
     mut exporters: Vec<Exporter>,
     subjects_mode: SubjectExport,
     mut table: TableFiles,
-    _dir: PathBuf,
+    dir: PathBuf,
     health: Health,
 ) {
     // Whether the last batch reached disk: a trail whose fsync failed stays
@@ -6255,6 +6282,9 @@ fn run(
     // rotated, and its chain grew without bound. The legal holds are the
     // log's already (`start_holding`).
     let mut last_rotation: Option<u64> = None;
+    // What the operator's log was last told of the records kept for an
+    // export past their retention (ledger L-2766).
+    let mut told_unsent = None;
     // The beacons counted so far: a new chain's, published as it opened,
     // first.
     let mut beacons_seen = 0;
@@ -6268,6 +6298,9 @@ fn run(
     // A command the trail's own files found waiting and took off the
     // channel, for the next pass to begin with (ledger L-2552).
     let mut pending: Option<Cmd> = None;
+    // The records written before an act whose outcome is not known yet, and
+    // the corrections owed behind those whose act was refused.
+    let mut unmade = crate::unmade::Unmade::default();
     // When the files were first put off for a waiting record since they last
     // had nothing left, in monotonic milliseconds.
     let mut put_off_since: Option<u64> = None;
@@ -6407,8 +6440,13 @@ fn run(
             || !counted.is_empty()
             || !outages.is_empty()
             || log.dropped().is_some()
+            || unmade.due()
         {
             steps.enter(TrailStep::Seal);
+            // First, so that each stands as near as it can behind the record
+            // whose change was not made. Asked here too, as the line above is
+            // not where something else is there to be written.
+            let corrected = if unmade.due() { unmade.correct(&mut log, now_ms) } else { 0 };
             let answering = batch.len();
             let mut replies = Vec::with_capacity(batch.len());
             let mut ages = Vec::with_capacity(batch.len());
@@ -6422,7 +6460,17 @@ fn run(
                 if let Some(s) = m.share {
                     *held.entry(s).or_default() += 1;
                 }
+                // Its correction could not be kept for it: refused unwritten.
+                if m.act.is_some() && unmade.full() {
+                    ages.push(m.offered_us);
+                    let why = "too many changes that were not made wait for the trail to say so".to_string();
+                    replies.push((m.done, m.claim, Err(AuditError::Io(why))));
+                    continue;
+                }
                 let r = log.append(m.at_ms, m.realm, actor, m.connection, m.event);
+                if let (Ok(seq), Some(act)) = (&r, m.act) {
+                    unmade.watch(*seq, m.realm, act);
+                }
                 ages.push(m.offered_us);
                 replies.push((m.done, m.claim, r));
             }
@@ -6431,7 +6479,13 @@ fn run(
             let placed: Vec<(Answer, Result<u64, AuditError>)> = holds
                 .into_iter()
                 .map(|h| {
+                    // A hold it does not confirm is kept to all the same, as
+                    // its record says. A release it does not confirm is not.
+                    let at = log.len();
                     let r = log.legal_hold(h.realm, h.on, h.at_ms);
+                    if !h.on && r.is_err() && log.len() > at {
+                        unmade.not_made(at, SYSTEM_REALM);
+                    }
                     (h.done, r)
                 })
                 .collect();
@@ -6518,7 +6572,7 @@ fn run(
             // Where the erasures' records end: the chain's fsync must reach
             // here before the subject table on disk takes them (L-1736).
             let erased_to = log.len();
-            let counts = counts + append_outages(&mut log, now_ms, outages) + report_losses(&mut log, now_ms);
+            let counts = corrected + counts + append_outages(&mut log, now_ms, outages) + report_losses(&mut log, now_ms);
             steps.enter(TrailStep::Sync);
             fault_before_sync(&health, &mut log);
             slow_disk(&health, log.len());
@@ -6801,7 +6855,10 @@ fn run(
                     }
                     if last_rotation.is_none_or(|at| now.saturating_sub(at) >= health.rotate_every_ms) {
                         last_rotation = Some(now);
-                        if let Err(e) = log.rotate(now) {
+                        let free = || crate::volume_free_space(&dir).ok();
+                        if let Err(e) =
+                            rotate_trail(&mut log, &exporters, now, health.unsent_max_mb, &free, &mut told_unsent)
+                        {
                             engram_observe::log_warn!("[engram-server] audit rotation failed: {e}");
                             // Its record, its beacon or its directory's sync
                             // may have met a failing disk.
@@ -6864,9 +6921,11 @@ fn run(
     left_behind(rx, &health);
     let counted = health.repeats.due(crate::unix_ms(), true);
     take_losses(&health.losses, &mut log);
-    let wrote = log.sink_failed().is_none() && (!counted.is_empty() || log.dropped().is_some());
+    let unmade_due = unmade.due();
+    let wrote = log.sink_failed().is_none() && (!counted.is_empty() || log.dropped().is_some() || unmade_due);
     if wrote {
-        let counts = append_counted(&mut log, counted) + report_losses(&mut log, crate::unix_ms());
+        let corrected = unmade.correct(&mut log, crate::unix_ms());
+        let counts = corrected + append_counted(&mut log, counted) + report_losses(&mut log, crate::unix_ms());
         let before = log.len();
         if log.sync().is_ok() {
             count_synced_batch(&health, counts + (log.len() - before));
@@ -7358,6 +7417,32 @@ impl CommandTrail {
         self.log.beacon_if_advanced().map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    /// [`CommandTrail::record`] for an act that follows it: where the trail
+    /// refuses the record, the act is not made, and the trail says so behind
+    /// it if it can. The refusal says it where it cannot, for the record may
+    /// stand all the same.
+    pub fn record_before(&mut self, event: AuditEvent) -> Result<(), String> {
+        let at = self.log.len();
+        let Err(why) = self.record(event) else {
+            return Ok(());
+        };
+        if self.log.len() == at {
+            return Err(why);
+        }
+        match self.record_corrected(at) {
+            Ok(()) => Err(why),
+            Err(_) => Err(format!(
+                "{why} (its record {at} may stand on the trail all the same, with no record behind it that it was not \
+                 done)"
+            )),
+        }
+    }
+
+    fn record_corrected(&mut self, at: u64) -> Result<(), String> {
+        let correction = crate::unmade::correction(at);
+        self.log.record(crate::unix_ms(), SYSTEM_REALM, None, None, correction).map(drop).map_err(|e| e.to_string())
+    }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -7571,17 +7656,31 @@ fn describe(wal: &Path, beacons: Option<&Path>, r: &ChainReport, again: Option<&
 }
 
 /// The highest record any exporter has sent on: a new chain resumes above it,
-/// so a collector never sees one sequence number twice.
-fn exported_floor(dir: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
-            n.starts_with("export-") && n.ends_with(".cursor")
+/// so a collector never sees one sequence number twice. A syslog target's
+/// cursor stands before lines the collector may have (ledger L-2766), none of
+/// them [`syslog::AHEAD`] or more past it: a new chain resumes past those too,
+/// for each of `exports` that is one, whether it has a cursor yet or not, and
+/// for a cursor whose target `exports` does not name.
+fn exported_floor(dir: &Path, exports: &[ExportTarget]) -> u64 {
+    let mut at: BTreeMap<usize, u64> = exports
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| matches!(t, ExportTarget::Syslog { .. }))
+        .map(|(i, _)| (i, 0))
+        .collect();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let place = name.strip_prefix("export-").and_then(|n| n.strip_suffix(".cursor"));
+        let saved = std::fs::read_to_string(e.path()).ok().and_then(|s| s.trim().parse().ok());
+        if let (Some(place), Some(saved)) = (place.and_then(|p| p.parse().ok()), saved) {
+            at.insert(place, saved);
+        }
+    }
+    at.into_iter()
+        .map(|(place, saved)| match exports.get(place) {
+            Some(ExportTarget::Jsonl { .. }) => saved,
+            _ => saved.saturating_add(syslog::AHEAD),
         })
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok()?.trim().parse::<u64>().ok())
         .max()
         .unwrap_or(0)
 }
@@ -7677,7 +7776,7 @@ fn quarantine_command(
             Box::new(store),
             a.beacon_every,
             now,
-            exported_floor(dir),
+            exported_floor(dir, &a.export),
         )
         .map_err(|e| format!("the quarantine did not happen: {e}"))?;
         let mut out = match &q.moved_to {
@@ -7697,6 +7796,12 @@ fn quarantine_command(
             q.resumes_at,
             hex(&q.last_good_hash)
         ));
+        if let Some(from) = q.skipped_from {
+            out.push_str(&format!(
+                "  no record is numbered {from} to {}: an export may have sent some of those numbers on\n",
+                q.resumes_at - 1
+            ));
+        }
         if let Some(b) = &q.beacons_set_aside {
             out.push_str(&format!("  its beacons, which did not authenticate, were moved to {b}\n"));
         }
@@ -7722,13 +7827,127 @@ fn quarantine_command(
 enum Sink {
     Stdout,
     File(std::fs::File),
-    Syslog(SyncSender<String>),
+    Syslog(syslog::Outbox),
+}
+
+/// The part of what is free on the chain's volume that records waiting for an
+/// export may take: a quarter.
+const UNSENT_FREE_DIVISOR: u64 = 4;
+
+/// The bytes of the chain that may wait past their retention for an export:
+/// what the setting says, or the share of this process's memory; and no more
+/// than a quarter of the `free` bytes of the chain's volume, where that could
+/// be read.
+fn unsent_bound(max_mb: Option<u64>, free: Option<u64>) -> u64 {
+    let share = max_mb.map_or_else(crate::auto_unsent_audit_bytes, |mb| mb.saturating_mul(1 << 20));
+    free.map_or(share, |f| share.min(f / UNSENT_FREE_DIVISOR))
+}
+
+/// `free` as a line names it.
+fn free_named(free: Option<u64>) -> String {
+    free.map_or_else(|| "an unread number of".to_string(), |f| f.to_string())
+}
+
+/// Rotate `log`, keeping what `exporters` were not sent up to its bound
+/// (ledger L-2766), and say what went without being sent. `free` reads what is
+/// free on the chain's volume, as each rotation finds it. A trail that is not
+/// exported rotates by its retention and its holds alone.
+fn rotate_trail(
+    log: &mut AuditLog,
+    exporters: &[Exporter],
+    now_ms: u64,
+    max_mb: Option<u64>,
+    free: &dyn Fn() -> Option<u64>,
+    told: &mut Option<(bool, u64)>,
+) -> Result<(), AuditError> {
+    if exporters.is_empty() {
+        return log.rotate(now_ms).map(|_| ());
+    }
+    let free = free();
+    let max = unsent_bound(max_mb, free);
+    let sent: Vec<u64> = exporters.iter().map(Exporter::sent).collect();
+    let done = log.rotate_exported(now_ms, &sent, max)?;
+    counters::EXPORT_UNSENT_BYTES.store(done.unsent_bytes, Ordering::Relaxed);
+    counters::EXPORT_UNSENT_MAX_BYTES.store(max, Ordering::Relaxed);
+    for &(target, from, below) in &done.lost {
+        counters::EXPORT_LOST.fetch_add(below - from, Ordering::Relaxed);
+        engram_observe::log_error!(
+            "[engram-server] {} audit records {from} to {} are GONE from the chain and export target {target} was not \
+             sent them: what waited for it past its retention came to {max} bytes, the most it may take ([audit] \
+             export_unsent_max_mb, and a quarter of the {} bytes free on its volume). An `export_lost` record names \
+             them",
+            crate::unix_ms_tag(),
+            below - 1,
+            free_named(free)
+        );
+    }
+    let chain = || log.entries_from(0).iter().map(stored_bytes).sum::<u64>();
+    if let Some(line) = unsent_told(&done, max, free, chain, told, now_ms) {
+        engram_observe::log_error!("[engram-server] {} {line}", crate::unix_ms_tag());
+    }
+    match done.unattested {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// How long the operator's log goes without being told again of what waits
+/// for an export near its bound, or past it.
+const UNSENT_TOLD_AGAIN_MS: u64 = 3_600_000;
+
+/// What to tell the operator of the records kept for an export past their
+/// retention: that they are near the bound, from three quarters of it, before
+/// any of them go; and that a legal hold has carried them past it, where
+/// nothing goes and the chain grows until the export takes them or the hold
+/// is released, with what the chain takes beside what its volume has free. As
+/// it becomes so, and each hour that it stays so.
+fn unsent_told(
+    done: &Rotation,
+    max: u64,
+    free: Option<u64>,
+    chain: impl FnOnce() -> u64,
+    told: &mut Option<(bool, u64)>,
+    now_ms: u64,
+) -> Option<String> {
+    let past = done.unsent_bytes > max;
+    if done.unsent_bytes == 0 || (!past && done.unsent_bytes < max / 4 * 3) {
+        *told = None;
+        return None;
+    }
+    if told.is_some_and(|(was, at)| was == past && now_ms.saturating_sub(at) < UNSENT_TOLD_AGAIN_MS) {
+        return None;
+    }
+    *told = Some((past, now_ms));
+    let bytes = done.unsent_bytes;
+    Some(if past {
+        format!(
+            "{bytes} bytes of audit records wait past their retention for an export, MORE THAN THE {max} they may \
+             take: a legal hold keeps them, so none are let go of, and the chain grows on the disk and in memory \
+             until the export takes them or the hold is released. The chain takes {} bytes, and its volume has {} \
+             bytes free",
+            chain(),
+            free_named(free)
+        )
+    } else {
+        format!(
+            "{bytes} bytes of audit records wait past their retention for an export that has not taken them, of the \
+             {max} they may take ([audit] export_unsent_max_mb, and a quarter of the {} bytes free on their volume): \
+             at that, the oldest go without being sent",
+            free_named(free)
+        )
+    })
 }
 
 struct Exporter {
     sink: Sink,
     cursor_path: PathBuf,
+    /// The next record to hand the sink.
     next: u64,
+    /// Where the cursor's file stands: behind `next` for syslog, by what its
+    /// sender has yet to see stand with the collector.
+    saved: u64,
+    /// One past the last line handed to a syslog sender; 0 before the first.
+    queued: u64,
     /// When the target began failing to deliver, in Unix milliseconds, or 0
     /// while it delivers — set by whoever delivers to it: the audit thread
     /// for a file or stdout, syslog's own sender for a collector.
@@ -7774,13 +7993,18 @@ impl Exporter {
         let out_since = Arc::new(AtomicU64::new(0));
         let sink = match t {
             ExportTarget::Jsonl { path: None } => Sink::Stdout,
-            ExportTarget::Jsonl { path: Some(p) } => Sink::File(
-                std::fs::OpenOptions::new()
+            ExportTarget::Jsonl { path: Some(p) } => {
+                let file = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(p)
-                    .map_err(|e| format!("{}: {e}", p.display()))?,
-            ),
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
+                // Its name too, where it was made here: what is forced to a
+                // file no directory holds is gone with it. A directory that
+                // cannot be synced costs only that.
+                let _ = engram_log::sync_parent_dir(p);
+                Sink::File(file)
+            }
             ExportTarget::Syslog {
                 address,
                 tls,
@@ -7798,6 +8022,8 @@ impl Exporter {
             sink,
             cursor_path,
             next,
+            saved: next,
+            queued: 0,
             out_since,
             outage_after_ms,
             recorded: None,
@@ -7835,6 +8061,15 @@ impl Exporter {
         }
     }
 
+    /// The first record the target has yet to be sent, as far as this knows:
+    /// what a rotation keeps the chain from (ledger L-2766).
+    fn sent(&self) -> u64 {
+        match &self.sink {
+            Sink::Syslog(to) => to.handed.below().max(self.saved),
+            _ => self.next,
+        }
+    }
+
     /// Send on the records past the cursor that the chain's file holds
     /// durably ([`AuditLog::durable_len`]; L-1823), and move the cursor past
     /// them once the target took them. A record a sync that failed before
@@ -7842,7 +8077,19 @@ impl Exporter {
     /// waits for an fsync to reach it: sent on, a crash could take it from
     /// the chain while the collector kept it, under a sequence number the
     /// next record would be given.
+    ///
+    /// A file is forced to the disk, once for all the pass writes it, before
+    /// the cursor is saved past them (ledger L-2766): saved first, a power
+    /// loss could keep the cursor and take the lines. A syslog line its
+    /// sender has no room for is offered again on the next pass, and the
+    /// cursor follows what the sender saw stand with the collector.
     fn export(&mut self, log: &AuditLog, cipher: &dyn AuditCipher, subjects: SubjectExport) {
+        if let Sink::Syslog(to) = &self.sink {
+            let handed = to.handed.below();
+            if handed > self.saved {
+                save_position(&self.cursor_path, &mut self.saved, handed);
+            }
+        }
         let from = self.next.max(log.first_retained());
         let entries = log.entries_from(from);
         let durable = log.durable_len();
@@ -7860,13 +8107,30 @@ impl Exporter {
             };
             let line = json_line(e, &rec, &resolve, subjects);
             match &self.sink {
-                Sink::Syslog(tx) => {
+                Sink::Syslog(to) => {
                     let frame = syslog_frame(&rec, &line, &host, std::process::id());
-                    if tx.try_send(frame).is_err() {
-                        counters::EXPORT_DROPPED.fetch_add(1, Ordering::Relaxed);
-                        // A sender that is gone delivers nothing again, and
-                        // one whose backlog is full delivers nothing now.
-                        delivered(&self.out_since, false);
+                    // Never so far past the saved position that a new chain
+                    // could give the number again (`exported_floor`), however
+                    // fast the sender takes them. With no line left to stand,
+                    // all before this one was handed over, or is gone, or
+                    // could not be read: the position is saved here first.
+                    if e.seq >= self.saved.saturating_add(to.ahead) {
+                        let standing = to.handed.below() < self.queued;
+                        if standing || !save_position(&self.cursor_path, &mut self.saved, e.seq) {
+                            break;
+                        }
+                    }
+                    match to.lines.try_send(syslog::Line { seq: e.seq, frame }) {
+                        Ok(()) => self.queued = e.seq + 1,
+                        // No room now: the chain keeps it, and the next pass
+                        // offers it again. The sender says whether its
+                        // collector is out.
+                        Err(TrySendError::Full(_)) => break,
+                        // A sender that is gone delivers nothing again.
+                        Err(TrySendError::Disconnected(_)) => {
+                            delivered(&self.out_since, false);
+                            break;
+                        }
                     }
                 }
                 _ => {
@@ -7878,19 +8142,55 @@ impl Exporter {
         }
         let written = match &mut self.sink {
             Sink::Stdout => std::io::stdout().write_all(out.as_bytes()).and_then(|()| std::io::stdout().flush()),
-            Sink::File(f) => f.write_all(out.as_bytes()).and_then(|()| f.flush()),
-            Sink::Syslog(_) => Ok(()),
+            Sink::File(f) => f
+                .write_all(out.as_bytes())
+                .and_then(|()| force(f)),
+            // Queued: the sender moves the position as they stand, and judges
+            // its own outages.
+            Sink::Syslog(_) => {
+                self.next = last;
+                return;
+            }
         };
         if written.is_ok() {
             self.next = last;
-            let _ = write_atomic(&self.cursor_path, last.to_string().as_bytes());
+            save_position(&self.cursor_path, &mut self.saved, last);
         }
-        // A file or stdout delivers here, so its outage is judged here;
-        // syslog's sender judges its own.
-        if !matches!(self.sink, Sink::Syslog(_)) {
-            delivered(&self.out_since, written.is_ok());
-        }
+        // A file or stdout delivers here, so its outage is judged here.
+        delivered(&self.out_since, written.is_ok());
     }
+}
+
+/// Save the position `at` in the cursor at `path`, and say whether it is on
+/// the disk, where `saved` stands then.
+fn save_position(path: &Path, saved: &mut u64, at: u64) -> bool {
+    let written = write_atomic(path, at.to_string().as_bytes()).is_ok();
+    if written {
+        *saved = at;
+    }
+    written
+}
+
+/// Force what an export file was written to the disk. What is not a file — a
+/// pipe, a terminal — has no disk to force, and is refused if asked.
+fn force(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(done) = FORCED.with(|hook| hook.borrow_mut().as_mut().map(|hook| hook())) {
+        return done;
+    }
+    match f.metadata() {
+        Ok(m) if !m.is_file() => Ok(()),
+        _ => f.sync_data(),
+    }
+}
+
+/// What a test has [`force`] do in place of the disk.
+#[cfg(test)]
+type ForceHook = Box<dyn FnMut() -> std::io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static FORCED: std::cell::RefCell<Option<ForceHook>> = const { std::cell::RefCell::new(None) };
 }
 
 mod syslog {
@@ -7905,15 +8205,17 @@ mod syslog {
     //! RFC 6587 has no acknowledgement, so whether a collector takes what it
     //! is sent shows only in its connection (remediation plan M34): a write
     //! to a fresh connection lands in the kernel's buffer whether or not the
-    //! collector will read it. A connection delivers once it has stayed up
-    //! past [`PROBATION`]; until then what it was sent stays in the backlog,
-    //! and is sent again on the next connection if this one goes first.
+    //! collector will read it. A line counts as handed over once the
+    //! connection it was written to has stayed up [`PROBATION`] after it;
+    //! until then it stays in the backlog, and is sent again on the next
+    //! connection if this one goes first. Handed over is not received:
+    //! syslog has no acknowledgement.
 
     use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
     use std::time::{Duration, Instant};
 
@@ -7922,7 +8224,54 @@ mod syslog {
 
     use crate::config::Reference;
 
+    /// The lines the sender holds, and as many again its channel does: past
+    /// them a record waits on the chain (ledger L-2766).
     const BACKLOG: usize = 100_000;
+
+    /// How far past its saved position a target is sent lines: what the
+    /// sender's backlog holds, and what its channel holds. The position is
+    /// saved once a pass of the trail, and both can reach the collector
+    /// before the next, so it may hold any number up to this far past.
+    pub(super) const AHEAD: u64 = (BACKLOG + BACKLOG) as u64;
+
+    /// A record on its way to the collector.
+    pub(super) struct Line {
+        /// Its sequence number on the chain.
+        pub(super) seq: u64,
+        /// The frame to send.
+        pub(super) frame: String,
+    }
+
+    /// What the sender and its trail tell each other.
+    #[derive(Default)]
+    pub(super) struct Handed {
+        pub(super) below: AtomicU64,
+        stopped: AtomicBool,
+    }
+
+    impl Handed {
+        /// Every line below this was handed over: written to a connection
+        /// that then stayed up for [`PROBATION`]. 0 before the first.
+        pub(super) fn below(&self) -> u64 {
+            self.below.load(Ordering::Acquire)
+        }
+    }
+
+    /// The trail's end of the sender.
+    pub(super) struct Outbox {
+        pub(super) lines: SyncSender<Line>,
+        pub(super) handed: Arc<Handed>,
+        /// [`AHEAD`], or what a test says.
+        pub(super) ahead: u64,
+    }
+
+    impl Drop for Outbox {
+        /// A sender whose backlog is full takes nothing off its channel, and
+        /// would not find it closed.
+        fn drop(&mut self) {
+            self.handed.stopped.store(true, Ordering::Release);
+        }
+    }
 
     /// How long a connect, a TLS handshake or a write may wait on the
     /// collector before the attempt has failed. Without it a collector that
@@ -7933,8 +8282,8 @@ mod syslog {
     /// [`OWED_AFTER_STOP`].
     const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// How long a connection must stay up before what it was sent counts as
-    /// delivered. A collector at its session limit, or a proxy with nothing
+    /// How long a connection must stay up before the collector counts as back,
+    /// and after a line before the line counts as handed over. A collector at its session limit, or a proxy with nothing
     /// behind it, takes the connection and closes it, and the first lines
     /// sent are written all the same.
     const PROBATION: Duration = Duration::from_secs(2);
@@ -8094,8 +8443,8 @@ mod syslog {
         ca: Option<Reference>,
         server_name: Option<String>,
         out_since: Arc<AtomicU64>,
-    ) -> Result<SyncSender<String>, String> {
-        start_owing(address, tls, ca, server_name, out_since, OWED_AFTER_STOP).map(|(tx, _)| tx)
+    ) -> Result<Outbox, String> {
+        start_owing(address, tls, ca, server_name, out_since, OWED_AFTER_STOP).map(|(to, _)| to)
     }
 
     /// [`start`], going on for `owed` once its trail has stopped, and
@@ -8107,7 +8456,7 @@ mod syslog {
         server_name: Option<String>,
         out_since: Arc<AtomicU64>,
         owed: Duration,
-    ) -> Result<(SyncSender<String>, std::thread::JoinHandle<()>), String> {
+    ) -> Result<(Outbox, std::thread::JoinHandle<()>), String> {
         let config = if tls {
             let mut roots = rustls::RootCertStore::empty();
             let pem = ca
@@ -8138,12 +8487,19 @@ mod syslog {
                 .trim_matches(['[', ']'])
                 .to_string()
         });
-        let (tx, rx) = sync_channel(BACKLOG);
+        let (lines, rx) = sync_channel(BACKLOG);
+        let handed = Arc::new(Handed::default());
+        let seen = Arc::clone(&handed);
         let thread = std::thread::Builder::new()
             .name("audit-syslog".into())
-            .spawn(move || run(address, host, config, rx, out_since, owed))
+            .spawn(move || run(address, host, config, rx, out_since, seen, owed))
             .map_err(|e| e.to_string())?;
-        Ok((tx, thread))
+        let to = Outbox {
+            lines,
+            handed,
+            ahead: AHEAD,
+        };
+        Ok((to, thread))
     }
 
     /// A connection to the collector, made within `wait` at one of its
@@ -8173,15 +8529,17 @@ mod syslog {
         address: String,
         host: String,
         config: Option<Arc<rustls::ClientConfig>>,
-        rx: Receiver<String>,
+        rx: Receiver<Line>,
         out_since: Arc<AtomicU64>,
+        handed: Arc<Handed>,
         owed: Duration,
     ) {
-        let mut backlog: VecDeque<String> = VecDeque::new();
-        // The lines at the backlog's front sent on a connection still on
-        // probation: let go once it has passed, sent again on the next
-        // connection if it goes first.
-        let mut sent: usize = 0;
+        let mut backlog: VecDeque<Line> = VecDeque::new();
+        // When each of the lines at the backlog's front was written to the
+        // connection: let go of, and counted handed over, once the connection
+        // has stood [`PROBATION`] after it, and every one still here sent
+        // again on the next connection if this one goes first.
+        let mut sent: VecDeque<Instant> = VecDeque::new();
         let mut live: Option<Live> = None;
         // Why the operator's log was last told the collector's TLS handshake
         // was refused, and when, until it takes the trail again.
@@ -8193,25 +8551,37 @@ mod syslog {
         // attempt begun just before the end ran its whole wait past it.
         let left = |stopped: Option<Instant>| stopped.map(|at| owed.saturating_sub(at.elapsed()));
         loop {
-            match rx.recv_timeout(RETRY) {
+            // With no room for another line, none is taken: it waits in the
+            // channel, and past that on the chain.
+            let came = if backlog.len() < BACKLOG {
+                rx.recv_timeout(RETRY)
+            } else if handed.stopped.load(Ordering::Acquire) {
+                Err(RecvTimeoutError::Disconnected)
+            } else {
+                std::thread::sleep(RETRY);
+                Err(RecvTimeoutError::Timeout)
+            };
+            match came {
                 Ok(l) => backlog.push_back(l),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) if backlog.is_empty() => return,
                 // The trail has stopped with lines still owed: tried at the
                 // pace they were while it ran, for `owed`, and given up past
-                // it, counted. Tried for as long as the collector stayed
+                // it, counted: the next start sends them from the chain, whose
+                // cursor stands before them. Tried for as long as the collector stayed
                 // away, the sender reconnected for the life of the process,
                 // after its trail and its database were gone.
                 Err(RecvTimeoutError::Disconnected) => {
                     let at = *stopped.get_or_insert_with(Instant::now);
                     if at.elapsed() >= owed {
-                        super::counters::EXPORT_DROPPED.fetch_add(backlog.len() as u64, Ordering::Relaxed);
+                        let given_up = backlog.len() + rx.try_iter().count();
+                        super::counters::EXPORT_DROPPED.fetch_add(given_up as u64, Ordering::Relaxed);
                         return;
                     }
                     std::thread::sleep(left(Some(at)).map_or(RETRY, |l| l.min(RETRY)));
                 }
             }
-            loop {
+            while backlog.len() < BACKLOG {
                 match rx.try_recv() {
                     Ok(l) => backlog.push_back(l),
                     // Stopped, and found with the lines it owes: the attempt
@@ -8222,11 +8592,6 @@ mod syslog {
                     }
                     Err(TryRecvError::Empty) => break,
                 }
-            }
-            while backlog.len() > BACKLOG {
-                backlog.pop_front();
-                sent = sent.saturating_sub(1);
-                super::counters::EXPORT_DROPPED.fetch_add(1, Ordering::Relaxed);
             }
             if backlog.is_empty() {
                 continue;
@@ -8244,21 +8609,30 @@ mod syslog {
             let mut failed_at = None;
             match live.as_mut() {
                 Some(l) => {
+                    // Read before the connection is looked at: it stood at
+                    // least until then.
+                    let now = Instant::now();
                     // A connection made before the stop waits no longer than
                     // what is left either.
                     if !l.conn.alive() || (stopped.is_some() && l.conn.within(wait).is_err()) {
                         failed_at = Some(if l.proven { crate::unix_ms() } else { l.began_ms });
-                    } else if !l.proven && l.opened.elapsed() >= PROBATION {
-                        l.proven = true;
-                        backlog.drain(..sent);
-                        sent = 0;
-                        super::delivered(&out_since, true);
-                        if told.take().is_some() {
-                            engram_observe::log_line!(
-                                "[engram-server] audit export: the syslog collector at {} takes the trail over TLS \
-                                 again",
-                                address
-                            );
+                    } else {
+                        if !l.proven && now.saturating_duration_since(l.opened) >= PROBATION {
+                            l.proven = true;
+                            super::delivered(&out_since, true);
+                            if told.take().is_some() {
+                                engram_observe::log_line!(
+                                    "[engram-server] audit export: the syslog collector at {} takes the trail over \
+                                     TLS again",
+                                    address
+                                );
+                            }
+                        }
+                        while sent.front().is_some_and(|at| now.saturating_duration_since(*at) >= PROBATION) {
+                            sent.pop_front();
+                            if let Some(line) = backlog.pop_front() {
+                                handed.below.store(line.seq + 1, Ordering::Release);
+                            }
                         }
                     }
                 }
@@ -8278,7 +8652,7 @@ mod syslog {
                 }
             }
             if let (None, Some(l)) = (failed_at, live.as_mut()) {
-                while sent < backlog.len() {
+                while sent.len() < backlog.len() {
                     // Each write held to what is left, and none begun past it.
                     if let Some(w) = left(stopped) {
                         if w.is_zero() {
@@ -8290,24 +8664,19 @@ mod syslog {
                         }
                     }
                     let began_ms = crate::unix_ms();
-                    if let Err(e) = l.conn.send(&backlog[sent]) {
+                    if let Err(e) = l.conn.send(&backlog[sent.len()].frame) {
                         tell_refused(&address, &e, &mut told);
                         failed_at = Some(if l.proven { began_ms } else { l.began_ms });
                         break;
                     }
-                    if l.proven {
-                        backlog.pop_front();
-                        super::delivered(&out_since, true);
-                    } else {
-                        sent += 1;
-                    }
+                    sent.push_back(Instant::now());
                 }
             }
             if let Some(at_ms) = failed_at {
-                // What it was not known to deliver is kept, and sent again
-                // on the next connection.
+                // Every line that had yet to stand with it is kept, and sent
+                // again on the next connection: twice perhaps, skipped never.
                 live = None;
-                sent = 0;
+                sent.clear();
                 super::out_from(&out_since, at_ms);
                 std::thread::sleep(left(stopped).map_or(RETRY, |l| l.min(RETRY)));
             }
@@ -8463,6 +8832,7 @@ mod tests {
                     share: None,
                     claim: None,
                     done,
+                    act: None,
                     offered_us: crate::mono_micros(),
                 })
             };
@@ -8493,6 +8863,7 @@ mod tests {
                 })),
                 fail_open,
                 rotate_every_ms: crate::config::DEFAULT_ROTATION_INTERVAL_SECS * 1000,
+                unsent_max_mb: None,
                 fail_sync: Arc::default(),
                 fail_beacon: Arc::default(),
                 cut_syncs_short: Arc::default(),
@@ -8878,24 +9249,33 @@ mod tests {
         beacon_ms: u64,
         batches: Arc<AtomicU64>,
     ) -> (AuditHandle, Arc<AtomicBool>, Arc<AtomicBool>, Told) {
+        let cipher: Arc<dyn AuditCipher> = Arc::new(KeyRingCipher::new(a_ring(), 0).expect("the audit key"));
+        served_beaconed(dir, policy, beacon_ms, batches, cipher, Box::new(MemoryBeacons::default()), 100)
+    }
+
+    /// [`served_counting`] under `cipher`, a beacon published to `beacons` after
+    /// every `every` records.
+    #[allow(clippy::too_many_arguments)]
+    fn served_beaconed(
+        dir: &Path,
+        policy: FullPolicy,
+        beacon_ms: u64,
+        batches: Arc<AtomicU64>,
+        cipher: Arc<dyn AuditCipher>,
+        beacons: Box<dyn BeaconStore>,
+        every: u64,
+    ) -> (AuditHandle, Arc<AtomicBool>, Arc<AtomicBool>, Told) {
         const QUEUE: usize = 16;
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).expect("mkdir");
         let rng: Arc<dyn KeyRng> = Arc::new(SystemKeyRng::new());
-        let ring = Arc::new(KeyRing::new(
-            Arc::new(LocalCustodian::new(vec![(1, [5; 32])], Arc::clone(&rng))),
-            Arc::new(MemoryKeyTable::new()) as Arc<dyn KeyTable>,
-            Arc::clone(&rng),
-            KeyRingConfig::default(),
-        ));
-        let cipher: Arc<dyn AuditCipher> = Arc::new(KeyRingCipher::new(ring, 0).expect("the audit key"));
         let log = AuditLog::open(
             &dir.join("audit.wal"),
             Arc::clone(&cipher),
             rng,
             Retention::default(),
-            Box::new(MemoryBeacons::default()),
-            100,
+            beacons,
+            every,
         )
         .expect("a new chain")
         .with_beacon_interval_ms(beacon_ms);
@@ -8919,6 +9299,7 @@ mod tests {
             })),
             fail_open: policy == FullPolicy::FailOpen,
             rotate_every_ms: crate::config::DEFAULT_ROTATION_INTERVAL_SECS * 1000,
+            unsent_max_mb: None,
             fail_sync: Arc::clone(&fail_sync),
             fail_beacon: Arc::clone(&fail_beacon),
             cut_syncs_short: Arc::default(),
@@ -9242,6 +9623,7 @@ mod tests {
             })),
             fail_open: false,
             rotate_every_ms: crate::config::DEFAULT_ROTATION_INTERVAL_SECS * 1000,
+            unsent_max_mb: None,
             fail_sync: Arc::default(),
             fail_beacon: Arc::default(),
             cut_syncs_short: Arc::default(),
@@ -9552,6 +9934,7 @@ mod tests {
             })),
             fail_open: false,
             rotate_every_ms: crate::config::DEFAULT_ROTATION_INTERVAL_SECS * 1000,
+            unsent_max_mb: None,
             fail_sync: Arc::default(),
             fail_beacon: Arc::default(),
             cut_syncs_short: Arc::default(),
@@ -10243,6 +10626,7 @@ mod tests {
             })),
             fail_open: false,
             rotate_every_ms: crate::config::DEFAULT_ROTATION_INTERVAL_SECS * 1000,
+            unsent_max_mb: None,
             fail_sync: Arc::default(),
             fail_beacon: Arc::default(),
             cut_syncs_short: Arc::default(),
@@ -11192,6 +11576,7 @@ mod tests {
             share: None,
             claim: None,
             done: None,
+            act: None,
             offered_us: crate::mono_micros(),
         }))
         .expect("a record");
@@ -11215,6 +11600,7 @@ mod tests {
             })),
             fail_open: false,
             rotate_every_ms: crate::config::DEFAULT_ROTATION_INTERVAL_SECS * 1000,
+            unsent_max_mb: None,
             fail_sync: Arc::default(),
             fail_beacon: Arc::default(),
             cut_syncs_short: Arc::default(),
@@ -11330,6 +11716,14 @@ mod tests {
         entries.iter().map(|e| open_entry(&cipher, e).expect("open")).collect()
     }
 
+    /// A line for a syslog collector, as long as its octet count says.
+    fn a_line() -> syslog::Line {
+        syslog::Line {
+            seq: 0,
+            frame: "17 <109>1 - owed line".to_string(),
+        }
+    }
+
     /// A syslog sender whose trail has stopped while its collector is down
     /// goes on trying to deliver what it still holds for a bound, then gives
     /// it up, counted, and ends. It returned only once its backlog was empty,
@@ -11344,7 +11738,7 @@ mod tests {
             .expect("a port")
             .port();
         let dropped = counters::EXPORT_DROPPED.load(Ordering::Relaxed);
-        let (tx, thread) = syslog::start_owing(
+        let (to, thread) = syslog::start_owing(
             format!("127.0.0.1:{port}"),
             false,
             None,
@@ -11353,9 +11747,9 @@ mod tests {
             Duration::from_millis(300),
         )
         .expect("the sender starts");
-        tx.send("17 <109>1 - owed line".into()).expect("a line for the collector");
+        to.lines.send(a_line()).expect("a line for the collector");
         // The trail stops: its end of the channel goes.
-        drop(tx);
+        drop(to);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !thread.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -11397,7 +11791,7 @@ mod tests {
             });
         }
         let (tx, rx) = sync_channel(16);
-        tx.send("17 <109>1 - owed line".to_string()).expect("a line for the collector");
+        tx.send(a_line()).expect("a line for the collector");
         drop(tx);
         let dropped = counters::EXPORT_DROPPED.load(Ordering::Relaxed);
         let at = std::time::Instant::now();
@@ -11407,6 +11801,7 @@ mod tests {
                 "localhost".into(),
                 Some(engram_test_tls::pki().client_config()),
                 rx,
+                Arc::default(),
                 Arc::default(),
                 Duration::from_millis(300),
             )
@@ -12510,6 +12905,207 @@ mod tests {
             (true, true),
             "once a sync made them durable, the records were not exported: (the one cut short, the one after)"
         );
+    }
+
+    /// The numbers the corrections among `records` name, each with the realm it
+    /// is filed under.
+    fn corrected(records: &[AuditRecord]) -> Vec<(Realm, u64)> {
+        let named = |r: &AuditRecord| match &r.event {
+            AuditEvent::Privileged { op, target: Some(t) } if op == crate::unmade::CHANGE_NOT_MADE => {
+                let n = t.0.strip_prefix("record ").and_then(|t| t.split(':').next()).and_then(|n| n.parse().ok());
+                Some((r.realm, n.expect("a correction names a record")))
+            }
+            _ => None,
+        };
+        records.iter().filter_map(named).collect()
+    }
+
+    /// The number of the record of connection `c` among `records`.
+    fn number_of(records: &[AuditRecord], c: u64) -> u64 {
+        records.iter().position(|r| r.connection == Some(c)).expect("its record is on the chain") as u64
+    }
+
+    /// Whether `trail` lets an act go on that it is told of first.
+    fn acts(trail: &AuditHandle, realm: Realm, c: u64, wait: Duration) -> bool {
+        let event = AuditEvent::privileged("revoke sessions");
+        crate::unmade::before_the_act(|| trail.durable(realm, None, Some(c), event, wait)).is_ok()
+    }
+
+    /// A CHANGE THE TRAIL REFUSED IS NOT LEFT STANDING AS MADE. Its record can be
+    /// on the chain though its sync failed: behind it, once, stands that the
+    /// change was not made, under its own realm. A record of what was done
+    /// already has none, nor one whose caller went on.
+    #[test]
+    fn behind_each_change_the_trail_refused_stands_that_it_was_not_made() {
+        let dir = std::env::temp_dir().join(format!("engram-trail-unmade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (ring, wait) = (a_ring(), Duration::from_secs(10));
+        let trail = started(&dir, &ring, &AuditSettings::default());
+        assert!(acts(&trail, Realm(7), 1, wait), "the fixture: a sound trail refused a change");
+        trail.cut_syncs_short(true);
+        let other = trail.clone();
+        let told = std::thread::scope(|s| {
+            let seven = s.spawn(|| acts(&trail, Realm(7), 2, wait));
+            // As an administrative statement puts its change on the record.
+            let eight = s.spawn(|| {
+                let sink = crate::auth::TrailSink(Some(other));
+                let event = AuditEvent::privileged("revoke sessions");
+                crate::unmade::before_the_act(|| engram_bolt::AuditSink::record_durable(&sink, 3, Realm(8), None, event)).is_ok()
+            });
+            // Of what was done already.
+            let done = s.spawn(|| trail.durable(Realm(7), None, Some(4), AuditEvent::tls_refused(), wait).is_ok());
+            [seven, eight, done].map(|t| t.join().expect("told"))
+        });
+        // Passes in which the correction is appended, and synced no more than they were.
+        std::thread::sleep(Duration::from_millis(2_500));
+        trail.cut_syncs_short(false);
+        let after = acts(&trail, Realm(7), 5, wait);
+        assert!(trail.stop(wait), "the trail did not stop");
+        drop(trail);
+        let records = records_of(&dir, &ring);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(told, [false; 3], "the fixture: a record whose sync was cut short was acknowledged");
+        assert!(after, "the fixture: a change after the syncs went through again was refused");
+        let (seven, eight) = (number_of(&records, 2), number_of(&records, 3));
+        let found = corrected(&records);
+        let numbers: Vec<u64> = found.iter().map(|(_, n)| *n).collect();
+        for n in [seven, eight] {
+            let times = numbers.iter().filter(|m| **m == n).count();
+            assert_eq!(times, 1, "a change the trail refused stands on it as made: record {n}, corrected {found:?}");
+        }
+        assert_eq!(numbers.len(), 2, "a record of what was done, or of a change that was made, is called unmade: {found:?}");
+        assert!(
+            found.contains(&(Realm(7), seven)) && found.contains(&(Realm(8), eight)),
+            "a realm is told of another realm's record: {found:?}"
+        );
+        for n in [seven, eight] {
+            let at = records.iter().position(|r| corrected(std::slice::from_ref(r)).iter().any(|(_, m)| *m == n));
+            assert!(at.is_some_and(|at| at as u64 > n), "a correction stands before its record");
+        }
+    }
+
+    /// A CHANGE THAT WENT ON WITHOUT ITS RECORD, as `fail_open` lets it, was
+    /// made: nothing says that it was not.
+    #[test]
+    fn a_change_that_went_on_under_fail_open_is_not_called_unmade() {
+        let dir = std::env::temp_dir().join(format!("engram-trail-unmade-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (ring, wait) = (a_ring(), Duration::from_secs(10));
+        let settings = AuditSettings {
+            full_policy: FullPolicy::FailOpen,
+            ..AuditSettings::default()
+        };
+        let trail = started(&dir, &ring, &settings);
+        trail.cut_syncs_short(true);
+        let went_on = acts(&trail, Realm(7), 2, wait);
+        trail.cut_syncs_short(false);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(trail.stop(wait), "the trail did not stop");
+        drop(trail);
+        let records = records_of(&dir, &ring);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(went_on, "the fixture: fail_open refused");
+        assert_eq!(corrected(&records), [], "a change that was made is called unmade");
+    }
+
+    /// ONE THAT CAME TOO LATE is made durable after its caller gave up: it is
+    /// corrected as one that failed.
+    #[test]
+    fn a_change_whose_record_came_too_late_is_called_unmade() {
+        let dir = std::env::temp_dir().join(format!("engram-trail-unmade-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (ring, wait) = (a_ring(), Duration::from_secs(20));
+        let trail = started(&dir, &ring, &AuditSettings::default());
+        trail.delay_syncs(|_| Duration::from_millis(2_000));
+        let late = acts(&trail, Realm(7), 2, Duration::from_millis(200));
+        trail.delay_syncs(|_| Duration::ZERO);
+        let after = acts(&trail, Realm(7), 3, wait);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(trail.stop(wait), "the trail did not stop");
+        drop(trail);
+        let records = records_of(&dir, &ring);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!late && after, "the fixture: (the late one, the one after): {:?}", (late, after));
+        assert_eq!(
+            corrected(&records),
+            [(Realm(7), number_of(&records, 2))],
+            "a change whose caller gave up waiting stands on the trail as made"
+        );
+    }
+
+    /// A BEACON THAT CANNOT BE PUBLISHED refuses records the disk holds already:
+    /// the same. A legal hold it refuses STAYS, as its record says, and a release
+    /// it refuses is not one.
+    #[test]
+    fn a_change_refused_for_its_beacon_is_called_unmade_and_a_hold_stays() {
+        let dir = std::env::temp_dir().join(format!("engram-trail-unmade-beacon-{}", std::process::id()));
+        let (down, wait) = (Arc::new(AtomicBool::new(false)), Duration::from_secs(10));
+        let cipher: Arc<dyn AuditCipher> = Arc::new(KeyRingCipher::new(a_ring(), 0).expect("the audit key"));
+        let beacons = Box::new(Flaky {
+            inner: MemoryBeacons::default(),
+            down: Arc::clone(&down),
+        });
+        let policy = FullPolicy::FailClosed;
+        let (trail, _, _, _) = served_beaconed(&dir, policy, BEACON_INTERVAL_MS, Arc::default(), Arc::clone(&cipher), beacons, 1);
+        assert!(acts(&trail, Realm(7), 1, wait), "the fixture: a sound trail refused a change");
+        down.store(true, Ordering::SeqCst);
+        let changed = acts(&trail, Realm(7), 2, wait);
+        let held = trail.legal_hold(Realm(7), true, wait).is_ok();
+        let lifted = trail.legal_hold(Realm(7), false, wait).is_ok();
+        down.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(trail.stop(wait), "the trail did not stop");
+        drop(trail);
+        let (_, entries, _) = engram_log::Wal::open_anchored(&dir.join("audit.wal")).expect("read the chain");
+        let records: Vec<AuditRecord> = entries.iter().map(|e| open_entry(cipher.as_ref(), e).expect("open")).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!((changed, held, lifted), (false, false, false), "the fixture: one was confirmed with no beacon");
+        let of_hold = |want: bool| {
+            let at = records.iter().position(|r| matches!(r.event, AuditEvent::LegalHold { on, .. } if on == want));
+            at.expect("the hold's record is on the chain") as u64
+        };
+        let found = corrected(&records);
+        assert!(
+            found.contains(&(Realm(7), number_of(&records, 2))),
+            "a change refused for want of a beacon stands on the trail as made: {found:?}"
+        );
+        assert!(found.contains(&(SYSTEM_REALM, of_hold(false))), "a hold the trail still keeps to stands as lifted: {found:?}");
+        assert!(!found.contains(&(SYSTEM_REALM, of_hold(true))), "a hold that stands is called unmade: {found:?}");
+        assert_eq!(found.len(), 2, "one more was called unmade, or one of them twice: {found:?}");
+    }
+
+    /// AN OPERATOR'S COMMAND, whose trail no server writes, corrects its own.
+    #[test]
+    fn a_command_whose_record_is_refused_corrects_it() {
+        let dir = std::env::temp_dir().join(format!("engram-trail-unmade-command-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cipher: Arc<dyn AuditCipher> = Arc::new(KeyRingCipher::new(a_ring(), 0).expect("the audit key"));
+        let beacons = Box::new(Flaky {
+            inner: MemoryBeacons::default(),
+            down: Arc::default(),
+        });
+        let down = Arc::clone(&beacons.down);
+        let rng: Arc<dyn KeyRng> = Arc::new(SystemKeyRng::new());
+        let log = AuditLog::open(&dir.join("audit.wal"), Arc::clone(&cipher), rng, Retention::default(), beacons, 100);
+        let mut trail = CommandTrail {
+            log: log.expect("a new chain"),
+        };
+        trail.record_before(AuditEvent::privileged("revoke sessions")).expect("the fixture: a sound trail refused");
+        down.store(true, Ordering::SeqCst);
+        let at = trail.log.len();
+        let refused = trail.record_before(AuditEvent::privileged("revoke sessions"));
+        drop(trail);
+        let (_, entries, _) = engram_log::Wal::open_anchored(&dir.join("audit.wal")).expect("read the chain");
+        let records: Vec<AuditRecord> = entries.iter().map(|e| open_entry(cipher.as_ref(), e).expect("open")).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refused.is_err(), "the fixture: a record with no beacon was confirmed");
+        assert_eq!(corrected(&records), [(SYSTEM_REALM, at)], "a command's refused record stands as done");
     }
 
     /// A start that finds an erasure to finish, and cannot write the subject
@@ -14600,5 +15196,675 @@ mod tests {
         assert!(rotation_late(None, 1_000, 1_000 + EVERY, EVERY), "a first rotation an interval late was not late");
         assert!(!rotation_late(Some(5_000), 0, 5_000 + 2 * EVERY - 1, EVERY), "a rotation was late before an interval past due");
         assert!(rotation_late(Some(5_000), 0, 5_000 + 2 * EVERY, EVERY), "a rotation an interval past due was not late");
+    }
+
+    // ─── What an export has not sent, and the rotation (ledger L-2766) ──────
+
+    /// The sequence numbers in the JSON lines of the export file at `at`.
+    fn exported_seqs(at: &Path) -> BTreeSet<u64> {
+        std::fs::read_to_string(at)
+            .unwrap_or_default()
+            .lines()
+            // A line still being written is no line yet.
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()?["seq"].as_u64())
+            .collect()
+    }
+
+    /// Wait until `f`, for as long as a test of the trail's files waits.
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + FILES_WAIT;
+        while !f() {
+            assert!(std::time::Instant::now() < deadline, "waited in vain: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A HEALTHY EXPORT IS SENT EVERY RECORD, WHATEVER ROTATES. The trail's
+    /// files are held in their export; a second record comes, and the files,
+    /// let go, stop for it past the export. Its pass goes on where they
+    /// stopped, at the subject table and then the rotation: a record already
+    /// past its retention is rotated there, and the export has not seen it.
+    #[test]
+    fn a_record_that_comes_between_the_export_and_the_rotation_is_exported() {
+        let (dir, crash) = files_dirs("rotated-unsent");
+        let ring = a_ring();
+        // Past its retention as it is written, and a rotation at every run.
+        let settings = AuditSettings {
+            retention_days: 0,
+            rotation_interval_secs: 0,
+            ..exporting(&dir)
+        };
+        let trail = started(&dir, &ring, &settings);
+        let held = HeldFiles::at(&trail, "export");
+        held.offer(&trail, SYSTEM_REALM, None, AuditEvent::privileged("TRACE"));
+        let first = held.reached();
+        let between = trail
+            .ticketed(SYSTEM_REALM, None, Some(2), AuditEvent::privileged("TRACE"))
+            .expect("the trail takes the record");
+        held.go();
+        let between = between.recv_timeout(FILES_WAIT).expect("an answer").expect("it is durable");
+        // An export that began after the rotation has ended: whatever of the
+        // two is still to be sent has been. No record is offered to wait on:
+        // one that came within that export would be lost as the second is.
+        until("an export after the rotation comes to its end", || {
+            let steps = lock(&held.after);
+            let mut after = steps.iter().skip_while(|s| **s != "rotation").skip_while(|s| **s != "export");
+            after.next().is_some() && after.next().is_some()
+        });
+        let steps = lock(&held.after).clone();
+        let sent = exported_seqs(&dir.join("export.jsonl"));
+        assert!(trail.stop(FILES_WAIT), "the trail did not stop");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&crash);
+        assert_eq!(
+            steps.iter().take(2).copied().collect::<Vec<_>>(),
+            ["table", "rotation"],
+            "the premise: the files went on past the export with the second record written: {steps:?}"
+        );
+        assert!(sent.contains(&first), "the fixture: the first record was not exported: {sent:?}");
+        assert!(sent.contains(&between), "record {between} was rotated away and never exported: {sent:?}");
+    }
+
+    const DAY_MS: u64 = 24 * 3600 * 1000;
+
+    /// A trail that takes a record a day, exports and rotates each day at
+    /// the default retention, to a file that refuses every write for `down`
+    /// days and then takes them: the records made, and those the file holds.
+    fn an_export_down_for(down: u64) -> (BTreeSet<u64>, BTreeSet<u64>) {
+        let (dir, _) = files_dirs(&format!("down-{down}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ring = a_ring();
+        let cipher: Arc<dyn AuditCipher> = Arc::new(KeyRingCipher::new(ring, 0).expect("the audit key"));
+        let mut log = AuditLog::in_memory(
+            Arc::clone(&cipher),
+            Arc::new(SystemKeyRng::new()),
+            retention(&AuditSettings::default()),
+            Box::new(MemoryBeacons::default()),
+            1_000_000,
+        );
+        let export = dir.join("export.jsonl");
+        std::fs::write(&export, "").expect("the export's file");
+        let target = ExportTarget::Jsonl {
+            path: Some(export.clone()),
+        };
+        let mut exporter = Exporter::new(&target, dir.join("export-0.cursor"), 300_000).expect("an exporter");
+        // Opened to read, it refuses every write.
+        exporter.sink = Sink::File(std::fs::File::open(&export).expect("open"));
+        let (mut made, mut told) = (BTreeSet::new(), None);
+        for day in 0..=down {
+            if day == down {
+                let back = std::fs::OpenOptions::new().append(true).open(&export).expect("open");
+                exporter.sink = Sink::File(back);
+            }
+            made.insert(log.record(day * DAY_MS, Realm(7), None, Some(day), AuditEvent::tls_refused()).expect("recorded"));
+            exporter.export(&log, cipher.as_ref(), SubjectExport::Resolved);
+            rotate_trail(&mut log, std::slice::from_ref(&exporter), day * DAY_MS, None, &|| None, &mut told)
+                .expect("rotated");
+        }
+        let sent = exported_seqs(&export);
+        let _ = std::fs::remove_dir_all(&dir);
+        (made, sent)
+    }
+
+    /// AT THE DEFAULT RETENTION, A YEAR, A FILE THAT IS DOWN FOR DAYS LOSES
+    /// NOTHING: what it was not sent waits on the chain, and is sent when it
+    /// takes writes again.
+    #[test]
+    fn a_file_export_down_for_days_is_sent_every_record_at_the_default_retention() {
+        for down in [1, 30, 364] {
+            let (made, sent) = an_export_down_for(down);
+            let lost: Vec<_> = made.difference(&sent).collect();
+            assert!(lost.is_empty(), "down for {down} days, the export lost {lost:?} of {}", made.len());
+        }
+    }
+
+    /// And one that is down for longer than the retention.
+    #[test]
+    fn a_file_export_down_for_longer_than_the_retention_is_sent_every_record() {
+        let (made, sent) = an_export_down_for(400);
+        let lost: Vec<_> = made.difference(&sent).collect();
+        assert!(lost.is_empty(), "down for 400 days, the export lost {} of {}: {lost:?}", lost.len(), made.len());
+    }
+
+    /// A SYSLOG COLLECTOR THAT WAS DOWN AS THE SERVER ENDED IS SENT WHAT IT
+    /// MISSED, at the default retention: the records are on the chain. The
+    /// collector is away while a record is written; the server ends there, as
+    /// a crash ends it, and the next one finds the collector back.
+    #[test]
+    fn a_syslog_collector_down_across_a_restart_is_sent_what_it_missed() {
+        use std::io::Read;
+        let (dir, crash) = files_dirs("syslog-down");
+        let ring = a_ring();
+        let to = |port: u16| AuditSettings {
+            export: vec![ExportTarget::Syslog {
+                address: format!("127.0.0.1:{port}"),
+                tls: false,
+                ca: None,
+                server_name: None,
+            }],
+            ..AuditSettings::default()
+        };
+        // A port nobody listens on.
+        let away = std::net::TcpListener::bind("127.0.0.1:0").expect("a port").local_addr().expect("its port").port();
+        let trail = started(&dir, &ring, &to(away));
+        let missed = trail
+            .durable(Realm(7), None, Some(1), AuditEvent::tls_refused(), FILES_WAIT)
+            .expect("it is durable");
+        let next = trail
+            .durable(Realm(7), None, Some(2), AuditEvent::tls_refused(), FILES_WAIT)
+            .expect("it is durable");
+        // Two exports that begin with both on the chain come to their end:
+        // the first queues them, and the second begins by saving the position,
+        // so one that passed them as they were queued stands past them now.
+        // Records offered one after another promise no more than one export:
+        // each can put the files off that the one before it began.
+        let begun: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::default();
+        let noted = Arc::clone(&begun);
+        trail.delay_files(move |step| {
+            lock(&noted).push(step);
+            Duration::ZERO
+        });
+        until("two exports come to their end", || {
+            let begun = lock(&begun);
+            begun.iter().rev().skip(1).filter(|s| **s == "export").count() >= 2
+        });
+        let held = HeldFiles::at(&trail, "rotation");
+        held.offer(&trail, SYSTEM_REALM, None, AuditEvent::privileged("TRACE"));
+        held.reached();
+        crash_image(&dir, &crash);
+        held.go();
+        assert!(trail.stop(FILES_WAIT), "the trail did not stop");
+
+        // The collector is back, at a port of its own: the sender of the trail
+        // above, which a crash would have ended, cannot stand in for the next.
+        let collector = std::net::TcpListener::bind("127.0.0.1:0").expect("a collector");
+        let port = collector.local_addr().expect("its port").port();
+        let got: Arc<std::sync::Mutex<String>> = Arc::default();
+        let kept = Arc::clone(&got);
+        std::thread::spawn(move || {
+            for mut c in collector.incoming().flatten() {
+                let kept = Arc::clone(&kept);
+                std::thread::spawn(move || {
+                    let mut some = [0_u8; 4096];
+                    while let Ok(n) = c.read(&mut some) {
+                        if n == 0 {
+                            break;
+                        }
+                        lock(&kept).push_str(&String::from_utf8_lossy(&some[..n]));
+                    }
+                });
+            }
+        });
+        let again = started(&crash, &ring, &to(port));
+        let after = again
+            .durable(Realm(7), None, Some(3), AuditEvent::tls_refused(), FILES_WAIT)
+            .expect("it is durable");
+        let has = |seq: u64| lock(&got).contains(&format!("\"seq\":{seq},"));
+        until("the collector that is back is sent the next record", || has(after));
+        // Lines go out in the chain's order: what is not there now is not sent.
+        let missing: Vec<u64> = [missed, next].into_iter().filter(|s| !has(*s)).collect();
+        assert!(again.stop(FILES_WAIT), "the second trail did not stop");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&crash);
+        assert!(missing.is_empty(), "records {missing:?}, on the chain for a year, were never sent to the collector");
+    }
+
+    /// A COLLECTOR SLOWER THAN THE TRAIL IS SENT EVERY RECORD in the end: one
+    /// its sender has no room for waits for room.
+    #[test]
+    fn a_syslog_collector_slower_than_the_trail_is_sent_every_record() {
+        let (dir, _) = files_dirs("syslog-slow");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ring = a_ring();
+        let cipher: Arc<dyn AuditCipher> = Arc::new(KeyRingCipher::new(ring, 0).expect("the audit key"));
+        let mut log = AuditLog::in_memory(
+            Arc::clone(&cipher),
+            Arc::new(SystemKeyRng::new()),
+            retention(&AuditSettings::default()),
+            Box::new(MemoryBeacons::default()),
+            1_000,
+        );
+        // Room for one line, taken by the sender between two passes.
+        let (tx, rx) = sync_channel(1);
+        let mut exporter = Exporter {
+            sink: Sink::Syslog(syslog::Outbox {
+                lines: tx,
+                handed: Arc::default(),
+                ahead: syslog::AHEAD,
+            }),
+            cursor_path: dir.join("export-0.cursor"),
+            next: 0,
+            saved: 0,
+            queued: 0,
+            out_since: Arc::default(),
+            outage_after_ms: 300_000,
+            recorded: None,
+        };
+        for i in 0..5 {
+            log.record(i, Realm(7), None, None, AuditEvent::tls_refused()).expect("recorded");
+        }
+        let mut taken = Vec::new();
+        for _pass in 0..10 {
+            exporter.export(&log, cipher.as_ref(), SubjectExport::Resolved);
+            taken.extend(rx.try_iter());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let missing: Vec<u64> =
+            (0..5).filter(|s| !taken.iter().any(|l: &syslog::Line| l.frame.contains(&format!("\"seq\":{s},")))).collect();
+        assert!(missing.is_empty(), "records {missing:?} found no room and were not sent again");
+    }
+
+    /// A log at `retention_days` holding `n` records of realm 7 made at the
+    /// epoch, with its cipher.
+    fn a_log_of(n: u64, retention_days: u64) -> (AuditLog, Arc<dyn AuditCipher>) {
+        let cipher: Arc<dyn AuditCipher> = Arc::new(KeyRingCipher::new(a_ring(), 0).expect("the audit key"));
+        let settings = AuditSettings {
+            retention_days,
+            ..AuditSettings::default()
+        };
+        let mut log = AuditLog::in_memory(
+            Arc::clone(&cipher),
+            Arc::new(SystemKeyRng::new()),
+            retention(&settings),
+            Box::new(MemoryBeacons::default()),
+            1_000_000,
+        );
+        for i in 0..n {
+            log.append(0, Realm(7), None, Some(i), AuditEvent::tls_refused()).expect("appended");
+        }
+        log.sync().expect("synced");
+        (log, cipher)
+    }
+
+    /// An exporter to `dir`'s export file.
+    fn an_exporter(dir: &Path) -> Exporter {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        let target = ExportTarget::Jsonl {
+            path: Some(dir.join("export.jsonl")),
+        };
+        Exporter::new(&target, dir.join("export-0.cursor"), 300_000).expect("an exporter")
+    }
+
+    /// WHAT AN EXPORT IS NOT SENT TAKES NO MORE THAN ITS BOUND, and the
+    /// operator is told: more than a mebibyte waits for a target that was
+    /// sent nothing, and a mebibyte may. What goes is counted, and the chain
+    /// names it. Under a legal hold on their realm none go, and the bound is
+    /// passed with the operator told so.
+    #[test]
+    fn what_waits_for_an_export_takes_no_more_than_its_bound_unless_it_is_held() {
+        const MIB: u64 = 1 << 20;
+        let (dir, _) = files_dirs("unsent-bound");
+        let exporter = an_exporter(&dir);
+        let exporters = std::slice::from_ref(&exporter);
+        let n = 12_000;
+        let (mut log, _) = a_log_of(n, 0);
+        let held: u64 = log.entries_from(0).iter().map(engram_audit::stored_bytes).sum();
+        assert!(held > MIB, "the premise: the records take {held} bytes, no more than the bound");
+
+        log.legal_hold(Realm(7), true, DAY_MS).expect("hold");
+        let mut told = None;
+        rotate_trail(&mut log, exporters, DAY_MS - 1, Some(1), &|| None, &mut told).expect("rotated");
+        assert_eq!(log.first_retained(), 0, "a held record went at the bound");
+        assert_eq!(told, Some((true, DAY_MS - 1)), "the operator was not told the hold carried them past the bound");
+
+        log.legal_hold(Realm(7), false, DAY_MS).expect("lift");
+        let lost = counters::EXPORT_LOST.load(Ordering::Relaxed);
+        let mut told = None;
+        rotate_trail(&mut log, exporters, DAY_MS - 1, Some(1), &|| None, &mut told).expect("rotated");
+        let first = log.first_retained();
+        let kept: u64 = log.entries_from(first).iter().filter(|e| e.seq < n).map(engram_audit::stored_bytes).sum();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first > 0 && kept <= MIB, "{kept} bytes wait for the export, past the bound of {MIB}");
+        assert!(kept > MIB / 10 * 9, "more went than the bound asks: {kept} bytes were kept of {MIB}");
+        assert_eq!(told, Some((false, DAY_MS - 1)), "the operator was not told the records are at their bound");
+        assert!(
+            counters::EXPORT_LOST.load(Ordering::Relaxed) >= lost + first,
+            "the {first} records let go of unsent are not counted"
+        );
+        let named = (n..log.len()).any(|s| {
+            log.read(s).expect("opens").event
+                == AuditEvent::ExportLost {
+                    target: 0,
+                    from: 0,
+                    below: first,
+                }
+        });
+        assert!(named, "the chain does not name the records below {first} the export was not sent");
+    }
+
+    /// The operator is told before any record goes, from three quarters of
+    /// the bound; at once when a hold carries them past it; again each hour
+    /// that lasts; and not while there is room.
+    #[test]
+    fn the_operator_is_told_of_unsent_records_before_the_bound_and_past_it() {
+        let at = |unsent_bytes| Rotation {
+            unsent_bytes,
+            ..Rotation::default()
+        };
+        let hour = UNSENT_TOLD_AGAIN_MS;
+        let say = |done: &Rotation, told: &mut Option<(bool, u64)>, now_ms: u64| {
+            unsent_told(done, 1_000, Some(4_321), || 98_765, told, now_ms)
+        };
+        let mut told = None;
+        assert_eq!(say(&at(700), &mut told, 5), None, "told with room left");
+        let near = say(&at(800), &mut told, 10).expect("told near the bound");
+        assert!(near.contains("800 bytes") && near.contains("1000"), "{near}");
+        assert_eq!(say(&at(900), &mut told, 20), None, "told twice in an hour");
+        let past = say(&at(1_001), &mut told, 30).expect("told as the bound is passed");
+        assert!(past.contains("MORE THAN") && past.contains("legal hold"), "{past}");
+        assert!(
+            past.contains("takes 98765 bytes") && past.contains("has 4321 bytes free"),
+            "the line does not name what is free beside what the chain takes: {past}"
+        );
+        assert_eq!(say(&at(1_002), &mut told, 29 + hour), None, "told twice in an hour");
+        assert!(say(&at(1_002), &mut told, 30 + hour).is_some(), "not told again after an hour");
+        assert_eq!(say(&at(0), &mut told, 40 + hour), None);
+        assert_eq!(told, None, "the next approach is told afresh");
+    }
+
+    /// Without an export a rotation goes by the retention alone, whatever the
+    /// bound: every record past it goes, and none is said to be lost.
+    #[test]
+    fn a_trail_that_is_not_exported_rotates_by_its_retention_alone() {
+        let (mut log, _) = a_log_of(100, 0);
+        let mut told = None;
+        rotate_trail(&mut log, &[], DAY_MS, Some(1), &|| Some(0), &mut told).expect("rotated");
+        assert_eq!((log.first_retained(), told), (100, None));
+        let after: Vec<_> = (100..log.len()).map(|s| log.read(s).expect("opens").event).collect();
+        assert_eq!(after, [AuditEvent::Rotated { below: 100 }]);
+    }
+
+    /// The bound is a sixty-fourth of the memory the process may use, within
+    /// a least and a most; the setting is taken as it is.
+    #[test]
+    fn the_bound_on_unsent_records_is_a_share_of_memory_and_the_setting_is_over_it() {
+        const GIB: u64 = 1 << 30;
+        for (ceiling, bound) in [
+            (GIB, GIB / 16),
+            (4 * GIB, GIB / 16),
+            (16 * GIB, GIB / 4),
+            (64 * GIB, GIB),
+            (1024 * GIB, GIB),
+        ] {
+            assert_eq!(crate::derive_unsent_audit_bytes(ceiling), bound, "at a ceiling of {ceiling} bytes");
+        }
+        assert_eq!(unsent_bound(Some(3), None), 3 << 20);
+        assert!((GIB / 16..=GIB).contains(&unsent_bound(None, None)), "sized from memory unless set");
+        // And no more than a quarter of what the volume has free.
+        assert_eq!(unsent_bound(Some(3), Some(8 << 20)), 2 << 20);
+        assert_eq!(unsent_bound(Some(3), Some(GIB)), 3 << 20);
+        assert_eq!(unsent_bound(None, Some(0)), 0);
+    }
+
+    /// AN ORDINARY RECORD TAKES ABOUT 150 BYTES, the figure the book gives a
+    /// day's records from: a connection's opening, its login and its close
+    /// are each measured on a trail's own file, whose length is the sum of
+    /// what its records are counted at. Past the range, the book's figure
+    /// goes with it (`reference/configuration.md`, **What an export was not
+    /// sent**).
+    #[test]
+    fn an_ordinary_audit_record_takes_what_the_book_says() {
+        let (dir, _) = files_dirs("record-size");
+        let ring = a_ring();
+        let trail = started(&dir, &ring, &AuditSettings::default());
+        let who = Some((Realm(7), "https://issuer.example", "someone"));
+        let opened = AuditEvent::SessionOpened {
+            tls: true,
+            origin: None,
+            source: Some(Party::source("192.0.2.1")),
+        };
+        let ordinary: Vec<u64> = [(None, opened), (who, AuditEvent::auth_succeeded("oidc")), (who, AuditEvent::SessionClosed)]
+            .into_iter()
+            .map(|(actor, event)| trail.durable(Realm(7), actor, Some(1), event, FILES_WAIT).expect("it is durable"))
+            .collect();
+        assert!(trail.stop(FILES_WAIT), "the trail did not stop");
+        let wal = dir.join("audit/audit.wal");
+        let (_, entries, _) = engram_log::Wal::open_anchored(&wal).expect("read the chain");
+        let file = engram_log::Wal::logical_len(&wal).expect("a chain") - engram_log::WAL_HEADER_LEN as u64;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.iter().map(engram_audit::stored_bytes).sum::<u64>(), file, "what the records are counted at");
+        let sizes: Vec<u64> =
+            entries.iter().filter(|e| ordinary.contains(&e.seq)).map(engram_audit::stored_bytes).collect();
+        assert_eq!(sizes.len(), 3);
+        assert!(sizes.iter().all(|s| (130..=170).contains(s)), "the book says about 150 bytes a record: {sizes:?}");
+    }
+
+    /// AN EXPORT FILE IS ON THE DISK BEFORE ITS POSITION IS SAVED: forced
+    /// there once for all a pass writes, with no position saved yet. One the
+    /// disk refuses leaves the position where it was and the target out, and
+    /// the next pass writes the lines again.
+    #[test]
+    fn an_export_file_is_forced_to_the_disk_before_its_position_is_saved() {
+        let (dir, _) = files_dirs("forced");
+        let mut exporter = an_exporter(&dir);
+        let (log, cipher) = a_log_of(5, 365);
+        let (export, cursor) = (dir.join("export.jsonl"), dir.join("export-0.cursor"));
+        // At each forcing: the records the file holds, and the position saved.
+        type Seen = Arc<std::sync::Mutex<Vec<(usize, Option<String>)>>>;
+        let seen: Seen = Arc::default();
+        let refuse = Arc::new(AtomicBool::new(true));
+        let (at, no) = (Arc::clone(&seen), Arc::clone(&refuse));
+        let (file, saved) = (export.clone(), cursor.clone());
+        FORCED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                lock(&at).push((exported_seqs(&file).len(), std::fs::read_to_string(&saved).ok()));
+                if no.load(Ordering::SeqCst) { Err(std::io::Error::other("the disk refuses")) } else { Ok(()) }
+            }));
+        });
+        exporter.export(&log, cipher.as_ref(), SubjectExport::Resolved);
+        let refused = (exporter.sent(), cursor.exists(), exporter.out_since.load(Ordering::Acquire) != 0);
+        refuse.store(false, Ordering::SeqCst);
+        exporter.export(&log, cipher.as_ref(), SubjectExport::Resolved);
+        FORCED.with(|hook| *hook.borrow_mut() = None);
+        let taken = (exporter.sent(), std::fs::read_to_string(&cursor).ok(), exporter.out_since.load(Ordering::Acquire));
+        let seen = lock(&seen).clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            seen,
+            [(5, None), (5, None)],
+            "the export was not forced to the disk once a pass, before its position was saved"
+        );
+        assert_eq!(refused, (0, false, true), "a file the disk refused moved the position, or is not out");
+        assert_eq!(taken, (5, Some("5".to_string()), 0));
+    }
+
+    /// The next connection to `collector`, within the wait of these tests.
+    fn accepted(collector: &std::net::TcpListener) -> std::net::TcpStream {
+        collector.set_nonblocking(true).expect("nonblocking");
+        let deadline = std::time::Instant::now() + FILES_WAIT;
+        loop {
+            match collector.accept() {
+                Ok((c, _)) => {
+                    c.set_nonblocking(false).expect("blocking");
+                    c.set_read_timeout(Some(FILES_WAIT)).expect("a read's wait");
+                    return c;
+                }
+                Err(_) => {
+                    assert!(std::time::Instant::now() < deadline, "the sender never connected");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// A SYSLOG LINE IS HANDED OVER ONCE ITS CONNECTION HAS STOOD TWO SECONDS
+    /// AFTER IT, on a connection long up as on a new one. A collector takes a
+    /// line, and the position moves two seconds later. It takes a second and
+    /// is gone within two: the position has not moved past it, and the next
+    /// connection is sent it again.
+    #[test]
+    fn a_syslog_line_is_handed_over_only_once_its_connection_has_stood_after_it() {
+        use std::io::Read;
+        let stands = Duration::from_secs(2);
+        let read = |mut from: &std::net::TcpStream, line: &str| {
+            let mut got = vec![0_u8; line.len()];
+            from.read_exact(&mut got).expect("a line");
+            assert_eq!(String::from_utf8_lossy(&got), line, "the line the collector was sent");
+        };
+        let line = |seq: u64, frame: &str| syslog::Line {
+            seq,
+            frame: frame.to_string(),
+        };
+        let collector = std::net::TcpListener::bind("127.0.0.1:0").expect("a collector");
+        let address = format!("127.0.0.1:{}", collector.local_addr().expect("its port").port());
+        let (to, _) = syslog::start_owing(address, false, None, None, Arc::default(), Duration::from_millis(300))
+            .expect("the sender starts");
+        let offered = std::time::Instant::now();
+        to.lines.send(line(7, "first")).expect("offered");
+        let one = accepted(&collector);
+        read(&one, "first");
+        until("the first line is handed over", || to.handed.below() == 8);
+        assert!(offered.elapsed() >= stands, "a line was counted handed over before it had stood two seconds");
+
+        let offered = std::time::Instant::now();
+        to.lines.send(line(8, "second")).expect("offered");
+        read(&one, "second");
+        // Time for the sender to look at the connection, and too little for
+        // the line to have stood.
+        std::thread::sleep(Duration::from_millis(1_200));
+        let below = to.handed.below();
+        let within = offered.elapsed();
+        drop(one);
+        assert!(within < stands, "the premise: the collector was held up for {within:?}");
+        assert_eq!(below, 8, "a line was counted handed over before it had stood two seconds");
+        let two = accepted(&collector);
+        read(&two, "second");
+        until("the second line is handed over", || to.handed.below() == 9);
+    }
+
+    /// THE BOUND IS NO MORE THAN A QUARTER OF THE FREE DISK, read at each
+    /// rotation: with room for the setting's share nothing goes, and once the
+    /// volume has four mebibytes free no more than one waits. Under a legal
+    /// hold none go, however little is free.
+    #[test]
+    fn what_waits_for_an_export_takes_no_more_than_a_quarter_of_the_free_disk() {
+        const MIB: u64 = 1 << 20;
+        let (dir, _) = files_dirs("unsent-free");
+        let exporter = an_exporter(&dir);
+        let exporters = std::slice::from_ref(&exporter);
+        let n = 12_000;
+        let (mut log, _) = a_log_of(n, 0);
+        let free = std::cell::Cell::new(Some(1 << 40));
+        let mut told = None;
+        let mut rotate = |log: &mut AuditLog| {
+            rotate_trail(log, exporters, DAY_MS - 1, Some(64), &|| free.get(), &mut told).expect("rotated");
+            (log.first_retained(), told)
+        };
+        assert_eq!(rotate(&mut log), (0, None), "a record went with room for all");
+        free.set(None);
+        assert_eq!(rotate(&mut log), (0, None), "a record went for a volume that could not be read");
+        free.set(Some(4 * MIB));
+        log.legal_hold(Realm(7), true, DAY_MS).expect("hold");
+        assert_eq!(rotate(&mut log), (0, Some((true, DAY_MS - 1))), "a held record went for the free disk");
+        log.legal_hold(Realm(7), false, DAY_MS).expect("lift");
+        let (first, _) = rotate(&mut log);
+        let kept: u64 = log.entries_from(first).iter().filter(|e| e.seq < n).map(stored_bytes).sum();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first > 0 && kept <= MIB, "{kept} bytes wait for the export with {} free", 4 * MIB);
+        assert!(kept > MIB / 10 * 9, "more went than the bound asks: {kept} bytes were kept of {MIB}");
+    }
+
+    /// The trail reads its own volume, which has some room where this runs.
+    #[test]
+    fn the_free_space_of_the_trails_volume_is_read() {
+        assert!(crate::volume_free_space(&std::env::temp_dir()).is_ok_and(|free| free > 0));
+    }
+
+    /// The lines a syslog sender that is played here has taken.
+    fn taken(rx: &Receiver<syslog::Line>) -> Vec<u64> {
+        rx.try_iter().map(|l| l.seq).collect()
+    }
+
+    /// A COLLECTOR IS SENT NOTHING `AHEAD` PAST THE SAVED POSITION, which is
+    /// what a new chain resumes past. The sender's channel and its backlog
+    /// are filled, four lines each, and drain to the collector before the
+    /// trail's next pass saves a position: it holds eight past what is saved,
+    /// the sum and no more, though there is room again and more records wait.
+    /// Once they are handed over, the next pass saves that and goes on.
+    #[test]
+    fn a_syslog_collector_is_never_sent_more_than_a_full_channel_and_backlog_past_the_saved_position() {
+        const EACH: usize = 4;
+        let (dir, _) = files_dirs("syslog-ahead");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (log, cipher) = a_log_of(30, 365);
+        let (tx, rx) = sync_channel(EACH);
+        let handed: Arc<syslog::Handed> = Arc::default();
+        let mut exporter = an_exporter(&dir);
+        exporter.sink = Sink::Syslog(syslog::Outbox {
+            lines: tx,
+            handed: Arc::clone(&handed),
+            ahead: 2 * EACH as u64,
+        });
+        let mut pass = || {
+            exporter.export(&log, cipher.as_ref(), SubjectExport::Resolved);
+            exporter.saved
+        };
+        assert_eq!(pass(), 0, "a position was saved past lines that are only queued");
+        let mut backlog = taken(&rx);
+        assert_eq!(backlog, [0, 1, 2, 3], "the channel was not filled");
+        assert_eq!(pass(), 0, "a position was saved past lines that are only queued");
+        // Both full: the collector takes the backlog, and then the channel.
+        backlog.extend(taken(&rx));
+        assert_eq!(backlog, [0, 1, 2, 3, 4, 5, 6, 7], "the backlog and the channel were not both filled");
+        let saved = pass();
+        assert_eq!(saved, 0, "a position was saved with nothing handed over");
+        assert_eq!(taken(&rx), Vec::<u64>::new(), "a line went further past the saved position than a new chain resumes");
+        handed.below.store(8, Ordering::Release);
+        assert_eq!(pass(), 8, "what was handed over is not saved");
+        assert_eq!(taken(&rx), [8, 9, 10, 11], "the export did not go on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chain that starts further past the saved position than lines are
+    /// sent is exported all the same, as after a quarantine: with no line left
+    /// to stand, its start is saved and the lines follow.
+    #[test]
+    fn a_chain_that_starts_far_past_a_syslog_position_is_sent_from_its_start() {
+        let (dir, _) = files_dirs("syslog-far");
+        let (mut log, cipher) = a_log_of(30, 0);
+        log.append(2 * DAY_MS, Realm(7), None, None, AuditEvent::tls_refused()).expect("appended");
+        log.sync().expect("synced");
+        assert_eq!(log.rotate(DAY_MS).expect("rotated"), 30);
+        let (tx, rx) = sync_channel(100);
+        let mut exporter = an_exporter(&dir);
+        exporter.sink = Sink::Syslog(syslog::Outbox {
+            lines: tx,
+            handed: Arc::default(),
+            ahead: 8,
+        });
+        exporter.export(&log, cipher.as_ref(), SubjectExport::Resolved);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(taken(&rx), [30, 31], "the chain was not sent from its start");
+        assert_eq!(exporter.saved, 30, "its start was not saved before its lines were sent");
+    }
+
+    /// A NEW CHAIN NEVER GIVES A COLLECTOR A SEQUENCE NUMBER IT HAS SEEN: a
+    /// syslog target may have been sent a full backlog and a full channel past
+    /// its saved position, 200,000 lines, and a quarantine resumes past them,
+    /// with a cursor or before the first is saved.
+    #[test]
+    fn a_new_chain_resumes_past_what_a_syslog_collector_may_have_been_sent() {
+        let (dir, _) = files_dirs("floor");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = ExportTarget::Jsonl { path: None };
+        let syslog = ExportTarget::Syslog {
+            address: "127.0.0.1:514".into(),
+            tls: false,
+            ca: None,
+            server_name: None,
+        };
+        let unsaved = exported_floor(&dir, &[file.clone(), syslog.clone()]);
+        std::fs::write(dir.join("export-0.cursor"), "40").expect("a cursor");
+        std::fs::write(dir.join("export-1.cursor"), "30").expect("a cursor");
+        let files = exported_floor(&dir, &[file.clone(), file.clone()]);
+        let mixed = exported_floor(&dir, &[file.clone(), syslog]);
+        let unnamed = exported_floor(&dir, &[file]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files, 40, "a file's position is where it stands");
+        assert_eq!(
+            (unsaved, mixed, unnamed),
+            (200_000, 200_030, 200_030),
+            "a new chain resumes where a syslog collector may have been sent lines"
+        );
     }
 }

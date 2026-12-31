@@ -1,0 +1,41 @@
+# A sort's words and END name a variable as they stand (`parser::words`). The
+# words that begin a clause or stand before an operand do not: where they stand
+# tells a server's reader a write from a read.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-end-names-no-variable"
+gate = "D3"
+what = "END names no variable without backticks, as before"
+file = "crates/engram-cypher/src/parser/words.rs"
+old = '''
+        "ORDER" | "ASC" | "ASCENDING" | "DESC" | "DESCENDING" | "END" | "STARTS" | "ENDS" | "CONTAINS"
+'''
+new = '''
+        "ORDER" | "ASC" | "ASCENDING" | "DESC" | "DESCENDING" | "STARTS" | "ENDS" | "CONTAINS"
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_sorts_words_and_end_name_a_variable"
+fn = "a_name_of_such_a_word_is_read_as_it_is_in_backticks"
+expect = "a word was not taken for a variable's name"
+
+[[canary]]
+name = "d3-with-names-a-variable"
+gate = "D3"
+what = "WITH names a variable too, so a SET that follows one is told for an operand and the write for a read"
+file = "crates/engram-cypher/src/parser/words.rs"
+old = '''
+        "ORDER" | "ASC" | "ASCENDING" | "DESC" | "DESCENDING" | "END" | "STARTS" | "ENDS" | "CONTAINS"
+'''
+new = '''
+        "ORDER" | "ASC" | "ASCENDING" | "DESC" | "DESCENDING" | "END" | "STARTS" | "ENDS" | "CONTAINS" | "WITH"
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_sorts_words_and_end_name_a_variable"
+fn = "a_write_after_such_a_name_is_told_for_a_write"
+expect = "a word that tells a write from a read named a variable: `MATCH (with) RETURN 1 AS one`"

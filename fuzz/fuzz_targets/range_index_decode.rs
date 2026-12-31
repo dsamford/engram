@@ -18,20 +18,20 @@ fuzz_target!(|data: &[u8]| {
     let rewritten = def.clone();
     if let Some(idx) = RangeIndex::from_bytes(data, def) {
         // Whatever decodes is what the encoder writes: a sidecar of today's
-        // format (v3) that loads writes itself back byte for byte (ledger
+        // format (v5) that loads writes itself back byte for byte (ledger
         // L-1714), so a decoder that accepts a layout the encoder never
         // writes — entries out of order, bytes past the last, a zoned
         // datetime's key that is a plain one's — fails here, not only one
         // that panics. A v1 file loads only when it skipped nothing and a
         // v2 file only when it holds no time and no datetime (ledger
-        // L-2254); each is written back as v3, which loads and writes itself
-        // back in turn.
+        // L-2254); each, and a v3 or v4 file, is written back as v5, which loads and
+        // writes itself back in turn.
         let again = idx.to_bytes();
-        if data.starts_with(b"ENGRIDX3") {
-            assert_eq!(again, data, "a v3 sidecar that loads does not write itself back byte for byte");
+        if data.starts_with(b"ENGRIDX5") {
+            assert_eq!(again, data, "a v5 sidecar that loads does not write itself back byte for byte");
         } else {
-            let back = RangeIndex::from_bytes(&again, rewritten).expect("an earlier sidecar's v3 rewrite loads");
-            assert_eq!(back.to_bytes(), again, "an earlier sidecar's v3 rewrite does not write itself back");
+            let back = RangeIndex::from_bytes(&again, rewritten).expect("an earlier sidecar's v5 rewrite loads");
+            assert_eq!(back.to_bytes(), again, "an earlier sidecar's v5 rewrite does not write itself back");
         }
     }
 });

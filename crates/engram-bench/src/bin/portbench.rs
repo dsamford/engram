@@ -116,6 +116,7 @@ fn main() {
             Some((d.to_string(), c.parse().ok()?))
         });
     let graph = if let Some((segdir, cache_bytes)) = &open_paged {
+        engram_graph::Graph::give_the_store_its_keys();
         let (store, cache) =
             engram_store::Store::open_paged_dir(std::path::Path::new(segdir), *cache_bytes)
                 .expect("open_paged_dir");

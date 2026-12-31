@@ -1,0 +1,53 @@
+# A walk holds its ends to the membership its label's columns were fetched
+# beside: a node given the label while the walk is under way has a wrong entry
+# in those columns, or none.
+#
+# The second takes each label's membership by the label's name, and not by asking
+# for its columns again: no hop folds a commit into a column a walk holds, so a
+# label asked again after the commit holds no column, and its new member is read
+# from its record, right.
+
+[[canary]]
+name = "d3-a-labelled-end-is-asked-of-the-label-as-it-stands"
+gate = "D3"
+what = "a walk asks its ends' label afresh at each end over columns it fetched at its first, so a node given the label inside the walk is bound at a value replaced before the statement began, or at none"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if !cols.members.as_ref().is_some_and(|m| graph.members_contains(m.view(), id)) {
+'''
+new = '''
+            if !graph.label_contains(label, id)? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walk_holds_its_ends_to_the_members_its_columns_were_read_beside"
+fn = "a_labelled_end_given_the_label_in_the_walk_is_not_bound_from_the_walks_columns"
+expect = "a value its node did not hold as it ran"
+
+[[canary]]
+name = "d3-an-unlabelled-end-is-asked-of-its-labels-as-they-stand"
+gate = "D3"
+what = "a walk of unlabelled ends takes each label's membership afresh at each end over columns it fetched at its first, so a node given the label inside the walk is bound at a value replaced before the statement began, or at none"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            for (members, columns) in cols.any.iter().flatten() {
+                if !graph.members_contains(members.view(), id) {
+'''
+new = '''
+            for (at, (_, columns)) in cols.any.iter().flatten().enumerate() {
+                let kept = graph.cached_prop_columns();
+                let labels: std::collections::BTreeSet<&String> =
+                    kept.iter().filter(|(_, p, presence)| !*presence && set.contains(p)).map(|(l, _, _)| l).collect();
+                let now = match labels.iter().nth(at) {
+                    Some(l) => graph.label_contains(l, id)?,
+                    None => false,
+                };
+                if !now {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walk_holds_its_ends_to_the_members_its_columns_were_read_beside"
+fn = "an_unlabelled_end_given_the_label_in_the_walk_is_read_from_its_record"
+expect = "a value its node did not hold as it ran"

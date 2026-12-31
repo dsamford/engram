@@ -11,7 +11,7 @@
 //!   stamp, over the graph's budget, a subset of the label, or a refused
 //!   view or an encrypted property;
 //! * `PROP_COLUMN_GATHERS_UNNOTED`, whole-label gathers begun without a note:
-//!   the re-stamp off, or a commit still publishing;
+//!   the re-stamp off;
 //! * `PROP_COLUMNS_RETIRED_UNSERVED`, kept columns a read retired before any
 //!   read served them.
 //!
@@ -88,10 +88,10 @@ fn a_column_over_the_graphs_budget_is_counted_not_kept() {
 }
 
 /// A whole-label walk that takes its stamp while a commit of its graph is
-/// publishing keeps nothing, and its columns are counted not kept, for that
-/// reason. With the re-stamp off (the default) the gather is counted as
-/// begun without a note, for that reason; with it on, the gather's bounded
-/// wait for the publishing commit runs out, and it is counted for that.
+/// publishing keeps nothing with the re-stamp off (the default): its columns
+/// are counted not kept, for that reason, and the gather as begun without a
+/// note. With the re-stamp on the gather files its note beside that commit,
+/// and its columns are kept.
 #[test]
 fn a_column_read_beside_a_publishing_commit_is_counted_not_kept() {
     for restamp in [false, true] {
@@ -111,7 +111,7 @@ fn a_column_read_beside_a_publishing_commit_is_counted_not_kept() {
         });
         g.set_commit_record_hook_for_test(Some(hook));
         let (n, bytes) = not_kept("publishing");
-        let (off, publishing) = (unnoted("off"), unnoted("publishing"));
+        let off = unnoted("off");
         std::thread::scope(|s| {
             let writer = Arc::clone(&g);
             s.spawn(move || {
@@ -125,15 +125,16 @@ fn a_column_read_beside_a_publishing_commit_is_counted_not_kept() {
             done.store(true, Ordering::Release);
         });
         g.set_commit_record_hook_for_test(None);
-        let (n2, bytes2) = not_kept("publishing");
-        assert!(n2 > n, "re-stamp {restamp}: a column read beside a publishing commit was not counted not kept");
-        assert!(bytes2 > bytes, "re-stamp {restamp}: its bytes were not counted");
         if restamp {
+            let kept = g.cached_prop_columns();
             assert!(
-                unnoted("publishing") > publishing,
-                "a gather whose wait for the publishing commit ran out was not counted"
+                kept.iter().any(|(l, p, presence)| l == "A" && p == "p" && !presence),
+                "a column read beside a publishing commit was not kept: {kept:?}"
             );
         } else {
+            let (n2, bytes2) = not_kept("publishing");
+            assert!(n2 > n, "a column read beside a publishing commit was not counted not kept");
+            assert!(bytes2 > bytes, "its bytes were not counted");
             assert!(unnoted("off") > off, "a gather with the re-stamp off was not counted as begun without a note");
         }
     }

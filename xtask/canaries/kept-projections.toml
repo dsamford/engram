@@ -1,0 +1,166 @@
+# The projections graph algorithms ran over: counted, held to one bound for the process, and let go of
+# under memory pressure, once outdated and for another's room, never by a realm that holds less.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-kept-projections-are-in-no-report"
+gate = "D3"
+what = "the memory report leaves out the projections a graph keeps, so they stand as memory nobody holds"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        (r.kept_projections, r.kept_projection_bytes) = self.kept_projections();
+'''
+new = '''
+        let _ = self.kept_projections();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_the_graphs_keep_of_their_projections_is_bounded_and_goes"
+fn = "a_kept_projection_is_in_the_report_and_goes_under_pressure"
+expect = "the report moves by what was kept"
+
+[[canary]]
+name = "d3-kept-projections-stay-under-pressure"
+gate = "D3"
+what = "the memory reclaim looks over the kept projections and takes none"
+file = "crates/engram-graph/src/algo/kept_projections.rs"
+old = '''
+    while out.alone < bytes {
+'''
+new = '''
+    while out.alone > bytes {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_the_graphs_keep_of_their_projections_is_bounded_and_goes"
+fn = "a_kept_projection_is_in_the_report_and_goes_under_pressure"
+expect = "the reclaim takes a projection nobody reads"
+
+[[canary]]
+name = "d3-kept-projections-are-taken-from-under-a-statement"
+gate = "D3"
+what = "the reclaim takes a projection a statement still reads, which frees nothing and has the next run build a second beside it"
+file = "crates/engram-graph/src/algo/kept_projections.rs"
+old = '''
+        self.built.alone()
+'''
+new = '''
+        self.built.alone() || self.at < u64::MAX
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "algo::kept_projections::tests::one_a_statement_reads_is_passed_over_until_it_is_done"
+expect = "one a statement reads was let go of under it"
+
+[[canary]]
+name = "d3-kept-projections-stand-past-their-commit"
+gate = "D3"
+what = "a projection from before its graph's last commit stays until that graph builds another"
+file = "crates/engram-graph/src/algo/kept_projections.rs"
+old = '''
+                std::mem::take(&mut *kept).into_iter().partition(|k| k.at == now);
+'''
+new = '''
+                std::mem::take(&mut *kept).into_iter().partition(|k| k.at <= now);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_the_graphs_keep_of_their_projections_is_bounded_and_goes"
+fn = "a_projection_from_before_a_commit_goes_at_the_next_look"
+expect = "one from before a commit goes at the reclaim's first look"
+
+[[canary]]
+name = "d3-kept-projections-have-a-bound-for-each-graph-alone"
+gate = "D3"
+what = "every graph keeps its projections whatever the others keep"
+file = "crates/engram-graph/src/algo/kept_projections.rs"
+old = '''
+    if total <= bound {
+'''
+new = '''
+    if total <= bound.max(u64::MAX - 1) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_the_graphs_keep_of_their_projections_is_bounded_and_goes"
+fn = "many_graphs_stay_under_the_one_bound_and_the_oldest_goes"
+expect = "ten graphs keep no more than the one bound"
+
+[[canary]]
+name = "d3-kept-projections-a-busy-realm-pushes-out-a-quiet-one"
+gate = "D3"
+what = "the oldest projection goes for a new one's room whatever its realm holds, so one tenant can push out every other's"
+file = "crates/engram-graph/src/algo/kept_projections.rs"
+old = '''
+            .filter(|of| of.0 == most && !of.1.is_empty())
+'''
+new = '''
+            .filter(|of| of.0 <= most && !of.1.is_empty())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_the_graphs_keep_of_their_projections_is_bounded_and_goes"
+fn = "a_realm_that_builds_without_end_pushes_out_its_own"
+expect = "lost its projection to a busier one"
+
+[[canary]]
+name = "d3-kept-projections-take-a-quarter-of-the-memory"
+gate = "D3"
+what = "the projections kept may hold a quarter of what the process may use"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    ceiling_bytes.unwrap_or(WHOLE_SHARES_FROM) / 16
+'''
+new = '''
+    ceiling_bytes.unwrap_or(WHOLE_SHARES_FROM) / 4
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "what_is_kept_for_speed_fits_the_ceiling"
+fn = "the_projections_kept_have_a_sixteenth_beside_them"
+expect = "of 2 GiB"
+
+[[canary]]
+name = "d3-kept-projections-go-in-the-order-they-came"
+gate = "D3"
+what = "a projection read a moment ago goes for another's room before one read long ago, since it was built first"
+file = "crates/engram-graph/src/algo/kept_projections.rs"
+old = '''
+        of.1.push((t.used.read.load(Relaxed), *number, t.bytes));
+'''
+new = '''
+        of.1.push((t.used.read.load(Relaxed).min(0), *number, t.bytes));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_the_graphs_keep_of_their_projections_is_bounded_and_goes"
+fn = "many_graphs_stay_under_the_one_bound_and_the_oldest_goes"
+expect = "one read a moment ago went before one that was not"
+
+[[canary]]
+name = "d3-kept-projections-one-nobody-is-served-takes-a-place"
+gate = "D3"
+what = "a run whose graph committed while it built puts out the projection that stands, for one no statement is served"
+file = "crates/engram-graph/src/algo/kept_projections.rs"
+old = '''
+        if !stands() {
+'''
+new = '''
+        if !stands() && at == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "algo::kept_projections::tests::one_its_graph_committed_past_takes_no_place"
+expect = "a projection nobody is served took the place of one that stands"

@@ -49,7 +49,7 @@ fn a_fresh_directory_is_encrypted_by_default_with_keys_generated_beside_it() {
     assert!(r.join("data.keys/keystore").exists(), "the keystore is not beside the data directory");
     assert!(!r.join("data/keystore").exists(), "a keystore inside the data directory");
     // Said among the boot's weakened defaults, not as a plain notice.
-    let weakened = engram_server::at_rest::weakened(&sec(""), &r.join("data"), None);
+    let weakened = engram_server::at_rest::weakened(&sec(""), &r.join("data"), None, None);
     assert!(
         weakened.iter().any(|n| n.starts_with("keys:") && n.contains("filesystem")),
         "generated keys beside the data are a weakened default and must say so: {weakened:?}"
@@ -115,7 +115,8 @@ fn a_plaintext_directory_keeps_working_until_it_opts_in_and_then_cannot_go_back(
     assert!(wal.windows(11).any(|w| w == b"from before"), "the old plaintext record is still the old record");
     assert!(!wal.windows(10).any(|w| w == b"sealed now"), "a write after opting in reached the WAL in plaintext");
     // And from here it is one-way.
-    assert!(prepare(&sec("[encryption]\nat_rest = false\n"), &r.join("data")).is_err());
+    let said = prepare(&sec("[encryption]\nat_rest = false\n"), &r.join("data")).err().expect("it is one-way");
+    assert!(said.contains("with encryption at rest off"), "refused for something else: {said}");
     let _ = std::fs::remove_dir_all(&r);
 }
 

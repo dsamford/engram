@@ -79,33 +79,44 @@ fn p(list: Value) -> BTreeMap<String, Value> {
 
 /// The production pick over a parameter list: the excluded ids are gone,
 /// a story without a chestnutBark is Unknown (dropped by WHERE), and the list is
-/// tested in place per candidate.
+/// tested in place per candidate. Each list is asked of a graph of its own, whose
+/// columns are cold: by the batch, by each candidate by itself, and again over
+/// the columns the first run kept.
 #[test]
 fn a_a_param_list_is_tested_in_place_with_the_three_valued_rule() {
-    let g = corpus();
+    const BY_BATCHES: &str = "interp.columnar walk judged a batch of its members";
     let src = "MATCH (st:Brook) WHERE st.topic = $topic AND NOT st.chestnutBark IN $existingIds RETURN st.chestnutBark AS id ORDER BY st.rank";
-    let (got, c) = traced(&g, src, p(ids(&["s-00", "s-04", "s-38", "nope"])));
-    let want: Vec<Vec<Value>> = (0..40i64)
-        .filter(|i| i % 2 == 0 && i % 13 != 12 && ![0, 4, 38].contains(i))
-        .map(|i| vec![Value::Str(format!("s-{i:02}"))])
-        .collect();
-    assert_eq!(got, want);
-    assert!(count_of(&c, IN_PLACE) >= 20, "{c:?}");
-    // A null in the list: a needle not found is Unknown, so NOT … IN drops
-    // every candidate but the ones found are still excluded — nothing stays.
-    let (got, _) = traced(
-        &g,
-        src,
-        p(Value::List((vec![s("s-02"), Value::Null]).into())),
-    );
-    assert_eq!(got, Vec::<Vec<Value>>::new());
-    // An empty list keeps every crime story — a null needle against `[]`
-    // is false, not Unknown, so NOT keeps the stories without a chestnutBark too.
-    let (got, _) = traced(&g, src, p(Value::List((Vec::new()).into())));
-    assert_eq!(got.len(), 20);
-    // A null list is Unknown for every candidate.
-    let (got, _) = traced(&g, src, p(Value::Null));
-    assert_eq!(got, Vec::<Vec<Value>>::new());
+    let but = |gone: &[i64]| -> Vec<Vec<Value>> {
+        let kept = (0..40i64).filter(|i| i % 2 == 0 && i % 13 != 12 && !gone.contains(i));
+        kept.map(|i| vec![Value::Str(format!("s-{i:02}"))]).collect()
+    };
+    let list = |of: Vec<Value>| Value::List(of.into());
+    // An empty list keeps every crime story: a null needle against `[]` is false,
+    // not Unknown, so NOT keeps the two without a chestnutBark too, each at its rank.
+    let bark = |i: i64| if i % 13 == 12 { Value::Null } else { Value::Str(format!("s-{i:02}")) };
+    let every: Vec<Vec<Value>> = (0..40).step_by(2).map(|i| vec![bark(i)]).collect();
+    let cases = [
+        ("a list", ids(&["s-00", "s-04", "s-38", "nope"]), but(&[0, 4, 38])),
+        // A needle not found is Unknown, so NOT … IN drops every candidate, and the
+        // ones found are excluded still: nothing stays.
+        ("a null in the list", list(vec![s("s-02"), Value::Null]), Vec::new()),
+        ("an empty list", list(Vec::new()), every),
+        ("a null list", Value::Null, Vec::new()),
+    ];
+    for (case, held, want) in cases {
+        for by_batches in [true, false] {
+            let g = corpus();
+            g.set_judged_by_batches(by_batches);
+            let (got, c) = traced(&g, src, p(held.clone()));
+            assert_eq!(got, want, "{case}, by batches: {by_batches}");
+            assert_eq!(count_of(&c, BY_BATCHES) > 0, by_batches, "the premise, {case}: {c:?}");
+            if case == "a list" {
+                assert!(count_of(&c, IN_PLACE) >= if by_batches { 1 } else { 20 }, "by batches: {by_batches}: {c:?}");
+            }
+            let (again, _) = traced(&g, src, p(held.clone()));
+            assert_eq!(again, want, "{case}, over the columns kept, by batches: {by_batches}");
+        }
+    }
 }
 
 /// A list the statement built (`collect`) is tested in place too; an

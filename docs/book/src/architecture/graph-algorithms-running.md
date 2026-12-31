@@ -65,8 +65,9 @@ anything is allocated, and refused with the numbers and the setting to change. I
 On the server program, a variable wins over a setting. An embedded database reads only its settings. A limit raised above
 its default is reported at boot. See [Environment variables](../reference/environment.md).
 
-**Memory.** A weighted projection is priced at about 24 bytes for each edge, and an undirected edge counts from both
-ends. So SSSP over a graph of 50 million undirected edges needs about 2.4 GB and is refused at the default.
+**Memory.** A run is priced at 40 bytes for each node (32 for `kShortestPaths`), 8 to 60 more for the algorithm's own state,
+and 8 for each edge, or 24 if it is weighted. An undirected edge counts from both ends. So SSSP over a graph of 50 million undirected edges needs about 2.4 GB and is refused at the default. The
+[tuning guide](../reference/tuning.md#an-algorithm-is-refused-for-its-size) says when to raise the limit, and how far.
 
 Each edge takes its own weight, so parallel edges between two nodes keep theirs apart.
 
@@ -83,9 +84,9 @@ every limit is each node's degree counted.
 |---|---|---|
 | What it is | A copy of the graph as it is | A measurement of the graph at `asOf` |
 | When the graph changes | Rebuilt | Kept. `result.list` reports `stale`. |
-| How many | At most two per graph, within twice the memory limit | As many as fit the budget |
-| When it goes | The graph's next commit | `drop`, `mutate` with the same key, or eviction, oldest `asOf` first |
-| After a restart | Gone | Gone |
+| How many | At most two per graph, and all graphs together within a sixteenth of the server's memory. A larger one is built for each run | As many as fit the budget |
+| When it goes | The graph's next commit, or when memory is short | `drop`, `mutate` with the same key, or eviction, oldest `asOf` first |
+| After a restart | Gone | Gone, unless it was [kept](../reference/procedures-algorithms.md#keep-a-result-over-a-restart) |
 
 **Projections** are kept between statements while their graph commits nothing. Another tenant's commits do not matter. A
 transaction with writes neither uses nor keeps one. A projection weighted by an encrypted property is never kept. Within
@@ -104,7 +105,7 @@ An algorithm uses the same executor and the same budget as [any other step](./co
 
 | Uses several threads | Runs on one |
 |---|---|
-| PageRank, label propagation, triangle count, local clustering | BFS, SSSP, WCC, SCC, Louvain, degree, closeness, betweenness, k shortest paths |
+| PageRank, ArticleRank, eigenvector centrality, label propagation, triangle count, local clustering, node similarity, k nearest neighbours | BFS, SSSP, WCC, SCC, Louvain, degree, closeness, betweenness, k shortest paths, A\* |
 
 Four things limit the threads:
 
@@ -135,12 +136,12 @@ root of the number of edges, not the square of its degree.
 
 ## What is absent
 
-- Results are not saved to disk.
 - A changed graph is projected again from the start. Nothing is updated in place.
 - The query planner does not read algorithm results. If it did, the same query could plan differently on two equal
   databases, depending on which procedure had been called.
-- Betweenness is exact. There is no sampled form, and one over the limit is refused, not approximated.
-- There is no eigenvector centrality, ArticleRank, A\*, node similarity or k-nearest-neighbours.
+- Nothing is approximated unless the call asks for it, with `samplingSize` for betweenness or `sampleRate` for `knn`. A run
+  over the limit is refused.
+- There are no `filtered` forms of the similarity algorithms.
 - Triangle count treats the graph as undirected. So does the clustering coefficient, unless `graphalytics: true`.
 - SCC uses Kosaraju's method and not Tarjan's. Tarjan's is recursive by nature, and a graph within the node limit would
   overflow the stack.

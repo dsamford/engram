@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use engram_authz::LimitConfig;
 use engram_bolt::{Decoder, Pack};
 use engram_cypher::Value;
 use engram_key::{Namespace, Realm};
@@ -89,8 +90,10 @@ fn lit(p: &Path) -> String {
 /// `realm_two`, and otherwise served only once a statement declares it. An
 /// audit trail is kept, so a LOGON's answer waits for its record, as a
 /// default install's does. The server serves TLS, as a deployment does, and
-/// `sam` administers over it with `admin_step_up` off.
-fn config(d: &Dirs, realm_two: bool) -> SecurityConfig {
+/// `sam` administers over it with `admin_step_up` off. Realm 1 has as many
+/// readers beside `alice` as its slow statements on `workers` workers take
+/// ([`noisy_readers`]), each with `alice`'s rights.
+fn config(d: &Dirs, realm_two: bool, workers: usize) -> SecurityConfig {
     let phc = engram_authz::hash_password("pw", &engram_crypto::SystemKeyRng::new(), (64, 1, 1)).expect("hash");
     std::fs::write(d.p("secrets/pw.phc"), format!("{phc}\n")).expect("write");
     let verifier = format!("'file:{}'", d.p("secrets/pw.phc").display());
@@ -111,23 +114,48 @@ fn config(d: &Dirs, realm_two: bool) -> SecurityConfig {
         pki().tls_section(),
         if realm_two { "[[namespace]]\nrealm = 2\nnamespace = 1\n\n" } else { "" },
     );
-    for (who, realms, roles) in [
-        ("alice", "[1]", "[\"one\"]"),
+    let noisy = noisy_readers(workers);
+    let noisy = noisy.iter().map(|who| (who.as_str(), "[1]", "[\"one\"]"));
+    for (who, realms, roles) in noisy.chain([
         ("bob", "[2]", "[\"two\"]"),
         ("tad", "[1]", "[\"tenant_admin:1\"]"),
         ("sam", "[]", "[\"server_admin\"]"),
-    ] {
+    ]) {
         text.push_str(&format!(
             "[[auth.local]]\nsubject = \"{who}\"\nverifier = {verifier}\nrealms = {realms}\nroles = {roles}\n"
         ));
     }
-    SecurityConfig::parse(&text).expect("the test configuration parses")
+    let sec = SecurityConfig::parse(&text).expect("the test configuration parses");
+    assert_eq!(sec.limits.limits, LimitConfig::default(), "the slow statements are counted by the limits served by default");
+    sec
+}
+
+/// The slow statements realm 1 runs on a server of `workers` workers: one a
+/// worker, up to as many as a realm may have running at once
+/// (`realm_concurrent_statements`). Past that the server refuses them, and no
+/// realm holds more workers than it admits statements.
+fn slow_statements(workers: usize) -> usize {
+    match LimitConfig::default().realm_concurrent_statements as usize {
+        0 => workers,
+        most => workers.min(most),
+    }
+}
+
+/// Realm 1's readers its slow statements are spread over, `alice` first: as many
+/// as it takes for none to run more at once than one principal may
+/// (`concurrent_statements`), which is fewer than a large host has workers.
+fn noisy_readers(workers: usize) -> Vec<String> {
+    let readers = match LimitConfig::default().concurrent_statements as usize {
+        0 => 1,
+        most => slow_statements(workers).div_ceil(most).max(1),
+    };
+    (1..=readers).map(|n| if n == 1 { "alice".to_string() } else { format!("alice{n}") }).collect()
 }
 
 /// A server with `workers` engine workers, serving both realms from its
 /// file, on its own port.
 fn serve(d: &Dirs, workers: usize) -> SocketAddr {
-    serve_with(config(d, true), workers)
+    serve_with(config(d, true, workers), workers)
 }
 
 fn serve_with(sec: SecurityConfig, workers: usize) -> SocketAddr {
@@ -135,6 +163,10 @@ fn serve_with(sec: SecurityConfig, workers: usize) -> SocketAddr {
     let addr = listener.local_addr().expect("addr");
     let cfg = ServerConfig {
         workers,
+        // The share is judged here, of a pool that is these and no more: a
+        // standby worker called for realm 2's session answers it whatever the
+        // share does.
+        standby_workers: Some(0),
         security: Some(Arc::new(sec)),
         read_timeout: Some(Duration::from_secs(60)),
         ..ServerConfig::default()
@@ -290,20 +322,23 @@ fn pipelined(addr: SocketAddr, who: &str, n: i64) -> Stream {
     sock
 }
 
-/// Whether nothing has come back on `sock` — no SUCCESS, FAILURE or RECORD —
-/// and its connection is still open: its statement is still running, or
-/// still waiting for a worker.
-fn unanswered(sock: &mut Stream) -> bool {
-    matches!(sock.answered_within(Duration::from_millis(50)), Ok(false))
-}
-
-/// The positive control: every one of the neighbour's statements is still
-/// unanswered, so nothing stopped them to make room while the quiet realm
-/// was measured — a statement refused, cancelled or ended early would have
-/// let any bound pass.
+/// The positive control: nothing has come back for any of the neighbour's
+/// statements, no SUCCESS, FAILURE or RECORD, and each connection is still open:
+/// the statement is running, or waiting for a worker. So nothing stopped them to
+/// make room while the quiet realm was measured — a statement refused, cancelled
+/// or ended early would have let any bound pass. One answered is named with what
+/// it was answered.
 fn still_running(noisy: &mut [Stream]) {
     for (i, sock) in noisy.iter_mut().enumerate() {
-        assert!(unanswered(sock), "realm 1's slow statement {i} was answered: it did not hold its worker throughout");
+        let said = match sock.answered_within(Duration::from_millis(50)) {
+            Ok(false) => continue,
+            Ok(true) => match read_one(sock) {
+                Some((tag, fields)) => format!("0x{tag:02X} {fields:?}"),
+                None => "a message cut short".to_string(),
+            },
+            Err(e) => format!("the connection closed: {e}"),
+        };
+        panic!("realm 1's slow statement {i} was answered: it did not hold its worker throughout ({said})");
     }
 }
 
@@ -353,7 +388,8 @@ fn the_default_is_an_engine_worker_per_cpu_available() {
     assert_eq!(ServerConfig::from_env().workers, cores, "with ENGRAM_SERVER_WORKERS unset");
 }
 
-/// The G4 latency bound. Realm 1 opens a session per worker and runs a
+/// The G4 latency bound. Realm 1 opens a session per worker, over as many
+/// principals as it takes ([`noisy_readers`]), and runs a
 /// statement that does not end on every one of them; realm 2 logs on while
 /// they run, and its `RETURN 1` is answered, its 99th percentile under
 /// [`P99_BOUND`].
@@ -365,7 +401,8 @@ fn a_long_statement_in_one_realm_does_not_stall_another_realms_short_query() {
     let workers = ServerConfig::default().workers.max(2);
     let d = Dirs::new("stall");
     let addr = serve(&d, workers);
-    let mut noisy: Vec<Stream> = (0..workers).map(|_| open(addr, "alice")).collect();
+    let readers = noisy_readers(workers);
+    let mut noisy: Vec<Stream> = readers.iter().cycle().take(slow_statements(workers)).map(|who| open(addr, who)).collect();
     start_slow(&mut noisy);
 
     let mut quiet = open(addr, "bob");
@@ -488,7 +525,7 @@ fn one_realm_cannot_occupy_every_worker() {
 #[test]
 fn a_realm_declared_by_statement_divides_the_workers_too() {
     let d = Dirs::new("declared");
-    let addr = serve_with(config(&d, false), 3);
+    let addr = serve_with(config(&d, false, 3), 3);
     let mut sam = open(addr, "sam");
     assert_eq!(answered(&mut sam, "CREATE NAMESPACE 1 AS OVERLAY FOR REALM 2"), Vec::<Vec<Value>>::new());
     let mut noisy: Vec<Stream> = (0..3).map(|_| open(addr, "alice")).collect();

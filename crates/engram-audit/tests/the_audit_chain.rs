@@ -10,7 +10,7 @@ use engram_audit::{
     Actor, AuditCipher, AuditError, AuditEvent, AuditLog, Beacon, BeaconCheck, BeaconStore, EventClass,
     FileBeacons, GROUP_LOGIN_PARTIES, GROUP_SESSION_SOURCES, Held, KeyRingCipher, LetGo, MemoryBeacons,
     PARTIES_HELD, PARTY_GROUPS, Party, Retention, SOURCE_ISSUER, SchemaName, StatementDigest, SubjectExport,
-    Subjects, check_against, json_line, rfc3339, syslog_frame, verify_file,
+    Subjects, check_against, json_line, rfc3339, stored_bytes, syslog_frame, verify_file,
 };
 use engram_crypto::{
     DeterministicKeyRng, KeyEpoch, KeyId, KeyRing, KeyRingConfig, KeyRng, KeyTable,
@@ -92,6 +92,17 @@ fn a_record_round_trips_and_no_payload_reaches_the_chain_unsealed() {
             vec![("client_ca".into(), "41d0".into()), ("crls".into(), "e3b0".into())],
         ),
         AuditEvent::key("rotate", T, 2),
+        AuditEvent::Import(Box::new(engram_audit::ImportAccess {
+            graph: SchemaName("7/3".into()),
+            file: "people.csv".into(),
+            openings: 5,
+            bytes: 1,
+            records: 2,
+            left_out: 3,
+            same_headers: 4,
+            ended: "read to its end".into(),
+            statement: digest(8),
+        })),
     ];
     let mut seqs = Vec::new();
     for (i, e) in events.iter().enumerate() {
@@ -105,7 +116,7 @@ fn a_record_round_trips_and_no_payload_reaches_the_chain_unsealed() {
     }
     // Nothing identifying, and none of the record's text, is in the chain.
     for e in log.entries_from(0) {
-        for needle in [&b"alice"[..], b"corp.example", b"salary", b"engram.toml"] {
+        for needle in [&b"alice"[..], b"corp.example", b"salary", b"engram.toml", b"people.csv"] {
             assert!(
                 !e.payload.windows(needle.len()).any(|w| w == needle),
                 "seq {} carries {:?} in plaintext",
@@ -2846,5 +2857,176 @@ fn the_holds_that_keep_a_subjects_records_are_the_held_realms_its_erasure_reache
         assert_eq!(asked, reached, "{subject}@{issuer}: the holds asked are not where its erasure reached");
         assert!(!asked.is_empty(), "the control: {subject}@{issuer} is named under a hold");
         assert_eq!(log.held_naming(issuer, subject, &every), Vec::<Realm>::new(), "{subject}@{issuer} is erased");
+    }
+}
+
+/// A log of `n` records in realm 7, each past its retention once a second has
+/// gone by, and what each takes of the chain's file.
+fn expired_log(n: u64) -> (AuditLog, u64) {
+    let table = Arc::new(MemoryKeyTable::new());
+    let mut log = AuditLog::in_memory(
+        cipher(&ring(&table)),
+        rng(3),
+        Retention {
+            default_ms: 1_000,
+            per_class: BTreeMap::new(),
+        },
+        Box::new(MemoryBeacons::default()),
+        1_000,
+    );
+    for i in 0..n {
+        log.record(i, T, None, Some(i), AuditEvent::tls_refused()).expect("r");
+    }
+    let each = stored_bytes(&log.entries_from(0)[0]);
+    assert!(log.entries_from(0).iter().all(|e| stored_bytes(e) == each), "the fixture: records of one size");
+    (log, each)
+}
+
+/// AT THE BOUND THE OLDEST UNSENT GO, AND THE CHAIN NAMES THEM (ledger
+/// L-2766): the first target has been sent two of ten records past their
+/// retention, the second all, and four may wait. Four stay; records 2 to 5
+/// go, named for the first target alone in a record written before the
+/// rotation's own.
+#[test]
+fn at_the_bound_the_oldest_unsent_records_go_and_the_chain_names_them() {
+    let (mut log, each) = expired_log(10);
+    let done = log.rotate_exported(50_000, &[2, 10], 4 * each).expect("rotate");
+    assert_eq!(
+        (done.dropped, log.first_retained(), done.unsent_bytes),
+        (6, 6, 4 * each),
+        "the bound does not hold: {done:?}"
+    );
+    assert_eq!(done.lost, [(0, 2, 6)], "what went unsent, and for whom");
+    assert_eq!(done.unattested, None);
+    let events: Vec<AuditEvent> = (10..log.len()).map(|s| log.read(s).expect("opens").event).collect();
+    assert_eq!(
+        events,
+        [
+            AuditEvent::ExportLost {
+                target: 0,
+                from: 2,
+                below: 6,
+            },
+            AuditEvent::Rotated { below: 6 },
+        ],
+        "the chain does not name what went unsent"
+    );
+    assert!(matches!(log.verify(), ChainVerify::Intact { .. }));
+}
+
+/// Within the bound nothing unsent goes, and what every target was sent does.
+#[test]
+fn within_the_bound_a_rotation_stops_at_the_first_unsent_record() {
+    let (mut log, each) = expired_log(10);
+    let done = log.rotate_exported(50_000, &[8, 3], 7 * each).expect("rotate");
+    assert_eq!((done.dropped, log.first_retained()), (3, 3), "rotated past what an export was not sent: {done:?}");
+    assert_eq!((done.lost, done.unsent_bytes), (Vec::new(), 7 * each));
+    let done = log.rotate_exported(50_001, &[10, 10], 7 * each).expect("rotate");
+    assert_eq!((done.dropped, done.lost, done.unsent_bytes), (7, Vec::new(), 0), "sent, they go");
+}
+
+/// UNDER A LEGAL HOLD NOTHING GOES, sent or not, and not at the bound: it is
+/// passed, and the rotation says by how much. Released, the bound holds.
+#[test]
+fn a_legal_hold_keeps_unsent_records_past_the_bound() {
+    let (mut log, each) = expired_log(10);
+    log.legal_hold(T, true, 20_000).expect("hold");
+    let len = log.len();
+    // The hold's own record is not past its retention.
+    let done = log.rotate_exported(20_500, &[2], 4 * each).expect("rotate");
+    assert_eq!((done.dropped, log.first_retained()), (0, 0), "a held record went at the bound");
+    assert_eq!((done.unsent_bytes, done.lost), (8 * each, Vec::new()), "how far past the bound");
+    assert_eq!(log.len(), len, "nothing went, so nothing is recorded");
+    log.legal_hold(T, false, 20_600).expect("lift");
+    let done = log.rotate_exported(20_700, &[2], 4 * each).expect("rotate");
+    assert_eq!((done.dropped, done.lost), (6, vec![(0, 2, 6)]), "released, the bound holds");
+}
+
+/// What an export was not sent is a record of the trail's own: the target by
+/// its place, and the records. It round-trips, and syslog says it as a
+/// warning. One that names none is one no build writes.
+#[test]
+fn an_export_lost_record_names_its_target_and_its_range() {
+    use engram_audit::open_entry;
+    let table = Arc::new(MemoryKeyTable::new());
+    let c = cipher(&ring(&table));
+    let mut log = memory_log(Arc::clone(&c));
+    let lost = AuditEvent::ExportLost {
+        target: 1,
+        from: 40,
+        below: 52,
+    };
+    assert_eq!((lost.class(), lost.name()), (EventClass::Privileged, "export_lost"));
+    let seq = log.record(1_000, T, None, None, lost.clone()).expect("recorded");
+    assert_eq!(log.read(seq).expect("opens").event, lost);
+    let e = &log.entries_from(seq)[0];
+    let rec = open_entry(c.as_ref(), e).expect("open");
+    let line = json_line(e, &rec, &|_| None, SubjectExport::Resolved);
+    assert!(
+        line.contains("\"event\":\"export_lost\"") && line.contains("\"export_target\":1,\"from\":40,\"below\":52"),
+        "{line}"
+    );
+    let frame = syslog_frame(&rec, &line, "host", 1);
+    assert!(frame.contains(" <108>1 "), "a loss is a warning: {frame}");
+    let none = log.record(
+        2_000,
+        T,
+        None,
+        None,
+        AuditEvent::ExportLost {
+            target: 1,
+            from: 40,
+            below: 40,
+        },
+    );
+    assert!(log.read(none.expect("appended")).is_err(), "a loss of no record was read back");
+}
+
+/// A QUARANTINE THAT SKIPS NUMBERS SAYS WHICH, AND ONLY THEN (ledger L-2766):
+/// a chain of three resumed at a hundred, for what an export may have sent
+/// on, names three to a hundred in the record after its own. Resumed where the
+/// old one ended, it skips nothing and says nothing.
+#[test]
+fn a_quarantine_names_the_numbers_it_skips() {
+    let table = Arc::new(MemoryKeyTable::new());
+    let r = ring(&table);
+    for (floor, skipped) in [(100, Some(3)), (2, None)] {
+        let dir = Dir::new(&format!("skips-{floor}"));
+        let other = Dir::new(&format!("skips-{floor}-beacons"));
+        let (wal, beacons) = (dir.0.join("audit.wal"), other.0.join("beacons"));
+        let mut log = durable(&wal, &r, &beacons).expect("open");
+        for i in 0..3 {
+            log.record(i, T, None, None, AuditEvent::privileged("TRACE")).expect("r");
+        }
+        log.beacon().expect("beacon");
+        drop(log);
+        let (log, q) = AuditLog::quarantine(
+            &wal,
+            cipher(&r),
+            rng(3),
+            Retention::default(),
+            Box::new(FileBeacons::new(&beacons)),
+            100,
+            9_000,
+            floor,
+        )
+        .expect("quarantine");
+        let start = floor.max(3);
+        assert_eq!((q.resumes_at, q.skipped_from), (start, skipped));
+        assert!(matches!(log.read(start).expect("opens").event, AuditEvent::Quarantined { resumes_at, .. } if resumes_at == start));
+        let next = log.read(start + 1).map(|r| r.event).ok();
+        let named = skipped.map(|from| AuditEvent::NumbersSkipped { from, below: start });
+        assert_eq!(next, named, "the new chain does not say which numbers it skipped");
+        if let Some(event) = &named {
+            let e = &log.entries_from(start + 1)[0];
+            let line = json_line(e, &log.read(e.seq).expect("opens"), &|_| None, SubjectExport::Resolved);
+            assert_eq!((event.class(), event.name()), (EventClass::Privileged, "numbers_skipped"));
+            assert!(
+                line.contains("\"event\":\"numbers_skipped\"") && line.contains("\"from\":3,\"below\":100"),
+                "{line}"
+            );
+        }
+        drop(log);
+        assert!(durable(&wal, &r, &beacons).is_ok(), "the new chain does not open");
     }
 }

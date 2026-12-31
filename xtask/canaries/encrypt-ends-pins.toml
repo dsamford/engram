@@ -1,0 +1,77 @@
+# An ENCRYPT ends the pins taken before it, and no pin is taken for longer than the longest.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-pin-outlives-an-encrypt"
+gate = "D3"
+what = "a pin taken before an ENCRYPT keeps the property's values in the clear until it expires"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            self.end_the_pins();
+'''
+new = '''
+            if self.view_ts().is_some() {
+                self.end_the_pins();
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_encrypt_ends_the_pins_before_it"
+fn = "a_pin_before_an_encrypt_ends_with_it_and_its_reader_is_told_why"
+expect = "a pin outlived the ENCRYPT of a property it reads in the clear"
+
+[[canary]]
+name = "d3-a-pin-is-taken-for-any-time"
+gate = "D3"
+what = "a pin asks for any time and gets it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if ttl_ms > most {
+'''
+new = '''
+        if most == 0 && ttl_ms > most {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_encrypt_ends_the_pins_before_it"
+fn = "no_pin_is_taken_for_longer_than_the_longest"
+expect = "at most 86400 seconds"
+
+[[canary]]
+name = "d3-an-encrypt-leaves-its-graphs-texts"
+gate = "D3"
+what = "the statements a graph was sent before an ENCRYPT stay in a worker's cache, their literals in the clear"
+file = "crates/engram-server/src/ends.rs"
+old = '''
+            cache.let_go_of_scope((realm.0, ns.0));
+'''
+new = '''
+            cache.let_go_of_scope((realm.0, ns.0 + 100));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::an_encrypt_lets_go_of_the_texts_its_graph_was_sent"
+expect = "a text sent before an ENCRYPT is kept after it"
+
+[[canary]]
+name = "d3-the-longest-pin-is-not-the-files"
+gate = "D3"
+what = "a server takes pins for longer than its configuration file says"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        security.as_ref().map_or(engram_graph::DEFAULT_SNAPSHOT_PIN_MAX_SECS, |s| s.limits.snapshot_pin_max_secs).saturating_mul(1000),
+'''
+new = '''
+        security.as_ref().map_or(0, |s| s.limits.snapshot_pin_max_secs).max(engram_graph::DEFAULT_SNAPSHOT_PIN_MAX_SECS).saturating_mul(1000),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_longest_pin_is_the_one_the_file_names"
+fn = "a_pin_is_taken_for_as_long_as_the_file_says_and_no_longer"
+expect = "a pin longer than the file's longest was taken"

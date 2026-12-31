@@ -9,6 +9,7 @@ incidents. Security comes first: accounts, TLS and the audit trail are set in th
 |---|---|
 | This page | Start, check, stop, upgrade, size, and what to do in an incident |
 | [Background work](./operations-maintenance.md) | What the maintenance threads do, and how to checkpoint |
+| [The built-in embedder](./operations-built-in-embedder.md) | How to answer `ai.text.embed` without a model server |
 | [Embedding providers](./operations-embedding-providers.md) | How to connect `ai.text.embed` to a model server |
 | [Backup and restore](./backup-restore.md) | Runbooks for both |
 | [Durability and recovery](./durability.md) | Storage modes, and what a crash costs |
@@ -123,7 +124,7 @@ With one, it is beside the configuration file, named after the chain, unless `[a
 **A newer version may change the files, and an older one may then refuse them. Your copy from before is the only way
 back.**
 
-1. Read the [release notes](../release-notes.md). The [changelog](https://github.com/dsamford/engram/blob/main/CHANGELOG.md)
+1. Read the [release notes](../release-notes-0-3-2.md). The [changelog](https://github.com/dsamford/engram/blob/main/CHANGELOG.md)
    has the detail, and the notes for versions you skip.
 2. Verify the new binary: see [Security posture](./security.md).
 3. Take a [backup](./backup-restore.md), or stop the server and copy its directory. Copy the keys and the audit trail
@@ -134,6 +135,11 @@ back.**
    are built again.
 
 To go back, stop the new version and start the old one **on the copy**. Writes made since the upgrade are lost.
+
+If you start an old version on data a newer one has written, it may meet a value it does not know. A value written by a
+newer version can't be read by the older one, and its node can't be changed or deleted there either: go back to the newer
+version and remove or convert the value. A value whose bytes are damaged is named and refused in the same way; the way out
+today is a backup.
 
 ## Sizing
 
@@ -187,6 +193,19 @@ key events, and reads of columns marked `AUDIT READS`. Statements that were allo
 | `/healthz` says `degraded: thread(s)` | A server thread failed. Keep the log, report it, and restart |
 | The store's disk fills | `engram_store_volume_free_bytes`. Compaction needs free space to reclaim any: add space, or restore to a larger volume |
 | `engram_server_history_purge_held_ms` above 0 | A long reader keeps erased values on disk. End it |
+
+## When a scheduled backup does not run
+
+`engram_backup_last_round_not_run` has a series for each reason, and is 1 for the one that holds. The log's warning gives the figures.
+
+| `reason` | meaning | what to do |
+|---|---|---|
+| `room` | the volume has no room for the copy and the reserve | if the warning says that only the oldest backup is in the way, move that one elsewhere. Otherwise enlarge the volume, or lower `--backup-keep` or `--backup-reserve-mb` |
+| `merge` | a compaction ran for more than two hours | wait: the round begins once it has ended |
+| `failed` | the backup failed, or its start could not be put on the audit trail | read the log, then run `BACKUP STORE`, or wait for the next regular round |
+| `none` | the last round ran, or none was due | nothing |
+
+After `room` or `merge` the server tries again within the hour. `engram_backup_next_due_timestamp_seconds` says when.
 
 ## What does not exist
 

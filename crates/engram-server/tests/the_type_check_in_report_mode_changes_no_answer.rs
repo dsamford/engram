@@ -108,12 +108,13 @@ fn report_mode_counts_and_names_what_neo4j_refuses_and_answers_as_off_does() {
 
 #[test]
 fn a_type_check_other_than_off_or_report_refuses_the_configuration() {
-    for good in ["off", "report"] {
+    for good in ["off", "report", "refuse"] {
         let text = format!("{}\n[diagnostics]\ntype_check = \"{good}\"\n", pki().unauthenticated_config());
         assert!(SecurityConfig::parse(&text).is_ok(), "type_check = {good:?} is taken");
     }
     for bad in ["enforce", "Report", "on", ""] {
         let text = format!("{}\n[diagnostics]\ntype_check = \"{bad}\"\n", pki().unauthenticated_config());
-        assert!(SecurityConfig::parse(&text).is_err(), "type_check = {bad:?} was taken");
+        let refused = SecurityConfig::parse(&text).err().unwrap_or_else(|| panic!("type_check = {bad:?} was taken"));
+        assert!(format!("{refused:?}").contains("diagnostics.type_check is"), "refused for something else: {refused:?}");
     }
 }

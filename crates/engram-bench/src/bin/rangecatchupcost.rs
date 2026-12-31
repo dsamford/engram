@@ -133,6 +133,7 @@ fn run(g: &Graph, q: &str) {
 }
 
 fn open(dir: &Path, cache_bytes: usize) -> (Store, Arc<BlockCache>) {
+    engram_graph::Graph::give_the_store_its_keys();
     Store::open_paged_dir_with_wal(dir, cache_bytes, &dir.join("engram.wal"))
         .unwrap_or_else(|e| panic!("open the paged directory {}: {e}", dir.display()))
 }

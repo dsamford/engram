@@ -690,7 +690,9 @@ impl Analysis {
 ///
 /// The same parser the matcher uses, deliberately — see the module docs.
 pub fn hir_of(pattern: &str) -> Result<Hir, super::RegexError> {
-    regex_syntax::parse(pattern).map_err(|e| super::RegexError::Syntax {
+    // Read as the matcher reads it: a count it takes for nothing must ask for
+    // no letters here, or a row that matches is never looked at.
+    regex_syntax::parse(&super::without_empty_counts(pattern)).map_err(|e| super::RegexError::Syntax {
         detail: e.to_string(),
     })
 }

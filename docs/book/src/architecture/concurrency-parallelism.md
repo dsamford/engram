@@ -71,6 +71,9 @@ to the width of one statement.
 **It never waits.** Waiting would turn a shortage of CPU into a queue, and slow the statements that are already the
 slowest.
 
+A step granted less than it asked for asks again between two of its parts, so one that began alone is joined as other
+statements hand their threads back.
+
 **It limits extra threads, not statements.** Ten statements always run on ten threads. The budget limits how many more
 they may use.
 

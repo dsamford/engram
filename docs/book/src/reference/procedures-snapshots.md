@@ -36,6 +36,9 @@ administrator's, is refused them too.
 
 - A pin keeps every version its view can read, until it expires or is released. That costs storage.
 - Pinning a name again replaces that pin.
+- The longest a pin may last is a day, unless [`snapshot_pin_max_secs`](./configuration-limits.md#limits) says otherwise.
+- **Encrypting a property ends the pins taken before it.** One taken while the old values are still being rewritten keeps them
+  unencrypted until it ends. If that matters, pin once the rewrite is done.
 - A graph holds at most 8 live pins. A ninth is refused until you release one.
 - Each pin takes one of the 16 places a graph has for views of its past, which its
   [transactions](../using/transactions.md) and unpinned reads share. When every place is held, a pin or an

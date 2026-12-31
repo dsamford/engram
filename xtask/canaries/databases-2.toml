@@ -1,0 +1,170 @@
+# The statements that make and list a namespace's databases, and a grant on one.
+
+[[canary]]
+name = "d3-databases-a-name-is-looked-up-before-the-right"
+gate = "D3"
+what = "a session that may make no database is told whether there is one of the name"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+                    let on = format!("{}/{}", realm.0, home.0);
+                    return Err(deny(cx, word, on, "this session may not make databases".into()));
+'''
+new = '''
+                    if self.registry.databases().find(realm, home, name).is_some() {
+                        return Err(not_made(NotMade::Exists));
+                    }
+                    let on = format!("{}/{}", realm.0, home.0);
+                    return Err(deny(cx, word, on, "this session may not make databases".into()));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_made_and_listed_by_statement"
+fn = "who_may_not_make_one_learns_nothing_of_the_names"
+expect = "a session without the right is told whether a name is taken"
+
+[[canary]]
+name = "d3-databases-a-grants-name-is-looked-up-before-the-right"
+gate = "D3"
+what = "a session that may grant nothing in a realm learns from a grant whether there is a database of the name"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        let looks = policy.has_right(AdminRight::TenantGrants(realm));
+'''
+new = '''
+        let looks = true;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_made_and_listed_by_statement"
+fn = "who_may_not_make_one_learns_nothing_of_the_names"
+expect = "a session without the right is told whether a name is taken"
+
+[[canary]]
+name = "d3-databases-a-listing-shows-every-database"
+gate = "D3"
+what = "SHOW DATABASES lists the databases a session may not open"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+                databases.retain(|d| may_see(policy, d.realm, d.number));
+'''
+new = '''
+                databases.retain(|d| may_see(policy, d.realm, d.number) || d.home == home);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_made_and_listed_by_statement"
+fn = "a_session_is_shown_the_databases_it_may_open_and_no_other"
+expect = "a session was shown a database it may not open"
+
+[[canary]]
+name = "d3-databases-a-grant-on-a-database-is-its-homes"
+gate = "D3"
+what = "a grant that names a database is given on the home, whose data nobody granted"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        let number = if !(looks || reviews || shared) || name.eq_ignore_ascii_case(HOME) {
+'''
+new = '''
+        let number = if !(looks || reviews || shared) || name.eq_ignore_ascii_case(HOME) || !name.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_made_and_listed_by_statement"
+fn = "a_session_is_shown_the_databases_it_may_open_and_no_other"
+expect = "a grant on a database does not hold there"
+
+[[canary]]
+name = "d3-databases-a-listing-gives-a-databases-number"
+gate = "D3"
+what = "SHOW PRIVILEGES gives the number a database is under, and not its name"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        match databases.at(realm, ns) {
+            Some(d) if named => format!("{}/{} database {}", realm.0, d.home.0, d.name),
+'''
+new = '''
+        match databases.at(realm, ns).filter(|d| d.name.is_empty()) {
+            Some(d) if named => format!("{}/{} database {}", realm.0, d.home.0, d.name),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_made_and_listed_by_statement"
+fn = "a_session_is_shown_the_databases_it_may_open_and_no_other"
+expect = "a listing does not name the database"
+
+[[canary]]
+name = "d3-databases-a-namespace-has-no-bound"
+gate = "D3"
+what = "a namespace takes databases without a bound, each a row every start reads and a key the table holds"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+== (new.realm, new.home)).count() >= most {
+'''
+new = '''
+== (new.realm, new.home)).count() >= most.max(1) * 1000 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_made_and_listed_by_statement"
+fn = "a_name_is_taken_once_and_a_namespace_has_so_many"
+expect = "a namespace took more databases than its bound"
+
+[[canary]]
+name = "d3-databases-one-is-made-that-is-not-on-the-record"
+gate = "D3"
+what = "a database is made though the audit trail took no record of it"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+        if !record(&database) {
+'''
+new = '''
+        if !record(&database) && database.name.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_made_and_listed_by_statement"
+fn = "one_is_on_the_record_before_it_is_made"
+expect = "a database was made that is not on the record"
+
+[[canary]]
+name = "d3-databases-where-nobody-logs-on-nobody-may"
+gate = "D3"
+what = "an embedding with no security configuration refuses CREATE DATABASE for want of an administrator it cannot have"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                            if let Some(open) = worker_databases.as_ref() {
+'''
+new = '''
+                            if let Some(open) = worker_databases.as_ref().filter(|_| worker_security.is_some()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_database_is_made_and_listed_by_statement"
+fn = "where_nobody_logs_on_anybody_may"
+expect = "CREATE DATABASE harbor IF NOT EXISTS"
+
+[[canary]]
+name = "d3-databases-a-grants-database-is-read-over"
+gate = "D3"
+what = "a grant on a database is read as one on its home, the name taken and dropped"
+file = "crates/engram-cypher/src/admin.rs"
+old = '''        let database = self.in_database()?;
+        if self.eat_word("NODES") {
+'''
+new = '''        let database = self.in_database()?.filter(String::is_empty);
+        if self.eat_word("NODES") {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_statement_on_databases_is_read_word_by_word"
+fn = "a_grant_names_a_database_after_its_graph"
+expect = "a grant on a database was read as one on its home"

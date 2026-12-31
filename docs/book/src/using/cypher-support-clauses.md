@@ -76,7 +76,8 @@ Ada
 ```
 
 `SKIP` and `LIMIT` take any expression that gives a non-negative integer. A
-Float is refused, even `10.0`.
+Float is refused, even `10.0`. `OFFSET` is another word for `SKIP`. Write one of
+the two, before `LIMIT`.
 
 ### Grouping
 
@@ -94,7 +95,8 @@ century   people   names
 
 Grouping compares keys as `DISTINCT` compares rows. A node or relationship is
 its identity, `1` and `1.0` are one key, a list is its elements in order, all
-nulls are one key, and each NaN is a key of its own.
+nulls are one key. The NaN of two nodes are two keys. [One node's NaN in several rows](../known-limits.md#answers-that-can-surprise-you)
+can be one key or several, so leave NaN out.
 
 `count(x)` counts the rows where `x` is not null. That is why `OPTIONAL MATCH`
 followed by `count(q)` gives 0 for a node with no match, where `count(*)` gives
@@ -110,6 +112,31 @@ a list gives one row.
 UNWIND [1, 2, 3] AS x
 RETURN x * 10 AS y
 ```
+
+### LET and FILTER
+
+GQL's words for adding a value and keeping rows:
+
+```cypher
+MATCH (p:Person)
+LET age = 1852 - p.born, name = p.name
+FILTER age > 40
+RETURN name, age ORDER BY age
+```
+
+```text
+name      age
+Charles   61
+Mary      72
+```
+
+- **`LET x = e, y = f`** adds variables and keeps the others, like `WITH *, e AS x, f AS y`. It cannot change a variable
+  or read one made in the same `LET`. For an aggregate, use `WITH`.
+- **`FILTER p`** keeps the rows for which `p` is true, like `WITH * WHERE p`. After an `OPTIONAL MATCH` it removes the row
+  of nulls, which a `WHERE` there does not. An index serves it as it serves `WHERE`.
+- Neither can end a query.
+- In a `CALL { … }` that lists no imports, a `FILTER` may not come first, and a `LET` that does may read no variable. Write
+  `CALL (x) { … }`.
 
 ### UNION
 
@@ -142,6 +169,15 @@ CREATE (b:Book {title: 'Notes', year: 1843})
 
 A relationship needs a direction and exactly one type. A node's properties may
 come from a parameter that holds a map: `CREATE (b:Book $props)`.
+
+`INSERT` is GQL's word for it, with a narrower pattern:
+
+```cypher
+INSERT (a:Person&Writer {name: 'Jane'})-[:WROTE {year: 1813}]->(:Book {title: 'Pride and Prejudice'})
+```
+
+Join labels with `&`. Put every relationship in brackets, with one type and a direction, and write properties as a map
+literal.
 
 ### MERGE
 
@@ -192,6 +228,31 @@ Setting a property to null removes it. So a query cannot tell a property that
 was set to null from one that was never set. What a property can hold is under
 [Types](./cypher-support-types.md#what-a-property-can-hold).
 
+### Names chosen at run time
+
+Put a label, a relationship type or a property name that comes from data in `$( )`, or for a property in `[ ]`:
+
+```cypher
+UNWIND $rows AS row
+MERGE (n:$(row.kind) {id: row.id})
+SET n[row.key] = row.value, n:$(row.tags)
+```
+
+| form | where |
+|---|---|
+| `(n:$(expr))` | `MATCH`, `CREATE`, `MERGE`, `SET`, `REMOVE`. A list gives several labels |
+| `-[r:$(expr)]->` | `MATCH`, `CREATE`, `MERGE`. Exactly one type when it writes |
+| `$any(expr)` | `MATCH`: any one of the names in a list. `$all(expr)` is another way to write `$(expr)` |
+| `n[expr]` | `SET`, `REMOVE` |
+
+- Null, the empty string and a value that is not a string are refused.
+- An index serves such a lookup as it serves a written label.
+- In a `MATCH`, the name must be known before the clause. It cannot come from a node the same `MATCH` finds, or stand in a
+  repeated part or inside `EXISTS { }`, `COUNT { }` or `COLLECT { }`.
+- A session that may see only some labels or types is refused such a `MATCH`.
+- A `MATCH` whose name comes from a row runs once for each row. If the rows bring few different names, sort them by name
+  first. A name from a parameter costs nothing extra.
+
 ### DELETE and DETACH DELETE
 
 `DELETE` removes nodes, relationships or whole paths. A node that still has
@@ -209,6 +270,18 @@ Runs updating clauses for each element of a list.
 ```cypher
 FOREACH (name IN ['Paris', 'Rome'] | MERGE (:City {name: name}))
 ```
+
+### FINISH
+
+Ends a statement that returns nothing. Every clause before it runs.
+
+```cypher
+MATCH (p:Person) FINISH
+```
+
+This reads every person and answers no rows. After an update `FINISH` changes
+nothing, because such a statement may end there anyway. It cannot stand alone,
+follow `RETURN`, or come before another clause.
 
 ### What a write sees of earlier writes
 
@@ -263,8 +336,28 @@ The body sees only what you import. There are three ways to import:
 | `CALL (*) { … }` | everything in scope |
 | `CALL { WITH a … }` | `a`, by a `WITH` that comes first |
 
-A name you did not import is not defined inside. A subquery that returns no rows
-drops the outer row.
+A name in the parentheses can be used anywhere in the body, also after a `WITH` that leaves it out. One imported by
+`CALL { WITH a … }` is gone after the next such `WITH`. A name you did not import is not defined inside. A column the body returns must have a new name. A subquery that returns
+no rows drops the outer row.
+
+### OPTIONAL CALL
+
+Keeps the outer row when the body or the procedure gives none, with nulls for its columns:
+
+```cypher
+MATCH (p:Person) WHERE p.born < 1820
+OPTIONAL CALL (p) { MATCH (p)-[:KNOWS]->(q) RETURN q.name AS knows }
+RETURN p.name AS name, knows ORDER BY name
+```
+
+```text
+name      knows
+Ada       Charles
+Charles   null
+Mary      Ada
+```
+
+It also stands before a procedure: `OPTIONAL CALL proc() YIELD a`.
 
 ### CALL { } IN TRANSACTIONS
 
@@ -273,30 +366,50 @@ the server holds one batch's writes at a time.
 
 ```cypher
 MATCH (e:Event)
-CALL {
-  WITH e
+CALL (e) {
   DETACH DELETE e
 } IN TRANSACTIONS OF 1000 ROWS
 ```
 
 - Without `OF n ROWS`, a batch is 1,000 rows.
-- Import with `WITH`. `CALL (e) { … } IN TRANSACTIONS` is a syntax error.
 - It runs only outside an explicit transaction. Inside one it is refused.
+- It cannot stand inside another subquery or in an arm of a `UNION`.
 - A statement that writes before it is refused.
 - A batch that loses a race with another session is run again on its own.
-- A batch that fails is undone and the statement stops. **Earlier batches stay
+- A batch that fails is undone and the statement stops, unless `ON ERROR` says otherwise. **Earlier batches stay
   committed.**
+- `IN 4 CONCURRENT TRANSACTIONS` is accepted, and runs the batches one after another.
 - Clauses after it see what every batch wrote. If the commit of what they write loses a
   race, the statement is not run again, because its batches would be written twice. It
   [fails as one that took effect](../reference/errors.md#did-my-write-commit).
-- `ON ERROR` and `REPORT STATUS` are refused by name, and so is a batch size
-  that is not a positive integer.
+- A batch size that is not a positive integer is refused.
+
+**When a batch fails**, `ON ERROR` decides. The failed batch is undone in every case:
+
+| `ON ERROR` | then |
+|---|---|
+| `FAIL` | the statement stops with the error. This is the default |
+| `CONTINUE` | the next batch runs. The failed batch's rows go on, with null for what the body returns |
+| `BREAK` | no further batch runs. The failed batch's rows and all later ones go on, with nulls |
+| `RETRY 20 SECONDS THEN CONTINUE` | a batch that lost a race is tried again until the time is up, 0 to 300 seconds for the whole statement. Then `THEN` decides: `CONTINUE`, `BREAK` or, without it, `FAIL` |
+
+`REPORT STATUS AS s`, with `CONTINUE` or `BREAK`, tells each row what became of its batch. `s` is a map with `started`,
+`committed`, `transactionId` and `errorMessage`:
+
+```cypher
+UNWIND $rows AS row
+CALL (row) {
+  CREATE (:Event {at: datetime(row.at)})
+} IN TRANSACTIONS OF 500 ROWS ON ERROR CONTINUE REPORT STATUS AS s
+WITH row, s WHERE NOT s.committed
+RETURN row, s.errorMessage AS why
+```
 
 There is one exception to the rule about explicit transactions. In a
 [follower replay](../reference/procedures-operations.md#follower-replays) the clause runs as
 one plain `CALL { }`, and its batches commit together with the replay.
 
-### EXISTS { }, COUNT { }
+### EXISTS { }, COUNT { }, COLLECT { }
 
 These are expressions. See
 [Subquery expressions](./cypher-support-patterns.md#subquery-expressions).
@@ -319,8 +432,17 @@ RETURN name
 ```
 
 A procedure that returns nothing, such as `db.create.setNodeVectorProperty`,
-needs no `YIELD`. The parentheses are always required, and `YIELD *` is not
-supported. [Cypher procedures](../reference/procedures.md) lists them all.
+needs no `YIELD`. [Cypher procedures](../reference/procedures.md) lists them all.
+
+When the `CALL` is the whole statement, there are two shorter forms:
+
+- A procedure that takes no arguments needs no parentheses: `CALL db.labels`.
+- `YIELD *` keeps every column: `CALL db.labels() YIELD *`.
+
+Both are syntax errors in a longer statement.
+
+**A `CALL` or an `UNWIND` cannot reuse a name.** If the statement already has a `node`, write `YIELD node AS found`.
+Otherwise it is refused: ``Variable `node` already declared``.
 
 ## Another namespace
 
@@ -344,9 +466,18 @@ MATCH (p:Person {name: $name}) RETURN p.born AS born
   ignored.
 - `$name` inside a string, a comment or backticks is plain text.
 - `EXPLAIN` does not need the parameters. `PROFILE` does.
-- A parameter cannot stand for a label, a relationship type or a property name in
-  a pattern. For a property you can read `n[$key]`, but not write it. Use
-  `SET n += $map`.
+- A parameter for a label, a relationship type or a property name goes in
+  [`$( )` or `[ ]`](#names-chosen-at-run-time): `(n:$($label))`, `n[$key]`.
+
+## CYPHER and its options
+
+```cypher
+CYPHER 25 runtime=parallel MATCH (n:Person) RETURN count(n)
+```
+
+`CYPHER`, a version (`5` or `25`) and Neo4j 5's options are read and change nothing, so statements you bring along run as
+they are. Engram has one Cypher and plans a statement its own way. A version, option or value that Neo4j 5 does not know is
+refused with `Neo.ClientError.Statement.ArgumentError`.
 
 ## EXPLAIN and PROFILE
 
@@ -359,7 +490,8 @@ EXPLAIN MATCH (p:Person {name: 'Ada'}) RETURN p
 
 The driver returns the plan in the result summary. Engram merges steps as it
 runs, so `PROFILE` measures the whole statement at the root and shows zeros
-elsewhere. An administrative statement has no plan. See
+elsewhere. An administrative statement has no plan. A plan of more than 512 operators one over another is refused: each
+clause, each item of a `SET` and each arm of a `UNION` is one. The statement itself still runs. See
 [the format](../reference/bolt-statements.md#explain-and-profile) and
 [Is my index used?](./schema-indexes.md#is-my-index-used)
 
@@ -382,7 +514,7 @@ index, the statement is refused with
 | `USING INDEX` | a range index on exactly those properties in that order, a text (trigram) index on the one property, or a uniqueness or key constraint on those properties |
 | `USING RANGE INDEX`, `USING BTREE INDEX` | the range index or the constraint |
 | `USING TEXT INDEX` | the text index |
-| `USING POINT INDEX` | nothing. Engram has no point index |
+| `USING POINT INDEX` | the [point index](./schema-indexes.md#point-indexes) on the one property |
 
 More rules:
 
@@ -404,13 +536,38 @@ More rules:
 
 - An unquoted name is ASCII letters, digits and underscores. Put any other name
   in backticks: `` `première` ``. Write a backtick inside one as two.
+- The characters U+0000 and U+0001 are refused in the name of a variable, an alias or
+  a parameter. Labels, types and property names may hold them.
 - Keywords ignore case. Labels, types, properties and variables do not.
 - Strings take single or double quotes, with `\\`, `\'`, `\"`, `\n`, `\r`, `\t`,
   `\b`, `\f`, `\uXXXX` and `\UXXXXXXXX`. Any other backslash is kept as written.
 - Integers may be decimal, `0x1F` or `0o17`. One that does not fit 64 bits is
-  refused.
+  refused. One `_` may stand between two digits: `1_000_000`.
 - Comments are `// to the end of the line` and `/* between marks */`.
 - One trailing semicolon is accepted. A request holds one statement.
+
+### Words that need backticks
+
+Some keywords name a variable only in backticks:
+
+```cypher
+MATCH (`match`:Game) RETURN `match`.score AS score
+```
+
+- **Always:** `ALLSHORTESTPATHS`, `AND`, `AS`, `CALL`, `CASE`, `CREATE`, `DELETE`, `DETACH`, `DISTINCT`, `DROP`, `ELSE`,
+  `FALSE`, `FOR`, `FOREACH`, `IF`, `IN`, `IS`, `LIMIT`, `MATCH`, `MERGE`, `NOT`, `NULL`, `OPTIONAL`, `OR`, `REMOVE`,
+  `RETURN`, `SET`, `SHORTESTPATH`, `SKIP`, `THEN`, `TRUE`, `UNION`, `UNIQUE`, `UNWIND`, `USING`, `WHEN`, `WHERE`, `WITH`,
+  `XOR`.
+- **Only as the name in `(x)` or `[x]`:** `ALL`, `BY`, `CONSTRAINT`, `COUNT`, `EACH`, `EXISTS`,
+  `FULLTEXT`, `INDEX`, `ON`, `OPTIONS`, `REQUIRE`, `SHOW`, `TRIGRAM`, `VECTOR`, `YIELD`. So
+  `WITH count(*) AS count WHERE count > 1` works.
+
+Labels, relationship types and property names need none, and neither do `order`, `asc`, `desc`, `end`, `starts`, `ends` and
+`contains`: `MATCH (order:Order) RETURN order.total ORDER BY order.total DESC`. Use backticks for them in a test of
+`CASE x WHEN`, and in `trim(… FROM …)`.
+
+After `AS`, every one of these words is accepted. One from the first list needs backticks where you read it. The error names
+the word and says what to write.
 
 ## In the source
 

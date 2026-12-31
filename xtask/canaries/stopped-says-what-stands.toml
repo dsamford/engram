@@ -1,0 +1,72 @@
+[[canary]]
+name = "d3-stopped-says-it-is-not-said"
+gate = "D3"
+what = "a statement is stopped once batches of it have committed, and is told that running it again will do"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            TookEffect::InBatches { alone } => Some(format!(
+'''
+new = '''
+            TookEffect::InBatches { .. } if done.batches < u64::MAX => None,
+            TookEffect::InBatches { alone } => Some(format!(
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_stopped_statement_says_which_of_its_batches_stand"
+fn = "what_its_batches_wrote_is_said_to_stand"
+expect = "it does not say what stands"
+
+[[canary]]
+name = "d3-stopped-says-its-code-is-one-to-run-again"
+gate = "D3"
+what = "a statement whose batches stand is answered at a close with a code that some drivers run again"
+file = "crates/engram-bolt/src/statements.rs"
+old = '''
+        let code = if code.starts_with("Neo.ClientError.Transaction.") {
+'''
+new = '''
+        let code = if !code.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_stopped_statement_says_which_of_its_batches_stand"
+fn = "what_its_batches_wrote_is_said_to_stand"
+expect = "has a code a driver may run again"
+
+[[canary]]
+name = "d3-stopped-says-its-rows-are-not-counted"
+gate = "D3"
+what = "a stopped statement says of too few rows that their batches stand"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    crate::batches_done::note(to - from);
+'''
+new = '''
+                    crate::batches_done::note((to - from).saturating_sub(per));
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_stopped_statement_says_which_of_its_batches_stand"
+fn = "what_its_batches_wrote_is_said_to_stand"
+expect = "it does not say what stands"
+
+[[canary]]
+name = "d3-stopped-says-an-algorithms-write-hears-no-stop"
+gate = "D3"
+what = "an algorithm's write goes on to its last node though its statement was stopped"
+file = "crates/engram-graph/src/algo/run.rs"
+old = '''
+                if every(at as u32) && cancel_requested() {
+'''
+new = '''
+                if every(at as u32) && cancel_requested() && result.ids.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_stopped_write_of_an_algorithm_leaves_nothing"
+fn = "a_write_that_is_stopped_ends_at_its_next_look_and_leaves_nothing"
+expect = "a stopped write went on to its end"

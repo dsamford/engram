@@ -1,0 +1,215 @@
+# The program's own embedding functions, in Rust and in C: nobody waits for one
+# but the statement that asked, a statement waits no longer than it may run,
+# what comes back is measured before it is believed, and the database may not
+# be called from inside one. Under gates of GraphLayer's, ServerSeam's and
+# CAbi's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-embedder-is-asked-with-locks-held"
+gate = "D3"
+what = "a statement run again after a conflict keeps the locks others wait for while an embedding provider takes its time"
+file = "crates/engram-graph/src/embed.rs"
+old = '''
+    release_what_is_held();
+    vectors.reserve(texts.len());
+'''
+new = '''
+    if texts.is_empty() {
+        release_what_is_held();
+    }
+    vectors.reserve(texts.len());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedder_is_called_with_no_lock_held_and_its_answer_is_measured"
+fn = "what_a_statement_holds_is_given_back_before_the_embedder_is_called"
+expect = "what was held was not given back before each call"
+
+[[canary.must_fail]]
+package = "engram-bolt"
+lib = true
+fn = "held_locks::tests::the_locks_of_a_statement_run_again_are_given_back_before_a_provider_is_asked"
+expect = "a provider was asked with an entity lock held"
+
+[[canary]]
+name = "d3-a-statement-that-ended-keeps-its-turn"
+gate = "D3"
+what = "the locks a statement run again waits its turn with outlive it where something of its run still knows of them"
+file = "crates/engram-bolt/src/held_locks.rs"
+old = '''
+    fn drop(&mut self) {
+        self.clear();
+'''
+new = '''
+    fn drop(&mut self) {
+        if self.is_empty() {
+            self.clear();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+lib = true
+fn = "held_locks::tests::the_locks_go_with_their_statement_whoever_still_knows_of_them"
+expect = "a statement that ended kept its locks"
+
+[[canary]]
+name = "d3-an-attempt-that-asked-a-provider-lost-no-turn"
+gate = "D3"
+what = "an attempt that gave its locks back to ask an embedding provider and lost is not counted among those that lost with their locks, so it queues without end"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                            if queued {
+'''
+new = '''
+                            if queued && !guards.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statement_that_asks_a_provider_at_each_run_queues_no_longer_than_any_other"
+fn = "a_statement_that_loses_each_time_it_asks_stops_queuing_at_the_bound"
+expect = "it went on queuing past the bound"
+
+[[canary]]
+name = "d3-an-embedders-vector-of-another-length-is-taken"
+gate = "D3"
+what = "a vector of another length than the others, or than the embedder said, is taken"
+file = "crates/engram-graph/src/embed.rs"
+old = '''
+        if v.len() != dimension {
+'''
+new = '''
+        if v.len() != dimension && i > texts.len() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedder_is_called_with_no_lock_held_and_its_answer_is_measured"
+fn = "vectors_of_different_lengths_and_of_another_length_than_said_are_refused"
+expect = "refused"
+
+[[canary]]
+name = "d3-an-embedders-vectors-are-asked-for-past-the-share"
+gate = "D3"
+what = "the vectors an embedder is asked for are not on the statement's meter before it makes them"
+file = "crates/engram-graph/src/embed.rs"
+old = '''
+known.map_or(0, |d| vectors_bytes(texts.len(), d).saturating_mul(e.copies() as u64))'''
+new = '''
+known.map_or(0, |d| vectors_bytes(0, d).saturating_mul(e.copies() as u64))'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_embedder_is_called_with_no_lock_held_and_its_answer_is_measured"
+fn = "a_statement_past_its_share_is_refused_before_it_asks_for_the_vectors"
+expect = "the embedder was asked for vectors there is no room for"
+
+[[canary]]
+name = "d3-calls-nobody-waits-for-have-no-bound"
+gate = "D3"
+what = "a function whose calls never return is called again without end, a thread for each"
+file = "crates/engram-server/src/own_embedder.rs"
+old = '''
+            if state.lost >= MOST_LOST {
+'''
+new = '''
+            if state.lost >= MOST_LOST << 8 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "own_embedder::tests::past_so_many_lost_calls_a_function_is_not_called_and_once_they_return_it_is"
+expect = "a call past the bound of lost ones"
+
+[[canary]]
+name = "d3-a-statement-waits-for-its-embedder-past-its-end"
+gate = "D3"
+what = "a statement told to stop while it waits for the program's embedding function waits on"
+file = "crates/engram-server/src/own_embedder.rs"
+old = '''
+Err(RecvTimeoutError::Timeout) if engram_graph::cancel_requested() => {'''
+new = '''
+Err(RecvTimeoutError::Timeout) if engram_graph::cancel_requested() && self.name.is_empty() => {'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "an_embedder_that_does_not_return_is_left_and_the_close_waits_for_it"
+fn = "a_call_that_never_returns_ends_with_its_statement_and_a_close_names_it"
+expect = "the statement waited for the function"
+
+[[canary]]
+name = "d3-an-embedder-may-call-the-database-that-calls-it"
+gate = "D3"
+what = "a call on a session from inside the database's own embedding function is taken, and may wait for the worker that waits for the function"
+file = "crates/engram/src/session.rs"
+old = '''
+        if conn.called_from_its_embedder() {
+            return Err(crate::embed::called_back());
+        }
+        let mut s = Session {'''
+new = '''
+        if conn.called_from_its_embedder() && max_message_bytes == 0 {
+            return Err(crate::embed::called_back());
+        }
+        let mut s = Session {'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_programs_own_embedder_answers_in_process"
+fn = "the_function_may_not_call_the_database_that_calls_it"
+expect = "a new session: "
+
+[[canary]]
+name = "d3-an-embedders-reason-of-any-length-is-passed-on"
+gate = "D3"
+what = "what an embedding function says of its failure is passed on whole, however long"
+file = "crates/engram-server/src/own_embedder.rs"
+old = '''
+pub const MOST_SAID: usize = 1024;'''
+new = '''
+pub const MOST_SAID: usize = 1024 << 10;'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_programs_own_embedder_answers_in_process"
+fn = "what_goes_wrong_in_the_function_is_the_statements_error_and_nothing_else"
+expect = "a reason of any length was passed on"
+
+[[canary]]
+name = "d3-a-call-of-a-programs-embedder-leaves-no-line"
+gate = "D3"
+what = "where a database keeps account of who did what, a call of the program's own embedder is not logged"
+file = "crates/engram-server/src/own_embedder.rs"
+old = '''
+        if self.logged {
+'''
+new = '''
+        if self.logged && texts.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_call_of_a_programs_embedder_is_logged_without_its_text"
+fn = "a_call_is_a_line_that_names_who_and_whom_and_never_the_text"
+expect = "no line says who asked"
+
+[[canary]]
+name = "d3-a-coordinate-a-c-embedder-never-wrote-is-a-zero"
+gate = "D3"
+what = "the room a C program's embedding function writes its vectors to is handed over as zeros, so what it left unwritten is believed"
+file = "crates/engram-capi/src/safe/embed.rs"
+old = '''
+vectors.resize(len, f32::NAN);'''
+new = '''
+vectors.resize(len, 0.0);'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+lib = true
+fn = "safe::embed::tests::a_vector_the_host_did_not_write_is_not_a_number"
+expect = "a coordinate the host never wrote was made up"

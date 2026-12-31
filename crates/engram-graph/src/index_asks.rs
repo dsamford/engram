@@ -71,6 +71,13 @@ impl Default for IndexAsks {
     }
 }
 
+impl IndexAsks {
+    /// The most records a build reads that stays with its statement.
+    pub(crate) fn stays_up_to(&self) -> u64 {
+        self.stays_up_to.load(Relaxed)
+    }
+}
+
 #[cfg(test)]
 impl IndexAsks {
     pub(crate) fn is_empty(&self) -> bool {
@@ -294,7 +301,8 @@ impl Graph {
     pub fn build_asked_range_indexes(&self, stop: &dyn Fn() -> bool) -> usize {
         let (realm, ns) = self.coordinate();
         engram_store::with_key_view(engram_store::MaintenanceView::graph(realm, ns), || {
-            let mut had = 0;
+            // Those no statement waits for are the quicker ones to make.
+            let mut had = self.make_wanted_indexes(stop);
             while !stop() {
                 let next = {
                     let asked = self.index_asks.asked.lock().unwrap_or_else(|e| e.into_inner());

@@ -1114,7 +1114,7 @@ fn read_params_file(path: &str) -> Result<ParamFile, String> {
 fn classify_failure(e: String, enc: engram_bench::params::TemporalEncoding) -> (String, String) {
     let lower = e.to_ascii_lowercase();
     // The query wants TYPED temporals and the corpus stores integers.
-    let wants_typed = lower.contains("takes a string or map, got integer")
+    let wants_typed = lower.contains("takes a string or map: got integer")
         || lower.contains("got integer vs duration")
         || (lower.contains("type error in property access") && lower.contains("got integer"));
     if wants_typed && enc == engram_bench::params::TemporalEncoding::EpochMillis {

@@ -47,8 +47,10 @@ The server says so when it starts:
   a lock that all writers share.
 - **Statements on their own are not transactions.** They are not checked against other
   sessions and are not run again. A statement's writes are published as it runs.
+- **Writes are not protected against each other**, not even by a uniqueness constraint. Use
+  this mode only while nothing else writes.
 
-The last point changes errors. **A statement that fails part way has already published what
+Publishing as it runs changes errors. **A statement that fails part way has already published what
 it wrote.** So a refusal that would normally be retried is answered
 `Neo.ClientError.Statement.ExecutionFailed`, and the message says why, and that the writes
 were published. Otherwise the driver would retry and write the rows twice. A statement

@@ -329,7 +329,7 @@ new = '''
 package = "engram-crypto"
 test = "keyring"
 fn = "two_processes_over_one_realm_never_share_a_nonce"
-expect = "two rings over one table repeated a nonce"
+expect = "two sealers over one table were handed one nonce stream"
 
 [[canary]]
 name = "d3-a-sealers-counter-starts-at-zero"

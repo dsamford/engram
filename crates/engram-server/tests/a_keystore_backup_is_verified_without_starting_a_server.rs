@@ -96,6 +96,7 @@ fn a_backup_that_does_not_open_says_so() {
     let r = root("bad");
     let (sec, _) = with_backup(&r);
     let keys = sec.keys.as_ref().expect("keys");
+    verify_backup(&r.join("backup/keystore"), keys).expect("THE CONTROL: as it was copied");
     // The wrong unlock material.
     std::fs::write(r.join("wrong-unlock"), "00".repeat(32)).expect("write");
     let wrong = KeySettings {
@@ -110,7 +111,8 @@ fn a_backup_that_does_not_open_says_so() {
     assert!(e.contains("key table"), "{e}");
     // A table that is not one this build wrote.
     std::fs::write(r.join("backup/keystore.table"), b"not a key table").expect("write");
-    assert!(verify_backup(&r.join("backup/keystore"), keys).is_err());
+    let e = verify_backup(&r.join("backup/keystore"), keys).expect_err("a table that is none verified");
+    assert!(e.contains("the key table: "), "refused for something else: {e}");
 }
 
 #[test]

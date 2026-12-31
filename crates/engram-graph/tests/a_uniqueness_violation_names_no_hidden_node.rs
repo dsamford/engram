@@ -12,10 +12,10 @@
 //! session reads stripped it from the entity the check compared against, and
 //! the duplicate went in.
 //!
-//! No refusal a constraint makes names its label or properties to a session
-//! that may not read one of those properties — the uniqueness refusal, nor the
-//! refusal of a write lacking a property a `NOT NULL` or `NODE KEY` constraint
-//! requires.
+//! No refusal a constraint makes names its label or properties, or says which
+//! kind of constraint it is, to a session that may not read one of those
+//! properties — the uniqueness refusal, nor the refusal of a write lacking a
+//! property a `NOT NULL` or `NODE KEY` constraint requires.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -56,6 +56,13 @@ fn names_no_entity(what: &str, e: &str) {
     assert!(e.contains("a value already exists"), "{what}: {e}");
     assert!(!e.chars().any(|c| c.is_ascii_digit()), "{what}: an id is named: {e}");
     assert!(!e.contains("on node") && !e.contains("on relationship"), "{what}: {e}");
+}
+
+/// A refusal to a session that is not shown the constraint: that one refused
+/// the write, and nothing more.
+fn says_only_that_it_was_refused(what: &str, e: &str) {
+    assert!(e.ends_with("constraint violation: a constraint refused the write"), "{what}: {e}");
+    assert!(!e.chars().any(|c| c.is_ascii_digit()), "{what}: an id is named: {e}");
 }
 
 /// ann and bob are people; spy is a person who is also a secret, and holds
@@ -166,7 +173,7 @@ fn a_uniqueness_constraint_holds_under_a_scope_that_denies_its_property() {
     let no_email = Arc::new(AccessScope { denied_props: set(&["email"]), ..AccessScope::default() });
     let e = run(&g, Some(&no_email), "MATCH (n:Person {name: 'bob'}) SET n:Juniper")
         .expect_err("bob's email is ann's: the constraint holds");
-    names_no_entity("a label set", &e);
+    says_only_that_it_was_refused("a label set", &e);
     assert!(!e.contains("email"), "the refusal names a property the session may not read: {e}");
     assert_eq!(count(&g, "MATCH (n:Juniper) RETURN count(n)"), 1, "bob is no customer");
 
@@ -176,12 +183,12 @@ fn a_uniqueness_constraint_holds_under_a_scope_that_denies_its_property() {
     let e = run(&g, Some(&no_email), "CREATE CONSTRAINT lead_email FOR (n:Lead) REQUIRE n.email IS UNIQUE")
         .expect_err("a constraint over a property the session may not read");
     assert!(e.contains("`email` is not readable by this session") && !e.contains("duplicate"), "{e}");
-    assert!(ok(&g, None, "SHOW CONSTRAINTS").iter().all(|r| r[0] != Value::Str("lead_email".into())));
+    assert!(ok(&g, None, "SHOW CONSTRAINTS").iter().all(|r| r[1] != Value::Str("lead_email".into())));
     // With no scope, the duplicate refuses it.
     let e = run(&g, None, "CREATE CONSTRAINT lead_email FOR (n:Lead) REQUIRE n.email IS UNIQUE")
         .expect_err("two leads share an email");
     assert!(e.contains("duplicate"), "{e}");
-    assert!(ok(&g, None, "SHOW CONSTRAINTS").iter().all(|r| r[0] != Value::Str("lead_email".into())));
+    assert!(ok(&g, None, "SHOW CONSTRAINTS").iter().all(|r| r[1] != Value::Str("lead_email".into())));
     // Declared under a scope that hides `Secret` and denies no property, it
     // is refused by name before its population is read: that population is
     // what is stored, and fay, hidden, holds eli's email, which its
@@ -194,11 +201,11 @@ fn a_uniqueness_constraint_holds_under_a_scope_that_denies_its_property() {
     let e = run(&g, Some(&no_secrets), "CREATE CONSTRAINT prospect_email FOR (n:Prospect) REQUIRE n.email IS UNIQUE")
         .expect_err("a session that cannot see every prospect");
     assert!(e.contains("`CREATE CONSTRAINT` is refused") && !e.contains("duplicate"), "{e}");
-    assert!(ok(&g, None, "SHOW CONSTRAINTS").iter().all(|r| r[0] != Value::Str("prospect_email".into())));
+    assert!(ok(&g, None, "SHOW CONSTRAINTS").iter().all(|r| r[1] != Value::Str("prospect_email".into())));
     let e = run(&g, None, "CREATE CONSTRAINT prospect_email FOR (n:Prospect) REQUIRE n.email IS UNIQUE")
         .expect_err("a hidden prospect shares an email");
     assert!(e.contains("duplicate") && !e.chars().any(|c| c.is_ascii_digit()), "{e}");
-    assert!(ok(&g, None, "SHOW CONSTRAINTS").iter().all(|r| r[0] != Value::Str("prospect_email".into())));
+    assert!(ok(&g, None, "SHOW CONSTRAINTS").iter().all(|r| r[1] != Value::Str("prospect_email".into())));
     // The control: a label that meets no duplicate is set.
     ok(&g, Some(&no_email), "MATCH (n:Lead {name: 'cy'}) SET n:Juniper");
     assert_eq!(count(&g, "MATCH (n:Juniper) RETURN count(n)"), 2);
@@ -219,7 +226,7 @@ fn a_uniqueness_constraint_holds_under_a_scope_that_denies_its_property() {
     let legacy = Graph::new(store, Realm(7), Namespace(1));
     let e = run(&legacy, Some(&no_email), "MATCH (n:Person {name: 'bob'}) SET n:Juniper")
         .expect_err("bob's email is ann's: the walk holds");
-    names_no_entity("the walk", &e);
+    says_only_that_it_was_refused("the walk", &e);
     assert!(!e.contains("email"), "the refusal names a property the session may not read: {e}");
     assert_eq!(count(&legacy, "MATCH (n:Juniper) RETURN count(n)"), 1, "bob is no customer");
 }
@@ -236,12 +243,13 @@ fn a_required_property_refusal_names_nothing_the_session_may_not_read() {
     for q in [
         "CREATE CONSTRAINT person_pay FOR (n:Person) REQUIRE (n.id, n.salary) IS NODE KEY",
         "CREATE CONSTRAINT customer_email FOR (n:Juniper) REQUIRE n.email IS NOT NULL",
-        "CREATE CONSTRAINT paid_ref FOR ()-[r:PAID]-() REQUIRE r.ref IS NOT NULL",
+        "CREATE CONSTRAINT paid_ref FOR ()-[r:PAID]-() REQUIRE r.payref IS NOT NULL",
         "CREATE (:Lead {name: 'bob'})",
     ] {
         ok(&g, None, q);
     }
-    let denied = Arc::new(AccessScope { denied_props: set(&["salary", "email", "ref"]), ..AccessScope::default() });
+    // None of these names is part of a word a refusal is made of.
+    let denied = Arc::new(AccessScope { denied_props: set(&["salary", "email", "payref"]), ..AccessScope::default() });
     let writes = [
         ("a created node", "CREATE (:Person {id: 'x'})"),
         ("a label set", "MATCH (n:Lead {name: 'bob'}) SET n:Juniper"),
@@ -249,15 +257,15 @@ fn a_required_property_refusal_names_nothing_the_session_may_not_read() {
     ];
     for (what, q) in writes {
         let e = run(&g, Some(&denied), q).err().unwrap_or_else(|| panic!("{what} was written"));
-        assert!(e.contains("a required property is missing"), "{what}: {e}");
-        for name in ["salary", "email", "ref", "Person", "Juniper", "PAID"] {
+        says_only_that_it_was_refused(what, &e);
+        for name in ["salary", "email", "payref", "Person", "Juniper", "PAID"] {
             assert!(!e.contains(name), "{what}: the refusal names `{name}`: {e}");
         }
     }
     // The constraints themselves are not listed to it.
     assert!(ok(&g, Some(&denied), "SHOW CONSTRAINTS").is_empty());
     // The control: with no scope, the same writes are refused naming both.
-    for ((what, q), named) in writes.into_iter().zip(["`Person`.`id`, `salary`", "`Juniper`.`email`", "`PAID`.`ref`"]) {
+    for ((what, q), named) in writes.into_iter().zip(["`Person`.`id`, `salary`", "`Juniper`.`email`", "`PAID`.`payref`"]) {
         let e = run(&g, None, q).err().unwrap_or_else(|| panic!("{what} was written"));
         assert!(e.contains(&format!("{named} is required")), "{what}: {e}");
     }

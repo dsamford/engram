@@ -1,0 +1,75 @@
+# What a program is told of a sealed backup. Under a gate of ServerSeam's.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-backup-in-the-clear-is-taken-for-an-encrypted-databases"
+gate = "D3"
+what = "a backup anybody could have written, in the clear, is restored for a database that keeps its data encrypted, which seals it as its own"
+file = "crates/engram/src/tools.rs"
+old = '''
+        Ok(if seals && self == Unproved::Refused { InTheClear::Refused } else { InTheClear::Taken })
+'''
+new = '''
+        Ok(if !seals && self == Unproved::Refused { InTheClear::Refused } else { InTheClear::Taken })
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_sealed_backup_opens_with_the_keys_it_was_taken_under_and_no_others"
+fn = "a_backup_in_the_clear_is_refused_for_an_encrypted_database_unless_it_is_accepted"
+expect = "what nothing proves was taken for the database's own"
+
+[[canary]]
+name = "d3-a-key-only-a-backups-log-needs-is-not-missed"
+gate = "D3"
+what = "a backup is verified under a copy of the keys that lacks the one its last writes are sealed under, which stand in its log and in no segment yet"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+        not_had.extend(Store::log_values_open(&entries, ar).map_err(|e| BackupError::KeysLack(e.to_string()))?);
+'''
+new = '''
+        not_had.extend(Store::log_values_open(&[], ar).map_err(|e| BackupError::KeysLack(e.to_string()))?);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_restore_takes_nothing_of_anothers_and_says_what_it_lacks"
+fn = "a_key_only_the_backups_log_needs_is_missed_too"
+expect = "a log under a key that isn't there was verified"
+
+[[canary]]
+name = "d3-a-backup-is-written-over-anothers-manifest"
+gate = "D3"
+what = "a backup taken under the name of one that was moved overwrites the manifest that was left behind, and the moved backup can be proved by nothing any more"
+file = "crates/engram-server/src/backup.rs"
+old = '''
+    if manifest_path(out).exists() {
+'''
+new = '''
+    if manifest_path(out).is_dir() {
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_sealed_backup_opens_with_the_keys_it_was_taken_under_and_no_others"
+fn = "a_backup_moved_without_its_manifest_does_not_lose_it_to_the_next"
+expect = "the next backup was written over another's manifest"
+
+[[canary]]
+name = "d3-a-backup-nobody-proved-says-it-was"
+gate = "D3"
+what = "a program that verifies a sealed backup without its keys is told that its manifest was authenticated, though nobody asked the keys, and one cut short passes for whole"
+file = "crates/engram/src/tools.rs"
+old = '''
+            authenticated: matches!(v.mac, engram_server::backup::ManifestMac::Verified),
+'''
+new = '''
+            authenticated: !matches!(v.mac, engram_server::backup::ManifestMac::Absent),
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_sealed_backup_opens_with_the_keys_it_was_taken_under_and_no_others"
+fn = "a_sealed_backup_is_taken_proved_and_restored_with_its_own_keys"
+expect = "nobody was asked, and it says that it was"

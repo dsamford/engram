@@ -1,0 +1,116 @@
+# What a thread keeps for one statement's speed goes as the statement ends, and nothing can be added to a
+# thread that is neither let go of nor looked at.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-thread-memos-a-statements-end-leaves-them"
+gate = "D3"
+what = "the memos of a run stand on their thread after it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+pub(crate) fn let_go_of_statement_memos() {
+    run_memos::let_go();
+'''
+new = '''
+pub(crate) fn let_go_of_statement_memos() {
+    if statement_run().is_some() {
+        run_memos::let_go();
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::run_memos::tests::a_comprehensions_pinned_walks_go_with_their_statement"
+expect = "a statement's pinned walks go as it ends"
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::run_memos::tests::a_path_joined_at_its_middle_leaves_no_far_half_behind"
+expect = "a statement's far halves go as it ends"
+
+[[canary]]
+name = "d3-thread-memos-a-kept-thread-keeps-another-runs"
+gate = "D3"
+what = "a thread that outlives its calls goes on holding what it kept for a run it no longer helps"
+file = "crates/engram-graph/src/interp/run_memos.rs"
+old = '''
+    if was != 0 {
+        super::let_go_of_statement_memos();
+    }
+'''
+new = '''
+    if was > generation {
+        super::let_go_of_statement_memos();
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::run_memos::tests::a_kept_threads_memos_serve_the_next_part_of_their_run_and_go_with_another"
+expect = "a part of another run finds nothing kept for the one before"
+
+[[canary]]
+name = "d3-thread-memos-a-thread-local-nobody-looked-at"
+gate = "D3"
+what = "a thread_local that holds rows is added beside the run's memos and let go of by nothing"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+thread_local! {
+    static JOINED_KEPT: std::cell::RefCell<JoinedKept> = const { std::cell::RefCell::new(Vec::new()) };
+}
+'''
+new = '''
+thread_local! {
+    static JOINED_KEPT: std::cell::RefCell<JoinedKept> = const { std::cell::RefCell::new(Vec::new()) };
+    #[allow(dead_code)]
+    static ROWS_KEPT: std::cell::RefCell<Vec<Row>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_thread_keeps_of_a_statement_goes_as_it_ends"
+fn = "every_thread_local_that_holds_something_is_let_go_of_or_reviewed"
+expect = "a thread keeps these past its statement and nobody has said why"
+
+[[canary]]
+name = "d3-thread-memos-an-idle-worker-keeps-a-transactions-folds"
+gate = "D3"
+what = "an engine worker that stands idle keeps what it folded of a transaction that may have ended on another"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                            engram_graph::let_go_of_this_threads_folds();
+'''
+new = ""
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::a_worker_idle_past_its_grace_lets_go_of_what_it_folded_of_a_transaction"
+expect = "a worker idle past its grace kept what it folded of a transaction's writes"
+
+[[canary]]
+name = "d3-thread-memos-a-transactions-folds-stay-past-its-commit"
+gate = "D3"
+what = "what a thread folded of a transaction's writes stands after the transaction has committed"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        drop(log_pin);
+        txn_folds::let_go();
+'''
+new = '''
+        drop(log_pin);
+        if self.in_txn() {
+            txn_folds::let_go();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "txn_folds::tests::a_transactions_folds_go_as_it_ends_and_stay_until_then"
+expect = "a transaction's folds go as it commits"

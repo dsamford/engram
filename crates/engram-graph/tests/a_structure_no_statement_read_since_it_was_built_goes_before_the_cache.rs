@@ -172,9 +172,10 @@ fn build_on_thread(g: &Graph) -> usize {
 /// The build thread's turn at the one walk asked of it, `looks` of its looks
 /// at its stop inside the walk each moving the use epoch on [`STEP`] times:
 /// how many tables it built. The thread's loop looks at its stop before the
-/// walk and again after it, and those two looks move nothing, so what the
-/// walk built is filled in the epoch its walk ended in, and nothing moves
-/// the epoch after it.
+/// walk and again after it, and once more before the degree tables it was
+/// asked for; those three looks move nothing, so what the walk built is
+/// filled in the epoch its walk ended in, and nothing moves the epoch after
+/// it.
 fn build_on_thread_looking(g: &Graph, looks: u32) -> usize {
     let seen = std::cell::Cell::new(0u32);
     let built = g
@@ -186,7 +187,7 @@ fn build_on_thread_looking(g: &Graph, looks: u32) -> usize {
             false
         })
         .1;
-    assert_eq!(seen.get(), looks + 2, "the fixture: the build thread did not look at its stop {looks} times in its walk");
+    assert_eq!(seen.get(), looks + 3, "the fixture: the build thread did not look at its stop {looks} times in its walk");
     built
 }
 

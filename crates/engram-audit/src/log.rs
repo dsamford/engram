@@ -138,6 +138,29 @@ impl AuditCipher for KeyRingCipher {
     }
 }
 
+/// What [`AuditLog::rotate_exported`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rotation {
+    /// The entries it dropped.
+    pub dropped: u64,
+    /// What it dropped that a target was not sent: the target's place, the
+    /// first record, and the first one kept after them.
+    pub lost: Vec<(u32, u64, u64)>,
+    /// The bytes of the chain still kept past their retention with some
+    /// target waiting for them, or a legal hold keeping them from going at
+    /// the bound: more than the bound only under a hold.
+    pub unsent_bytes: u64,
+    /// Why the beacon that follows a rotation could not be published, where
+    /// it could not. The rotation was made: what it dropped is gone.
+    pub unattested: Option<AuditError>,
+}
+
+/// What `e` takes of the chain's file: its number, its routing header, its
+/// length, its sealed payload and its hash.
+pub fn stored_bytes(e: &Entry) -> u64 {
+    (8 + engram_log::HEADER_LEN + 4 + e.payload.len() + 32) as u64
+}
+
 /// Why the audit log refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuditError {
@@ -895,7 +918,8 @@ impl AuditLog {
             (None, Some(b)) if missing => b.head,
             (None, _) => scan.anchor.prev_hash,
         };
-        let resumes_at = good_len.max(resume_floor).max(attested.map_or(0, |b| b.len));
+        let known = good_len.max(attested.map_or(0, |b| b.len));
+        let resumes_at = known.max(resume_floor);
         let name = wal
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -944,6 +968,18 @@ impl AuditLog {
                     missing,
                 },
             )?;
+            if resumes_at > known {
+                log.record(
+                    at_ms,
+                    engram_store_system_realm(),
+                    None,
+                    None,
+                    AuditEvent::NumbersSkipped {
+                        from: known,
+                        below: resumes_at,
+                    },
+                )?;
+            }
             (log.chain.len(), log.chain.head())
         };
         if missing {
@@ -991,6 +1027,7 @@ impl AuditLog {
                 broken,
                 last_good_hash,
                 resumes_at,
+                skipped_from: (resumes_at > known).then_some(known),
                 beacons_set_aside,
             },
         ))
@@ -1443,6 +1480,26 @@ impl AuditLog {
     /// read a report of a loss decodes as nothing, and that build refused the
     /// rotated chain as one whose start no record names.
     pub fn rotate(&mut self, now_ms: u64) -> Result<u64, AuditError> {
+        let done = self.rotate_exported(now_ms, &[], 0)?;
+        match done.unattested {
+            Some(e) => Err(e),
+            None => Ok(done.dropped),
+        }
+    }
+
+    /// [`AuditLog::rotate`] for a trail that is exported (ledger L-2766):
+    /// each of `sent` is the first record an export target has yet to be
+    /// sent, by the target's place, and a record one of them waits for is
+    /// kept past its retention while all that are come to no more than
+    /// `max_bytes` of the chain ([`stored_bytes`]). Past that the oldest of
+    /// them go, and the chain names them first: one
+    /// [`AuditEvent::ExportLost`] for each target that was not sent them.
+    ///
+    /// A legal hold is not bounded: what it keeps stays, sent or not, and
+    /// [`Rotation::unsent_bytes`] says how far past the bound that is.
+    /// With no target it is [`AuditLog::rotate`].
+    pub fn rotate_exported(&mut self, now_ms: u64, sent: &[u64], max_bytes: u64) -> Result<Rotation, AuditError> {
+        let mut done = Rotation::default();
         let mut boundary = self.first_retained();
         for e in self.chain.entries() {
             let class = EventClass::from_kind(e.header.kind).unwrap_or(EventClass::Privileged);
@@ -1455,8 +1512,51 @@ impl AuditLog {
             }
             boundary = e.seq + 1;
         }
+        if let Some(&waited_for) = sent.iter().min() {
+            let first = self.first_retained();
+            let entries = self.chain.entries();
+            // Past their retention, whatever a hold keeps of them; and of
+            // those, from the first some target waits for.
+            let expired = entries
+                .iter()
+                .take_while(|e| {
+                    let class = EventClass::from_kind(e.header.kind).unwrap_or(EventClass::Privileged);
+                    e.header.commit_ts.saturating_add(self.retention.of(class)) <= now_ms
+                })
+                .count();
+            let expired = &entries[..expired];
+            let unsent = &expired[expired.partition_point(|e| e.seq < waited_for)..];
+            // The newest of them that fit, from the end back.
+            let (mut keep_from, mut bytes) = (first + expired.len() as u64, 0_u64);
+            for e in unsent.iter().rev() {
+                bytes = bytes.saturating_add(stored_bytes(e));
+                if bytes > max_bytes {
+                    break;
+                }
+                keep_from = e.seq;
+            }
+            boundary = boundary.min(keep_from);
+            done.unsent_bytes = unsent.iter().filter(|e| e.seq >= boundary).map(stored_bytes).sum();
+            done.lost = sent
+                .iter()
+                .enumerate()
+                .map(|(target, sent)| (target as u32, (*sent).max(first), boundary))
+                .filter(|(_, from, below)| from < below)
+                .collect();
+        }
         if boundary <= self.first_retained() {
-            return Ok(0);
+            return Ok(done);
+        }
+        // Named before they go, and made durable with the rotation's record
+        // below, by its sync.
+        for &(target, from, below) in &done.lost {
+            self.append(
+                now_ms,
+                engram_store_system_realm(),
+                None,
+                None,
+                AuditEvent::ExportLost { target, from, below },
+            )?;
         }
         let pending = self.dropped.take();
         let named = self.record(
@@ -1470,13 +1570,13 @@ impl AuditLog {
         // record's, whether this one was written or not.
         self.dropped = pending;
         named?;
-        let dropped = self
+        done.dropped = self
             .chain
             .rotate_sink_below(boundary)
             .map_err(|e| AuditError::Io(e.to_string()))?;
         sometimes!("audit.rotated past retention", true);
-        self.beacon()?;
-        Ok(dropped)
+        done.unattested = self.beacon().err();
+        Ok(done)
     }
 
     /// An erasure request: the subject's pseudonym becomes unresolvable, and
@@ -1731,6 +1831,9 @@ pub struct Quarantine {
     pub last_good_hash: [u8; 32],
     /// The sequence the new chain resumes at.
     pub resumes_at: u64,
+    /// The first number the old chain did not hold, where the new one resumes
+    /// past it: those between are not used, and the chain says so.
+    pub skipped_from: Option<u64>,
     /// Where beacons that did not authenticate were moved, if they were.
     pub beacons_set_aside: Option<String>,
 }

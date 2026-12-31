@@ -19,13 +19,12 @@ not expect.
 | `NODE`, `RELATIONSHIP`, `PATH` | from a pattern | no |
 | `VECTOR` | [`vector(…)`](#vectors) | yes |
 | `MATRIX`, `SPARSE` | [Engram extensions](./cypher-support-search.md) | yes |
-
-There is no `POINT` value.
+| `POINT` | [`point(…)`](#points) | yes |
 
 ## What a property can hold
 
-A property holds a scalar, a temporal value, a vector, a matrix, a sparse vector,
-or a list of scalars.
+A property holds a scalar, a temporal value, a point, a vector, a matrix, a sparse
+vector, or a list of scalars, of temporal values or of points.
 
 - Every element of a list must be of one type. A list that mixes integers and
   floats is stored as floats: `[1, 2.5]` becomes `[1.0, 2.5]`.
@@ -159,20 +158,21 @@ RETURN date('2026-09-05') AS d,
 
 Rules:
 
-- **Parts you leave out come from 1970-01-01T00:00.** So
-  `datetime({timezone: 'Europe/Paris'})` is midnight on 1 January 1970, not now.
+- **Parts you leave out come from 1970-01-01T00:00.** So `datetime({hour: 9})` is
+  9 o'clock on 1 January 1970.
+- **A map with a time zone and nothing else is now, in that zone:**
+  `datetime({timezone: '+02:00'})`. The same holds for `date`, `time`, `localtime` and
+  `localdatetime`.
 - A datetime from text with only a date is midnight of that day.
 - A map's date parts can be a year with month and day, with `quarter` and
   `dayOfQuarter`, with `week` and `dayOfWeek`, or with `ordinalDay`.
 - With `epochSeconds` or `epochMillis` you may add only `timezone` and a fraction
   of a second (`millisecond`, `microsecond`, `nanosecond`). Both epochs together,
   or any other key, is refused. Only `datetime` takes an epoch.
-- **A day or month past the end of its range is not refused in every form. It rolls
-  forward.** `date('2026-02-30')` is 2 March 2026, and `date({year: 2026, month:
-  13})` is 1 January 2027. A map's minutes roll forward too:
-  `time({hour: 10, minute: 70})` is 11:10. Text with a month over 12, a day over 31
-  or a minute over 59 is refused, and so is a time of day past 24 hours. Check dates that come from users before
-  you send them.
+- **A date or time that does not exist is refused**: `date('2026-02-30')`, month 13, minute 70, hour 24. To go past the
+  end of a month or a year, add a duration: `d + duration('P1M')`.
+- **A part taken from a base is shortened instead**: `date({date: date('2026-01-31'), month: 2})` is 28 February 2026.
+- A fraction of a second you give replaces the base's whole fraction.
 - Dates lie within the years -999999999 to 999999999. An instant outside them is
   refused.
 
@@ -282,6 +282,55 @@ given to an integer type loses its fraction. A coordinate out of range is refuse
 On Bolt 6.0 a driver sends and receives vectors as vectors. On an older version it
 receives a list of numbers.
 
+## Points
+
+```cypher
+CREATE (:Shop {name: 'Harbour', at: point({longitude: 12.99, latitude: 55.61})}),
+       (:Shop {name: 'Station', at: point({longitude: 13.00, latitude: 55.60})})
+```
+
+```cypher
+MATCH (s:Shop)
+RETURN s.name AS name, point.distance(s.at, point({longitude: 13.0, latitude: 55.6})) AS metres
+ORDER BY metres
+```
+
+A point is in one of four coordinate systems. The keys you give choose it, or `crs` or
+`srid` names it:
+
+| keys | `crs` | `srid` |
+|---|---|---|
+| `x`, `y` | `cartesian` | 7203 |
+| `x`, `y`, `z` | `cartesian-3d` | 9157 |
+| `longitude`, `latitude` | `wgs-84` | 4326 |
+| `longitude`, `latitude`, `height` or `z` | `wgs-84-3d` | 4979 |
+
+- **Any null in the map makes the point null**, even under a key that has nothing to do
+  with a point. So pick the keys, `point({longitude: row.lon, latitude: row.lat})`, and do
+  not hand over a whole row.
+- **`srid` is an integer.** JavaScript sends 7203 as a float, which is refused, as in
+  Neo4j. Use `crs`, or the driver's integer type.
+- A latitude past 90 is refused, and so is a coordinate that is not a finite number. A
+  longitude past 180 goes on round the Earth: 190 is -170.
+- Read the parts with `p.x`, `p.y`, `p.z`, `p.longitude`, `p.latitude`, `p.height`, `p.crs`
+  and `p.srid`. A part the point does not have is null.
+
+| function | answers |
+|---|---|
+| `point.distance(a, b)` | metres along the Earth for WGS-84, the straight distance for Cartesian. Null for two systems |
+| `point.withinBBox(p, lowerLeft, upperRight)` | whether `p` is in the box, its borders included. On WGS-84, a box whose left longitude is greater than its right one crosses the 180th meridian |
+
+Two points are equal when their system and all coordinates are. `<` between points is
+null. A list in a property holds points of one system only. A uniqueness constraint works
+on points.
+
+To find nodes near a place without reading the whole label, declare a
+[point index](./schema-indexes.md#point-indexes).
+
+`apoc.convert.toJson` and the exports write a point as a map, with `"z": null` or
+`"height": null` for one of two dimensions. To read it back, build the point from its
+coordinates. `point()` of the whole map is null, because of the null in it.
+
 ## Order
 
 `ORDER BY` puts mixed types in this order, ascending. `DESC` reverses all of it.
@@ -290,11 +339,12 @@ receives a list of numbers.
 2. strings, by code point
 3. booleans, false first
 4. dates, zoned times, local times, zoned datetimes, local datetimes, durations
-5. vectors, matrices, sparse vectors
-6. lists and paths, element by element and then by length
-7. maps
-8. nodes, then relationships
-9. **null, last**
+5. points, by `srid`, then `x`, `y` and `z`
+6. vectors, matrices, sparse vectors
+7. lists and paths, element by element and then by length
+8. maps
+9. nodes, then relationships
+10. **null, last**
 
 This is not Neo4j's order of types. Two durations have no order between them, so rows that
 differ only in a duration are ties.
@@ -311,6 +361,7 @@ and `min` is `[1, 2]`. Within one type the two orders agree.
 ## Type predicates
 
 `x IS :: T`, `x IS NOT :: T` and the short form `x :: T` test a value's type.
+`IS TYPED` is another way to write `IS ::`.
 
 ```cypher
 RETURN 1 IS :: INTEGER AS a, [1, 'x'] IS :: LIST<INTEGER | STRING> AS b,

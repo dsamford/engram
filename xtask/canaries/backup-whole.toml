@@ -1,0 +1,127 @@
+# A paged backup is whole, or it is refused.
+
+[[canary]]
+name = "d3-backup-whole-a-damaged-log-is-copied-up-to-the-damage"
+gate = "D3"
+what = "a backup of a log with a damaged record holds the records before it, and is called good"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    if next < cut.head_seq() {
+'''
+new = '''
+    if next < cut.head_seq() && segments.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_holds_every_record_below_its_head"
+fn = "a_log_with_a_damaged_record_below_the_head_is_not_backed_up"
+expect = "a log with a damaged record was backed up"
+
+[[canary]]
+name = "d3-backup-whole-what-the-store-writes-meanwhile-is-damage"
+gate = "D3"
+what = "a backup is refused for the record its store is writing as the log is read"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    if next < cut.head_seq() {
+'''
+new = '''
+    if next < cut.head_seq() || matches!(scan.tail, engram_log::WalTail::Broken { .. }) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_holds_every_record_below_its_head"
+fn = "what_the_store_writes_beside_a_backup_is_no_damage"
+expect = "a backup beside a writer was refused"
+
+[[canary]]
+name = "d3-backup-whole-a-backup-that-lacks-commits-verifies"
+gate = "D3"
+what = "a backup whose log ends before the head it was cut at is verified and restored as whole"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    if ends >= manifest.head_seq {
+'''
+new = '''
+    if ends >= manifest.head_seq || as_of.is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_holds_every_record_below_its_head"
+fn = "a_backup_whose_log_ends_before_its_head_is_whole_as_of_an_earlier_moment_alone"
+expect = "a backup that lacks commits was taken for whole"
+
+[[canary]]
+name = "d3-backup-whole-a-moment-that-is-whole-is-refused"
+gate = "D3"
+what = "a backup that lacks its last commits gives back nothing, not even what it holds whole"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    if as_of.is_some_and(|ts| ts <= whole_to) {
+'''
+new = '''
+    if as_of.is_some_and(|ts| ts < newest_segment.min(whole_to)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_holds_every_record_below_its_head"
+fn = "a_backup_whose_log_ends_before_its_head_is_whole_as_of_an_earlier_moment_alone"
+expect = "a moment the backup holds whole was refused"
+
+[[canary]]
+name = "d3-backup-whole-what-no-beacon-covers-is-cut-without-a-word"
+gate = "D3"
+what = "a sealed backup whose log goes on behind its last beacon verifies, and is restored without what stands there"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+        if covered < entries.len() {
+'''
+new = '''
+        if covered < entries.len() && manifest.mac.is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_holds_every_record_below_its_head"
+fn = "a_sealed_backup_is_whole_as_far_as_a_beacon_covers_it"
+expect = "what no beacon covers was taken for the store's"
+
+[[canary]]
+name = "d3-backup-whole-a-moment-between-two-beacons-loses-commits"
+gate = "D3"
+what = "a sealed log cut between two beacons is left without one of its own, and its last commits with it"
+file = "crates/engram-server/src/backup.rs"
+old = '''
+        entries.extend(beacon);
+'''
+new = '''
+        entries.extend(beacon.into_iter().take(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_holds_every_record_below_its_head"
+fn = "a_sealed_restore_as_of_a_moment_between_two_beacons_holds_every_commit_up_to_it"
+expect = "a moment between two beacons cannot be restored"
+
+[[canary]]
+name = "d3-backup-whole-the-segments-directory-is-not-synced"
+gate = "D3"
+what = "the names of a backup's segments are lost with the power, and its manifest stands"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    engram_log::sync_dir(&dest.join(SEGMENTS))?;
+'''
+new = '''
+    engram_log::sync_dir(dest)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_backup_holds_every_record_below_its_head"
+fn = "every_directory_written_in_is_synced_itself"
+expect = "a backup does not sync"

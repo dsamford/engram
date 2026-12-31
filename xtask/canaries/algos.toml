@@ -1,0 +1,169 @@
+# A*, ArticleRank, eigenvector centrality and sampled betweenness, under two
+# gates of GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-astar-estimate-is-the-bare-distance"
+gate = "D3"
+what = "A* takes the metres to the target for the cost still ahead, so over weights in hours it answers the road that looks nearest and not the cheapest"
+file = "crates/engram-graph/src/algo/astar.rs"
+old = '''
+    let rate = least_rate(g, places);
+'''
+new = '''
+    let rate = least_rate(g, places).max(1.0);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_a_star_route_is_the_cheapest_whatever_its_weights_measure"
+fn = "a_faster_road_the_long_way_round_is_found"
+expect = "two hours over stop 3"
+
+[[canary]]
+name = "d3-an-astar-node-without-a-place-is-passed-over"
+gate = "D3"
+what = "a node without a latitude or a longitude is taken to lie where the equator meets the first meridian, so what its relationships cost says something of a distance that is not there"
+file = "crates/engram-graph/src/algo/astar.rs"
+old = '''
+                let (latitude, longitude) = (number(&values[0])?, number(&values[1])?);
+'''
+new = '''
+                let (latitude, longitude) = (number(&values[0]).unwrap_or(0.0), number(&values[1]).unwrap_or(0.0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_a_star_route_is_the_cheapest_whatever_its_weights_measure"
+fn = "a_node_that_is_nowhere_is_refused_by_name"
+expect = "was answered"
+
+[[canary]]
+name = "d3-an-astar-reads-places-nothing-held"
+gate = "D3"
+what = "the keys that name the properties a place is read from are not declared to name any, so no call is held to the session by them"
+file = "crates/engram-proc/src/lib.rs"
+old = '''
+    "writeProperty",
+    "latitudeProperty",
+    "longitudeProperty",
+    "pointProperty",
+'''
+new = '''
+    "writeProperty",
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_route_by_an_encrypted_place_is_refused_to_every_session"
+fn = "a_route_by_an_encrypted_latitude_is_refused_to_every_session"
+expect = "an encrypted place is refused by name"
+
+[[canary]]
+name = "d3-an-article-rank-shares-as-page-rank-does"
+gate = "D3"
+what = "ArticleRank shares a score out over the node's own out-degree alone, without the mean"
+file = "crates/engram-graph/src/algo/centrality.rs"
+old = '''
+        share: out.into_iter().map(|x| share_of(x + mean)).collect(),
+'''
+new = '''
+        share: out.into_iter().map(|x| share_of(x + mean * 0.0)).collect(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "article_rank_and_eigenvector_settle_where_their_equations_say"
+fn = "article_rank_adds_the_mean_degree_under_each_share"
+expect = "shares over degree and mean"
+
+[[canary]]
+name = "d3-an-article-ranks-mean-is-of-weights"
+gate = "D3"
+what = "over a weighted projection ArticleRank adds the mean of what the nodes give away, not the mean of how many relationships they have, and its scores are not the library's"
+file = "crates/engram-graph/src/algo/centrality.rs"
+old = '''
+    let mean = g.edge_count() as f64 / g.len().max(1) as f64;
+'''
+new = '''
+    let mean = out.iter().sum::<f64>() / g.len().max(1) as f64;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "article_rank_and_eigenvector_settle_where_their_equations_say"
+fn = "a_weighted_article_rank_shares_by_weight"
+expect = "the mean counts, it does not weigh"
+
+[[canary]]
+name = "d3-an-eigenvector-leaves-out-its-own-score"
+gate = "D3"
+what = "a round of eigenvector centrality keeps nothing of a node's own score, so a graph of two sides swaps its scores for ever"
+file = "crates/engram-graph/src/algo/centrality.rs"
+old = '''
+                .map(|v| before[v] + given_to(v as u32, before, share.as_deref(), rev))
+'''
+new = '''
+                .map(|v| given_to(v as u32, before, share.as_deref(), rev))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "article_rank_and_eigenvector_settle_where_their_equations_say"
+fn = "a_hubs_eigenvector_score_is_twice_its_leaves"
+expect = "a graph of two sides settles"
+
+[[canary]]
+name = "d3-a-weighted-eigenvector-is-not-shared-out"
+gate = "D3"
+what = "over a weighted projection each neighbour is given the score times the weight, not the weight's part of it"
+file = "crates/engram-graph/src/algo/centrality.rs"
+old = '''
+        g.weights.is_some().then(|| out_strengths(g).into_iter().map(share_of).collect());
+'''
+new = '''
+        g.weights.is_some().then(|| out_strengths(g).into_iter().map(|x| share_of(x).max(1.0)).collect());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "article_rank_and_eigenvector_settle_where_their_equations_say"
+fn = "a_weighted_eigenvector_shares_a_score_by_weight"
+expect = "shared out by weight"
+
+[[canary]]
+name = "d3-a-sample-draws-a-source-twice"
+gate = "D3"
+what = "a source drawn for a sampled betweenness is not taken out of the draw, so it can be drawn again and another be left out"
+file = "crates/engram-graph/src/algo/centrality.rs"
+old = '''
+        let gone = g.degree(at as u32) as u64;
+'''
+new = '''
+        let gone = g.degree(at as u32) as u64 * 0;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "sampled_betweenness_sums_over_the_sources_it_drew"
+fn = "every_source_with_a_relationship_is_drawn_once"
+expect = "three sources of three"
+
+[[canary]]
+name = "d3-a-sample-is-priced-as-every-source"
+gate = "D3"
+what = "a sampled betweenness is held to the work ceiling as if every node were a source, so the graphs it is for are refused"
+file = "crates/engram-graph/src/algo/run.rs"
+old = '''
+                (Algorithm::Betweenness, Some(size)) => nodes.min(size as u64),
+'''
+new = '''
+                (Algorithm::Betweenness, Some(size)) => nodes.max(size as u64),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "sampled_betweenness_sums_over_the_sources_it_drew"
+fn = "a_sample_is_priced_by_its_sources"
+expect = "one source is under the ceiling"

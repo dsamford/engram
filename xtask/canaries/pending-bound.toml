@@ -1,0 +1,222 @@
+# How many notes a cached column takes before its label is walked again, under
+# a gate of GraphLayer's: half its label where each note carries the value
+# written, an eighth of it to be read, past the eighth only in room the
+# cache's budget has, and what they take charged to the column.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-carried-values-are-held-to-an-eighth"
+gate = "D3"
+what = "a column takes notes that carry the value written for an eighth of its label only, so writes a fold would take from memory retire it and its label is walked again"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        NotesBound { read, notes: read.max((members / 2).min(NOTES_MOST)) }
+"""
+new = """
+        NotesBound { read, notes: read.max((members / 8).min(NOTES_MOST)) }
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::a_column_bears_carried_values_up_to_half_its_label_and_reads_no_record"
+expect = "carried values within half were not noted"
+
+[[canary]]
+name = "d3-nodes-to-read-are-held-to-a-half"
+gate = "D3"
+what = "a column takes nodes a fold must read for half its label, where a fold reads nearly every block a walk does"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        to_read <= self.read && notes <= if fits { self.notes } else { self.read }
+"""
+new = """
+        to_read <= self.notes && notes <= if fits { self.notes } else { self.read }
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::nodes_a_fold_must_read_are_borne_to_an_eighth_and_no_further"
+expect = "a column took more nodes to read than an eighth"
+
+[[canary]]
+name = "d3-a-column-takes-notes-past-half-its-label"
+gate = "D3"
+what = "a column takes notes for the whole of its label, twice the memory and twice the list a fold copies under the cache's lock"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        to_read <= self.read && notes <= if fits { self.notes } else { self.read }
+"""
+new = """
+        to_read <= self.read && notes <= if fits { self.notes.saturating_mul(2) } else { self.read }
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::past_half_its_label_a_column_is_retired_and_read_again"
+expect = "a column took more notes than half its label"
+
+[[canary]]
+name = "d3-a-made-node-is-noted-to-be-read-too"
+gate = "D3"
+what = "a node a commit makes with its value is noted twice, once to be read, so a label that grows retires its columns at an eighth"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                if !told.is_empty() {
+"""
+new = """
+                if !told.is_empty() && pt == u32::MAX {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::a_node_made_with_its_value_is_one_note_a_fold_need_not_read"
+expect = "a node made with its value was noted to be read"
+
+[[canary]]
+name = "d3-a-made-node-to-be-read-is-counted-twice"
+gate = "D3"
+what = "a node made with a value too wide to carry is noted as a member and again for its property, so a column is retired at half the nodes a fold may read"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                let mut told: Vec<u64> = mine.iter().map(|(id, _)| *id).collect();
+"""
+new = """
+                let mut told: Vec<u64> = mine.iter().filter(|(_, w)| w.is_some()).map(|(id, _)| *id).collect();
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::a_node_made_with_a_value_too_wide_is_counted_once"
+expect = "a node made with a value too wide to carry was counted twice"
+
+[[canary]]
+name = "d3-the-notes-are-not-charged-to-the-cache"
+gate = "D3"
+what = "the notes a column takes are charged to the column and not to the cache's sum, so its budget never sees them"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                    grew += more;
+"""
+new = """
+                    grew += more.saturating_sub(more);
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::the_notes_are_charged_and_their_room_goes_with_them"
+expect = "the notes are charged"
+
+[[canary]]
+name = "d3-a-carried-values-block-is-not-charged"
+gate = "D3"
+what = "a note is charged the bytes it carries and not the block they stand in, two counts and whole words"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                Some(Wrote::Bytes(b)) => 2 * std::mem::size_of::<usize>() + b.len().next_multiple_of(8),
+"""
+new = """
+                Some(Wrote::Bytes(b)) => b.len(),
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::a_carried_value_is_charged_with_the_block_it_stands_in"
+expect = "the block one byte stands in"
+
+[[canary]]
+name = "d3-notes-past-an-eighth-need-no-room"
+gate = "D3"
+what = "a column takes notes past an eighth of its label where the cache's budget has no room for them"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        to_read <= self.read && notes <= if fits { self.notes } else { self.read }
+"""
+new = """
+        to_read <= self.read && notes <= if fits { self.read.max(self.notes) } else { self.notes }
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::past_an_eighth_the_notes_need_room_in_the_budget"
+expect = "501 notes with no room in the budget"
+
+[[canary]]
+name = "d3-the-folded-notes-room-stays"
+gate = "D3"
+what = "a long list of notes keeps its room once they are folded, in no charge, for as long as the column is held"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        e.pending.shrink_to(IN_PLACE_MAX);
+"""
+new = """
+        e.pending.shrink_to(usize::MAX);
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::the_notes_are_charged_and_their_room_goes_with_them"
+expect = "the folded notes' list keeps room for"
+
+[[canary]]
+name = "d3-a-columns-list-of-notes-doubles"
+gate = "D3"
+what = "a kept column's list of notes doubles as it grows, and holds as much again in room no budget counts"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                    grow_by_an_eighth(&mut e.pending, ids.len());
+"""
+new = """
+                    e.pending.reserve(ids.len());
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::a_list_of_notes_grows_by_an_eighth"
+expect = "a column's 1501 notes stand in room for"
+
+[[canary]]
+name = "d3-a-gathers-list-of-notes-doubles"
+gate = "D3"
+what = "the list of notes of a column being gathered doubles as it grows, and holds as much again in room no budget counts"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                    grow_by_an_eighth(&mut n.pending, ids.len());
+"""
+new = """
+                    n.pending.reserve(ids.len());
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pending_bound_tests::a_list_of_notes_grows_by_an_eighth"
+expect = "a gather's 1501 notes stand in room for"
+
+[[canary]]
+name = "d3-a-gathers-notes-are-held-to-an-eighth"
+gate = "D3"
+what = "a column written beside its gather past an eighth of its label is kept a step behind though each note carries its value, and its label is walked again"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+        let bound = NotesBound::of(members.max(column_len(&col)));
+"""
+new = """
+        let bound = NotesBound { read: 0, notes: members.max(column_len(&col)) / 8 };
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_gathered_beside_a_commit_is_kept_in_step"
+fn = "a_gather_takes_as_many_carried_values_as_a_kept_column"
+expect = "not kept in step"

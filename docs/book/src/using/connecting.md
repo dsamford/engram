@@ -92,9 +92,10 @@ The diagram shows a connection opening. The session is bound to a graph at
 
 ## Databases and namespaces
 
-**A session serves one graph, and the driver knows it as the database
-`neo4j`.** Leave the driver's `database` setting out, or set it to `neo4j`. Any
-other name is refused with `Neo.ClientError.Database.DatabaseNotFound`.
+**A session is bound to one namespace, and its home is the database `neo4j`.**
+Leave the driver's `database` setting out to use it, or name another database of
+that namespace. See [Several databases](./databases.md). A name you may not open
+is refused with `Neo.ClientError.Database.DatabaseNotFound`.
 
 Engram divides data by **realm** (a tenant) and **namespace** (one graph of that
 tenant). A session's graph is chosen like this:
@@ -131,7 +132,7 @@ RETURN name, versions, edition
 
 ```text
 name     versions     edition
-Engram   ["0.3.1"]    engram
+Engram   ["0.3.2"]    engram
 ```
 
 ## What differs from Neo4j
@@ -140,11 +141,10 @@ Engram   ["0.3.1"]    engram
 |---|---|
 | Server name | `engram/<version>`, not `Neo4j/…`. A driver that insists on `Neo4j/` refuses to connect |
 | Routing | one server, `bolt` schemes only |
-| Databases | one per session, named `neo4j` |
+| Databases | [several in a namespace](./databases.md), without aliases or queries across them |
 | Impersonation | refused with `Neo.ClientError.Security.Forbidden` |
 | Paths | sent as a list of nodes and relationships, not as a `Path` object |
 | Fetch size | does not bound the server's memory. See [Result paging](./result-paging.md) |
-| Points | not supported |
 | Cypher | see [Cypher support](./cypher-support.md) and [the gaps](./cypher-support-gaps.md) |
 
 ## Next

@@ -124,6 +124,9 @@ impl std::fmt::Display for PackError {
                     SIG_DURATION => "a Duration",
                     _ => "a DateTime",
                 };
+                if matches!(*tag, SIG_POINT_2D | SIG_POINT_3D) {
+                    return write!(f, "a Point (structure 0x{tag:02X}) is refused: its `{field}` {detail}");
+                }
                 write!(f, "{what} (structure 0x{tag:02X}) is out of a temporal's bounds: its `{field}` {detail}")
             }
         }
@@ -177,10 +180,12 @@ pub const SIG_UNSUPPORTED_TYPE: u8 = 0x3F;
 /// names an entity by an id it chose; see [`decode_client_value`].
 const ENTITY_TAGS: [u8; 4] = [SIG_NODE, SIG_RELATIONSHIP, SIG_UNBOUND_REL, SIG_PATH];
 
-/// The structures a client may send as a value: the temporal set and
+/// The structures a client may send as a value: the temporal set, points and
 /// vectors. An allow-list, so a tag added to [`decode_value`] later is not a
 /// parameter until someone decides it should be.
-const CLIENT_VALUE_TAGS: [u8; 8] = [
+const CLIENT_VALUE_TAGS: [u8; 10] = [
+    SIG_POINT_2D,
+    SIG_POINT_3D,
     SIG_DATE,
     SIG_TIME,
     SIG_LOCAL_TIME,
@@ -243,6 +248,55 @@ pub fn encode_value_for(v: &Value, out: &mut Vec<u8>, major: u8) -> Result<(), P
     encode_in(v, out, major >= 6)
 }
 
+/// A point: its system's number and its coordinates, `Point2D` or `Point3D`.
+pub fn encode_point(p: &engram_cypher::PointValue, out: &mut Vec<u8>) {
+    let (tag, fields) = if p.z().is_some() { (SIG_POINT_3D, 4) } else { (SIG_POINT_2D, 3) };
+    encode_struct_header(tag, fields, out);
+    encode_int(i64::from(p.srid().id()), out);
+    for c in [Some(p.x()), Some(p.y()), p.z()].into_iter().flatten() {
+        out.push(0xC1);
+        out.extend_from_slice(&c.to_be_bytes());
+    }
+}
+
+/// A point a peer sent, held to what `point()` holds one to. A field that is of no
+/// number's kind is a malformed structure; a number that makes no point is
+/// refused by its name, and its session goes on.
+fn decode_point(tag: u8, fields: Vec<Pack>) -> Result<Value, PackError> {
+    let (srid, coordinates) = if tag == SIG_POINT_3D {
+        let [srid, x, y, z] = take_fields::<4>(tag, fields)?;
+        (srid, vec![x, y, z])
+    } else {
+        let [srid, x, y] = take_fields::<3>(tag, fields)?;
+        (srid, vec![x, y])
+    };
+    let srid = field_int(srid, tag, "srid")?;
+    let coordinates = coordinates
+        .into_iter()
+        .zip(["x", "y", "z"])
+        .map(|(c, name)| match decode_value(c) {
+            Ok(Value::Float(f)) => Ok(f),
+            Ok(Value::Int(i)) => Ok(i as f64),
+            _ => Err(PackError::BadStructure {
+                tag,
+                detail: name.to_string(),
+            }),
+        })
+        .collect::<Result<Vec<f64>, PackError>>()?;
+    let Some(srid) = engram_cypher::Srid::from_id(srid) else {
+        return Err(PackError::OutOfBounds {
+            tag,
+            field: "srid",
+            detail: "is none of 4326, 4979, 7203 and 9157".into(),
+        });
+    };
+    engram_cypher::PointValue::new(srid, &coordinates).map(Value::Point).map_err(|e| PackError::OutOfBounds {
+        tag,
+        field: e.field,
+        detail: e.why,
+    })
+}
+
 fn encode_in(v: &Value, out: &mut Vec<u8>, bolt6: bool) -> Result<(), PackError> {
     match v {
         // Bolt has no matrix type: an Engram MATRIX travels as its rows,
@@ -250,6 +304,7 @@ fn encode_in(v: &Value, out: &mut Vec<u8>, bolt6: bool) -> Result<(), PackError>
         Value::Matrix(m) => encode_in(&engram_cypher::eval::matrix_as_list(m), out, bolt6)?,
         // Nor a sparse type: a SPARSE travels as its {term: weight} map.
         Value::Sparse(s) => encode_in(&s.to_map(), out, bolt6)?,
+        Value::Point(p) => encode_point(p, out),
         Value::Vector(x) => {
             if !bolt6 {
                 return encode_in(&Value::List(x.to_values().into()), out, bolt6);
@@ -378,6 +433,10 @@ fn encode_in(v: &Value, out: &mut Vec<u8>, bolt6: bool) -> Result<(), PackError>
 
 /// An element id: `n:<id>` for this namespace, `n:<ns>:<id>` for another's.
 fn element_id(kind: char, ns: Option<u32>, id: u64) -> String {
+    // One in no graph: its id is negative, and names no namespace.
+    if let Some(id) = engram_cypher::made_up::signed(ns, id) {
+        return format!("{kind}:{id}");
+    }
     match ns {
         None => format!("{kind}:{id}"),
         Some(ns) => format!("{kind}:{ns}:{id}"),
@@ -416,9 +475,40 @@ impl Drop for NodeIdentities {
     }
 }
 
+thread_local! {
+    /// While a server encodes the records of a database that is no
+    /// namespace's own, the number its element ids name
+    /// ([`OwnNumber::install`]). Unset: they are `n:<id>` and `r:<id>`.
+    static OWN_NUMBER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Has the element ids encoded while it lives name the graph they are of, and
+/// stops when dropped, however the encoding ends.
+pub struct OwnNumber(());
+
+impl OwnNumber {
+    /// `None` (a namespace's own graph) leaves encoding exactly as it was.
+    pub fn install(number: Option<u32>) -> Self {
+        OWN_NUMBER.with(|cell| cell.set(number));
+        OwnNumber(())
+    }
+}
+
+impl Drop for OwnNumber {
+    fn drop(&mut self) {
+        OWN_NUMBER.with(|cell| cell.set(None));
+    }
+}
+
+/// The number an element id names: another namespace's, or the graph's own
+/// where its ids name it.
+fn number_of(ns: Option<u32>) -> Option<u32> {
+    ns.or_else(|| OWN_NUMBER.with(std::cell::Cell::get))
+}
+
 /// A node's element id on the wire: its imported identity where the installed
 /// resolver knows one (this namespace's nodes only; another namespace's keep
-/// `n:<ns>:<id>`), else `n:<id>`.
+/// `n:<ns>:<id>`), else the graph's own.
 fn node_element_id(ns: Option<u32>, id: u64) -> String {
     if ns.is_none() {
         let imported = NODE_IDENTITIES.with(|cell| cell.borrow().as_ref().and_then(|r| r(id)));
@@ -426,7 +516,7 @@ fn node_element_id(ns: Option<u32>, id: u64) -> String {
             return imported;
         }
     }
-    element_id('n', ns, id)
+    element_id('n', number_of(ns), id)
 }
 
 fn encode_node(
@@ -437,7 +527,9 @@ fn encode_node(
     out: &mut Vec<u8>,
     bolt6: bool,
 ) -> Result<(), PackError> {
-    let iid = i64::try_from(id).map_err(|_| PackError::Unrepresentable("node id past i64".into()))?;
+    let iid = engram_cypher::made_up::signed(ns, id)
+        .map_or_else(|| i64::try_from(id), Ok)
+        .map_err(|_| PackError::Unrepresentable("node id past i64".into()))?;
     encode_struct_header(SIG_NODE, 4, out);
     encode_int(iid, out);
     encode_size(labels.len(), 0x90, 0xD4, out);
@@ -467,7 +559,9 @@ fn encode_rel(
     bolt6: bool,
 ) -> Result<(), PackError> {
     let as_i = |v: u64, what: &str| {
-        i64::try_from(v).map_err(|_| PackError::Unrepresentable(format!("{what} past i64")))
+        engram_cypher::made_up::signed(ns, v)
+            .map_or_else(|| i64::try_from(v), Ok)
+            .map_err(|_| PackError::Unrepresentable(format!("{what} past i64")))
     };
     encode_struct_header(SIG_RELATIONSHIP, 8, out);
     encode_int(as_i(id, "rel id")?, out);
@@ -475,7 +569,7 @@ fn encode_rel(
     encode_int(as_i(dst, "dst id")?, out);
     encode_string(rel_type, out);
     encode_map(props, out, bolt6)?;
-    encode_string(&element_id('r', ns, id), out);
+    encode_string(&element_id('r', number_of(ns), id), out);
     encode_string(&node_element_id(ns, src), out);
     encode_string(&node_element_id(ns, dst), out);
     Ok(())
@@ -603,12 +697,31 @@ pub fn encode_size_public(len: usize, out: &mut Vec<u8>) {
 /// built it has already run, and dropping it recurses again.
 pub const MAX_DEPTH: u32 = 64;
 
+/// The deepest container nesting a client builds of a server's reply
+/// ([`Decoder::of_a_reply`]): a plan is two containers an operator, its map
+/// and its list of children, so [`MAX_DEPTH`] reads one of thirty-one
+/// operators and this one of two hundred and fifty-five.
+///
+/// Reckoned for the 2 MiB a thread has where nobody says otherwise: a level
+/// is some 2.5 KiB unoptimised, so this is 1.3 MiB. A deeper reply is refused
+/// as [`PackError::TooDeep`].
+pub const REPLY_DEPTH: u32 = 512;
+
+/// The containers a marker can open.
+enum Opened {
+    List,
+    Map,
+    Struct,
+}
+
 /// A positioned decoder over a byte slice.
 pub struct Decoder<'a> {
     buf: &'a [u8],
     at: usize,
     /// Containers currently open. See [`MAX_DEPTH`].
     depth: u32,
+    /// The most that may be: [`MAX_DEPTH`], or [`REPLY_DEPTH`].
+    deepest: u32,
     /// How an item of a list or map becomes a value — they are mapped as
     /// they are read, so this is where a structure nested in one is decided.
     item: fn(Pack) -> Result<Value, PackError>,
@@ -626,9 +739,18 @@ impl<'a> Decoder<'a> {
             buf,
             at: 0,
             depth: 0,
+            deepest: MAX_DEPTH,
             item: decode_value,
             values_left: None,
         }
+    }
+
+    /// Read what a SERVER answered, to [`REPLY_DEPTH`]: for a client alone,
+    /// which `cargo xtask hygiene` holds it to. What a client sends is read to
+    /// [`MAX_DEPTH`] and no deeper.
+    pub fn of_a_reply(mut self) -> Decoder<'a> {
+        self.deepest = REPLY_DEPTH;
+        self
     }
 
     /// Over `buf`, which a CLIENT sent: an item of a list or map is mapped by
@@ -656,26 +778,21 @@ impl<'a> Decoder<'a> {
         self
     }
 
-    /// Run `f` one level deeper, refusing past [`MAX_DEPTH`].
-    ///
-    /// Every recursive entry point goes through here, so a new container kind
-    /// cannot be added that silently bypasses the limit — the alternative,
-    /// incrementing a counter by hand at each call site, is the shape that
-    /// grows a hole the first time someone adds a variant.
-    fn nested<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, PackError>,
-    ) -> Result<T, PackError> {
-        if self.depth >= MAX_DEPTH {
+    /// Go one level deeper, refusing past the deepest it reads. The one place
+    /// that counts a level up: each container's reader goes through here, reads
+    /// what it holds in a function of its own, and counts the level down
+    /// again whatever that answered. Not a closure run inside this one: an
+    /// unoptimised build keeps both frames, and all [`Decoder::decode`] holds,
+    /// once for each level.
+    fn enter(&mut self) -> Result<(), PackError> {
+        if self.depth >= self.deepest {
             return Err(PackError::TooDeep {
-                limit: MAX_DEPTH,
+                limit: self.deepest,
                 at: self.at,
             });
         }
         self.depth += 1;
-        let r = f(self);
-        self.depth -= 1;
-        r
+        Ok(())
     }
 
     /// Bytes consumed so far.
@@ -711,6 +828,34 @@ impl<'a> Decoder<'a> {
             *left -= 1;
         }
         let marker = self.byte()?;
+        match self.opened(marker)? {
+            None => self.scalar(marker, at),
+            Some((Opened::List, n)) => self.list(n),
+            Some((Opened::Map, n)) => self.map(n),
+            Some((Opened::Struct, n)) => self.structure(n),
+        }
+    }
+
+    /// The container `marker` opens, and of how many; `None` where it opens
+    /// none.
+    fn opened(&mut self, marker: u8) -> Result<Option<(Opened, usize)>, PackError> {
+        Ok(Some(match marker {
+            0x90..=0x9F => (Opened::List, (marker & 0x0F) as usize),
+            0xD4 => (Opened::List, self.byte()? as usize),
+            0xD5 => (Opened::List, u16::from_be_bytes(self.take(2)?.try_into().expect("2")) as usize),
+            0xD6 => (Opened::List, u32::from_be_bytes(self.take(4)?.try_into().expect("4")) as usize),
+            0xA0..=0xAF => (Opened::Map, (marker & 0x0F) as usize),
+            0xD8 => (Opened::Map, self.byte()? as usize),
+            0xD9 => (Opened::Map, u16::from_be_bytes(self.take(2)?.try_into().expect("2")) as usize),
+            0xDA => (Opened::Map, u32::from_be_bytes(self.take(4)?.try_into().expect("4")) as usize),
+            0xB0..=0xBF => (Opened::Struct, (marker & 0x0F) as usize),
+            _ => return Ok(None),
+        }))
+    }
+
+    /// An item that holds no other. Apart from [`Decoder::decode`], which is
+    /// entered once for each level: this one's frame is gone before the next.
+    fn scalar(&mut self, marker: u8, at: usize) -> Result<Pack, PackError> {
         Ok(match marker {
             0xC0 => Pack::Value(Value::Null),
             0xC2 => Pack::Value(Value::Bool(false)),
@@ -763,43 +908,6 @@ impl<'a> Decoder<'a> {
                 let n = u32::from_be_bytes(self.take(4)?.try_into().expect("4")) as usize;
                 self.string_value(n, at)?
             }
-            0x90..=0x9F => self.list((marker & 0x0F) as usize)?,
-            0xD4 => {
-                let n = self.byte()? as usize;
-                self.list(n)?
-            }
-            0xD5 => {
-                let n = u16::from_be_bytes(self.take(2)?.try_into().expect("2")) as usize;
-                self.list(n)?
-            }
-            0xD6 => {
-                let n = u32::from_be_bytes(self.take(4)?.try_into().expect("4")) as usize;
-                self.list(n)?
-            }
-            0xA0..=0xAF => self.map((marker & 0x0F) as usize)?,
-            0xD8 => {
-                let n = self.byte()? as usize;
-                self.map(n)?
-            }
-            0xD9 => {
-                let n = u16::from_be_bytes(self.take(2)?.try_into().expect("2")) as usize;
-                self.map(n)?
-            }
-            0xDA => {
-                let n = u32::from_be_bytes(self.take(4)?.try_into().expect("4")) as usize;
-                self.map(n)?
-            }
-            0xB0..=0xBF => {
-                let n = (marker & 0x0F) as usize;
-                let tag = self.byte()?;
-                self.nested(|d| {
-                    let mut fields = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        fields.push(d.decode()?);
-                    }
-                    Ok(Pack::Struct { tag, fields })
-                })?
-            }
             other => return Err(PackError::UnknownMarker { marker: other, at }),
         })
     }
@@ -811,35 +919,68 @@ impl<'a> Decoder<'a> {
     }
 
     fn list(&mut self, n: usize) -> Result<Pack, PackError> {
-        self.nested(|d| {
-            let mut items = Vec::with_capacity(n.min(1024));
-            for _ in 0..n {
-                // Entity structures nest inside record rows and lists — a list
-                // element decodes through the STRUCTURE mapping, not just the
-                // scalar path.
-                items.push((d.item)(d.decode()?)?);
-            }
-            Ok(Pack::Value(Value::List((items).into())))
-        })
+        self.enter()?;
+        let items = self.items(n);
+        self.depth -= 1;
+        Ok(Pack::Value(Value::List(items?.into())))
+    }
+
+    fn items(&mut self, n: usize) -> Result<Vec<Value>, PackError> {
+        let mut items = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            items.push(self.element()?);
+        }
+        Ok(items)
+    }
+
+    /// One value inside a list or a map. Entity structures nest inside record
+    /// rows and lists — an element decodes through the STRUCTURE mapping, not
+    /// just the scalar path.
+    fn element(&mut self) -> Result<Value, PackError> {
+        let one = self.decode()?;
+        (self.item)(one)
     }
 
     fn map(&mut self, n: usize) -> Result<Pack, PackError> {
-        self.nested(|d| {
-            let mut entries = BTreeMap::new();
-            for _ in 0..n {
-                let k = match d.decode()?.into_value()? {
-                    Value::Str(s) => s,
-                    other => {
-                        return Err(PackError::Unrepresentable(format!(
-                            "a map key must be a string, got {}",
-                            other.type_name()
-                        )));
-                    }
-                };
-                entries.insert(k, (d.item)(d.decode()?)?);
-            }
-            Ok(Pack::Value(Value::Map(entries)))
-        })
+        self.enter()?;
+        let entries = self.entries(n);
+        self.depth -= 1;
+        Ok(Pack::Value(Value::Map(entries?)))
+    }
+
+    fn entries(&mut self, n: usize) -> Result<BTreeMap<String, Value>, PackError> {
+        let mut entries = BTreeMap::new();
+        for _ in 0..n {
+            let k = self.key()?;
+            entries.insert(k, self.element()?);
+        }
+        Ok(entries)
+    }
+
+    fn key(&mut self) -> Result<String, PackError> {
+        match self.decode()?.into_value()? {
+            Value::Str(s) => Ok(s),
+            other => Err(PackError::Unrepresentable(format!(
+                "a map key must be a string, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    fn structure(&mut self, n: usize) -> Result<Pack, PackError> {
+        let tag = self.byte()?;
+        self.enter()?;
+        let fields = self.fields(n);
+        self.depth -= 1;
+        Ok(Pack::Struct { tag, fields: fields? })
+    }
+
+    fn fields(&mut self, n: usize) -> Result<Vec<Pack>, PackError> {
+        let mut fields = Vec::with_capacity(n);
+        for _ in 0..n {
+            fields.push(self.decode()?);
+        }
+        Ok(fields)
     }
 }
 
@@ -1022,6 +1163,10 @@ pub fn decode_value(pack: Pack) -> Result<Value, PackError> {
                 props,
             })
         }
+        Pack::Struct {
+            tag: tag @ (SIG_POINT_2D | SIG_POINT_3D),
+            fields,
+        } => decode_point(tag, fields),
         Pack::Struct {
             tag: SIG_DATE,
             fields,

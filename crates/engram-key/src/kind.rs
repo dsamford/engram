@@ -136,6 +136,16 @@ impl Kind {
     /// keeps past their retention, read at every boot that keeps a trail and
     /// handed to it before its first rotation (remediation plan M35).
     pub const LEGAL_HOLD: Kind = Kind(0x1C);
+    /// A database of a namespace, by the coordinate its rows are under: one
+    /// row of the list a server reads at every start, in the security
+    /// catalogue's namespace. A KIND of its own and no row of the catalogue,
+    /// so a build that does not know it never reads one.
+    pub const DATABASE: Kind = Kind(0x1D);
+    /// A grant or a deny of a right that came after the first eleven, and
+    /// the mark of the catalogue's last change. A KIND of its own, so a build
+    /// that knows neither the right nor the KIND starts and serves without
+    /// it, where it refuses to start over a grant it cannot read.
+    pub const LATER_GRANT: Kind = Kind(0x1E);
 
     // ── Protected block ─────────────────────────────────────────────────
     /// A protected property. Plaintext puts to this KIND are refused.

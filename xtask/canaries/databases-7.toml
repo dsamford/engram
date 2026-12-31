@@ -1,0 +1,207 @@
+# How often a database is dropped, when its rows leave the disk, and what a
+# refused one leaves on the record.
+
+[[canary]]
+name = "d3-databases-a-realm-drops-without-a-bound"
+gate = "D3"
+what = "a tenant makes and drops databases as fast as it asks, each drop a purge or a compaction of the whole store"
+file = "crates/engram-server/src/databases/drops.rs"
+old = '''
+        if lately.len() < most {
+'''
+new = '''
+        if lately.len() < most.max(1_000_000) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "how_often_a_database_is_dropped_and_its_rows_are_purged"
+fn = "a_realm_drops_so_many_in_a_day_and_a_restart_forgets_none"
+expect = "a realm dropped more databases than it may in a day"
+
+[[canary]]
+name = "d3-databases-each-drop-purges-the-store"
+gate = "D3"
+what = "every drop on a store in the clear has every segment of every tenant written anew"
+file = "crates/engram-server/src/databases/drops.rs"
+old = '''
+        if waiting.of.is_empty() || waiting.asked_ms.is_some_and(too_soon) {
+'''
+new = '''
+        if waiting.of.is_empty() || waiting.asked_ms.is_some_and(|at| too_soon(at) && at == 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "how_often_a_database_is_dropped_and_its_rows_are_purged"
+fn = "drops_between_two_purges_wait_for_the_next"
+expect = "a drop asked for a purge of its own within the interval"
+
+[[canary]]
+name = "d3-databases-a-refused-database-is-off-the-record"
+gate = "D3"
+what = "a session tries name after name and nothing of it is on the audit record"
+file = "crates/engram-bolt/src/server/standing.rs"
+old = '''
+        self.audit_refusal(
+            true,
+            engram_audit::AuditEvent::denied(class, engram_audit::SchemaName(of), engram_audit::StatementDigest([0; 32])),
+'''
+new = '''
+        let _ = (
+            true,
+            engram_audit::AuditEvent::denied(class, engram_audit::SchemaName(of), engram_audit::StatementDigest([0; 32])),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_refused_database_is_on_the_record"
+fn = "a_session_refused_a_database_is_on_the_record"
+expect = "a session refused a database is not on the record"
+
+[[canary]]
+name = "d3-databases-an-export-names-the-hidden-number"
+gate = "D3"
+what = "a database's exports go to a folder nobody is told, by its hidden number"
+file = "crates/engram-server/src/databases/change.rs"
+old = '''
+        self.at(realm, ns).map_or_else(|| ns.0.to_string(), |d| d.identity())
+'''
+new = '''
+        self.at(realm, ns).map_or_else(|| ns.0.to_string(), |d| d.number.0.to_string())
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_export_tells_of_no_other_tenants_file"
+fn = "a_databases_exports_are_found_by_its_identity"
+expect = "a database's exports are not where its tenant can say"
+
+[[canary]]
+name = "d3-databases-the-c-api-loses-the-number"
+gate = "D3"
+what = "an element id of a second database leaves the C API as one of the home, where it finds another node"
+file = "crates/engram-capi/src/safe/eve.rs"
+old = '''
+    ns.or_else(|| OWN_NUMBER.with(std::cell::Cell::get))
+'''
+new = '''
+    ns.or_else(|| OWN_NUMBER.with(std::cell::Cell::get).filter(|_| false))
+'''
+
+[[canary.must_fail]]
+package = "engram-capi"
+lib = true
+fn = "safe::eve::tests::an_element_id_names_the_database_its_result_is_of"
+expect = "an element id does not name its result's database"
+
+[[canary]]
+name = "d3-databases-a-batch-lands-behind-a-drop"
+gate = "D3"
+what = "a CALL IN TRANSACTIONS goes on committing to a database that was dropped, and nothing asks for those rows again"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        // mark is never taken back.
+        let _going = engram_graph::going::begins(&self.store, engram_graph::going::What::Graph(realm, number));
+'''
+new = '''
+        // mark is never taken back.
+        let _going = engram_graph::going::begins(&self.store, engram_graph::going::What::Graph(realm, Namespace(0)));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_dropped_database_is_gone_and_its_number_with_it"
+fn = "a_statement_under_way_lands_nothing_behind_the_drop"
+expect = "a statement's batches went on landing behind the drop of its database"
+
+[[canary]]
+name = "d3-databases-a-start-leaves-a-databases-files"
+gate = "D3"
+what = "what a crash left of a database's index files lies in the directory until somebody opens the database"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                of_databases.push((r, n));
+'''
+new = '''
+                of_databases.extend(Some((r, n)).filter(|_| shredded.contains(&r)));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_databases_index_files_are_swept_beside_its_start"
+fn = "a_start_removes_what_no_index_of_a_database_owns"
+expect = "a start leaves what a crash left of a database's index files"
+
+[[canary]]
+name = "d3-databases-a-slip-writes-a-name-down"
+gate = "D3"
+what = "a statement refused for a slip in its first word is written down in the slow line and a trace with the database's name in it"
+file = "crates/engram-bolt/src/session.rs"
+old = '''
+    let slip = crate::database_names::is_a_slip(query, &text);
+'''
+new = '''
+    let slip = crate::database_names::is_a_slip(query, &[]);
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_shape_holds_no_databases_name"
+fn = "a_misspelt_statement_holds_no_name_either"
+expect = "a refused statement's shape holds what may be a name"
+
+[[canary]]
+name = "d3-databases-a-starts-drop-is-held-to-a-bound"
+gate = "D3"
+what = "a server nobody logs on to never finishes the drop of a database whose home went, where its realm may drop none"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+            if let Err(e) = self.drop_database(realm, number, false) {
+'''
+new = '''
+            if let Err(e) = self.drop_database(realm, number, true) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::databases::tests::a_start_finishes_a_drop_no_bound_is_asked_of"
+expect = "a start's drop was held to its realm's bound"
+
+[[canary]]
+name = "d3-databases-a-refused-replacement-hides-the-drop"
+gate = "D3"
+what = "a CREATE OR REPLACE that dropped the old database and made none is refused as if nothing had happened"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+            Some((of, number)) => telling_what_is_gone(databases, of, number, answer),
+'''
+new = '''
+            Some((of, number)) if number.0 == 0 => telling_what_is_gone(databases, of, number, answer),
+            Some(_) => answer,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::tests::a_replacement_refused_after_the_drop_says_what_is_gone"
+expect = "a refused replacement does not say that the old database is gone"
+
+[[canary]]
+name = "d3-databases-one-that-goes-as-it-is-opened-is-stood-on"
+gate = "D3"
+what = "a session is handed the graph of a database that was dropped while it was made ready"
+file = "crates/engram-server/src/databases.rs"
+old = '''
+        if !self.stands(realm, number) {
+'''
+new = '''
+        if number.0 == 0 && !self.stands(realm, number) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "databases::drops::tests::a_database_that_goes_as_it_is_opened_is_not_stood_on"
+expect = "a database that went as it was opened is stood on"

@@ -194,10 +194,10 @@ gate = "D3"
 what = "a walk of a column's values to size it is let pass under the cache's lock, so a road that sized a column there would hold every short read of the graph for the walk and no test would say so"
 file = "crates/engram-graph/src/lib.rs"
 old = """
-const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align"];
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to"];
 """
 new = """
-const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align", "prop_column_charge"];
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to", "prop_column_charge"];
 """
 
 [[canary.must_fail]]

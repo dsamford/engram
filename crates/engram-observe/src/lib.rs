@@ -36,8 +36,10 @@
 #![forbid(unsafe_code)]
 
 pub mod log;
+mod address;
 mod client_text;
 
+pub use address::{Address, NoAddress, address_of, send_to};
 pub use client_text::{ClientText, escape_for_log, is_log_control};
 
 use std::cell::RefCell;

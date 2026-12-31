@@ -1,0 +1,435 @@
+# Names chosen at run time, `(n:$($label))`, under gates of GraphLayer's and
+# CypherLayer's. A name from a parameter is put in before anything reads the
+# statement; one from a row is met by one clause of its own.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-names-of-the-first-row-serve-every-row"
+gate = "D3"
+what = "a clause that takes its names from its rows runs every row with the names of the first"
+file = "crates/engram-graph/src/interp/named.rs"
+old = '''
+            Some(m) if m.names == names && m.vars == vars => m,
+'''
+new = '''
+            Some(m) if (m.names == names || true) && m.vars == vars => m,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "a_write_does_what_the_written_one_does"
+expect = "UNWIND $rows AS r CREATE"
+
+[[canary]]
+name = "d3-a-drawn-name-is-drawn-once"
+gate = "D3"
+what = "a name that is drawn is worked out before the first row, once for all of them"
+file = "crates/engram-graph/src/interp/named.rs"
+old = '''
+                    if p.name.names_a_variable() || p.name.draws() {
+'''
+new = '''
+                    if p.name.names_a_variable() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "a_drawn_name_is_each_rows_own"
+expect = "forty draws gave"
+
+[[canary]]
+name = "d3-a-later-row-misses-what-an-earlier-one-wrote"
+gate = "D3"
+what = "a clause that takes its names from its rows reads each row as it was before the first"
+file = "crates/engram-graph/src/interp/named.rs"
+old = '''
+        read_before(graph, &mut row, &reads, began, &mut at)?;
+'''
+new = '''
+        let _ = (&reads, &mut row, RowReads::begin, read_before);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "a_write_does_what_the_written_one_does"
+expect = "coalesce(d.a, 0)"
+
+[[canary]]
+name = "d3-the-clauses-after-miss-what-named-rows-wrote"
+gate = "D3"
+what = "what a clause wrote that takes its names from its rows is not read again for the clauses after it"
+file = "crates/engram-graph/src/interp/named.rs"
+old = '''
+    read_what_was_written(graph, &mut out, began, after, plain)?;
+'''
+new = '''
+    let _ = (read_what_was_written, began, after, &mut out);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "every_row_goes_on_with_what_a_later_row_wrote"
+expect = "a later row's write is missing from an earlier row"
+
+[[canary]]
+name = "d3-chosen-names-are-added-without-bound"
+gate = "D3"
+what = "a statement that chooses names may add any number to the dictionary, where they stay for good"
+file = "crates/engram-graph/src/interp/named.rs"
+old = '''
+            m.set(Some(left - 1));
+'''
+new = '''
+            m.set(Some(left));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "new_names_of_one_statement_are_bounded"
+expect = "too many"
+
+[[canary]]
+name = "d3-a-hidden-session-makes-by-a-rows-name"
+gate = "D3"
+what = "a session that sees part of a graph makes a node under a label a row chooses, which may hide it"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+                    } else if rows {
+                        return Err(self.row_refused("a label or a type named by a row, which could be one it does not see,"));
+                    }
+'''
+new = '''
+                    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "a_hidden_name_is_as_one_that_is_not_there"
+expect = "UNWIND [$l] AS l CREATE"
+
+[[canary]]
+name = "d3-a-denied-property-is-written-by-a-rows-name"
+gate = "D3"
+what = "a session that may not read a property writes it by a name a row chooses"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+                    if p.at.is_key() {
+                        if !self.scope.denied_props.is_empty() {
+'''
+new = '''
+                    if p.at.is_key() {
+                        if self.scope.denied_props.len() > 1_000 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "a_denied_property_neither_gives_a_name_nor_is_named"
+expect = "UNWIND [$l] AS l MATCH (d:Desk) SET d[l]"
+
+[[canary]]
+name = "d3-a-denied-property-gives-a-name"
+gate = "D3"
+what = "a property a session may not read gives a name, which the session then reads"
+file = "crates/engram-graph/src/access.rs"
+old = '''
+                    // refused before the row is asked.
+                    self.expr(&mut p.name, Ctx::Value)?;
+'''
+new = '''
+                    // refused before the row is asked.
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "a_denied_property_neither_gives_a_name_nor_is_named"
+expect = "CREATE (:$(toString(d.k)))"
+
+[[canary]]
+name = "d3-an-encrypted-value-gives-a-name"
+gate = "D3"
+what = "a name is computed from an encrypted property and stored in the clear"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                        if let Some(c) = f.taint.iter().next() {
+                            let from = self.column(*c).map_or_else(
+'''
+new = '''
+                        if let Some(c) = f.taint.iter().nth(1_000) {
+                            let from = self.column(*c).map_or_else(
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "an_encrypted_value_gives_no_name_to_anybody"
+expect = "CREATE (:$(c.code))"
+
+[[canary]]
+name = "d3-an-encrypted-property-is-removed-by-a-rows-name"
+gate = "D3"
+what = "a session without the right to an encrypted property removes it by a name a row chooses"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                                .find(|(_, (t, d))| !self.decrypt.contains(t) && d.state != ColumnPhase::Shredded)
+                                .map(|(k, _)| k.to_string());
+'''
+new = '''
+                                .find(|(_, (t, d))| !self.decrypt.contains(t) && d.state == ColumnPhase::Shredded)
+                                .map(|(k, _)| k.to_string());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "an_encrypted_property_is_named_as_a_map_names_it"
+expect = "UNWIND [$p] AS p MATCH (c:Card) REMOVE"
+
+[[canary]]
+name = "d3-a-plan-is-made-without-the-open-name"
+gate = "D3"
+what = "a plan of a clause with a chosen name shows the clause without it"
+file = "crates/engram-graph/src/explain.rs"
+old = '''
+                    shown.put_in(p, &[as_written]).map_err(|e| RunError::Semantic(e.to_string()))?;
+'''
+new = '''
+                    let _ = (&mut shown, as_written);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "a_plan_shows_the_open_form"
+expect = "shows the open form"
+
+[[canary]]
+name = "d3-what-gives-a-name-is-not-told"
+gate = "D3"
+what = "what an expression that chooses a name calls and draws is not told of its clause"
+file = "crates/engram-cypher/src/stmt.rs"
+old = '''
+                n.places.iter().for_each(|p| self.expr(&p.name));
+                self.procedures.extend(n.called.map(str::to_string));
+                self.clause(&n.clause);
+'''
+new = '''
+                self.procedures.extend(n.called.map(str::to_string));
+                self.clause(&n.clause);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_chosen_name_is_a_place_in_a_clause"
+fn = "the_clause_is_seen_for_what_it_does"
+expect = "toupper"
+
+[[canary]]
+name = "d3-a-chosen-names-parameter-is-not-told"
+gate = "D3"
+what = "the parameter that gives a name is no part of what a memo is kept by"
+file = "crates/engram-cypher/src/reads.rs"
+old = '''
+                for NamePlace { at: _, which: _, name, nth: _ } in places {
+                    self.expr(name);
+                }
+'''
+new = '''
+                for NamePlace { at: _, which: _, name, nth: _ } in places {
+                    let _ = name;
+                }
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_chosen_name_is_a_place_in_a_clause"
+fn = "the_clause_is_seen_for_what_it_does"
+expect = "left"
+
+[[canary]]
+name = "d3-a-clause-with-a-chosen-name-only-reads"
+gate = "D3"
+what = "a clause that writes under a chosen name is taken for one that reads, and runs outside a transaction"
+file = "crates/engram-cypher/src/stmt.rs"
+old = '''
+            Clause::Named(n) => n.clause.may_write(),
+'''
+new = '''
+            Clause::Named(_) => false,
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_chosen_name_is_a_place_in_a_clause"
+fn = "the_clause_is_seen_for_what_it_does"
+expect = "CREATE (n:$($l))"
+
+[[canary]]
+name = "d3-any-of-several-labels-asks-for-all"
+gate = "D3"
+what = "`$any( .. )` over several labels asks for every one of them"
+file = "crates/engram-cypher/src/stmt/named.rs"
+old = '''
+                    (Which::All, _) | (Which::Any, 1) => n.labels.extend(names),
+'''
+new = '''
+                    (Which::All, _) | (Which::Any, 1..=99) => n.labels.extend(names),
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_chosen_name_is_a_place_in_a_clause"
+fn = "a_name_put_in_gives_the_clause_written_with_it"
+expect = "$any($l)"
+
+[[canary]]
+name = "d3-any-of-no-labels-asks-for-nothing"
+gate = "D3"
+what = "`$any( .. )` over an empty list finds every node"
+file = "crates/engram-cypher/src/stmt/named.rs"
+old = '''
+                    (Which::Any, 0) => and(where_, Expr::Bool(false)),
+'''
+new = '''
+                    (Which::Any, 0) => {}
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_chosen_name_is_a_place_in_a_clause"
+fn = "a_name_put_in_gives_the_clause_written_with_it"
+expect = "$any($l)"
+
+[[canary]]
+name = "d3-a-refusal-tells-the-value-of-a-name"
+gate = "D3"
+what = "a value that is no name is told in its refusal"
+file = "crates/engram-cypher/src/stmt/named.rs"
+old = '''
+        other => Err(NoName::NotText(what, other.type_name())),
+'''
+new = '''
+        other => Err(NoName::NotText(what, format!("{other:?}").leak())),
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_chosen_name_is_a_place_in_a_clause"
+fn = "what_a_value_gives_as_names"
+expect = "must be a string"
+
+[[canary]]
+name = "d3-a-chosen-names-row-reads-a-list-as-it-was"
+gate = "D3"
+what = "a clause whose names come from its rows reads a list the rows share as it was before the clause, and not as an earlier row left what lies in it"
+file = "crates/engram-graph/src/interp/named.rs"
+old = '''
+        let renewed = inside.row(graph, &row, &inner, &mut at)?;
+'''
+new = '''
+        let renewed = inside.row(graph, &row, &inner[..0], &mut at)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "a_list_the_rows_share_is_read_as_an_earlier_row_left_it"
+expect = "left: "
+
+[[canary]]
+name = "d3-a-merges-chosen-type-is-none"
+gate = "D3"
+what = "a MERGE whose relationship type comes from a row is refused for having none"
+file = "crates/engram-graph/src/interp/named.rs"
+old = '''
+                    let _ = whole.put_in(p, &["\u{0}type".to_string()]);
+'''
+new = '''
+                    let _ = whole.put_in(p, &[]);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chosen_name_acts_as_one_written"
+fn = "a_look_by_a_chosen_name_is_held"
+expect = "NoSingleRelationshipType"
+
+[[canary]]
+name = "d3-two-unnamed-nodes-of-any-label-are-one"
+gate = "D3"
+what = "two nodes that ask for any of several labels and have no name are given one hidden name, so the second finds only the first"
+file = "crates/engram-cypher/src/stmt/named.rs"
+old = '''
+                        let var = n.var.get_or_insert_with(|| format!("{ANY_OF}{}", place.nth)).clone();
+'''
+new = '''
+                        let var = n.var.get_or_insert_with(|| format!("{ANY_OF}{}", place.nth.min(1))).clone();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_chosen_by_a_row_in_a_match_is_the_written_one"
+fn = "each_row_finds_what_its_written_name_finds"
+expect = "MATCH (:$any(['Desk', 'Red'])) MATCH (:$any(['Desk', 'Red'])) RETURN count(*) AS c"
+
+[[canary]]
+name = "d3-a-look-by-a-rows-name-is-on-no-record"
+gate = "D3"
+what = "a node looked for by a label its row gives, and not found, is made by another transaction, and both commit"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    note_arm_restrictions(graph, q, bound, params, Starts::All);
+'''
+new = '''
+    let _: (&SingleQuery, BTreeSet<String>, _) = (q, bound, params);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_chosen_by_a_row_in_a_match_is_the_written_one"
+fn = "a_look_by_a_rows_name_is_held_as_a_written_one"
+expect = "committed over"
+
+[[canary]]
+name = "d3-a-where-beside-a-rows-name-is-on-no-record"
+gate = "D3"
+what = "a statement that writes looks for a node by a label and a value its row gives, in a WHERE: another makes it, and both commit"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            note_a_named_where_of_a_row(graph, pattern, w, &q.clauses[1..], row, params, held_whole);
+'''
+new = '''
+            note_a_named_where_of_a_row(graph, &Pattern { paths: Vec::new() }, w, &q.clauses[1..], row, params, held_whole);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_chosen_by_a_row_in_a_match_is_the_written_one"
+fn = "a_look_by_a_rows_name_is_held_as_a_written_one"
+expect = "WHERE n.k = r.k"
+
+[[canary]]
+name = "d3-a-match-that-names-nothing-is-one-row"
+gate = "D3"
+what = "a MATCH by a row's label that names nothing goes on once for a row, whatever it found"
+file = "crates/engram-graph/src/interp/named.rs"
+old = '''
+        if items.is_empty() && matches!(whole.clause, Clause::Match { .. }) {
+'''
+new = '''
+        if items.len() > 9_999 && matches!(whole.clause, Clause::Match { .. }) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_label_chosen_by_a_row_in_a_match_is_the_written_one"
+fn = "each_row_finds_what_its_written_name_finds"
+expect = "CASE WHEN rand()"

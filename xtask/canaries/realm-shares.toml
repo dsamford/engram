@@ -1,0 +1,113 @@
+# How a realm's open graphs share its budgets, and which of them stay open.
+
+[[canary]]
+name = "g4-a-realms-graphs-share-evenly"
+gate = "G4"
+what = "a realm's budgets are divided evenly among its open graphs, so an empty second database takes half of the first one's"
+file = "crates/engram-server/src/resident/shares.rs"
+old = '''
+    let mut weights: Vec<u128> = weights.iter().map(|w| u128::from(w.unwrap_or(most))).collect();
+'''
+new = '''
+    let mut weights: Vec<u128> = weights.iter().map(|w| u128::from(w.map_or(most.min(1), |_| 1))).collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "resident::tests::empty_graphs_cost_the_realms_first_next_to_nothing"
+expect = "empty graphs left the first"
+
+[[canary]]
+name = "g4-a-share-falls-at-once"
+gate = "G4"
+what = "a graph loses all that is not its share as soon as another fills, and with it every table past that"
+file = "crates/engram-server/src/resident/shares.rs"
+old = '''
+                let now = if *belongs as u128 * 4 >= had as u128 * 3 { *belongs } else { (*belongs).max(had - had / 4) };
+'''
+new = '''
+                let now = if had > 0 { *belongs } else { had };
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "resident::tests::two_graphs_that_hold_as_much_have_half_each"
+expect = "the first lost its half at once"
+
+[[canary]]
+name = "g4-a-realms-graphs-are-handed-more-than-its-part"
+gate = "G4"
+what = "a graph whose share grows is given it before the others have given it up, so a realm holds more than its part of the process"
+file = "crates/engram-server/src/resident/shares.rs"
+old = '''
+            *now += if wants <= whole - sum { short } else { (whole - sum) * short / wants } as usize;
+'''
+new = '''
+            *now += if wants > 0 { short } else { (whole - sum) * short / wants } as usize;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "resident::shares::tests::shares_move_in_steps_and_never_past_the_whole"
+expect = "the realm has more than its part"
+
+[[canary]]
+name = "g4-a-table-goes-for-an-empty-graph"
+gate = "G4"
+what = "a share that falls by a hair lets go of the table that filled it"
+file = "crates/engram-graph/src/shares.rs"
+old = '''
+    if now as u128 * 4 >= stands as u128 * 3 {
+        return stands;
+    }
+'''
+new = '''
+    if now as u128 * 4 >= stands as u128 * 3 {
+        return now;
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_share_that_falls_a_little_lets_go_of_nothing"
+fn = "a_table_stands_past_a_share_that_fell_by_less_than_a_quarter"
+expect = "a share that fell a little let go of a table"
+
+[[canary]]
+name = "g4-a-pinned-graph-is-let-go-of"
+gate = "G4"
+what = "a graph with a live pin is let go of as an idle one, and the pin with it"
+file = "crates/engram-server/src/resident.rs"
+old = '''
+            idle.retain(|(_, c)| self.graphs.get(c).is_some_and(|(g, _)| !g.is_pinned()));
+'''
+new = '''
+            idle.retain(|(_, c)| self.graphs.contains_key(c));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "resident::tests::a_pinned_graph_stays_and_its_realm_holds_no_more_for_it"
+expect = "a graph with a live pin was let go of"
+
+[[canary]]
+name = "g4-a-pin-is-taken-past-what-may-stay"
+gate = "G4"
+what = "a realm keeps every graph of its open by pinning in each"
+file = "crates/engram-server/src/resident.rs"
+old = '''
+        self.graphs.range(span).filter(|(c, (g, _))| **c != at && g.is_pinned()).count() < cap.max(1)
+'''
+new = '''
+        self.graphs.range(span).filter(|(c, (g, _))| **c != at && g.is_pinned()).count() < cap.max(usize::MAX)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "resident::tests::a_pinned_graph_stays_and_its_realm_holds_no_more_for_it"
+expect = "a third graph is kept open"

@@ -12,8 +12,11 @@ engram-proc.workspace = true
 getrandom.workspace = true
 regex.workspace = true
 regex-syntax.workspace = true
+# `apoc.util.sha256`'s digest. In the tree already, beneath the key ring.
+ring = "0.17"
 tz-rs.workspace = true
 tzdb.workspace = true
+unicode-normalization.workspace = true
 
 [features]
 # MEASUREMENT ONLY (remediation plan V12, RP3's two-build arm): every

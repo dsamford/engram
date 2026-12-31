@@ -69,7 +69,7 @@ engram-server 127.0.0.1:7687 --paged-dir ./paged --paged-cache-mb 4096
 
 New writes go to the same kind of log and are held in memory as the *tail*. From time to time the server seals the tail
 into a *segment*, writes the segment to disk, and shortens the log to what no segment holds. Reads fetch blocks of
-segments through a cache of `--paged-cache-mb` (default 4096), so the graph can be larger than memory.
+segments through a cache of `--paged-cache-mb` (by default a quarter of the memory, at most 4,096), so the graph can be larger than memory.
 
 No flag turns the log on: `--paged-dir` always has it. To keep it on a disk of its own, add `--wal-dir DIR`.
 
@@ -113,6 +113,9 @@ record of a commit but the last is marked "more follow". If the last surviving c
 removes all of it. Its sync never finished, so it was never acknowledged.
 
 **Logged, then visible.** A write is appended to the log before any reader can see it.
+
+**No answer means not known.** If the connection is lost during a write, the client cannot tell whether the write took
+effect, as with any database. Make the work [safe to repeat](./transactions-retries.md).
 
 ### Group commit
 

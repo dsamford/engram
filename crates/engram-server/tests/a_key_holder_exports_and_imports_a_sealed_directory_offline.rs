@@ -157,10 +157,12 @@ fn a_sealed_directory_exports_in_cleartext_with_its_keys_offline() {
 
     // Never over a file already there, never into the data directory.
     let before = std::fs::read(&out).expect("the export");
-    export_keyed(&data, &out, "Doc", None, None, Format::Parquet, &sec).expect_err("an export over a file");
+    let said = export_keyed(&data, &out, "Doc", None, None, Format::Parquet, &sec).expect_err("an export over a file");
+    assert!(said.to_string().contains("never over one"), "refused for something else: {said}");
     assert_eq!(std::fs::read(&out).expect("the export"), before, "a refused export changed the file there");
     let inside = data.join("docs.parquet");
-    export_keyed(&data, &inside, "Doc", None, None, Format::Parquet, &sec).expect_err("an export into the data");
+    let said = export_keyed(&data, &inside, "Doc", None, None, Format::Parquet, &sec).expect_err("an export into the data");
+    assert!(said.to_string().contains("is inside the data directory"), "refused for something else: {said}");
     assert!(!inside.exists(), "a refused export writes no file");
 
     // Beside a holder of the keys — a server serving them — refused, and

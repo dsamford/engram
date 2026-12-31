@@ -53,6 +53,7 @@ use engram_cypher::stmt::{
 use engram_cypher::value::{Truth, Value};
 use engram_observe::counted;
 
+use crate::far_ends::NodeSet;
 use crate::interp::{
     AggItem, AggSite, NULL_ID, SiteAcc, VarKind, agg_key_of, cmp_order_keys,
     column_name, conjuncts_of, contains_opaque, distinct_vars_of_proj, eval_count,
@@ -62,6 +63,15 @@ use crate::interp::{
 };
 use crate::vectorized::{Side, eval_column, key_side, load_rel_columns, load_side_columns};
 use crate::{Dir, Graph, GraphError, QueryResult, RunError};
+
+mod newest_k;
+mod newest_walk;
+mod page_first;
+mod start_key;
+pub(crate) use newest_walk::WalkRents;
+#[doc(hidden)]
+#[cfg(any(test, feature = "race-hooks-for-test"))]
+pub use newest_walk::always_walk_for_the_first_rows_for_test;
 
 /// Sentinel var names for `classify_key`'s `key_side` probe — a real Cypher
 /// identifier can never contain a NUL, so these never collide with a bound var.
@@ -108,6 +118,9 @@ thread_local! {
     /// exactly as before, so a differential proves the gather is a pure cost
     /// change and never an answer change.
     static SUBQUERY_END_GATHER: Cell<bool> = const { Cell::new(true) };
+    /// The lookup of a column's needles in a constant list's sorted values: ON
+    /// by default ([`set_column_in_lookup`]).
+    static COLUMN_IN_LOOKUP: Cell<bool> = const { Cell::new(true) };
     /// The COUNT-ONLY JOIN REORDER (operator C): ON by default. OFF = the
     /// pattern is planned in SOURCE order, the honest differential twin (the
     /// rewrite is unobservable, so ON and OFF must agree row-for-row).
@@ -190,6 +203,19 @@ pub fn set_fold_symmetry_breaking(enabled: bool) {
 /// Whether the fold's symmetry breaking is on (this thread).
 pub fn fold_symmetry_breaking_enabled() -> bool {
     FOLD_SYMMETRY.with(Cell::get)
+}
+
+/// Whether a constant list that is not all strings is looked up in its sorted
+/// values where a column of needles is tested with `IN` (`eval_column`), on this
+/// thread: on by default. Off, each needle is compared with each item, to the
+/// same answers.
+pub fn set_column_in_lookup(enabled: bool) {
+    COLUMN_IN_LOOKUP.with(|c| c.set(enabled));
+}
+
+/// Whether [`set_column_in_lookup`]'s lookup is on (this thread).
+pub fn column_in_lookup_enabled() -> bool {
+    COLUMN_IN_LOOKUP.with(Cell::get)
 }
 
 /// The honest test forcing for fix 121's bounded end gather: with it off, a
@@ -372,6 +398,8 @@ pub(crate) fn load_var_columns_labelled(
                 .filter(|p| p.as_str() != NODE_IDENTITY_KEY)
                 .cloned()
                 .collect();
+            // A commit that publishes is waited for where the cache holds them all.
+            crate::commit_ends::before_columns_are_read(graph, label, &real, &[], distinct.len());
             let cached = !real.is_empty()
                 && real
                     .iter()
@@ -765,10 +793,10 @@ impl DataChunk {
         b_members: Option<&crate::MembersView>,
         track_rels: bool,
         reset_rels: bool,
-        // The sorted peers the NEXT hop can close from (`closing_peer_filter`):
-        // a peer outside it has no closing edge, so its row would only be
-        // built here to be dropped there.
-        closes: Option<&[u64]>,
+        // The peers a row can go on from, where they are known before the hop:
+        // those the NEXT hop can close from (`closing_peer_filter`). A row to a
+        // peer outside them would only be built here to be dropped after.
+        closes: Option<&NodeSet>,
     ) -> Result<DataChunk, RunError> {
         let mut held = crate::stmt_memory::Charge::new();
         // Morsel-parallel path (opt-in lever, default OFF). Split the driving
@@ -839,14 +867,15 @@ impl DataChunk {
         // budget check reads it between edges).
         let mut take = |r: usize, base: &[u64], e: &crate::SlimAdj| -> usize {
             let peer = e.peer;
+            // The set before the label: one bit, against a membership's probe.
+            if closes.is_some_and(|c| !c.contains(peer)) {
+                return new_col.len();
+            }
             if let Some(m) = b_members {
                 probes += 1;
                 if !graph.members_contains(m, peer) {
                     return new_col.len();
                 }
-            }
-            if closes.is_some_and(|c| c.binary_search(&peer).is_err()) {
-                return new_col.len();
             }
             if track_rels && base.contains(&e.rel) {
                 return new_col.len(); // relationship isomorphism — this walk already used it
@@ -967,7 +996,7 @@ impl DataChunk {
         b_members: Option<&crate::MembersView>,
         track_rels: bool,
         reset_rels: bool,
-        closes: Option<&[u64]>,
+        closes: Option<&NodeSet>,
     ) -> Result<DataChunk, RunError> {
         let mut held = crate::stmt_memory::Charge::new();
         let DataChunk {
@@ -1450,14 +1479,11 @@ impl DataChunk {
         // and the recognizers do, then keep live rows by membership. The
         // column-at-a-time win: no per-row property column, no per-row eval.
         let vi = self.var_index(&pred.var);
-        let mut distinct_set: BTreeSet<u64> = BTreeSet::new();
-        for &r in &self.selection {
-            distinct_set.insert(self.ids[vi][r]);
-        }
-        let distinct: Vec<u64> = distinct_set.into_iter().collect();
+        let (distinct, mut held) = distinct_ascending(graph, self.selection.len(), self.selection.iter().map(|&r| self.ids[vi][r]))?;
         if distinct.is_empty() {
             return Ok(Some(()));
         }
+        let distinct = std::sync::Arc::new(distinct);
         if let Some(labels) = labels.filter(|l| !l.is_empty()) {
             if matches!(self.var_kinds[vi], VarKind::Node) && graph.columnar_scans_enabled() {
                 // The population handed to the column filter. A column the
@@ -1485,17 +1511,36 @@ impl DataChunk {
                 let over = if whole {
                     None
                 } else {
-                    Some(std::sync::Arc::new(distinct.clone()))
+                    Some(std::sync::Arc::clone(&distinct))
                 };
-                if let Some(pass) = crate::batch::filter_ids_strict(
-                    graph, labels, &pred.var, &pred.expr, params, over,
-                )? {
+                // Past its statement's room it gives up, as the read below does: a
+                // condition asked before the hops that cut its rows reads more than
+                // one asked after them, and no statement is refused for that.
+                let ask = || crate::batch::filter_ids_strict(graph, labels, &pred.var, &pred.expr, params, over);
+                let (asked, given_up) = if crate::stmt_memory::gives_up_for_its_room() {
+                    crate::stmt_memory::give_up_at_share(ask)
+                } else {
+                    (ask(), None)
+                };
+                let asked = crate::stmt_memory::finished_or_gave_up(asked, given_up.is_some()).map(|read| {
+                    if read.is_none() {
+                        counted!("interp.pipeline a condition's columns gave up past their statement's room");
+                        crate::stmt_memory::note_gathering_given_up(crate::stmt_memory::GATHER_PIPELINE);
+                        let real: Vec<String> = pred.props.iter().filter(|p| p.as_str() != NODE_IDENTITY_KEY).cloned().collect();
+                        let members = if whole { usize::try_from(label_n).unwrap_or(usize::MAX) } else { distinct.len() };
+                        crate::stmt_memory::note_gathering_gave_up(labels, &real, members, given_up.unwrap_or(0));
+                    }
+                    read.flatten()
+                });
+                let Some(passed) = answered_or_raised(asked)? else {
+                    return Ok(None);
+                };
+                if let Some(pass) = passed {
                     counted!("interp.pipeline bound-var predicate filtered by columns");
                     if whole {
                         counted!("interp.pipeline bound-var predicate walked its whole label");
                     }
-                    self.selection
-                        .retain(|&r| pass.binary_search(&self.ids[vi][r]).is_ok());
+                    self.keep_the_rows_of(graph, vi, &distinct, &pass, &mut held)?;
                     return Ok(Some(()));
                 }
             }
@@ -1526,9 +1571,93 @@ impl DataChunk {
                 None => return Ok(None), // non-boolean WHERE — the general path errors
             }
         }
-        self.selection
-            .retain(|&r| pass.binary_search(&self.ids[vi][r]).is_ok());
+        self.keep_the_rows_of(graph, vi, &distinct, &pass, &mut held)?;
         Ok(Some(()))
+    }
+
+    /// [`DataChunk::filter_labelled`], but a row `pred` is null for stays: whether
+    /// one did. The rows it is not true of are asked `NOT pred`, which is true of
+    /// the false ones alone; where it is true of every row nothing more is asked.
+    fn drop_the_false(
+        &mut self,
+        graph: &Graph,
+        params: &BTreeMap<String, Value>,
+        pred: &WherePred,
+        labels: Option<&[String]>,
+    ) -> Result<Option<bool>, RunError> {
+        // Two ids compared, or an edge looked for, is never null.
+        if pred.id_other.is_some() || pred.edge.is_some() {
+            return Ok(self.filter_labelled(graph, params, pred, labels)?.map(|()| false));
+        }
+        let mut held = crate::stmt_memory::Charge::new();
+        held.set(id_bytes(self.selection.len()).saturating_mul(2))?;
+        let all = self.selection.clone();
+        if self.filter_labelled(graph, params, pred, labels)?.is_none() {
+            return Ok(None);
+        }
+        if self.selection.len() == all.len() {
+            return Ok(Some(false));
+        }
+        let hold = self.selection.len();
+        self.selection = all_but(&all, &self.selection);
+        let not = WherePred { expr: Expr::Not(Box::new(pred.expr.clone())), ..pred.clone() };
+        if self.filter_labelled(graph, params, &not, labels)?.is_none() {
+            return Ok(None);
+        }
+        self.selection = all_but(&all, &self.selection);
+        Ok(Some(self.selection.len() > hold))
+    }
+
+    /// Drop the rows that stayed though a condition at one of the places `nulls` is
+    /// null for them, once every condition was asked.
+    fn drop_the_nulls(
+        &mut self,
+        graph: &Graph,
+        params: &BTreeMap<String, Value>,
+        wheres: &[WherePred],
+        nulls: &[usize],
+        labels_of: &BTreeMap<String, Vec<String>>,
+    ) -> Result<Option<()>, RunError> {
+        for &i in nulls {
+            let labels = labels_of.get(&wheres[i].var).map(Vec::as_slice);
+            if self.filter_labelled(graph, params, &wheres[i], labels)?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(()))
+    }
+
+    /// Of the live rows, those whose id at `vi` is among `pass`. Both lists are
+    /// ascending, each id once: `asked`, every id a live row has there, and
+    /// `pass`, those a condition holds for, which may be of a whole label and
+    /// name many no row has.
+    ///
+    /// Each row asks a [`NodeSet`], a look at one bit where the ids lie close
+    /// together, in place of a search through all that passed; and where every
+    /// id asked of passed, no row is looked at. What the set holds is charged on
+    /// `held`, beside `asked`.
+    fn keep_the_rows_of(
+        &mut self,
+        graph: &Graph,
+        vi: usize,
+        asked: &[u64],
+        pass: &[u64],
+        held: &mut crate::stmt_memory::Charge,
+    ) -> Result<(), RunError> {
+        if !graph.sorted_distinct_ids_enabled() {
+            self.selection.retain(|&r| pass.binary_search(&self.ids[vi][r]).is_ok());
+            return Ok(());
+        }
+        let both = in_both(asked, pass);
+        if both.len() == asked.len() {
+            counted!("interp.pipeline a condition held for every id: no row was asked");
+            return Ok(());
+        }
+        let set = NodeSet::of_sorted(both);
+        held.set(id_bytes(asked.len()).saturating_add(set.bytes()))?;
+        counted!("interp.pipeline a condition's rows asked a set of the ids it holds for", self.selection.len() as u64);
+        self.selection.retain(|&r| set.contains(self.ids[vi][r]));
+        Ok(())
     }
 
     /// The live rows as `Vec<node id per var>` in PRODUCTION ORDER (the selection
@@ -1577,7 +1706,27 @@ impl DataChunk {
         let vars: Vec<String> = carried.iter().map(|&i| self.vars[i].clone()).collect();
         let var_kinds: Vec<VarKind> = carried.iter().map(|&i| self.var_kinds[i]).collect();
         let mut out_ids: Vec<Vec<u64>> = (0..ncols).map(|_| Vec::new()).collect();
-        if distinct && ncols == 1 {
+        // Many rows with a key of one or two ids: by sorting them, or a bit an id.
+        let sorted = if distinct && graph.sorted_keys_enabled() {
+            match carried {
+                [one] => crate::sorted_keys::first_seen_ids(&self.selection, &self.ids[*one])?,
+                [one, two] => {
+                    let (one, two) = (&self.ids[*one], &self.ids[*two]);
+                    crate::sorted_keys::first_seen(&self.selection, |r| (one[r], two[r]))?
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(first) = sorted {
+            for &r in &first.rows {
+                for (k, &ci) in carried.iter().enumerate() {
+                    out_ids[k].push(self.ids[ci][r]);
+                }
+                crate::interp::held_check(graph, &mut held, out_ids[0].len(), || PIPELINE_ROW_BYTES)?;
+            }
+        } else if distinct && ncols == 1 {
             // Fast path: one carried node/rel var — dedup on the raw u64 id.
             let ci = carried[0];
             let mut seen: BTreeSet<u64> = BTreeSet::new();
@@ -1634,6 +1783,59 @@ impl DataChunk {
     }
 }
 
+/// The bytes `n` ids hold.
+fn id_bytes(n: usize) -> u64 {
+    (n as u64).saturating_mul(std::mem::size_of::<u64>() as u64)
+}
+
+/// `ids`, `n` of them at most, each once and ascending, and the charge of what
+/// they hold. Gathered into one list, sorted there and its repeats dropped,
+/// where a tree took a place of its own for each: the list is charged at its
+/// longest before it is made, and at what is left of it after.
+///
+/// Off with [`Graph::set_sorted_distinct_ids`], they go through a tree, which
+/// nothing charges.
+fn distinct_ascending(
+    graph: &Graph,
+    n: usize,
+    ids: impl Iterator<Item = u64>,
+) -> Result<(Vec<u64>, crate::stmt_memory::Charge), RunError> {
+    let mut held = crate::stmt_memory::Charge::new();
+    if !graph.sorted_distinct_ids_enabled() {
+        return Ok((ids.collect::<BTreeSet<u64>>().into_iter().collect(), held));
+    }
+    held.set(id_bytes(n))?;
+    let mut all: Vec<u64> = Vec::with_capacity(n);
+    all.extend(ids);
+    if !all.is_sorted() {
+        all.sort_unstable();
+    }
+    all.dedup();
+    if all.len() < all.capacity() / 2 {
+        all.shrink_to_fit();
+    }
+    held.set(id_bytes(all.capacity()))?;
+    Ok((all, held))
+}
+
+/// The ids both of two ascending lists hold.
+fn in_both(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::with_capacity(a.len().min(b.len()));
+    let (mut i, mut j) = (0usize, 0usize);
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        match x.cmp(y) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(*x);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
 // ─── Plan recognition ────────────────────────────────────────────────────────
 
 /// A single-variable WHERE predicate the filter operator can vectorise: the
@@ -1661,6 +1863,41 @@ struct WherePred {
     /// `expr` is provenance; the filter answers it per row through
     /// `Graph::edge_count_slim`, or the fold inlines it (`InlinePred::EdgeToBound`).
     edge: Option<EdgePred>,
+}
+
+/// What a filter by columns came to; `None` where a condition raised an error for
+/// some node, and the operator declines. ONE CONDITION OF A WHERE IS ASKED HERE
+/// ALONE, of nodes that another would have refused the row of, or that no whole
+/// row is made with: its error is hidden there (ledger L-2251), and which rows
+/// there are the general plan knows. It raises what is to be raised.
+fn answered_or_raised<T>(asked: Result<T, RunError>) -> Result<Option<T>, RunError> {
+    match asked {
+        Err(RunError::Eval(_)) => {
+            counted!("interp.pipeline declined for a condition that raised: the general plan judges its rows");
+            Ok(None)
+        }
+        asked => asked.map(Some),
+    }
+}
+
+/// Whether `pred` has an answer for every row and never an error, by its form.
+fn answers_every_row(pred: &WherePred, params: &BTreeMap<String, Value>) -> bool {
+    pred.id_other.is_some() || pred.edge.is_some() || crate::far_ends::cannot_raise(&pred.expr, params)
+}
+
+/// Whether one of the conditions `wheres` of one WHERE, asked one by one, could
+/// drop a row by a null that another would raise for. Of the two together the
+/// error is the answer, as `null AND <error>` is one; `false AND <error>` is
+/// false. So where one may raise, only a false drops a row before all are asked
+/// ([`DataChunk::drop_the_false`]).
+fn a_null_may_hide_an_error(wheres: &[WherePred], params: &BTreeMap<String, Value>) -> bool {
+    wheres.len() > 1 && !wheres.iter().all(|p| answers_every_row(p, params))
+}
+
+/// Those of `all` that are not in `some`, which stand there in the same order.
+fn all_but(all: &[usize], some: &[usize]) -> Vec<usize> {
+    let mut some = some.iter().copied().peekable();
+    all.iter().copied().filter(|r| some.next_if_eq(r).is_none()).collect()
 }
 
 /// The bound-endpoint edge predicate `[NOT] (src)-[:types]->(dst)` — the exact
@@ -2187,7 +2424,7 @@ fn collect_hops(
     let mut anon_counter = 0usize;
     let mut synth_anon = |vars: &[String]| -> String {
         loop {
-            let candidate = format!("__pipe_anon_{anon_counter}");
+            let candidate = format!("\u{0}pipe_anon_{anon_counter}");
             anon_counter += 1;
             if !vars.iter().any(|v| v == &candidate) {
                 return candidate;
@@ -3268,9 +3505,17 @@ fn recognise_distinct(sq: &SingleQuery) -> Option<AggPlan> {
 /// `None` = DECLINE (the general path answers identically): an item that
 /// aggregates or is opaque, an item spanning >1 var / a form the column path
 /// cannot feed, or an ORDER BY key `project_agg_groups` would not evaluate
-/// identically to the per-tuple full-row eval.
+/// identically to the per-tuple full-row eval. A key may be an item, an item's
+/// own name, or read nothing but variables that are items whole.
 fn distinct_over_chain(chain: Chain, proj: &Projection) -> Option<AggPlan> {
     if proj.star || !proj.distinct || proj.items.is_empty() {
+        return None;
+    }
+    // A COLUMN HIDES THE NODE IT IS NAMED AS: in `RETURN DISTINCT n.k AS n ORDER
+    // BY n.k` the key reads a property of what the column holds, though it is
+    // written as the item is.
+    let is_bound = |v: &str| chain.vars.iter().any(|x| x == v);
+    if orders_by_a_column_named_as_a_var(proj, false, is_bound) {
         return None;
     }
 
@@ -3317,6 +3562,13 @@ fn distinct_over_chain(chain: Chain, proj: &Projection) -> Option<AggPlan> {
         if proj.items.iter().any(|it| it.expr == o.expr) {
             continue; // an item-match — uses the projected value directly
         }
+        // An item's own name, which no name of the pattern is: a column of the
+        // output, and the key is what it holds ([`orders_by_an_alias`]).
+        if matches!(&o.expr, Expr::Var(v) if !chain.vars.contains(v)
+            && proj.items.iter().any(|it| it.alias.as_ref() == Some(v)))
+        {
+            continue;
+        }
         let mut fv = Vec::new();
         free_vars_of(&o.expr, &mut fv);
         let resolvable = fv.iter().all(|v| {
@@ -3354,6 +3606,24 @@ fn distinct_over_chain(chain: Chain, proj: &Projection) -> Option<AggPlan> {
         symmetry: None,
         form: AggForm::Return(Box::new(proj.clone())),
     })
+}
+
+/// Whether `plan`, a DISTINCT RETURN's, is ordered by the bare name of an item:
+/// by a name that is none of the pattern's.
+fn orders_by_an_alias(plan: &AggPlan) -> bool {
+    matches!(&plan.form, AggForm::Return(proj) if proj.distinct
+        && proj.order.iter().any(|o| matches!(&o.expr, Expr::Var(v) if !plan.vars.contains(v))))
+}
+
+/// Whether `plan` is one the general plan is to answer: ordered by an item's
+/// name, with [`Graph::set_distinct_by_alias`] off.
+fn is_left_for_its_alias(graph: &Graph, plan: &AggPlan) -> bool {
+    !graph.distinct_by_alias_enabled() && orders_by_an_alias(plan)
+}
+
+/// [`is_left_for_its_alias`] of a statement of several stages.
+fn tail_is_left_for_its_alias(graph: &Graph, tail: &MultiStageTail) -> bool {
+    matches!(tail, MultiStageTail::Distinct(plan) if is_left_for_its_alias(graph, plan))
 }
 
 /// A Form-A DISTINCT tail: `WITH DISTINCT <keys> [WHERE having] RETURN <proj>` —
@@ -3455,10 +3725,14 @@ enum KeyCol {
     Var(usize, Vec<Value>),
 }
 
-#[cfg_attr(
-    not(any(test, feature = "race-hooks-for-test")),
-    allow(dead_code, reason = "EXPLAIN names the recogniser that may claim a statement (ledger L-2195)")
-)]
+/// Whether EXPLAIN says of `q` that its first clause's list is made first.
+pub(crate) fn may_make_a_list_first(graph: &Graph, q: &SingleQuery) -> Result<bool, RunError> {
+    if !graph.columnar_scans_enabled() || graph.element_id_declines_query(q) {
+        return Ok(false);
+    }
+    list_prelude::may_be_made(graph, q)
+}
+
 /// Whether [`plan_and_run_columnar`] may claim `q` by its shape, read without
 /// running anything (ledger L-2195: [`crate::interp::may_claim`]): its
 /// rewrites in its order, each re-offered, then its recognisers in order. The
@@ -3472,6 +3746,9 @@ pub(crate) fn may_claim_pipeline(graph: &Graph, q: &SingleQuery) -> Result<bool,
     // pipeline's vectorized evaluation runs without it (ledger L-2348).
     if graph.element_id_declines_query(q) {
         return Ok(false);
+    }
+    if list_prelude::may_be_made(graph, q)? {
+        return Ok(true);
     }
     if let Some(r) = normalise_renamed_unwind(q) {
         return may_claim_pipeline(graph, &r);
@@ -3494,13 +3771,13 @@ pub(crate) fn may_claim_pipeline(graph: &Graph, q: &SingleQuery) -> Result<bool,
     Ok(constant_projection_parts(graph, q).is_some()
         || recognise_ic5(q).is_some()
         || recognise_optional(q).is_some()
-        || recognise_multistage(q).is_some()
+        || recognise_multistage(q).is_some_and(|plan| !tail_is_left_for_its_alias(graph, &plan.tail))
         || recognise_projected_aggregate(q).is_some()
         || recognise_multistage_join(q).is_some()
         || recognise_join(q).is_some()
-        || recognise_pipeline(q).is_some()
+        || recognise_pipeline(q).is_some_and(|plan| !tail_is_left_for_its_alias(graph, &plan.tail))
         || recognise_aggregate(q).is_some()
-        || recognise_distinct(q).is_some()
+        || recognise_distinct(q).is_some_and(|plan| !is_left_for_its_alias(graph, &plan))
         || recognise_core(q).is_some())
 }
 
@@ -3518,6 +3795,14 @@ pub(crate) fn plan_and_run_columnar(
 ) -> Result<Option<QueryResult>, RunError> {
     if !graph.columnar_scans_enabled() {
         return Ok(None);
+    }
+    // A LIST MADE FIRST, which what follows reads only by `IN`: what follows is
+    // a statement of its own, the list its parameter.
+    if let Some(list_prelude::Made { rest, params, held }) = list_prelude::made_first(graph, q, params)? {
+        let answer = plan_and_run_columnar(graph, &rest, &params)?;
+        drop(held);
+        list_prelude::ran(answer.is_some());
+        return Ok(answer);
     }
     // NORMALISATION PRE-PASS: rewrite a shape the recognizers decline into an
     // equivalent one they accept (a RENAMED collect-unwind → its same-name form),
@@ -3592,7 +3877,11 @@ pub(crate) fn plan_and_run_columnar(
     // `recognise_aggregate` (one WITH). Reuses `run_multistage` with EMPTY stage-2
     // hops; the middle projection WITHs fuse into the aggregate by substitution.
     if let Some(pa) = recognise_projected_aggregate(q) {
-        return run_multistage(graph, &pa, params);
+        let answered = run_multistage(graph, &pa, params)?;
+        if answered.is_some() && q.clauses.len() == 3 {
+            counted!("interp.pipeline a carried set aggregated in its RETURN");
+        }
+        return Ok(answered);
     }
     // The FULL LDBC IC5 shape: `MATCH <chain1> [WHERE] WITH [DISTINCT] <var> MATCH
     // <chainA> [WHERE] MATCH <chainB> [WHERE] RETURN <group-by aggregate> ORDER BY
@@ -3656,6 +3945,14 @@ pub(crate) fn plan_and_run_columnar(
         if let Some(r) = try_ic2_ordered(graph, &plan, params)? {
             return finish(r);
         }
+    }
+
+    // A page in the order of what the last hop reaches: the sources a part at a
+    // time, each end read once.
+    match newest_k::first_rows_behind(graph, &plan, params)? {
+        newest_k::FirstRows::Are(rows) => return finish(*rows),
+        newest_k::FirstRows::Declined => return Ok(None),
+        newest_k::FirstRows::OfAnotherShape => {}
     }
 
     let empty_out =
@@ -4465,15 +4762,14 @@ impl TopKAcc {
         // ORDER BY key reads. A budget decline on any → the general path.
         let mut distinct: Vec<Vec<u64>> = vec![Vec::new(); plan.vars.len()];
         let mut cols: Vec<BTreeMap<String, Vec<Value>>> = vec![BTreeMap::new(); plan.vars.len()];
+        // What the distinct ids hold, charged until the chunk is folded in.
+        let mut ids_held: Vec<crate::stmt_memory::Charge> = Vec::new();
         for (vi, props) in order_props.iter().enumerate() {
             if props.is_empty() {
                 continue;
             }
-            let mut set: BTreeSet<u64> = BTreeSet::new();
-            for &r in chunk.selection.iter() {
-                set.insert(chunk.ids[vi][r]);
-            }
-            let d: Vec<u64> = set.into_iter().collect();
+            let (d, d_held) = distinct_ascending(graph, chunk.selection.len(), chunk.selection.iter().map(|&r| chunk.ids[vi][r]))?;
+            ids_held.push(d_held);
             let labels = core_var_labels(plan, &plan.vars[vi]);
             let Some(c) =
                 load_var_columns_labelled(graph, chunk.var_kinds[vi], &d, props, labels, params)?
@@ -5377,6 +5673,9 @@ fn run_distinct(
     plan: &AggPlan,
     params: &BTreeMap<String, Value>,
 ) -> Result<Option<QueryResult>, RunError> {
+    if is_left_for_its_alias(graph, plan) {
+        return Ok(None);
+    }
     // The frontier-BFS toggle gate, as in `run_aggregate` — decline the columnar
     // BFS when `run_streaming` would not take it, so ON == OFF.
     if hops_have_varlen(&plan.hops) && !graph.frontier_expand_enabled() {
@@ -5443,6 +5742,9 @@ fn run_distinct_over_chunk(
             None => return Ok(None), // a column-budget / type decline
         }
     };
+    if orders_by_an_alias(plan) {
+        counted!("interp.pipeline a DISTINCT ordered by the name of its item");
+    }
 
     // A DISTINCT projection is always Form B (the RETURN itself); the group rows
     // project through the shared aggregating tail (with zero sites, each item is a
@@ -5640,7 +5942,7 @@ fn expand_row_slice(
     dir: Dir,
     tokens: &Option<Vec<u32>>,
     b_members: Option<&crate::MembersView>,
-    closes: Option<&[u64]>,
+    closes: Option<&NodeSet>,
     track_rels: bool,
     reset_rels: bool,
     carry_prov: bool,
@@ -5676,14 +5978,15 @@ fn expand_row_slice(
         };
         graph.adjacent_slim_rev_for_each(src, dir, tokens, |e| {
             let peer = e.peer;
+            // The set before the label, as the serial loop asks them.
+            if closes.is_some_and(|c| !c.contains(peer)) {
+                return;
+            }
             if let Some(m) = b_members {
                 probes += 1;
                 if !graph.members_contains(m, peer) {
                     return;
                 }
-            }
-            if closes.is_some_and(|c| c.binary_search(&peer).is_err()) {
-                return;
             }
             if track_rels && base.contains(&e.rel) {
                 return;
@@ -5751,7 +6054,7 @@ fn run_hop_at(
     hop_tokens: &[Option<Vec<u32>>],
 ) -> Result<DataChunk, RunError> {
     let closes = closing_peer_filter(graph, &chunk, hops, i, hop_tokens);
-    run_hop_closing(graph, chunk, &hops[i], members, &hop_tokens[i], closes.as_deref())
+    run_hop_closing(graph, chunk, &hops[i], members, &hop_tokens[i], closes.as_ref())
 }
 
 /// THE CLOSE, PUSHED INTO THE EXPAND BEFORE IT.
@@ -5774,7 +6077,7 @@ fn closing_peer_filter(
     hops: &[Hop],
     i: usize,
     hop_tokens: &[Option<Vec<u32>>],
-) -> Option<Vec<u64>> {
+) -> Option<NodeSet> {
     let (hop, next) = (&hops[i], hops.get(i + 1)?);
     if hop.tgt.is_some() || hop.varlen.is_some() || hop.fold {
         return None; // only a materialising EXPAND binds peers to filter
@@ -5795,10 +6098,8 @@ fn closing_peer_filter(
     };
     let mut peers: Vec<u64> = Vec::new();
     graph.adjacent_slim_for_each(want, back, &hop_tokens[i + 1], |e| peers.push(e.peer));
-    peers.sort_unstable();
-    peers.dedup();
     counted!("interp.pipeline expand bound only the peers the next hop closes from");
-    Some(peers)
+    Some(NodeSet::of(peers))
 }
 
 fn run_hop_closing(
@@ -5807,7 +6108,7 @@ fn run_hop_closing(
     hop: &Hop,
     members: Option<&crate::MembersView>,
     tokens: &Option<Vec<u32>>,
-    closes: Option<&[u64]>,
+    closes: Option<&NodeSet>,
 ) -> Result<DataChunk, RunError> {
     if let Some(max) = hop.varlen {
         return chunk
@@ -6776,11 +7077,11 @@ struct FoldPlan<'a> {
 }
 
 /// The reserved parameter that carries a probe cap into the count fold —
-/// see [`FoldPlan::cap`]. Reserved, not user-facing: a `$__count_cap` a
-/// client sends would cap its own count, which is why the name is one no
-/// generated statement uses and the projection that receives it is the
-/// synthetic `count(*) AS __c` this crate builds.
-pub(crate) const COUNT_CAP_PARAM: &str = "__count_cap";
+/// see [`FoldPlan::cap`]. Reserved: its name begins with a NUL, no parameter
+/// a client sends under such a name reaches a statement (ledger L-2764), and
+/// the projection that receives it is the synthetic `count(*) AS __c` this
+/// crate builds.
+pub(crate) const COUNT_CAP_PARAM: &str = "\u{0}count_cap";
 
 /// The probe cap a statement's parameters carry, if any.
 fn count_cap_from(params: &BTreeMap<String, Value>) -> Option<u64> {
@@ -8430,8 +8731,18 @@ fn build_chunk_sym(
     // label has members, the hop table's sources ARE the seed — every
     // other member expands to nothing. The seed's predicates then run over
     // that population (as over a seek's ids). The label scan and its
-    // per-member predicate never happen.
-    let (seed_ids, sought) = match hop_table_seed(graph, a_labels, hops)? {
+    // per-member predicate never happen. But where the start has a key that names
+    // no more nodes than the type has edges, those begin it (`start_key`).
+    let few = sparse_first_hop(graph, a_labels, hops)?;
+    let by_key = match few {
+        Some(edges) if edges > 0 => start_key::named_by_key(graph, a_labels, anchor, params, edges)?,
+        _ => None,
+    };
+    let from_the_table = match (&by_key, few) {
+        (None, Some(edges)) => hop_table_seed(graph, a_labels, hops, edges)?,
+        _ => None,
+    };
+    let (seed_ids, sought) = match by_key.or(from_the_table) {
         Some(ids) => (ids, true),
         None => anchored_seed_ids(graph, a_labels, anchor, params)?,
     };
@@ -8463,9 +8774,11 @@ fn build_chunk_sym(
         } else {
             None
         };
-        if let Some(ids) =
-            crate::batch::filter_ids_strict(graph, a_labels, a_var, &pred, params, over)?
-        {
+        let asked = crate::batch::filter_ids_strict(graph, a_labels, a_var, &pred, params, over);
+        let Some(passed) = answered_or_raised(asked)? else {
+            return Ok(None);
+        };
+        if let Some(ids) = passed {
             counted!("interp.pipeline seed predicates filtered by columns");
             seed_ids = ids.as_ref().clone();
             rest = Some(
@@ -8645,11 +8958,36 @@ pub static ANCHORED_SEED_FELL_BACK_TO_SCAN: std::sync::atomic::AtomicU64 =
 /// its table to seed the chain (fix 48).
 const SEED_FROM_TABLE_RATIO: u64 = 16;
 
+/// How many edges the first hop's type(s) have, where they are so few beside the seed
+/// label that its table may seed the chain ([`hop_table_seed`]); `None` where the hop
+/// does not leave the seed var, is undirected, untyped or variable-length, or the type
+/// is dense relative to the label. Counts alone: no table is asked.
+fn sparse_first_hop(graph: &Graph, a_labels: &[String], hops: &[Hop]) -> Result<Option<u64>, RunError> {
+    let Some(h) = hops.first() else {
+        return Ok(None);
+    };
+    if h.src != 0 || h.types.is_empty() || h.varlen.is_some() || h.tgt.is_some() {
+        return Ok(None);
+    }
+    if h.dir == Dir::Both {
+        return Ok(None);
+    }
+    let Some(label) = smallest_label_name(graph, a_labels) else {
+        return Ok(None);
+    };
+    let members_n = graph.count_label_nodes(&label);
+    // The type's edge count from the count store (no walk).
+    let edges = graph
+        .count_hop(&[], h.dir, &h.types, &[])
+        .map_err(RunError::Graph)?;
+    let sparse = edges == 0 || edges.saturating_mul(SEED_FROM_TABLE_RATIO) < members_n;
+    Ok(sparse.then_some(edges))
+}
+
 /// Fix 48: the seed a SPARSE first hop offers — the ids that have at least
 /// one edge of the hop's type(s) in its direction, restricted to the seed
-/// label — or `None` when the first hop does not leave the seed var, is
-/// undirected / untyped / variable-length, the type is dense relative to the
-/// label, or no table may serve. `MATCH (n:Alder {userId: $u})
+/// label — or `None` when no table may serve. `edges`: how many there are, by
+/// [`sparse_first_hop`], which says whether the hop is one. `MATCH (n:Alder {userId: $u})
 /// -[r:SOWS]->(t) RETURN count(r)` on the mirror: the `userId` seek
 /// names 38,297 of 38,614 emails (over the cap), so the seed scanned the
 /// label and evaluated the predicate 38,337 times, then expanded every
@@ -8659,26 +8997,8 @@ fn hop_table_seed(
     graph: &Graph,
     a_labels: &[String],
     hops: &[Hop],
+    edges: u64,
 ) -> Result<Option<Vec<u64>>, RunError> {
-    let Some(h) = hops.first() else {
-        return Ok(None);
-    };
-    if h.src != 0 || h.types.is_empty() || h.varlen.is_some() || h.tgt.is_some() {
-        return Ok(None);
-    }
-    let tag = match h.dir {
-        Dir::Out => b'O',
-        Dir::In => b'I',
-        Dir::Both => return Ok(None),
-    };
-    let Some(label) = smallest_label_name(graph, a_labels) else {
-        return Ok(None);
-    };
-    let members_n = graph.count_label_nodes(&label);
-    // The type's edge count from the count store (no walk).
-    let edges = graph
-        .count_hop(&[], h.dir, &h.types, &[])
-        .map_err(RunError::Graph)?;
     // A type with NO edge at all seeds NOTHING: no member can expand, so
     // the label scan and its per-member predicate would be spent on an
     // empty answer. The mirror's SOWS holds zero edges, and `(n:
@@ -8690,9 +9010,11 @@ fn hop_table_seed(
         counted!("interp.pipeline seed emptied by an edgeless type");
         return Ok(Some(Vec::new()));
     }
-    if edges.saturating_mul(SEED_FROM_TABLE_RATIO) >= members_n {
+    let (Some(h), Some(label)) = (hops.first(), smallest_label_name(graph, a_labels)) else {
         return Ok(None);
-    }
+    };
+    let tag = if h.dir == Dir::In { b'I' } else { b'O' };
+    let members_n = graph.count_label_nodes(&label);
     let tokens = graph.type_tokens_peek(&h.types);
     let Some(mut sources) = graph.hop_table_sources(tag, &tokens, members_n as usize) else {
         return Ok(None);
@@ -8710,6 +9032,140 @@ fn smallest_label_name(graph: &Graph, labels: &[String]) -> Option<String> {
         .iter()
         .min_by_key(|l| graph.count_label_nodes(l))
         .cloned()
+}
+
+/// The pattern labels each name new to `hops` is bound under, so that a
+/// condition on it can be answered from its label's kept columns. A hop that
+/// closes onto a bound name (`tgt`) binds none.
+fn labels_bound_by(hops: &[Hop]) -> BTreeMap<String, Vec<String>> {
+    let mut labels_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for hop in hops {
+        if hop.tgt.is_none() && !hop.labels.is_empty() {
+            labels_of.insert(hop.var.clone(), hop.labels.clone());
+        }
+    }
+    labels_of
+}
+
+/// Each condition's place in `wheres`, and the names that must be bound before
+/// it can be asked ([`apply_ready_preds`]).
+fn what_each_reads(wheres: &[WherePred]) -> Vec<(usize, Vec<String>)> {
+    wheres
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut vs = vec![p.var.clone()];
+            if let Some((other, _)) = &p.id_other {
+                vs.push(other.clone());
+            }
+            if let Some(e) = &p.edge {
+                vs.push(e.dst.clone());
+            }
+            (i, vs)
+        })
+        .collect()
+}
+
+/// A STAGE'S HOPS, over the rows the clause before it left: each hop in turn,
+/// and each condition as soon as every name it reads is bound, so that no later
+/// hop makes a row the condition drops. Every stage is run here, a part of its
+/// rows at a time or all of them.
+///
+/// THE ROWS AND THEIR ORDER are those of the conditions asked at the end: a
+/// condition only takes rows out, and a hop makes a row's own rows one after
+/// another where they stand. Of those ready at one place the cheapest is asked
+/// first ([`cheapest_first`]). A condition the columns can't judge, or one that
+/// is no condition for some row, declines the stage to the general plan, which
+/// decides whether that row is ever asked it.
+///
+/// ONLY A CONDITION THAT CANNOT FAIL IS ASKED EARLY ([`answers_every_row`]): one
+/// that may raise an error is asked behind the last hop and behind those, in the
+/// order they are written, of the rows alone that are left. Beside such a one a
+/// row leaves early for a false alone: one that a condition is null for is still
+/// asked those that may raise, and leaves after them
+/// ([`a_null_may_hide_an_error`]).
+///
+/// `None`: a decline. Off with [`Graph::set_stage_conditions_early`]: every hop,
+/// and then the conditions as they are written.
+fn run_stage(
+    graph: &Graph,
+    params: &BTreeMap<String, Value>,
+    mut chunk: DataChunk,
+    hops: &[Hop],
+    wheres: &[WherePred],
+    hop_members: &[Option<crate::MembersView>],
+    hop_tokens: &[Option<Vec<u32>>],
+) -> Result<Option<DataChunk>, RunError> {
+    // The conditions a row stays with a null of, asked again once all were asked.
+    let hides = a_null_may_hide_an_error(wheres, params);
+    let mut nulls: Vec<usize> = Vec::new();
+    if !graph.stage_conditions_early_enabled() {
+        for (i, _) in hops.iter().enumerate() {
+            chunk = run_hop_at(graph, chunk, hops, i, hop_members[i].as_ref(), hop_tokens)?;
+        }
+        if hides {
+            for (i, pred) in wheres.iter().enumerate() {
+                match chunk.drop_the_false(graph, params, pred, None)? {
+                    None => return Ok(None),
+                    Some(true) => nulls.push(i),
+                    Some(false) => {}
+                }
+            }
+            return Ok(chunk.drop_the_nulls(graph, params, wheres, &nulls, &BTreeMap::new())?.map(|()| chunk));
+        }
+        for pred in wheres {
+            if chunk.filter(graph, params, pred)?.is_none() {
+                return Ok(None); // a budget / non-boolean decline
+            }
+        }
+        return Ok(Some(chunk));
+    }
+    let labels_of = labels_bound_by(hops);
+    let (mut pending, mut at_the_end): (Vec<_>, Vec<_>) =
+        cheapest_first(graph, wheres, &labels_of).into_iter().partition(|(i, _)| answers_every_row(&wheres[*i], params));
+    at_the_end.sort_by_key(|(i, _)| *i);
+    for hops_run in 0..=hops.len() {
+        if let Some(i) = hops_run.checked_sub(1) {
+            chunk = run_hop_at(graph, chunk, hops, i, hop_members[i].as_ref(), hop_tokens)?;
+        }
+        let made = chunk.live();
+        let keeps = hides.then_some(&mut nulls);
+        if apply_ready_preds_and(graph, params, &mut chunk, &mut pending, wheres, &labels_of, keeps)?.is_none() {
+            return Ok(None);
+        }
+        let dropped = made - chunk.live();
+        if dropped > 0 && hops_run < hops.len() {
+            counted!("interp.pipeline a stage's rows dropped by a condition before its last hop", dropped as u64);
+        }
+    }
+    let keeps = hides.then_some(&mut nulls);
+    if apply_ready_preds_and(graph, params, &mut chunk, &mut at_the_end, wheres, &labels_of, keeps)?.is_none() {
+        return Ok(None);
+    }
+    if chunk.drop_the_nulls(graph, params, wheres, &nulls, &labels_of)?.is_none() {
+        return Ok(None);
+    }
+    // One whose names the stage never binds is no stage's of this road.
+    Ok((pending.is_empty() && at_the_end.is_empty()).then_some(chunk))
+}
+
+/// [`what_each_reads`], the conditions that cost least to ask first: two ids
+/// compared; a property of a column that is kept; a pair looked up in the
+/// adjacency; what may need each node's or relationship's record. Those of one
+/// cost as they are written.
+fn cheapest_first(graph: &Graph, wheres: &[WherePred], labels_of: &BTreeMap<String, Vec<String>>) -> Vec<(usize, Vec<String>)> {
+    let kept = |p: &WherePred| match labels_of.get(&p.var).map(Vec::as_slice) {
+        Some([label]) => p.props.iter().all(|k| k == NODE_IDENTITY_KEY || graph.prop_column(label, k, false).is_some()),
+        _ => p.props.iter().all(|k| k == NODE_IDENTITY_KEY),
+    };
+    let mut pending = what_each_reads(wheres);
+    pending.sort_by_cached_key(|(i, _)| match &wheres[*i] {
+        p if p.id_other.is_some() => 0u8,
+        p if p.edge.is_some() => 2,
+        p if kept(p) => 1,
+        _ => 3,
+    });
+    pending
 }
 
 /// SCAN from an EXPLICIT seed id set (a Node var) rather than a whole-label scan,
@@ -8760,14 +9216,9 @@ fn build_chunk_from_ids_labelled(
     // The pattern labels each var is bound under — the seed's, and each
     // new-var hop's end labels — so a predicate over it can be answered from
     // the label's cached columns. A close hop (`tgt` set) binds no new var.
-    let mut labels_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut labels_of = labels_bound_by(hops);
     if let Some(l) = seed_labels.filter(|l| !l.is_empty()) {
-        labels_of.insert(seed_var.to_string(), l.to_vec());
-    }
-    for hop in hops {
-        if hop.tgt.is_none() && !hop.labels.is_empty() {
-            labels_of.insert(hop.var.clone(), hop.labels.clone());
-        }
+        labels_of.entry(seed_var.to_string()).or_insert_with(|| l.to_vec());
     }
     let mut empty = seed_ids.is_empty();
     let mut hop_members: Vec<Option<crate::MembersView>> = Vec::with_capacity(hops.len());
@@ -8809,20 +9260,7 @@ fn build_chunk_from_ids_labelled(
     // fan-out; for an anchored var-length that OVERFLOWS the row budget — ON would
     // error where the general path, which seeds the anchor, succeeds. So each is
     // pushed to its earliest position.
-    let mut pending: Vec<(usize, Vec<String>)> = wheres
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let mut vs = vec![p.var.clone()];
-            if let Some((other, _)) = &p.id_other {
-                vs.push(other.clone());
-            }
-            if let Some(e) = &p.edge {
-                vs.push(e.dst.clone());
-            }
-            (i, vs)
-        })
-        .collect();
+    let mut pending = what_each_reads(wheres);
     // Before the hops: every predicate over the seed (scan) var alone applies now.
     if apply_ready_preds(graph, params, &mut chunk, &mut pending, wheres, &labels_of)?.is_none() {
         return Ok(None); // a budget / non-boolean decline
@@ -8924,6 +9362,21 @@ fn apply_ready_preds(
     wheres: &[WherePred],
     labels_of: &BTreeMap<String, Vec<String>>,
 ) -> Result<Option<()>, RunError> {
+    apply_ready_preds_and(graph, params, chunk, pending, wheres, labels_of, None)
+}
+
+/// [`apply_ready_preds`], where `nulls` are taken a row leaving for a false
+/// alone: the place of each condition that is null for one that stays is put in
+/// them, for [`DataChunk::drop_the_nulls`].
+fn apply_ready_preds_and(
+    graph: &Graph,
+    params: &BTreeMap<String, Value>,
+    chunk: &mut DataChunk,
+    pending: &mut Vec<(usize, Vec<String>)>,
+    wheres: &[WherePred],
+    labels_of: &BTreeMap<String, Vec<String>>,
+    mut nulls: Option<&mut Vec<usize>>,
+) -> Result<Option<()>, RunError> {
     let mut i = 0;
     while i < pending.len() {
         let ready = pending[i]
@@ -8933,6 +9386,14 @@ fn apply_ready_preds(
         if ready {
             let (wi, _) = pending.remove(i);
             let labels = labels_of.get(&wheres[wi].var).map(Vec::as_slice);
+            if let Some(nulls) = nulls.as_deref_mut() {
+                match chunk.drop_the_false(graph, params, &wheres[wi], labels)? {
+                    None => return Ok(None),
+                    Some(true) => nulls.push(wi),
+                    Some(false) => {}
+                }
+                continue;
+            }
             if chunk
                 .filter_labelled(graph, params, &wheres[wi], labels)?
                 .is_none()
@@ -9164,19 +9625,17 @@ fn reduce_agg_groups(
             need_distinct.insert(vi);
         }
     }
+    // What they hold, charged until the groups are made.
+    let mut ids_held: Vec<crate::stmt_memory::Charge> = Vec::new();
     for &vi in &need_distinct {
-        let mut set: BTreeSet<u64> = BTreeSet::new();
-        for &r in &chunk.selection {
-            let id = chunk.ids[vi][r];
-            // Exclude the OPTIONAL-MATCH null sentinel from the distinct set: a
-            // null-fill row has no property to load, and `site_push_value` short-
-            // circuits it to `Value::Null` before any `binary_search`. On the
-            // non-optional path `NULL_ID` never appears, so this is a no-op there.
-            if id != NULL_ID {
-                set.insert(id);
-            }
-        }
-        distinct[vi] = set.into_iter().collect();
+        // Exclude the OPTIONAL-MATCH null sentinel from the distinct set: a
+        // null-fill row has no property to load, and `site_push_value` short-
+        // circuits it to `Value::Null` before any `binary_search`. On the
+        // non-optional path `NULL_ID` never appears, so this is a no-op there.
+        let bound = chunk.selection.iter().map(|&r| chunk.ids[vi][r]).filter(|id| *id != NULL_ID);
+        let (ids, held) = distinct_ascending(graph, chunk.selection.len(), bound)?;
+        distinct[vi] = ids;
+        ids_held.push(held);
     }
 
     // Loaded property columns per var — through the label's cached column
@@ -10640,6 +11099,9 @@ struct MultiStagePlan {
     s2_hops: Vec<Hop>,
     /// Stage-2 WHERE, applied over the stage-2 chunk before the RETURN tail.
     s2_wheres: Vec<WherePred>,
+    /// Whether that WHERE read several names and was split into its conjuncts:
+    /// run only where none of them can fail ([`answers_every_row`]).
+    s2_split: bool,
     /// The RETURN tail over the stage-2 vars.
     tail: MultiStageTail,
 }
@@ -11018,14 +11480,18 @@ fn recognise_multistage(sq: &SingleQuery) -> Option<MultiStagePlan> {
     if hops_have_varlen(&hc2.hops) {
         return None;
     }
-    // Stage-2 WHERE — the ORIGINAL single-var/two-var-identity recognizer, UNCHANGED
-    // (so existing shapes stay byte-identical), plus each mid-hop inline anchor as a
+    // Stage-2 WHERE — one predicate where all of it reads one variable (or is one
+    // two-variable identity), else one for each of its conjuncts, which the runner
+    // takes only where none can fail; plus each mid-hop inline anchor as a
     // SEPARATE single-var pred. IC11's `workAt.workFrom < 2015` (the WHERE) and
     // `country.name = 'Country0'` (the folded anchor) are then two filters applied in
     // turn. An anchor that is not a single-var pred declines the whole query.
     let mut s2_wheres: Vec<WherePred> = Vec::new();
-    if let Some(pred) = recognise_single_var_where(w2, &hc2.vars)? {
-        s2_wheres.push(pred);
+    let of_one_name = recognise_single_var_where(w2, &hc2.vars);
+    let s2_split = of_one_name.is_none();
+    match of_one_name {
+        Some(pred) => s2_wheres.extend(pred),
+        None => s2_wheres.extend(recognise_where_preds(w2, &hc2.vars)?),
     }
     for anchor in &hc2.node_anchors {
         match recognise_single_var_where(Some(anchor), &hc2.vars)? {
@@ -11082,6 +11548,7 @@ fn recognise_multistage(sq: &SingleQuery) -> Option<MultiStagePlan> {
         distinct: wp.distinct,
         s2_hops: hc2.hops,
         s2_wheres,
+        s2_split,
         tail,
     })
 }
@@ -11207,6 +11674,76 @@ fn recognise_index_topk(plan: &MultiStagePlan) -> Option<IndexTopkPlan> {
     })
 }
 
+/// Whether the index over every node's `prop`, which a later stage's page would
+/// be walked from, is not at hand, and is more than a statement builds where the
+/// graph has a thread for it: every end is gathered then, and pays for it.
+fn leaves_its_index_to_the_thread(graph: &Graph, prop: &str) -> bool {
+    graph.index_build_on_thread.get()
+        && !graph.range_index_held_without_a_build(prop, None)
+        && graph.node_count_estimate() > graph.index_asks.stays_up_to()
+}
+
+/// The property whose index over every node `q` would build within its statement
+/// before it answers, as it stands now.
+fn builds_an_index_within(graph: &Graph, q: &SingleQuery) -> Option<String> {
+    let prop = recognise_index_topk(&recognise_multistage(q)?)?.order_prop;
+    let builds = !graph.range_index_held_without_a_build(&prop, None) && !leaves_its_index_to_the_thread(graph, &prop);
+    (builds && crate::access::sees_schema(false, &[], std::slice::from_ref(&prop))).then_some(prop)
+}
+
+/// The most rewrites [`as_it_is_recognised`] follows one another.
+const REWRITES_FOLLOWED: usize = 16;
+
+/// `q` as the recognisers are offered it: rewritten until no rewrite takes it, in
+/// [`may_claim_pipeline`]'s order, and [`REWRITES_FOLLOWED`] times at most: two
+/// rewrites that undid each other would go on for ever. Past them it is told of as
+/// it stands then, which only words an EXPLAIN.
+fn as_it_is_recognised(graph: &Graph, q: &SingleQuery) -> Result<SingleQuery, RunError> {
+    let mut q = q.clone();
+    for _ in 0..REWRITES_FOLLOWED {
+        let by_form = normalise_renamed_unwind(&q).or_else(|| normalise_varlen_then_fixed(&q)).or_else(|| normalise_where_first_tail(&q));
+        let next = match by_form {
+            Some(next) => Some(next),
+            None => normalise_seekable_end_first(graph, &q)?
+                .or_else(|| reroot_to_selective_end(graph, &q))
+                .or_else(|| reorder_for_count_only(graph, &q)),
+        };
+        match next {
+            Some(next) => q = next,
+            None => return Ok(q),
+        }
+    }
+    Ok(q)
+}
+
+/// What EXPLAIN says of how the first rows of `q` behind its last hop are found, as
+/// the graph stands: that an index is built for them first, or that the side is
+/// chosen by cost. Empty for any other statement. The costs are of the rows before
+/// that hop, which only a run knows: `PROFILE` tells them.
+pub(crate) fn told_of_its_first_rows(graph: &Graph, q: &SingleQuery, params: &BTreeMap<String, Value>) -> Result<String, RunError> {
+    let q = as_it_is_recognised(graph, q)?;
+    if let Some(prop) = builds_an_index_within(graph, &q) {
+        return Ok(format!(", an index over every node's `{prop}` built within it first"));
+    }
+    let chooses = if let Some(plan) = recognise_multistage(&q) {
+        match &plan.tail {
+            MultiStageTail::Core(core) => newest_k::chooses_its_side(graph, core, &plan.s2_hops, &plan.s2_wheres, true, params)?,
+            _ => false,
+        }
+    } else if let Some(plan) = recognise_pipeline(&q) {
+        match (&plan.tail, plan.stages.last()) {
+            (MultiStageTail::Core(core), Some(stage)) => newest_k::chooses_its_side(graph, core, &stage.hops, &stage.wheres, true, params)?,
+            _ => false,
+        }
+    } else if let Some(plan) = recognise_core(&q) {
+        newest_k::chooses_its_side(graph, &plan, &plan.hops, &plan.wheres, false, params)?
+    } else {
+        false
+    };
+    let said = ", every end gathered or an index walked in the page's order, whichever costs less once its first part has run";
+    Ok(if chooses { said.to_string() } else { String::new() })
+}
+
 /// Run the index-ordered top-k for a recognised IC9 stage 2 over the carried
 /// (friend) seed `chunk`. Returns `Ok(Some(result))` when the operator serves
 /// it; `Ok(None)` when it declines (a non-integer bound/order, or the
@@ -11309,6 +11846,17 @@ fn run_multistage(
     plan: &MultiStagePlan,
     params: &BTreeMap<String, Value>,
 ) -> Result<Option<QueryResult>, RunError> {
+    if tail_is_left_for_its_alias(graph, &plan.tail) {
+        return Ok(None);
+    }
+    // A WHERE split into its conjuncts drops a row at the first that is not true.
+    // Of a row it is null for, another's error is the statement's (`null AND
+    // <error>` raises), so one that may raise keeps them together: the general
+    // plan's.
+    if plan.s2_split && !plan.s2_wheres.iter().all(|p| answers_every_row(p, params)) {
+        counted!("interp.pipeline a second stage was left whole: one of its conditions may raise an error");
+        return Ok(None);
+    }
     counted!("interp.dispatch run_multistage");
     // The frontier-BFS toggle gate (stage 1 is where a var-length hop lives) —
     // decline the columnar BFS when `run_streaming` would not take it, so ON == OFF.
@@ -11337,7 +11885,7 @@ fn run_multistage(
     // `DataChunk::seed`, so stage 2 relies on that empty base + each hop's own
     // `reset` flag (a later path's first hop), the SAME discipline the read chain
     // uses; no reset is forced here.
-    let mut chunk = s1_chunk.project_carried(graph, &plan.carried, plan.distinct)?;
+    let chunk = s1_chunk.project_carried(graph, &plan.carried, plan.distinct)?;
 
     // INDEX-ORDERED TOP-K (IC9's lever): if stage 2 is a semijoin from the
     // carried set to newest-first messages under a LIMIT, try serving it by
@@ -11347,7 +11895,12 @@ fn run_multistage(
     // recognizer returns `None` for anything but this exact form; either way we
     // fall through to the normal expand+topk below, byte-identically.
     if let MultiStageTail::Core(core) = &plan.tail {
-        if let Some(itk) = recognise_index_topk(plan) {
+        // By an index at hand, where that costs less than every end gathered.
+        if let Some((rows, _held)) = newest_k::of_a_stage(graph, core, &plan.s2_hops, &plan.s2_wheres, &chunk, params)? {
+            counted!("interp.pipeline index-ordered topk served stage 2");
+            return run_core_over_chunk(graph, core, params, &rows, finish_multistage);
+        }
+        if let Some(itk) = recognise_index_topk(plan).filter(|itk| !leaves_its_index_to_the_thread(graph, &itk.order_prop)) {
             if let Some(result) = try_index_topk(graph, &itk, core, &chunk, params)? {
                 return Ok(Some(result));
             }
@@ -11400,17 +11953,10 @@ fn run_multistage(
     // STAGE 2: expand/semijoin from the carried var(s), in production order —
     // passing each hop's own `reset` (NOT a forced one), byte-identical to the
     // read chain over a fresh seed.
-    for (i, _) in plan.s2_hops.iter().enumerate() {
-        let members_slice: Option<&crate::MembersView> = hop_members[i].as_ref();
-        chunk = run_hop_at(graph, chunk, &plan.s2_hops, i, members_slice, &hop_tokens)?;
-    }
-
-    // STAGE-2 WHERE — each per-predicate filter in turn (rel-prop, node-anchor, …).
-    for pred in &plan.s2_wheres {
-        if chunk.filter(graph, params, pred)?.is_none() {
-            return Ok(None); // a budget / non-boolean decline
-        }
-    }
+    // Its WHERE (rel-prop, node-anchor, …) is asked on the way ([`run_stage`]).
+    let Some(chunk) = run_stage(graph, params, chunk, &plan.s2_hops, &plan.s2_wheres, &hop_members, &hop_tokens)? else {
+        return Ok(None);
+    };
 
     // THE RETURN TAIL over the stage-2 chunk — the SAME core/aggregate/distinct
     // operators the single-stage pipeline uses, stamped with the multistage
@@ -11435,29 +11981,6 @@ fn run_multistage(
 /// SINGLE batch (identical to the historical single-pass), and only genuinely
 /// large bigger-than-RAM driving sets split.
 const MULTISTAGE_TOPK_BATCH: usize = 1024;
-
-/// Expand ONE driving batch through a stage's `hops` + `wheres`, or `Ok(None)`
-/// on a per-batch decline. The shared per-batch step of both batched tails.
-fn expand_last_stage_batch(
-    graph: &Graph,
-    params: &BTreeMap<String, Value>,
-    mut bc: DataChunk,
-    hops: &[Hop],
-    wheres: &[WherePred],
-    hop_members: &[Option<crate::MembersView>],
-    hop_tokens: &[Option<Vec<u32>>],
-) -> Result<Option<DataChunk>, RunError> {
-    for (i, _) in hops.iter().enumerate() {
-        let members_slice: Option<&crate::MembersView> = hop_members[i].as_ref();
-        bc = run_hop_at(graph, bc, hops, i, members_slice, hop_tokens)?;
-    }
-    for pred in wheres {
-        if bc.filter(graph, params, pred)?.is_none() {
-            return Ok(None); // a budget / non-boolean decline
-        }
-    }
-    Ok(Some(bc))
-}
 
 /// Bounded-memory last stage for a **top-k** tail: expand the driving chunk ONE
 /// BATCH of rows at a time, folding each batch's widened + WHERE-filtered rows
@@ -11491,7 +12014,7 @@ fn batched_core_last_stage(
         batched |= start > 0 || end < n;
         let bc = driving.driving_slice(start, end);
         let Some(bc) =
-            expand_last_stage_batch(graph, params, bc, hops, wheres, hop_members, hop_tokens)?
+            run_stage(graph, params, bc, hops, wheres, hop_members, hop_tokens)?
         else {
             return Ok(None);
         };
@@ -11684,6 +12207,11 @@ fn try_ic3_datewindow(
     let Some(date_prop) = date_prop else {
         return Ok(None);
     };
+    // The window leaves out a message whose date is null, and another of its
+    // conditions may raise for the row.
+    if !other_wheres.iter().all(|p| answers_every_row(p, params)) {
+        return Ok(None);
+    }
     // A bounded window (both ends) — the shape IC3 has and the shape that pays off.
     let (Some((lo_b, lo_inc)), Some((hi_b, hi_inc))) = (lo, hi) else {
         return Ok(None);
@@ -11785,7 +12313,7 @@ fn batched_agg_last_stage(
         batched |= start > 0 || end < n;
         let bc = driving.driving_slice(start, end);
         let Some(bc) =
-            expand_last_stage_batch(graph, params, bc, hops, wheres, hop_members, hop_tokens)?
+            run_stage(graph, params, bc, hops, wheres, hop_members, hop_tokens)?
         else {
             return Ok(None);
         };
@@ -11845,6 +12373,137 @@ fn merge_group_key_cols(dst: &mut GroupKeyCols, src: GroupKeyCols) {
         *entry = (new_ids, new_props);
     }
 }
+
+/// The tallest expression a fusion may build, in levels of tree: the height
+/// the parser lets a statement write (3 MiB of stack at 40 KiB a level, its
+/// `MAX_STATEMENT_STACK_BYTES`), which nothing else counts for a tree built
+/// here.
+const FUSED_LEVELS_MAX: usize = 76;
+
+/// What one fused expression may come to beyond twice what the projections
+/// hold as written.
+const FUSED_EXPR_FLOOR: usize = 8 * 1024;
+
+/// What one fusion may copy of its definitions in all, beyond eight times what
+/// the projections hold as written.
+const FUSED_TOTAL_FLOOR: usize = 64 * 1024;
+
+/// Projections fused stage after stage: each alias's definition put in the
+/// place of its name.
+///
+/// A projection that names an alias twice makes the next definition twice as
+/// large, so what a fusion may come to is held to what the statement WROTE:
+/// each expression to twice that and a floor, all that is copied to eight times
+/// that and a floor, and the height to the parser's own. An expression that is
+/// long as written and used once or a few times stays well inside. Past a
+/// bound the lane is declined, before anything is built, and the general road
+/// answers the statement.
+struct Fusion {
+    defs: BTreeMap<String, Expr>,
+    /// How tall each definition is.
+    levels: BTreeMap<String, usize>,
+    /// The most one expression may come to, in bytes.
+    each: usize,
+    /// The bytes of definitions that may still be copied.
+    left: usize,
+}
+
+impl Fusion {
+    /// A fusion of `projections`: every one of them, the last included.
+    fn of<'a>(projections: impl Iterator<Item = &'a Projection>) -> Fusion {
+        let written = projections
+            .flat_map(|p| &p.items)
+            .fold(0usize, |a, it| a.saturating_add(engram_cypher::expr_bytes(&it.expr)));
+        Fusion {
+            defs: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            each: written.saturating_mul(2).saturating_add(FUSED_EXPR_FLOOR),
+            left: written.saturating_mul(8).saturating_add(FUSED_TOTAL_FLOOR),
+        }
+    }
+
+    /// `e` with every alias defined so far in its place, and how tall it is;
+    /// `None`, which declines the lane, where it would pass a bound.
+    fn fuse(&mut self, e: &Expr) -> Option<(Expr, usize)> {
+        let (named, levels) = self.come_to(e);
+        let bytes = engram_cypher::expr_bytes(e).saturating_add(named);
+        if bytes > self.each || named > self.left || levels > FUSED_LEVELS_MAX {
+            counted!("pipeline.projections left unfused for the size they would come to");
+            return None;
+        }
+        self.left -= named;
+        Some((substitute_aliases(e, &self.defs), levels))
+    }
+
+    fn define(&mut self, alias: String, def: Expr, levels: usize) {
+        self.levels.insert(alias.clone(), levels);
+        self.defs.insert(alias, def);
+    }
+
+    /// The bytes [`substitute_aliases`] would put in the place of the names in
+    /// `e`, and how tall the result would be. The two take the same arms apart:
+    /// what that clones unchanged is measured here as it is written, and every
+    /// kind of expression is named, so a new one must say which it is.
+    fn come_to(&self, e: &Expr) -> (usize, usize) {
+        match e {
+            Expr::Var(v) => match self.defs.get(v) {
+                Some(def) => (engram_cypher::expr_bytes(def), self.levels.get(v).copied().unwrap_or(FUSED_LEVELS_MAX)),
+                None => (0, 1),
+            },
+            Expr::Prop(a, _) | Expr::Not(a) | Expr::Neg(a) | Expr::IsNull { of: a, .. } => {
+                self.over(std::iter::once(&**a))
+            }
+            Expr::Index(a, b)
+            | Expr::Bin(_, a, b)
+            | Expr::And(a, b)
+            | Expr::Or(a, b)
+            | Expr::Xor(a, b)
+            | Expr::In(a, b) => self.over([&**a, &**b].into_iter()),
+            Expr::Slice { of, from, to } => self.over(std::iter::once(&**of).chain(from.as_deref()).chain(to.as_deref())),
+            Expr::List(xs) | Expr::Call { args: xs, .. } => self.over(xs.iter()),
+            Expr::Map(kvs) => self.over(kvs.iter().map(|(_, v)| v)),
+            Expr::Case {
+                subject,
+                arms,
+                otherwise,
+            } => self.over(
+                subject
+                    .as_deref()
+                    .into_iter()
+                    .chain(arms.iter().flat_map(|(w, t)| [w, t]))
+                    .chain(otherwise.as_deref()),
+            ),
+            // Cloned unchanged there, an alias inside one included.
+            Expr::ListComp { .. }
+            | Expr::Reduce { .. }
+            | Expr::HasLabels { .. }
+            | Expr::PatternPredicate(_)
+            | Expr::ListPredicate { .. }
+            | Expr::MapProjection { .. }
+            | Expr::ExistsSub(_)
+            | Expr::CountSub(_)
+            | Expr::RowsSub(_)
+            | Expr::PatternComp { .. } => (0, WRITTEN_SCOPE_LEVELS),
+            Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Param(_) => (0, 1),
+        }
+    }
+
+    /// [`Fusion::come_to`] of a node over `parts`.
+    fn over<'e>(&self, parts: impl Iterator<Item = &'e Expr>) -> (usize, usize) {
+        let (bytes, levels) = parts.fold((0usize, 0usize), |(b, l), x| {
+            let (bx, lx) = self.come_to(x);
+            (b.saturating_add(bx), l.max(lx))
+        });
+        (bytes, levels.saturating_add(1))
+    }
+}
+
+/// How tall a comprehension, a quantifier, a subquery and their like are taken
+/// for in a fusion, which copies them whole and does not look inside: the
+/// parser held each to its own height, and a quarter of it is far past any a
+/// projection is written with, while three stand one over another before a
+/// lane is declined for them.
+const WRITTEN_SCOPE_LEVELS: usize = FUSED_LEVELS_MAX / 4;
 
 /// Substitute a pure-projection WITH's `alias → definition` bindings into a later
 /// expression: every `Var(alias)` present in `map` becomes its definition,
@@ -11917,14 +12576,16 @@ fn substitute_aliases(e: &Expr, map: &BTreeMap<String, Expr>) -> Expr {
 /// aggregate by alias substitution — `WITH tag, CASE… AS valid … WITH tag,
 /// sum(valid) …` becomes `sum(CASE…)` over the carried `{tag, post}` chunk. The
 /// leading DISTINCT stage is NOT fused (it dedups (tag, post) pairs, a barrier a
-/// group-by cannot absorb) — it becomes the WITH-boundary carry. Reuses
+/// group-by cannot absorb) — it becomes the WITH-boundary carry. The aggregate
+/// may as well be the RETURN's own, straight behind the DISTINCT stage:
+/// `MATCH <chain> WITH DISTINCT <carry> RETURN count(<var>)`. Reuses
 /// `run_multistage` with EMPTY stage-2 hops: stage-1 chunk → project_carried
 /// (DISTINCT) → aggregate tail. Byte-identical to the interp, or `None` (any
 /// sub-recognizer declines → the general path answers identically).
 fn recognise_projected_aggregate(sq: &SingleQuery) -> Option<MultiStagePlan> {
     let clauses = &sq.clauses;
-    if clauses.len() < 4 {
-        return None; // Match + ≥2 With + Return
+    if clauses.len() < 3 {
+        return None; // Match + ≥1 With + Return
     }
     let Clause::Match {
         optional: false,
@@ -11937,11 +12598,9 @@ fn recognise_projected_aggregate(sq: &SingleQuery) -> Option<MultiStagePlan> {
     let Clause::Return { proj: rp } = clauses.last()? else {
         return None;
     };
-    // Every middle clause a WITH; need ≥2 (else Form-A aggregate owns one WITH).
+    // Every middle clause a WITH. One alone carries a set the RETURN aggregates;
+    // a WITH that aggregates itself is Form A's.
     let middle = &clauses[1..clauses.len() - 1];
-    if middle.len() < 2 {
-        return None;
-    }
     let mut withs: Vec<(&Projection, Option<&Expr>)> = Vec::with_capacity(middle.len());
     for c in middle {
         let Clause::With { proj, where_ } = c else {
@@ -11949,9 +12608,14 @@ fn recognise_projected_aggregate(sq: &SingleQuery) -> Option<MultiStagePlan> {
         };
         withs.push((proj, where_.as_ref()));
     }
+    let in_its_return = withs.len() == 1;
+    // Rows that are not made a set are the general plan's, which counts them as they come.
+    if in_its_return && !withs[0].0.distinct {
+        return None;
+    }
     let (carry_proj, carry_where) = withs[0];
-    let (agg_proj, having) = withs[withs.len() - 1];
-    let proj_stages = &withs[1..withs.len() - 1];
+    let (agg_proj, having) = if in_its_return { (rp, None) } else { withs[withs.len() - 1] };
+    let proj_stages = if in_its_return { &[][..] } else { &withs[1..withs.len() - 1] };
 
     // The carry WITH: no post-WHERE, no `*`, no ORDER/SKIP/LIMIT, ≥1 item, each a
     // BARE bound pattern var (or `v AS v`) — exactly `recognise_multistage`'s
@@ -11970,6 +12634,10 @@ fn recognise_projected_aggregate(sq: &SingleQuery) -> Option<MultiStagePlan> {
     // anchor opt-in (IC4's seed) — the SAME construction `recognise_multistage`
     // stage 1 uses.
     let hc1 = collect_hops(p1, None, false, true, false)?;
+    // With no hop behind it the nodes are a set already: nothing is saved.
+    if in_its_return && hc1.hops.is_empty() {
+        return None;
+    }
     if !varlen_distinct_consumed(&hc1.hops, carry_proj) {
         return None;
     }
@@ -12022,7 +12690,7 @@ fn recognise_projected_aggregate(sq: &SingleQuery) -> Option<MultiStagePlan> {
     // projection's alias resolves), then added to the map. A projection stage must
     // be a pure 1:1 transform — no aggregate, no DISTINCT, no ORDER/SKIP/LIMIT, no
     // post-WHERE — else it is not fusible and we decline.
-    let mut map: BTreeMap<String, Expr> = BTreeMap::new();
+    let mut fusion = Fusion::of(proj_stages.iter().map(|(p, _)| *p).chain([agg_proj]));
     for (proj, pwhere) in proj_stages {
         if pwhere.is_some()
             || proj.distinct
@@ -12038,13 +12706,13 @@ fn recognise_projected_aggregate(sq: &SingleQuery) -> Option<MultiStagePlan> {
             if expr_has_aggregate(&it.expr) {
                 return None; // an aggregate in a MIDDLE stage — not this shape
             }
-            let def = substitute_aliases(&it.expr, &map);
+            let (def, levels) = fusion.fuse(&it.expr)?;
             let alias = it
                 .alias
                 .clone()
                 .or_else(|| it.text.clone())
                 .unwrap_or_else(|| column_name(&it.expr, i));
-            map.insert(alias, def);
+            fusion.define(alias, def, levels);
         }
     }
     // Rewrite the aggregate WITH's item exprs through the map (its own output
@@ -12053,7 +12721,7 @@ fn recognise_projected_aggregate(sq: &SingleQuery) -> Option<MultiStagePlan> {
     let mut fused_items: Vec<ProjItem> = Vec::with_capacity(agg_proj.items.len());
     for it in &agg_proj.items {
         fused_items.push(ProjItem {
-            expr: substitute_aliases(&it.expr, &map),
+            expr: fusion.fuse(&it.expr)?.0,
             alias: it.alias.clone(),
             text: it.text.clone(),
         });
@@ -12084,7 +12752,7 @@ fn recognise_projected_aggregate(sq: &SingleQuery) -> Option<MultiStagePlan> {
     let tail = MultiStageTail::Agg(Box::new(aggregate_over_chain(
         chain2,
         &fused_agg,
-        Some((having, rp)),
+        (!in_its_return).then_some((having, rp)),
     )?));
 
     Some(MultiStagePlan {
@@ -12097,6 +12765,7 @@ fn recognise_projected_aggregate(sq: &SingleQuery) -> Option<MultiStagePlan> {
         distinct: carry_proj.distinct,
         s2_hops: Vec::new(),
         s2_wheres: Vec::new(),
+        s2_split: false,
         tail,
     })
 }
@@ -12447,6 +13116,8 @@ fn value_to_literal_expr(v: &Value) -> Option<Expr> {
 /// a` groups by a COUNT over `p`, and taking it for a constant dropped the
 /// grouping (ledger L-2433).
 fn expr_is_const(e: &Expr) -> bool {
+    // `has_subquery`: a question of names. What is constant and read by nothing
+    // is dropped, and asked by nobody.
     if e.has_subquery() {
         return false;
     }
@@ -12757,7 +13428,10 @@ fn only_in_reads(clauses: &[Clause], name: &str) -> bool {
         Clause::Match { pattern, where_, .. } => {
             opt(where_)
                 && pattern.paths.iter().all(|path| {
-                    opt(&path.start.props) && path.hops.iter().all(|(r, n)| opt(&r.props) && opt(&n.props))
+                    opt(&path.start.props)
+                        && path.hops.iter().all(|(r, n)| {
+                            opt(&r.props) && opt(&n.props) && r.each.as_ref().is_none_or(|(_, e)| expr(e, name))
+                        })
                 })
         }
         Clause::With { proj: p, where_ } => proj(p) && opt(where_),
@@ -12885,6 +13559,7 @@ fn gives_more_than_a_plain_value(e: &Expr) -> bool {
         | Expr::ListComp { .. }
         | Expr::PatternComp { .. }
         | Expr::Slice { .. } => true,
+        Expr::RowsSub(body) => body.gives == engram_cypher::Gives::List,
         Expr::Call { name, .. } => matches!(
             name.to_ascii_lowercase().as_str(),
             "collect" | "nodes" | "relationships" | "startnode" | "endnode" | "labels" | "keys" | "properties" | "range" | "split"
@@ -12892,6 +13567,8 @@ fn gives_more_than_a_plain_value(e: &Expr) -> bool {
         _ => false,
     }
 }
+
+mod list_prelude;
 
 /// A prelude rewrite: the re-planned query plus the params it injected.
 type PreludeRewrite = (SingleQuery, BTreeMap<String, Value>);
@@ -13535,7 +14212,9 @@ fn normalise_seekable_end_first(
 /// ORDER BY shared DESC LIMIT 5 RETURN s.chestnutBark AS chestnutBark, s.title AS
 /// title`) matched no recogniser and ran on the general path — 291 projected
 /// reads per statement against none for the same chain's count on the
-/// pipeline (1.8 ms on the mirror vs Neo4j's 0.8).
+/// pipeline (1.8 ms on the mirror vs Neo4j's 0.8). The tail may hang on a
+/// second WITH that carries names of an aggregating one as they are, and an
+/// item that could raise keeps it where it is written (`page_first`).
 fn normalise_where_first_tail(q: &SingleQuery) -> Option<SingleQuery> {
     let cl = &q.clauses;
     let n = cl.len();
@@ -13556,12 +14235,9 @@ fn normalise_where_first_tail(q: &SingleQuery) -> Option<SingleQuery> {
     else {
         return None;
     };
-    // The desugared tail: a bare `WITH *` carrying only ORDER BY / SKIP / LIMIT.
-    if !sp.star
-        || !sp.items.is_empty()
-        || sp.distinct
-        || (sp.order.is_empty() && sp.skip.is_none() && sp.limit.is_none())
-    {
+    // The desugared tail, a bare `WITH *` carrying only ORDER BY / SKIP / LIMIT,
+    // or such a tail on names of the WITH before it.
+    if !page_first::is_a_page_of(wp, sp, rp) {
         return None;
     }
     // A plain RETURN: no paging, ordering, DISTINCT or aggregate of its own.
@@ -13587,6 +14263,10 @@ fn normalise_where_first_tail(q: &SingleQuery) -> Option<SingleQuery> {
         })
     };
     if rp.items.iter().any(taken) {
+        return None;
+    }
+    // Fused, its items are evaluated for the rows the page leaves out too.
+    if !page_first::the_rows_left_out_raise_nothing(&cl[..n - 3], wp, sp, rp) {
         return None;
     }
     let fused = Projection {
@@ -13726,7 +14406,11 @@ fn build_pipeline_tail(chain: Chain, tail_clauses: &[Clause]) -> Option<MultiSta
     else {
         return None;
     };
-    let mut map: BTreeMap<String, Expr> = BTreeMap::new();
+    let written = proj_stages.iter().filter_map(|c| match c {
+        Clause::With { proj, .. } => Some(proj),
+        _ => None,
+    });
+    let mut fusion = Fusion::of(written.chain([breaker_proj]));
     for c in proj_stages {
         let Clause::With { proj, where_: None } = c else {
             return None;
@@ -13744,24 +14428,26 @@ fn build_pipeline_tail(chain: Chain, tail_clauses: &[Clause]) -> Option<MultiSta
             if expr_has_aggregate(&it.expr) {
                 return None;
             }
-            let def = substitute_aliases(&it.expr, &map);
+            let (def, levels) = fusion.fuse(&it.expr)?;
             let alias = it
                 .alias
                 .clone()
                 .or_else(|| it.text.clone())
                 .unwrap_or_else(|| column_name(&it.expr, i));
-            map.insert(alias, def);
+            fusion.define(alias, def, levels);
         }
     }
     let fused_items: Vec<ProjItem> = breaker_proj
         .items
         .iter()
-        .map(|it| ProjItem {
-            expr: substitute_aliases(&it.expr, &map),
-            alias: it.alias.clone(),
-            text: it.text.clone(),
+        .map(|it| {
+            Some(ProjItem {
+                expr: fusion.fuse(&it.expr)?.0,
+                alias: it.alias.clone(),
+                text: it.text.clone(),
+            })
         })
-        .collect();
+        .collect::<Option<_>>()?;
     let fused = Projection {
         distinct: breaker_proj.distinct,
         star: breaker_proj.star,
@@ -13943,6 +14629,9 @@ fn run_pipeline(
     plan: &PipelinePlan,
     params: &BTreeMap<String, Value>,
 ) -> Result<Option<QueryResult>, RunError> {
+    if tail_is_left_for_its_alias(graph, &plan.tail) {
+        return Ok(None);
+    }
     counted!("interp.dispatch run_pipeline");
     if hops_have_varlen(&plan.s0_hops) && !graph.frontier_expand_enabled() {
         return Ok(None);
@@ -13989,6 +14678,16 @@ fn run_pipeline(
                 MultiStageTail::Core(core)
                     if core.proj.limit.is_some() && !core.proj.order.is_empty() =>
                 {
+                    // An index walked for the first rows asks its conditions of those alone,
+                    // and drops a row at the first that is not true.
+                    let by_the_index = if a_null_may_hide_an_error(&stage.wheres, params) {
+                        None
+                    } else {
+                        newest_k::of_a_stage(graph, core, &stage.hops, &stage.wheres, &chunk, params)?
+                    };
+                    if let Some((rows, _held)) = by_the_index {
+                        return run_core_over_chunk(graph, core, params, &rows, finish_multistage);
+                    }
                     return batched_core_last_stage(
                         graph,
                         core,
@@ -14033,15 +14732,10 @@ fn run_pipeline(
             }
         }
 
-        for (i, _) in stage.hops.iter().enumerate() {
-            let ms: Option<&crate::MembersView> = hop_members[i].as_ref();
-            chunk = run_hop_at(graph, chunk, &stage.hops, i, ms, &hop_tokens)?;
-        }
-        for pred in &stage.wheres {
-            if chunk.filter(graph, params, pred)?.is_none() {
-                return Ok(None);
-            }
-        }
+        chunk = match run_stage(graph, params, chunk, &stage.hops, &stage.wheres, &hop_members, &hop_tokens)? {
+            Some(chunk) => chunk,
+            None => return Ok(None),
+        };
     }
     match &plan.tail {
         MultiStageTail::Core(core) => {
@@ -14362,11 +15056,7 @@ fn run_join(
     // per-MATCH-clause (`run_streaming`'s `match_path` starts `Partial.used`
     // empty), so chainB may reuse an edge chainA walked.
     let sidx = plan.b_seed_from_a;
-    let mut seed: BTreeSet<u64> = BTreeSet::new();
-    for &r in &chunk_a.selection {
-        seed.insert(chunk_a.ids[sidx][r]);
-    }
-    let seed_ids: Vec<u64> = seed.into_iter().collect();
+    let (seed_ids, _seed_held) = distinct_ascending(graph, chunk_a.selection.len(), chunk_a.selection.iter().map(|&r| chunk_a.ids[sidx][r]))?;
     let Some(chunk_b) = build_chunk_from_ids(
         graph,
         &plan.b_seed_var,
@@ -14446,7 +15136,40 @@ fn hash_join_chunks(graph: &Graph, a: &DataChunk, b: &DataChunk) -> Result<DataC
         }};
     }
 
-    if a.live() <= b.live() {
+    // Many rows sharing one id or two: their keys sorted, the pairs handed over in
+    // the order the trees below give them.
+    let a_is_smaller = a.live() <= b.live();
+    let sorted = graph.sorted_keys_enabled() && {
+        let (built, asked) = if a_is_smaller { (a, b) } else { (b, a) };
+        let of = |(ai, bi): (usize, usize)| {
+            if a_is_smaller { (&a.ids[ai], &b.ids[bi]) } else { (&b.ids[bi], &a.ids[ai]) }
+        };
+        let mut emit = |x: usize, y: usize| -> Result<(), RunError> {
+            let (ar, br) = if a_is_smaller { (x, y) } else { (y, x) };
+            emit_pair!(ar, br);
+            Ok(())
+        };
+        match shared[..] {
+            [one] => {
+                let (x, y) = of(one);
+                crate::sorted_keys::matched(&built.selection, |r| x[r], &asked.selection, |r| y[r], &mut emit)?
+            }
+            [one, two] => {
+                let ((x, y), (x2, y2)) = (of(one), of(two));
+                crate::sorted_keys::matched(
+                    &built.selection,
+                    |r| (x[r], x2[r]),
+                    &asked.selection,
+                    |r| (y[r], y2[r]),
+                    &mut emit,
+                )?
+            }
+            _ => false,
+        }
+    };
+    if sorted {
+        // Handed over already.
+    } else if a_is_smaller {
         // HASH the smaller side A, PROBE with side B.
         let mut ht: BTreeMap<Vec<u64>, Vec<usize>> = BTreeMap::new();
         for (i, &ar) in a.selection.iter().enumerate() {
@@ -15409,6 +16132,12 @@ fn reorder_for_count_only(graph: &Graph, q: &SingleQuery) -> Option<SingleQuery>
     if !count_star_only_return(proj) {
         return None;
     }
+    // NOT WITH A HOP OF NO TYPE, which no recogniser takes (`collect_hops`): the
+    // order would be dropped below, after a table of every relationship there is
+    // was built to price it. A typed hop's table is of its type, and the count reads it.
+    if pattern.paths.iter().flat_map(|p| &p.hops).any(|(rel, _)| rel.types.is_empty()) {
+        return None;
+    }
     let reordered = reorder_pattern(graph, pattern)?;
     if reordered == *pattern {
         return None; // nothing to do — and the pass's termination guarantee
@@ -15568,6 +16297,9 @@ fn constant_projection_over_count(
                     args: vec![],
                     star: true,
                 },
+                // A plain name (ledger L-2764): this RETURN is the made-up
+                // statement's last clause, has no ORDER BY, and reads no
+                // variable, so a `__c` of the pattern's meets it nowhere.
                 Some("__c".to_string()),
             )],
             order: vec![],
@@ -15627,6 +16359,9 @@ fn constant_projection_over_count(
                     args: vec![Expr::Int(1), Expr::Int(r as i64)],
                     star: false,
                 },
+                // A plain name (ledger L-2764): the items replayed read no
+                // variable (`constant_only_items`), and an item's own alias
+                // `__i` names a column, in no scope with this one.
                 alias: "__i".to_string(),
             },
             Clause::Return {
@@ -16040,21 +16775,14 @@ fn run_multistage_join(
     //     shared start (forum) then re-binds as a fresh chainB column and the hash
     //     join re-correlates on `(friend, forum)` exactly as before.
     //   - forward (`run_join`'s wiring): side A's DISTINCT shared-start ids.
-    let seed_ids: Vec<u64> = if plan.b_seed_from_carried {
+    let (seeds_of, seed_vi) = if plan.b_seed_from_carried {
         counted!("interp.pipeline join rerooted from carried");
-        let mut seed: BTreeSet<u64> = BTreeSet::new();
-        for &r in &carried_chunk.selection {
-            seed.insert(carried_chunk.ids[0][r]);
-        }
-        seed.into_iter().collect()
+        (&carried_chunk, 0)
     } else {
-        let sidx = plan.b_seed_from_a;
-        let mut seed: BTreeSet<u64> = BTreeSet::new();
-        for &r in &chunk_a.selection {
-            seed.insert(chunk_a.ids[sidx][r]);
-        }
-        seed.into_iter().collect()
+        (&chunk_a, plan.b_seed_from_a)
     };
+    let (seed_ids, _seed_held) =
+        distinct_ascending(graph, seeds_of.selection.len(), seeds_of.selection.iter().map(|&r| seeds_of.ids[seed_vi][r]))?;
     let Some(chunk_b) = build_chunk_from_ids(
         graph,
         &plan.b_seed_var,
@@ -16476,13 +17204,8 @@ fn run_ic5(
 
     // chainB seeded from the DISTINCT carried friends: `friend → post → forum`
     // triples (each friend's posts expanded ONCE — the selective seed side).
-    let seed_b: Vec<u64> = {
-        let mut s: BTreeSet<u64> = BTreeSet::new();
-        for &r in &carried_chunk.selection {
-            s.insert(carried_chunk.ids[0][r]);
-        }
-        s.into_iter().collect()
-    };
+    let (seed_b, _seed_held) =
+        distinct_ascending(graph, carried_chunk.selection.len(), carried_chunk.selection.iter().map(|&r| carried_chunk.ids[0][r]))?;
     let Some(chunk_b) = build_chunk_from_ids(
         graph,
         &plan.b_seed_var,
@@ -16590,6 +17313,7 @@ mod kept_until_the_rows_tests {
         });
         let q = engram_cypher::parse_any(Q).expect("parse");
         // Metered: with no ceiling set a statement is given no meter of its own.
+        let _alone = crate::stmt_memory::alone();
         let meter = crate::stmt_memory::test_meter(9_201);
         let (rows, t) = engram_observe::with_trace(|| {
             crate::stmt_memory::with_meter(Some(meter), || crate::run_stmt(g, &q, BTreeMap::new()).map(|r| r.rows.len()))

@@ -209,7 +209,7 @@ fn tck_baseline() {
     // (and lower `MAX_FAIL`) to the new floor in the same commit — that is the
     // whole point of the gate. The small margin absorbs the one scenario that
     // rides the 5s timeout (its verdict can flip run to run).
-    const MIN_PASS: usize = 3768; // 3,769 pass; one of margin for the scenario that rides the timeout
+    const MIN_PASS: usize = 3771; // 3,772 pass; one of margin for the scenario that rides the timeout
     const MAX_FAIL: usize = 4; // three bare patterns used as values, and the Stockholm-1818 time-zone case
     assert!(
         total.pass >= MIN_PASS,

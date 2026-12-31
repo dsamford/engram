@@ -163,7 +163,7 @@ fn the_procedure_answers_as_fusing_the_two_searches_by_hand() {
         b.iter().map(|(n, s)| (node_id(n), *s)).collect(),
     ]);
     let lexical: Vec<u64> = g
-        .fulltext_query("text", "graph search", FulltextWindow { skip: 0, limit: Some(8) })
+        .fulltext_query("text", "graph search", FulltextWindow { limit: Some(8), ..FulltextWindow::default() })
         .expect("text")
         .iter()
         .map(|(n, _)| node_id(n))

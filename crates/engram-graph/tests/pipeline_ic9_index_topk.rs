@@ -228,6 +228,34 @@ fn ic9_index_ordered_topk_is_byte_identical_to_interp() {
     );
 }
 
+/// A LONG GROUP OF EQUAL DATES at the page's last place, under names of its own: some seven thousand of
+/// the set's blades were made on one day, and the page's rest is the first of them by their number.
+#[test]
+fn a_page_that_ends_in_a_long_group_of_equal_dates_is_the_interps() {
+    const SERVED: &str = "interp.pipeline index-ordered topk served stage 2";
+    const CUT: &str = "graph.index-ordered topk cut a long group of equal keys to its page";
+    let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    rows(&g, "UNWIND range(0, 14) AS i CREATE (:Smith {no: i})");
+    rows(&g, "UNWIND range(0, 14) AS i UNWIND [1, 4] AS d MATCH (a:Smith {no: i}), (b:Smith {no: (i + d) % 15}) CREATE (a)-[:TAUGHT]->(b)");
+    rows(
+        &g,
+        "UNWIND range(1, 9000) AS i MATCH (s:Smith {no: i % 15}) \
+         CREATE (:Blade {no: i * 7919 % 10007, day: CASE WHEN i <= 5 THEN 4000 + i ELSE 3000 END})-[:FORGED_BY]->(s)",
+    );
+    let asked = "MATCH (root:Smith {no: 10})-[:TAUGHT*1..2]-(smith:Smith) WHERE NOT smith = root \
+         WITH collect(DISTINCT smith) AS smiths UNWIND smiths AS smith \
+         MATCH (smith)<-[:FORGED_BY]-(blade:Blade) WHERE blade.day < 5000 \
+         RETURN smith.no AS smith, blade.no AS no, blade.day AS day ORDER BY day DESC, blade.no ASC LIMIT 20";
+    g.set_columnar_scans(false);
+    let off = rows(&g, asked);
+    g.set_columnar_scans(true);
+    let (on, c) = engram_observe::with_counters(|| rows(&g, asked));
+    assert_eq!(off.len(), 20, "the premise: a full page");
+    assert_eq!(off[19][2], Value::Int(3000), "the premise: it ends among the equal ones");
+    assert_eq!(on, off, "a page that ends in a long group of equal dates is not the interpreter's");
+    assert!(c.contains_key(SERVED) && c.contains_key(CUT), "the premise: by the index, and the group cut: {c:?}");
+}
+
 /// AN INTEGER BOUND OVER A FLOAT DATE (ledger L-2265). `<` compares an
 /// integer with a float as numbers, but the index keeps the two in separate
 /// classes and the operator walks one: with the bound `5000` it visited

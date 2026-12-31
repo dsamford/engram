@@ -17,12 +17,12 @@ gate = "G3"
 what = "a bookmark seals the store's clock, which every tenant's commit moves, instead of its own graph's commit point, so which of a tenant's bookmarks are equal tells it whether anyone else committed between them"
 file = "crates/engram-bolt/src/server.rs"
 old = '''
-            Some(cipher) => crate::session::seal_bookmark(cipher, self.graph.realm(), ts),
+            Some(cipher) => crate::session::seal_bookmark(cipher, self.at.graph().realm(), ts),
 '''
 new = '''
-            Some(cipher) => crate::session::seal_bookmark(cipher, self.graph.realm(), {
+            Some(cipher) => crate::session::seal_bookmark(cipher, self.at.graph().realm(), {
                 let _ = ts;
-                self.graph.shared_store().now_ts()
+                self.at.graph().shared_store().now_ts()
             }),
 '''
 
@@ -38,14 +38,12 @@ gate = "G3"
 what = "an algorithm reports the store's clock as its asOf, instead of its graph's own commit sequence, so a tenant reads off it how many commits other tenants made (H4)"
 file = "crates/engram-graph/src/algo/graph.rs"
 old = '''
-            // The graph's own sequence, for the client; the kept copy is
-            // validated by the same sequence, read before the build.
-            as_of: self.commit_seq(),
+        // Read before the build, as the vintage it is kept under is.
+        let as_of = self.commit_seq();
 '''
 new = '''
-            // The graph's own sequence, for the client; the kept copy is
-            // validated by the same sequence, read before the build.
-            as_of: self.store.now_ts(),
+        // Read before the build, as the vintage it is kept under is.
+        let as_of = self.store.now_ts();
 '''
 
 [[canary.must_fail]]

@@ -1,0 +1,100 @@
+# When a backup schedule tries a round, and what it says of one it refused. Under
+# a gate of ServerSeam's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-backup-rounds-a-refused-one-waits-a-whole-period"
+gate = "D3"
+what = "a round with no room is tried again a day later, and the newest backup grows two days old"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+            self.due_ms = now_ms.saturating_add(pause).min(self.regular_ms);
+'''
+new = '''
+            self.due_ms = now_ms.saturating_add(pause).max(self.regular_ms);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::a_refused_round_is_tried_again_within_the_hour_and_the_regular_one_stays"
+expect = "a refused round is not tried again after a pause that grows to an hour"
+
+[[canary]]
+name = "d3-backup-rounds-why-the-last-did-not-run-is-not-said"
+gate = "D3"
+what = "the gauges say that every round ran, while the volume has no room for one"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+        crate::counters::BACKUP_NOT_RUN.store(not_run as u64, std::sync::atomic::Ordering::Relaxed);
+'''
+new = '''
+        crate::counters::BACKUP_NOT_RUN.store(not_run as u64 / 9, std::sync::atomic::Ordering::Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::a_schedules_rounds::the_gauges_say_when_the_next_is_due_and_why_the_last_did_not_run"
+expect = "the gauges do not say that the round did not run for"
+
+[[canary]]
+name = "d3-backup-rounds-one-begins-beside-a-merge"
+gate = "D3"
+what = "a round begins beside a paged merge, and the volume holds the store three times"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+        if state.merges > 0 {
+            return None;
+        }
+        state.copying = Some(copy);
+'''
+new = '''
+        if state.merges == u32::MAX {
+            return None;
+        }
+        state.copying = Some(copy);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::a_round_waits_for_a_merge_to_end"
+expect = "a round begins beside a merge that runs, or not once it has ended"
+
+[[canary]]
+name = "d3-backup-rounds-one-waits-for-a-merge-for-ever"
+gate = "D3"
+what = "a merge that hangs ends the scheduled backups without a word"
+file = "crates/engram-server/src/backup_rounds.rs"
+old = '''
+        if waited >= MERGE_WAIT_MOST {
+'''
+new = '''
+        if waited > MERGE_WAIT_MOST * 1000 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "backup_rounds::tests::a_round_does_not_wait_for_ever"
+expect = "a round waits for a merge without an end"
+
+[[canary]]
+name = "d3-backup-rounds-the-oldest-in-the-way-goes-unsaid"
+gate = "D3"
+what = "a round is refused for room and nobody is told that the oldest backup alone is in its way"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+    if back > 0 && no_room(free.saturating_add(back), segments, log, kept, to).is_none() {
+'''
+new = '''
+    if back == u64::MAX && no_room(free.saturating_add(back), segments, log, kept, to).is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "admin::a_schedules_rounds::a_round_only_the_oldest_backup_is_in_the_way_of_says_so"
+expect = "a round only the oldest backup is in the way of does not say so"

@@ -116,11 +116,11 @@ fn dbms_components_names_the_engine() {
 fn an_unknown_procedure_still_refuses_by_name() {
     let g = fixture();
     let q =
-        parse_statement("CALL db.schema.visualization() YIELD nodes RETURN nodes").expect("parses");
+        parse_statement("CALL db.schema.nothing() YIELD nodes RETURN nodes").expect("parses");
     let err = run_query(&g, &q, BTreeMap::new()).expect_err("must refuse");
     let msg = format!("{err:?}");
     assert!(
-        msg.contains("db.schema.visualization"),
+        msg.contains("db.schema.nothing"),
         "the refusal names the procedure: {msg}"
     );
 }

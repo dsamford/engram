@@ -1,0 +1,306 @@
+[[canary]]
+name = "d3-the-walk-stops-at-the-pages-last-row"
+gate = "D3"
+what = "a page that ends among equal keys is of those the walk met first"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+        if found.get(wanted.page - 1).is_some_and(|last| last.key != key) {
+'''
+new = '''
+        if found.len() >= wanted.page {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "drawn_statements_are_answered_as_from_all_the_rows"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-walk-gives-a-source-reached-twice-one-row"
+gate = "D3"
+what = "a friend known both ways is one source to the walk, and each of their messages on the page once"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+                    let its = &its[..its.partition_point(|(node, _)| *node == e.peer)];
+'''
+new = '''
+                    let its = &its[..its.partition_point(|(node, _)| *node == e.peer).min(1)];
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "drawn_statements_are_answered_as_from_all_the_rows"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-walk-gives-a-place-to-another-label"
+gate = "D3"
+what = "a node without one of the labels of the pattern is on the page"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+        if wanted.members.is_none_or(|m| graph.members_contains(m, end)) {
+'''
+new = '''
+        if wanted.members.is_none_or(|m| graph.members_contains(m, end) || end > 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "drawn_statements_are_answered_as_from_all_the_rows"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-walk-goes-over-a-relationship-twice"
+gate = "D3"
+what = "the walk leads back over the relationship its source was reached by"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+        if used.get(source_row).is_some_and(|used| used.contains(&like.rel)) {
+'''
+new = '''
+        if used.get(source_row).is_some_and(|used| used.contains(&like.rel) && like.end == u64::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "drawn_statements_are_answered_as_from_all_the_rows"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-walk-minds-another-paths-relationships"
+gate = "D3"
+what = "the second path of a pattern leaves out the relationship the first one went over"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+    let used = if hop.track && !hop.reset { sources.used_rels.as_slice() } else { &[] };
+'''
+new = '''
+    let used = if hop.track || !hop.reset || page > 0 { sources.used_rels.as_slice() } else { &[] };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "drawn_statements_are_answered_as_from_all_the_rows"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-walk-says-nothing-of-an-end-that-lacks-the-key"
+gate = "D3"
+what = "an end without the property comes first where the greatest do, and the walk, whose index has none, leaves it out"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+    let lacks = !is_bounded && label.is_none_or(|l| graph.count_label_nodes(l) != index.len() as u64);
+'''
+new = '''
+    let lacks = is_bounded && label.is_none_or(|l| graph.count_label_nodes(l) != index.len() as u64);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "drawn_statements_are_answered_as_from_all_the_rows"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-walk-reads-up-to-a-bound-and-not-to-it"
+gate = "D3"
+what = "an end exactly at the bound of a `<=` is not on the page"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+                        BinOp::Le => BinOp::Ge,
+                        BinOp::Gt => BinOp::Lt,
+                        BinOp::Ge => BinOp::Le,
+'''
+new = '''
+                        BinOp::Le => BinOp::Ge,
+                        BinOp::Gt => BinOp::Lt,
+                        BinOp::Ge => BinOp::Lt,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "drawn_statements_are_answered_as_from_all_the_rows"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-walk-hands-on-what-it-has-when-it-gives-up"
+gate = "D3"
+what = "a walk whose allowance is spent hands on the few rows it has as the page"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+        if !allowance.spend(asked_of(1, walked, wanted.sources.len() as u64, wanted.is_held)) {
+            return gave_up(&found);
+        }
+        let spent = all.tenths() - allowance.left().tenths();
+        if spent > all.tenths() / 4 && found.len() < wanted.page.div_ceil(4) {
+            return gave_up(&found);
+        }
+'''
+new = '''
+        if !allowance.spend(asked_of(1, walked, wanted.sources.len() as u64, wanted.is_held)) {
+            break;
+        }
+        let spent = all.tenths() - allowance.left().tenths();
+        if spent > all.tenths() / 4 && found.len() < wanted.page.div_ceil(4) {
+            break;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "a_walk_that_finds_nothing_gives_up_and_the_answer_stands"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-walk-passes-by-a-key-that-fails"
+gate = "D3"
+what = "a list among the numbers a page is ordered by fails the statement only where it is on the page"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+    if !ask.keys[1..].iter().all(|key| cannot_fail(graph, core, key)) {
+'''
+new = '''
+    if ask.keys[1..].iter().any(|key| matches!(key, Expr::Param(_)) && !cannot_fail(graph, core, key)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "a_key_that_fails_for_an_end_off_the_page_fails_the_statement"
+expect = "refused by one road alone"
+
+[[canary]]
+name = "d3-the-walk-keeps-an-end-that-moved"
+gate = "D3"
+what = "an end whose key a commit changed as the index was walked keeps its place on the page"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+    if !still_stand(graph, &found, prop)? {
+'''
+new = '''
+    if !still_stand(graph, &found, prop)? && page == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "an_end_that_moved_as_the_index_was_walked_is_not_on_the_page_by_its_old_key"
+expect = "a page holds ends by keys they no longer have"
+
+[[canary]]
+name = "d3-the-walks-rows-stand-as-they-were-met"
+gate = "D3"
+what = "rows equal in every key of ORDER BY stand in the order of the index and not in that of the pattern"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+        a.source_row.cmp(&b.source_row).then_with(|| of(b).cmp(&of(a)))
+'''
+new = '''
+        of(a).cmp(&of(b)).then_with(|| a.source_row.cmp(&b.source_row))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "drawn_statements_are_answered_as_from_all_the_rows"
+expect = "not the rows, in their order, that are cut from all"
+
+[[canary]]
+name = "d3-the-gathers-pay-no-rent"
+gate = "D3"
+what = "an index that every page would walk is never asked for, however much the gathers read"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+        *read = read.saturating_add(records);
+'''
+new = '''
+        *read = read.max(records.min(1));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "the_gathers_pay_for_an_index_and_none_waits_for_it"
+expect = "the gathers paid for no index"
+
+[[canary]]
+name = "d3-the-walk-is-taken-for-a-reader-not-shown-everything"
+gate = "D3"
+what = "a reader who is shown some labels alone is answered by a walk of an index that holds the others"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+    if crate::access::rows_restricted_now() {
+        return None;
+    }
+'''
+new = '''
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "the_first_rows_behind_a_set_by_an_index"
+fn = "a_reader_who_is_not_shown_everything_walks_no_index"
+expect = "and the index was walked"
+
+[[canary]]
+name = "d3-the-rows-of-a-walk-pass-the-share"
+gate = "D3"
+what = "the rows a walk of an index makes are made whatever they take of the statement's memory"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+        if !held.hold_for_a_memo((more * std::mem::size_of::<Found>()) as u64) {
+'''
+new = '''
+        if !held.hold_for_a_memo((more * std::mem::size_of::<Found>()) as u64) && more == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pipeline::newest_walk::tests::rows_that_would_take_too_much_of_a_share_are_not_made"
+expect = "the rows passed the statement's share"
+
+[[canary]]
+name = "d3-the-rows-of-a-walk-cost-nothing"
+gate = "D3"
+what = "the allowance of a walk pays for entries, and a source that stands in many rows makes all of them for one"
+file = "crates/engram-graph/src/pipeline/newest_walk.rs"
+old = '''
+    if found.len().saturating_add(its.len()) > most || !allowance.spend(Work::NONE.rows_made(its.len() as u64, 3)) {
+'''
+new = '''
+    if found.len().saturating_add(its.len()) > most || !allowance.spend(Work::NONE.rows_made(u64::from(its.is_empty()), 3)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pipeline::newest_walk::tests::an_allowance_and_a_page_end_the_rows_a_source_in_many_rows_makes"
+expect = "an allowance for few rows paid for a million"
+
+[[canary]]
+name = "d3-a-graph-keeps-the-names-it-was-paid-under"
+gate = "D3"
+what = "a graph whose keys are destroyed keeps the names of labels and properties reads paid for an index under"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+        self.walk_rents.forget();
+'''
+new = '''
+        if self.graph_id == 0 {
+            self.walk_rents.forget();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "pipeline::newest_walk::tests::the_names_an_index_was_paid_for_under_go_with_the_graphs_caches"
+expect = "keeps the names of its labels and properties"

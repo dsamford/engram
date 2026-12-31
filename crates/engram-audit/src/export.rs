@@ -240,6 +240,21 @@ pub fn json_line(
             f.push(("decrypted", format!("[{}]", d.join(","))));
             f.push(("statement", esc(&hex(&statement.0))));
         }
+        AuditEvent::Import(x) => {
+            f.push(("graph", esc(&x.graph.0)));
+            f.push(("file", esc(&x.file)));
+            for (name, n) in [
+                ("openings", x.openings),
+                ("bytes", x.bytes),
+                ("records", x.records),
+                ("left_out", x.left_out),
+                ("same_headers", x.same_headers),
+            ] {
+                f.push((name, n.to_string()));
+            }
+            f.push(("ended", esc(&x.ended)));
+            f.push(("statement", esc(&hex(&x.statement.0))));
+        }
         AuditEvent::Rotated { below } => f.push(("below", below.to_string())),
         AuditEvent::Erased { pseudonym } => f.push(("pseudonym", esc(&pseudonym.to_hex()))),
         AuditEvent::LegalHold { realm, on } => {
@@ -274,6 +289,15 @@ pub fn json_line(
             f.push(("export_target", target.to_string()));
             f.push(("out_ms", out_ms.to_string()));
             f.push(("recovered", recovered.to_string()));
+        }
+        AuditEvent::ExportLost { target, from, below } => {
+            f.push(("export_target", target.to_string()));
+            f.push(("from", from.to_string()));
+            f.push(("below", below.to_string()));
+        }
+        AuditEvent::NumbersSkipped { from, below } => {
+            f.push(("from", from.to_string()));
+            f.push(("below", below.to_string()));
         }
         AuditEvent::PartiesLetGo { sessions, logins } => {
             f.push(("sessions", sessions.to_string()));
@@ -420,7 +444,12 @@ pub fn syslog_frame(rec: &AuditRecord, json: &str, hostname: &str, procid: u32) 
             | AuditEvent::RateLimited { .. }
     ) || matches!(&rec.event, AuditEvent::Key { op, .. } if op == "unavailable");
     let loss = rec.dropped.is_some()
-        || matches!(rec.event, AuditEvent::ExportOutage { recovered: false, .. } | AuditEvent::PartiesLetGo { .. });
+        || matches!(
+            rec.event,
+            AuditEvent::ExportOutage { recovered: false, .. }
+                | AuditEvent::ExportLost { .. }
+                | AuditEvent::PartiesLetGo { .. }
+        );
     let severity = if refusal || loss { 4 } else { 5 };
     let pri = 13 * 8 + severity;
     let host: String = hostname

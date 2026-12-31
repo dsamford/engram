@@ -258,7 +258,7 @@ fn the_setting_is_stored_listed_and_refused_where_it_cannot_hold() {
         };
         assert_eq!(config.similarity, Similarity::Dot);
     }
-    let res = run(&g, "SHOW INDEXES");
+    let res = run(&g, "SHOW INDEXES YIELD name, options");
     let at = res.columns.iter().position(|c| c == "options").expect("an options column");
     let row = res.rows.iter().find(|r| r[0] == Value::Str("ip".into())).expect("listed");
     let Value::Map(options) = &row[at] else { panic!("{:?}", row[at]) };

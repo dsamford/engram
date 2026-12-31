@@ -7,6 +7,8 @@
 const HOLDS_A_SET: &str = "gather_at";
 const LOOK: &str = "tail.visible_at(";
 const SETS: [&str; 2] = [".sealed()", ".sealed.load"];
+/// The log's latch taken, and its state handed over by who holds it.
+const LATCH: [&str; 2] = ["log_mut()", "lg: &LogState"];
 
 /// The functions of `source` at the top level or in an `impl`, by name, each
 /// with its text less its comments.
@@ -46,9 +48,11 @@ fn out_of_order(source: &str) -> (Vec<String>, usize) {
             }
         }
         // It is handed a set and asks the tail beside it: under the log's
-        // latch, which a seal takes.
+        // latch, which a seal takes before it moves anything and keeps until the
+        // set it moved into is the store's. A function that is handed the log's
+        // state holds the latch from its first line: there is no other way to it.
         if let (Some(call), true) = (text.find(" version_at(&"), name != "version_at") {
-            let latch = text.find("log_mut()");
+            let latch = LATCH.iter().filter_map(|l| text.find(l)).min();
             if !latch.is_some_and(|latch| latch < call && set.is_none_or(|set| latch < set)) {
                 wrong.push(name);
             }
@@ -77,4 +81,11 @@ fn the_scan_tells_the_wrong_order_from_the_right() {
     let bare =
         "    fn c(&self) {\n let s = self.sealed();\n .filter(|k| version_at(&self.inner.tail, &s, k, ts))\n    }\n";
     assert_eq!(out_of_order(bare), (vec!["c".to_string()], 0));
+    // Under the latch, taken here or by who calls: right. Taken after the set: wrong.
+    let look = " .filter(|k| version_at(&self.inner.tail, &s, k, ts))\n    }\n";
+    for held in ["    fn d(&self) {\n let l = self.log_mut();\n", "    fn d(\n        store: &Store,\n        lg: &LogState,\n    ) {\n"] {
+        assert_eq!(out_of_order(&format!("{held} let s = self.sealed();\n{look}")), (Vec::new(), 0), "{held}");
+    }
+    let late = format!("    fn e(&self) {{\n let s = self.sealed();\n let l = self.log_mut();\n{look}");
+    assert_eq!(out_of_order(&late), (vec!["e".to_string()], 0));
 }

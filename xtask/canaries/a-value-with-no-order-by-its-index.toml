@@ -1,0 +1,91 @@
+# A boolean, a duration, a point or a list sought by its index is what the label holds.
+
+[[canary]]
+name = "d3-an-index-is-asked-for-a-value-it-left-out"
+gate = "D3"
+what = "an index read from a file of before booleans, durations, points and lists had a key is asked for one, and answers that no node holds it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if unordered && idx.unindexable() > 0 {
+'''
+new = '''
+        if unordered && idx.unindexable() == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_value_with_no_order_is_sought_by_its_index"
+fn = "an_index_that_left_such_values_out_is_not_asked_for_one"
+expect = "the index answers otherwise than the label"
+
+[[canary]]
+name = "d3-an-index-is-built-of-itself-for-a-boolean"
+gate = "D3"
+what = "an equality with a boolean on a property no index is declared on builds one of every node of the label, which half of them may hold"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        if unordered && !self.declares_an_index_over(prop, label)? {
+'''
+new = '''
+        if unordered && !self.declares_an_index_over(prop, label)? && prop.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_value_with_no_order_is_sought_by_its_index"
+fn = "no_index_is_built_for_a_boolean_that_none_is_declared_on"
+expect = "an index was built for a value"
+
+[[canary]]
+name = "d3-equal-lists-have-two-keys"
+gate = "D3"
+what = "a list is filed under a digest of how it is written, so [1, 2] is not found by [1.0, 2.0], which it equals"
+file = "crates/engram-graph/src/unordered_key.rs"
+old = '''
+    crate::constraint_key::canonical_tuple(&[v]).map(|one| crate::constraint_key::tuple_digest(&one))
+'''
+new = '''
+    crate::constraint_key::canonical_tuple(&[v]).map(|_| crate::constraint_key::tuple_digest(format!("{v:?}").as_bytes()))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_value_with_no_order_is_sought_by_its_index"
+fn = "a_value_with_no_order_is_found_by_its_index_as_the_label_has_it"
+expect = "the index answers otherwise than the label"
+
+[[canary]]
+name = "d3-an-encrypted-propertys-keys-stay-in-its-log"
+gate = "D3"
+what = "the keys written of a property before it was encrypted, a digest of each boolean and list among them, are kept in the clear for as long as the graph is open"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            self.prop_log.borrow_mut().remove(&t);
+'''
+new = '''
+            self.prop_log.borrow_mut().remove(&u32::MAX);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_value_with_no_order_is_sought_by_its_index"
+fn = "an_encrypted_property_has_no_such_key_in_any_file"
+expect = "a write of the encrypted property told its key"
+
+[[canary]]
+name = "d3-a-digest-does-not-say-its-zone-table"
+gate = "D3"
+what = "an index's file with a list of datetimes in a named zone does not say by which zone table their keys were made, and a version with another reads it and finds none of them"
+file = "crates/engram-store/src/index.rs"
+old = '''
+            IndexKey::Unordered(_) => true,
+'''
+new = '''
+            IndexKey::Unordered(_) => false,
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "an_index_orders_typed_temporals"
+fn = "a_value_with_no_order_is_the_last_class_and_in_no_earlier_file"
+expect = "it does not say its zone table"

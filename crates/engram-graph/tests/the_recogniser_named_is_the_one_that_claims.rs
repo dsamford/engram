@@ -65,6 +65,7 @@ const HISTOGRAM: &str = "a relationship type histogram";
 const AGGREGATE: &str = "a columnar aggregate";
 const PROJECTION: &str = "a columnar projection";
 const PIPELINE: &str = "the columnar pipeline";
+const PAGE: &str = "a page in its index's order";
 
 /// A statement each, the recogniser that claims it (`None`: the general
 /// path). The vectorized recognisers and the columnar hop aggregate sit
@@ -79,7 +80,9 @@ const BATTERY: &[(&str, Option<&str>)] = &[
     ("MATCH (n:Person) WHERE n.team = 3 RETURN count(n)", Some(AGGREGATE)),
     ("MATCH (n:Person) RETURN n.team AS t, count(*) AS c ORDER BY t LIMIT 3", Some(AGGREGATE)),
     ("MATCH (n:Person) WHERE n.pid < 5 RETURN n.name ORDER BY n.name", Some(PROJECTION)),
-    ("MATCH (n:Person) RETURN n.name ORDER BY n.pid LIMIT 3", Some(PROJECTION)),
+    ("MATCH (n:Person) RETURN n.pid ORDER BY n.name LIMIT 3", Some(PROJECTION)),
+    // By a declared key, whose index the corpus's own MATCHes have made.
+    ("MATCH (n:Person) RETURN n.name ORDER BY n.pid LIMIT 3", Some(PAGE)),
     ("MATCH (n:Person {pid: 3}) RETURN n.name", Some(PROJECTION)),
     // Two hops: past what the statistics count, though the count's shape.
     ("MATCH (a:Person)-[:KNOWS]->(b:Person)-[:WADES_IN]->(r:Robot) RETURN count(*)", Some(PIPELINE)),
@@ -122,6 +125,7 @@ fn the_recogniser_named_for_each_statement_is_the_one_that_claims_it() {
     assert!(wrong.is_empty(), "named and claimed differ:\n{}", wrong.join("\n"));
 }
 
+/// And a page read from an index, which reads no column.
 #[test]
 fn with_the_columnar_lane_off_only_the_statistics_claim() {
     let g = corpus();
@@ -129,7 +133,7 @@ fn with_the_columnar_lane_off_only_the_statistics_claim() {
     let mut wrong = Vec::new();
     for (src, want) in BATTERY {
         let want = want
-            .filter(|w| *w == COUNT || *w == HISTOGRAM)
+            .filter(|w| *w == COUNT || *w == HISTOGRAM || *w == PAGE)
             .map(|w| format!("{CLAIMED}{w}"));
         let name = named(&g, src).map(str::to_string);
         let fired: BTreeSet<String> = claimed(&g, src);

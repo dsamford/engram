@@ -1,0 +1,113 @@
+# The column statements on a second database.
+
+[[canary]]
+name = "d3-databases-a-column-statement-runs-on-the-home"
+gate = "D3"
+what = "ALTER PROPERTY ... DATABASE name encrypts the home's property, and says it encrypted the database's"
+file = "crates/engram-server/src/admin/database_columns.rs"
+old = '''
+            Some(d) => Ok(Some(on(of, d.number))),
+'''
+new = '''
+            Some(_) => Ok(Some(AdminCmd::clone(of))),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_second_database_encrypts_its_properties"
+fn = "a_property_is_encrypted_there_and_there_alone"
+expect = "the values that were there are encrypted"
+
+[[canary]]
+name = "d3-databases-a-column-refusal-gives-the-number"
+gate = "D3"
+what = "a refused column statement names the database by its hidden number, and tells its administrator to run a statement by it, which is refused"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+                e.message = self.in_words(&e.message);
+'''
+new = '''
+                e.message = Some(self.in_words(&e.message)).map_or_else(String::new, |_| e.message.clone());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_second_database_encrypts_its_properties"
+fn = "a_property_is_encrypted_there_and_there_alone"
+expect = "a refusal gives a database's number"
+
+[[canary]]
+name = "d3-databases-a-column-statement-reaches-a-number"
+gate = "D3"
+what = "a column statement that gives a database's hidden number runs there"
+file = "crates/engram-server/src/admin/database_columns.rs"
+old = '''
+.filter(|(realm, ns)| databases.hides(*realm, *ns)) else {
+'''
+new = '''
+.filter(|(realm, ns)| databases.hides(*realm, *ns) && ns.0 == u32::MAX) else {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_second_database_encrypts_its_properties"
+fn = "nobody_learns_of_a_database_by_a_column_statement"
+expect = "a column statement reached a database by its number"
+
+[[canary]]
+name = "d3-databases-a-column-statements-name-is-looked-up-before-the-right"
+gate = "D3"
+what = "a session with no right to the columns is told whether there is a database of the name"
+file = "crates/engram-server/src/admin/database_columns.rs"
+old = '''
+        self.may_state_columns(cx, word, of, (realm, home))?;
+        if name.eq_ignore_ascii_case(HOME) {
+'''
+new = '''
+        if databases.find(realm, home, name).is_some() {
+            self.may_state_columns(cx, word, of, (realm, home))?;
+        }
+        if name.eq_ignore_ascii_case(HOME) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_second_database_encrypts_its_properties"
+fn = "nobody_learns_of_a_database_by_a_column_statement"
+expect = "a session without the right is told whether a name is taken"
+
+[[canary]]
+name = "d3-databases-a-key-administrator-learns-a-name"
+gate = "D3"
+what = "a key administrator, who is told no database's name, learns by a guess that there is one of it"
+file = "crates/engram-server/src/admin/databases.rs"
+old = '''
+        let by_name = databases.find(realm, home, given).filter(|_| named);
+'''
+new = '''
+        let by_name = databases.find(realm, home, given).filter(|_| named || !given.is_empty());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_second_database_encrypts_its_properties"
+fn = "nobody_learns_of_a_database_by_a_column_statement"
+expect = "a name guessed at is confirmed to a key administrator"
+
+[[canary]]
+name = "d3-databases-a-column-statements-database-is-read-over"
+gate = "D3"
+what = "the grammar reads DATABASE name in a column statement and drops it"
+file = "crates/engram-cypher/src/admin.rs"
+old = '''
+            return Ok(AdminCmd::EncryptProperty { property, realm, ns, key, searchable }.of_database(database));
+'''
+new = '''
+            return Ok(AdminCmd::EncryptProperty { property, realm, ns, key, searchable }.of_database(database.filter(|_| false)));
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_column_statement_names_a_database"
+fn = "every_column_statement_takes_one"
+expect = "a column statement on a database was read as one on its home"

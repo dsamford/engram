@@ -1,6 +1,6 @@
 # Crate map and dependency rules
 
-The workspace is 25 crates and `xtask`, the gate runner. Dependencies form a graph with no cycles. Two crates sit at
+The workspace is 26 crates and `xtask`, the gate runner. Dependencies form a graph with no cycles. Two crates sit at
 the bottom with no dependency on another: `engram-observe` and `engram-proc`. Use this page to learn what each crate
 is for and which rules its position obeys. To find a file, use the [Source map](./source-map.md).
 
@@ -16,6 +16,7 @@ flowchart TB
     SRV --> BOLT["engram-bolt"]
     SRV --> BAO["engram-bao"]
     SRV --> OIDC["engram-oidc"]
+    SRV --> EMB["engram-embed"]
     SRV --> KS["engram-keystore"]
     BOLT --> GRAPH["engram-graph"]
     BOLT --> AUDIT["engram-audit"]
@@ -63,6 +64,7 @@ flowchart TB
 | `engram-keystore` | The built-in holder of root keys, and the key table's file | crypto, key, log, observe |
 | `engram-bao` | The OpenBao client: Transit as key holder, certificate signing | crypto, key, observe |
 | `engram-oidc` | Verifying OpenID Connect tokens | authz, key, observe |
+| `engram-embed` | The built-in embedder's model: bytes in, numbers out. No file, thread, clock or network | none |
 | `engram-server` | Threads, sockets, configuration, administration, TLS, metrics, backup, the server program | all of the above |
 | `engram` | The library: `Database`, `Session`, `Transaction`, typed values and errors | server, bolt, graph, cypher, store, log, key, authz, crypto, observe |
 | `engram-capi` | The library behind a C interface | engram, bolt, cypher, observe |

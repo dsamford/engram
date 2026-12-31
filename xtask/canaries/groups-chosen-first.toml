@@ -1,0 +1,110 @@
+# The groups the clauses after a WITH keep are chosen by its aggregates, before a
+# property of any group is read.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-every-group-has-its-properties-read-for-a-page"
+gate = "D3"
+what = "of a page of a WITH's groups every group's properties are read, long texts and all"
+file = "crates/engram-graph/src/interp.rs"
+old = """
+        Some(after) if survivors.is_none() && !proj.distinct && graph.agg_topk_before_project() => {
+"""
+new = """
+        Some(after) if survivors.is_some() && !proj.distinct && graph.agg_topk_before_project() => {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "groups_chosen_before_their_properties"
+fn = "the_records_read_for_the_properties_are_the_pages"
+expect = "whether the groups were chosen first"
+
+[[canary]]
+name = "d3-groups-are-chosen-before-their-where"
+gate = "D3"
+what = "the page is cut from the groups before the WITH's WHERE has kept any, and is short of the groups it left out"
+file = "crates/engram-graph/src/interp/groups_kept.rs"
+old = """
+                where_keeps(graph, w, &row, params)?
+"""
+new = """
+                where_keeps(graph, w, &row, params)? || !row.is_empty()
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "groups_chosen_before_their_properties"
+fn = "the_groups_kept_are_those_the_general_plan_keeps_in_its_order"
+expect = "the general plan's rows"
+
+[[canary]]
+name = "d3-of-equal-groups-the-last-seen-is-kept"
+gate = "D3"
+what = "of groups with equal sort keys the page takes the last seen"
+file = "crates/engram-graph/src/interp/groups_kept.rs"
+old = """
+            std::cmp::Ordering::Equal
+        });
+        passing.truncate(page);
+"""
+new = """
+            b.cmp(&a)
+        });
+        passing.truncate(page);
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "groups_chosen_before_their_properties"
+fn = "the_groups_kept_are_those_the_general_plan_keeps_in_its_order"
+expect = "the general plan's rows"
+
+[[canary]]
+name = "d3-the-groups-a-page-skips-are-not-kept"
+gate = "D3"
+what = "a page after a SKIP is short of the groups skipped"
+file = "crates/engram-graph/src/interp/groups_kept.rs"
+old = "limit.map(|l| skip.saturating_add(l))"
+new = "limit.map(|l| skip.min(0).saturating_add(l))"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "groups_chosen_before_their_properties"
+fn = "the_groups_kept_are_those_the_general_plan_keeps_in_its_order"
+expect = "the general plan's rows"
+
+[[canary]]
+name = "d3-a-sort-key-is-the-withs-though-a-column-has-its-name"
+gate = "D3"
+what = "the groups are chosen by an aggregate where the RETURN gives its name to a property"
+file = "crates/engram-graph/src/interp/groups_kept.rs"
+old = '''            Some(_) => return None,
+        });'''
+new = '''            Some(_) => site_of(key)?,
+        });'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "groups_chosen_before_their_properties"
+fn = "what_the_aggregates_cannot_say_is_answered_as_it_was"
+expect = "the general plan's rows"
+
+[[canary]]
+name = "d3-an-item-that-raises-is-left-out-with-its-group"
+gate = "D3"
+what = "a division by nought in the RETURN is not raised for a group the page leaves out"
+file = "crates/engram-graph/src/interp/groups_kept.rs"
+old = '''            _ => return None,
+        }
+        let name = '''
+new = '''            _ => {}
+        }
+        let name = '''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "groups_chosen_before_their_properties"
+fn = "what_raises_for_a_group_left_out_still_raises"
+expect = "division by nought raises"

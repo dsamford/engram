@@ -74,7 +74,10 @@
 # server or through the library, and checks what it answers. In place of a
 # test a row may give a listed reason, `untested: why`, counted on the
 # gate's line and held to its allowance (UNTESTED_ROWS in xtask/src/docs.rs),
-# as parse-level rows are. A row holds a statement's form
+# as parse-level rows are. What the tree holds and nothing serves yet gives
+# what it waits for, `unserved: why`, held to UNSERVED_ROWS there: it needs no
+# page and no test, and a page that names it fails the gate, so that the page
+# and the test come together. A row holds a statement's form
 # and its words; that each concrete statement the book shows is one the
 # parser takes is crates/engram-cypher's
 # every_administrative_statement_the_book_shows_is_one_the_grammar_takes.
@@ -94,6 +97,12 @@ SHOW PRIVILEGES | statement | crates/engram-server/tests/single_sign_on.rs::show
 REVOKE SESSIONS FOR USER | statement | crates/engram-server/tests/administration_over_the_wire.rs::a_time_boxed_grant_stops_working_at_its_expiry_and_revoke_sessions_ends_every_session
 CREATE NAMESPACE | statement | crates/engram-server/tests/a_cross_namespace_read_is_authorized_per_source.rs::a_cross_namespace_read_is_authorized_per_source
 SHOW NAMESPACES | statement | crates/engram-server/tests/a_cross_namespace_read_is_authorized_per_source.rs::a_cross_namespace_read_is_authorized_per_source
+CREATE DATABASE | statement | crates/engram-server/tests/a_session_stands_where_its_transaction_does.rs::a_database_it_may_not_open_is_one_there_is_not
+DROP DATABASE | statement | crates/engram-server/tests/a_session_stands_where_its_transaction_does.rs::a_transaction_on_a_dropped_database_commits_nothing
+SHOW DATABASES | statement | crates/engram-server/tests/a_client_administers_its_databases_over_tls.rs::a_client_makes_lists_stops_starts_closes_and_drops_one
+START DATABASE | statement | crates/engram-server/tests/a_client_administers_its_databases_over_tls.rs::a_client_makes_lists_stops_starts_closes_and_drops_one
+STOP DATABASE | statement | crates/engram-server/tests/a_client_administers_its_databases_over_tls.rs::a_client_makes_lists_stops_starts_closes_and_drops_one
+ALTER DATABASE | statement | crates/engram-server/tests/a_client_administers_its_databases_over_tls.rs::a_client_makes_lists_stops_starts_closes_and_drops_one
 DROP NAMESPACE | statement | crates/engram-server/tests/dropping_a_namespace_shreds_it_and_spares_its_sibling.rs::drop_namespace_shreds_one_namespace_and_leaves_its_sibling
 DROP REALM | statement | crates/engram-server/tests/dropping_a_namespace_shreds_it_and_spares_its_sibling.rs::drop_realm_shreds_every_namespace_and_frees_its_declaration
 SET LEGAL HOLD ON REALM | statement | crates/engram-server/tests/administration_over_the_wire.rs::a_legal_hold_set_by_statement_stops_rotation_for_its_realm
@@ -138,6 +147,8 @@ profile | configuration | crates/engram-server/tests/the_configuration_file.rs::
 [tls.bao_pki] ttl | configuration | crates/engram-server/tests/openbao_end_to_end.rs::a_tls_certificate_from_openbao_pki_serves_and_is_renewed_before_it_expires
 [transport] allow_plaintext | configuration | crates/engram-server/tests/every_weakened_default_printed_at_boot_is_in_the_configuration_record.rs::every_weakened_default_printed_at_boot_is_in_the_configuration_record
 [export] dir | configuration | crates/engram-server/tests/an_export_is_a_statement_under_its_principals_keys_and_grants.rs::a_file_export_goes_only_to_the_export_directory
+[load_csv] dir | configuration | crates/engram-server/tests/an_export_is_a_statement_under_its_principals_keys_and_grants.rs::load_csv_reads_its_graphs_folder_for_whoever_was_given_import
+[load_csv] without_authentication | configuration | crates/engram-server/tests/an_export_is_a_statement_under_its_principals_keys_and_grants.rs::a_csv_folder_is_served_without_authentication_only_by_its_own_word
 [[namespace]] realm | configuration | crates/engram-server/tests/an_undeclared_namespace_refuses_rather_than_being_created_empty.rs::a_namespace_declared_in_the_file_is_served_and_isolated_from_the_default
 [[namespace]] namespace | configuration | crates/engram-server/tests/an_undeclared_namespace_refuses_rather_than_being_created_empty.rs::a_namespace_declared_in_the_file_is_served_and_isolated_from_the_default
 [[namespace]] role | configuration | crates/engram-server/tests/one_realm_cannot_hold_every_connection_slot.rs::the_tenants_dividing_the_server_are_counted_as_it_serves_them
@@ -222,6 +233,7 @@ profile | configuration | crates/engram-server/tests/the_configuration_file.rs::
 [audit] beacon_every | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trail_beacons_as_often_as_it_is_told
 [audit] beacon_interval_secs | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trail_beacons_on_the_interval_it_is_given
 [audit] retention_days | configuration | crates/engram-server/tests/administration_across_a_restart.rs::a_legal_hold_survives_a_restart
+[audit] export_unsent_max_mb | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_trail_keeps_what_an_export_was_not_sent_up_to_the_bound_it_is_given
 [audit] retention | configuration | crates/engram-server/tests/administration_across_a_restart.rs::a_class_kept_for_its_own_retention_outlasts_the_trails_rotation
 [audit] rotation_interval_secs | configuration | crates/engram-server/tests/administration_across_a_restart.rs::a_legal_hold_survives_a_restart
 [audit] full_policy | configuration | crates/engram-server/tests/the_audit_trail_of_a_served_server.rs::a_served_fail_open_trail_logs_clients_on_while_its_disk_is_stalled
@@ -264,7 +276,11 @@ profile | configuration | crates/engram-server/tests/the_configuration_file.rs::
 [limits] audit_every_seconds | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::audit_every_seconds_is_how_often_one_identitys_refusals_are_recorded
 [limits] realm_parallel_percent | configuration | crates/engram-server/tests/a_realm_holds_at_most_its_share_of_the_parallel_workers.rs::a_realm_holds_at_most_the_share_of_the_parallel_workers_the_file_gives_it
 [limits] statement_timeout_seconds | configuration | crates/engram-server/tests/a_running_statement_is_stopped_from_outside_its_worker.rs::a_statement_past_the_timeout_its_configuration_file_sets_is_cancelled
+[limits] database_drops_per_day | configuration | crates/engram-server/tests/a_client_administers_its_databases_over_tls.rs::a_client_is_held_to_what_the_file_says
+[limits] databases_per_namespace | configuration | crates/engram-server/tests/a_client_administers_its_databases_over_tls.rs::a_client_is_held_to_what_the_file_says
+[limits] dropped_databases_purge_minutes | configuration | crates/engram-server/tests/a_dropped_databases_rows_wait_as_long_as_the_file_says.rs::the_next_purge_comes_when_the_file_says
 [limits] list_values | configuration | crates/engram-server/tests/a_limited_client_is_refused_never_parked.rs::the_list_allowance_an_operator_sets_is_held_over_the_wire
+[limits] snapshot_pin_max_secs | configuration | crates/engram-server/tests/the_longest_pin_is_the_one_the_file_names.rs::a_pin_is_taken_for_as_long_as_the_file_says_and_no_longer
 [[limits.realm]] realm | configuration | crates/engram-server/tests/a_running_statement_is_stopped_from_outside_its_worker.rs::a_realms_own_statement_timeout_bounds_its_statements_and_no_other_realms
 [[limits.realm]] statement_timeout_seconds | configuration | crates/engram-server/tests/a_running_statement_is_stopped_from_outside_its_worker.rs::a_realms_own_statement_timeout_bounds_its_statements_and_no_other_realms
 [trace] marker | configuration | crates/engram-server/tests/no_statement_text_reaches_a_log_line.rs::a_traced_statement_is_logged_as_its_shape_with_control_characters_escaped
@@ -282,6 +298,9 @@ keystore init | cli | crates/engram-server/tests/no_secret_reaches_stderr.rs::a_
 keystore rotate-root | cli | crates/engram-server/tests/root_rotation_and_unlock_changes_are_reachable.rs::a_root_rotation_from_the_cli_rewraps_every_row
 keystore change-unlock | cli | crates/engram-server/tests/root_rotation_and_unlock_changes_are_reachable.rs::changing_to_a_split_unlock_retires_the_old_file
 keystore change-custodian | cli | crates/engram-server/tests/a_key_table_changes_custodian_by_ceremony.rs::the_ceremony_and_the_server_need_nothing_outside_their_policies
+embed-model show | cli | crates/engram-server/tests/the_built_in_embedder_is_off_until_a_folder_is_named.rs::the_operators_command_says_what_there_is_and_what_a_folder_holds
+embed-model check | cli | crates/engram-server/tests/the_built_in_embedder_is_off_until_a_folder_is_named.rs::the_operators_command_says_what_there_is_and_what_a_folder_holds
+embed-model check-own | cli | crates/engram-server/tests/the_built_in_embedder_is_off_until_a_folder_is_named.rs::the_operators_command_says_what_there_is_and_what_a_folder_holds
 open-export | cli | crates/engram-server/tests/an_export_is_a_statement_under_its_principals_keys_and_grants.rs::a_sealed_file_export_opens_only_with_its_keys
 backup | cli | crates/engram-server/tests/a_backup_of_an_encrypted_directory_restores_with_its_keys.rs::the_commands_take_the_keys_from_the_configuration
 verify-backup | cli | crates/engram-server/tests/a_backup_of_an_encrypted_directory_restores_with_its_keys.rs::the_commands_take_the_keys_from_the_configuration
@@ -297,19 +316,36 @@ import | cli | crates/engram-server/tests/a_dataset_round_trips_through_parquet_
 
 # ── Procedures ─────────────────────────────────────────────────────────────
 ai.text.embedBatch | procedure | crates/engram-server/tests/an_embedding_provider_speaks_the_openai_shape_with_capability_tokens.rs::a_served_provider_answers_a_batch_sent_over_bolt
+apoc.create.addLabels | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::apocs_procedures_that_write_answer_what_they_made
+apoc.create.node | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::apocs_procedures_that_write_answer_what_they_made
+apoc.create.relationship | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::apocs_procedures_that_write_answer_what_they_made
+apoc.merge.node | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::apocs_procedures_that_write_answer_what_they_made
+apoc.merge.relationship | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::apocs_procedures_that_write_answer_what_they_made
+db.awaitIndex | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
 db.awaitIndexes | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
 db.cdc.current | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_change_feed_reports_what_was_committed_since_a_position
 db.cdc.earliest | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_change_feed_reports_what_was_committed_since_a_position
 db.cdc.query | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_change_feed_reports_what_was_committed_since_a_position
 db.create.setNodeVectorProperty | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_vector_procedures_write_vectors_and_search_them
 db.create.setRelationshipVectorProperty | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_vector_procedures_write_vectors_and_search_them
+db.index.fulltext.listAvailableAnalyzers | procedure | crates/engram/tests/the_full_text_analyzers_are_listed_and_named_through_the_library.rs::every_analyzer_listed_can_be_named_by_an_index_and_by_a_question
 db.index.fulltext.queryNodes | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_text_procedures_rank_what_they_find
+db.index.fulltext.queryRelationships | procedure | crates/engram/tests/a_full_text_index_over_relationships_answers_through_the_library.rs::a_relationship_is_found_by_a_word_of_its_note
 db.index.vector.queryNodes | procedure | crates/engram-server/tests/socket.rs::two_connections_share_ONE_graph
 db.index.vector.queryRelationships | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_vector_procedures_write_vectors_and_search_them
+db.info | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
 db.labels | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
 db.propertyKeys | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
 db.relationshipTypes | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
+db.schema.nodeTypeProperties | procedure | crates/engram/tests/the_schema_procedures_answer_through_the_library.rs::the_properties_of_a_graph_are_told_by_labels_and_by_type
+db.schema.relTypeProperties | procedure | crates/engram/tests/the_schema_procedures_answer_through_the_library.rs::the_properties_of_a_graph_are_told_by_labels_and_by_type
+db.schema.visualization | procedure | crates/engram/tests/the_picture_of_a_schema_answers_through_the_library.rs::the_picture_of_a_graphs_schema_is_told_by_label_and_by_type
 dbms.components | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_introspection_procedures_answer_from_the_graph
+engram.algo.articleRank.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.articleRank.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.articleRank.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.articleRank.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.astar.stream | procedure | crates/engram/tests/the_route_and_centrality_procedures_answer_in_process.rs::a_route_over_places_is_the_cheapest
 engram.algo.betweenness.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
 engram.algo.betweenness.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
 engram.algo.betweenness.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
@@ -326,6 +362,14 @@ engram.algo.degree.mutate | procedure | crates/engram/tests/every_procedure_answ
 engram.algo.degree.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
 engram.algo.degree.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
 engram.algo.degree.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.eigenvector.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.eigenvector.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.eigenvector.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.eigenvector.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.knn.mutate | procedure | crates/engram/tests/the_nearest_nodes_answer_in_process.rs::the_nearest_nodes_answer_in_every_mode
+engram.algo.knn.stats | procedure | crates/engram/tests/the_nearest_nodes_answer_in_process.rs::the_nearest_nodes_answer_in_every_mode
+engram.algo.knn.stream | procedure | crates/engram/tests/the_nearest_nodes_answer_in_process.rs::the_nearest_nodes_answer_in_every_mode
+engram.algo.knn.write | procedure | crates/engram/tests/alike_nodes_are_related_in_process.rs::alike_and_near_nodes_are_related_and_counted
 engram.algo.kShortestPaths.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_routes_come_back_cheapest_first_from_the_store_and_from_rows
 engram.algo.labelPropagation.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
 engram.algo.labelPropagation.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
@@ -339,6 +383,10 @@ engram.algo.louvain.mutate | procedure | crates/engram/tests/every_procedure_ans
 engram.algo.louvain.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
 engram.algo.louvain.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
 engram.algo.louvain.write | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
+engram.algo.nodeSimilarity.mutate | procedure | crates/engram/tests/pairs_of_alike_nodes_answer_in_process.rs::alike_nodes_answer_in_every_mode
+engram.algo.nodeSimilarity.stats | procedure | crates/engram/tests/pairs_of_alike_nodes_answer_in_process.rs::alike_nodes_answer_in_every_mode
+engram.algo.nodeSimilarity.stream | procedure | crates/engram/tests/pairs_of_alike_nodes_answer_in_process.rs::alike_nodes_answer_in_every_mode
+engram.algo.nodeSimilarity.write | procedure | crates/engram/tests/alike_nodes_are_related_in_process.rs::alike_and_near_nodes_are_related_and_counted
 engram.algo.pageRank.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
 engram.algo.pageRank.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
 engram.algo.pageRank.stream | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
@@ -346,6 +394,7 @@ engram.algo.pageRank.write | procedure | crates/engram/tests/every_procedure_ans
 engram.algo.project | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::the_routes_come_back_cheapest_first_from_the_store_and_from_rows
 engram.algo.result.drop | procedure | crates/engram-server/tests/an_algorithm_write_mode_is_reachable_over_bolt.rs::mutate_and_its_result_surface_are_reachable_over_bolt
 engram.algo.result.list | procedure | crates/engram-server/tests/an_algorithm_write_mode_is_reachable_over_bolt.rs::mutate_and_its_result_surface_are_reachable_over_bolt
+engram.algo.result.pairs | procedure | crates/engram/tests/pairs_of_alike_nodes_answer_in_process.rs::alike_nodes_answer_in_every_mode
 engram.algo.result.stream | procedure | crates/engram-server/tests/an_algorithm_write_mode_is_reachable_over_bolt.rs::mutate_and_its_result_surface_are_reachable_over_bolt
 engram.algo.scc.mutate | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
 engram.algo.scc.stats | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::every_algorithm_answers_in_every_mode
@@ -372,6 +421,7 @@ engram.identity.adopt | procedure | crates/engram/tests/every_procedure_answers_
 engram.follower.advance | procedure | crates/engram-server/tests/a_follower_replay_applies_once.rs::a_follower_replay_applies_once_and_its_record_is_the_follower_roles_alone
 engram.follower.streams | procedure | crates/engram-server/tests/a_follower_replay_applies_once.rs::a_follower_replay_applies_once_and_its_record_is_the_follower_roles_alone
 engram.fulltext.search | procedure |crates/engram/tests/every_procedure_answers_through_the_library.rs::the_text_procedures_rank_what_they_find
+engram.load.csv | procedure | crates/engram-server/tests/an_export_is_a_statement_under_its_principals_keys_and_grants.rs::load_csv_reads_its_graphs_folder_for_whoever_was_given_import
 engram.rerank.maxsim | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_rerank_returns_what_scoring_each_candidate_by_hand_returns
 engram.search.hybrid | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_hybrid_search_answers_as_fusing_its_searches_by_hand
 engram.snapshot.list | procedure | crates/engram/tests/every_procedure_answers_through_the_library.rs::a_named_snapshot_is_pinned_read_listed_and_released

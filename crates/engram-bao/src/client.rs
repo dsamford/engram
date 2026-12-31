@@ -5,7 +5,9 @@
 //! against the authority the configuration names, with the `ring` provider —
 //! the same backend as everything else in the tree. Nothing falls back to a
 //! bundled root store. Plain `http` is accepted only for a loopback address,
-//! which is what a development server and the tests use.
+//! which is what a development server and the tests use, and is asked by no
+//! proxy ([`engram_observe::address_of`]). A redirect is not followed: the token
+//! goes to the address that was named and to no other.
 //!
 //! **Authentication.** A static token (development only: it cannot be renewed
 //! past its own lifetime, and it sits in a file or the environment), AppRole
@@ -167,39 +169,18 @@ pub struct BaoClient {
     token: RwLock<Option<Token>>,
 }
 
-/// Whether `address`'s host is loopback — the only place plain HTTP is
-/// accepted.
-fn loopback_http(address: &str) -> bool {
-    let Some(rest) = address.strip_prefix("http://") else {
-        return false;
-    };
-    let host = rest.split('/').next().unwrap_or("");
-    let host = match host.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(""),
-        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
-    };
-    host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
 impl BaoClient {
     /// Connect and authenticate. Fails if the address or its authority cannot
     /// be used, or if the first login fails — a server that cannot reach its
     /// custodian at boot refuses to start rather than serving without keys.
     pub fn connect(settings: BaoSettings) -> Result<Arc<BaoClient>, BaoError> {
         let base = settings.address.trim_end_matches('/').to_string();
-        let https = base.starts_with("https://");
-        if !https && !loopback_http(&base) {
-            return Err(BaoError::Misconfigured(format!(
-                "{base} is neither https nor a loopback http address"
-            )));
-        }
+        let at = engram_observe::address_of(&base)
+            .map_err(|why| BaoError::Misconfigured(format!("its address is {why}")))?;
         let mut tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()));
-        if https {
+        if at.is_https() {
             let pem = settings.ca_pem.as_ref().ok_or_else(|| {
                 BaoError::Misconfigured(format!("{base} is https and no authority is configured to verify it"))
             })?;
@@ -216,13 +197,16 @@ impl BaoClient {
             }
             tls = tls.root_certs(ureq::tls::RootCerts::Specific(Arc::new(roots)));
         }
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .tls_config(tls.build())
-                .timeout_global(Some(settings.timeout))
-                .http_status_as_error(false)
-                .build(),
-        );
+        let mut config = ureq::Agent::config_builder()
+            .tls_config(tls.build())
+            .timeout_global(Some(settings.timeout))
+            .http_status_as_error(false)
+            .max_redirects(0);
+        // Unless told, the client takes the environment's (`ALL_PROXY` and such).
+        if at.is_this_machine() {
+            config = config.proxy(None);
+        }
+        let agent = ureq::Agent::new_with_config(config.build());
         let client = Arc::new(BaoClient {
             base,
             namespace: settings.namespace,
@@ -466,26 +450,34 @@ impl BaoClient {
             Some(words) => BaoError::Unreachable(format!("{method} {path}: the TLS handshake was refused: {words}")),
             None => BaoError::Unreachable(format!("{method} {path}: {e}")),
         };
-        let mut resp = match method {
-            "GET" | "DELETE" | "LIST" => {
-                let mut r = match method {
-                    "GET" => self.agent.get(&url),
-                    "DELETE" => self.agent.delete(&url),
-                    _ => self.agent.get(&format!("{url}?list=true")),
-                };
-                for (k, v) in headers(Vec::new()) {
-                    r = r.header(k, v);
+        let nobody_listens =
+            |e: &ureq::Error| matches!(e, ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused);
+        let body = body.unwrap_or_else(|| json!({}));
+        let sent = engram_observe::send_to(&url, nobody_listens, |url, host| {
+            let mut told = headers(Vec::new());
+            told.extend(host.map(|host| ("Host", host.to_string())));
+            match method {
+                "GET" | "DELETE" | "LIST" => {
+                    let mut r = match method {
+                        "GET" => self.agent.get(url),
+                        "DELETE" => self.agent.delete(url),
+                        _ => self.agent.get(&format!("{url}?list=true")),
+                    };
+                    for (k, v) in told {
+                        r = r.header(k, v);
+                    }
+                    r.call()
                 }
-                r.call().map_err(unreachable)?
-            }
-            _ => {
-                let mut r = self.agent.post(&url);
-                for (k, v) in headers(Vec::new()) {
-                    r = r.header(k, v);
+                _ => {
+                    let mut r = self.agent.post(url);
+                    for (k, v) in told {
+                        r = r.header(k, v);
+                    }
+                    r.send_json(&body)
                 }
-                r.send_json(body.unwrap_or_else(|| json!({}))).map_err(unreachable)?
             }
-        };
+        });
+        let mut resp = sent.map_err(unreachable)?;
         let status = resp.status().as_u16();
         let text = resp.body_mut().read_to_string().unwrap_or_default();
         let v: Value = if text.trim().is_empty() {
@@ -596,6 +588,9 @@ fn answered(method: &str, path: &str, status: u16, v: Value) -> Result<Value, Ba
     let detail = || format!("{method} {path}: {status} {}", errors_of(&v));
     match status {
         200..=299 => Ok(v),
+        300..=399 => Err(BaoError::Unreachable(format!(
+            "{method} {path}: {status}, a redirect, and none is followed: name the address of the server that answers"
+        ))),
         400 => Err(BaoError::Refused(detail())),
         401 | 403 => Err(BaoError::Denied(detail())),
         404 => Err(BaoError::NotFound(detail())),
@@ -659,14 +654,4 @@ mod tests {
         assert_eq!(tls_refusal(&ureq::Error::HostNotFound), None);
     }
     use super::*;
-
-    #[test]
-    fn plain_http_is_accepted_only_on_loopback() {
-        for ok in ["http://127.0.0.1:8200", "http://localhost:8200", "http://[::1]:8200", "http://127.0.0.2/"] {
-            assert!(loopback_http(ok), "{ok}");
-        }
-        for bad in ["http://10.0.0.1:8200", "http://bao.example:8200", "https://127.0.0.1:8200", "http://127.0.0.1.example"] {
-            assert!(!loopback_http(bad), "{bad}");
-        }
-    }
 }

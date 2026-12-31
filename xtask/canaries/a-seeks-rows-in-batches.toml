@@ -1,0 +1,92 @@
+# A seek's rows are read from their records a batch at a time (ledger L-2779).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2779-a-seeks-rows-are-read-one-at-a-time"
+gate = "D3"
+what = "each record a seek names is read by itself on the statement's thread, waiting for the one before"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+            next: if singly { 0 } else { SOUGHT_FIRST },
+'''
+new = '''
+            next: if singly || !ids.is_empty() { 0 } else { SOUGHT_FIRST },
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_seeks_rows_are_read_a_batch_at_a_time"
+fn = "a_seeks_rows_are_read_together_and_are_the_same_rows"
+expect = "the rows were read one at a time"
+
+[[canary]]
+name = "d3-l2779-a-batchs-rows-are-handed-on-in-id-order"
+gate = "D3"
+what = "the rows of a batch are handed on in the order they were read and not the seek's: with one gone, the rest answer for each other"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            for (at, node) in read(&places) {
+                out[at] = node.map(Some);
+            }
+'''
+new = '''
+            for (at, (_, node)) in read(&places).into_iter().enumerate() {
+                out[at] = node.map(Some);
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_seeks_rows_are_read_a_batch_at_a_time"
+fn = "a_limit_reads_little_past_what_fills_it"
+expect = "the page is not the newest runs"
+
+[[canary]]
+name = "d3-l2779-a-limit-reads-the-most-at-once"
+gate = "D3"
+what = "a page of five reads two hundred and fifty-six records of a seek at once"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+const SOUGHT_FIRST: usize = 16;
+'''
+new = '''
+const SOUGHT_FIRST: usize = 64;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_seeks_rows_are_read_a_batch_at_a_time"
+fn = "a_limit_reads_little_past_what_fills_it"
+expect = "more was read than the first batch"
+
+# A counted row is in the read set by two things: the count notes every member of the
+# label, and a transaction that validates its reads takes no batch. Each alone holds a
+# change of it, so the canary takes both.
+[[canary]]
+name = "d3-l2779-neither-net-notes-a-counted-row"
+gate = "D3"
+what = "a transaction that writes on what it counted commits over another session's change to a row it counted: the count noted no member, and read its rows in batches, which note nothing"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        let singly = ids.len() <= 2 * SOUGHT_FIRST || graph.in_txn_with_writes() || graph.validates_reads();
+'''
+new = '''
+        let singly = ids.len() <= 2 * SOUGHT_FIRST || graph.in_txn_with_writes();
+'''
+
+[[canary.edit]]
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            let members = graph.members_all(&path.start.labels)?.to_arc_vec();
+            graph.note_node_reads(&members);
+'''
+new = '''
+            let _ = graph.members_all(&path.start.labels)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_seeks_rows_are_read_a_batch_at_a_time"
+fn = "a_transactions_counted_rows_are_noted"
+expect = "a row it counted was changed beside it, and it committed"

@@ -65,12 +65,15 @@ declared) and a beam of `max(400, 4k)`. Every candidate is then rescored exactly
 approximation is in which vectors are considered, never in their order. Euclidean and dot indexes always use
 the exact scan. Both paths are deterministic: the same data gives the same graph and the same answer.
 
+**In a transaction** it does not see embeddings that the same transaction has stored and not yet committed. To see
+them, use [`engram.vector.search`](#engramvectorsearch) with `ownWrites: true`.
+
 ### `db.index.vector.queryRelationships`
 
 `db.index.vector.queryRelationships(indexName, numberOfNearestNeighbours, query) YIELD relationship, score`
 
 The same search over a [relationship vector index](../using/schema-search-indexes.md#vector-indexes), with the same
-arguments and scores. It refuses a node index, and `queryNodes` refuses a relationship index.
+arguments, scores and rule in a transaction. It refuses a node index, and `queryNodes` refuses a relationship index.
 
 ```cypher
 CREATE VECTOR INDEX link_vec FOR ()-[r:SIMILAR]-() ON r.embedding;
@@ -105,6 +108,8 @@ RETURN node.title AS title, score;
 | `ids` | the only nodes that may be answered, as nodes or node ids. Nulls and repeats are ignored |
 | `space` | the embedding space of your query vector. Refused unless the index declares the same `engram.space` |
 | `ownWrites` | `true` also searches what the current transaction has written: created nodes, changed vectors and filter values, deletes and label removals. `false` by default. It changes nothing outside a transaction that has written |
+| `exact` | `true` compares your query with every vector, or with every one the filter lets pass, and returns the true nearest. The time grows with the index. `false` by default |
+| `efSearch` | how many of the best candidates the search keeps as it goes, 1 to 3,200. More finds more of the true nearest and takes longer. By default 400, or four times the candidates if that is more. No effect on an index small enough to be compared whole, or on a `euclidean` or `dot` index. Not together with `exact` |
 
 Every filtered property must be one the index declares with `WITH [...]`. Within one filter you may give one
 predicate per direction on a property, and an equality must stand alone on its property. Scores are those of
@@ -142,25 +147,35 @@ RETURN node.title AS title, score;
 ```
 
 `options` takes `skip` and `limit`, applied to the ranking: `{skip: 10, limit: 10}` is the second page. With a
-limit, only the best `skip + limit` matches are built. `analyzer` is refused, because every index uses one
-analyzer.
+limit, only the best `skip + limit` matches are built. `analyzer` reads this query's text by
+[another analyzer](../using/schema-search-indexes.md#analyzers) than the index's.
+
+`queryString` is written in the [query language](../using/cypher-support-search.md#full-text-queries). Escape what people
+type, or call [`engram.fulltext.search`](#engramfulltextsearch).
 
 **Scoring** is fixed when the index is created. A stock server creates BM25 indexes, with `k1` 1.2 and `b`
 0.75, which are not configurable. A server run with `--no-bm25-by-default` creates indexes scored by term
 frequency, and an index whose stored definition names no scoring is also scored by term frequency.
 `SHOW INDEXES` reports it as `engram.scoring` under `options.indexConfig`.
 
-**The analyzer** splits on anything that is not a letter or digit and lowercases. It has no stemming and no
-stopwords. `SHOW INDEXES` names it `engram-alnum-lowercase`. `CREATE FULLTEXT INDEX … OPTIONS` accepts Neo4j's
-name `standard-no-stop-words`, which is close but not identical: an apostrophe or a dotted acronym is split
-here.
+### `db.index.fulltext.queryRelationships`
+
+`db.index.fulltext.queryRelationships(indexName, queryString, [options]) YIELD relationship, score`
+
+The same for an index [over relationships](../using/schema-search-indexes.md#full-text-over-relationships).
+
+### `db.index.fulltext.listAvailableAnalyzers`
+
+`db.index.fulltext.listAvailableAnalyzers() YIELD analyzer, description, stopwords`
+
+Every [analyzer](../using/schema-search-indexes.md#analyzers) an index or a query may name.
 
 ### `engram.fulltext.search`
 
 `engram.fulltext.search(indexName, query, [options]) YIELD node, id, elementId, score`
 
-The same search and options, with two differences: a null query returns no rows, and `id` and `elementId` are
-yielded beside the node.
+The same search and options over nodes, with three differences: the query is **plain words** of any length, a null query
+returns no rows, and `id` and `elementId` are yielded beside the node.
 
 ```cypher
 CALL engram.fulltext.search('article_text', 'harbour', {limit: 5}) YIELD id, score;

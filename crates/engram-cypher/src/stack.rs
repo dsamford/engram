@@ -291,6 +291,15 @@ pub(crate) fn conjoined_terms<'a>(paths: impl IntoIterator<Item = &'a PathPatter
 /// call it with arguments of its own choosing.
 pub(crate) const FOLD_FN: &str = "engram.Fold";
 
+/// The function `a || b || …` is written as: one call over the operands, in
+/// order, however many. Its capital letter keeps a statement from naming it,
+/// as [`FOLD_FN`]'s does.
+pub(crate) const CONCAT_FN: &str = "engram.Concat";
+
+/// The function `trim(LEADING 'x' FROM s)` is written as: the side, the one
+/// character and the text. A capital letter keeps a statement from naming it.
+pub(crate) const TRIM_FN: &str = "engram.Trim";
+
 /// The character an operator is written as in [`FOLD_FN`]'s operator string.
 /// Only the six arithmetic operators are ever folded.
 pub(crate) fn fold_operator(op: BinOp) -> char {
@@ -321,6 +330,8 @@ pub(crate) fn fold_operator_of(c: char) -> Option<BinOp> {
 /// The cursor and the two running estimates, as they stood where a
 /// speculative parse or a nested query began.
 pub(crate) struct Mark {
+    /// How many conditions stood lifted out of patterns ([`Parser::lifted`]).
+    pub(crate) lifted: usize,
     at: usize,
     held: u32,
     tall: u32,
@@ -421,6 +432,7 @@ impl Parser<'_> {
     /// turns out to be a query of its own ([`Parser::close_nested`]).
     pub(crate) fn mark(&mut self) -> Mark {
         Mark {
+            lifted: self.lifted.len(),
             at: self.at,
             held: std::mem::take(&mut self.held),
             tall: std::mem::take(&mut self.tall),
@@ -435,6 +447,7 @@ impl Parser<'_> {
         self.at = mark.at;
         self.held = mark.held;
         self.tall = mark.tall;
+        self.lifted.truncate(mark.lifted);
     }
 
     /// What was parsed since `mark` is a query nested in the one being parsed:
@@ -465,7 +478,12 @@ impl Parser<'_> {
         f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
     ) -> Result<T, ParseError> {
         let mark = self.mark();
-        let parsed = self.descend(f)?;
+        // Closed whether it parsed or not: a trial that failed inside one is
+        // read again as something else.
+        self.inner += 1;
+        let parsed = self.descend(f);
+        self.inner -= 1;
+        let parsed = parsed?;
         self.close_nested(mark)?;
         Ok(parsed)
     }

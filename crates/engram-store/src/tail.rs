@@ -273,6 +273,17 @@ impl ShardedTail {
         true
     }
 
+    /// The shards a key that starts with `lo` may be on: `lo`'s own where it
+    /// is as long as the bytes that pick a shard, else every one.
+    pub(crate) fn shards_under(lo: &[u8]) -> std::ops::Range<usize> {
+        if lo.len() >= engram_key::PREFIX_LEN + SHARD_BODY_BYTES {
+            let i = Self::shard_of(lo);
+            i..i + 1
+        } else {
+            0..TAIL_SHARDS
+        }
+    }
+
     /// Visit every key that STARTS WITH `lo`, with its chain, until `f`
     /// answers `false`; the call answers whether the visit ran to its end.
     ///
@@ -287,13 +298,7 @@ impl ShardedTail {
         lo: &[u8],
         mut f: impl FnMut(&LogicalKey, &[Version]) -> bool,
     ) -> bool {
-        let shards = if lo.len() >= engram_key::PREFIX_LEN + SHARD_BODY_BYTES {
-            let i = Self::shard_of(lo);
-            i..i + 1
-        } else {
-            0..TAIL_SHARDS
-        };
-        for i in shards {
+        for i in Self::shards_under(lo) {
             let g = self.read(i);
             for (k, chain) in g.range::<[u8], _>((std::ops::Bound::Included(lo), std::ops::Bound::<&[u8]>::Unbounded)) {
                 if !k.starts_with(lo) {
@@ -305,6 +310,40 @@ impl ShardedTail {
             }
         }
         true
+    }
+
+    /// The keys that start with `lo` on shard `i`, past `from`, whose newest
+    /// version is a put committed after `after`, added to `out`: at most
+    /// `rows` keys looked at, under that shard's latch alone. How many were,
+    /// and the last of them where there may be more.
+    pub(crate) fn changed_under(
+        &self,
+        i: usize,
+        lo: &[u8],
+        from: Option<&LogicalKey>,
+        after: u64,
+        rows: usize,
+        out: &mut Vec<LogicalKey>,
+    ) -> (usize, Option<LogicalKey>) {
+        let start = match from {
+            Some(k) => std::ops::Bound::Excluded(k.as_slice()),
+            None => std::ops::Bound::Included(lo),
+        };
+        let g = self.read(i);
+        let mut looked = 0;
+        for (k, chain) in g.range::<[u8], _>((start, std::ops::Bound::<&[u8]>::Unbounded)) {
+            if !k.starts_with(lo) {
+                break;
+            }
+            looked += 1;
+            if chain.last().is_some_and(|v| v.commit_ts > after && v.value.is_some()) {
+                out.push(k.clone());
+            }
+            if looked >= rows {
+                return (looked, Some(k.clone()));
+            }
+        }
+        (looked, None)
     }
 
     /// Every shard's read latch, in index order — for a merge that needs a

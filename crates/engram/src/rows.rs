@@ -176,6 +176,8 @@ pub struct ResultSet {
     /// The imported identity (ledger L-2348) of each node the rows hold, or a
     /// relationship in them ends at, that has one, as the engine read it.
     node_identities: Arc<std::collections::BTreeMap<u64, String>>,
+    /// The number its own element ids name, of a database beside a home.
+    ids_number: Option<u32>,
 }
 
 impl ResultSet {
@@ -184,6 +186,7 @@ impl ResultSet {
         rows: Vec<Vec<Engine>>,
         bookmark: Option<String>,
         node_identities: std::collections::BTreeMap<u64, String>,
+        ids_number: Option<u32>,
         counters: Counters,
     ) -> ResultSet {
         ResultSet {
@@ -191,7 +194,16 @@ impl ResultSet {
             rows,
             summary: Summary { bookmark, counters },
             node_identities: Arc::new(node_identities),
+            ids_number,
         }
+    }
+
+    /// The number the element ids of the result's own nodes and
+    /// relationships name, where the statement ran on a database beside its
+    /// namespace's home: `n:<number>:<id>`. For the C API's encoder.
+    #[doc(hidden)]
+    pub fn ids_number(&self) -> Option<u32> {
+        self.ids_number
     }
 
     /// The imported identity (ledger L-2348) of each node the result holds
@@ -302,6 +314,7 @@ pub struct Rows<'s> {
     rows: std::vec::IntoIter<Vec<Engine>>,
     summary: Summary,
     node_identities: Arc<std::collections::BTreeMap<u64, String>>,
+    ids_number: Option<u32>,
     session: PhantomData<&'s mut ()>,
 }
 
@@ -312,6 +325,7 @@ impl<'s> Rows<'s> {
             rows: set.rows.into_iter(),
             summary: set.summary,
             node_identities: set.node_identities,
+            ids_number: set.ids_number,
             session: PhantomData,
         }
     }
@@ -344,6 +358,7 @@ impl<'s> Rows<'s> {
             rows: self.rows.collect(),
             summary: self.summary,
             node_identities: self.node_identities,
+            ids_number: self.ids_number,
         }
     }
 

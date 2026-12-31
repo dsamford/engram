@@ -5,9 +5,9 @@
 //! `keystore init` — as a function, so a program can do it without
 //! shelling out and without parsing a line of output.
 //!
-//! They work on a data directory that NO database has open: each takes the
+//! They work on a data directory that no database has open: each takes the
 //! directory's lock where it writes, and is refused while a database holds
-//! it.
+//! it. A backup only reads, so its database may be running.
 //!
 //! # Sealed directories
 //!
@@ -24,6 +24,12 @@
 //! sealed directory as [`export`] and [`import`] do. A property encrypted as
 //! a column is not exported: its values open only in a statement of a
 //! session holding `DECRYPT` (`CALL engram.export.nodes`).
+//!
+//! A backup keeps what a sealed directory holds as it is sealed, and no key.
+//! [`backup_with`], [`verify_backup_with`], [`restore_with`] and
+//! [`restore_paged`] take the configuration that names the keys, for the
+//! manifest's authentication and for the restored store's one opening. They
+//! read the keys and write none.
 //!
 //! A directory is known to be encrypted by its at-rest marker, a file anyone
 //! who can write the directory can delete. Without it, the directory is
@@ -59,6 +65,20 @@ pub struct BackupReport {
     pub last_ts: Option<u64>,
     /// The hash of the log's head: what a restore must reproduce.
     pub head: String,
+    /// Whether it is of a database encrypted at rest: it opens only with the
+    /// keys it was taken under.
+    pub sealed: bool,
+    /// Whether its manifest was authenticated under those keys. `false` where
+    /// none were given to ask, and for a backup in the clear, which carries
+    /// nothing to authenticate: one cut short, with its manifest rewritten to
+    /// match, would verify all the same.
+    pub authenticated: bool,
+    /// How many of the key generations it was written under could not be had as it
+    /// was verified, a key manager being away: whether the keys given open what is
+    /// under them was not asked. `0` where none were given, and where a paged
+    /// database's backup was taken and not read back
+    /// ([`Database::backup`](crate::Database::backup)).
+    pub keys_unasked: u64,
 }
 
 impl From<engram_server::backup::Manifest> for BackupReport {
@@ -69,6 +89,36 @@ impl From<engram_server::backup::Manifest> for BackupReport {
             last_seq: m.last_seq,
             last_ts: m.last_ts,
             head: m.head,
+            sealed: m.sealed,
+            // Taken here, and so under the keys at hand.
+            authenticated: m.mac.is_some(),
+            keys_unasked: 0,
+        }
+    }
+}
+
+impl BackupReport {
+    /// Of a log's backup, as the check of it found it.
+    fn of_verified(v: engram_server::backup::Verified) -> BackupReport {
+        BackupReport {
+            authenticated: matches!(v.mac, engram_server::backup::ManifestMac::Verified),
+            keys_unasked: v.keys_unasked as u64,
+            ..BackupReport::from(v.manifest)
+        }
+    }
+
+    /// Of a paged backup: what its log holds beside its segments.
+    pub(crate) fn of_paged(m: engram_server::paged_backup::PagedManifest) -> BackupReport {
+        BackupReport {
+            keys_unasked: 0,
+            entries: m.wal_entries,
+            first_seq: m.wal_first_seq,
+            last_seq: m.wal_last_seq,
+            last_ts: m.wal_last_commit_ts,
+            head: m.wal_head,
+            sealed: m.sealed,
+            // Taken here, and so under the keys at hand.
+            authenticated: m.mac.is_some(),
         }
     }
 }
@@ -76,18 +126,58 @@ impl From<engram_server::backup::Manifest> for BackupReport {
 /// Back up the durable database in `data_dir` to the file `out`: a copy of
 /// its write-ahead log's complete records, with a manifest beside it, both
 /// verified before this returns.
+///
+/// One that is encrypted at rest is backed up under the keystore generated
+/// beside it (`DATA_DIR.keys`); [`backup_with`] takes the keys a configuration
+/// names. A backup holds no key.
 pub fn backup(data_dir: &Path, out: &Path) -> Result<BackupReport, Error> {
-    engram_server::backup::backup(data_dir, out)
-        .map(BackupReport::from)
-        .map_err(failed)
+    backup_with(data_dir, out, &Security::Off)
 }
 
-/// Check a backup file against its manifest: its hash chain, its record
-/// count, its head.
+/// [`backup`], the manifest of a database that is encrypted at rest
+/// authenticated under the keys the security configuration `security` names, the
+/// one the database is opened with. They are read, never written, so the
+/// database may be running.
+pub fn backup_with(data_dir: &Path, out: &Path, security: &Security) -> Result<BackupReport, Error> {
+    let keys = keys_named(security, Some(data_dir))?;
+    engram_server::backup::backup_verified(data_dir, out, keys.as_ref())
+        .map(BackupReport::of_verified)
+        .map_err(|e| refused("the database in", data_dir, "Nothing was written", e))
+}
+
+/// Check a backup against its manifest: its hash chain, its record count, its
+/// head; of a paged database's, the directory `BACKUP STORE` wrote, every segment
+/// block by block too.
+///
+/// It opens no keys: a file's backup that is encrypted at rest is checked but not
+/// [`authenticated`](BackupReport::authenticated), and a directory's is refused.
+/// [`verify_backup_with`] does both. A paged database's backup is not read back as
+/// it is taken: this is its check.
 pub fn verify_backup(backup: &Path) -> Result<BackupReport, Error> {
-    engram_server::backup::verify_backup(backup)
-        .map(BackupReport::from)
-        .map_err(failed)
+    verify_backup_with(backup, &Security::Off)
+}
+
+/// [`verify_backup`], under the keys the security configuration `security` names:
+/// its `[keys]`. One that names none has them beside its database, whose place a
+/// backup doesn't tell: name them.
+///
+/// One value under each generation of a tenant's or a graph's key is opened, so a
+/// copy of the keys that lacks one is refused. THE KEYS OF ENCRYPTED PROPERTIES
+/// ARE NOT ASKED FOR: a copy made before one of them was, by the first `ENCRYPT`
+/// of a graph or `ROTATE COLUMN KEY`, passes here and in a restore, and what is
+/// under that key can then be read by nobody. Copy the keys after the backup.
+pub fn verify_backup_with(backup: &Path, security: &Security) -> Result<BackupReport, Error> {
+    let keys = keys_named(security, None)?;
+    let said = |e| refused("the backup", backup, "It is not verified", e);
+    if backup.is_dir() {
+        let keys = keys.map(|k| engram_server::paged_backup::keys_from(&k)).transpose().map_err(said)?;
+        let v = engram_server::paged_backup::verify_paged_backup(backup, keys.as_ref()).map_err(said)?;
+        let mut report = BackupReport::of_paged(v.manifest);
+        report.authenticated = v.authenticated;
+        report.keys_unasked = v.keys_unasked as u64;
+        return Ok(report);
+    }
+    engram_server::backup::verify_backup_with(backup, keys.as_ref()).map(BackupReport::of_verified).map_err(said)
 }
 
 /// What a restore did.
@@ -100,20 +190,201 @@ pub struct RestoreReport {
     pub last_ts: Option<u64>,
     /// The write-ahead log that was written.
     pub wal: PathBuf,
+    /// Whether the backup's manifest was authenticated under the store's keys:
+    /// `false` of a backup in the clear, which nothing vouches for.
+    pub authenticated: bool,
+    /// See [`BackupReport::keys_unasked`].
+    pub keys_unasked: u64,
 }
 
 /// Restore `backup` into the EMPTY directory `data_dir` — every record, or,
 /// with `as_of`, every record committed at or before that timestamp. The
 /// restored store is opened and checked against the backup before this
-/// returns. A directory that already holds data is refused.
+/// returns. A directory that already holds data is refused, and so is a backup
+/// of a database encrypted at rest: [`restore_with`] takes its keys.
 pub fn restore(backup: &Path, data_dir: &Path, as_of: Option<u64>) -> Result<RestoreReport, Error> {
-    engram_server::backup::restore(backup, data_dir, as_of)
+    restore_with(backup, data_dir, as_of, &Security::Off, Unproved::Refused)
+}
+
+/// [`restore`], a backup of a database encrypted at rest opened with the keys the
+/// security configuration `security` names: its `[keys]`, or, where it names none,
+/// the keystore at `DATA_DIR.keys`, where the database will look for it. They are
+/// read, never written, and refused before anything is written where they are not
+/// the backup's. What the restored database's first open does with its keys, and
+/// why the original isn't to be opened again beside it, is said at
+/// [`restore_paged`]. A backup in the clear, for a database that keeps its data
+/// encrypted, is refused unless `unproved` accepts it.
+pub fn restore_with(
+    backup: &Path,
+    data_dir: &Path,
+    as_of: Option<u64>,
+    security: &Security,
+    unproved: Unproved,
+) -> Result<RestoreReport, Error> {
+    let keys = keys_named(security, Some(data_dir))?;
+    engram_server::backup::restore_proved(backup, data_dir, as_of, keys.as_ref(), unproved.under(security)?)
         .map(|r| RestoreReport {
             entries: r.entries,
             last_ts: r.last_ts,
             wal: r.wal,
+            authenticated: matches!(r.mac, engram_server::backup::ManifestMac::Verified),
+            keys_unasked: r.keys_unasked as u64,
         })
-        .map_err(failed)
+        .map_err(|e| not_restored(backup, e))
+}
+
+/// What a restore of a paged backup did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PagedRestoreReport {
+    /// The segment files restored.
+    pub segments: usize,
+    /// Log records restored.
+    pub entries: u64,
+    /// The commit timestamp of the last of them. `None` where the backup's log
+    /// held none: all it holds is in its segments.
+    pub last_ts: Option<u64>,
+    /// The write-ahead log that was written.
+    pub wal: PathBuf,
+    /// Whether the backup's manifest was authenticated under the store's keys:
+    /// `false` of a backup in the clear, which nothing vouches for.
+    pub authenticated: bool,
+    /// See [`BackupReport::keys_unasked`].
+    pub keys_unasked: u64,
+}
+
+/// What a restore does with a backup in the clear for a database that keeps its
+/// data encrypted. Nothing authenticates such a backup: whoever can write to
+/// where it is kept can have written it, and its data would be sealed as the
+/// database's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unproved {
+    /// It is refused, before anything is written.
+    Refused,
+    /// It is restored, and the report says that it was not
+    /// [`authenticated`](PagedRestoreReport::authenticated): for a backup from
+    /// before the database was encrypted, kept where nobody else writes.
+    Accepted,
+}
+
+impl Unproved {
+    /// For a database opened with `security`: one that keeps its data in the
+    /// clear, by [`Security::Off`] or `at_rest = false`, has backups in the clear.
+    fn under(self, security: &Security) -> Result<engram_server::backup::InTheClear, Error> {
+        use engram_server::backup::InTheClear;
+        let seals = configured(security)?.is_some_and(|sec| sec.at_rest != Some(false));
+        Ok(if seals && self == Unproved::Refused { InTheClear::Refused } else { InTheClear::Taken })
+    }
+}
+
+/// The keys `security` names: its `[keys]`, or, where it names none, the keystore
+/// a database at `beside` keeps beside it, where there is one.
+fn keys_named(
+    security: &Security,
+    beside: Option<&Path>,
+) -> Result<Option<engram_server::config::KeySettings>, Error> {
+    let beside = || {
+        let keys = engram_server::at_rest::default_keys(beside?);
+        keys.keystore.exists().then_some(keys)
+    };
+    Ok(configured(security)?.and_then(|sec| sec.keys.or_else(beside)))
+}
+
+/// Why a backup was not taken, verified or restored, in words that name `at`, the
+/// caller's own path, and nothing of where a key is kept.
+fn refused(what: &str, at: &Path, so: &str, why: engram_server::backup::BackupError) -> Error {
+    use engram_server::backup::BackupError;
+    let at = at.display();
+    match why {
+        BackupError::SealedNeedsKeys | BackupError::SealedWithoutKeys => failed(format!(
+            "{what} {at} is encrypted at rest, and no keys were given for it: give the security configuration that \
+             names them. {so}"
+        )),
+        BackupError::Keys(_) => failed(format!(
+            "the keys the security configuration names could not be had, or do not open {what} {at}. {so}"
+        )),
+        other => failed(format!("{what} {at}: {other}")),
+    }
+}
+
+/// Why a running database's backup to `to` failed.
+pub(crate) fn not_backed_up(to: &Path, why: engram_server::backup::BackupError) -> Error {
+    match why {
+        engram_server::backup::BackupError::Keys(_) => failed(format!(
+            "the backup to {}: the key its manifest is authenticated under could not be had. It is not whole",
+            to.display()
+        )),
+        other => failed(format!("the backup to {}: {other}", to.display())),
+    }
+}
+
+fn not_restored(backup: &Path, why: engram_server::backup::BackupError) -> Error {
+    refused("the backup", backup, "Nothing was restored", why)
+}
+
+/// Restore `backup`, a directory `BACKUP STORE` wrote, into `paged_dir`, a
+/// directory that is absent or empty: what
+/// [`Options::paged`](crate::Options::paged) then opens. What
+/// `engram-server restore --paged-dir` does, by the same code.
+///
+/// With `wal_dir` the write-ahead log goes there, as the setting `wal_dir`
+/// keeps it; the open then names the same. With `as_of`, the graph as it was at
+/// that commit timestamp, refused where the backup's segments are newer.
+///
+/// `security` is the configuration the database was backed up under: a backup
+/// of one that is encrypted at rest opens only with its `[keys]`, or, where it
+/// names none, with the keystore at `PAGED_DIR.keys`, where the database will
+/// look for it. The keys are read, never written, and must be no older than the
+/// backup: a tenant's key may have been rotated since they were copied, and then
+/// the refusal names the generation that is missing, but for the keys of encrypted
+/// properties, which are not asked for ([`verify_backup_with`]). With [`Security::Off`] only a
+/// backup in the clear is restored; and one in the clear, for a database that
+/// keeps its data encrypted, only where `unproved` accepts it.
+///
+/// Everything is verified before anything is put in place: the manifest under
+/// the store's keys, each segment block by block, the log's chain; then it is
+/// opened once as a database opens it, and put in place by one rename. A restore
+/// that fails leaves `paged_dir` as it found it.
+///
+/// # The keys, and the original
+///
+/// A backup holds no key, wherever the keystore lies, in the database's own
+/// directory too: back the keystore up as well, or the backup opens for nobody.
+///
+/// The keys beside a restored database may be older than the last ones its
+/// original used, so its FIRST OPEN takes the key table as restored: every
+/// tenant's data goes on under a fresh key, and the log says so. An encrypted
+/// property takes no new value until its column key is rotated
+/// (`ROTATE COLUMN KEY`); what is there can be read.
+///
+/// **Don't open the original again beside the restored one over the same
+/// keystore.** Two databases never hold one keystore at once: the second open is
+/// refused. One after the other they can, and then they share one table of keys:
+/// the original's encrypted properties take no new value either until the
+/// rotation, and a tenant whose keys are destroyed in one can be read in neither.
+pub fn restore_paged(
+    backup: &Path,
+    paged_dir: &Path,
+    wal_dir: Option<&Path>,
+    as_of: Option<u64>,
+    security: &Security,
+    unproved: Unproved,
+) -> Result<PagedRestoreReport, Error> {
+    let at_rest = match keys_named(security, Some(paged_dir))? {
+        Some(k) => Some(engram_server::paged_backup::keys_from(&k).map_err(|e| not_restored(backup, e))?),
+        None => None,
+    };
+    let clear = unproved.under(security)?;
+    engram_server::paged_backup::restore_paged_proved(backup, paged_dir, wal_dir, at_rest, as_of, clear)
+        .map(|r| PagedRestoreReport {
+            segments: r.segments,
+            entries: r.entries,
+            last_ts: r.last_ts,
+            wal: r.wal,
+            authenticated: r.authenticated,
+            keys_unasked: r.keys_unasked as u64,
+        })
+        .map_err(|e| not_restored(backup, e))
 }
 
 /// The file format a dataset is written in.

@@ -94,6 +94,11 @@ use crate::config::{KeySettings, SecurityConfig};
 /// Rows per Arrow record batch, on the way out and on the way in.
 pub const DATASET_BATCH_ROWS: usize = 8_192;
 
+/// What `export` and `import` say of what they read and wrote, since a
+/// directory can hold more graphs than the one they work on.
+pub const THE_ONE_GRAPH: &str = "of the default graph alone, realm 1 and namespace 1: a data directory's other namespaces, \
+                                 and the databases beside neo4j, are neither exported nor imported by this command";
+
 /// A dataset file's format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -132,6 +137,18 @@ pub enum DatasetError {
     },
     /// The graph refused a write.
     Graph(String),
+    /// The sync of a batch's commit failed: its rows may be in the directory
+    /// all the same, which the next open of it says. The import ended there.
+    OutcomeUnknown {
+        /// The batch, counted from 1.
+        batch: usize,
+        /// Its rows.
+        rows: u64,
+        /// The rows of the batches before it, which are in the directory.
+        before: u64,
+        /// What the store said.
+        why: String,
+    },
     /// A property named `id`, `element_id` or `labels`: a dataset begins with
     /// a column of each name, the node's own, so the property would be a
     /// second one, which a reader refuses or an import skips.
@@ -195,11 +212,18 @@ impl std::fmt::Display for DatasetError {
                  floats, strings, booleans and lists of numbers load)"
             ),
             DatasetError::Graph(e) => write!(f, "the graph refused a write: {e}"),
+            DatasetError::OutcomeUnknown { batch, rows, before, why } => write!(
+                f,
+                "the import ended at a batch it could not make durable: {why}. The {rows} row(s) of its batch {batch} \
+                 may be in the directory all the same, and the {before} row(s) of the {} batch(es) before it are there. \
+                 Look before importing again: a row imported twice is there twice",
+                batch - 1
+            ),
             DatasetError::ReservedColumn { name } => write!(
                 f,
                 "a dataset begins with an `id`, an `element_id` and a `labels` column of each node's own, and a \
-                 property named `{name}` would be a second column of that name: leave it out with --props, naming \
-                 the properties to export"
+                 property named `{name}` would be a second column of that name: leave it out by naming \
+                 the properties to export (--props, or `properties` of the library's export)"
             ),
             DatasetError::SealedStore => write!(
                 f,
@@ -228,7 +252,7 @@ impl std::fmt::Display for DatasetError {
                 f,
                 "the data directory holds no data, so a server started on it would encrypt it at \
                  rest; an import given no keys writes in the clear and would leave it unencrypted \
-                 for good. Pass --plaintext to accept that, or import into a directory that \
+                 for good. Pass --plaintext (`plaintext` of the library's import) to accept that, or import into a directory that \
                  already holds plaintext"
             ),
             DatasetError::Keys(why) => write!(f, "the keys given do not open the data directory: {why}"),
@@ -358,7 +382,7 @@ fn read_only_graph_under(data_dir: &Path, as_of: Option<u64>, at_rest: Option<Ar
     if anchor.first_seq != 0 {
         return Err(DatasetError::Store(format!(
             "the log starts at record {}: a paged store's history is in its segments, so \
-             export needs the whole --paged-dir (not supported yet)",
+             export needs the whole paged directory (not supported yet)",
             anchor.first_seq
         )));
     }
@@ -1173,7 +1197,7 @@ pub fn export_keyed(
     let columns = property_columns(&rows, props, engram_graph::export::ExportOf::Nodes).map_err(|name| DatasetError::ReservedColumn { name })?;
     let file = create_cleartext_output(out, data_dir, &keys)?;
     if let Some(mut t) = trail {
-        if let Err(e) = t.record(exported(data_dir, out, label, rows.len() as u64)) {
+        if let Err(e) = t.record_before(exported(data_dir, out, label, rows.len() as u64)) {
             drop(file);
             let _ = std::fs::remove_file(out);
             return Err(DatasetError::Unrecorded(format!(
@@ -1527,9 +1551,15 @@ fn load(store: Store, input: Input, label: &str) -> Result<ImportReport, Dataset
                 return Err(e);
             }
         };
-        graph
-            .commit_owned(txn)
-            .map_err(|e| DatasetError::Graph(e.to_string()))?;
+        graph.commit_owned(txn).map_err(|e| match &e {
+            engram_graph::GraphError::Store(engram_store::StoreError::Durability(_)) => DatasetError::OutcomeUnknown {
+                batch: report.batches as usize + 1,
+                rows: n,
+                before: report.rows,
+                why: e.to_string(),
+            },
+            _ => DatasetError::Graph(e.to_string()),
+        })?;
         report.rows += n;
         report.batches += 1;
     }

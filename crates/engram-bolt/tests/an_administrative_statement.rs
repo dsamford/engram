@@ -17,7 +17,7 @@ use engram_authz::{
 };
 use engram_bolt::{
     AdminContext, AdminExecutor, AdminRefusal, AuditRefused, AuditSink, AuditTicket, BookmarkKey,
-    BoltServer, Decoder, GraphResolver, Pack, ResolveError, SessionSecurity,
+    BoltServer, Decoder, GraphResolver, Pack, ResolveError, SessionSecurity, StatementRegistry,
 };
 use engram_crypto::{Dek, KeyEpoch, KeyId, SystemKeyRng};
 use engram_cypher::{AdminCmd, Value};
@@ -319,6 +319,17 @@ fn code(fields: &[Value]) -> String {
     }
 }
 
+/// A failure's message.
+fn why(fields: &[Value]) -> String {
+    match fields.first() {
+        Some(Value::Map(m)) => match m.get("message") {
+            Some(Value::Str(said)) => said.clone(),
+            other => panic!("no failure message: {other:?}"),
+        },
+        other => panic!("not a failure: {other:?}"),
+    }
+}
+
 const V54: [u8; 20] = [0x60, 0x60, 0xB0, 0x17, 0, 0, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 fn hello(sess: &mut BoltServer, extras: &[(&str, Value)]) {
@@ -365,6 +376,25 @@ fn reset(sess: &mut BoltServer) {
     assert_eq!(replies(&sess.feed(&msg(0x0F, vec![])).expect("reset"))[0].0, 0x70);
 }
 
+/// Whose transactions `sess` is told of, its own statement's among them.
+fn told_of(sess: &mut BoltServer) -> Vec<String> {
+    let listed = run(sess, "SHOW TRANSACTIONS YIELD username");
+    assert_eq!(listed[0].0, 0x70, "the listing: {listed:?}");
+    let mut who: Vec<String> = listed
+        .iter()
+        .filter(|(tag, _)| *tag == 0x71)
+        .map(|(_, f)| match f.first() {
+            Some(Value::List(row)) => match row.first() {
+                Some(Value::Str(who)) => who.clone(),
+                other => panic!("no username: {other:?}"),
+            },
+            other => panic!("no record: {other:?}"),
+        })
+        .collect();
+    who.sort();
+    who
+}
+
 const KATE: &str = "kate||key_admin|strong";
 const KATE_WEAK: &str = "kate||key_admin|weak";
 
@@ -379,6 +409,7 @@ fn an_administrative_statement_needs_tls_and_its_refusal_is_on_the_record() {
     let r = run(&mut plain, "SHOW ROLES");
     assert_eq!(r[0].0, 0x7F);
     assert_eq!(code(&r[0].1), "Neo.ClientError.Security.Forbidden");
+    assert!(why(&r[0].1).contains("TLS"), "refused for another reason: {r:?}");
     assert_eq!(rig.calls(), 0, "the executor never saw it");
     assert_eq!(rig.denials(), 1, "and the refusal is on the record");
     assert!(!plain.take_audit_tickets().is_empty(), "before the client learns of it");
@@ -395,6 +426,24 @@ fn an_administrative_statement_needs_tls_and_its_refusal_is_on_the_record() {
         );
     }
     assert_eq!(rig.calls(), 2);
+
+    // Nor has an administrator its share of the transactions without TLS: it is
+    // told of its own.
+    let listed = Arc::new(StatementRegistry::new(0, Arc::new(|| 5_000)).with_transaction_ids([7; 32]));
+    let on = |id: u64, mut sess: BoltServer, token: &str| {
+        listed.open(id);
+        sess.set_connection_id(id);
+        sess.set_statements(Arc::clone(&listed));
+        logged_on(sess, token)
+    };
+    let mut ada = on(1, rig.session(false), "ada|1|tenant_admin:1|strong");
+    assert_eq!(replies(&ada.feed(&msg(0x11, vec![map(&[])])).expect("begin"))[0].0, 0x70, "BEGIN");
+    for (id, who, token) in [(2, "ten", "ten|1|tenant_admin:1|strong"), (4, "ope", "ope||server_admin|strong")] {
+        let mut plain = on(id, rig.plaintext_session(false), token);
+        assert_eq!(told_of(&mut plain), [who], "without TLS {who} is told of other transactions than its own");
+        let mut sess = on(id + 1, rig.session(false), token);
+        assert_eq!(told_of(&mut sess), ["ada", who], "over TLS {who} is told of others than its circle's");
+    }
 }
 
 /// Loopback confers nothing outside the development profile (decision D11):
@@ -444,6 +493,7 @@ fn an_administrative_statement_over_plaintext_loopback_runs_in_the_development_p
     assert_eq!(logon(&mut remote, "bearer", "", KATE).0, 0x70);
     let r = run(&mut remote, "SHOW ROLES");
     assert_eq!(code(&r[0].1), "Neo.ClientError.Security.Forbidden", "the profile let plaintext off loopback administer");
+    assert!(why(&r[0].1).contains("TLS"), "refused for another reason: {r:?}");
     assert_eq!(rig.calls(), 1);
 }
 
@@ -494,6 +544,7 @@ fn an_administrative_statement_without_step_up_is_refused() {
     let mut weak = bearer(&rig, false, KATE_WEAK);
     let r = run(&mut weak, "ROTATE KEYS FOR REALM 1");
     assert_eq!(code(&r[0].1), "Neo.ClientError.Security.Forbidden");
+    assert!(why(&r[0].1).contains("stepped-up authentication"), "refused for another reason: {r:?}");
     assert_eq!(rig.calls(), 0);
     assert_eq!(rig.denials(), 1);
     let mut strong = bearer(&rig, false, KATE);
@@ -516,6 +567,9 @@ fn an_administrative_statement_is_refused_inside_an_explicit_transaction() {
         "Neo.ClientError.Transaction.ForbiddenDueToTransactionType"
     );
     assert_eq!(rig.calls(), 0);
+    let mut alone = bearer(&rig, false, KATE);
+    assert_eq!(run(&mut alone, "DESTROY KEYS FOR REALM 1")[0].0, 0x70, "the control: on its own it runs");
+    assert_eq!(rig.calls(), 1);
 }
 
 #[test]
@@ -572,6 +626,7 @@ fn the_bootstrap_token_is_refused_off_loopback_without_being_spent() {
     assert_eq!(run(&mut local, "SHOW ROLES")[0].0, 0x70);
     let r = run(&mut local, "MATCH (n) RETURN n");
     assert_eq!(code(&r[0].1), "Neo.ClientError.Security.Forbidden");
+    assert!(why(&r[0].1).contains("bound to no graph"), "refused for another reason: {r:?}");
 
     let mut again = rig.session(true);
     hello(&mut again, &[]);
@@ -585,16 +640,19 @@ fn an_administrator_who_reads_nothing_logs_on_to_no_graph_and_reads_nothing() {
     for q in ["MATCH (n) RETURN n", "CREATE (:X)", "CREATE INDEX FOR (n:X) ON (n.p)"] {
         let r = run(&mut sess, q);
         assert_eq!(code(&r[0].1), "Neo.ClientError.Security.Forbidden", "{q}");
+        assert!(why(&r[0].1).contains("bound to no graph"), "{q}: refused for another reason: {r:?}");
         reset(&mut sess);
     }
     // Naming a graph it cannot read is refused as before.
     let mut named = rig.session(false);
     hello(&mut named, &[("realm", Value::Int(1)), ("namespace", Value::Int(1))]);
-    assert_eq!(logon(&mut named, "bearer", "", KATE).0, 0x7F);
+    let (tag, said) = logon(&mut named, "bearer", "", KATE);
+    assert!(tag == 0x7F && why(&said).contains("may not open the requested graph"), "{said:?}");
     // And a principal with no rights and no graph is refused at LOGON.
     let mut nobody = rig.session(false);
     hello(&mut nobody, &[]);
-    assert_eq!(logon(&mut nobody, "bearer", "", "nobody|||strong").0, 0x7F);
+    let (tag, said) = logon(&mut nobody, "bearer", "", "nobody|||strong");
+    assert!(tag == 0x7F && why(&said).contains("may not open the requested graph"), "{said:?}");
 }
 
 #[test]
@@ -611,6 +669,7 @@ fn with_authentication_off_an_administrative_statement_is_refused() {
     let _ = replies(&sess.feed(&msg(0x6A, vec![map(&[("scheme", s("none"))])])).expect("logon"));
     let r = run(&mut sess, "GRANT ROLE security_admin TO USER 'mallory'");
     assert_eq!(code(&r[0].1), "Neo.ClientError.Security.Forbidden");
+    assert!(why(&r[0].1).contains("a database that authenticates its sessions"), "refused for another reason: {r:?}");
 }
 
 /// With authentication off, a driver's `LOGON` is answered as it always was,
@@ -633,6 +692,7 @@ fn with_authentication_off_a_logon_credential_binds_no_principal() {
         let r = run(&mut sess, q);
         assert_eq!(r[0].0, 0x7F, "{q}: an administrative statement ran on an ignored credential: {r:?}");
         assert_eq!(code(&r[0].1), "Neo.ClientError.Security.Forbidden", "{q}");
+        assert!(why(&r[0].1).contains("a database that authenticates its sessions"), "{q}: refused for another reason: {r:?}");
         reset(&mut sess);
     }
     assert!(sess.take_audit_tickets().is_empty(), "a record was taken under the credential's name");

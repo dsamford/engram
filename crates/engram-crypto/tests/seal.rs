@@ -26,6 +26,7 @@ fn EVERY_bit_flip_is_refused() {
     let mut s = sealer(1);
     let env = s.seal(&Secret::new(b"payload".to_vec()));
     let dek = derive_dek(&MASTER, Realm(1));
+    assert!(open(&dek, &env).is_ok(), "the control: as it was sealed");
     for i in 0..env.len() {
         let mut tampered = env.to_vec();
         tampered[i] ^= 0x01;
@@ -50,6 +51,7 @@ fn realm_B_cannot_open_realm_A() {
     let mut a = sealer(1);
     let env = a.seal(&Secret::new(b"tenant a's row".to_vec()));
     assert!(open(&derive_dek(&MASTER, Realm(2)), &env).is_err());
+    assert!(open(&derive_dek(&MASTER, Realm(1)), &env).is_ok(), "the control: under its own realm's");
 }
 
 #[test]
@@ -58,6 +60,7 @@ fn a_DIFFERENT_master_cannot_open_anything() {
     let env = s.seal(&Secret::new(b"x".to_vec()));
     let other_master = [9u8; 32];
     assert!(open(&derive_dek(&other_master, Realm(1)), &env).is_err());
+    assert!(open(&derive_dek(&MASTER, Realm(1)), &env).is_ok(), "the control: under its own");
 }
 
 #[test]

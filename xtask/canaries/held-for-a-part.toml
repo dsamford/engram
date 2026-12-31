@@ -1,0 +1,169 @@
+# A read whose columns the cache holds waits for a commit that publishes.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-part-of-a-label-does-not-wait-for-a-commit"
+gate = "D3"
+what = "a seek's nodes, or any part of a label, are read from their records as a commit publishes, though the cache holds every column read"
+file = "crates/engram-graph/src/batch.rs"
+old = """
+            if !patience.wait(graph, &said) {
+"""
+new = """
+            if graph.cache_vintage().is_none() || !patience.wait(graph, &said) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_read_of_columns_held_waits_for_the_commit_and_is_served_with_what_it_wrote"
+expect = "it read the records as the commit published"
+
+[[canary]]
+name = "d3-a-whole-label-does-not-wait-for-a-commit"
+gate = "D3"
+what = "a walk of a whole label whose columns the cache holds takes a turn at once as a commit publishes, and reads every record of the label"
+file = "crates/engram-graph/src/batch.rs"
+old = """
+            if wait && patience.wait(graph, &said) {
+"""
+new = """
+            if wait && graph.cache_vintage().is_some() && patience.wait(graph, &said) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_read_of_columns_held_waits_for_the_commit_and_is_served_with_what_it_wrote"
+expect = "it read the records as the commit published"
+
+[[canary]]
+name = "d3-a-pipelines-nodes-do-not-wait-for-a-commit"
+gate = "D3"
+what = "the nodes a hop reached are read from their records as a commit publishes, though the cache holds every column read"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = """
+    if graph.cache_vintage().is_some() {
+        return;
+    }
+"""
+new = """
+    if graph.cache_vintage().is_some() || !props.is_empty() {
+        return;
+    }
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_read_of_columns_held_waits_for_the_commit_and_is_served_with_what_it_wrote"
+expect = "it read the records as the commit published"
+
+[[canary]]
+name = "d3-a-read-waits-for-columns-that-are-not-all-held"
+gate = "D3"
+what = "a read that must go to the records for one column waits for a commit first, for nothing"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = """
+        if !asked.is_empty() && cold.is_empty() {
+"""
+new = """
+        if !asked.is_empty() && cold.len() < asked.len() {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::who_would_gain_nothing_or_may_not_wait_does_not"
+expect = "it waited though a column it reads was not held"
+
+[[canary]]
+name = "d3-a-transactions-read-waits-for-a-commit"
+gate = "D3"
+what = "a statement in a transaction waits for a commit while its snapshot ages"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = """
+        if graph.in_txn() {
+"""
+new = """
+        if graph.in_txn() && nodes == 0 {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::who_would_gain_nothing_or_may_not_wait_does_not"
+expect = "a transaction's snapshot aged as it waited"
+
+[[canary]]
+name = "d3-a-read-asks-again-for-a-column-declined-for-another-reason"
+gate = "D3"
+what = "a read whose column was not served for a reason no wait mends, its copies lost to commits or a copy it may not make, asks for it again and again"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = """
+        matches!(self.last.get(), Some((_, NotServed::Publishing)))
+"""
+new = """
+        self.last.get().is_some()
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_read_declined_for_another_reason_does_what_one_that_never_waits_does"
+expect = "it did more than a read that never waits"
+
+[[canary]]
+name = "d3-each-asking-copies-a-column-anew"
+gate = "D3"
+what = "a read sent back by one commit after another copies the whole column twice more each time it asks"
+file = "crates/engram-graph/src/lib.rs"
+old = """
+                let some_left = !asked_again || copies.get().made < COPIES_BEFORE_A_WALK;
+"""
+new = """
+                let some_left = !asked_again || copies.get().made < usize::MAX;
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_read_sent_back_by_commit_after_commit_copies_no_oftener_than_one_serve_may"
+expect = "copies of the column were made by one read"
+
+[[canary]]
+name = "d3-a-stopped-read-waits-for-a-commit"
+gate = "D3"
+what = "a statement stopped before it waits waits all the same, or asks for its columns again"
+file = "crates/engram-graph/src/commit_ends.rs"
+old = """
+        if self.tries == 0 || crate::cancel::cancel_requested() {
+"""
+new = """
+        if self.tries == 0 {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_stopped_read_is_not_asked_again"
+expect = "a stopped read waited"
+
+[[canary]]
+name = "d3-a-store-is-counted-to-learn-how-long-to-wait"
+gate = "D3"
+what = "the first read of a store just opened reads every membership and relationship of it, to learn how long it would wait for a commit"
+file = "crates/engram-graph/src/batch.rs"
+old = """
+            [one] => Some(one),
+"""
+new = """
+            [one] if graph.count_label_nodes(one) > 0 => Some(one),
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "commit_ends_tests::a_first_read_of_a_store_just_opened_counts_nothing_to_learn_how_long_to_wait"
+expect = "the store was counted before a read that needs no count"

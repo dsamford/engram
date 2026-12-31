@@ -1,0 +1,94 @@
+# A hop held to a set of its ends notes what the set was told of a node whose
+# record it did not read, under a gate of GraphLayer's.
+
+[[canary]]
+name = "d3-a-carried-end-without-its-label-is-not-noted"
+gate = "D3"
+what = "a node left out of a hop's carried ends for want of a label is not noted, so another transaction that gives it the label before the commit leaves the commit standing on a count that changed"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    graph.note_nodes_told(without, ReadDemand::LABELS.with(ReadDemand::EXISTS));
+'''
+new = '''
+    graph.note_nodes_told(&without[without.len()..], ReadDemand::LABELS.with(ReadDemand::EXISTS));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_held_to_a_set_of_its_ends_is_held_to_its_commit"
+fn = "a_count_another_commit_makes_untrue_is_refused"
+expect = "the middle's label given, precision locking true"
+
+[[canary]]
+name = "d3-many-carried-ends-without-their-label-hold-nothing"
+gate = "D3"
+what = "where many of a hop's carried ends lack its label nothing is held, so one given the label before the commit does not refuse it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let _told = crate::restriction_demand_scope(ReadDemand::NOTHING);
+        graph.note_label_wide_restriction(labels);
+'''
+new = '''
+        let _told = crate::restriction_demand_scope(ReadDemand::NOTHING);
+        let _ = labels;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_held_to_a_set_of_its_ends_is_held_to_its_commit"
+fn = "a_label_given_to_one_of_many_refuses_the_commit"
+expect = "many without the label"
+
+[[canary]]
+name = "d3-an-end-bound-by-its-set-is-not-noted"
+gate = "D3"
+what = "an end bound by its set alone is not noted, so another transaction that takes its label or its key before the commit leaves the commit standing on a row that is gone"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                graph.note_nodes_told(&[id], told);
+'''
+new = '''
+                graph.note_nodes_told(&[], told);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_held_to_a_set_of_its_ends_is_held_to_its_commit"
+fn = "a_count_another_commit_makes_untrue_is_refused"
+expect = "the middle's label taken"
+
+[[canary]]
+name = "d3-a-constant-ends-key-is-not-registered"
+gate = "D3"
+what = "a constant end's label and key are not registered, so a node that comes to have them before the commit, passed by with its record unread, does not refuse it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if graph.records_hop_reads() && !graph.is_encrypted_property(key) {
+'''
+new = '''
+    if !graph.records_hop_reads() && !graph.is_encrypted_property(key) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_held_to_a_set_of_its_ends_is_held_to_its_commit"
+fn = "a_count_another_commit_makes_untrue_is_refused"
+expect = "the end's label given"
+
+[[canary]]
+name = "d3-an-end-its-set-was-told-of-is-held-whole"
+gate = "D3"
+what = "a node a set was told the labels and the key of is held for its whole record, so a change of another property refuses a commit that does not stand on it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                    txn.note_told_demanding(&self.nodes, &id.to_be_bytes(), demand);
+'''
+new = '''
+                    txn.note_told_demanding(&self.nodes, &id.to_be_bytes(), demand.with(ReadDemand::WHOLE));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hop_held_to_a_set_of_its_ends_is_held_to_its_commit"
+fn = "a_change_the_count_does_not_stand_on_refuses_nothing"
+expect = "changed nothing the count stands on"

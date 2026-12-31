@@ -180,6 +180,14 @@ fn an_entity_read_from_another_namespace_is_never_matched_written_or_traversed_h
         "WITH [(x:Islet {name: 'bob'})<-[:SEES]-() | d][0] AS e MERGE (e)-[:TAKES]->(:Dose)",
         "WITH [(x:Islet {name: 'bob'})<-[:SEES]-() | d][0] AS e CREATE (e)-[:TAKES]->(:Dose)",
         "CALL (d) { RETURN [(x:Islet {name: 'bob'})<-[:SEES]-() | d][0] AS e } SET e.seen = true",
+        "RETURN COLLECT { MATCH (d)-[:SEES]->(y) RETURN y.name } AS k",
+        "RETURN COLLECT { MATCH (x:Islet) RETURN x.name AS n UNION MATCH (d)-[:SEES]->(y) RETURN y.name AS n } AS k",
+        "RETURN COUNT { MATCH (x:Islet) RETURN x.name AS n UNION MATCH (d)-[:SEES]->(y) RETURN y.name AS n } AS k",
+        "RETURN COLLECT { WITH d AS e MATCH (e)-[:SEES]->(y) RETURN y.name } AS k",
+        "WITH COLLECT { MATCH (x:Islet) RETURN d } AS ds UNWIND ds AS e MATCH (e)-[:SEES]->(y) RETURN y.name",
+        "WITH COLLECT { MATCH (x:Islet) WITH d AS e RETURN e }[0] AS e MATCH (e)-[:SEES]->(y) RETURN y.name",
+        "WITH COLLECT { RETURN 1 AS n UNION RETURN d AS n } AS ds UNWIND ds AS e SET e.seen = true",
+        "WITH COLLECT { RETURN COLLECT { RETURN d } } AS ds MATCH (x:Islet) WITH ds[0][0] AS e MATCH (e)-[:SEES]->(y) RETURN y.name",
     ] {
         for q in [format!("{body}{tail}"), format!("{body}WITH d WHERE false {tail}")] {
             let e = read(&tenant, &fed, &q).expect_err(&q);
@@ -698,6 +706,17 @@ fn an_entity_passed_as_a_parameter_is_refused_by_a_source_that_restricts_rows() 
         .map_err(|e| e.to_string());
     let e = answer.expect_err("a forged node walked out of a trial the corpus hides");
     assert!(e.contains("an entity passed as a parameter"), "{e}");
+    // Named as the caller named it, where a map's value was worked out from it
+    // before the corpus was read.
+    tenant.set_embedder("hash", Some(Arc::new(engram_graph::embed::HashEmbedder::new(8))));
+    let q = "OPTIONAL MATCH (i:Islet {name: CASE WHEN ai.text.embed('a', 'hash') IS NULL THEN 'ann' ELSE $p END}) \
+             CALL { USE NAMESPACE 5 MATCH (d:Caraway {code: 'A'}) RETURN d.name AS n } RETURN n";
+    let parsed = parse_statement(q).expect("parses");
+    let e = with_federation(Some(Arc::clone(&fed)), || run_query(&tenant, &parsed, params.clone()))
+        .map(|r| r.rows)
+        .map_err(|e| e.to_string())
+        .expect_err("a forged node is among the parameters");
+    assert!(e.contains("(`$p` holds a node)") && !e.contains(char::is_control), "the refusal names the engine's own: {e:?}");
     // The trial is there, and hidden only by the source's scope.
     assert_eq!(ok(&system, "MATCH (:Trial)-->(d) RETURN d.name"), vec![vec![Value::Str("aspirin".into())]]);
 }

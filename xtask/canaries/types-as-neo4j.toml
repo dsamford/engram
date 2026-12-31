@@ -1,0 +1,82 @@
+# A property's type as Neo4j has it: the order a union is written in
+# (`types::constraint`), and the list a vector is held as (`property_types`).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-types-union-stands-in-the-order-of-its-names"
+gate = "D3"
+what = "a union's members are sorted by name, FLOAT before INTEGER, which is not how Neo4j writes one and tools compare"
+file = "crates/engram-cypher/src/types/constraint.rs"
+old = '''
+        members.sort_by_key(|m| place(&m.base));
+'''
+new = '''
+        members.sort_by_key(|m| (name(&m.base), place(&m.base)));
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_union_of_types_stands_in_neo4js_order"
+fn = "every_two_types_stand_in_their_order_whichever_is_written_first"
+expect = "a union is not in Neo4j's order: `STRING | INTEGER`"
+
+[[canary]]
+name = "d3-a-types-lists-stand-among-its-single-values"
+gate = "D3"
+what = "a list stands in a union beside the single value it holds, not behind all of them"
+file = "crates/engram-cypher/src/types/constraint.rs"
+old = '''
+        Base::List(inner) => (true, inner.members.first().map_or(0, |m| place(&m.base).1)),
+'''
+new = '''
+        Base::List(inner) => (inner.members.is_empty(), inner.members.first().map_or(0, |m| place(&m.base).1)),
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_union_of_types_stands_in_neo4js_order"
+fn = "every_two_types_stand_in_their_order_whichever_is_written_first"
+expect = "a union is not in Neo4j's order: `LIST<BOOLEAN NOT NULL> | BOOLEAN`"
+
+[[canary]]
+name = "d3-a-vector-meets-no-type"
+gate = "D3"
+what = "a vector is held to a type as the vector it is, so every embedding is refused under LIST<FLOAT NOT NULL>"
+file = "crates/engram-graph/src/property_types.rs"
+old = '''
+        return t.admits(&Value::List(Arc::new(vec![one])));
+'''
+new = '''
+        return t.admits(v) && t.admits(&Value::List(Arc::new(vec![one])));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_vector_is_held_to_the_type_of_the_list_it_is"
+fn = "an_embedding_set_by_the_procedures_is_a_list_of_floats"
+expect = "an embedding was refused under LIST<FLOAT NOT NULL>"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_vector_is_held_to_the_type_of_the_list_it_is"
+fn = "a_rule_is_made_over_the_vectors_that_meet_it_and_no_others"
+expect = "LIST<FLOAT NOT NULL> was not declared over a node's Vector("
+
+[[canary]]
+name = "d3-a-vector-of-integers-is-held-to-be-of-floats"
+gate = "D3"
+what = "a vector of integers is held to a type as a list of floats"
+file = "crates/engram-graph/src/property_types.rs"
+old = '''
+        let one = if x.is_integer() { Value::Int(0) } else { Value::Float(0.0) };
+'''
+new = '''
+        let one = if x.is_empty() { Value::Int(0) } else { Value::Float(0.0) };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_vector_is_held_to_the_type_of_the_list_it_is"
+fn = "each_kind_of_vector_is_held_to_its_own_list_by_each_road"
+expect = "Vector(I8([1, 2])) stood under LIST<FLOAT NOT NULL>, made, bulk false"

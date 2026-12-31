@@ -1,0 +1,61 @@
+[[canary]]
+name = "d3-the-walk-of-an-index-hears-no-stop"
+gate = "D3"
+what = "the walk of an index in the page's order, looking for what leads into a set, goes on through every entry after its statement was stopped"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            if crate::cancel::every(scanned as u32) && crate::cancel::cancel_requested() {
+                return Err(GraphError::Cancelled);
+            }
+            let found = page.len() + buf.len();
+'''
+new = '''
+            if scanned == 0 && crate::cancel::cancel_requested() {
+                return Err(GraphError::Cancelled);
+            }
+            let found = page.len() + buf.len();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "index_topk_tests::a_walk_that_finds_nothing_hears_its_stop"
+expect = "a walk past 1,024 entries heard no stop"
+
+[[canary]]
+name = "d3-a-long-group-of-equal-keys-is-held-whole"
+gate = "D3"
+what = "every node whose key is equal to the page's last is held until the walk ends, a hundred thousand for a page of twenty"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                if page.len() + buf.len() >= most {
+'''
+new = '''
+                if page.len() + buf.len() >= most && tie_prop.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "index_topk_tests::a_long_group_of_equal_keys_is_ranked_a_part_at_a_time"
+expect = "a long group of equal keys was held whole"
+
+[[canary]]
+name = "d3-a-long-group-of-equal-keys-is-cut-as-it-was-met"
+gate = "D3"
+what = "of a long group of equal keys the page keeps the first the walk met, and not the first by the second key"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        page.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        page.truncate(limit);
+'''
+new = '''
+        page.sort_by(|a, b| b.0.cmp(&a.0));
+        page.truncate(limit);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "index_topk_tests::a_long_group_of_equal_keys_is_ranked_a_part_at_a_time"
+expect = "among equal keys is not the brute force's"

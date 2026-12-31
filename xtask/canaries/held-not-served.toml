@@ -1,0 +1,77 @@
+# A column the cache holds and does not serve, as a commit publishes or has just
+# retired it, is asked for in a turn as a cold one is, under the gate of
+# ledger L-2708.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-column-held-and-not-served-is-read-in-no-turn"
+gate = "D3"
+what = "a statement not served a column the cache holds, as a commit publishes, reads its label at once, and so does every other that asks in that moment"
+file = "crates/engram-graph/src/batch.rs"
+old = """
+            if only.is_some_and(|only| only.ends_at(graph, p, false)) {
+"""
+new = """
+            if only.is_some_and(|only| only.ends_at(graph, p, false) && only.columns.is_empty()) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::of_three_statements_not_served_a_column_held_one_reads_the_label"
+expect = "more than one statement read the label of a column held"
+
+[[canary]]
+name = "d3-a-presence-column-held-and-not-served-is-read-in-no-turn"
+gate = "D3"
+what = "a statement not served a presence column the cache holds reads its label in no turn, counted against no room"
+file = "crates/engram-graph/src/batch.rs"
+old = """
+            if only.is_some_and(|only| only.ends_at(graph, &p, true)) {
+"""
+new = """
+            if only.is_some_and(|only| only.ends_at(graph, &p, true) && only.columns.is_empty()) {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_column_held_and_not_served_is_read_in_a_turn"
+expect = "a column of presence held and not served was read in no turn"
+
+[[canary]]
+name = "d3-a-turn-for-a-column-held-names-no-column"
+gate = "D3"
+what = "the turn a statement takes for a column held names none, so the others that were not served it do not wait for that reading"
+file = "crates/engram-graph/src/batch.rs"
+old = """
+            keys = asked;
+"""
+new = """
+            keys.clear();
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::of_three_statements_not_served_a_column_held_one_reads_the_label"
+expect = "more than one statement read the label of a column held"
+
+[[canary]]
+name = "d3-a-column-that-can-be-served-is-waited-for"
+gate = "D3"
+what = "a statement that waits for a column held waits on for another's gather once the commit has ended and the cache could serve it"
+file = "crates/engram-graph/src/batch.rs"
+old = """
+        let stops = || crate::cancel::cancel_requested() || served_now();
+"""
+new = """
+        let stops = || crate::cancel::cancel_requested() || (served_now() && looks > LOOKS_AT_COLUMNS_HELD);
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_statement_waits_no_longer_than_until_its_column_can_be_served"
+expect = "a statement waited on for a gather once its column could be served"

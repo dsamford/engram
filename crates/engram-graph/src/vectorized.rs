@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engram_cypher::ast::{BinOp, Expr};
-use engram_cypher::eval::{Scope, apply_scalar_fn, comparison, eval_with, is_aggregate_fn};
+use engram_cypher::eval::{Scope, apply_scalar_fn, comparison, eval_with, in_scalar_set, is_aggregate_fn};
 use engram_cypher::stmt::{Clause, RelDir, SingleQuery};
 use engram_cypher::value::{Truth, Value};
 use engram_observe::counted;
@@ -106,7 +106,7 @@ const STAGE_GATHER_ONE_IN: usize = 8;
 /// many rows the guard leaves alive.
 pub(crate) fn conjuncts_in_stages(pred: &Expr) -> Vec<&Expr> {
     fn column(e: &Expr) -> bool {
-        matches!(e, Expr::Var(v) if v.starts_with("__col_"))
+        matches!(e, Expr::Var(v) if v.starts_with("\u{0}__col_"))
     }
     fn rank(c: &Expr) -> u8 {
         match c {
@@ -119,6 +119,45 @@ pub(crate) fn conjuncts_in_stages(pred: &Expr) -> Vec<&Expr> {
     let mut out = pred.conjuncts();
     out.sort_by_key(|c| rank(c));
     out
+}
+
+/// Whether `pred` raises for a member that a condition of it is false for: an
+/// error of the statement and not of a value, which no False hides (a parameter
+/// that was not given, a literal that is no boolean).
+///
+/// The stages ask a later condition of nobody where an earlier one is false of
+/// every member, and such an error would not be met: the statement would answer
+/// over columns the cache holds, and be refused the first time, when a walk asks
+/// each member everything. So it is asked here first, once a statement: of a
+/// member that holds nothing, behind a False, by the evaluator of a member. True
+/// sends the statement to the walk, which raises it or does not.
+///
+/// Nothing is asked of a predicate of one condition: it is evaluated whole.
+pub(crate) fn raises_behind_a_false(pred: &Expr, scope: &Scope<'_>) -> bool {
+    if !matches!(pred, Expr::And(..)) {
+        return false;
+    }
+    if !parameters_given(pred, scope.params) {
+        return true;
+    }
+    let mut nobody = scope.clone();
+    let mut reads = Vec::new();
+    crate::interp::free_vars_of(pred, &mut reads);
+    for name in reads {
+        nobody.bind(&name, Value::Null);
+    }
+    let behind = Expr::And(Box::new(Expr::Bool(false)), Box::new(pred.clone()));
+    eval_with(&behind, &nobody, None).is_err()
+}
+
+/// Whether every parameter `e` names was given.
+pub(crate) fn parameters_given(e: &Expr, params: &BTreeMap<String, Value>) -> bool {
+    if let Expr::Param(name) = e {
+        return params.contains_key(name);
+    }
+    let mut given = true;
+    crate::interp::for_each_child(e, &mut |child| given = given && parameters_given(child, params));
+    given
 }
 
 /// THE ROWS OF ONE CHUNK THAT EVERY CONJUNCT ANSWERS TRUE FOR, ascending
@@ -155,51 +194,62 @@ pub(crate) fn conjuncts_in_stages(pred: &Expr) -> Vec<&Expr> {
 /// - A NON-BOOLEAN from a conjunct for a row still alive declines the whole
 ///   evaluation, as before: the per-member path then raises or keeps.
 pub(crate) fn chunk_hits(conjuncts: &[&Expr], n: usize, view: &ColView<'_>, scope: &Scope<'_>) -> Option<Vec<usize>> {
+    judged_in_stages(conjuncts, n, &mut |conjunct, alive| {
+        let Some(alive) = alive.filter(|alive| alive.len().saturating_mul(STAGE_GATHER_ONE_IN) < n) else {
+            let answers = eval_column(conjunct, "", n, view, scope)?;
+            return Some(match alive {
+                Some(alive) => alive.iter().map(|&row| answers[row].truth()).collect(),
+                None => truths(&answers),
+            });
+        };
+        counted!("interp.columnar predicate asked a later conjunct of the rows left alive alone");
+        let gathered = gathered_for(conjunct, view, alive);
+        let narrowed = self::view(&gathered);
+        let answers = eval_column(conjunct, "", alive.len(), &narrowed, scope)?;
+        Some(truths(&answers))
+    })
+}
+
+/// Each value of `answers` as a truth; `None` for one that is no boolean.
+pub(crate) fn truths(answers: &[Value]) -> Vec<Option<Truth>> {
+    answers.iter().map(Value::truth).collect()
+}
+
+/// What `answer` gives of a condition for the rows asked of, all of a batch's or
+/// those handed to it, ascending: a truth each; `None` declines.
+type Answer<'f> = &'f mut dyn FnMut(&Expr, Option<&[usize]>) -> Option<Vec<Option<Truth>>>;
+
+/// The stages of [`chunk_hits`], wherever a condition's columns come from: the
+/// first conjunct is asked of all `n` rows, each later one of the rows no
+/// earlier one answered False for. A row's fate is as told there.
+pub(crate) fn judged_in_stages(conjuncts: &[&Expr], n: usize, answer: Answer<'_>) -> Option<Vec<usize>> {
     let (first, rest) = conjuncts.split_first()?;
     // The rows no conjunct has answered False for, ascending, and beside
     // each whether every conjunct so far answered True for it.
     let mut alive: Vec<usize> = Vec::new();
     let mut all_true: Vec<bool> = Vec::new();
-    for (i, v) in eval_column(first, "", n, view, scope)?.iter().enumerate() {
-        match v.truth() {
-            Some(Truth::True) => {
-                alive.push(i);
-                all_true.push(true);
+    for (row, truth) in answer(first, None)?.into_iter().enumerate().take(n) {
+        match truth? {
+            Truth::False => {}
+            other => {
+                alive.push(row);
+                all_true.push(other == Truth::True);
             }
-            Some(Truth::False) => {}
-            Some(Truth::Unknown) => {
-                alive.push(i);
-                all_true.push(false);
-            }
-            None => return None,
         }
     }
     for conjunct in rest {
         if alive.is_empty() {
             break;
         }
-        let gathered: BTreeMap<String, Vec<Value>>;
-        let narrowed: ColView<'_>;
-        let few = alive.len().saturating_mul(STAGE_GATHER_ONE_IN) < n;
-        let answers = if few {
-            counted!("interp.columnar predicate asked a later conjunct of the rows left alive alone");
-            gathered = view.iter().map(|(k, col)| (k.clone(), alive.iter().map(|&i| col[i].clone()).collect())).collect();
-            narrowed = self::view(&gathered);
-            eval_column(conjunct, "", alive.len(), &narrowed, scope)?
-        } else {
-            eval_column(conjunct, "", n, view, scope)?
-        };
+        let answers = answer(conjunct, Some(&alive))?;
         let mut kept = 0usize;
         for at in 0..alive.len() {
-            let row = alive[at];
-            let answer = if few { &answers[at] } else { &answers[row] };
-            let still = match answer.truth() {
-                Some(Truth::True) => all_true[at],
-                Some(Truth::False) => continue,
-                Some(Truth::Unknown) => false,
-                None => return None,
+            let still = match answers.get(at).copied().flatten()? {
+                Truth::True => all_true[at],
+                Truth::False => continue,
+                Truth::Unknown => false,
             };
-            alive[kept] = row;
+            alive[kept] = alive[at];
             all_true[kept] = still;
             kept += 1;
         }
@@ -207,6 +257,22 @@ pub(crate) fn chunk_hits(conjuncts: &[&Expr], n: usize, view: &ColView<'_>, scop
         all_true.truncate(kept);
     }
     Some(alive.into_iter().zip(all_true).filter(|(_, hit)| *hit).map(|(row, _)| row).collect())
+}
+
+/// The rows `alive` of the columns of `view` that `conjunct` reads, and of no
+/// other: a long text another condition reads is not copied for this one.
+fn gathered_for(conjunct: &Expr, view: &ColView<'_>, alive: &[usize]) -> BTreeMap<String, Vec<Value>> {
+    let mut reads = Vec::new();
+    crate::interp::free_vars_of(conjunct, &mut reads);
+    let mut gathered = BTreeMap::new();
+    for (name, column) in view {
+        if !reads.contains(name) {
+            continue;
+        }
+        counted!("interp.columnar predicate values gathered for a later conjunct", alive.len() as u64);
+        gathered.insert(name.clone(), alive.iter().map(|&i| column[i].clone()).collect());
+    }
+    gathered
 }
 
 /// The rows of `0..n` that `pred` answers True for over `view`, ascending;
@@ -471,7 +537,7 @@ pub(crate) fn eval_column<'a>(
         // `batch::rewrite` turns `n.prop` into): its column is keyed by the
         // local's own name. The prefix is the rewrite's, so no pattern
         // variable can collide with it.
-        Expr::Var(v) if v.starts_with("__col_") => cols.get(v).map(|s| Col::Borrowed(s)),
+        Expr::Var(v) if v.starts_with("\u{0}__col_") => cols.get(v).map(|s| Col::Borrowed(s)),
         // A bare NODE variable read for its IDENTITY — `country` in `country =
         // countryX` / `country IN [countryX, countryY]` / a CASE over `country =
         // countryX`. Its id-only node column is loaded under NODE_IDENTITY_KEY
@@ -671,13 +737,34 @@ pub(crate) fn eval_column<'a>(
                     .collect(),
                 _ => None,
             };
+            // Any other list, numbers and what is mixed: a scalar needle is
+            // looked up in the list's sorted values, by the evaluator's own
+            // rule of which values are equal (`in_scalar_set`, ledger L-2308):
+            // each needle was compared with each item. Only where the needles
+            // are more than the steps of one lookup, since the sort costs that
+            // many for each item.
+            let sorted = match &list {
+                Value::List(items) if hashed.is_none() && n > items.len().ilog2() as usize => Some(items),
+                _ => None,
+            }
+            .filter(|_| crate::pipeline::column_in_lookup_enabled());
+            let mut looked_up = 0u64;
             let mut out = Vec::with_capacity(n);
             for v in needle.iter() {
                 out.push(match (&hashed, v) {
                     (Some(set), Value::Str(s)) => Value::Bool(set.contains(s.as_str())),
                     (Some(_), Value::Null) => Value::Null,
-                    _ => in_list(v, &list)?,
+                    _ => match sorted.and_then(|items| in_scalar_set(items, v)) {
+                        Some(answer) => {
+                            looked_up += 1;
+                            answer
+                        }
+                        None => in_list(v, &list)?,
+                    },
                 });
+            }
+            if looked_up > 0 {
+                counted!("interp.columnar IN looked its needles up in the list's sorted values", looked_up);
             }
             Some(Col::Owned(out))
         }
@@ -883,9 +970,20 @@ pub(crate) fn align_with_room(distinct: &[u64], column: &[(u64, Value)]) -> Vec<
     align_into(Vec::with_capacity(distinct.len() + crate::column_room(distinct.len())), distinct, column)
 }
 
+/// [`align_with_room`] with the property-column cache's lock held, as a graph
+/// switched to do so does (`Graph::set_column_work_outside_lock`).
+pub(crate) fn align_under_the_lock(distinct: &[u64], column: &[(u64, Value)]) -> Vec<Value> {
+    crate::work_outside_the_columns_lock("align, switched to");
+    aligned_into(Vec::with_capacity(distinct.len() + crate::column_room(distinct.len())), distinct, column)
+}
+
 /// [`align`] into `out`, empty.
-fn align_into(mut out: Vec<Value>, distinct: &[u64], column: &[(u64, Value)]) -> Vec<Value> {
+fn align_into(out: Vec<Value>, distinct: &[u64], column: &[(u64, Value)]) -> Vec<Value> {
     crate::work_outside_the_columns_lock("align");
+    aligned_into(out, distinct, column)
+}
+
+fn aligned_into(mut out: Vec<Value>, distinct: &[u64], column: &[(u64, Value)]) -> Vec<Value> {
     let mut ci = 0usize;
     for &id in distinct {
         while ci < column.len() && column[ci].0 < id {
@@ -1363,19 +1461,13 @@ pub(crate) fn load_rel_columns(
     props: &BTreeSet<String>,
 ) -> Result<Option<BTreeMap<String, Vec<Value>>>, RunError> {
     // Served from the values earlier statements read, gathering only the
-    // rest (`Graph::rel_prop_aligned`): IC5 read ~4.7M `HAS_MEMBER.joinDate`
+    // rest, each record once for every property (`Graph::rel_props_aligned`): IC5 read ~4.7M `HAS_MEMBER.joinDate`
     // records per statement for the same dates each time.
     if !props.is_empty() && !distinct.is_empty() {
-        let mut cols: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        for p in props {
-            match graph.rel_prop_aligned(p, distinct).map_err(RunError::Graph)? {
-                Some(col) => {
-                    cols.insert(p.clone(), col);
-                }
-                None => return load_family_columns(graph, ColumnFamily::Rels, distinct, props),
-            }
-        }
-        return Ok(Some(cols));
+        return match graph.rel_props_aligned(props, distinct).map_err(RunError::Graph)? {
+            Some(cols) => Ok(Some(props.iter().cloned().zip(cols).collect())),
+            None => load_family_columns(graph, ColumnFamily::Rels, distinct, props),
+        };
     }
     load_family_columns(graph, ColumnFamily::Rels, distinct, props)
 }
@@ -1412,18 +1504,23 @@ fn load_family_columns(
     // (batch.rs's labelled read keeps its eight-budget rule: a walk that
     // serves there is KEPT as the label's column for every later read.)
     let span = hi.saturating_sub(lo).saturating_add(1) as usize;
-    if span > budget {
+    let sparse = span > budget;
+    if sparse {
         counted!("interp.columnar column read skipped the span walk for a sparse population");
-        let names: Vec<String> = props.iter().cloned().collect();
-        let gathered = graph
-            .column_entries_gather_many(family, &names, distinct)
-            .map_err(RunError::Graph)?;
-        for (prop, column) in props.iter().zip(gathered) {
-            cols.insert(prop.clone(), align(distinct, &column));
-        }
-        return Ok(Some(cols));
     }
-    for prop in props {
+    // Ids close together whose records are read rather than their span walked
+    // once a property (ledger L-2779). A hub's many ends, made together, were
+    // walked over one by one on this thread for the first sort key, that walk
+    // was thrown away at its byte budget, each end's record was read by itself,
+    // and all of it was done again for the second.
+    let gathers = sparse || graph.span_is_gathered(family, (lo, hi), distinct.len(), props.len());
+    if gathers && !sparse {
+        counted!("interp.columnar column read gathered the properties of ids close together");
+    }
+    let names: Vec<String> = props.iter().cloned().collect();
+    let mut walked = 0usize;
+    while !gathers && walked < names.len() {
+        let prop = &names[walked];
         // The range scan over `[lo, hi)` DECLINES (Ok(None)) when the id set is
         // SPARSE — its span holds more property entries than the budget because
         // other node types in the range carry the same prop (every node type
@@ -1434,16 +1531,28 @@ fn load_family_columns(
         // included. The gather reads exactly `members` entries whereas the scan
         // declined only after visiting > budget (≥ 4×members), so it is never
         // more work than the scan it replaces.
-        let column = match graph
+        //
+        // One that declined ends the walks: the next property's would go
+        // through the same rows. It and the rest are gathered below, each
+        // record read once for all of them.
+        let Some(column) = graph
             .column_entries_bounded_in(family, prop, lo, hi.checked_add(1), budget)
             .map_err(RunError::Graph)?
-        {
-            Some(column) => column,
-            None => graph
-                .column_entries_gather(family, prop, distinct)
-                .map_err(RunError::Graph)?,
+        else {
+            break;
         };
         cols.insert(prop.clone(), align(distinct, &column));
+        walked += 1;
+    }
+    if walked < names.len() {
+        let gathered = graph
+            .column_entries_gather_many(family, &names[walked..], distinct)
+            .map_err(RunError::Graph)?;
+        // One missing would stand here as a property nothing carries.
+        let gathered = crate::one_column_each(gathered, names.len() - walked).map_err(RunError::Graph)?;
+        for (prop, column) in names[walked..].iter().zip(gathered) {
+            cols.insert(prop.clone(), align(distinct, &column));
+        }
     }
     Ok(Some(cols))
 }

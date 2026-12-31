@@ -1,0 +1,188 @@
+# What a program may count on of a paged backup it restores: nothing is sealed
+# twice under one key and nonce, and nothing that is somebody's is taken away.
+# Under a gate of ServerSeam's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-restored-paged-directory-carries-no-mark"
+gate = "D3"
+what = "a paged database restored beside a copy of its keys goes on under the key it was given, the one its original goes on under too, since nothing says that it was restored"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+        crate::at_rest::write_restore_owed(&staging).map_err(|e| BackupError::Io(std::io::Error::other(e)))?;
+'''
+new = '''
+        if m.segments.len() == usize::MAX {
+            crate::at_rest::write_restore_owed(&staging).map_err(|e| BackupError::Io(std::io::Error::other(e)))?;
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_restored_database_beside_its_original_seals_nothing_under_a_key_and_nonce_of_its"
+fn = "over_a_copy_of_the_keys_older_than_the_originals_last_writes"
+expect = "went on under the key it was given"
+
+[[canary]]
+name = "d3-a-restore-clears-whatever-lies-at-its-stage"
+gate = "D3"
+what = "a restore into DIR deletes a directory of somebody else's that happens to be called DIR.restoring"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+        if !written {
+            return Err(BackupError::TargetHolds {
+                dir: staging.to_path_buf(),
+'''
+new = '''
+        if !written && name.is_empty() {
+            return Err(BackupError::TargetHolds {
+                dir: staging.to_path_buf(),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_restore_takes_nothing_of_anothers_and_says_what_it_lacks"
+fn = "a_stage_that_is_somebody_elses_is_left_as_it_is"
+expect = "a stage with somebody's letters was cleared"
+
+[[canary]]
+name = "d3-a-restore-takes-a-database-for-its-stage"
+gate = "D3"
+what = "a restore into DIR deletes a database that happens to lie at DIR.restoring, since its files have the names a restore writes"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    if !staging.join(STAGE_HELD).is_file() {
+'''
+new = '''
+    if !staging.join(STAGE_HELD).is_file() && staging.as_os_str().is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_restore_takes_nothing_of_anothers_and_says_what_it_lacks"
+fn = "a_stage_that_is_somebody_elses_is_left_as_it_is"
+expect = "a database was cleared as a stage"
+
+[[canary]]
+name = "d3-two-restores-write-one-stage"
+gate = "D3"
+what = "a second restore into one place clears and writes what a running one is writing"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+            if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+'''
+new = '''
+            if let (Err(std::fs::TryLockError::WouldBlock), true) = (file.try_lock(), at.as_os_str().is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_restore_takes_nothing_of_anothers_and_says_what_it_lacks"
+fn = "a_place_a_running_restore_writes_is_taken_by_no_other"
+expect = "a running restore's stage was taken"
+
+[[canary]]
+name = "d3-a-restore-under-older-keys-says-it-is-whole"
+gate = "D3"
+what = "a backup restored under a copy of the keys older than it is said to be whole, though part of it opens for nobody"
+file = "crates/engram-store/src/paged.rs"
+old = '''
+                        Err(e) => return Err(SstError::AtRest(under_what(k, epoch, e))),
+                    }
+                }
+            }
+        }
+        Ok(not_had)
+'''
+new = '''
+                        Err(e) if bi > self.index.len() => return Err(SstError::AtRest(under_what(k, epoch, e))),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        Ok(not_had)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_restore_takes_nothing_of_anothers_and_says_what_it_lacks"
+fn = "keys_older_than_the_backup_are_refused"
+expect = "restored under keys that do not open it all"
+
+[[canary]]
+name = "d3-a-sealed-backup-that-says-it-is-clear-is-restored"
+gate = "D3"
+what = "a sealed backup whose manifest was rewritten to say that it is in the clear is restored without its manifest being authenticated"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    if !manifest.sealed && entries.iter().any(Store::log_entry_sealed) {
+'''
+new = '''
+    if !manifest.sealed && entries.iter().any(Store::log_entry_sealed) && manifest.mac.is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_restore_takes_nothing_of_anothers_and_says_what_it_lacks"
+fn = "a_sealed_backup_all_of_it_in_the_log_is_not_taken_for_one_in_the_clear"
+expect = "restored with nothing to authenticate it"
+
+[[canary]]
+name = "d3-a-sealed-backup-that-says-it-is-clear-is-refused-as-a-bad-file"
+gate = "D3"
+what = "the operator of a sealed backup whose manifest says that it is in the clear is told of a file that cannot be opened, and not that the manifest is another than the backup's"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+                engram_store::paged::OpenError::Format(engram_store::sst::SstError::Keyed) if !manifest.sealed => {
+'''
+new = '''
+                engram_store::paged::OpenError::Format(engram_store::sst::SstError::Keyed) if manifest.sealed => {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_restore_takes_nothing_of_anothers_and_says_what_it_lacks"
+fn = "a_sealed_backup_that_says_it_is_in_the_clear_is_refused"
+expect = "the file was written by a store sealed at rest"
+
+[[canary]]
+name = "d3-a-paged-restore-goes-beneath-a-purge"
+gate = "D3"
+what = "a paged backup is restored as of a moment a history purge left only part of, and is said to be whole"
+file = "crates/engram-server/src/paged_backup.rs"
+old = '''
+    if let Some(as_of) = as_of.filter(|ts| *ts < said.history_floor) {
+'''
+new = '''
+    if let Some(as_of) = as_of.filter(|ts| *ts < said.history_floor && said.format.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_paged_restore_takes_nothing_of_anothers_and_says_what_it_lacks"
+fn = "a_moment_beneath_a_purge_is_refused"
+expect = "restored a moment a purge left part of"
+
+[[canary]]
+name = "d3-a-refused-restore-says-where-a-key-is-kept"
+gate = "D3"
+what = "a program that restores a backup with keys that do not open is told the path of the keystore they were looked for in"
+file = "crates/engram/src/tools.rs"
+old = '''
+        BackupError::Keys(_) => failed(format!(
+            "the keys the security configuration names could not be had, or do not open {what} {at}. {so}"
+        )),
+'''
+new = '''
+        BackupError::Keys(e) => failed(format!(
+            "the keys the security configuration names could not be had, or do not open {what} {at}: {e}. {so}"
+        )),
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_restored_database_beside_its_original_seals_nothing_under_a_key_and_nonce_of_its"
+fn = "a_refused_restore_writes_nothing_and_tells_of_no_key"
+expect = "the refusal says where a key is kept"

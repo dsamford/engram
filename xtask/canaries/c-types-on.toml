@@ -1,0 +1,19 @@
+# The type check refuses where a configuration says nothing of it.
+
+[[canary]]
+name = "d3-the-type-check-is-off-where-nothing-is-set"
+gate = "D3"
+what = "a configuration that says nothing of the type check leaves it off, so a statement whose types cannot fit runs"
+file = "crates/engram-server/src/config.rs"
+old = '''
+                    None => TypeCheckMode::default(),
+'''
+new = '''
+                    None => TypeCheckMode::Off,
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_type_check_refuses_where_nothing_is_set"
+fn = "with_nothing_set_it_is_refused"
+expect = "the default lets it run"

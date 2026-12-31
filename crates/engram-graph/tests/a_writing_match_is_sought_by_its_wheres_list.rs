@@ -56,6 +56,9 @@ fn s(v: &str) -> Value {
 /// `kind` of x or y by turns (no index), and a body.
 fn estate(seek: bool) -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    // Past the cap a label is held whole, as it is past the room for the
+    // prints of values (ledger L-2770), which this does without filling.
+    g.set_restrictions_cap_for_test(10_000);
     counted(&g, "CREATE INDEX article_id FOR (n:Article) ON (n.cedarWhorl)", BTreeMap::new());
     let body = "t".repeat(300);
     for i in 0..ARTICLES {
@@ -375,5 +378,24 @@ fn a_sought_list_is_registered_whole_or_not_sought() {
     assert_eq!(rows, [vec![Value::Int(40)]]);
     assert_eq!(count(&c, SOUGHT), 1, "{c:#?}");
     assert_eq!(count(&c, REGISTERED) + count(&c, PAST_THE_CAP), 0, "{c:#?}");
+    g.rollback_owned(txn);
+}
+
+/// A LIST THAT FITS ONCE AND NOT TWICE IS SOUGHT. The seek asks whether the
+/// transaction has room for the whole list, so nothing of the list may be held before
+/// it asks: fifty-five values, and room for sixty.
+#[test]
+fn a_list_that_fits_once_and_not_twice_is_sought() {
+    const REGISTERED: &str = "graph.predicate restrictions recorded per row";
+    let g = estate(true);
+    g.set_restrictions_cap_for_test(60);
+    g.set_precision_locking(true);
+    let stmt = parse_any(STAMP).expect("parse");
+    let (txn, (r, c)) =
+        g.with_txn(g.open_txn(), || engram_observe::with_counters(|| run_stmt(&g, &stmt, params(ids(3, 50, 5)))));
+    assert_eq!(r.expect("the stamp").rows, [vec![Value::Int(50)]]);
+    let c: BTreeMap<String, u64> = c.into_iter().collect();
+    assert_eq!((count(&c, SOUGHT), count(&c, WALKED)), (1, 0), "the list was not sought: {c:#?}");
+    assert_eq!(count(&c, REGISTERED), 55, "{c:#?}");
     g.rollback_owned(txn);
 }

@@ -1,0 +1,19 @@
+# A degree table that is paid for is built by the build thread where there is one (degree_rent.rs).
+
+[[canary]]
+name = "d3-a-statement-builds-the-degree-table-others-paid-for"
+gate = "D3"
+what = "the count of one node's relationships walks every relationship of the graph on its own thread, for a table the questions before it paid for, though a thread for builds is there"
+file = "crates/engram-graph/src/degree_rent.rs"
+old = '''
+                if is_for_the_thread {
+'''
+new = '''
+                if is_for_the_thread && node == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_degree_table_paid_for_is_built_by_the_build_thread"
+fn = "a_statement_asks_for_the_table_and_the_thread_builds_it"
+expect = "a statement built the degree table itself"

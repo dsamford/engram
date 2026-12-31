@@ -196,13 +196,13 @@ fn the_lever_actually_switches_the_plan() {
     );
 }
 
-/// With nothing declared, only the map's FIRST key's undeclared index is
-/// probed, the one a read of the same map seeks (ledger L-2480), and only
-/// while its lever is on: `index_probe_eq` builds an index on first use, so
-/// the second key's would be a build no seek of the map ever reads. Off, the
-/// start walks its label and the decline is recorded.
+/// With nothing declared, only the narrowest key's undeclared index is built
+/// and probed, here the first (ledgers L-2480, L-2755), and only while the
+/// lever is on: `index_probe_eq` builds an index on first use, so the second
+/// key's would be a build no seek of the map ever reads. Off, the start walks
+/// its label and the decline is recorded.
 #[test]
-fn only_the_first_undeclared_key_is_probed_and_only_under_its_lever() {
+fn only_the_narrowest_undeclared_key_is_probed_and_only_under_its_lever() {
     for on in [true, false] {
         let g = graph();
         g.set_pattern_map_seek(true);
@@ -223,7 +223,7 @@ fn only_the_first_undeclared_key_is_probed_and_only_under_its_lever() {
             "with nothing declared no declared index is probed, counters: {:?}",
             t.counters()
         );
-        let sought = count(&t, "interp.pattern map sought its first undeclared key's index");
+        let sought = count(&t, "interp.pattern map sought an undeclared key's index");
         let declined = count(&t, "interp.pattern map seeks declined");
         // The one index held is the first key's: the second key's was never
         // asked for, and with the lever off none is.

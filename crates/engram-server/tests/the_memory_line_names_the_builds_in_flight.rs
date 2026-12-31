@@ -267,6 +267,7 @@ fn the_memory_line_names_what_the_graphs_hold_beside_their_derived_structures() 
         range_index_bytes: 2_530 * MB,
         prop_columns: 283,
         prop_column_bytes: 299 * MB,
+        rel_prop_bytes: 0,
         prop_column_value_bytes: 0,
         prop_column_aligned_bytes: 0,
         prop_columns_unserved: 0,
@@ -283,17 +284,35 @@ fn the_memory_line_names_what_the_graphs_hold_beside_their_derived_structures() 
         adjacency_snapshot_bytes: 210 * MB,
         rel_populations: 3,
         rel_population_bytes: 420 * MB,
+        path_trees: 200,
+        path_tree_bytes: 130 * MB,
+        known_ends: 12,
+        known_end_bytes: 5 * MB,
+        algo_results: 7,
+        algo_result_bytes: 60 * MB,
+        kept_projections: 5,
+        kept_projection_bytes: 700 * MB,
+        embedding_models: 1,
+        embedding_model_bytes: 106 * MB,
+        cached_statements: 3_000,
+        cached_statement_bytes: 170 * MB,
+        kept_identities: 800_000,
+        kept_identity_bytes: 80 * MB,
     };
     let rss = 27_191 * MB;
     let line = engram_server::memory_line(&report, (5_143 * MB, 16_384 * MB), BuildsInFlight::default(), rss);
     assert!(
         line.contains(
             "transactions 0 MB in 0, vector indexes 1800 MB in 20, text indexes 2200 MB in 13, degree tables 640 MB in 9, \
-             adjacency snapshots 210 MB in 4100, relationship populations 420 MB in 3, change logs 96 MB; rss 27191 MB"
+             adjacency snapshots 210 MB in 4100, relationship populations 420 MB in 3, shortest-path trees 130 MB in 200, \
+             known hop ends 5 MB in 12, algorithm results 60 MB in 7, algorithm projections 700 MB in 5, built-in embedder 106 MB in 1, \
+             statement caches 170 MB in 3000, \
+             identities kept 80 MB in 800000, change logs 96 MB; \
+             rss 27191 MB"
         ),
         "the memory line does not name what the graphs hold beside their derived structures: {line}"
     );
-    let attributed = 5_143 + 5_758 + 247 + 2_530 + 299 + 1_800 + 2_200 + 640 + 96 + 210 + 420;
+    let attributed = 5_143 + 5_758 + 247 + 2_530 + 299 + 1_800 + 2_200 + 640 + 96 + 210 + 420 + 130 + 5 + 60 + 700 + 106 + 170 + 80;
     assert!(
         line.ends_with(&format!("rss 27191 MB, unattributed {} MB", 27_191 - attributed)),
         "what the line calls unattributed still holds what it names: {line}"
@@ -311,7 +330,21 @@ fn the_memory_line_names_what_the_graphs_hold_beside_their_derived_structures() 
 
     // None held: the line names none.
     let line = engram_server::memory_line(&MemoryReport::default(), (0, 0), BuildsInFlight::default(), 200 * MB);
-    for what in ["vector indexes", "text indexes", "degree tables", "adjacency snapshots", "relationship populations", "change logs"] {
+    for what in [
+        "vector indexes",
+        "text indexes",
+        "degree tables",
+        "adjacency snapshots",
+        "relationship populations",
+        "shortest-path trees",
+        "known hop ends",
+        "algorithm results",
+        "algorithm projections",
+        "built-in embedder",
+        "statement caches",
+        "identities kept",
+        "change logs",
+    ] {
         assert!(!line.contains(what), "a report that holds no {what} names them: {line}");
     }
     assert!(line.contains("transactions 0 MB in 0; rss 200 MB, unattributed 200 MB"), "{line}");

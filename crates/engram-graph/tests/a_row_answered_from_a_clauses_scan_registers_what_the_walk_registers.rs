@@ -88,6 +88,9 @@ enum Form {
 /// precision locking on, the clause's candidates found as `lever` says.
 fn graph(lever: Lever) -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    // Past the cap a label is held whole, as it is past the room for the
+    // prints of values (ledger L-2770), which this does without filling.
+    g.set_restrictions_cap_for_test(10_000);
     for q in [
         "UNWIND range(0, 199) AS i CREATE (:Far {id: i, key: 'k' + toString(i % 40)})",
         "CREATE (:Aside {id: 1, key: 'k0'})",

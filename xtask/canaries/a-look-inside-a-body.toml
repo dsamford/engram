@@ -1,0 +1,111 @@
+# What a CALL, COUNT, EXISTS or COLLECT body looks for, and its transaction's commit. Each change builds without a
+# warning, as CI builds.
+
+[[canary]]
+name = "d3-what-a-body-looks-for-is-on-no-record"
+gate = "D3"
+what = "a node a body looked for by a map and did not find is made by another transaction, and both commit"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    note_arm_restrictions(graph, q, bound(), params, Starts::OfAMap);
+'''
+new = '''
+    let _ = (bound(), params);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_inside_a_body_is_held_to_its_commit"
+fn = "what_a_body_did_not_find_is_not_made_behind_its_back"
+expect = "committed past what it looked for"
+
+[[canary]]
+name = "d3-a-body-holds-every-label-it-names"
+gate = "D3"
+what = "a body that looks for a node by a map holds every label it names beside it, and refuses its commit for any node of them made meanwhile"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if which == Starts::OfAMap && !is_sought_by_a_constant_map(&path.start) {
+'''
+new = '''
+        if which == Starts::OfAMap && path.start.props.is_some() && !is_sought_by_a_constant_map(&path.start) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_inside_a_body_is_held_to_its_commit"
+fn = "a_body_holds_what_its_map_says_and_not_the_label_beside_it"
+expect = "the label beside its map is held whole"
+
+[[canary]]
+name = "d3-a-body-registers-its-start-for-every-row"
+gate = "D3"
+what = "a body asks for each of its rows anew what its transaction holds already"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                        if graph.start_is_held(&start.labels, entries, params) {
+'''
+new = '''
+                        if entries.is_empty() && graph.start_is_held(&start.labels, entries, params) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_inside_a_body_is_held_to_its_commit"
+fn = "a_body_of_many_rows_holds_its_start_once"
+expect = "starts registered for one body"
+
+[[canary]]
+name = "d3-a-start-of-a-value-worked-out-is-on-no-record"
+gate = "D3"
+what = "what is looked for by a value that has to be worked out, as `$k + 1`, is made by another transaction, and both commit"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                let (start, params) = worked_out.as_ref().map_or((&path.start, params), |w| (&w.0, &w.1));
+'''
+new = '''
+                let (start, params) = worked_out.as_ref().filter(|w| w.0.props.is_none()).map_or((&path.start, params), |w| (&w.0, &w.1));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_inside_a_body_is_held_to_its_commit"
+fn = "what_a_body_did_not_find_is_not_made_behind_its_back"
+expect = "a map of a sum"
+
+[[canary]]
+name = "d3-a-bodys-start-is-worked-out-for-every-row"
+gate = "D3"
+what = "what a body looks for is worked out anew for each of its rows, beside the body's own look"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        STARTS_WORKED_OUT.with(|m| m.borrow_mut().insert(p, KeptStart { start: out.clone(), _held: held }));
+'''
+new = '''
+        drop(held);
+        STARTS_WORKED_OUT.with(|m| m.borrow_mut().remove(&p));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_inside_a_body_is_held_to_its_commit"
+fn = "a_value_is_worked_out_once_and_fails_as_the_statements_own"
+expect = "worked out"
+
+[[canary]]
+name = "d3-a-bodys-start-keeps-its-values-uncharged"
+gate = "D3"
+what = "a list a body looks for is kept till the statement ends, on nobody's account"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        if held.would_pass_its_share(bytes) || held.set(bytes).is_err() {
+'''
+new = '''
+        if held.would_pass_its_share(bytes) || held.set(bytes / 1024).is_err() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_bodys_start_keeps_is_charged"
+fn = "a_list_looked_for_in_a_body_is_held_on_its_statement"
+expect = "on nobody's account"

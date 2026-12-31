@@ -1,0 +1,56 @@
+# A later stage's conditions on several names (pipeline.rs), and what a hop to a few ends leaves to its walk
+# (interp/few_far_ends.rs) or does not count for (lib.rs).
+
+[[canary]]
+name = "d3-a-stage-asks-one-name-alone"
+gate = "D3"
+what = "a second stage whose WHERE asks something of two of its nodes is left to the general plan, a row at a time, where one name's conditions run in columns"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        None => s2_wheres.extend(recognise_where_preds(w2, &hc2.vars)?),
+'''
+new = '''
+        None => return None,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_stages_conditions_are_asked_as_soon_as_they_can_be"
+fn = "a_condition_is_asked_before_the_hops_after_it"
+expect = "on the middle and the end: the premise, that the stages' road takes it"
+
+[[canary]]
+name = "d3-a-start-walked-in-parts-is-taken-for-one-row"
+gate = "D3"
+what = "the relationships of a start with thousands, which its hop walks a part at a time, are handed on as if it had walked them at once"
+file = "crates/engram-graph/src/interp/few_far_ends.rs"
+old = '''
+    if order == Order::ByStartFromTheEnd && is_walked_in_parts(graph, &found, rel.dir, &tokens, &room) {
+'''
+new = '''
+    if order == Order::ByStartFromTheEnd && nodes.is_empty() && is_walked_in_parts(graph, &found, rel.dir, &tokens, &room) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_few_ends_of_a_store_just_opened"
+fn = "a_start_walked_in_parts_keeps_its_walk"
+expect = "begun at the ends of a start walked in parts"
+
+[[canary]]
+name = "d3-a-hop-counts-a-graph-just-opened-for-its-types"
+gate = "D3"
+what = "the first statement with a hop after a store was opened reads every key of the graph, to learn that the hop's types have relationships"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            None if self.stats.borrow().is_none() => {
+'''
+new = '''
+            None if self.stats.borrow().is_none() && tokens.is_empty() => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_few_ends_of_a_store_just_opened"
+fn = "nothing_is_counted_to_begin_at_a_few_ends"
+expect = "every key of the graph was read for its counts"

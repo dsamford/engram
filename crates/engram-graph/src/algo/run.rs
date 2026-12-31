@@ -18,10 +18,12 @@ use engram_cypher::Value;
 use engram_observe::{counted, sometimes};
 
 use super::Refusal;
+use super::centrality;
 use super::kernels;
 use super::modes::{AlgoConfig, AlgoResult, AlgoValues, ComputedFrom, Mode};
+use crate::cancel::{cancel_requested, every};
 use crate::scoped_exec::{ScopedExec, SerialExec};
-use crate::{Dir, Graph, GraphError};
+use crate::{Graph, GraphError};
 
 /// Which algorithm to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +52,14 @@ pub enum Algorithm {
     Scc,
     /// Closeness centrality (Wasserman-Faust).
     Closeness,
+    /// ArticleRank.
+    ArticleRank,
+    /// Eigenvector centrality.
+    Eigenvector,
+    /// How alike two nodes are by the neighbours they share.
+    NodeSimilarity,
+    /// The nodes nearest to each by their properties' values.
+    Knn,
 }
 
 impl Algorithm {
@@ -69,6 +79,10 @@ impl Algorithm {
             Algorithm::Betweenness => "betweenness",
             Algorithm::Scc => "scc",
             Algorithm::Closeness => "closeness",
+            Algorithm::ArticleRank => "articlerank",
+            Algorithm::Eigenvector => "eigenvector",
+            Algorithm::NodeSimilarity => "nodesimilarity",
+            Algorithm::Knn => "knn",
         }
     }
 
@@ -85,7 +99,9 @@ impl Algorithm {
             Algorithm::LocalClustering => "coefficient",
             Algorithm::LabelPropagation | Algorithm::Louvain => "communityId",
             Algorithm::Betweenness | Algorithm::Closeness => "score",
+            Algorithm::ArticleRank | Algorithm::Eigenvector => "score",
             Algorithm::Scc => "componentId",
+            Algorithm::NodeSimilarity | Algorithm::Knn => "similarity",
         }
     }
 
@@ -93,8 +109,9 @@ impl Algorithm {
     /// cost estimate.
     fn state_bytes(self) -> u64 {
         match self {
-            // Two f64 buffers, current and next.
-            Algorithm::PageRank => 16,
+            // Two f64 buffers, current and next, the morsels' parts of the
+            // second, and what each vertex's score is shared out by.
+            Algorithm::PageRank | Algorithm::ArticleRank | Algorithm::Eigenvector => 32,
             // Union-find parent and size, plus the label.
             Algorithm::Wcc | Algorithm::LabelPropagation | Algorithm::Louvain => 24,
             // Two component vectors plus the finish-order stack.
@@ -106,6 +123,35 @@ impl Algorithm {
             // count, which the edge ceiling already prices.
             Algorithm::Betweenness => 60,
             _ => 8,
+        }
+    }
+
+    /// What a run holds for each node beside its projection: the algorithm's
+    /// state, and the node's id, which the result names it by.
+    fn bytes_a_node(self) -> u64 {
+        self.state_bytes() + 8
+    }
+
+    /// Whether its kernel reads the reverse of its projection, which is as
+    /// large again.
+    fn reads_the_reverse(self) -> bool {
+        match self {
+            Algorithm::PageRank
+            | Algorithm::Wcc
+            | Algorithm::TriangleCount
+            | Algorithm::LocalClustering
+            | Algorithm::LabelPropagation
+            | Algorithm::Louvain
+            | Algorithm::ArticleRank
+            | Algorithm::Eigenvector
+            | Algorithm::Scc => true,
+            Algorithm::Degree
+            | Algorithm::Bfs
+            | Algorithm::Sssp
+            | Algorithm::Betweenness
+            | Algorithm::Closeness
+            | Algorithm::NodeSimilarity
+            | Algorithm::Knn => false,
         }
     }
 
@@ -132,6 +178,13 @@ impl Graph {
         cfg: &AlgoConfig,
         exec: &dyn ScopedExec,
     ) -> Result<AlgoResult, AlgoError> {
+        if alg == Algorithm::NodeSimilarity {
+            return self.algo_node_similarity(cfg, exec);
+        }
+        // No relationship is read for it, so no projection is built.
+        if alg == Algorithm::Knn {
+            return self.algo_knn(cfg, exec);
+        }
         let full = format!("engram.algo.{}", alg.name());
         // PHASE TIMING, behind `ENGRAM_ALGO_TIMING=1`.
         //
@@ -156,7 +209,7 @@ impl Graph {
                 .algo_price(
                     &full,
                     &cfg.projection,
-                    alg.state_bytes(),
+                    alg.bytes_a_node(),
                     alg.is_all_pairs(),
                 )
                 .map_err(AlgoError::Refused)?,
@@ -168,7 +221,12 @@ impl Graph {
             // `V x E`, saturating: the product overflows a u64 long before it
             // becomes a plausible amount of work, and a wrapped product would
             // compare as SMALL and admit exactly the runaway this refuses.
-            let work = nodes.saturating_mul(edges);
+            // A sampled betweenness searches from its sources alone.
+            let sources = match (alg, cfg.sampling_size) {
+                (Algorithm::Betweenness, Some(size)) => nodes.min(size as u64),
+                _ => nodes,
+            };
+            let work = sources.saturating_mul(edges);
             if work > self.algo_work_ceiling() {
                 counted!("algo.refused for all-pairs work");
                 return Err(AlgoError::Refused(Refusal {
@@ -184,23 +242,23 @@ impl Graph {
         let t1 = phase_clock(timing);
         let g = match named {
             Some(g) => super::graph::AlgoProjection::new(g),
-            None => self.algo_graph(&cfg.projection).map_err(|e| match e {
-                GraphError::Cancelled => AlgoError::Cancelled,
-                e => AlgoError::Graph(e),
-            })?,
+            None => self.algo_graph(&cfg.projection).map_err(super::pairs::unread)?,
         };
         if crate::cancel::cancel_requested() {
             return Err(AlgoError::Cancelled);
         }
         // WHAT THE RUN HOLDS, charged to its statement's meter before a
-        // kernel runs (ledger L-2056's review): the projection's arrays and
-        // the per-node state the algorithm keeps, as its price reckons them,
-        // and the reverse once a kernel has built it. Charged nowhere, an
-        // algorithm's working set was memory the server could neither bound
-        // by the statement's share nor see when it chose whom to stop.
-        let state = (g.len() as u64).saturating_mul(alg.state_bytes());
+        // kernel runs (ledger L-2056's review): the per-node state the
+        // algorithm keeps, as its price reckons it, and the reverse, before
+        // the first kernel to ask makes it. The projection's own arrays were
+        // charged as they were built, and are for as long as the statement
+        // holds them, or are the graph's (`AlgoProjection`).
+        let state = (g.len() as u64).saturating_mul(alg.bytes_a_node());
         let mut held = crate::stmt_memory::Charge::new();
-        held.set(g.bytes().saturating_add(state)).map_err(AlgoError::from_run)?;
+        held.set(state).map_err(AlgoError::from_run)?;
+        if alg.reads_the_reverse() {
+            g.hold_the_reverse().map_err(AlgoError::from_run)?;
+        }
         if let Some(t1) = t1 {
             engram_observe::log_debug!(
                 "[algo-timing] build {:?} ({} vertices)",
@@ -322,17 +380,35 @@ impl Graph {
                 AlgoValues::Id(v)
             }
             Algorithm::Betweenness => {
-                // UNDIRECTED means the projection was asked for undirected,
-                // which is `Dir::Both`. The kernel then walks the reverse
-                // adjacency alongside the forward one and halves at the end,
-                // because an unordered pair is otherwise counted from both
-                // ends — the discrepancy a caller comparing against GDS would
-                // see as every score doubled.
-                // `Dir::Both` means the CSR is ALREADY symmetric — the store
-                // yields both directions for it — so this flag halves the
-                // result and does not change the traversal. See the kernel.
-                let undirected = cfg.projection.dir == Dir::Both;
-                AlgoValues::Float(kernels::betweenness(&g, undirected))
+                // An UNDIRECTED projection holds every edge in the rows of
+                // both its ends, so the kernel reaches each unordered pair
+                // twice and halves at the end; the flag changes nothing of
+                // the traversal. Asked of the PROJECTION, not of this call's
+                // configuration: a call that names one built from rows says
+                // no orientation.
+                let undirected = g.undirected;
+                let sources = cfg
+                    .sampling_size
+                    .and_then(|size| centrality::sampled_sources(&g, size, cfg.sampling_seed.unwrap_or(0)));
+                if let Some(drawn) = &sources {
+                    extra.push(("sampledSources".into(), Value::Int(drawn.len() as i64)));
+                }
+                AlgoValues::Float(kernels::betweenness(&g, undirected, sources.as_deref()))
+            }
+            Algorithm::ArticleRank => {
+                centrality::refuse_unusable_weights(&g, &full).map_err(AlgoError::Semantic)?;
+                let (v, r) =
+                    centrality::article_rank(&g, rev(), exec, cfg.damping, cfg.tolerance, cfg.max_iterations);
+                iterations = r.iterations;
+                converged = r.converged;
+                AlgoValues::Float(v)
+            }
+            Algorithm::Eigenvector => {
+                centrality::refuse_unusable_weights(&g, &full).map_err(AlgoError::Semantic)?;
+                let (v, r) = centrality::eigenvector(&g, rev(), exec, cfg.tolerance, cfg.max_iterations);
+                iterations = r.iterations;
+                converged = r.converged;
+                AlgoValues::Float(v)
             }
             Algorithm::Scc => {
                 let v = kernels::scc(&g, rev());
@@ -343,6 +419,9 @@ impl Graph {
                 AlgoValues::Id(v)
             }
             Algorithm::Closeness => AlgoValues::Float(kernels::closeness(&g)),
+            // Answered above, with a price of its own.
+            Algorithm::NodeSimilarity => return self.algo_node_similarity(cfg, exec),
+            Algorithm::Knn => return self.algo_knn(cfg, exec),
         };
         if let Some(t3) = t3 {
             engram_observe::log_debug!(
@@ -357,11 +436,6 @@ impl Graph {
         if crate::cancel::cancel_requested() {
             return Err(AlgoError::Cancelled);
         }
-        // The reverse a pull kernel built is held with the projection.
-        if g.reversed_built() {
-            held.set(g.bytes().saturating_mul(2).saturating_add(state)).map_err(AlgoError::from_run)?;
-        }
-
         counted!("algo.runs");
         // A projection built from rows lives only in the statement that
         // built it — this one — so what that statement could read is what
@@ -384,6 +458,7 @@ impl Graph {
             graphalytics: cfg.graphalytics,
             converged,
             outside: g.outside,
+            relationships: g.edge_count() as u64,
             extra,
             computed_from,
         })
@@ -431,8 +506,8 @@ impl Graph {
                 "an algorithm's `write` mode cannot run inside an open transaction: it \
                  computes against a read snapshot and commits separately, so an enclosing \
                  transaction would either see its own uncommitted writes in that snapshot \
-                 or hold entity locks across the whole computation. Use `mutate` here, and \
-                 `write` outside."
+                 or hold entity locks across the whole computation. Use `stream` here, or \
+                 `mutate` where the transaction has written nothing, and `write` outside."
                     .into(),
             ));
         }
@@ -460,8 +535,12 @@ impl Graph {
             // multi-chunk path saw one.
             counted!("algo.write chunks");
             for (k, id) in chunk.iter().enumerate() {
-                let i = batches as usize - 1;
-                let value = result.values.at(i * batch + k);
+                let at = (batches as usize - 1) * batch + k;
+                // What it has set so far goes with its statement's transaction.
+                if every(at as u32) && cancel_requested() {
+                    return Err(GraphError::Cancelled);
+                }
+                let value = result.values.at(at);
                 if matches!(value, Value::Null) {
                     continue;
                 }
@@ -502,7 +581,7 @@ pub enum AlgoError {
 
 impl AlgoError {
     /// A charge's refusal, as the algorithm's.
-    fn from_run(e: crate::RunError) -> AlgoError {
+    pub(super) fn from_run(e: crate::RunError) -> AlgoError {
         match e {
             crate::RunError::StatementMemory { held_mb } => AlgoError::StatementMemory { held_mb },
             _ => AlgoError::Cancelled,

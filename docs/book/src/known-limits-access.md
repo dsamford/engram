@@ -31,7 +31,7 @@ Some refusals tell a session that something hidden exists:
 | the session does | what it learns |
 |---|---|
 | writes a value a uniqueness constraint refuses | something holds that value. The refusal names no node or relationship |
-| writes an entity a `NOT NULL` or `NODE KEY` constraint refuses | the entity lacks a required property, even one it may not read. The refusal then names neither the label nor the property |
+| writes an entity a `NOT NULL`, `NODE KEY` or property type constraint refuses | the entity lacks a required property or holds one of another type, even one it may not read. The refusal names the constraint only if `SHOW CONSTRAINTS` lists it to the session. In an explicit transaction, the moment of a refusal can tell which of the two it was: a taken value is refused at the statement, a missing property at the `COMMIT` |
 | creates an index or constraint under a hidden one's name | the name is taken. `IF NOT EXISTS` declares nothing. A search, drop or listing answers the name as missing |
 | deletes, without `DETACH`, a node joined by a hidden relationship | some relationship exists, and nothing more |
 

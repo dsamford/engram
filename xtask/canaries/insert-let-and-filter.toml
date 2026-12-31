@@ -1,0 +1,128 @@
+# `INSERT`, `LET` and `FILTER`, read as the clauses they mean. Each change
+# builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-let-gives-a-variable-again"
+gate = "D3"
+what = "a LET gives a variable that is there another value"
+file = "crates/engram-cypher/src/clause/gql.rs"
+old = '''
+            if declared.contains(&name) || items.iter().any(|i| i.alias.as_ref() == Some(&name)) {
+'''
+new = '''
+            if (declared.contains(&name) && declared.is_empty()) || items.iter().any(|i| i.alias.as_ref() == Some(&name)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "insert_let_and_filter_are_the_clauses_they_mean"
+fn = "a_let_gives_no_variable_a_second_value"
+expect = "already declared"
+
+[[canary]]
+name = "d3-a-let-in-a-subquery-gives-a-variable-again"
+gate = "D3"
+what = "a LET in an EXISTS gives a variable of the row around it another value"
+file = "crates/engram-cypher/src/clause/gql.rs"
+old = '''
+        if self.inner_lets.len() <= told {
+'''
+new = '''
+        if self.inner_lets.len() >= told {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "insert_let_and_filter_are_the_clauses_they_mean"
+fn = "a_let_gives_no_variable_a_second_value"
+expect = "already declared"
+
+[[canary]]
+name = "d3-a-filter-is-an-optional-matchs-where"
+gate = "D3"
+what = "a FILTER after an OPTIONAL MATCH is read as its WHERE, and leaves the rows of nulls"
+file = "crates/engram-cypher/src/clause/gql.rs"
+old = '''
+        if let Some(Clause::Match { optional: false, pattern, where_: where_ @ None }) = out.last_mut() {
+'''
+new = '''
+        if let Some(Clause::Match { pattern, where_: where_ @ None, .. }) = out.last_mut() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "insert_let_and_filter_answer_as_the_clauses_they_mean"
+fn = "a_filter_after_an_optional_match_takes_the_row_of_nulls"
+expect = "the rows a FILTER left after an OPTIONAL MATCH"
+
+[[canary]]
+name = "d3-a-let-that-begins-a-call-takes-the-row-in"
+gate = "D3"
+what = "a LET that begins a CALL takes in every variable around it"
+file = "crates/engram-cypher/src/clause/gql.rs"
+old = '''
+        Ok(Clause::With { proj: passing_on(!begins_a_call, items), where_: None })
+'''
+new = '''
+        Ok(Clause::With { proj: passing_on(true, items), where_: None })
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "insert_let_and_filter_are_the_clauses_they_mean"
+fn = "a_let_that_begins_a_call_takes_nothing_in"
+expect = "is not read as"
+
+[[canary]]
+name = "d3-an-insert-is-told-for-a-read"
+gate = "D3"
+what = "a server's reader takes a statement that inserts for one that reads alone"
+file = "crates/engram-cypher/src/clause.rs"
+old = '''
+                if w.eq_ignore_ascii_case("INSERT")
+'''
+new = '''
+                if w.eq_ignore_ascii_case("INSERTS")
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "insert_let_and_filter_are_the_clauses_they_mean"
+fn = "an_insert_is_told_for_a_write_and_the_others_for_reads"
+expect = "was told wrong"
+
+[[canary]]
+name = "d3-a-filter-is-a-shortest-paths-where"
+gate = "D3"
+what = "a FILTER after a shortest path is read as its WHERE, and finds a longer path where the shortest fails it"
+file = "crates/engram-cypher/src/clause/gql.rs"
+old = '''
+        if shortest {
+'''
+new = '''
+        if shortest && out.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "insert_let_and_filter_are_the_clauses_they_mean"
+fn = "a_filter_right_after_a_match_is_its_where"
+expect = "is not read as"
+
+[[canary]]
+name = "d3-a-let-in-a-call-of-all-gives-a-variable-again"
+gate = "D3"
+what = "a LET in a CALL (*) gives a variable of the row around it another value"
+file = "crates/engram-cypher/src/clause/gql.rs"
+old = '''
+            Body::Scoped(imports) => imports.iter().any(|name| name == "*"),
+'''
+new = '''
+            Body::Scoped(imports) => imports.iter().any(|name| name.is_empty()),
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "insert_let_and_filter_are_the_clauses_they_mean"
+fn = "a_let_gives_no_variable_a_second_value"
+expect = "already declared"

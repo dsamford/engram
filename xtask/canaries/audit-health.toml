@@ -118,6 +118,12 @@ test = "a_chain_holding_counted_records_opens_where_their_format_is_unknown"
 fn = "a_chain_holding_counted_records_opens_verifies_and_rotates_where_their_format_is_unknown"
 expect = "a rotated chain holding a record this reader cannot decode was refused"
 
+[[canary.must_fail]]
+package = "engram-audit"
+test = "a_chain_holding_counted_records_opens_where_their_format_is_unknown"
+fn = "a_chain_holding_the_exports_new_events_opens_verifies_and_rotates_where_they_are_unknown"
+expect = "a chain holding events this reader does not know was refused"
+
 [[canary]]
 name = "d3-the-stops-export-waits-on-its-own-write"
 gate = "D3"

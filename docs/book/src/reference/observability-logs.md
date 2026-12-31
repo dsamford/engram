@@ -180,6 +180,8 @@ divided by 1,000.
 | Audit trail | `audit_lazy_dropped` | `engram_audit_lazy_dropped_total` |
 | Audit trail | `audit_durable_refused` | `engram_audit_durable_refused_total` |
 | Audit trail | `audit_export_dropped` | `engram_audit_export_dropped_total` |
+| Audit trail | `audit_export_lost` | `engram_audit_export_lost_total` |
+| Audit trail | `audit_export_unsent_bytes` | `engram_audit_export_unsent_bytes` |
 | Audit trail | `audit_share_refused` | `engram_audit_share_refused_total` |
 | Audit trail | `audit_share_refused_unauthenticated` | `engram_audit_share_refused_unauthenticated_total` |
 | Audit trail | `audit_share_refused_realm` | `engram_audit_share_refused_realm_total` |
@@ -215,7 +217,7 @@ prints the line when any byte figure moved by more than 64 MiB since the last on
 fragmentation or a leak. On Linux, check
 [transparent huge pages](./tuning-memory.md#unattributed-stays-high-on-linux-transparent-huge-pages) first.
 
-These terms are always there:
+These are the terms. Three are there only while they hold something:
 
 | Term | What it counts |
 |---|---|
@@ -224,6 +226,9 @@ These terms are always there:
 | `memberships` | Label memberships |
 | `range indexes` | Range and composite indexes, by their entries and a sample of their keys' size |
 | `property columns` | Cached property columns |
+| `algorithm projections` | Parts of graphs kept for the next run of a graph algorithm, while any is |
+| `statement caches` | Parsed statements kept for the next time they are sent, while any is |
+| `identities kept` | The [imported identities](../using/imported-identity.md) of the nodes read last, about 110 MB at most |
 | `building` | What index builds in flight have reserved, each at its estimated peak. `measured` is what they say they hold. While one runs, the parentheses also name the largest and its thread |
 | `statements` | What running statements hold, how many run, and the largest |
 | `results` | Results held for clients, less what the clients have read |
@@ -349,7 +354,8 @@ export is down. The trail records that too: a loss on the next record it writes,
 | `audit_lazy_dropped` | Records dropped for want of room, or offered while the trail was stopping: a session opening or closing, a key made or unwrapped. Each loss is reported on the next record, except one offered after the trail stopped, which is only counted |
 | `audit_durable_refused` | Records that had to be on disk before their reply and were not. Under `fail_closed`, the default, each refuses its statement. Under `fail_open` the statement runs, and the next record reports the gap |
 | `audit_hold_timeouts`, `audit_withheld` | A held reply waits two seconds for its records. If one is not durable by then, is refused, or its trail has gone, the reply is withheld and the connection closed |
-| `audit_export_dropped` | Syslog lines dropped from a full backlog, or still unsent thirty seconds after the trail stopped |
+| `audit_export_dropped` | Syslog lines still unsent thirty seconds after the trail stopped. The next start sends them again |
+| `audit_export_lost` | Records dropped from the chain that an export target was not sent, once for each target. Expected 0 |
 
 When a hold gives up, the server writes one line in ten seconds at most:
 

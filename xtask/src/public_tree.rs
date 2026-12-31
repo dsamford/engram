@@ -113,14 +113,19 @@ const ALLOW: &[Allow] = &[
     Allow::File("xtask/counters-owed.txt"),
     // The SNB statements two of engram-bench's tests compile in.
     Allow::File("snb-statements.json"),
-    // The made-up profile of engram-bench's restart test, and the live driver's
-    // script and lock file that CI installs.
-    Allow::File("crates/engram-bench/profiles/restartscale-sample.json"),
-    Allow::File("crates/engram-server/tests/live/absent-bookmark.mjs"),
-    Allow::File("crates/engram-server/tests/live/package.json"),
-    Allow::File("crates/engram-server/tests/live/package-lock.json"),
     // Neo4j's verdicts on generated statements, which the type check's test compiles in.
     Allow::File("crates/engram-cypher/tests/fixtures/neo4j-5.26.27-compile-verdicts.tsv"),
+    // Unicode's own normalization test, which engram-cypher's test of the forms
+    // compiles in. NOTICE names it by this path, with its licence.
+    Allow::File("crates/engram-cypher/tests/data/normalization-17.0.0.txt"),
+    // Full-text questions and what each asks for, which engram-store's test of
+    // the query grammar compiles in.
+    Allow::File("crates/engram-store/tests/data/fulltext-questions.tsv"),
+    // The canaries without an `expect`, which the canary registry reads:
+    // without it the published tree's own `cargo xtask all` fails. Some lines
+    // are taken out when the public tree is made, and `WITHOUT_EXPECT_MOST` in
+    // xtask/src/canaries.rs falls by as many.
+    Allow::File("xtask/canaries-without-expect.txt"),
     // The fuzzing lane: targets, manifest and lockfile. Its own workspace, so
     // shipping it changes no gate of this one; the scheduled CI job needs it.
     Allow::Tree {
@@ -129,6 +134,12 @@ const ALLOW: &[Allow] = &[
     },
     Allow::File("fuzz/Cargo.lock"),
     Allow::File("fuzz/.gitignore"),
+    // The made-up profile of engram-bench's restart test, and the live driver's
+    // script and lock file that CI installs.
+    Allow::File("crates/engram-bench/profiles/restartscale-sample.json"),
+    Allow::File("crates/engram-server/tests/live/absent-bookmark.mjs"),
+    Allow::File("crates/engram-server/tests/live/package.json"),
+    Allow::File("crates/engram-server/tests/live/package-lock.json"),
     // The targets' seeds, written from real encodings: the rest of a corpus
     // is what a local run found, and is left behind.
     Allow::Tree {

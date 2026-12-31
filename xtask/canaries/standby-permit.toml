@@ -1,0 +1,37 @@
+# The hand-off's spin: who looks before it parks, and who gives its place among those that may look back.
+
+[[canary]]
+name = "d3-a-standby-worker-off-duty-keeps-its-spin-permit"
+gate = "D3"
+what = "a standby worker that found its turn by spinning keeps its permit off duty, one spin fewer for every caller and worker until it is called"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+        if self.stand_down_if_idle(worker) {
+'''
+new = '''
+        if self.stand_down_if_idle(worker) && permit.is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "dispatch::a_standby_worker_goes_off_duty_holding_no_spin_permit"
+expect = "a standby worker off duty kept its spin permit"
+
+[[canary]]
+name = "d3-a-caller-never-spins-for-its-reply"
+gate = "D3"
+what = "a caller in the same process parks for every reply, whatever the spin is set to"
+file = "crates/engram-server/src/host.rs"
+old = '''
+        let looks = self.host.ctl.handoff_spin();
+'''
+new = '''
+        let looks = self.host.ctl.handoff_spin().min(0);
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "the_hand_off_spins_when_it_is_on_and_parks_when_it_is_off"
+fn = "the_spin_is_on_when_it_is_asked_for_off_when_it_is_not_and_the_answers_agree"
+expect = "the spin is on and no reply was found by spinning"

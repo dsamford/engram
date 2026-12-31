@@ -117,18 +117,21 @@ pub enum ErrorCode {
     /// A bad argument, or an expression that could not be evaluated.
     Argument = 2004,
     /// A value of a type the statement cannot take there — a node passed
-    /// as a parameter, for one.
+    /// as a parameter, text where a number belongs, a map stored as a
+    /// property.
     Type = 2005,
     /// A write, in a transaction or statement opened for reading.
     AccessMode = 2006,
     /// The request was made in a state that does not take it.
     InvalidUsage = 2007,
-    /// The graph refused it: a node deleted while it has relationships, a
-    /// value a property cannot hold. Or it was refused once what it wrote
-    /// took effect, which running it again would do again, whatever refused
-    /// it: the message says why, and what took effect.
+    /// The graph refused it: a node, a relationship, an index or a
+    /// constraint that is not there, or a function or procedure of APOC that
+    /// failed. Or it was refused once what it wrote took effect, which
+    /// running it again would do again, whatever refused it: the message
+    /// says why, and what took effect.
     ExecutionFailed = 2008,
-    /// A write a constraint refused.
+    /// A write a constraint refused, or the delete of a node that still has
+    /// relationships.
     ConstraintViolation = 2009,
     /// A constraint that could not be created over the data as it stands.
     ConstraintCreationFailed = 2010,
@@ -138,10 +141,19 @@ pub enum ErrorCode {
     /// timeout, or a shorter one its transaction was given — and was
     /// cancelled. Nothing it computed is answered.
     StatementTimedOut = 2012,
-    /// A planner hint names an index the graph does not hold, or one the
-    /// session may not see. The statement was refused and nothing ran;
-    /// remove the hint or declare the index.
+    /// A planner hint, or a wait for an index, names one the graph does not
+    /// hold, or one the session may not see. For a hint the statement was
+    /// refused and nothing ran; remove it or declare the index.
     IndexNotFound = 2013,
+    /// The statement was stopped while it ran: from another thread, by
+    /// TERMINATE TRANSACTIONS, or since a graph it stood on is served no
+    /// more; the session goes on. The message says which. Nothing it wrote was
+    /// kept, and a transaction it ran in is rolled back. But batches that a
+    /// CALL { .. } IN TRANSACTIONS had committed stand, and the message says how
+    /// many: such a statement is told so whatever stopped it, a close and the
+    /// end of its session's right to go on among them. One that ran out of its
+    /// time is `StatementTimedOut`.
+    StatementStopped = 2014,
     // ── 3xxx: transactions ──────────────────────────────────────────────
     /// A conflict the statement could not outlast, or a transaction
     /// overtaken by a change to what it may do. Nothing was published; run
@@ -149,7 +161,9 @@ pub enum ErrorCode {
     Conflict = 3001,
     /// The transaction could not start.
     TransactionStartFailed = 3002,
-    /// The commit failed. Nothing was published.
+    /// The commit failed. Nothing was published, or, where the message says
+    /// that the write was not made durable, whether it stands is known only
+    /// when the database is opened again.
     TransactionCommitFailed = 3003,
     /// A bookmark this database did not issue for this graph.
     InvalidBookmark = 3004,
@@ -276,6 +290,7 @@ impl ErrorCode {
             ErrorCode::RequestInvalid => "request_invalid",
             ErrorCode::StatementTimedOut => "statement_timed_out",
             ErrorCode::IndexNotFound => "index_not_found",
+            ErrorCode::StatementStopped => "statement_stopped",
             ErrorCode::Conflict => "conflict",
             ErrorCode::TransactionStartFailed => "transaction_start_failed",
             ErrorCode::TransactionCommitFailed => "transaction_commit_failed",
@@ -335,6 +350,7 @@ impl ErrorCode {
         ErrorCode::RequestInvalid,
         ErrorCode::StatementTimedOut,
         ErrorCode::IndexNotFound,
+        ErrorCode::StatementStopped,
         ErrorCode::Conflict,
         ErrorCode::TransactionStartFailed,
         ErrorCode::TransactionCommitFailed,
@@ -406,9 +422,39 @@ pub const STATUSES: &[(&str, ErrorCode)] = &[
         "Neo.ClientError.Statement.ParameterMissing",
         ErrorCode::Argument,
     ),
+    // Whole numbers divided by zero or past what one holds: what the statement
+    // was given does not compute.
+    (
+        "Neo.ClientError.Statement.ArithmeticError",
+        ErrorCode::Argument,
+    ),
+    (
+        "Neo.ClientError.Procedure.ProcedureCallFailed",
+        ErrorCode::ExecutionFailed,
+    ),
+    (
+        "Neo.ClientError.Procedure.ProcedureNotFound",
+        ErrorCode::NotSupported,
+    ),
+    (
+        "Neo.ClientError.Statement.EntityNotFound",
+        ErrorCode::ExecutionFailed,
+    ),
+    (
+        "Neo.DatabaseError.Schema.IndexDropFailed",
+        ErrorCode::ExecutionFailed,
+    ),
+    (
+        "Neo.DatabaseError.Schema.ConstraintDropFailed",
+        ErrorCode::ExecutionFailed,
+    ),
     ("Neo.ClientError.Statement.TypeError", ErrorCode::Type),
     (
         "Neo.ClientError.Statement.AccessMode",
+        ErrorCode::AccessMode,
+    ),
+    (
+        "Neo.ClientError.General.WriteOnReadOnlyAccessDatabase",
         ErrorCode::AccessMode,
     ),
     (
@@ -435,6 +481,11 @@ pub const STATUSES: &[(&str, ErrorCode)] = &[
         ErrorCode::ConstraintCreationFailed,
     ),
     ("Neo.ClientError.Schema.IndexNotFound", ErrorCode::IndexNotFound),
+    // A wait for an index that wasn't built in the time it was given.
+    (
+        "Neo.ClientError.Procedure.ProcedureTimedOut",
+        ErrorCode::ExecutionFailed,
+    ),
     // A CREATE CONSTRAINT or CREATE INDEX whose rule, an equivalent one or
     // its name already stands, refused with Neo4j's code (ledger L-2376). The
     // statement failed and declared nothing; the status says which rule met
@@ -515,11 +566,13 @@ pub const STATUSES: &[(&str, ErrorCode)] = &[
         "Neo.TransientError.Transaction.Terminated",
         ErrorCode::Closed,
     ),
-    // A statement its connection's end stopped. In-process, the connection
-    // is the session, so the session has ended.
+    // A statement stopped by a program's own stop, by TERMINATE TRANSACTIONS
+    // or with its graph: the session goes on. And one that had committed
+    // batches, whatever stopped it. The other causes of this status, a RESET and
+    // a connection that went, leave no caller waiting in-process.
     (
         "Neo.ClientError.Transaction.Terminated",
-        ErrorCode::SessionClosed,
+        ErrorCode::StatementStopped,
     ),
     (
         "Neo.ClientError.Transaction.TransactionTimedOut",
@@ -561,6 +614,14 @@ pub const STATUSES: &[(&str, ErrorCode)] = &[
     (
         "Neo.ClientError.Database.DatabaseNotFound",
         ErrorCode::GraphNotServed,
+    ),
+    (
+        "Neo.ClientError.Database.ExistingDatabaseFound",
+        ErrorCode::ExecutionFailed,
+    ),
+    (
+        "Neo.ClientError.Database.DatabaseLimitReached",
+        ErrorCode::ExecutionFailed,
     ),
     (
         "Neo.DatabaseError.Statement.ExecutionFailed",
@@ -748,6 +809,7 @@ mod tests {
             ("request_invalid", 2011),
             ("statement_timed_out", 2012),
             ("index_not_found", 2013),
+            ("statement_stopped", 2014),
             ("conflict", 3001),
             ("transaction_start_failed", 3002),
             ("transaction_commit_failed", 3003),

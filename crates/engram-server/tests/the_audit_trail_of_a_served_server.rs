@@ -18,11 +18,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use engram_audit::{BeaconStore, FileBeacons};
+use engram_audit::{AuditEvent, BeaconStore, FileBeacons};
 use engram_bolt::{Decoder, Pack};
 use engram_cypher::Value;
 use engram_key::{Namespace, Realm};
 use engram_server::ServerConfig;
+use engram_server::audit;
 use engram_server::config::SecurityConfig;
 use engram_server::host::{Host, HostOptions, ServerHandle};
 use engram_store::Store;
@@ -514,6 +515,90 @@ fn a_served_trails_export_outage_past_its_threshold_is_audited() {
     let ms: u64 = ms.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).expect("a number");
     assert!(ms >= 1000, "recorded as an outage before its threshold: {out}");
     served.stop();
+}
+
+/// Records enough to take more than a mebibyte of a chain's file.
+const UNSENT: u64 = 10_000;
+
+/// A metric's value in the exposition, or `None` when it is not there.
+fn metric(name: &str) -> Option<u64> {
+    engram_server::metrics::render(None)
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+}
+
+/// The chain a server that ran under `sec` left: [`UNSENT`] records, written
+/// by the trail itself, which a client would take as many connections to make.
+fn a_chain_left_by_an_earlier_run(sec: &SecurityConfig) {
+    let ring = audit::open_ring(sec.keys.as_ref().expect("keys"), None).expect("the key ring");
+    let place = sec.audit_place().expect("the trail has a place");
+    let boot = audit::BootReport {
+        source: "the earlier run".into(),
+        digest: sec.digest(),
+        weakened: Vec::new(),
+    };
+    let trail = audit::start(&sec.audit, &place, ring, boot).expect("the trail starts");
+    for some in 0..UNSENT / 500 {
+        let taken: Vec<_> = (0..500)
+            .map(|i| trail.ticketed(Realm(3), None, Some(some * 500 + i), AuditEvent::tls_refused()).expect("taken"))
+            .collect();
+        for t in taken {
+            t.recv_timeout(PATIENT).expect("an answer").expect("durable");
+        }
+    }
+    trail.close();
+}
+
+/// Wait until `f`, for a minute at most.
+fn until(what: &str, f: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !f() {
+        assert!(Instant::now() < deadline, "waited a minute in vain: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `[audit] export_unsent_max_mb`: how much of the chain may wait past its
+/// retention for an export target that was not sent it. A server finds more
+/// than a mebibyte of records on its chain, all past a retention of no days,
+/// that its syslog collector, which is down, was never sent. Given one
+/// mebibyte, it lets the oldest go and names them and the collector on the
+/// chain, which its other export carries. At the default, 64 MiB at least, it
+/// keeps them all and names none.
+#[test]
+fn a_served_trail_keeps_what_an_export_was_not_sent_up_to_the_bound_it_is_given() {
+    let lost = |d: &Dirs| export_lines(d).into_iter().find(|l| l.contains("\"event\":\"export_lost\""));
+    for (bound, lets_go) in [("export_unsent_max_mb = 1\n", true), ("", false)] {
+        let d = Dirs::new("unsent");
+        let down = format!("[[audit.export]]\nkind = \"syslog\"\naddress = \"{}\"\n", closed_port());
+        // The earlier run keeps its records for a year.
+        a_chain_left_by_an_earlier_run(&config(&d, "", &down));
+        let served = serve(config(&d, &format!("retention_days = 0\nrotation_interval_secs = 1\n{bound}"), &down));
+        drop(session(served.addr));
+        if lets_go {
+            until("given a mebibyte, the trail names what it let go of", || lost(&d).is_some());
+            let line = lost(&d).expect("just found");
+            let (_, below) = line
+                .split_once("\"export_target\":1,\"from\":0,\"below\":")
+                .unwrap_or_else(|| panic!("the collector, second of the exports, and its first record are not named: {line}"));
+            let below: u64 =
+                below.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).expect("a number");
+            assert!((1..UNSENT).contains(&below), "not the oldest of the records, and not all of them: {line}");
+        } else {
+            // A rotation has judged them: only this server's chain, of this
+            // process's, keeps more than a mebibyte for an export.
+            until("a rotation keeps more than a mebibyte", || {
+                metric("engram_audit_export_unsent_bytes").is_some_and(|n| n > 1 << 20)
+            });
+            // What that rotation wrote is exported before a later LOGON.
+            let logons = || export_lines(&d).iter().filter(|l| l.contains(LOGGED_ON)).count();
+            let before = logons();
+            drop(session(served.addr));
+            until("a later LOGON is exported", || logons() > before);
+            assert_eq!(lost(&d), None, "at the default bound the trail let go of what an export was not sent");
+        }
+        served.stop();
+    }
 }
 
 /// `[[audit.export]] kind` and `address`: a served server streams its trail

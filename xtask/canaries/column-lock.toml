@@ -13,20 +13,14 @@
 [[canary]]
 name = "d3-the-columns-lock-counts-no-lock-found-held"
 gate = "D3"
-what = "the cache's lock is waited for without a look first, so a lock another thread holds is never counted, and the reads held behind a fold leave no trace in engram_property_column_lock_found_taken_total"
+what = "a lock another thread holds is waited for and never counted, and the reads held behind a fold leave no trace in engram_property_column_lock_found_taken_total"
 file = "crates/engram-graph/src/lib.rs"
 old = """
-        let guard = match self.prop_columns.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
                 counters::PROP_COLUMN_LOCK_FOUND_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.prop_columns.lock().unwrap_or_else(|e| e.into_inner())
-            }
-        };
+                let _waits = publishes.then(publishing_times::Timed::waits_for_the_column_cache);
 """
 new = """
-        let guard = self.prop_columns.lock().unwrap_or_else(|e| e.into_inner());
+                let _waits = publishes.then(publishing_times::Timed::waits_for_the_column_cache);
 """
 
 [[canary.must_fail]]
@@ -61,10 +55,10 @@ gate = "D3"
 what = "a fold's copy of a held column is let pass under the cache's lock, so a road that made it there would hold every short read of the graph for the copy and no test would say so"
 file = "crates/engram-graph/src/lib.rs"
 old = """
-const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align"];
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to"];
 """
 new = """
-const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align", "fold_a_held_column"];
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to", "fold_a_held_column"];
 """
 
 [[canary.must_fail]]

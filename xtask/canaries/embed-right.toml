@@ -1,0 +1,56 @@
+# A deny on ai.text.embedBatch holds for ai.text.embed, under a gate of
+# BoltWire's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-denied-procedure-is-called-by-its-function"
+gate = "D3"
+what = "a role denied EXECUTE on ai.text.embedBatch sends its texts all the same, one at a time, by ai.text.embed"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                if effects.functions.contains(callable::EMBED)
+'''
+new = '''
+                if effects.functions.contains(callable::EMBED_BATCH)
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_deny_on_embedding_a_list_holds_for_embedding_one_text"
+expect = "no embedding provider"
+
+[[canary]]
+name = "d3-a-listings-tail-sends-a-text"
+gate = "D3"
+what = "the YIELD, WHERE or RETURN after a SHOW calls ai.text.embed, where no right to is asked"
+file = "crates/engram-cypher/src/stmt.rs"
+old = '''
+        if does.functions.contains("ai.text.embed") {
+'''
+new = '''
+        if does.functions.contains("ai.text.embedbatch") {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_deny_on_embedding_a_list_holds_for_embedding_one_text"
+expect = "a listing's tail"
+
+[[canary]]
+name = "d3-a-function-that-may-not-be-called-is-listed"
+gate = "D3"
+what = "SHOW FUNCTIONS tells a session of ai.text.embed, which its rights refuse it"
+file = "crates/engram-graph/src/show_catalogue.rs"
+old = '''
+f.name() != "ai.text.embed" || is_callable("ai.text.embedbatch");'''
+new = '''
+f.name() != "ai.text.embed" || is_callable("ai.text.embedbatch") || kind.is_none();'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_deny_on_embedding_a_list_holds_for_embedding_one_text"
+expect = "a function that may not be called is listed"

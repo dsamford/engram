@@ -126,5 +126,11 @@ impl Subsystem for CAbi {
                 )
                 .and_canary(Canary::new("d3-a-bless-with-no-snapshot-is-taken")),
             )
+            .gate(
+                Gate::new(
+                    "what a host's embedding function did not write is not believed",
+                    Canary::new("d3-a-coordinate-a-c-embedder-never-wrote-is-a-zero"),
+                ),
+            )
     }
 }

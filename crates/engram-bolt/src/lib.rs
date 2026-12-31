@@ -8,6 +8,8 @@ pub mod results;
 pub mod server;
 pub mod serving;
 pub mod session;
+mod database_names;
+mod held_locks;
 pub mod statement_log;
 pub mod statements;
 pub mod type_check;
@@ -18,7 +20,7 @@ pub use serving::{BUILD_ID, BUILD_KEY, SERVING_KEY, ServingHint};
 pub use session::{
     AUDIT_UNAVAILABLE, AUTHENTICATION_AT_CAPACITY, AUTHENTICATION_RETRY_AFTER_MS, CONNECTIONS_AT_CAPACITY, AdminCaller, AdminContext, AdminExecutor, AdminRefusal,
     AuditRefused, AuditShare, AuditSink, AuditTicket, BookmarkKey, BookmarkKeyError, BookmarkKeys, CertificateRevoked, Charge, HeldTicket, KEYS_UNAVAILABLE, KeysUnavailable,
-    LogonVerdict, MAX_CREDENTIAL_BYTES, NoAudit, PendingLogon, PolicySource, PrepareKeys, Repeats, ReportKeysUnavailable, RevocationListsServed,
+    LogonVerdict, MAX_CREDENTIAL_BYTES, NO_CONNECTION, NoAudit, PendingLogon, PolicySource, PrepareKeys, Repeats, ReportKeysUnavailable, RevocationListsServed,
     SOURCE_GROUPS, SessionSecurity, SourceGroup, SourcePeer, TICKET_KINDS, TicketKind, source_prefix, statement_digest,
 };
 pub use statement_log::{LineHead, StatementForm, StatementLine, log_statement, statement_shape};
@@ -648,6 +650,7 @@ impl Subsystem for BoltWire {
             .counter("bolt.statements refused for a parameter they name and were not sent")
             .counter("bolt.statements that grew the resident set")
             .counter("bolt.records streamed")
+            .counter("bolt.records encoded as their graph went were not sent")
             .counter("bolt.results taken in-process")
             .counter("bolt.a session's opening was written with its first record")
             .counter("bolt.a result taken in-process was told why the sweep released it")
@@ -664,6 +667,9 @@ impl Subsystem for BoltWire {
             .counter("bolt.a statement its graph moved under was read again at its transaction's snapshot")
             .counter("bolt.a read-only transaction read a view at its snapshot")
             .counter("bolt.exports recorded")
+            .counter("bolt.CSV files a statement left unrecorded were recorded by the next")
+            .counter("bolt.CSV files opened or refused recorded")
+            .counter("bolt.CSV files of another namespace refused for want of IMPORT")
             .counter("bolt.session routed to a namespace")
             .counter("bolt.autocommit statements re-run on conflict")
             .counter("bolt.autocommit statements re-run on a conflict met as they ran")
@@ -671,6 +677,7 @@ impl Subsystem for BoltWire {
             // A statement whose writes were published as it ran, refused
             // once it had (ledger L-1920).
             .counter("bolt.statements refused once their writes were published")
+            .counter("bolt.stopped statements answered with what of them stands")
             .counter("bolt.administrative statements refused an access outside their executor's views")
             .counter("bolt.logon throttled")
             .counter("bolt.logons whose verification ended without an answer")
@@ -685,6 +692,14 @@ impl Subsystem for BoltWire {
                 )
                 .and_canary(Canary::new("d3-a-split-manifest-pick-negotiates-early")),
             )
+            .gate(Gate::new(
+                // Proven by engram-server's `the_type_check_refuses_a_statement_before_it_runs`.
+                "a type check told to refuse answers a statement whose types cannot fit with a syntax error, and \
+                 nothing of it runs, and so it is where nothing is set; a check that fails refuses nothing",
+                Canary::new("d3-a-refusing-type-check-lets-a-statement-run"),
+            )
+            .and_canary(Canary::new("d3-a-type-check-that-fails-refuses-the-statement"))
+            .and_canary(Canary::new("d3-the-type-check-is-off-where-nothing-is-set")))
             .gate(
                 Gate::new(
                     "an unknown manifest version is passed over, never garbage",
@@ -805,6 +820,32 @@ impl Subsystem for BoltWire {
                 .and_canary(Canary::new("g2-checkpoint-is-a-graphs-procedure"))
                 .and_canary(Canary::new("g2-a-deny-of-execute-is-ignored")),
             )
+            .gate(
+                Gate::new(
+                    "a write whose sync failed is told as one nobody knows of until the next start, and never as \
+                     taken back",
+                    Canary::new("d3-a-write-whose-sync-failed-is-told-as-unwound"),
+                )
+                .and_canary(Canary::new("d3-a-commit-whose-sync-failed-is-told-as-unpublished")),
+            )
+            .gate(
+                Gate::new(
+                    "a statement that fails by its values or its names carries Neo4j's code for the cause, and a \
+                     failed function of APOC's one that says so",
+                    Canary::new("d3-a-division-by-zero-is-told-as-a-bad-argument"),
+                )
+                .and_canary(Canary::new("d3-an-overflow-is-told-as-a-bad-argument"))
+                .and_canary(Canary::new("d3-a-type-that-does-not-fit-is-told-as-a-bad-argument"))
+                .and_canary(Canary::new("d3-a-node-that-is-gone-is-told-as-a-bad-argument"))
+                .and_canary(Canary::new("d3-a-failed-function-of-apocs-is-told-by-what-failed-it"))
+                .and_canary(Canary::new("d3-a-dropped-constraint-nobody-has-is-told-as-an-index"))
+                .and_canary(Canary::new("d3-a-later-argument-of-the-wrong-kind-is-told-as-a-bad-value")),
+            )
+            .gate(Gate::new(
+                "SHOW PROCEDURES tells a session of no procedure its rights refuse it, inside a statement a call runs \
+                 included",
+                Canary::new("d3-show-procedures-tells-every-session-of-them-all"),
+            ))
             .gate(
                 Gate::new(
                     "a statement that deletes needs DELETE, whatever it would find to delete",
@@ -958,6 +999,49 @@ impl Subsystem for BoltWire {
                 )
                 .and_canary(Canary::new("d3-a-replays-clock-has-no-bound-ahead"))
                 .and_canary(Canary::new("d3-a-refusal-of-the-carrier-does-not-name-it")),
+            )
+            .gate(
+                Gate::new(
+                    "a session lists and stops the transactions of its circle, one it stops takes nothing more, and of \
+                     any other it is told nothing",
+                    Canary::new("d3-a-terminated-transaction-goes-on"),
+                )
+                .and_canary(Canary::new("d3-a-new-session-waits-for-a-worker-with-nothing-to-answer"))
+                .and_canary(Canary::new("g3-a-listing-tells-of-anothers-transaction"))
+                .and_canary(Canary::new("g3-an-administrators-share-without-tls"))
+                .and_canary(Canary::new("g3-the-operator-is-shown-a-tenants-statement"))
+                .and_canary(Canary::new("g3-a-literal-is-told-beside-an-encrypted-property"))
+                .and_canary(Canary::new("g3-ids-count-the-transactions"))
+                .and_canary(Canary::new("g5-anothers-transaction-is-stopped-off-the-record"))
+                .and_canary(Canary::new("g5-a-terminate-that-is-refused-has-stopped"))
+                .and_canary(Canary::new("g4-who-asks-what-runs-waits-for-a-worker"))
+                .and_canary(Canary::new("g4-a-listing-that-may-run-long-takes-the-setup-worker")),
+            )
+            .gate(
+                Gate::new(
+                    "a drop ends the statements and transactions on its graph: none of them commits or answers, and \
+                     nothing of the graph stays cached for a session that holds it",
+                    Canary::new("d3-a-transaction-on-a-dropped-graph-is-told-that-it-committed"),
+                )
+                .and_canary(Canary::new("d3-a-dropped-graph-a-session-holds-keeps-its-caches"))
+                .and_canary(Canary::new("d3-a-pull-sends-what-its-graph-went-under"))
+                .and_canary(Canary::new("d3-a-gone-graphs-rows-are-taken-in-process")),
+            )
+            .gate(
+                Gate::new(
+                    "the locks a statement run again waits its turn with go with it, and it waits so no more often \
+                     for asking an embedding provider",
+                    Canary::new("d3-a-statement-that-ended-keeps-its-turn"),
+                )
+                .and_canary(Canary::new("d3-an-attempt-that-asked-a-provider-lost-no-turn")),
+            )
+            .gate(
+                Gate::new(
+                    "who may not call ai.text.embedBatch may not call ai.text.embed, and is not told of it",
+                    Canary::new("d3-a-denied-procedure-is-called-by-its-function"),
+                )
+                .and_canary(Canary::new("d3-a-function-that-may-not-be-called-is-listed"))
+                .and_canary(Canary::new("d3-a-listings-tail-sends-a-text")),
             )
             .gate(Gate::new(
                 // Proven by engram-server's `a_follower_replay_applies_once`.

@@ -503,7 +503,9 @@ fn a_connection_point_is_told_apart_by_its_handshakes_and_held_to_its_cap() {
             assert_eq!(p.handshakes, if handshakes { n as u64 } else { 0 }, "{p:?}");
             // A reader and a writer a connection, on either transport.
             assert_eq!(p.conn_threads_held, 2 * n, "{p:?}");
-            assert_eq!(p.threads_before, threads_idle, "{p:?}");
+            // Neither more, a thread the point before left behind, nor fewer,
+            // one of the start's own that the idle count took in.
+            assert_eq!(p.threads_before, threads_idle, "threads before a point, and idle: {p:?}");
             assert!(p.idle.ops > 0 && p.active.ops > p.idle.ops / 2, "{p:?}");
             // One connection more is served below the cap — logged on and
             // answered — and at it refused by the server by name.

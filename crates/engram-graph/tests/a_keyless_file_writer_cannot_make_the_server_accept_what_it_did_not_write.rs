@@ -505,7 +505,7 @@ fn an_encrypted_directory_refuses_a_plaintext_record_or_sidecar_planted_in_its_f
     // The sealed set of its graph the file was written over and the count
     // and list of its segments, then the envelope, which is bound to the
     // name, the set and the segments.
-    let rest = sealed.strip_prefix(b"ENGRIDWQ").expect("a sealed sidecar");
+    let rest = sealed.strip_prefix(b"ENGRIDYQ").expect("a sealed sidecar");
     let count = u32::from_le_bytes(rest[8..12].try_into().expect("the count")) as usize;
     let (head, ct) = rest.split_at(12 + 16 * count);
     let (set, parts) = head.split_at(8);
@@ -528,7 +528,7 @@ fn an_encrypted_directory_refuses_a_plaintext_record_or_sidecar_planted_in_its_f
     binding.update(set);
     binding.update(parts);
     binding.update(&image[image.len() - 32..]);
-    let mut clear = b"ENGRIDWP".to_vec();
+    let mut clear = b"ENGRIDYP".to_vec();
     clear.extend_from_slice(head);
     clear.extend_from_slice(binding.finalize().as_bytes());
     clear.extend_from_slice(&image);
@@ -549,7 +549,7 @@ fn an_encrypted_directory_refuses_a_plaintext_record_or_sidecar_planted_in_its_f
             served_by.counters()
         ));
     }
-    if path.exists() && !std::fs::read(&path).expect("read").starts_with(b"ENGRIDWQ") {
+    if path.exists() && !std::fs::read(&path).expect("read").starts_with(b"ENGRIDYQ") {
         served.push("the range-index sidecar in the clear was left on disk".into());
     }
     assert!(served.is_empty(), "{served:#?}");

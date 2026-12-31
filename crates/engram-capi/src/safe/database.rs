@@ -132,6 +132,7 @@ fn close_of(object: &DatabaseObject, grace_ms: u64) -> Result<(), Error> {
 const REPORTS: &[&str] = &[
     "settings",
     "counters",
+    "metrics",
     "store",
     "memory",
     "threads",
@@ -171,6 +172,12 @@ pub(crate) fn close(db: u64, grace_ms: u64) -> Result<(), Error> {
     // thing left to do with it.
     let entry = handles::get_even_if_broken(db, &[Kind::Database])?;
     let object = entry.object().database()?;
+    // From inside the database's own embedding function the close would wait
+    // for its caller: refused before the handle is taken to closing.
+    if object.db.called_from_its_embedder() {
+        counters::bump(&counters::BUSY_REFUSALS);
+        return object.db.close_within(Duration::ZERO).map(drop);
+    }
     // One close at a time: the call that takes the database to closing,
     // from open or from a close that could not finish. Another that arrives
     // while it runs is told so, at once — it does not wait behind the
@@ -269,6 +276,7 @@ pub(crate) fn report(db: u64, name: &str) -> Result<u64, Error> {
                 .collect();
             results::of_rows(&["name", "value"], rows)
         }
+        "metrics" => results::of_rows(&["text"], vec![vec![text(admin.metrics())]]),
         "store" => {
             let store = admin.store();
             results::of_rows(
@@ -336,6 +344,11 @@ pub(crate) fn report(db: u64, name: &str) -> Result<u64, Error> {
             format!("`{other}` is not a report: {}", REPORTS.join(", ")),
         )),
     }
+}
+
+/// Back the paged database up to the directory `to` while it runs.
+pub(crate) fn backup(db: u64, to: &str) -> Result<u64, Error> {
+    super::tools::backup_result(get(db)?.backup(to)?)
 }
 
 /// Seal the unsealed tail into a segment.

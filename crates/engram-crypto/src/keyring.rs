@@ -1658,6 +1658,13 @@ pub struct KeyRing {
     moved: std::sync::Condvar,
     /// Who is told of each key made or unwrapped ([`KeyRing::tell`]).
     listener: Mutex<Listener>,
+    /// The minute keys were last named in, and how many of them
+    /// ([`KeyRing::copies_lack`]).
+    named: Mutex<(u64, u32)>,
+    /// How many live keys no copy known of holds, counted once: at which
+    /// [`KeyRing::key_changes`], and of which copy's proof
+    /// ([`KeyRing::keys_no_copy_holds`]).
+    newer: Mutex<Option<(u64, [u8; 32], u64)>>,
     /// Every set of keys this ring has handed a running pass ([`Resolved`]),
     /// so a destruction takes its keys out of each
     /// ([`KeyRing::forget_carried`]) and a remote custodian's key made
@@ -1998,6 +2005,8 @@ impl KeyRing {
             moves: Mutex::new(BTreeMap::new()),
             moved: std::sync::Condvar::new(),
             listener: Mutex::new(Listener::Held(Vec::new(), 0)),
+            named: Mutex::new((0, 0)),
+            newer: Mutex::new(None),
             carrying: Mutex::new(Carrying::default()),
             moved_off: RwLock::new(BTreeMap::new()),
             any_moved_off: std::sync::atomic::AtomicBool::new(false),
@@ -3655,6 +3664,7 @@ impl KeyRing {
         if made {
             self.changes.fetch_add(1, Ordering::Release);
             counted!("keyring.keys created");
+            self.copies_lack(id, now_ms);
             // A kept realm's key is held from here, as an unwrap would hold
             // it: it is opened outside any statement — a bookmark, on a
             // session's worker — where nothing resolves it at a start, so a
@@ -3685,6 +3695,66 @@ impl KeyRing {
             self.note(KeyEvent::Created(id));
         }
         Ok(made)
+    }
+
+    /// Say that every copy of the keys made before now lacks `id`, a key just
+    /// made: by name, [`NAMED_A_MINUTE`] a minute, and that there are more past
+    /// that. Nothing of a table kept in memory, which has no copies.
+    fn copies_lack(&self, id: KeyId, now_ms: u64) {
+        if self.table.file().is_none() {
+            return;
+        }
+        let nth = {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            let minute = now_ms / 60_000;
+            if named.0 != minute {
+                *named = (minute, 0);
+            }
+            named.1 = named.1.saturating_add(1);
+            named.1
+        };
+        if nth <= NAMED_A_MINUTE {
+            engram_observe::log_warn!(
+                "[engram-keys] a new key was made: {}. What is written under it opens with no copy of the keystore and \
+                 its key table made before now: make a new copy",
+                described(id)
+            );
+        } else if nth == NAMED_A_MINUTE + 1 {
+            engram_observe::log_warn!(
+                "[engram-keys] more new keys were made this minute than are named here, and no copy of the keystore and \
+                 its key table made before now holds them: make a new copy"
+            );
+        }
+    }
+
+    /// How many live keys a copy of the key table lacks: those `held`, asked with
+    /// each key's id and when its row says it was made, says no of. A key whose
+    /// destruction has begun is not asked for, as a proof of a copy does not ask
+    /// for it. `copy` names the proof `held` answers from: the table is walked
+    /// once for each, and again once this ring made or destroyed a key.
+    pub fn keys_no_copy_holds(&self, copy: [u8; 32], held: &dyn Fn(KeyId, u64) -> bool) -> Result<u64, KeyError> {
+        let changes = self.key_changes();
+        let mut counted = self.newer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, of, lacking)) = *counted {
+            if at == changes && of == copy {
+                return Ok(lacking);
+            }
+        }
+        let mut lacking = 0;
+        for realm in self.table.realms()? {
+            for id in self.table.keys(realm)? {
+                if let Some(KeyRow::Live { created_at_ms, .. }) = self.table.get(id)? {
+                    lacking += u64::from(!held(id, created_at_ms) && !self.table.doomed(id)?);
+                }
+            }
+        }
+        *counted = Some((changes, copy, lacking));
+        Ok(lacking)
+    }
+
+    /// The file the ring's key table is kept in, where it is kept in one.
+    pub fn table_file(&self) -> Option<&std::path::Path> {
+        self.table.file()
     }
 
     /// Start a new generation for `realm`: new writes seal under it, and every
@@ -4809,6 +4879,22 @@ impl KeyRing {
         Ok(due)
     }
 
+    /// When the first of the realms' current keys comes to be `period_ms` old
+    /// ([`KeyRing::rotation_due`]), in unix milliseconds; `None` with none live.
+    pub fn next_rotation(&self, period_ms: u64) -> Result<Option<u64>, KeyError> {
+        let mut next: Option<u64> = None;
+        for realm in self.table.realms()? {
+            let Ok(epoch) = self.current_epoch(realm) else {
+                continue;
+            };
+            if let Some(KeyRow::Live { created_at_ms, .. }) = self.table.get(KeyId::new(realm, epoch))? {
+                let due = created_at_ms.saturating_add(period_ms);
+                next = Some(next.map_or(due, |n| n.min(due)));
+            }
+        }
+        Ok(next)
+    }
+
     /// When live key `id` was made, as its row records it (unix
     /// milliseconds), or `None` for a key the table holds no live row of:
     /// what a schedule measures a key's age from. A realm's data generations
@@ -5269,6 +5355,11 @@ pub trait KeyEvents: Send + Sync {
     /// events it held.
     fn missed(&self, n: u64);
 }
+
+/// How many new keys a ring names in its log in one minute
+/// (`KeyRing::copies_lack`): a restore or a round of the schedule makes one for
+/// every tenant.
+const NAMED_A_MINUTE: u32 = 16;
 
 /// How many events a ring holds for a listener not yet set, or for the next
 /// one once its listener is gone ([`KeyRing::tell`]); past it, it counts

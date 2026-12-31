@@ -334,7 +334,7 @@ fn a_clause_that_hands_on_more_than_a_value() {
     let runs_ahead = |q: &str| {
         g.set_columnar_scans(true);
         let (_, trace) = engram_observe::with_trace(|| run(&g, q));
-        trace.counters().get(served).is_some_and(|n| *n > 0)
+        [served, "interp.pipeline list prelude served"].iter().any(|road| trace.counters().get(*road).is_some_and(|n| *n > 0))
     };
     let of_a_list = "MATCH (d:U) WITH collect(DISTINCT d) AS l MATCH (b)-[:F]->(e:U) WHERE e IN l RETURN count(e) AS n";
     for (case, q) in [
@@ -360,13 +360,24 @@ fn a_clause_that_hands_on_more_than_a_value() {
             "MATCH (d:U) WHERE d.k = 1 WITH collect(DISTINCT d) AS l MATCH (:U)-[:F]->(e:U) WHERE e IN l \
              RETURN e.id % 3 AS x, e.k AS y, count(e) AS n ORDER BY n DESC, x LIMIT 5",
         ),
-        ("a list of values", "MATCH (d:U) WHERE d.k = 1 WITH collect(d.id) AS l MATCH (:U)-[:F]->(e:U) WHERE e.id IN l RETURN count(e) AS n"),
         ("a list written out", "MATCH (d:U {id: 3}) WITH [d.id, 4] AS l MATCH (:U)-[:F]->(e:U) WHERE e.id IN l RETURN count(e) AS n"),
         ("a property that holds a list", "MATCH (d:U {id: 3}) WITH d.l AS l MATCH (:U)-[:F]->(e:U) WHERE e.id IN l RETURN count(e) AS n"),
     ] {
-        assert!(!runs_ahead(q), "{case}: handed on, and put in the place of its name\n{q}");
-        let _ = alike(&g, case, served, q);
+        // With the switch for a list of values as it is by default, and off.
+        for on in [true, false] {
+            g.set_list_prelude(on);
+            assert!(!runs_ahead(q), "{case}: handed on, and put in the place of its name\n{q}");
+            let _ = alike(&g, case, served, q);
+        }
+        g.set_list_prelude(true);
     }
+    // But for a list of plain values that only an IN reads.
+    let of_values = "MATCH (d:U) WHERE d.k = 1 WITH collect(d.id) AS l MATCH (:U)-[:F]->(e:U) WHERE e.id IN l RETURN count(e) AS n";
+    assert!(runs_ahead(of_values), "a list of values: not made first");
+    let _ = alike(&g, "a list of values", served, of_values);
+    g.set_list_prelude(false);
+    assert!(!runs_ahead(of_values), "a list of values: made first with its switch off");
+    g.set_list_prelude(true);
     for (case, q) in [
         ("a value", "MATCH (u:U {id: 3}) WITH u.id AS i MATCH (a:U {id: i})-[:F]->(b:U) RETURN b.id AS j ORDER BY j LIMIT 9"),
         ("two values", "MATCH (u:U {id: 3}) WITH u.id AS i, u.k AS k MATCH (a:U {id: i})-[:F]->(b:U) WHERE b.k = k RETURN b.id AS j, i"),
@@ -1012,6 +1023,14 @@ fn the_roads_of_one_schemas_names() {
         )
     };
     let merge = "interp.pipeline ic2 ordered merge";
+    // Of a label one node has, the person asked for is held to what is asked of them all the same: of
+    // somebody who isn't there nobody is a friend, and none of the friends of the one who is.
+    run(&g, "MATCH (p:Person {id: 1}) SET p:Asker RETURN 1").expect("a label of one node");
+    let of = |id: i64| newest("", "i ASC", 3).replace("(p:Person {id: 1})", &format!("(p:Asker {{id: {id}}})"));
+    assert!(alike(&g, "the newest of the one's friends", merge, &of(1)).1, "the premise: the road takes it of a label of one node");
+    let (rows, trace) = engram_observe::with_trace(|| run(&g, &of(99)));
+    assert_eq!(rows, Ok(Vec::new()), "the friends of somebody else were answered with");
+    assert!(trace.counters().contains_key(merge), "the premise: and by the road");
     assert!(alike(&g, "friends' newest", merge, &newest("", "i ASC", 3)).1, "the premise: the road takes its own shape");
     leaves(&g, "a condition on the message", merge, &newest(" AND m.lang = 'x'", "i ASC", 3));
     leaves(&g, "a condition on the friend", merge, &newest(" AND f.age > 30", "i ASC", 3));

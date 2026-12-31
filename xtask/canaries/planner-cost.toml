@@ -1,0 +1,93 @@
+# What a road costs, and when another is taken in its place.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-guessed-cost-takes-the-measured-margin"
+gate = "D3"
+what = "a road whose cost is an average's or a sample's is taken as soon as it is a quarter cheaper, and one node with a million relationships is walked for it"
+file = "crates/engram-graph/src/planner_cost.rs"
+old = """
+        How::Sampled | How::Average => MARGIN_GUESSED_QUARTERS,
+"""
+new = """
+        How::Sampled | How::Average => MARGIN_MEASURED_QUARTERS,
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_roads_cost_is_counted_on_the_nodes_in_hand"
+fn = "another_road_is_taken_only_past_the_margin_of_the_worse_number"
+expect = "beside the written one of 1000"
+
+[[canary]]
+name = "d3-a-road-of-no-known-cost-is-taken"
+gate = "D3"
+what = "where a cost is not known the written road is left all the same"
+file = "crates/engram-graph/src/planner_cost.rs"
+old = """
+        return Pick::Written;
+"""
+new = """
+        return Pick::Other;
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_roads_cost_is_counted_on_the_nodes_in_hand"
+fn = "another_road_is_taken_only_past_the_margin_of_the_worse_number"
+expect = "a road of no known cost was taken"
+
+[[canary]]
+name = "d3-a-sampled-count-is-told-as-measured"
+gate = "D3"
+what = "a stride of very many nodes is told as a count of all, and a road is taken by it with the small margin"
+file = "crates/engram-graph/src/planner_cost.rs"
+old = """
+    Some(Size { rows, how: How::Sampled, at_least: false })
+"""
+new = """
+    Some(Size { rows, how: How::Measured, at_least: false })
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_roads_cost_is_counted_on_the_nodes_in_hand"
+fn = "of_very_many_nodes_a_stride_is_counted_and_called_a_sample"
+expect = "a stride is told as a count of every node"
+
+[[canary]]
+name = "d3-an-overspent-allowance-goes-on-giving"
+gate = "D3"
+what = "a side road that has spent more than its allowance goes on in smaller steps, with no end to what a wrong number costs"
+file = "crates/engram-graph/src/planner_cost.rs"
+old = """
+                self.left.set(0);
+"""
+new = """
+                self.left.set(self.left.get());
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_roads_cost_is_counted_on_the_nodes_in_hand"
+fn = "an_allowance_once_overspent_gives_nothing_more"
+expect = "an allowance that was overspent went on giving"
+
+[[canary]]
+name = "d3-a-set-of-bits-forgets-where-it-begins"
+gate = "D3"
+what = "a set held as bits answers for an id as if its first were 0"
+file = "crates/engram-graph/src/far_ends.rs"
+old = """
+        let Some(at) = id.checked_sub(self.ids[0]) else {
+"""
+new = """
+        let Some(at) = id.checked_sub(self.ids[0] / 2) else {
+"""
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_set_of_nodes_holds_its_ids_and_no_other"
+fn = "a_set_answers_as_its_list_does"
+expect = "the set and its list differ on"

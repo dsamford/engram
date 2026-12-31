@@ -419,6 +419,11 @@ fn may_columns(p: &SessionPolicy, realm: Realm) -> bool {
     p.has_right(AdminRight::TenantSchema(realm)) || p.has_right(AdminRight::ManageKeys)
 }
 
+/// Whether `p` lists the encrypted properties of every graph.
+fn lists_encrypted_everywhere(p: &SessionPolicy) -> bool {
+    p.has_right(AdminRight::ShowPrivileges) || p.has_right(AdminRight::ReadAudit) || p.has_right(AdminRight::ManageKeys)
+}
+
 /// Whether any generation of `generations`, of graph `(realm, ns)`'s column
 /// key, is destroyed in the key ring.
 fn any_destroyed(ring: &engram_crypto::KeyRing, realm: Realm, ns: Namespace, generations: &[u32]) -> bool {
@@ -743,7 +748,9 @@ impl Administration {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         graph
             .set_columns(catalog_for(&self.live.load(), realm, ns))
-            .map_err(|e| failed_saying(realm, &e, |e| format!("installing graph {}/{}'s columns: {e}", realm.0, ns.0)))
+            .map_err(|e| failed_saying(realm, &e, |e| format!("installing graph {}/{}'s columns: {e}", realm.0, ns.0)))?;
+        self.let_go_of_texts(realm, ns);
+        Ok(())
     }
 
     /// The column keys of `(realm, ns)` the catalogue still holds but the
@@ -841,10 +848,24 @@ impl Administration {
         })
     }
 
-    /// The common refusals for a column statement on `(realm, ns)`: its
-    /// session's right, the graph's realm and its being served. Asked before
+    /// The common refusals for a column statement on `(realm, ns)`: those of
+    /// [`Administration::column_rights`], and its being served. Asked before
     /// the graph's keys are touched ([`Administration::column_statement`]).
     fn column_preamble(
+        &self,
+        cx: &mut AdminContext<'_>,
+        word: &'static str,
+        realm: Realm,
+        ns: Namespace,
+    ) -> Result<std::sync::Arc<engram_crypto::KeyRing>, AdminRefusal> {
+        let ring = self.column_rights(cx, word, realm, ns)?;
+        self.graph(realm, ns)?;
+        Ok(ring)
+    }
+
+    /// What a column statement on `(realm, ns)` meets before anything is
+    /// said of the graph: its session's right, and the graph's realm.
+    pub(super) fn column_rights(
         &self,
         cx: &mut AdminContext<'_>,
         word: &'static str,
@@ -868,7 +889,6 @@ impl Administration {
         let Some(ar) = self.store.at_rest() else {
             return Err(invalid("column encryption needs the key ring, and this server does not encrypt at rest"));
         };
-        self.graph(realm, ns)?;
         Ok(std::sync::Arc::clone(ar.ring()))
     }
 
@@ -1922,7 +1942,8 @@ impl Administration {
                 )));
             }
         }
-        said
+        // A database is named in words a statement takes.
+        said.into_iter().map(|s| s.map(|s| self.in_words(&s)).map_err(|s| self.in_words(&s))).collect()
     }
 
     /// Column key `name` of `(realm, ns)` given a new generation on its
@@ -3320,20 +3341,19 @@ impl Administration {
         Ok(done())
     }
 
-    pub(super) fn show_encrypted(
+    /// Whether this session may list encrypted properties, and those of
+    /// `realm` where one is named.
+    pub(super) fn may_list_encrypted(
         &self,
         cx: &mut AdminContext<'_>,
         word: &'static str,
-        graph: Option<(u32, u32)>,
-    ) -> Result<QueryResult, AdminRefusal> {
+        realm: Option<Realm>,
+    ) -> Result<(), AdminRefusal> {
         let p = cx.caller.policy;
-        let everywhere =
-            p.has_right(AdminRight::ShowPrivileges) || p.has_right(AdminRight::ReadAudit) || p.has_right(AdminRight::ManageKeys);
-        let visible = |r: Realm| everywhere || p.has_right(AdminRight::TenantSchema(r));
-        if let Some((r, _)) = graph {
-            if !visible(Realm(r)) {
-                return Err(deny(cx, word, format!("realm {r}"), "this session may not list this graph's encrypted properties".into()));
-            }
+        let everywhere = lists_encrypted_everywhere(p);
+        if let Some(r) = realm.filter(|r| !everywhere && !p.has_right(AdminRight::TenantSchema(*r))) {
+            let on = format!("realm {}", r.0);
+            return Err(deny(cx, word, on, "this session may not list this graph's encrypted properties".into()));
         }
         // Refused by name, as the other listings are, to a session that may
         // list no graph's: an empty answer would say "none" where the truth
@@ -3341,6 +3361,19 @@ impl Administration {
         if !everywhere && !p.rights().iter().any(|r| matches!(r, AdminRight::TenantSchema(_))) {
             return Err(deny(cx, word, "encrypted properties".into(), "this session may not list encrypted properties".into()));
         }
+        Ok(())
+    }
+
+    pub(super) fn show_encrypted(
+        &self,
+        cx: &mut AdminContext<'_>,
+        word: &'static str,
+        graph: Option<(u32, u32)>,
+    ) -> Result<QueryResult, AdminRefusal> {
+        self.may_list_encrypted(cx, word, graph.map(|(r, _)| Realm(r)))?;
+        let p = cx.caller.policy;
+        let everywhere = lists_encrypted_everywhere(p);
+        let visible = |r: Realm| everywhere || p.has_right(AdminRight::TenantSchema(r));
         listed(cx, word)?;
         let snap = self.live.load();
         let ring = self.store.at_rest().map(|a| std::sync::Arc::clone(a.ring()));
@@ -3392,7 +3425,7 @@ impl Administration {
                     _ => Vec::new(),
                 };
                 rows.push(vec![
-                    text(format!("{}/{}", realm.0, ns.0)),
+                    text(self.graph_told(cx, *realm, *ns)),
                     text(property.clone()),
                     text(if c.searchable { "SEARCHABLE" } else { "RANDOMIZED" }),
                     text(c.key.clone()),

@@ -200,7 +200,7 @@ impl Graph {
     /// A node's element id as it leaves the engine (an export row, a search procedure's `elementId` column, a change
     /// feed): its imported identity where it has one, else `n:<id>`.
     pub fn node_element_id(&self, node: u64) -> Result<String, GraphError> {
-        Ok(self.imported_identity(node)?.unwrap_or_else(|| format!("n:{node}")))
+        Ok(self.imported_identity(node)?.unwrap_or_else(|| self.own_element_id('n', node)))
     }
 
     /// The node whose imported identity is `identity`, if any. The forward row is checked against the owner's reverse
@@ -294,12 +294,19 @@ impl Graph {
         Ok(())
     }
 
+    /// Whether an element id of this graph's is one only the graph knows: a
+    /// node has an identity it was imported with, or the ids name the graph
+    /// ([`Graph::ids_number`]).
+    fn only_the_graph_names_its_ids(&self) -> bool {
+        self.ids_number().is_some() || self.has_imported_identities()
+    }
+
     /// Whether a lane that evaluates without the graph (batch.rs's columnar lanes, which evaluate with no hooks) must
-    /// decline `q`: it calls `elementId()`, and this graph has imported identities, which only the graph's own
-    /// evaluation answers. Never true for a graph that has adopted none. The statement is asked first, so one that
+    /// decline `q`: it calls `elementId()`, and this graph has imported identities, or ids that name it, which only
+    /// the graph's own evaluation answers. Never true for a graph with neither. The statement is asked first, so one that
     /// does not call `elementId()` reads nothing.
     pub(crate) fn element_id_declines_query(&self, q: &engram_cypher::stmt::SingleQuery) -> bool {
-        let declines = q.effects().functions.contains("elementid") && self.has_imported_identities();
+        let declines = q.effects().functions.contains("elementid") && self.only_the_graph_names_its_ids();
         if declines {
             counted!("graph.identity a lane without the graph declined a statement calling elementId()");
         }
@@ -312,7 +319,7 @@ impl Graph {
         clauses: impl IntoIterator<Item = &'a engram_cypher::stmt::Clause>,
     ) -> bool {
         let declines = clauses.into_iter().any(|c| c.effects().functions.contains("elementid"))
-            && self.has_imported_identities();
+            && self.only_the_graph_names_its_ids();
         if declines {
             counted!("graph.identity a lane without the graph declined a statement calling elementId()");
         }

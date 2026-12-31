@@ -30,7 +30,8 @@ these.
 **The scoring is fixed when the index is created** and stored with its definition. Two servers with different
 flags, or a rolling upgrade, therefore never rank one index in two ways. An index whose definition names no
 scoring uses plain term frequency. One that names a scoring this build does not know is skipped.
-`SHOW INDEXES` says `FULLTEXT` for both, so it does not show which one an index uses.
+`SHOW INDEXES` says `FULLTEXT` for both. Which one an index uses is `engram.scoring` under `options.indexConfig`,
+`BM25` or `TF`.
 
 | Flag | Effect |
 |---|---|

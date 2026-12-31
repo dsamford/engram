@@ -1,0 +1,224 @@
+# `LOAD CSV`, a call of `engram.load.csv`, under a gate of GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-csv-file-changes-under-its-statement"
+gate = "D3"
+what = "a CSV file opened a second time by one statement is read though it is another file, and half of each is an answer"
+file = "crates/engram-graph/src/load_csv.rs"
+old = '''
+        if before.is_some_and(|b| b != identity) {
+'''
+new = '''
+        if before.is_some_and(|b| b.volume != identity.volume) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "load_csv_makes_a_row_of_each_record"
+fn = "a_file_that_changed_under_its_statement_is_refused"
+expect = "LOAD CSV"
+
+[[canary]]
+name = "d3-a-csv-files-rows-are-charged-to-nobody"
+gate = "D3"
+what = "the rows of a CSV file are not on their statement's meter as they are made"
+file = "crates/engram-graph/src/load_csv.rs"
+old = '''
+                self.held.set(self.bytes.saturating_add(reader.held() as u64 + PIECE as u64))?;
+'''
+new = '''
+                self.held.set(reader.held() as u64 + PIECE as u64)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "load_csv_is_held_to_its_statements_memory"
+fn = "a_file_past_the_share_is_refused_before_its_rows_are_made"
+expect = "rows were made before it was refused"
+
+[[canary]]
+name = "d3-a-refused-csv-file-is-not-told"
+gate = "D3"
+what = "a CSV file a statement was refused is on no record"
+file = "crates/engram-graph/src/load_csv.rs"
+old = '''
+        tell(told);
+        read?;
+'''
+new = '''
+        read?;
+        tell(told);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "load_csv_makes_a_row_of_each_record"
+fn = "each_opening_is_told"
+expect = "none.csv"
+
+[[canary]]
+name = "d3-a-csv-record-holds-what-a-client-sent"
+gate = "D3"
+what = "what a statement gave for a file's name is on the record though it is no name"
+file = "crates/engram-graph/src/load_csv.rs"
+old = '''
+            file: file.to_string(),
+'''
+new = '''
+            file: if file.is_empty() { url.clone() } else { file.to_string() },
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "load_csv_makes_a_row_of_each_record"
+fn = "each_opening_is_told"
+expect = "a client's text is on the record"
+
+[[canary]]
+name = "d3-a-replay-reads-a-csv-file"
+gate = "D3"
+what = "a follower's replay reads a CSV file of its own machine for the one its primary read"
+file = "crates/engram-graph/src/load_csv.rs"
+old = '''
+    if crate::follower::in_replay() {
+'''
+new = '''
+    if crate::follower::in_replay() && rows.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "load_csv_makes_a_row_of_each_record"
+fn = "a_replay_is_refused_by_name"
+expect = "a replay read a file"
+
+[[canary]]
+name = "d3-a-missing-csv-file-is-gone-past"
+gate = "D3"
+what = "ON ERROR CONTINUE goes on past a CSV file that is not there, and tells a session row by row which are"
+file = "crates/engram-graph/src/load_csv.rs"
+old = '''
+        r => refused(r.to_string()),
+'''
+new = '''
+        r => RunError::Eval(EvalError::Function { name: "LOAD CSV".into(), detail: r.to_string() }),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "load_csv_makes_a_row_of_each_record"
+fn = "on_error_continue_does_not_go_past_a_file"
+expect = "it was gone past"
+
+[[canary]]
+name = "d3-a-csv-file-in-an-exists-is-read"
+gate = "D3"
+what = "LOAD CSV is taken inside EXISTS, COUNT and COLLECT, whose answers may be kept for the rows alike"
+file = "crates/engram-cypher/src/clause.rs"
+old = '''
+            if q.effects().procedures.contains(LOAD_CSV) {
+'''
+new = '''
+            if q.effects().procedures.contains(LOAD_CSV) && q.clauses.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "load_csv_makes_a_row_of_each_record"
+fn = "it_goes_where_a_clause_that_reads_goes"
+expect = "engram.load.csv"
+
+[[canary]]
+name = "d3-a-csv-file-needs-no-right"
+gate = "D3"
+what = "LOAD CSV reads the server's files for a session no one gave IMPORT"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                            policy.may(Action::Import, &graph),
+'''
+new = '''
+                            policy.may(Action::Import, &graph) || reads(),
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "every_pair_the_matrix_takes_is_enforced_and_every_other_is_refused"
+expect = "is listed to a session by other rights than a call of it asks"
+
+[[canary]]
+name = "d3-another-namespaces-csv-needs-no-right"
+gate = "D3"
+what = "LOAD CSV in an arm that reads another namespace reads its files with no IMPORT on it"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                if loads_csv && !p.may(engram_authz::Action::Import, &engram_authz::Resource::Namespace(r, n)) {
+'''
+new = '''
+                if loads_csv && !p.may_read_ns(r, n) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "every_pair_the_matrix_takes_is_enforced_and_every_other_is_refused"
+expect = "was answered"
+
+[[canary]]
+name = "d3-a-statement-run-again-reads-another-csv-file"
+gate = "D3"
+what = "a statement forgets the CSV files it read as its run begins again after a lost race, and answers from another file"
+file = "crates/engram-graph/src/load_csv.rs"
+old = '''
+        i.borrow().iter().filter(|r| r.realm == realm && r.ns == ns && r.file == name).find_map(|r| r.identity)
+'''
+new = '''
+        i.borrow().iter().filter(|r| r.realm == realm && r.ns == ns && r.file == name && r.openings > 1).find_map(|r| r.identity)
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statement_whose_batches_committed_is_never_run_again_whole"
+fn = "a_statement_run_again_reads_the_csv_file_it_read"
+expect = "a statement run again read another file"
+
+[[canary]]
+name = "d3-a-csv-file-left-behind-is-forgotten"
+gate = "D3"
+what = "a CSV file opened by a statement that never came to its end is dropped before the next, and is on no record"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            self.record_imports_left_behind(left);
+'''
+new = '''
+            if left.is_empty() {
+                self.record_imports_left_behind(left);
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_csv_file_a_statement_left_behind_is_recorded_by_the_next_as_nobodys"
+expect = "an opening is on no record"
+
+[[canary]]
+name = "d3-a-csv-file-left-behind-is-the-next-sessions"
+gate = "D3"
+what = "a CSV file left by a statement that did not come to its end is recorded as read by whoever's statement comes next on the thread, in that one's realm"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+                if sec.audit.record_charged(crate::session::NO_CONNECTION, realm, None, charge, event).is_err() {
+'''
+new = '''
+                let _ = realm;
+                if sec.audit.record_charged(self.connection_id, self.audit_realm(), self.auth.principal.as_ref(), charge, event).is_err() {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "every_grant_is_enforced_or_refused"
+fn = "a_csv_file_a_statement_left_behind_is_recorded_by_the_next_as_nobodys"
+expect = "a file left behind is said to be another's"

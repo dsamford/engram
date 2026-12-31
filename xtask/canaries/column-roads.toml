@@ -7,7 +7,7 @@
 # column lies, in O(k), its aligned copy patched there and taught only the
 # members the label's own membership holds; any other fold of a reader of the
 # whole label copies the column with the lock let go, and a seek, a hop or a
-# part declines it. Only an align is left under the lock.
+# part declines it. Nothing is left under the lock but what a switch asks.
 #
 # Each change builds without a warning, as CI builds.
 
@@ -165,10 +165,10 @@ gate = "D3"
 what = "a merge of a column is let pass under the cache's lock, so a road that merged there would hold every short read of the graph for it and no test would say so"
 file = "crates/engram-graph/src/lib.rs"
 old = """
-const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align"];
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to"];
 """
 new = """
-const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align", "merge_folded"];
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to", "merge_folded"];
 """
 
 [[canary.must_fail]]
@@ -189,10 +189,10 @@ gate = "D3"
 what = "a fold into a column is let pass under the cache's lock, so a road that folded there would hold every short read of the graph for it and no test would say so"
 file = "crates/engram-graph/src/lib.rs"
 old = """
-const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align"];
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to"];
 """
 new = """
-const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align", "fold_into"];
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to", "fold_into"];
 """
 
 [[canary.must_fail]]

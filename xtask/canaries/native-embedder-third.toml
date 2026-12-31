@@ -1,0 +1,221 @@
+[[canary]]
+name = "d3-builtin-every-worker-may-be-held"
+gate = "D3"
+what = "statements that ask the built-in embedder hold every engine worker of a small server"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+    (workers / 2).max(1)
+'''
+new = '''
+    (workers / 2).max(4)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::the_places_of_a_few_workers"
+expect = "of 1, 2, 3 and 4 workers"
+
+[[canary]]
+name = "d3-builtin-each-thread-of-a-statement-has-a-place"
+gate = "D3"
+what = "a read of many rows is refused by the luck of its threads"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+        while turns.statements.iter().any(|s| its(s) && s.asks) {
+'''
+new = '''
+        while turns.statements.iter().any(|s| its(s) && s.asks && s.by.strong_count() == 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::a_statement_has_one_place_however_many_threads_ask"
+expect = "a part of the statement that has the place was refused"
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_text_is_embedded_stored_indexed_and_found_with_nothing_beside_the_database"
+fn = "a_read_of_many_rows_is_one_that_asks_however_many_threads_run_it"
+expect = "a statement was refused beside itself"
+
+[[canary]]
+name = "d3-builtin-a-model-that-cannot-be-read-is-read-at-every-call"
+gate = "D3"
+what = "each call reads and sums the whole of a file that cannot be used"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+            held.not_before = Some((Instant::now() + left_unread(held.failed), UNREAD));
+'''
+new = '''
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "the_built_in_embedder_is_off_until_a_folder_is_named"
+fn = "its_model_is_counted_given_back_and_held_to_the_files_it_was_named_by"
+expect = "a file that could not be used was read again at once"
+
+[[canary]]
+name = "d3-builtin-what-the-model-gave-is-asked-for-again"
+gate = "D3"
+what = "the memory reclaim takes from the statements what the built-in embedder has just given back"
+file = "crates/engram-server/src/memory_reclaim.rs"
+old = '''
+            self.refused.push((rss, gave, 0));
+'''
+new = '''
+            let _ = rss;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "memory_reclaim::tests::what_the_built_in_embedder_gave_is_asked_for_once"
+expect = "what the model gave back is asked for again"
+
+[[canary]]
+name = "d3-builtin-capitals-are-left-though-the-model-has-none"
+gate = "D3"
+what = "a model that wants its texts in small letters is given them as they are written"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+    if said.do_lower_case == Some(true) {
+'''
+new = '''
+    if said.do_lower_case.is_none() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::a_model_that_is_being_read_is_counted_and_not_waited_for"
+expect = "a model that wants its texts in small letters was taken"
+
+[[canary]]
+name = "d3-builtin-a-model-nobody-asks-for-stays"
+gate = "D3"
+what = "the built-in embedder's model stands in memory for ever"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+        let idle = unused_for.is_none_or(|time| held.asked.elapsed() >= time);
+'''
+new = '''
+        let idle = unused_for.is_none();
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::a_model_nobody_asks_for_is_given_back_after_its_time_and_read_again_at_once"
+expect = "a model nobody asks for stays"
+
+[[canary]]
+name = "d3-builtin-more-words-stand-than-may"
+gate = "D3"
+what = "one tenant's calls have as many words standing as they like"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+        its + more <= MOST_TOKENS && all + more <= MOST_STANDING
+'''
+new = '''
+        its <= MOST_TOKENS && all + more <= MOST_STANDING
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::each_limit_is_held_and_its_refusal_says_what_more_takes"
+expect = "a tenant has more words standing than it may"
+
+[[canary]]
+name = "d3-builtin-later-texts-wait-without-end"
+gate = "D3"
+what = "a statement that has begun waits without end for a turn that never comes back, and holds its worker"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+        if self.begun { WAITS_AT_MOST } else { BEGINS_WITHIN.saturating_sub(self.so_far) }
+'''
+new = '''
+        if self.begun { Duration::MAX } else { BEGINS_WITHIN.saturating_sub(self.so_far) }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::a_turn_that_never_comes_back_is_refused_by_name"
+expect = "a turn that never comes back is waited for without end"
+
+[[canary]]
+name = "d3-builtin-waits-are-added-up"
+gate = "D3"
+what = "of two statements that embed many rows side by side one is refused in its middle"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+        if self.begun { WAITS_AT_MOST } else { BEGINS_WITHIN.saturating_sub(self.so_far) }
+'''
+new = '''
+        if self.begun { WAITS_AT_MOST.saturating_sub(self.so_far) } else { BEGINS_WITHIN.saturating_sub(self.so_far) }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::two_statements_side_by_side_both_end"
+expect = "one of two statements is refused in its middle"
+
+[[canary]]
+name = "d3-builtin-each-row-begins-anew"
+gate = "D3"
+what = "a statement that has begun has the short time of one that has not for each of its rows"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+                waited = turns.statements[at].waited;
+'''
+new = '''
+                waited.so_far = turns.statements[at].waited.so_far;
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::a_statement_keeps_its_place_and_has_begun_from_row_to_row"
+expect = "a statement begins anew at each row"
+
+[[canary]]
+name = "d3-builtin-two-databases-are-one-tenant"
+gate = "D3"
+what = "two databases opened from the same options share the places of one, and their tenants a turn"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+            number: Number::new(),
+            of: Arc::clone(of),
+'''
+new = '''
+            number: Number(of.number.0),
+            of: Arc::clone(of),
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::a_database_has_its_own_places_and_never_all_of_its_workers"
+expect = "two databases of the same options have the places of one"
+
+[[canary]]
+name = "d3-builtin-a-model-of-short-texts-is-refused"
+gate = "D3"
+what = "a program's own model that takes only short texts is refused for the length of ours"
+file = "crates/engram-embed/src/model.rs"
+old = '''
+                Tokens::TooMany if !known => continue,
+'''
+new = '''
+'''
+
+[[canary.must_fail]]
+package = "engram-embed"
+test = "a_vector_is_what_a_slow_plain_computation_gives"
+fn = "a_model_that_takes_short_texts_alone_is_checked_by_those"
+expect = "words is refused"

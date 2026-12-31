@@ -105,7 +105,8 @@ fn graph(hidden: bool) -> Graph {
 /// The names a listing answers.
 fn names(rows: &[Vec<Value>]) -> BTreeSet<String> {
     rows.iter()
-        .map(|r| match &r[0] {
+        // `id`, which is null, stands first.
+        .map(|r| match &r[1] {
             Value::Str(s) => s.clone(),
             other => panic!("a name column holding {other:?}"),
         })

@@ -1,0 +1,80 @@
+# What a MATCH of repeated paths reads is told to its transaction's commit.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-paths-a-repeated-parts-first-node-is-not-the-start"
+gate = "D3"
+what = "the labels and map of a repeated part that begins a path are not among what its start is held by, and the start is held as any node with a relationship"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+    if group.min == 0 {
+        return start;
+    }
+'''
+new = '''
+    if group.min < u64::MAX {
+        return start;
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::tests::a_node_made_that_a_path_would_begin_at_refuses_the_commit"
+expect = "the repeated part's: refused beside"
+
+[[canary]]
+name = "d3-paths-a-start-that-says-nothing-is-not-held"
+gate = "D3"
+what = "a path that may begin at any node holds nothing of where it begins, and a relationship made anywhere that would begin one lets the commit stand"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+        graph.note_hop_type_walk(&first_types(path));
+'''
+new = '''
+        let _ = first_types(path);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::tests::a_relationship_a_path_would_begin_with_refuses_the_commit"
+expect = "any start: refused beside"
+
+[[canary]]
+name = "d3-paths-a-condition-fixes-no-start"
+gate = "D3"
+what = "a start fixed by a condition holds nothing"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+            .for_each(|a| a.hold(graph, None));
+'''
+new = '''
+            .take(0)
+            .for_each(|a| a.hold(graph, None));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::tests::a_node_made_that_the_conditions_fix_refuses_the_commit"
+expect = "the clause's: refused beside"
+
+[[canary]]
+name = "d3-paths-a-hop-of-a-length-is-held-by-its-end"
+gate = "D3"
+what = "a hop of a length holds only the relationships to its last node, and one past another node lets the commit stand"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+    note_hop_expansion(graph, at, dir, types, node, row, params, rel.length.is_none())
+'''
+new = '''
+    note_hop_expansion(graph, at, dir, types, node, row, params, true)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::tests::a_relationship_made_where_the_walk_found_none_refuses_the_commit"
+expect = "a hop of a length: refused beside"

@@ -1,0 +1,173 @@
+# A range index from a file of a version that did not count what it left out is
+# built again in the background, and one dropped and created again is built from
+# the records, under one gate of GraphLayer's.
+#
+# The changes build without a warning, as CI builds.
+
+[[canary]]
+name = "d3-recount-a-new-index-lacks-what-was-written-as-it-was-built"
+gate = "D3"
+what = "an index built again is put in the old one's place as it was scanned, without what was written while it was built"
+file = "crates/engram-graph/src/recount.rs"
+old = '''
+            if from.at >= held.at && slot.publish_preferring(from.at, Arc::clone(&from.value), &ranged_by_count) {
+'''
+new = '''
+            if slot.publish_preferring(from.at.max(held.at), Arc::clone(&from.value), &ranged_by_count) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "recount_tests::an_index_built_again_has_what_was_written_meanwhile"
+expect = "a write that landed as it was built is not in it"
+
+[[canary]]
+name = "d3-recount-an-old-index-is-carried-over-the-new-one"
+gate = "D3"
+what = "a reader that carries the old index over a write publishes it over the one built again"
+file = "crates/engram-graph/src/recount.rs"
+old = '''
+    new.left_out_is_known().cmp(&held.left_out_is_known())
+'''
+new = '''
+    new.left_out_is_known().cmp(&held.left_out_is_known()).max(Ordering::Equal)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "recount_tests::what_a_reader_carried_from_the_old_index_does_not_replace_the_new_one"
+expect = "the old index is back in the new one's place"
+
+[[canary]]
+name = "d3-recount-an-earlier-files-count-is-taken-for-one"
+gate = "D3"
+what = "a file of a version that did not count all it left out is taken for one that left out one value, and is never built again"
+file = "crates/engram-store/src/index.rs"
+old = '''
+        let unindexable = if v4 || magic == Self::MAGIC { unindexable } else { LEFT_OUT_NOT_KNOWN };
+'''
+new = '''
+        let unindexable = if v4 || magic == Self::MAGIC { unindexable } else { unindexable.max(1) };
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_range_index_holds_short_bodies_inline"
+fn = "the_index_file_round_trips_and_its_bytes_are_unchanged"
+expect = "what it left out, and its vintage"
+
+[[canary]]
+name = "d3-recount-the-old-file-stays"
+gate = "D3"
+what = "the older file is not written again once its index was, as its set stands, and every start builds the index again"
+file = "crates/engram-graph/src/recount.rs"
+old = '''
+            self.recounts.files.lock().unwrap_or_else(PoisonError::into_inner).insert((l, token));
+'''
+new = '''
+            self.recounts.files.lock().unwrap_or_else(PoisonError::into_inner).remove(&(l, token));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_from_an_older_file_is_built_again_and_its_file_with_it"
+fn = "an_index_from_an_older_file_is_built_again_and_its_file_with_it"
+expect = "the older file stays in the new one's place"
+
+[[canary]]
+name = "d3-recount-a-composite-keeps-its-parts-old-count"
+gate = "D3"
+what = "a composite derived from indexes that were not counted keeps their count once they are"
+file = "crates/engram-graph/src/recount.rs"
+old = '''
+        ranges.chain(composites.into_iter().map(|(_, key)| Uncounted::Composite(key))).collect()
+'''
+new = '''
+        ranges.chain(composites.into_iter().take(0).map(|(_, key)| Uncounted::Composite(key))).collect()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "recount_tests::a_composite_is_derived_again_once_its_parts_are_counted"
+expect = "left: [BuiltAgain"
+
+[[canary]]
+name = "d3-recount-a-dropped-index-stays-in-memory"
+gate = "D3"
+what = "an index dropped and created again is the one held in memory before the drop"
+file = "crates/engram-graph/src/recount.rs"
+old = '''
+            unkeep_slot(&self.range_cache, &key, &slot);
+'''
+new = '''
+            let _ = unkeep_slot::<u64, Ranged>;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "recount_tests::an_index_dropped_and_created_again_is_built_from_the_records"
+expect = "the index held before the drop serves again"
+
+[[canary]]
+name = "d3-recount-no-server-builds-them-again"
+gate = "D3"
+what = "a server never builds again the indexes an older version's files gave it"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+    let _ = sessions_wait.set(Arc::downgrade(&dispatch));
+'''
+new = '''
+    let _ = sessions_wait.set(std::sync::Weak::new());
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_terminated_server_leaves_no_lock_and_restarts_cleanly"
+fn = "a_newer_server_builds_an_older_versions_index_again_in_the_background"
+expect = "the older index was not built again"
+
+[[canary]]
+name = "d3-recount-a-refused-file-stays"
+gate = "D3"
+what = "a range index's file the open refused is left where its head names the graph's set, and every start builds the index again"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        *store.inner.index_files_not_loaded.lock().unwrap_or_else(|e| e.into_inner()) = not_loaded;
+'''
+new = '''
+        drop(not_loaded);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_from_an_older_file_is_built_again_and_its_file_with_it"
+fn = "a_file_the_open_refused_is_written_again_over_an_unmoved_graph"
+expect = "the refused file stays, and every start builds its index"
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_terminated_server_leaves_no_lock_and_restarts_cleanly"
+fn = "a_file_a_start_refused_is_written_again_at_its_stop"
+expect = "the stop left the file its start refused"
+
+[[canary]]
+name = "d3-recount-an-index-given-up-is-tried-for-ever"
+gate = "D3"
+what = "an index that is built and given up under a load of writes is built at every visit, and its label read for nothing each time"
+file = "crates/engram-graph/src/recount.rs"
+old = '''
+        if tried.is_some_and(|times| times >= TRIES) {
+'''
+new = '''
+        if tried.is_some_and(|times| times > TRIES + 200) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "recount_tests::an_index_that_is_given_up_is_not_tried_for_ever"
+expect = "an index that is given up is built again at every visit"

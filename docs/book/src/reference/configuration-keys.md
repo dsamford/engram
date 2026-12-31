@@ -265,7 +265,7 @@ references and [PKI certificates](./configuration-tls.md#tlsbao_pki--certificate
 
 | key | type | default | effect |
 |---|---|---|---|
-| `address` | URL | required | `https://…`. `http://` is accepted only for a loopback address, and is a **weakened default** |
+| `address` | URL | required | `https://…`. `http://` is accepted only for a loopback address, and is a **weakened default**. No user or password in it, and no redirect is followed: name the active server of a cluster, not a standby that redirects |
 | `ca` | path | none | the authority OpenBao's certificate is verified against. Required for `https`: no bundled root store is consulted |
 | `namespace` | string | none | an OpenBao namespace, sent on every request |
 | `timeout_secs` | seconds | `10` | the longest a request may take. `0` is taken as `1` |

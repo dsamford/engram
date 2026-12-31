@@ -1,0 +1,213 @@
+# A page read in a declared composite's order is the page ORDER BY gives (ledger
+# L-2780), under one gate of GraphSeam's.
+#
+# The changes build without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2780-a-group-of-equal-keys-is-read-backwards"
+gate = "D3"
+what = "the nodes of one key come greatest id first, as the index is read, so equal rows stand on the page the other way about (ledger L-2780)"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+            group.sort_unstable_by_key(|(id, _)| *id);
+'''
+new = '''
+            group.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "the_newest_of_one_owner_are_read_and_no_others"
+expect = "the page is not what ORDER BY gives"
+
+[[canary]]
+name = "d3-l2780-a-node-the-index-leaves-out-is-not-missed"
+gate = "D3"
+what = "a page is taken from an index that holds fewer of the owner's nodes than there are, so the one without a time, which comes first, is not on it (ledger L-2780)"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+        if !present && (lacks || (unsaid && nothing)) {
+            stops.push(Value::Null);
+        }
+        let nans = [
+'''
+new = '''
+        if !present && (lacks || (unsaid && nothing)) {
+            stops.push(Value::Null);
+        }
+        read.retain(|(_, k, _)| *k != NOTHING);
+        let nans = [
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "a_node_without_the_key_or_with_a_number_in_it_is_on_its_page"
+expect = "the page is not what ORDER BY gives"
+
+[[canary]]
+name = "d3-a-page-of-strings-alone-lacks-a-node-its-key-names"
+gate = "D3"
+what = "a page is read from an index of strings alone that has fewer of an owner's nodes than there are, so the one without a time, which comes first, is not on it"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+own.range_count(&value, &Graph::key_after(&value)) == held)
+'''
+new = '''
+own.range_count(&value, &Graph::key_after(&value)) >= held)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "a_node_without_the_key_or_with_a_number_in_it_is_on_its_page"
+expect = "the page is not what ORDER BY gives"
+
+[[canary]]
+name = "d3-l2780-a-date-is-taken-for-a-string"
+gate = "D3"
+what = "IS NOT NULL is taken to leave out all an index of strings does, so a node whose time is a date, which comes before every string, is on no page (ledger L-2780)"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+own.holds_only_strings()))
+'''
+new = '''
+!own.is_empty()))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "is_not_null_says_nothing_of_a_date"
+expect = "the page is not what ORDER BY gives"
+
+[[canary]]
+name = "d3-l2780-a-moved-node-stays-on-its-page"
+gate = "D3"
+what = "a node whose time was changed as the page was read is shown on it still, and the one that belongs there is not (ledger L-2780)"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+            if !still_filed_under(&node, &fit.props, key) {
+'''
+new = '''
+            if tuple_of(key).is_empty() && !still_filed_under(&node, &fit.props, key) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "what_others_commit_is_on_the_page_as_it_stands"
+expect = "the page was not begun again"
+
+[[canary]]
+name = "d3-l2780-a-page-reads-past-its-end"
+gate = "D3"
+what = "a page of ten reads as many records as a batch has room for (ledger L-2780)"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+        let batch = if more { lacks.max(16).max(read) } else { lacks }.min(INDEX_ORDER_BATCH);
+'''
+new = '''
+        let batch = lacks.max(if more { read } else { INDEX_ORDER_BATCH }).min(INDEX_ORDER_BATCH);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "the_newest_of_one_owner_are_read_and_no_others"
+expect = "records read for the page"
+
+[[canary]]
+name = "d3-l2780-a-page-is-ordered-by-what-its-session-may-not-read"
+gate = "D3"
+what = "a page is read by an index that holds a property its session may not read, or on a label it may not see by, and EXPLAIN names it (ledger L-2780)"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+            && !d.props.iter().any(|p| graph.is_encrypted_property(p))
+            && crate::access::sees_schema(false, std::slice::from_ref(&d.label), &d.props)
+'''
+new = '''
+            && !d.props.iter().any(|p| graph.is_encrypted_property(p))
+            && !d.label.is_empty()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "an_index_the_session_may_not_know_of_gives_it_no_page"
+expect = "records were read by an index the session may not know of"
+
+[[canary]]
+name = "d3-l2780-a-page-is-not-in-the-read-set"
+gate = "D3"
+what = "a transaction that can write reads a page in an index's order and notes nothing of its nodes, so it commits beside the delete of one that was on the page (ledger L-2780)"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if !dead && !seeded && !recording {
+        if let Some(page) = index_page::index_order_page(graph, q, params, &rows[0])? {
+'''
+new = '''
+    if !dead && !seeded {
+        if let Some(page) = index_page::index_order_page(graph, q, params, &rows[0])? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "a_transaction_sees_its_own_nodes_and_is_held_to_the_page_it_read"
+expect = "committed on a page that no longer stands"
+
+[[canary]]
+name = "d3-l2780-a-zero-byte-ends-a-value"
+gate = "D3"
+what = "a zero byte within a value is taken for its end, so the nodes of two times that begin alike are taken for one time's, and the page keeps the wrong ones (ledger L-2780)"
+file = "crates/engram-graph/src/composite_key.rs"
+old = '''
+        if b == 0 {
+'''
+new = '''
+        if b == 0 && s.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "a_zero_byte_in_a_value_ends_no_range"
+expect = "the page is not what ORDER BY gives"
+
+[[canary]]
+name = "d3-l2780-a-page-asks-the-first-index-alone"
+gate = "D3"
+what = "where the index that fixes the most keys is not at hand, no other that fits is asked for the page (ledger L-2780)"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+                IndexOrderRead::NotThis => break,
+'''
+new = '''
+                IndexOrderRead::NotThis => return Ok(None),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "a_page_is_read_from_the_index_at_hand_where_a_better_one_is_not"
+expect = "the index at hand was not asked"
+
+[[canary]]
+name = "d3-l2780-a-value-with-a-subquery-is-taken-for-a-constant"
+gate = "D3"
+what = "a value that reads the graph in an EXISTS, a COUNT or a pattern's list, naming nothing outside it, fixes a page's leading key as a constant does (ledger L-2780)"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+        free.is_empty() && !contains_opaque(e)
+'''
+new = '''
+        free.is_empty()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_page_is_read_in_its_indexs_order"
+fn = "a_value_with_a_subquery_in_it_fixes_no_key"
+expect = "a page was read in the index's order"

@@ -144,6 +144,13 @@ use crate::stmt::{IndexHint, Stmt};
 use crate::{ParseError, parse_any_hinted};
 
 mod held;
+mod pressure;
+
+/// The bytes `e` owns on the heap: what a copy of it takes besides its own
+/// size. Counted by one walk of it.
+pub fn expr_bytes(e: &crate::ast::Expr) -> usize {
+    held::expr(e)
+}
 
 /// A cache partition: the session's `(realm, namespace)`.
 pub type CacheScope = (u32, u32);
@@ -743,6 +750,13 @@ impl StatementCache {
         caches
     }
 
+    /// The bytes a parsed query holds beyond its own size, counted by one
+    /// walk of it.
+    #[must_use]
+    pub fn query_bytes(q: &crate::stmt::Query) -> usize {
+        held::of_query(q)
+    }
+
     /// What a cached statement of `text` costs the budget: as
     /// [`StatementCache::charge_parsed`] counts it, `text` parsed — or, for
     /// a text that does not parse, which is never cached, its text alone.
@@ -1004,6 +1018,19 @@ impl StatementCache {
             let mut gone = Gone::default();
             g.drop_scope(scope, &self.pool, self.me, &mut gone);
             g.forgotten_scopes.insert(scope);
+            gone
+        };
+        gone.scopes.iter().map(|p| p.by_text.len()).sum()
+    }
+
+    /// Let go of the statements and the text `scope` holds now, whose
+    /// literals may be values of a property that has just been encrypted.
+    /// Those it sends from here on are held as before. Returns how many went.
+    pub fn let_go_of_scope(&self, scope: CacheScope) -> usize {
+        let gone: Gone = {
+            let mut g = self.lock();
+            let mut gone = Gone::default();
+            g.drop_scope(scope, &self.pool, self.me, &mut gone);
             gone
         };
         gone.scopes.iter().map(|p| p.by_text.len()).sum()

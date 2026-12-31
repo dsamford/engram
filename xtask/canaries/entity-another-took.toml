@@ -85,10 +85,10 @@ gate = "D3"
 what = "a batch of CALL IN TRANSACTIONS whose node another's commit took ends the statement instead of running again"
 file = "crates/engram-graph/src/interp.rs"
 old = '''
-                            let e = taken_by_another(graph, e.lifted());
+                let e = taken_by_another(graph, e.lifted());
 '''
 new = '''
-                            let e = e.lifted();
+                let e = e.lifted();
 '''
 
 [[canary.must_fail]]
@@ -103,10 +103,10 @@ gate = "D3"
 what = "a batch of CALL IN TRANSACTIONS whose outer row holds a node another's commit took is run again to its bound, though no attempt can find it"
 file = "crates/engram-graph/src/interp.rs"
 old = '''
-                            let met_again = gone.is_some() && gone == gone_before;
+                let met_again = gone.is_some() && gone == gone_before;
 '''
 new = '''
-                            let met_again = gone.is_none() && gone != gone_before;
+                let met_again = gone.is_none() && gone != gone_before;
 '''
 
 [[canary.must_fail]]

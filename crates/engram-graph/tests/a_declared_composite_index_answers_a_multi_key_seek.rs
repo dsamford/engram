@@ -183,12 +183,20 @@ fn c_the_composite_follows_a_create_and_a_delete() {
     assert_eq!((count_of(&c, DERIVED), count_of(&c, CARRIED)), (0, 0), "settled: {c:?}");
 }
 
-/// CONTROLS: a non-string value declines the composite and still answers;
-/// a single-key seek never consults it; a node whose type is not a string
-/// is neither counted nor lost.
+/// CONTROLS: a value of another kind is sought in the composite as a string is,
+/// and in one of strings alone declines it and still answers; a single-key seek
+/// never consults it; a node whose type is not a string is neither counted nor
+/// lost.
 #[test]
-fn d_non_string_values_and_single_keys_keep_the_per_key_path() {
+fn d_non_string_values_and_single_keys_are_answered_with_strings_alone_or_every_kind() {
+    for every in [true, false] {
+        non_string_values_and_single_keys(every);
+    }
+}
+
+fn non_string_values_and_single_keys(every: bool) {
     let g = corpus();
+    g.set_composites_of_every_kind(every);
     let mut m = BTreeMap::new();
     m.insert("nodeId".to_string(), Value::Str("n-int".into()));
     m.insert("userId".to_string(), Value::Str("user-3".into()));
@@ -202,7 +210,7 @@ fn d_non_string_values_and_single_keys_keep_the_per_key_path() {
     assert_eq!(got, vec![vec![Value::Int(1)]], "{c:?}");
     assert_eq!(
         count_of(&c, COVERED) + count_of(&c, SEEK) + count_of(&c, SEED),
-        0,
+        u64::from(every),
         "{c:?}"
     );
     let (got, c) = traced(&g, COUNT, params("user-3"));

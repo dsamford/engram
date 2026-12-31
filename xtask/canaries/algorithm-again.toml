@@ -1,0 +1,49 @@
+# The projection an algorithm's statement keeps for its next call: for as long as it is that statement's graph.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-algorithm-outside-a-statement-is-taken-for-its-last-ones"
+gate = "D3"
+what = "an algorithm run on a thread with no statement open keeps its projection under the one that ended there, and the next such run is handed it whatever was committed since"
+file = "crates/engram-graph/src/algo/graph.rs"
+old = '''
+        let era = if memoable { crate::interp::statement_run().map(|run| run.era) } else { None };
+'''
+new = '''
+        let era = if memoable {
+            crate::interp::statement_run().map(|run| run.era)
+        } else {
+            Some(crate::interp::statement_gen()).filter(|g| *g != 0 && !self.in_txn_with_writes())
+        };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_algorithm_run_again_sees_what_was_committed_since"
+fn = "a_run_with_no_statement_open_sees_what_was_committed_since_the_last"
+expect = "a run after a commit is over the graph from before it"
+
+[[canary]]
+name = "d3-a-batchs-algorithm-runs-over-the-batch-befores-graph"
+gate = "D3"
+what = "what a statement kept of a graph for its algorithms outlives its own commit, so a batch of a CALL IN TRANSACTIONS runs over the graph as the batch before it found it"
+file = "crates/engram-graph/src/algo/graph.rs"
+old = '''
+        let era = if memoable { crate::interp::statement_run().map(|run| run.era) } else { None };
+'''
+new = '''
+        let era = if memoable { crate::interp::statement_run().map(|run| run.generation) } else { None };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_algorithm_run_again_sees_what_was_committed_since"
+fn = "a_batch_sees_what_the_batches_before_it_committed"
+expect = "a batch's algorithm ran over the graph from before the batches that stand"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_algorithm_run_again_sees_what_was_committed_since"
+fn = "a_statement_sees_what_it_wrote_directly_between_two_calls"
+expect = "the second call ran over the graph from before the write"

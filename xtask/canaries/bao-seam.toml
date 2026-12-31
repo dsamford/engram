@@ -71,12 +71,12 @@ fn = "transit_wraps_a_tenant_key_bound_to_its_identity"
 name = "d3-plain-http-to-openbao-is-taken-off-loopback"
 gate = "D3"
 what = "the client takes a plain http address off loopback, so the key manager's tokens and every wrapped key cross the network in the clear"
-file = "crates/engram-bao/src/client.rs"
+file = "crates/engram-observe/src/address.rs"
 old = '''
-        if !https && !loopback_http(&base) {
+    if !https && !here {
 '''
 new = '''
-        if !https && !loopback_http(&base) && base.is_empty() {
+    if !https && !here && authority.is_empty() {
 '''
 
 [[canary.must_fail]]

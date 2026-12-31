@@ -42,7 +42,7 @@ fn count_of(c: &BTreeMap<String, u64>, k: &str) -> u64 {
 }
 
 /// 4,000 :A with two integer properties: a column of either is charged
-/// 160,000 bytes for its slots, and at most 10,240 for its room.
+/// 320,000 bytes for its slots, and at most 20,480 for its room.
 fn corpus() -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
     let q = parse_statement("UNWIND range(0, 3999) AS i CREATE (:A {p: i, q: i * 2})").expect("parse");
@@ -70,7 +70,7 @@ fn a_column_pushed_out_by_another_is_counted_and_read_again() {
 
     // Room for one: each column pushes the other out, and is read again
     // from the label when it is wanted.
-    g.set_prop_column_budget(200_000);
+    g.set_prop_column_budget(400_000);
     let before = LET_GO.load(Ordering::Relaxed);
     let mut let_go = 0;
     for round in 0..3 {

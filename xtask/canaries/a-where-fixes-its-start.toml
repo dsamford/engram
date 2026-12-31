@@ -1,0 +1,166 @@
+# A start its WHERE fixes by an equality is registered as one its map fixes is
+# (ledger L-2483).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2483-a-wheres-equality-registers-nothing"
+gate = "D3"
+what = "a writing MATCH whose WHERE fixes its start registers nothing where an index or a constraint found it, so a node made meanwhile that it would have matched does not refuse the commit"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                let holds = where_.is_some() && graph.records_hop_reads() && q.may_write();
+'''
+new = '''
+                let holds = where_.is_none() && graph.records_hop_reads() && q.may_write();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_where_fixes_its_start_as_a_map_does"
+fn = "a_node_that_comes_to_match_refuses_the_commit"
+expect = "the verdicts that are wrong"
+
+[[canary]]
+name = "d3-l2483-the-rest-of-the-where-is-not-asked"
+gate = "D3"
+what = "a node made meanwhile refuses the commit for the equality alone, though the rest of the WHERE leaves it out"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let also: Vec<_> = self.also.iter().chain(end).cloned().collect();
+'''
+new = '''
+        let also: Vec<_> = self.also.iter().take(0).chain(end).cloned().collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_where_fixes_its_start_as_a_map_does"
+fn = "a_node_the_rest_of_the_where_leaves_out_refuses_nothing"
+expect = "the verdicts that are wrong"
+
+[[canary]]
+name = "d3-l2483-a-full-page-is-registered-without-its-end"
+gate = "D3"
+what = "one who takes the oldest of a queue is refused for every node added to its end"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                        PageEnd::At(end) => asked.iter().for_each(|a| a.hold(graph, Some(&end))),
+'''
+new = '''
+                        PageEnd::At(end) => asked.iter().for_each(|a| a.hold(graph, Some(&end).filter(|_| false))),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_where_fixes_its_start_as_a_map_does"
+fn = "a_page_is_changed_only_by_what_comes_before_its_end"
+expect = "the verdicts that are wrong"
+
+[[canary]]
+name = "d3-l2483-a-look-that-found-nothing-is-forgotten"
+gate = "D3"
+what = "a statement that looks whether there is a node and finds none registers nothing, so another made meanwhile does not refuse the one that makes it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        last < u64::BITS as usize && seen(&self.ran, first) && !seen(&self.found, last)
+'''
+new = '''
+        last < u64::BITS as usize && seen(&self.ran, first) && !seen(&self.found, last) && seen(&self.found, first)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_that_finds_nothing_is_held"
+fn = "a_look_that_found_nothing_is_refused_what_it_looked_for"
+expect = "the verdicts that are wrong"
+
+[[canary]]
+name = "d3-l2483-a-look-that-found-some-is-held"
+gate = "D3"
+what = "a statement that only looks and finds some is refused for every node added to what it looked at"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        last < u64::BITS as usize && seen(&self.ran, first) && !seen(&self.found, last)
+'''
+new = '''
+        last < u64::BITS as usize && seen(&self.ran, first)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_that_finds_nothing_is_held"
+fn = "a_look_that_found_some_is_refused_nothing_made"
+expect = "the verdicts that are wrong"
+
+[[canary]]
+name = "d3-l2483-a-count-of-none-is-forgotten"
+gate = "D3"
+what = "a count that is answered without its rows and is zero registers nothing"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if let (0, false, true, Some(w)) = (n, input.is_empty(), graph.records_hop_reads(), match_where) {
+'''
+new = '''
+    if let (-1, false, true, Some(w)) = (n, input.is_empty(), graph.records_hop_reads(), match_where) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_that_finds_nothing_is_held"
+fn = "a_look_that_found_nothing_is_refused_what_it_looked_for"
+expect = "the verdicts that are wrong"
+
+[[canary]]
+name = "d3-l2483-a-look-the-clause-loop-ran-is-forgotten"
+gate = "D3"
+what = "a look that no stage streams, a RETURN of everything, registers nothing where it found none"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    if found_none(pattern, &first, &rows) {
+'''
+new = '''
+                    if !rows.is_empty() && found_none(pattern, &first, &rows) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_that_finds_nothing_is_held"
+fn = "a_look_that_found_nothing_is_refused_what_it_looked_for"
+expect = "the verdicts that are wrong"
+
+[[canary]]
+name = "d3-l2483-a-look-among-factors-is-forgotten"
+gate = "D3"
+what = "of OPTIONAL MATCHes aggregated apart, one that found nothing registers nothing"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    let mut none = vec![!rows.is_empty() && graph.records_hop_reads(); factors.len()];
+'''
+new = '''
+    let mut none = vec![rows.is_empty() && graph.records_hop_reads(); factors.len()];
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_look_that_finds_nothing_is_held"
+fn = "a_look_that_found_nothing_is_refused_what_it_looked_for"
+expect = "the verdicts that are wrong"
+
+[[canary]]
+name = "d3-l2483-a-writing-list-takes-its-roads-room"
+gate = "D3"
+what = "a writing MATCH's list is registered before the road that seeks it asks for room, so one that fits once walks its label"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    asked.retain(|a| !a.by_a_list);
+'''
+new = '''
+                    asked.retain(|a| !a.by_a_list || a.fixed.1.len() > 1);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_writing_match_is_sought_by_its_wheres_list"
+fn = "a_list_that_fits_once_and_not_twice_is_sought"
+expect = "the list was not sought"

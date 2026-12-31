@@ -41,6 +41,7 @@ fn each_gauge_reads_the_memory_lines_figure_from_the_same_reading() {
         range_index_bytes: 88 * MB + 9,
         prop_columns: 40,
         prop_column_bytes: 512 * MB + 11,
+        rel_prop_bytes: 31 * MB + 7,
         prop_column_value_bytes: 300 * MB + 1,
         prop_column_aligned_bytes: 64 * MB + 2,
         prop_columns_unserved: 7,
@@ -57,6 +58,20 @@ fn each_gauge_reads_the_memory_lines_figure_from_the_same_reading() {
         adjacency_snapshot_bytes: 2 * MB,
         rel_populations: 2,
         rel_population_bytes: 150 * MB + 6,
+        path_trees: 4,
+        path_tree_bytes: 17 * MB + 5,
+        known_ends: 6,
+        known_end_bytes: 3 * MB + 8,
+        algo_results: 2,
+        algo_result_bytes: 9 * MB + 6,
+        kept_projections: 2,
+        kept_projection_bytes: 19 * MB + 7,
+        embedding_models: 0,
+        embedding_model_bytes: 0,
+        cached_statements: 900,
+        cached_statement_bytes: 41 * MB + 3,
+        kept_identities: 70_000,
+        kept_identity_bytes: 7 * MB + 9,
     };
     let building = BuildsInFlight {
         builds: 0,
@@ -139,6 +154,7 @@ fn each_gauge_reads_the_memory_lines_figure_from_the_same_reading() {
         ("engram_memory_range_index_bytes", n(report.range_index_bytes)),
         ("engram_memory_property_columns", 40),
         ("engram_memory_property_column_bytes", n(report.prop_column_bytes)),
+        ("engram_memory_relationship_property_bytes", n(report.rel_prop_bytes)),
         ("engram_memory_property_column_value_bytes", n(report.prop_column_value_bytes)),
         ("engram_memory_property_column_aligned_bytes", n(report.prop_column_aligned_bytes)),
         ("engram_memory_property_columns_unserved", 7),
@@ -167,7 +183,13 @@ fn each_gauge_reads_the_memory_lines_figure_from_the_same_reading() {
         + report.degree_table_bytes
         + report.change_log_bytes
         + report.adjacency_snapshot_bytes
-        + report.rel_population_bytes;
+        + report.rel_population_bytes
+        + report.path_tree_bytes
+        + report.known_end_bytes
+        + report.algo_result_bytes
+        + report.kept_projection_bytes
+        + report.cached_statement_bytes
+        + report.kept_identity_bytes;
     assert_eq!(g("engram_memory_unattributed_bytes"), n(rss - attributed));
     assert_eq!(figures.unattributed, n(rss - attributed));
 }

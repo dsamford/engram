@@ -1,0 +1,38 @@
+# An algorithm's result is kept for every session, so it is computed from what
+# is committed, under a gate of GraphLayer's.
+
+[[canary]]
+name = "d3-a-transactions-own-writes-are-kept-in-a-result"
+gate = "D3"
+what = "`mutate` runs in a transaction that has written, and the result it keeps for every session stays after a ROLLBACK"
+file = "crates/engram-graph/src/algo/proc.rs"
+old = '''
+        if mode == Mode::Mutate && self.in_txn_with_writes() {
+'''
+new = '''
+        if mode == Mode::Mutate && self.in_txn_with_writes() && false {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_kept_result_is_computed_from_what_is_committed"
+fn = "a_transaction_that_has_written_keeps_no_result"
+expect = "a result was kept over writes nobody committed"
+
+[[canary]]
+name = "d3-a-projection-forgets-the-writes-it-was-built-over"
+gate = "D3"
+what = "a projection built from rows by a batch that wrote and was undone is taken for one of committed data, and `mutate` keeps a result of it"
+file = "crates/engram-graph/src/algo/graph.rs"
+old = '''
+        let over_writes = self.in_txn_with_writes();
+'''
+new = '''
+        let over_writes = false;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_kept_result_is_computed_from_what_is_committed"
+fn = "a_projection_built_over_writes_keeps_no_result"
+expect = "a result was kept over writes nobody committed"

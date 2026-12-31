@@ -14,6 +14,10 @@
 //! three, and every type; before a relationship of the type is made, and
 //! after.
 //!
+//! Where the types' own table is not held, the side's untyped one gives the
+//! same three lists (ledger L-2781), and with neither a hop that only saves work
+//! by them goes without.
+//!
 //! In the crate because the second test has a node id minted past the bound,
 //! by an id reservation placed there, which no statement can do.
 
@@ -241,4 +245,152 @@ fn a_reading_of_a_kept_population_copies_none_of_its_lists() {
         Arc::ptr_eq(&first.0, &again.0) && Arc::ptr_eq(&first.1, &again.1) && Arc::ptr_eq(&first.2, &again.2),
         "keeping another population copied this one's lists"
     );
+}
+
+const FROM_UNTYPED: &str = "graph.relationship population read from the untyped adjacency table";
+const CARRIED_BACK: &str = "interp.hop's ends carried back from the nodes a sparse type leaves from";
+const WENT_WITHOUT: &str = "interp.hop went without a sparse type's starts: their table was asked of the build thread";
+
+/// `n` relationships `FEW`, 3,000 `MANY` and a `FEW` of some node to itself where
+/// there is more than one, over 500 nodes; the tables warmed, and `FEW`'s own out
+/// table let go of, as on a server that has a build thread and has not had to
+/// build it.
+fn beside_the_untyped(n: usize) -> (Graph, Vec<u64>) {
+    let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    let none = BTreeMap::new();
+    let ns: Vec<u64> = (0..500).map(|_| g.create_node(&["N".into()], &none).expect("node")).collect();
+    for i in 0..n {
+        g.create_rel(ns[i * 7 % 500], "FEW", ns[i * 13 % 500], &none).expect("few");
+    }
+    for i in 0..3_000usize {
+        g.create_rel(ns[i * 11 % 500], "MANY", ns[i * 3 % 500], &none).expect("many");
+    }
+    g.set_degree_table_after(0);
+    let _ = g.warm();
+    g.set_adj_build_on_thread(true);
+    let_go_of_few(&g);
+    (g, ns)
+}
+
+fn let_go_of_few(g: &Graph) {
+    let few = g.type_tokens_peek(&["FEW".to_string()]).expect("a minted type");
+    assert!(g.let_go_of_adj_table_for_test(b'O', &few), "the premise: FEW's own table was held");
+}
+
+/// What a graph that takes no table reads of the same store: the walk's.
+fn the_walks(g: &Graph, types: &[String]) -> Population {
+    let main = Graph::new(g.shared_store(), Realm(1), Namespace(1));
+    main.set_rel_seed_table_ask(false);
+    let (walked, c) = population(&main, types);
+    assert!(count(&c, WALKED) > 0, "the premise: it walks: {c:#?}");
+    walked
+}
+
+/// FROM THE UNTYPED TABLE, ELEMENT FOR ELEMENT THE WALK'S (ledger L-2781): for
+/// a type of one relationship and one of 16,384, the most a hop carries back;
+/// for two types; and again once a relationship was made and one deleted since
+/// the table was built.
+#[test]
+fn a_population_from_the_untyped_table_is_the_walks() {
+    for n in [1usize, 16_384] {
+        let (g, ns) = beside_the_untyped(n);
+        let few = vec!["FEW".to_string()];
+        let (from_untyped, c) = population(&g, &few);
+        assert_eq!(count(&c, WALKED), 0, "{n}: the graph's out side was walked with the untyped table held: {c:#?}");
+        assert_eq!(count(&c, FROM_UNTYPED), 1, "{n}: {c:#?}");
+        assert_eq!(from_untyped.0.len(), n, "{n}: the population holds others than the type's");
+        assert_eq!(from_untyped, the_walks(&g, &few), "{n}");
+        // Kept: the next reading reads nothing.
+        let (again, c) = population(&g, &few);
+        assert_eq!(again, from_untyped);
+        assert_eq!(count(&c, FROM_UNTYPED) + count(&c, WALKED), 0, "{n}: {c:#?}");
+
+        let made = g.create_rel(ns[3], "FEW", ns[3], &BTreeMap::new()).expect("one to itself");
+        let (after, c) = population(&g, &few);
+        assert!(after.0.contains(&made), "{n}: a relationship made since the table was built is not in the population");
+        assert_eq!(count(&c, WALKED), 0, "{n}: after a change: {c:#?}");
+        assert_eq!(after, the_walks(&g, &few), "{n}: after a change");
+        g.delete_rel(from_untyped.0[0]).expect("a delete");
+        let (after, _) = population(&g, &few);
+        assert_eq!(after.0.len(), n, "{n}: after a delete");
+        assert_eq!(after, the_walks(&g, &few), "{n}: after a delete");
+
+        let both = vec!["MANY".to_string(), "FEW".to_string()];
+        let (of_both, _) = population(&g, &both);
+        assert_eq!(of_both.0.len(), n + 3_000, "{n}: two types");
+        assert_eq!(of_both, the_walks(&g, &both), "{n}: two types");
+    }
+}
+
+/// BESIDE A WRITER OF THE TYPE every population holds what was committed before
+/// it was asked for, and nothing not yet begun as it was answered.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_population_beside_a_writer_misses_nothing_committed_before_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const MORE: usize = 400;
+    let (g, ns) = beside_the_untyped(64);
+    let (begun, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let few = vec!["FEW".to_string()];
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0..MORE {
+                begun.fetch_add(1, SeqCst);
+                g.create_rel(ns[i % 500], "FEW", ns[i * 17 % 500], &BTreeMap::new()).expect("few");
+                done.fetch_add(1, SeqCst);
+            }
+        });
+        loop {
+            let least = 64 + done.load(SeqCst);
+            let (pop, _, _) = g.rel_members(&few).expect("no fault").expect("within the entry budget");
+            let most = 64 + begun.load(SeqCst);
+            assert!((least..=most).contains(&pop.len()), "{} relationships, of {least} to {most}", pop.len());
+            assert!(pop.windows(2).all(|w| w[0] < w[1]), "one of them is there twice");
+            if least == 64 + MORE {
+                break;
+            }
+        }
+    });
+    assert_eq!(population(&g, &few).0, the_walks(&g, &few));
+}
+
+/// WITH NO TABLE HELD A HOP GOES WITHOUT THE SHORTCUT (ledger L-2781): it
+/// answers, walks no out side for a type of five relationships in a graph of
+/// 66,000, and has asked for the table; once that is built, the next statement
+/// carries, and answers the same.
+#[test]
+fn a_hop_goes_without_a_sparse_types_starts_until_their_table_is_built() {
+    let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    let one = |i: usize| BTreeMap::from([("id".to_string(), Value::Int(i as i64))]);
+    let node = |label: &str, i: usize| g.create_node(&[label.into()], &one(i)).expect("node");
+    let plans: Vec<u64> = (0..10).map(|i| node("Plan", i)).collect();
+    let steps: Vec<u64> = (0..400).map(|i| node("Step", i)).collect();
+    let none = BTreeMap::new();
+    for (i, s) in steps.iter().enumerate() {
+        g.create_rel(plans[i % 10], "OF_STEPS", *s, &none).expect("step");
+        if i % 80 == 0 {
+            g.create_rel(*s, "OF_ASKS", node("Ask", i), &one(i)).expect("ask");
+        }
+    }
+    for i in 0..66_000usize {
+        g.create_rel(plans[i % 10], "BESIDE", steps[i % 400], &none).expect("beside");
+    }
+    g.set_degree_table_after(0);
+    g.set_adj_build_on_thread(true);
+    let src = "MATCH (p:Plan)-[:OF_STEPS]->(s:Step)-[a:OF_ASKS]->(c:Ask) RETURN p.id AS p, s.id AS s, c.id AS c, a.id AS a ORDER BY p, s, c";
+    let ask = || {
+        let q = parse_statement(src).expect("parse");
+        let (r, c) = engram_observe::with_counters(|| run_query(&g, &q, BTreeMap::new()));
+        (r.expect("run").rows, c)
+    };
+    let (without, c) = ask();
+    assert_eq!(count(&c, WALKED), 0, "a large graph's out side was walked to save work: {c:#?}");
+    assert_eq!((count(&c, WENT_WITHOUT), count(&c, CARRIED_BACK)), (1, 0), "{c:#?}");
+    let id = |i: usize| Value::Int(i as i64);
+    let want: Vec<Vec<Value>> = (0..5).map(|k| k * 80).map(|i| vec![id(i % 10), id(i), id(i), id(i)]).collect();
+    assert_eq!(without, want);
+    assert!(g.bring_asked_adj_tables_current(&|| false).1 > 0, "the table was not asked of the build thread");
+    let (with, c) = ask();
+    assert_eq!((count(&c, WENT_WITHOUT), count(&c, CARRIED_BACK), count(&c, WALKED)), (0, 1, 0), "{c:#?}");
+    assert_eq!(with, want);
 }

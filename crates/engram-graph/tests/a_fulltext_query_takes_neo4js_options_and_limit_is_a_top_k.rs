@@ -144,14 +144,14 @@ fn an_option_the_query_cannot_honour_is_refused_by_name() {
             other => panic!("{options} must be refused, got {other:?}"),
         }
     }
-    // A query-time analyzer is not available, and silently using the one
-    // there is would match different documents.
+    // An analyzer there is none of: silently using the index's would match
+    // different documents.
     match try_run(
         &g,
-        "CALL db.index.fulltext.queryNodes('ft', 'rust', {analyzer: 'english'}) YIELD node RETURN node",
+        "CALL db.index.fulltext.queryNodes('ft', 'rust', {analyzer: 'french'}) YIELD node RETURN node",
     ) {
-        Err(RunError::Unsupported(why)) => assert!(why.contains("analyzer"), "{why}"),
-        other => panic!("a query-time analyzer must be refused, got {other:?}"),
+        Err(RunError::Unsupported(why)) => assert!(why.contains("analyzer `french`"), "{why}"),
+        other => panic!("an analyzer there is none of must be refused, got {other:?}"),
     }
 }
 
@@ -204,8 +204,10 @@ fn neo4js_default_OPTIONS_are_accepted() {
 fn an_analyzer_this_engine_does_not_have_is_refused() {
     let g = graph();
     for (options, names) in [
-        ("{indexConfig: {`fulltext.analyzer`: 'english'}}", "english"),
-        ("{indexConfig: {`fulltext.analyzer`: 'whitespace'}}", "whitespace"),
+        ("{indexConfig: {`fulltext.analyzer`: 'french'}}", "french"),
+        ("{indexConfig: {`fulltext.analyzer`: 'standard-folding'}}", "standard-folding"),
+        ("{indexConfig: {`fulltext.analyzer`: 'English'}}", "English"),
+        ("{indexConfig: {`fulltext.analyzer`: 1}}", "must be the name of an analyzer"),
         ("{indexConfig: {`fulltext.eventually_consistent`: 'no'}}", "eventually_consistent"),
         ("{indexConfig: {`fulltext.analyser`: 'standard'}}", "fulltext.analyser"),
         ("{indexProvider: 'vector-2.0'}", "indexProvider"),
@@ -223,7 +225,7 @@ fn an_analyzer_this_engine_does_not_have_is_refused() {
 fn SHOW_INDEXES_names_the_analyzer_that_is_applied() {
     let g = graph();
     run(&g, "CREATE FULLTEXT INDEX ft FOR (d:Doc) ON EACH [d.body]");
-    let res = run(&g, "SHOW INDEXES");
+    let res = run(&g, "SHOW INDEXES YIELD *");
     let at = res.columns.iter().position(|c| c == "options").expect("options column");
     let Value::Map(options) = &res.rows[0][at] else {
         panic!("{:?}", res.rows[0]);

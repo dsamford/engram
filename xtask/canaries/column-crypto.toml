@@ -99,10 +99,10 @@ gate = "D3"
 what = "a value bound under an alias by WITH or RETURN is taken to be computed from no encrypted property, so ORDER BY over an aliased salary is answered"
 file = "crates/engram-graph/src/columns.rs"
 old = '''
-                    next.insert(a.clone(), f);
+            bound.insert(name, f);
 '''
 new = '''
-                    next.insert(a.clone(), Flow { taint: BTreeSet::new(), ..f });
+            bound.insert(name, Flow { taint: BTreeSet::new(), ..f });
 '''
 
 [[canary.must_fail]]
@@ -246,10 +246,10 @@ gate = "D3"
 what = "what an arm read from another namespace returns is typed as values computed from nothing, so a property encrypted there reads as missing here instead of being refused by name"
 file = "crates/engram-graph/src/columns.rs"
 old = '''
-        Ok((returned.into_iter().map(|(k, f)| (k, peer(f))).collect(), rows))
+        Ok((returned.into_iter().map(|(k, f)| (k, peer(f, &self.steps))).collect(), rows))
 '''
 new = '''
-        Ok((returned.into_iter().map(|(k, f)| (k, peer(Flow { kind: Holds::Value, taint: BTreeSet::new(), entries: None, ..f }))).collect(), rows))
+        Ok((returned.into_iter().map(|(k, f)| (k, peer(Flow { kind: Holds::Value, taint: BTreeSet::new(), entries: None, ..f }, &self.steps))).collect(), rows))
 '''
 
 [[canary.must_fail]]

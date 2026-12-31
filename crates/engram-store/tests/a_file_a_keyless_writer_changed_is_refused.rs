@@ -273,6 +273,9 @@ fn a_sealed_stores_reader_rejects_a_block_hashed_without_its_key() {
     let (store, cache) = open(&d.0, Some(&ring)).expect("a fresh directory");
     populate(&store, &d.0, &cache);
     drop(store);
+    let (control, _) = open(&d.0, Some(&ring)).expect("the control: as it was written");
+    assert!(!control.scan_bodies_prefix(&rows(), b"L").is_empty(), "the control: the rows are read");
+    drop(control);
     let path = segment(&d.0);
     let mut file = std::fs::read(&path).expect("read");
     // A structural row moved to another node: its key is in the clear, so

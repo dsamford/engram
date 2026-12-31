@@ -1,0 +1,44 @@
+# What a program's own backup of its database is held to. Under a gate of
+# ServerSeam's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-program-is-not-told-that-a-backup-is-a-right"
+gate = "D3"
+what = "a program that backs up a database whose sessions authenticate goes past the refusal that says it is a right, asked for by statement and put on the record"
+file = "crates/engram-server/src/host.rs"
+old = '''
+        if self.inner.authenticates {
+            return Err(NotBackedUp::Authenticates);
+        }
+'''
+new = '''
+        if self.inner.authenticates && to.is_empty() {
+            return Err(NotBackedUp::Authenticates);
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_program_backs_its_running_database_up_and_a_close_ends_it"
+fn = "it_is_not_there_where_a_backup_is_a_right_nor_where_nothing_is_paged"
+expect = "it does not say how it is asked for"
+
+[[canary]]
+name = "d3-a-backup-on-demand-leaves-its-volume-nothing"
+gate = "D3"
+what = "a BACKUP STORE, and a program's own backup, fill the volume they are written to though a reserve was set; on the write-ahead log's volume that stops the server"
+file = "crates/engram-server/src/admin.rs"
+old = '''
+    room_for_a_backup(on, &source.paged_dir, source.reserve_bytes.map_or(unset, Reserve::Kept), to)
+'''
+new = '''
+    room_for_a_backup(on, &source.paged_dir, source.reserve_bytes.map_or(unset, |_| Reserve::Unasked), to)
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_program_backs_its_running_database_up_and_a_close_ends_it"
+fn = "one_without_room_for_its_reserve_is_not_begun"
+expect = "a backup that leaves its volume nothing was taken"

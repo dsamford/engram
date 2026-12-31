@@ -1,0 +1,96 @@
+# The commands' backups in the clear, and keys given for them. Under a gate of
+# ServerSeam's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-restore-clear-one-is-taken-though-keys-were-given"
+gate = "D3"
+what = "`restore` given keys takes a backup in the clear, which they prove nothing of, without being told to"
+file = "crates/engram-server/src/main.rs"
+old = '''
+    if keys && !args.iter().any(|a| a == "--accept-unproved") { InTheClear::Refused } else { InTheClear::Taken }
+'''
+new = '''
+    if keys && args.is_empty() { InTheClear::Refused } else { InTheClear::Taken }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_restore_given_keys_takes_no_backup_in_the_clear_unasked"
+fn = "a_backup_in_the_clear_is_refused_where_keys_are_given_and_nothing_is_written"
+expect = "restored under keys that prove nothing of it"
+
+[[canary]]
+name = "d3-restore-clear-one-is-refused-where-no-keys-were-given"
+gate = "D3"
+what = "`restore` without keys refuses the backup of a store that keeps its data in the clear"
+file = "crates/engram-server/src/main.rs"
+old = '''
+    if keys && !args.iter().any(|a| a == "--accept-unproved") { InTheClear::Refused } else { InTheClear::Taken }
+'''
+new = '''
+    if (keys || !args.is_empty()) && !args.iter().any(|a| a == "--accept-unproved") { InTheClear::Refused } else { InTheClear::Taken }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_restore_given_keys_takes_no_backup_in_the_clear_unasked"
+fn = "a_backup_in_the_clear_is_restored_without_keys_as_ever"
+expect = "plain: "
+
+[[canary]]
+name = "d3-restore-clear-a-verification-under-keys-is-silent-of-it"
+gate = "D3"
+what = "`verify-backup` given keys says of a backup in the clear that it is whole, and not that the keys prove nothing of it"
+file = "crates/engram-server/src/main.rs"
+old = '''
+    if !keys || mac != engram_server::backup::ManifestMac::Absent {
+'''
+new = '''
+    if !keys || mac == engram_server::backup::ManifestMac::Absent {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_restore_given_keys_takes_no_backup_in_the_clear_unasked"
+fn = "a_verification_given_keys_says_that_one_in_the_clear_is_not_proved"
+expect = "sealed false: "
+
+[[canary]]
+name = "d3-restore-clear-one-not-proved-ends-as-a-proved-one"
+gate = "D3"
+what = "`verify-backup` given keys says of a backup in the clear that it is not proved, and exits 0, which is all a script reads"
+file = "crates/engram-server/src/main.rs"
+old = '''
+    exit(NOT_PROVED)
+'''
+new = '''
+    exit(NOT_PROVED - 4)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_restore_given_keys_takes_no_backup_in_the_clear_unasked"
+fn = "a_verification_given_keys_says_that_one_in_the_clear_is_not_proved"
+expect = "another status than its own"
+
+[[canary]]
+name = "d3-restore-clear-one-not-checked-ends-as-a-checked-one"
+gate = "D3"
+what = "`verify-backup` that could not have a key says that what is under it was not checked, and exits 0, which is all a script reads"
+file = "crates/engram-server/src/main.rs"
+old = '''
+    if keys_unasked > 0 {
+        exit(NOT_CHECKED)
+'''
+new = '''
+    if keys_unasked > 0 && args.is_empty() {
+        exit(NOT_CHECKED)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_restore_given_keys_takes_no_backup_in_the_clear_unasked"
+fn = "a_verification_that_could_not_have_a_key_says_so_by_its_status_and_passes_once_it_can"
+expect = "a key that was away has another status"

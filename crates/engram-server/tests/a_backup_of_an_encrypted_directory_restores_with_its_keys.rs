@@ -212,7 +212,8 @@ fn a_sealed_backup_restores_with_its_keys_and_is_served_only_with_them() {
         lit(&r.p("keys/live.unlock")),
     ))
     .expect("parses");
-    assert!(prepare(&off, &target).is_err(), "a restored sealed directory was served in plaintext");
+    let said = prepare(&off, &target).err().expect("a restored sealed directory was served in plaintext");
+    assert!(said.contains("with encryption at rest off"), "refused for something else: {said}");
 }
 
 #[test]
@@ -489,4 +490,19 @@ fn a_plaintext_directory_backup_says_its_manifest_is_unauthenticated() {
     let v = verify_backup_with(&r.p("backup.wal"), None).expect("whole");
     assert!(!v.manifest.sealed);
     assert_eq!(v.mac, ManifestMac::Absent, "a manifest written without keys claimed a MAC");
+    // Restored, and the command says so first and last.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_engram-server"))
+        .arg("restore")
+        .arg("--from")
+        .arg(r.p("backup.wal"))
+        .arg("--data-dir")
+        .arg(r.p("restored"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run");
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    let line = said.lines().find(|l| l.contains("restored ")).expect("what it did");
+    assert!(line.starts_with("[engram-server] NOTHING AUTHENTICATED THIS BACKUP"), "not said first: {line}");
+    assert!(line.contains("can have written it"), "not said last: {line}");
 }

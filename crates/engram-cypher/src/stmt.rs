@@ -6,6 +6,14 @@
 //! `ON` arms, `FOREACH` as the conditional-write idiom (212 sites),
 //! `EXISTS {}` / `COUNT {}` subquery expressions, `CALL {}` subqueries.
 
+pub mod named;
+mod path_mode;
+
+pub use named::{ANY_OF, NameAt, NamePlace, NamedClause, NoName, SetOf, Which};
+pub use path_mode::PathMode;
+
+use engram_observe::counted;
+
 use crate::ast::Expr;
 
 /// A node pattern: `(var:Label1:Label2 {props})`.
@@ -112,6 +120,191 @@ pub struct PathPattern {
 pub struct Pattern {
     /// The paths.
     pub paths: Vec<PathPattern>,
+}
+
+/// `MATCH` of a pattern that repeats a part of itself written in brackets, or that
+/// has a selector before a path: `MATCH (a) ((x)-[r]->(y) WHERE x.v < y.v){2,5} (b)`,
+/// `MATCH SHORTEST 2 (a)-[:R]->+(b)`. A `MATCH` of anything else is a
+/// [`Clause::Match`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchPaths {
+    /// OPTIONAL?
+    pub optional: bool,
+    /// The paths. One only where it has a selector.
+    pub paths: Vec<PathMatch>,
+    /// The clause's own WHERE: what of the paths found is kept. A selector has
+    /// chosen by then.
+    pub where_: Option<Expr>,
+    /// What the session may see of the graph, where it may not see all of it.
+    pub seen: Option<PathSight>,
+}
+
+/// One path of a [`MatchPaths`]: a node, then steps, each to the node after it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathMatch {
+    /// `p = …`
+    pub var: Option<String>,
+    /// Which of the paths between two nodes are taken; all of them without one.
+    pub selector: Option<PathSelector>,
+    /// What may stand twice in it.
+    pub mode: PathMode,
+    /// The first node. One that says nothing where a repeated part begins the path.
+    pub start: NodePattern,
+    /// The steps. A repeated part ends at the node after it, one that says nothing
+    /// where the next step is a repeated part too.
+    pub steps: Vec<(PathStep, NodePattern)>,
+    /// A condition on what is searched, `((a)-[:R]->+(b) WHERE …)`: a path that
+    /// fails it is none a selector could take.
+    pub where_: Option<Expr>,
+}
+
+/// A step of a [`PathMatch`].
+#[allow(clippy::large_enum_variant)] // a handful a statement, each beside a node pattern as large
+#[derive(Debug, Clone, PartialEq)]
+pub enum PathStep {
+    /// A relationship, of a length or of none.
+    Hop(RelPattern),
+    /// A part in brackets, repeated.
+    Group(Box<PathGroup>),
+}
+
+/// `((x)-[r:R]->(y) WHERE …){min,max}`: a path written once and walked `min` to `max`
+/// times, each repetition beginning where the one before it ended.
+///
+/// Inside it a name is one node or one relationship, of the repetition; outside it is
+/// the list of them, one a repetition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathGroup {
+    /// The first node of a repetition.
+    pub start: NodePattern,
+    /// Its hops: one at least, each of one relationship.
+    pub hops: Vec<(RelPattern, NodePattern)>,
+    /// The fewest repetitions.
+    pub min: u64,
+    /// The most, or no bound.
+    pub max: Option<u64>,
+    /// Asked of each repetition.
+    pub where_: Option<Expr>,
+}
+
+/// Which of the paths between one first and one last node a path takes, the shortest
+/// before any longer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PathSelector {
+    /// This many paths: `SHORTEST k`, `ANY k`, `ANY SHORTEST`, `ANY`.
+    Paths(Expr),
+    /// All the paths of this many lengths: `SHORTEST k GROUPS`, `ALL SHORTEST`.
+    Lengths(Expr),
+}
+
+/// What a node and a relationship must be for the session to see them, each as a name
+/// and a condition on it; `None` where every one may be seen. The engine writes it for
+/// a session that may not see all, and the parser never.
+///
+/// It is asked of every node and relationship the walk meets before anything else is:
+/// one that may not be seen is not there. So a selector chooses among the paths the
+/// session sees, and no condition of the statement is asked of a hidden node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathSight {
+    /// Of a node.
+    pub node: Option<(String, Expr)>,
+    /// Of a relationship.
+    pub rel: Option<(String, Expr)>,
+}
+
+impl PathGroup {
+    /// The names it binds, each to one node or one relationship inside it.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.start.var.iter().chain(self.hops.iter().flat_map(|(r, n)| r.var.iter().chain(n.var.iter())))
+    }
+}
+
+impl PathMatch {
+    /// Its parts in brackets.
+    pub fn groups(&self) -> impl Iterator<Item = &PathGroup> {
+        self.steps.iter().filter_map(|(step, _)| match step {
+            PathStep::Group(g) => Some(g.as_ref()),
+            PathStep::Hop(_) => None,
+        })
+    }
+
+    /// The names it binds outside its repeated parts.
+    pub fn own_names(&self) -> impl Iterator<Item = &String> {
+        self.var.iter().chain(self.start.var.iter()).chain(self.steps.iter().flat_map(|(step, node)| {
+            let rel = match step {
+                PathStep::Hop(r) => r.var.as_ref(),
+                PathStep::Group(_) => None,
+            };
+            rel.into_iter().chain(node.var.iter())
+        }))
+    }
+}
+
+/// An expression of a [`MatchPaths`], and the repeated part it stands in, whose names
+/// are single there.
+pub type PathExpr<'m> = (&'m Expr, Option<&'m PathGroup>);
+
+impl MatchPaths {
+    /// The names the clause binds: its paths', and each repeated part's as a list.
+    pub fn binds(&self) -> impl Iterator<Item = &String> {
+        self.paths.iter().flat_map(|p| p.own_names().chain(p.groups().flat_map(PathGroup::names)))
+    }
+
+    /// The maps of its nodes and relationships.
+    pub fn maps(&self) -> Vec<PathExpr<'_>> {
+        let mut out: Vec<PathExpr<'_>> = Vec::new();
+        for p in &self.paths {
+            out.extend(p.start.props.iter().map(|e| (e, None)));
+            for (step, node) in &p.steps {
+                match step {
+                    PathStep::Hop(r) => out.extend(r.props.iter().map(|e| (e, None))),
+                    PathStep::Group(g) => {
+                        let g = g.as_ref();
+                        out.extend(g.start.props.iter().map(|e| (e, Some(g))));
+                        for (r, n) in &g.hops {
+                            out.extend(r.props.iter().chain(n.props.iter()).map(|e| (e, Some(g))));
+                        }
+                    }
+                }
+                out.extend(node.props.iter().map(|e| (e, None)));
+            }
+        }
+        out
+    }
+
+    /// Its conditions: each repeated part's, each path's own, and the clause's.
+    pub fn wheres(&self) -> Vec<PathExpr<'_>> {
+        fn each(r: &RelPattern) -> Option<&Expr> {
+            r.each.as_ref().map(|(_, e)| e)
+        }
+        let mut out: Vec<PathExpr<'_>> = Vec::new();
+        for p in &self.paths {
+            for (step, _) in &p.steps {
+                match step {
+                    PathStep::Hop(r) => out.extend(each(r).map(|e| (e, None))),
+                    PathStep::Group(g) => {
+                        let g = g.as_ref();
+                        out.extend(g.hops.iter().filter_map(|(r, _)| each(r)).chain(g.where_.iter()).map(|e| (e, Some(g))));
+                    }
+                }
+            }
+            out.extend(p.where_.iter().map(|e| (e, None)));
+        }
+        out.extend(self.where_.iter().map(|e| (e, None)));
+        out
+    }
+
+    /// Every expression the statement wrote in it: its maps, its conditions and its
+    /// selectors' counts. Not [`MatchPaths::seen`], which the engine wrote.
+    pub fn exprs(&self) -> Vec<PathExpr<'_>> {
+        let mut out = self.maps();
+        out.extend(self.wheres());
+        out.extend(self.paths.iter().filter_map(|p| match &p.selector {
+            Some(PathSelector::Paths(k) | PathSelector::Lengths(k)) => Some((k, None)),
+            None => None,
+        }));
+        out
+    }
 }
 
 /// A projection item: `expr AS alias` (alias mandatory in WITH for
@@ -223,6 +416,58 @@ pub enum RemoveItem {
     },
 }
 
+/// `IN [[n] CONCURRENT] TRANSACTIONS [OF n ROWS] [ON ERROR ..] [REPORT STATUS AS s]` behind a
+/// CALL's braces: its rows a batch a
+/// transaction (ledger L-2211). Every expression of it is the statement's and no row's: the
+/// parser takes none that reads the graph, and a name of a row is unknown to it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Batches {
+    /// `CONCURRENT`: how many may run at once is said, here or by `at_once`.
+    pub concurrent: bool,
+    /// The `n` before `CONCURRENT`.
+    pub at_once: Option<Expr>,
+    /// `OF n ROWS`: the rows each transaction takes; `None` for Neo4j's default, 1,000.
+    pub rows: Option<Expr>,
+    /// `ON ERROR ..`: what becomes of the statement where a batch fails.
+    pub on_error: OnError,
+    /// `ON ERROR RETRY ..`: a batch another session's commit undid is tried again until the
+    /// statement's time for it is up, and only then does `on_error` decide.
+    pub retries: bool,
+    /// The seconds of `RETRY [FOR] n SECONDS`; `None` for the default.
+    pub retry_for: Option<Expr>,
+    /// `REPORT STATUS AS s`: the name each row's batch is told by.
+    pub status: Option<String>,
+}
+
+/// What a `CALL { .. } IN TRANSACTIONS` does with a batch that fails, which is
+/// undone whole in every case: `ON ERROR ..`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnError {
+    /// The statement ends with the error; the batches before it stand.
+    #[default]
+    Fail,
+    /// Its rows go on, with null for what the body returns, and the next batch
+    /// runs.
+    Continue,
+    /// Its rows go on so, and every row after them; no further batch runs.
+    Break,
+}
+
+impl Batches {
+    /// Every expression of it: what reads, checks or holds a clause's expressions reads, checks
+    /// and holds these.
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let Batches { concurrent: _, at_once, rows, on_error: _, retries: _, retry_for, status: _ } = self;
+        at_once.iter().chain(rows).chain(retry_for)
+    }
+
+    /// [`Batches::exprs`], to be rewritten.
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let Batches { concurrent: _, at_once, rows, on_error: _, retries: _, retry_for, status: _ } = self;
+        at_once.iter_mut().chain(rows).chain(retry_for)
+    }
+}
+
 /// One clause.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Clause {
@@ -303,24 +548,39 @@ pub enum Clause {
         /// The namespace.
         namespace: u32,
     },
-    /// CALL [(imports)] { subquery } [IN TRANSACTIONS].
+    /// `FINISH`: the statement ends here, everything before it done, and
+    /// answers no row and no column. Only ever a statement's last clause, and
+    /// only after a clause a statement could not end with: after an update it
+    /// says nothing, and the parser leaves it out.
+    Finish,
+    /// CALL [(imports)] { subquery } [IN .. TRANSACTIONS ..].
     CallSubquery {
         /// The subquery.
         query: Box<Query>,
-        /// `IN TRANSACTIONS`.
-        in_transactions: bool,
-        /// `OF n ROWS`: the rows each of its transactions takes; `None` for
-        /// Neo4j's default, 1,000, and for a CALL not `IN TRANSACTIONS`
-        /// (ledger L-2211).
-        rows_per_transaction: Option<Expr>,
+        /// `IN TRANSACTIONS` and what follows it; `None` for a CALL of the
+        /// statement's own transaction.
+        batches: Option<Box<Batches>>,
         /// The Cypher-5 scoped import list (`CALL (a, b) { … }`); empty for
         /// the classic form, which imports via WITH inside.
         imports: Vec<String>,
+        /// `OPTIONAL CALL`: a row its body gives none for stays, with a null
+        /// for each column the body returns, as after an `OPTIONAL MATCH`.
+        optional: bool,
     },
     /// `MATCH (v…) SEARCH v IN (… INDEX name FOR expr …) [SCORE AS s]` —
     /// Cypher 25's search clause together with the MATCH it belongs to.
     /// Boxed: it is the largest clause and the rarest.
     Search(Box<Search>),
+    /// `MATCH` of a pattern that repeats a part in brackets, or that chooses among its
+    /// paths. A clause of its own, and boxed as a SEARCH is: whatever answers a
+    /// [`Clause::Match`] never meets it.
+    MatchPaths(Box<MatchPaths>),
+    /// A clause with a label, a type or a property name chosen at run time,
+    /// `(n:$($label))` ([`named`]). A clause of its own, as those are: none
+    /// that reads a pattern meets one with a name it does not know. A run puts
+    /// in the names its parameters give before anything else reads the
+    /// statement, so what is left of these there takes a name from a row.
+    Named(Box<NamedClause>),
     /// CALL proc.name(args) [YIELD a, b AS c] [WHERE …].
     CallProcedure {
         /// Dot-joined lower-cased name.
@@ -340,8 +600,9 @@ pub enum Clause {
 /// listing's rows: the YIELD as a `WITH`, whose shape it shares.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ShowTail {
-    /// `YIELD`'s columns as `(column, alias)`; `None` for `YIELD *` or a
-    /// bare `WHERE` (every column, in the listing's order).
+    /// `YIELD`'s columns as `(column, alias)`; `None` for `YIELD *`: every
+    /// column, in the listing's order. Without a `YIELD` they are the few the
+    /// listing then answers (`clause/catalogue.rs`).
     pub yields: Option<Vec<(String, Option<String>)>>,
     /// `ORDER BY`.
     pub order: Vec<OrderItem>,
@@ -368,9 +629,17 @@ impl ShowTail {
     /// the read-only listing it is — by the Bolt server's authorization and
     /// read access mode, by the nested-run check, by the engine's access
     /// enforcer and column check — and a tail that could reach the graph
-    /// would run past every one of those judgements. The parser refuses such
+    /// would run past every one of those judgements. So would one that sends
+    /// a text to an embedding provider. The parser refuses such
     /// a tail, and the engine holds a tail to this again before it runs it.
     pub fn refusal(&self) -> Option<&'static str> {
+        let mut does = Effects::default();
+        self.order.iter().for_each(|o| does.expr(&o.expr));
+        [&self.skip, &self.limit, &self.where_].into_iter().for_each(|e| does.opt(e.as_ref()));
+        self.rest.iter().for_each(|c| does.clause(c));
+        if does.functions.contains("ai.text.embed") {
+            return Some("a SHOW tail that sends nothing to an embedding provider: no ai.text.embed in a listing's tail");
+        }
         let reads = |e: &Expr| e.has_subquery();
         let projects = |p: &Projection| {
             p.items.iter().any(|i| reads(&i.expr))
@@ -474,6 +743,10 @@ pub struct SearchFilter {
 /// null row, a restricted session may run it where it may not call a
 /// procedure, and a statement ending in it must still end in RETURN.
 ///
+/// In place of the node a relationship may stand, `()-[r:T]->()`, between two
+/// nodes the pattern says nothing of: `v` is then a relationship, found once
+/// whichever way it is drawn, and the index is one over relationships.
+///
 /// Per input row the index answers its top `limit` for `query` among the
 /// rows passing `filters` (tested inside the index); the MATCH's labels,
 /// property map and WHERE clauses — before or after SEARCH, `post` holds
@@ -483,7 +756,10 @@ pub struct SearchFilter {
 pub struct Search {
     /// `OPTIONAL MATCH`: a row with nothing left binds nulls.
     pub optional: bool,
-    /// The binding variable: the MATCH's single node.
+    /// Whether what it binds is a relationship, and no node.
+    pub on_relationships: bool,
+    /// The binding variable: the MATCH's single node, or its single
+    /// relationship.
     pub var: String,
     /// The index kind.
     pub kind: SearchKind,
@@ -499,12 +775,14 @@ pub struct Search {
     pub limit: Expr,
     /// `SCORE AS`: the variable the score binds, if any.
     pub score: Option<String>,
-    /// The post-filter: the MATCH's labels and properties, and both WHEREs.
+    /// The post-filter: the MATCH's labels, or its type, and its properties,
+    /// and both WHEREs.
     pub post: Option<Expr>,
 }
 
 impl Search {
-    /// The variables the clause binds: the node, then the score.
+    /// The variables the clause binds: the node or relationship, then the
+    /// score.
     pub fn binds(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.var).chain(self.score.iter())
     }
@@ -528,9 +806,36 @@ pub enum SubqueryBody {
         pattern: Pattern,
         /// The filter.
         where_: Option<Expr>,
+        /// Whether it was written as a pattern predicate, `WHERE (a)-->(b:B|C)`,
+        /// and no `EXISTS { … }`. The parser writes one with a condition of its
+        /// own as the EXISTS that holds it. It answers as that does, but may
+        /// name no variable that is not bound already, as no pattern predicate
+        /// may.
+        bare: bool,
     },
     /// A full subquery.
     Query(SingleQuery),
+}
+
+/// The body of a `COLLECT { … }`, or of a `COUNT { … }` over a `UNION`: a
+/// query whose every arm ends in a `RETURN` of named columns, and what is made
+/// of its rows. Kept apart from [`SubqueryBody`], whose readers look for a
+/// pattern they can answer another way: nothing answers this but a run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowsBody {
+    /// What the rows are made into.
+    pub gives: Gives,
+    /// The query. It writes nothing, and begins with no `USE`.
+    pub query: Query,
+}
+
+/// What a subquery's rows are made into ([`RowsBody`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gives {
+    /// `COLLECT`: the list of their one column's values, nulls among them.
+    List,
+    /// `COUNT`: how many there are.
+    Count,
 }
 
 /// A single (non-UNION) query: clauses in order.
@@ -596,6 +901,10 @@ pub enum SchemaCmd {
         props: Vec<String>,
         /// The OPTIONS map, uninterpreted here.
         options: Option<Expr>,
+        /// The relationship form, `FOR ()-[r:T|U]-()`: `labels` then holds
+        /// relationship TYPES, and the index is over the relationships of any
+        /// of them (`db.index.fulltext.queryRelationships`).
+        on_relationships: bool,
     },
     /// `CREATE TRIGRAM INDEX <name> FOR (n:Label) ON (n.prop)`.
     ///
@@ -632,7 +941,21 @@ pub enum SchemaCmd {
         /// The OPTIONS map, uninterpreted here.
         options: Option<Expr>,
     },
-    /// `CREATE POINT INDEX …`, `CREATE LOOKUP INDEX …`, or a relationship
+    /// `CREATE POINT INDEX [name] [IF NOT EXISTS] FOR (n:Label) ON (n.prop)
+    /// [OPTIONS {…}]`: a node's points by where they are.
+    CreatePointIndex {
+        /// The index's name, if given.
+        name: Option<String>,
+        /// Whether `IF NOT EXISTS` was given.
+        if_not_exists: bool,
+        /// The label.
+        label: String,
+        /// The property.
+        prop: String,
+        /// The OPTIONS map, uninterpreted here.
+        options: Option<Expr>,
+    },
+    /// `CREATE LOOKUP INDEX …`, or a relationship `CREATE POINT INDEX …` or
     /// `CREATE TEXT INDEX …`: a Neo4j index Engram has nothing to build for.
     /// Read whole, so that running it refuses it by name with the reason
     /// rather than as a syntax error. (A node `CREATE TEXT INDEX` is a
@@ -659,7 +982,7 @@ pub enum SchemaCmd {
         /// Whether this indexes relationships rather than nodes.
         on_relationships: bool,
     },
-    /// `CREATE CONSTRAINT [name] FOR (n:Label) REQUIRE n.prop IS UNIQUE|IS NOT NULL`,
+    /// `CREATE CONSTRAINT [name] FOR (n:Label) REQUIRE n.prop IS UNIQUE|IS NOT NULL|IS :: T`,
     /// or the relationship form `FOR ()-[r:TYPE]-() REQUIRE r.prop IS …`.
     CreateConstraint {
         /// The constraint name, if given.
@@ -673,6 +996,9 @@ pub enum SchemaCmd {
         props: Vec<String>,
         /// What is required.
         kind: ConstraintKind,
+        /// The type required: `Some` for [`ConstraintKind::Typed`], and for
+        /// no other kind.
+        of_type: Option<crate::types::constraint::PropertyType>,
         /// Whether this constrains relationships rather than nodes. The scope
         /// is carried all the way to enforcement — a rel constraint validated
         /// against the node population (or the reverse) would silently never
@@ -687,7 +1013,9 @@ pub enum SchemaCmd {
         /// or `INDEXES` for `SHOW VECTOR INDEXES` and its kind.
         subject: String,
         /// The index type a `SHOW <type> INDEXES` narrows to, upper-case
-        /// (`VECTOR`, `RANGE`, `FULLTEXT`, …); `None` for every type.
+        /// (`VECTOR`, `RANGE`, `FULLTEXT`, …), or the kind a `SHOW <kind>
+        /// CONSTRAINTS` does (`NODE KEY`, `clause/show_kinds.rs`); `None` for
+        /// every one.
         kind: Option<String>,
         /// Whether anything followed the subject (YIELD/WHERE/RETURN…).
         tail: bool,
@@ -696,6 +1024,9 @@ pub enum SchemaCmd {
         /// projection silently ignored.
         then: Option<Box<ShowTail>>,
     },
+    /// `SHOW TRANSACTIONS` and `TERMINATE TRANSACTIONS`: asked of the server
+    /// that runs them. A graph refuses it.
+    Transactions(Box<crate::clause::TransactionsCmd>),
     /// `DROP INDEX name [IF EXISTS]`.
     DropIndex {
         /// The name.
@@ -721,6 +1052,8 @@ pub enum ConstraintKind {
     NotNull,
     /// `IS NODE KEY` — every property required AND the tuple unique.
     NodeKey,
+    /// `IS :: T` — the property, where there is one, is of a type.
+    Typed,
 }
 
 /// The kind of index a planner hint names: `USING INDEX`, which any kind
@@ -792,6 +1125,15 @@ pub enum Stmt {
 }
 
 impl Stmt {
+    /// Whether it may wait to try a batch again: `CALL { .. } IN TRANSACTIONS ON ERROR RETRY`,
+    /// which stands at a statement's own level alone.
+    pub fn retries_its_batches(&self) -> bool {
+        let Stmt::Query(Query::Single(q)) = self else {
+            return false;
+        };
+        q.clauses.iter().any(|c| matches!(c, Clause::CallSubquery { batches: Some(b), .. } if b.retries))
+    }
+
     /// Whether this statement CAN write — decided from its syntax, before
     /// it runs. `false` is a promise: no clause in it, at any nesting, is an
     /// updating clause, and no procedure it calls is one that mutates.
@@ -914,7 +1256,7 @@ impl Effects {
                 self.expr(source);
                 updates.iter().for_each(|u| self.clause(u));
             }
-            Clause::Use { .. } => {}
+            Clause::Use { .. } | Clause::Finish => {}
             // A SEARCH reads its index; what it evaluates is its query, its
             // in-index filters' operands, its window and its post-filter.
             Clause::Search(s) => {
@@ -924,7 +1266,16 @@ impl Effects {
                 self.expr(&s.limit);
                 self.opt(s.post.as_ref());
             }
-            Clause::CallSubquery { query, .. } => self.query(query),
+            Clause::MatchPaths(m) => m.exprs().into_iter().for_each(|(e, _)| self.expr(e)),
+            Clause::Named(n) => {
+                n.places.iter().for_each(|p| self.expr(&p.name));
+                self.procedures.extend(n.called.map(str::to_string));
+                self.clause(&n.clause);
+            }
+            Clause::CallSubquery { query, batches, .. } => {
+                self.query(query);
+                batches.iter().flat_map(|b| b.exprs()).for_each(|e| self.expr(e));
+            }
             Clause::CallProcedure { name, args, where_, .. } => {
                 self.procedures.insert(name.clone());
                 self.calls.push((name.clone(), args.iter().map(ArgForm::of).collect()));
@@ -946,7 +1297,8 @@ impl Effects {
     }
 
     fn projection(&mut self, p: &Projection) {
-        p.items.iter().for_each(|i| self.expr(&i.expr));
+        // `reads`: what the statement asks, and no `count` that nobody wrote.
+        p.items.iter().for_each(|i| self.expr(i.reads()));
         p.order.iter().for_each(|o| self.expr(&o.expr));
         self.opt(p.skip.as_ref());
         self.opt(p.limit.as_ref());
@@ -1043,12 +1395,13 @@ impl Effects {
                 self.expr(map);
             }
             Expr::ExistsSub(body) | Expr::CountSub(body) => match body.as_ref() {
-                SubqueryBody::Pattern { pattern, where_ } => {
+                SubqueryBody::Pattern { pattern, where_, bare: _ } => {
                     self.pattern(pattern);
                     self.opt(where_.as_ref());
                 }
                 SubqueryBody::Query(q) => self.single(q),
             },
+            Expr::RowsSub(body) => self.query(&body.query),
         }
     }
 }
@@ -1062,6 +1415,93 @@ impl Stmt {
             Stmt::Query(q) => q.effects(),
             Stmt::Schema(_) | Stmt::Admin(_) => Effects::default(),
         }
+    }
+}
+
+impl Effects {
+    /// Whether an embedding provider is among what it calls.
+    pub fn asks_a_provider(&self) -> bool {
+        self.functions.contains("ai.text.embed") || self.procedures.contains("ai.text.embedbatch")
+    }
+}
+
+/// [`Expr::asks_a_provider`] of a subquery, a pattern predicate or a pattern
+/// comprehension: of everything it holds.
+pub(crate) fn subquery_asks_a_provider(e: &Expr) -> bool {
+    counted!("cypher.a subquery's names were gathered to tell whether it asks a provider");
+    let mut does = Effects::default();
+    does.expr(e);
+    does.asks_a_provider()
+}
+
+/// Whether a subquery, a pattern predicate or a pattern comprehension calls
+/// `rand()` or `randomUUID()` anywhere in it: [`Expr::draws`] of what it
+/// holds. False for any other expression.
+pub(crate) fn subquery_draws(e: &Expr) -> bool {
+    match e {
+        Expr::ExistsSub(body) | Expr::CountSub(body) => match body.as_ref() {
+            SubqueryBody::Pattern { pattern, where_, bare: _ } => {
+                pattern.paths.iter().any(PathPattern::draws) || where_.as_ref().is_some_and(Expr::draws)
+            }
+            SubqueryBody::Query(q) => q.draws(),
+        },
+        Expr::RowsSub(body) => body.query.arms().iter().any(SingleQuery::draws),
+        Expr::PatternPredicate(path) => path.draws(),
+        Expr::PatternComp { path, filter, map } => {
+            path.draws() || filter.as_deref().is_some_and(Expr::draws) || map.draws()
+        }
+        _ => false,
+    }
+}
+
+impl PathPattern {
+    /// Whether an inline map or a hop's own predicate draws ([`Expr::draws`]).
+    pub fn draws(&self) -> bool {
+        self.start.props.as_ref().is_some_and(Expr::draws)
+            || self.hops.iter().any(|(r, n)| {
+                r.props.as_ref().is_some_and(Expr::draws)
+                    || r.each.as_ref().is_some_and(|(_, e)| e.draws())
+                    || n.props.as_ref().is_some_and(Expr::draws)
+            })
+    }
+}
+
+impl Projection {
+    /// Whether an item, a sort key, the SKIP or the LIMIT draws.
+    pub fn draws(&self) -> bool {
+        self.items.iter().any(|i| i.expr.draws())
+            || self.order.iter().any(|o| o.expr.draws())
+            || self.skip.as_ref().is_some_and(Expr::draws)
+            || self.limit.as_ref().is_some_and(Expr::draws)
+    }
+}
+
+impl Clause {
+    /// Whether anything this clause evaluates draws ([`Expr::draws`]). The
+    /// clauses of a read allocate nothing: this is asked of every statement.
+    pub fn draws(&self) -> bool {
+        match self {
+            Clause::Match { pattern, where_, .. } => {
+                pattern.paths.iter().any(PathPattern::draws) || where_.as_ref().is_some_and(Expr::draws)
+            }
+            Clause::Unwind { expr, .. } => expr.draws(),
+            Clause::With { proj, where_ } => proj.draws() || where_.as_ref().is_some_and(Expr::draws),
+            Clause::Return { proj } => proj.draws(),
+            other => {
+                let does = other.effects();
+                does.functions.contains("rand")
+                    || does.functions.contains("randomuuid")
+                    // Read as often as it stands there, and never kept.
+                    || does.procedures.contains(crate::clause::LOAD_CSV)
+            }
+        }
+    }
+}
+
+impl SingleQuery {
+    /// Whether any clause draws ([`Clause::draws`]).
+    pub fn draws(&self) -> bool {
+        self.clauses.iter().any(Clause::draws)
     }
 }
 
@@ -1133,6 +1573,14 @@ impl Query {
         }
     }
 
+    /// Its arms in order: the one query, or a union's.
+    pub fn arms(&self) -> &[SingleQuery] {
+        match self {
+            Query::Single(q) => std::slice::from_ref(q),
+            Query::Union { arms, .. } => arms,
+        }
+    }
+
     /// See [`Stmt::may_write`].
     pub fn may_write(&self) -> bool {
         match self {
@@ -1158,9 +1606,11 @@ impl Clause {
         match self {
             Clause::Match { .. }
             | Clause::Search(_)
+            | Clause::MatchPaths(_)
             | Clause::Unwind { .. }
             | Clause::With { .. }
             | Clause::Use { .. }
+            | Clause::Finish
             | Clause::Return { .. } => false,
             Clause::Create { .. }
             | Clause::Merge { .. }
@@ -1169,6 +1619,7 @@ impl Clause {
             | Clause::Delete { .. }
             | Clause::Foreach { .. } => true,
             Clause::CallSubquery { query, .. } => query.may_write(),
+            Clause::Named(n) => n.clause.may_write(),
             Clause::CallProcedure { name, .. } => !procedure_is_read_only(name),
         }
     }

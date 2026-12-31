@@ -12,21 +12,23 @@ faster, and says what the figures do not show.
 
 ## The current standing
 
-> Engram's figures are from a build made shortly before 0.3.0. The [release notes](../release-notes.md#changed-after-the-benchmark)
-> list what changed after it.
+> Engram's figures are from a build of 28 December 2026, made before 0.3.2. **0.3.2 itself has not been benchmarked.** The full
+> benchmark comes with 0.3.3.
 
 Engram beside Neo4j 5.26.31 Community and PostgreSQL 17.11, each alone in a 40-CPU, 140 GiB container on the same type of
 server. <!-- publish:headline:BEGIN -->Engram answered every query it was given<!-- publish:headline:END -->.
 [Three engines at SF3 and SF10](./three-engines-sf3-sf10.md) has the tables, the method and the gaps. In brief:
 
-- **LSQB**, counting patterns: Engram is the fastest on all nine queries at SF3, typically 57 times faster than Neo4j and
+- **LSQB**, counting patterns: Engram is the fastest on all nine queries at SF3, typically 55 times faster than Neo4j and
   7 times faster than PostgreSQL.
 - **SNB Business Intelligence**: faster than Neo4j on 18 of 20 queries at SF3 and 16 of 17 at SF10, and than PostgreSQL
-  on 14 of 22 at SF3 and 12 of 22 at SF10. PostgreSQL leads the heavy joins.
-- **SNB Interactive**: no count, because five of its queries have no published figure.
+  on 14 of 22 at SF3 and 12 of 22 at SF10. PostgreSQL leads the heavy joins, by far on BI 8 and BI 17.
+- **SNB Interactive**: faster than Neo4j on 12 of 20 queries at SF3 and 13 of 20 at SF10, and than PostgreSQL on 8 of 20 at SF3
+  and 14 of 20 at SF10.
 - **FinBench**: the mixed result. At SF1 Engram is faster than Neo4j on 8 of 12 queries and than PostgreSQL on 8 of 11. Both
   beat it on the transfer paths.
-- **Serving under load**: 7,836 read requests a second at SF3 with 64 clients, against 3,408 on Neo4j and 1,450 on PostgreSQL.
+- **Serving under load**: 7,602 read requests a second at SF3 with 64 clients, against 3,408 on Neo4j and 1,450 on PostgreSQL.
+  With many clients writing, both others are ahead on most profiles.
 
 These are not official LDBC results; the comparison page says what that means.
 
@@ -109,8 +111,7 @@ it here and elsewhere in this book, follows one rule.
    rows both engines answered with the same row count; the rest of M are the
    rows it loses and the level ones. "Typically N×" is the geometric mean, over
    the same M rows, of the other engine's time divided by Engram's, taken from
-   the pass the tables show (the first recorded pass); above 1× Engram is
-   faster.
+   the medians the tables show; above 1× Engram is faster.
 5. **Excluded rows are counted apart.** Where PostgreSQL answers from a table
    LDBC's scripts build before the timer starts, its time is shown, marked, and
    not compared: the row is outside M. A query an engine cannot run as written —
@@ -121,8 +122,7 @@ it here and elsewhere in this book, follows one rule.
 
 ## What these numbers do not say
 
-- **One start at SF10.** The spread between starts is not known there. At SF3 and SF1, Engram's
-  figures rest on three.
+- **Few starts.** Engram's figures rest on three starts at SF3 and SF1, two at SF10, and one for LSQB at SF10.
 - **SF10 is the largest size run.** SF30 and SF100 have not been.
 - **Neo4j is the Community edition**, which runs each query on one thread. Its
   Enterprise parallel runtime was not measured.

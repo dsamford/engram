@@ -90,6 +90,21 @@ pub struct TxOptions {
     /// transaction. It writes nothing, and names no point: its statements
     /// and its commit hand back no bookmark.
     pub as_of: Option<String>,
+    /// How long the transaction may take, from its opening on: past it the
+    /// statement running is stopped, and nothing it wrote is published
+    /// ([`ErrorCode::StatementTimedOut`]), nor by a commit asked for past it. It
+    /// shortens the database's own `statement_timeout` and never lengthens it:
+    /// given a longer one, the whole transaction has that. Looked at as
+    /// [`RunOptions::timeout`] is.
+    pub timeout: Option<std::time::Duration>,
+}
+
+/// `timeout` as the engine is told it: whole milliseconds, never none.
+fn told_timeout(extras: &mut BTreeMap<String, Engine>, timeout: Option<std::time::Duration>) {
+    if let Some(t) = timeout {
+        let ms = i64::try_from(t.as_millis()).unwrap_or(i64::MAX).max(1);
+        extras.insert("tx_timeout".to_string(), Engine::Int(ms));
+    }
 }
 
 impl TxOptions {
@@ -97,6 +112,14 @@ impl TxOptions {
     pub fn read_only() -> TxOptions {
         TxOptions {
             read_only: true,
+            ..TxOptions::default()
+        }
+    }
+
+    /// A transaction that may take `timeout`, from its opening to its commit.
+    pub fn within(timeout: std::time::Duration) -> TxOptions {
+        TxOptions {
+            timeout: Some(timeout),
             ..TxOptions::default()
         }
     }
@@ -125,6 +148,7 @@ impl TxOptions {
         if let Some(b) = &self.as_of {
             m.insert("engram.asOf".to_string(), wire::text(b));
         }
+        told_timeout(&mut m, self.timeout);
         m
     }
 }
@@ -135,12 +159,64 @@ impl TxOptions {
 pub struct RunOptions {
     /// Hold the statement to reading: a write in it is refused.
     pub read_only: bool,
+    /// How long it may run, from when the engine takes it up: past it it is
+    /// stopped, and nothing it computed or wrote is kept
+    /// ([`ErrorCode::StatementTimedOut`]), but for batches that a `CALL { .. } IN
+    /// TRANSACTIONS` has committed. One that is done by then is answered as done.
+    /// It shortens the database's own `statement_timeout` and never lengthens it.
+    ///
+    /// The engine looks ten times a second, so one of a few milliseconds may run
+    /// for a tenth of a second. Under a millisecond is one. The wait for the
+    /// disk after a commit is not counted.
+    pub timeout: Option<std::time::Duration>,
 }
 
 impl RunOptions {
     /// A statement held to reading.
     pub fn read_only() -> RunOptions {
-        RunOptions { read_only: true }
+        RunOptions {
+            read_only: true,
+            ..RunOptions::default()
+        }
+    }
+
+    /// A statement that may run for `timeout`.
+    pub fn within(timeout: std::time::Duration) -> RunOptions {
+        RunOptions {
+            timeout: Some(timeout),
+            ..RunOptions::default()
+        }
+    }
+}
+
+/// Stops what a session runs, from another thread than the one that waits for
+/// it: [`Session::stopper`]. It outlives its session harmlessly, and then stops
+/// nothing.
+#[derive(Clone)]
+pub struct Stopper(engram_server::host::Stopper);
+
+impl std::fmt::Debug for Stopper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stopper")
+    }
+}
+
+impl Stopper {
+    /// Tell the statement the session runs now to stop, a graph algorithm among
+    /// them: `false` where it runs none, one that was sent and has not begun
+    /// among those, or where it was told to stop already.
+    ///
+    /// It fails at its engine's next look, as [`ErrorCode::StatementStopped`],
+    /// and nothing it wrote is kept; a transaction it ran in is rolled back. One
+    /// that is done by then is answered as done, and so is one whose commit is:
+    /// `true` says that it was told, and its own answer says what became of it.
+    /// Batches that a `CALL { .. } IN TRANSACTIONS` has committed stand.
+    ///
+    /// The session goes on. What it runs is stopped, not a statement by its name:
+    /// a call that comes late meets the next one, if that has begun. A
+    /// transaction with no statement running in it is not touched.
+    pub fn stop(&self) -> bool {
+        self.0.stop()
     }
 }
 
@@ -169,6 +245,8 @@ pub struct Session {
     detached: bool,
     /// The largest message the engine takes (`max_message_bytes`).
     max_message_bytes: usize,
+    /// How long each typed operation may run ([`crate::graph::Graph::within`]).
+    pub(crate) typed_within: Option<std::time::Duration>,
 }
 
 impl Session {
@@ -178,6 +256,9 @@ impl Session {
         credentials: Option<Credentials<'_>>,
         max_message_bytes: usize,
     ) -> Result<Session, Error> {
+        if conn.called_from_its_embedder() {
+            return Err(crate::embed::called_back());
+        }
         let mut s = Session {
             conn,
             tx: Tx::None,
@@ -185,6 +266,7 @@ impl Session {
             ended: None,
             detached: false,
             max_message_bytes,
+            typed_within: None,
         };
         // The handshake: one version proposal, answered with the version
         // the engine picked — four bytes, never all zero when it took one.
@@ -242,6 +324,27 @@ impl Session {
         Ok(s)
     }
 
+    /// What stops this session's statements from another thread: taken before
+    /// a statement is run, for while it runs the session is lent to it.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), engram::Error> {
+    /// # let db = engram::Database::open(engram::Options::in_memory())?;
+    /// let mut session = db.session()?;
+    /// let stopper = session.stopper();
+    /// let worker = std::thread::spawn(move || session.graph().algorithm("louvain", "stats", ()).map(drop));
+    /// // A user who has had enough. A run that was sent and has not begun is
+    /// // not there to stop yet, so it is asked until one of the two is true.
+    /// while !worker.is_finished() && !stopper.stop() {
+    ///     std::thread::sleep(std::time::Duration::from_millis(1));
+    /// }
+    /// # let _ = worker.join();
+    /// # Ok(()) }
+    /// ```
+    pub fn stopper(&self) -> Stopper {
+        Stopper(self.conn.stopper())
+    }
+
     /// The session's id: the one its audit records carry.
     pub fn id(&self) -> u64 {
         self.conn.id()
@@ -276,7 +379,18 @@ impl Session {
         self.engine_call(|server| server.principal().map(|p| p.subject().to_string()))
     }
 
+    /// Refused on a thread that runs an embedding function of the session's
+    /// database: for the C ABI, which asks it before what asks the engine for
+    /// nothing; not part of the stable API.
+    #[doc(hidden)]
+    pub fn refused_in_its_embedder(&self) -> Result<(), Error> {
+        if self.conn.called_from_its_embedder() { Err(crate::embed::called_back()) } else { Ok(()) }
+    }
+
     fn alive(&self) -> Result<(), Error> {
+        if self.conn.called_from_its_embedder() {
+            return Err(crate::embed::called_back());
+        }
         match &self.ended {
             Some(e) => Err(e.clone()),
             None => Ok(()),
@@ -447,7 +561,7 @@ impl Session {
                     self.bookmark = t.bookmark.clone();
                 }
                 let counters = crate::rows::Counters::of(&t.counts);
-                Ok(ResultSet::new(t.columns, t.rows, t.bookmark, t.node_identities, counters))
+                Ok(ResultSet::new(t.columns, t.rows, t.bookmark, t.node_identities, t.ids_number, counters))
             }
             Reply::Failure(e) => {
                 self.recover()?;
@@ -496,6 +610,7 @@ impl Session {
         if options.read_only {
             extras.insert("mode".to_string(), wire::text("r"));
         }
+        told_timeout(&mut extras, options.timeout);
         let set = self.run_frame(text, params.into().into_engine()?, extras)?;
         Ok(Rows::new(set))
     }
@@ -604,6 +719,12 @@ impl Session {
     /// End the transaction: rolled back if it is still open, and in every
     /// case no longer the session's.
     fn tx_end(&mut self) {
+        // Let go of inside the database's own embedding function, where it
+        // cannot be rolled back: the session ends with it, and its
+        // connection's end rolls it back.
+        if self.tx == Tx::Open && self.conn.called_from_its_embedder() {
+            self.end(crate::embed::called_back());
+        }
         if self.tx == Tx::Open {
             if let Ok(frame) = wire::frame(wire::MSG_ROLLBACK, &[]) {
                 if let Ok(Reply::Failure(_)) = self.request(frame) {
@@ -664,6 +785,8 @@ impl Session {
         if !self.detached {
             return Err(Session::no_detached_transaction());
         }
+        // Before anything of the transaction is let go of: it stays open.
+        self.alive()?;
         let answered = self.tx_commit();
         self.tx_end();
         answered
@@ -674,6 +797,9 @@ impl Session {
     pub fn rollback_detached(&mut self) -> Result<(), Error> {
         if !self.detached {
             return Err(Session::no_detached_transaction());
+        }
+        if self.conn.called_from_its_embedder() {
+            return Err(crate::embed::called_back());
         }
         self.tx_end();
         Ok(())

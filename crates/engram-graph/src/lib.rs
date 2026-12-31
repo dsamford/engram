@@ -26,19 +26,38 @@ mod adj_build_many_tests;
 mod lost_entity_tests;
 pub mod algo;
 pub(crate) mod batch;
+mod bfs_trees;
+mod constant_ends;
+mod memo_held;
+mod txn_folds;
 pub mod build_budget;
+mod publishing_times;
 mod spent;
 pub use spent::{SPENT_KINDS, SPENT_NAMES, SpentOn, set_spent_clock, take_spent};
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod build_stop_tests;
 mod index_asks;
+mod recount;
+pub use recount::BuiltAgain;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod recount_tests;
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod index_ask_tests;
 pub mod cancel;
+mod warm_ranges;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod warm_ranges_tests;
 pub(crate) mod cdc;
 pub mod embed;
+mod embed_answers;
+mod embed_spaces;
+pub mod search_effort;
+pub mod csv_source;
+pub mod load_csv;
 pub mod export;
 pub(crate) mod sparse_index;
 pub mod cardinality;
@@ -58,6 +77,23 @@ pub(crate) mod identity_cache;
 #[doc(hidden)]
 pub mod levers;
 pub mod let_go_held;
+pub mod going;
+mod own_ids;
+pub mod shares;
+mod config_names;
+mod map_seek;
+mod composite_key;
+mod unordered_key;
+mod seek_kinds;
+mod draws;
+mod degree_rent;
+mod rule_names;
+mod owed_at_commit;
+mod property_types;
+mod fulltext_analyzers;
+mod fulltext_ask;
+mod fulltext_rel;
+mod fulltext_asked;
 pub mod access;
 pub mod columns;
 pub mod federation;
@@ -71,20 +107,46 @@ pub mod pipeline;
 pub(crate) mod precision;
 pub(crate) mod procbind;
 pub(crate) mod reclaim;
+mod rel_prop_filing;
 #[cfg(test)]
 mod composite_carry_tests;
 #[cfg(test)]
 mod rel_population_tests;
+#[cfg(test)]
+mod rel_index_tests;
+mod rel_index;
+mod point_index;
+mod seek_builds;
+pub mod far_ends;
+pub mod planner_cost;
+mod sorted_keys;
+mod few_starts;
+mod hop_rent;
 pub mod schema;
 pub mod scoped_exec;
 pub mod shadow;
+mod schema_properties;
+mod schema_visualization;
+mod show_catalogue;
+mod show_columns;
 pub(crate) mod statement_view;
 pub(crate) mod statistics;
 pub mod stmt_memory;
 mod waits;
+mod await_index;
+mod batch_retry;
+mod commit_ends;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod commit_ends_tests;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod the_wait_and_the_lock_tests;
+mod batches_done;
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod waits_tests;
+mod walk_turns;
 pub mod vectorized;
 pub(crate) mod vector_index;
 #[cfg(test)]
@@ -96,9 +158,12 @@ mod column_report_tests;
 mod gather_gate;
 #[cfg(test)]
 mod gather_gate_tests;
+mod gather_runs;
 mod held_columns;
 #[cfg(test)]
 mod held_columns_tests;
+#[cfg(test)]
+mod carried_view_tests;
 #[cfg(test)]
 mod list_markers_tests;
 #[cfg(test)]
@@ -110,12 +175,18 @@ mod road_tests;
 #[cfg(test)]
 mod fold_race_tests;
 #[cfg(test)]
+mod pending_bound_tests;
+#[cfg(test)]
+mod note_while_publishing_tests;
+#[cfg(test)]
 mod walk_view_tests;
 
 pub use counts::StatementCounts;
 pub use interp::{QueryResult, RunError, run_query, run_stmt, run_stmt_counted};
 pub use gather_gate::on_a_servers_worker;
-pub use waits::serve_with;
+pub use waits::{memory_is_short, serve_with, serve_with_standby};
+pub use batch_retry::noting_waits_to_retry;
+pub use batches_done::{BatchesCommitted, take_batches_committed};
 pub use build_budget::{BuildsInFlight, NamedBuild, builds_in_flight, builds_in_flight_named};
 pub use build_budget::largest_in_flight as build_budget_largest_in_flight;
 pub use identity_cache::{
@@ -232,12 +303,16 @@ pub use build_budget::{BuildReservedHook, set_build_reserved_hook_for_test};
 #[cfg(any(test, feature = "race-hooks-for-test"))]
 pub use reclaim::{ReclaimPickedHook, set_reclaim_picked_hook_for_test};
 pub use let_go_held::{let_go_held, take_let_go_freed};
+pub use txn_folds::let_go_of_this_threads_folds;
 #[doc(hidden)]
 #[cfg(any(test, feature = "race-hooks-for-test"))]
 pub use columns::{StatementReadRaceHook, set_statement_read_race_hook_for_test};
 #[doc(hidden)]
 #[cfg(any(test, feature = "race-hooks-for-test"))]
 pub use algo::proc::{AlgoPublishRaceHook, set_algo_publish_race_hook_for_test};
+#[doc(hidden)]
+#[cfg(any(test, feature = "race-hooks-for-test"))]
+pub use algo::kept::{KeptStep, set_kept_result_hook_for_test};
 #[cfg(any(test, feature = "race-hooks-for-test"))]
 pub use vector_index::{RangeSidecarRace, set_range_sidecar_race_hook_for_test};
 
@@ -914,6 +989,14 @@ pub mod counters {
     /// sought id (ledger L-2502).
     pub static SOUGHT_ROWS_FROM_COLUMNS: AtomicU64 = AtomicU64::new(0);
 
+    /// Statements whose first clause's list was made first and rode into the
+    /// rest, which the columnar pipeline answered (`Graph::set_list_prelude`).
+    pub static LISTS_MADE_FIRST: AtomicU64 = AtomicU64::new(0);
+
+    /// Lists so made whose rest declined as it ran, though its shape was one
+    /// the pipeline takes: the general plan made the list again.
+    pub static LISTS_MADE_FIRST_FOR_NOTHING: AtomicU64 = AtomicU64::new(0);
+
     /// Hops of the per-row matcher, the one every writing statement takes,
     /// driven from the nodes a seek named, where the node the row bound at
     /// the hop's other end held more relationships of the hop's types than
@@ -974,11 +1057,9 @@ pub mod counters {
     /// The highest [`STATEMENTS_WAITING`] has been since the process began.
     pub static STATEMENTS_WAITING_MAX: AtomicU64 = AtomicU64::new(0);
 
-    /// The most that may wait for a gather or an index at once, half the
-    /// engine workers; those at a build's guard are counted and not refused,
-    /// so the highest can pass it. 0 where nobody is refused a wait: no server
-    /// runs, or one whose gathers take no turns and that has no index-build
-    /// thread. A gauge.
+    /// The most that may wait at once, half the engine workers; those at a
+    /// build's guard are counted and not refused, so the highest can pass it.
+    /// 0 where no server runs, and where one has one worker. A gauge.
     pub static STATEMENTS_MAY_WAIT: AtomicU64 = AtomicU64::new(0);
 
     /// Statements that read their label rather than wait for an undeclared
@@ -1009,9 +1090,9 @@ pub mod counters {
     pub static PROP_COLUMNS_FOLDED: AtomicU64 = AtomicU64::new(0);
 
     /// Cached columns retired because what the commits since their read
-    /// changed passed an eighth of their label, or a commit's changes were
-    /// not carried to them: a walk of the label is then the cheaper answer
-    /// (ledger L-2217). Counted in [`PROP_COLUMNS_RETIRED`] too.
+    /// changed passed what a column takes (`NotesBound`), or a commit's
+    /// changes were not carried to them: a walk of the label is then the
+    /// answer (ledger L-2217). Counted in [`PROP_COLUMNS_RETIRED`] too.
     pub static PROP_COLUMNS_RETIRED_PAST_THE_FOLD_BOUND: AtomicU64 = AtomicU64::new(0);
 
     /// Of [`PROP_COLUMNS_RETIRED_PAST_THE_FOLD_BOUND`], those a commit
@@ -1029,14 +1110,21 @@ pub mod counters {
     pub static PROP_COLUMNS_RETIRED_WITHOUT_THE_LABEL_EPOCH: AtomicU64 = AtomicU64::new(0);
 
     /// Of [`PROP_COLUMNS_RETIRED_PAST_THE_FOLD_BOUND`], those whose pending
-    /// nodes, with the commit's, passed an eighth of their label (ledger
-    /// L-2328).
+    /// notes, with the commit's, passed what a column takes: half its label,
+    /// or an eighth of it to be read (`NotesBound`, ledger L-2328).
     pub static PROP_COLUMNS_RETIRED_PAST_THE_PENDING_BOUND: AtomicU64 = AtomicU64::new(0);
 
     /// Waits of reads of a cached column that found one of their graph's
     /// commits publishing, where they walked the label (ledger L-2217): a
     /// read waits once in each of its rounds ([`PROP_COLUMN_READS_WENT_ROUND_AGAIN`]).
     pub static PROP_COLUMN_READS_WAITED_FOR_A_COMMIT: AtomicU64 = AtomicU64::new(0);
+
+    /// Reads of columns the cache held that waited for a commit of their graph
+    /// to end before they read the nodes' records (`commit_ends`), and of those
+    /// the ones whose wait ran out with a commit still publishing.
+    pub static PROP_COLUMN_READS_HELD_FOR_A_COMMIT: AtomicU64 = AtomicU64::new(0);
+    /// See [`PROP_COLUMN_READS_HELD_FOR_A_COMMIT`].
+    pub static PROP_COLUMN_READS_HELD_IN_VAIN: AtomicU64 = AtomicU64::new(0);
 
     /// Rounds a read of a held column made again, a wait for a commit
     /// publishing and the folds after it, where it found a commit still
@@ -1060,6 +1148,23 @@ pub mod counters {
     /// [`PROP_COLUMNS_KEPT`], reads land between commits' steps often enough
     /// that serving a column behind its fold would pay.
     pub static PROP_COLUMN_READS_WALKED_WITH_A_COLUMN_HELD: AtomicU64 = AtomicU64::new(0);
+
+    /// Nodes and relationships a statement's own conditions were asked of one
+    /// at a time over a walk's columns, by a projection or a start's filter:
+    /// every condition of every one of them, where a batch is asked the later
+    /// ones only of what the first left. Where this climbs by a label's size
+    /// a statement, the statement is slow for it.
+    pub static JUDGED_ONE_AT_A_TIME: AtomicU64 = AtomicU64::new(0);
+
+    /// Columns a statement asked for lined up with their label's nodes, to ask
+    /// its conditions a batch at a time over the cache's, and was not given,
+    /// by why in the order of [`PROP_COLUMN_LINE_UP_WHYS`]. One a statement as
+    /// a rule: with one missing it asks for no other, and walks the label.
+    pub static PROP_COLUMN_LINE_UPS_NOT_SERVED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+    /// The whys [`PROP_COLUMN_LINE_UPS_NOT_SERVED`] is labelled by.
+    pub const PROP_COLUMN_LINE_UP_WHYS: [&str; 6] =
+        ["not_held", "publishing", "note_pending", "copies", "behind", "keeps_nothing"];
 
     /// Cached columns let go of to make room for another under the cache's
     /// byte budget, least recently used first: each is read again from its
@@ -1116,14 +1221,14 @@ pub mod counters {
     /// the order of [`PROP_COLUMN_UNNOTED_REASONS`] (ledger L-2580): such a
     /// gather is kept only where no commit of its graph landed while it was
     /// read, and a step behind otherwise.
-    pub static PROP_COLUMN_GATHERS_UNNOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub static PROP_COLUMN_GATHERS_UNNOTED: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
 
     /// Why a whole-label gather filed no note, as the series of
     /// [`PROP_COLUMN_GATHERS_UNNOTED`] are labelled: the fold or the
     /// re-stamp is off (the re-stamp is off by default), or the statement
-    /// reads at a point in time; or a commit of its graph was still
-    /// publishing after the gather's bounded wait.
-    pub const PROP_COLUMN_UNNOTED_REASONS: [&str; 2] = ["off", "publishing"];
+    /// reads at a point in time. One begun as a commit publishes files its
+    /// note all the same.
+    pub const PROP_COLUMN_UNNOTED_REASONS: [&str; 1] = ["off"];
 
     /// The bytes of the columns gathers begun without a note offered to
     /// keep, kept or not (ledger L-2580).
@@ -1140,20 +1245,22 @@ pub mod counters {
     /// starts, a hop's ends, a population no cached column served), by the
     /// road each took, in the order of [`COLUMN_GATHER_ROADS`] (ledger
     /// L-2590): one count a read, whatever its ids.
-    pub static COLUMN_GATHERS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    pub static COLUMN_GATHERS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
     /// The ids those reads read, by the same roads: a gather's ids, a span
     /// walk's entries.
-    pub static COLUMN_GATHER_IDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    pub static COLUMN_GATHER_IDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
     /// The roads of [`COLUMN_GATHERS`]: a gather of every property at once,
-    /// one point read per id, split over the statement's executor; the same
+    /// one point read per id, split over the statement's executor and read
+    /// by more threads than its own (`split`), or split and read to the end
+    /// by its own alone, no helper having come free (`split_alone`); the same
     /// gather serial, because it runs in a transaction, whose buffered
     /// writes a worker cannot see, because no executor wider than one is
     /// installed, or because it holds fewer ids than a split is worth; a
     /// gather of one property, one point read per id; a walk of the ids'
     /// span, one property at a time.
-    pub const COLUMN_GATHER_ROADS: [&str; 6] =
-        ["split", "serial_in_txn", "serial_no_executor", "serial_under_min", "per_property", "span_walk"];
+    pub const COLUMN_GATHER_ROADS: [&str; 7] =
+        ["split", "serial_in_txn", "serial_no_executor", "serial_under_min", "per_property", "span_walk", "split_alone"];
 
     /// Count a read of a known set of ids' values on `road` (an index into
     /// [`COLUMN_GATHER_ROADS`]), with the `ids` it read.
@@ -1168,6 +1275,7 @@ pub mod counters {
     pub(crate) const GATHER_SERIAL_UNDER_MIN: usize = 3;
     pub(crate) const GATHER_PER_PROPERTY: usize = 4;
     pub(crate) const GATHER_SPAN_WALK: usize = 5;
+    pub(crate) const GATHER_SPLIT_ALONE: usize = 6;
 
     /// Count a gathered column not kept, for `reason` (an index into
     /// [`PROP_COLUMN_NOT_KEPT_REASONS`]), with its `bytes`.
@@ -1211,6 +1319,25 @@ pub mod counters {
     /// graph takes it to learn whether its columns are current, so this
     /// climbing in step with the slow reads says they waited on the cache.
     pub static PROP_COLUMN_LOCK_FOUND_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+    /// Commits, direct writes and rows put outside both whose publishing was
+    /// timed, and the publishers' waits for the property-column cache's lock
+    /// that were (`publishing_times`), in the order of
+    /// [`COMMITS_PUBLISHING_PARTS`].
+    pub static COMMITS_PUBLISHING_TIMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Their microseconds.
+    pub static COMMITS_PUBLISHING_MICROS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Those that reached each of [`COMMITS_PUBLISHING_AT_LEAST_US`].
+    pub static COMMITS_PUBLISHING_AT_LEAST: [[AtomicU64; 19]; 2] = [const { [const { AtomicU64::new(0) }; 19] }; 2];
+
+    /// The parts the three are labelled by.
+    pub const COMMITS_PUBLISHING_PARTS: [&str; 2] = ["whole", "column_cache_lock"];
+    /// The thresholds of [`COMMITS_PUBLISHING_AT_LEAST`], in microseconds: the
+    /// statement phases' from 0.1 ms to 10 s, and three under them.
+    pub const COMMITS_PUBLISHING_AT_LEAST_US: [u64; 19] = [
+        10, 25, 50, 100, 250, 500, 1_000, 2_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000,
+        2_500_000, 5_000_000, 10_000_000,
+    ];
 
     /// Folds landed on a cached property column, by who read it (ledger
     /// L-2626): a statement reading the label whole, a seek, the ends of a
@@ -1421,9 +1548,13 @@ pub mod counters {
     /// the files they name since the store's open.
     pub static RANGE_SIDECARS_REFUSED_COMPACTED: AtomicU64 = AtomicU64::new(0);
 
-    /// Persisted range-index sidecars refused because they, or a node
-    /// written since them, hold a value the index cannot order, so they
-    /// cannot be caught up.
+    /// Values of a property the change feed met and could not read, a newer
+    /// version's or damaged: the change is given with the property's name
+    /// among its `unreadable`.
+    pub static CHANGE_FEED_VALUES_UNREADABLE: AtomicU64 = AtomicU64::new(0);
+
+    /// Persisted range-index sidecars refused because they declined to be
+    /// caught up. A value the index cannot order is no reason for it.
     pub static RANGE_SIDECARS_REFUSED_UNORDERABLE: AtomicU64 = AtomicU64::new(0);
 
     /// Persisted range-index sidecars a point-in-time view refused, its
@@ -1477,6 +1608,18 @@ pub mod counters {
     /// built the first time it is asked for after its declaration, is of
     /// them.
     pub static RANGE_INDEXES_BUILT_WITH_NO_FILE: AtomicU64 = AtomicU64::new(0);
+
+    /// Range and composite indexes held now whose count of the values they
+    /// left out is not known, taken from files of a version that did not count
+    /// them all, and to be built again: a gauge over the graphs open.
+    pub static INDEXES_TO_BUILD_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+    /// Of those, the ones given up until the next start, a gauge as it is: each
+    /// was built three times, and writes outran it each time.
+    pub static INDEXES_GIVEN_UP: AtomicU64 = AtomicU64::new(0);
+
+    /// Of those, the ones built again and put in the old one's place.
+    pub static INDEXES_BUILT_AGAIN: AtomicU64 = AtomicU64::new(0);
 
     /// Composite indexes judged stale by a write of one of their properties
     /// whose change logs since their stamp named no node of their label:
@@ -1922,6 +2065,7 @@ pub use columns::ColumnRewriteHook;
 pub use columns::{ColumnPartHook, set_column_part_hook_for_test};
 pub use access::{AccessControl, AccessScope, Visibility, WriteScope, with_access, with_write_scope};
 pub use federation::{Federation, FederationSeam, FederationView, PeerRef, Source, with_federation};
+pub use show_catalogue::with_callable;
 pub use shadow::{ShadowVerdict, shadow_compare};
 
 use std::collections::BTreeMap;
@@ -1930,6 +2074,8 @@ use engram_cypher::Value;
 use engram_key::{KeyPrefix, Kind, Namespace, Partition, Realm};
 use engram_observe::{Canary, Gate, Registration, Subsystem, counted, crash_point, sometimes};
 use engram_store::{PropertyId, ReadDemand, Record, RecordWalk, Store, StoredValue, record::get_property};
+
+pub mod database_info;
 
 /// The dictionary row that says its names are keyed (see `Graph::dict_mode`).
 const DICT_KEYED: &[u8] = b"dict:keyed-v1";
@@ -1959,10 +2105,13 @@ const FIRST_USER_TOKEN: u32 = 8;
 pub enum GraphError {
     /// A stored row did not decode.
     Corrupt(String),
+    /// A value a call, a search's filter or an imported identity cannot take,
+    /// or a name past the most a statement may add.
+    BadPropertyValue(String),
     /// A value type properties cannot hold (maps, nodes, nested nulls in
     /// lists…). Neo4j's rule, kept: properties are scalars and homogeneous
     /// scalar lists.
-    BadPropertyValue(String),
+    NotStorable(String),
     /// The store refused.
     Store(engram_store::StoreError),
     /// The entity does not exist.
@@ -2072,13 +2221,19 @@ pub enum GraphError {
     /// an aggregate dropping it. Refused, with nothing it wrote published;
     /// run again, it reads under the catalogue as it stands.
     ColumnsChanged,
+    /// A batch of a `CALL { .. } IN TRANSACTIONS ON ERROR RETRY` lost to another
+    /// transaction, and half the server's workers wait already: it was not
+    /// tried again. The conflict it met, and one to run again.
+    TooManyWait,
 }
 
 impl std::fmt::Display for GraphError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             GraphError::Corrupt(d) => write!(f, "corrupt graph row: {d}"),
-            GraphError::BadPropertyValue(d) => write!(f, "not a legal property value: {d}"),
+            GraphError::BadPropertyValue(d) | GraphError::NotStorable(d) => {
+                write!(f, "not a legal property value: {d}")
+            }
             GraphError::Store(e) => write!(f, "{e}"),
             GraphError::Missing(what, id) => write!(f, "{what} {id} does not exist"),
             GraphError::StillConnected(id) => {
@@ -2111,6 +2266,11 @@ impl std::fmt::Display for GraphError {
                 f,
                 "the change feed's log was rewritten by a history purge under every attempt to read it: run the \
                  query again"
+            ),
+            GraphError::TooManyWait => write!(
+                f,
+                "a batch of the statement met a conflict with another transaction and was not tried again, because \
+                 half of the server's workers wait already; nothing of the batch was committed: run the query again"
             ),
             GraphError::ColumnsChanged => write!(
                 f,
@@ -2966,6 +3126,23 @@ impl AdjTable {
         }
     }
 
+    /// `f` for each node with a row and its row, until it answers `false`: the
+    /// base's nodes ascending, then those a repair replaced. Nothing is
+    /// collected first, as [`AdjTable::sources`] collects the nodes: an untyped
+    /// table has nearly every node of the graph.
+    fn for_each_row(&self, f: &mut dyn FnMut(u64, &[SlimAdj]) -> bool) {
+        for node in self.index.nodes_with_rows() {
+            if !self.overlay.contains_key(&node) && !f(node, self.slice(node)) {
+                return;
+            }
+        }
+        for (node, row) in &self.overlay {
+            if !f(*node, row) {
+                return;
+            }
+        }
+    }
+
     /// Fix 48: every node with a NON-EMPTY row, ascending — the sources of
     /// an out-table, the destinations of an in-table. A repaired node's
     /// overlay row replaces its base row: emptied, it leaves; new, it joins.
@@ -3174,15 +3351,20 @@ pub struct MemoryReport {
     pub range_index_bytes: usize,
     /// Cached whole-label property columns (values and presence).
     pub prop_columns: usize,
-    /// Their estimated bytes (entries plus string payloads).
+    /// Their estimated bytes (entries plus string payloads), and those of the
+    /// relationship property values kept beside them.
     pub prop_column_bytes: usize,
+    /// Of `prop_column_bytes`, what the relationship property values kept
+    /// between statements are charged (ledger L-2778): held to the columns'
+    /// budget beside them, not within it.
+    pub rel_prop_bytes: usize,
     /// Of `prop_column_bytes`, what the columns' values hold on the heap
     /// past their slots: strings', lists' and maps' bytes, and the payloads
     /// of vectors and matrices (ledger L-2555). Each column carries its own,
     /// set where it is charged, so the report reads no value.
     pub prop_column_value_bytes: usize,
     /// Of `prop_column_bytes`, what the copies aligned to a label's members
-    /// kept beside the columns are charged: 32 bytes a slot, their values'
+    /// kept beside the columns are charged: what a slot takes, their values'
     /// heap and 8 a member id (ledger L-2555).
     pub prop_column_aligned_bytes: usize,
     /// Of `prop_columns`, those no running statement has read in the last
@@ -3223,18 +3405,76 @@ pub struct MemoryReport {
     pub rel_populations: usize,
     /// Their ids', types' and ends' bytes.
     pub rel_population_bytes: usize,
+    /// Trees kept for the shortest paths with an upper bound: the nodes
+    /// within so many steps of a start. Bounded by their bytes, a quarter of
+    /// the property columns' budget, and by their number (4,096).
+    pub path_trees: usize,
+    /// What they hold.
+    pub path_tree_bytes: usize,
+    /// Sets kept of the nodes a hop's far end can be, where a pattern fixes
+    /// it by a property's value. Bounded by their bytes, a thirty-second of
+    /// the property columns' budget and a megabyte at the least, and by
+    /// their number (64).
+    pub known_ends: usize,
+    /// What they hold.
+    pub known_end_bytes: usize,
+    /// Results of `mutate` held in memory. Bounded by their bytes, for each
+    /// graph ([`Graph::set_algo_cache_bytes`]).
+    pub algo_results: usize,
+    /// What they hold.
+    pub algo_result_bytes: usize,
+    /// The projections its algorithms ran over that it keeps for the
+    /// statements after: two at most, held with every other graph's to one
+    /// bound ([`algo::set_kept_projection_bound`]).
+    pub kept_projections: usize,
+    /// What they hold.
+    pub kept_projection_bytes: usize,
+    /// The models of the built-in embedder that stand in memory. The process's:
+    /// a graph's own report has none.
+    pub embedding_models: usize,
+    /// What they hold.
+    pub embedding_model_bytes: usize,
+    /// Parsed statements the server's workers keep, so that one sent again
+    /// is not parsed again. The process's, and no graph's: a graph's own
+    /// report has none of them, and none of the two figures below.
+    pub cached_statements: usize,
+    /// What they hold.
+    pub cached_statement_bytes: usize,
+    /// Imported identities kept for the nodes read last
+    /// ([`IDENTITY_CACHE_ENTRIES`]).
+    pub kept_identities: usize,
+    /// What they hold.
+    pub kept_identity_bytes: usize,
 }
 
 /// The default byte budget of the property-column cache — see
-/// `Graph::prop_column`. 512 MB holds every column the production corpus
+/// `Graph::prop_column`. A gigabyte holds every column a busy application
 /// reads several times over (the widest, Basin's 150k-member columns,
-/// are ~6 MB each); a store that reads more than this cycles the least
-/// recently used out.
-pub const PROP_COLUMN_BUDGET_BYTES: usize = 512 << 20;
+/// are ~12 MB each); a store that reads more than this cycles the least
+/// recently used out. It was 512 MB while a value's slot was charged half
+/// what it takes, so it keeps the columns of numbers it kept (ledger L-2736).
+pub const PROP_COLUMN_BUDGET_BYTES: usize = 1 << 30;
+
+/// What a value's slot of a cached column takes: its member's id and the
+/// value, without what the value holds on the heap.
+const COLUMN_SLOT_BYTES: usize = std::mem::size_of::<(u64, Value)>();
+
+/// What a value's slot of a copy aligned to a label's members takes.
+const ALIGNED_SLOT_BYTES: usize = std::mem::size_of::<Value>();
+
+/// What a member of a label is taken to need of the column cache before its
+/// column is read: a slot, and a short string's heap.
+pub(crate) const COLUMN_MEMBER_BYTES: usize = COLUMN_SLOT_BYTES + 24;
+
+// A `Value` of another size changes how many columns a budget keeps:
+// [`PROP_COLUMN_BUDGET_BYTES`] was chosen at 80 bytes a slot, so weigh it
+// again with this line (ledger L-2736).
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(ALIGNED_SLOT_BYTES == 72 && COLUMN_SLOT_BYTES == 80);
 
 /// The most members a values column of the property working set's rebuild
 /// gathers at once (`Graph::warm_prop_columns`): a part is an eighth of the
-/// property-column budget at 40 bytes an entry, between 1,024 and this many,
+/// property-column budget at a slot an entry, between 1,024 and this many,
 /// its bytes summed as it returns, and the gather ends past the budget,
 /// holding at most the budget and a part (ledger L-2103). Large enough that
 /// a part still splits across the executor as a whole gather did.
@@ -3299,10 +3539,175 @@ impl Drop for ColumnGather<'_> {
 /// are aligned to (`PropColumnEntry::aligned`).
 type AlignedColumn = (std::sync::Arc<Vec<u64>>, std::sync::Arc<Vec<Value>>);
 
+/// The turn to line a column up, one a graph ([`Graph::line_up_outside_the_lock`]).
+///
+/// THE ORDER: the turn, then the cache's lock. Who holds the cache's lock never
+/// asks for the turn: a panic in a build with the test hooks. A commit takes the
+/// cache's lock and never the turn.
+struct Turn {
+    taken: std::sync::Mutex<bool>,
+    free: std::sync::Condvar,
+    /// How many wait for it, for a test to know that one does.
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+/// How long a reader waits for its turn before it looks at its statement's stop.
+const A_TURNS_LOOK: std::time::Duration = std::time::Duration::from_millis(5);
+
+impl Turn {
+    fn new() -> Self {
+        Turn {
+            taken: std::sync::Mutex::new(false),
+            free: std::sync::Condvar::new(),
+            #[cfg(test)]
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// The turn where nobody has it.
+    fn try_take(&self) -> Option<TurnTaken<'_>> {
+        work_outside_the_columns_lock("ask for the turn");
+        let mut taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+        (!std::mem::replace(&mut *taken, true)).then(|| TurnTaken(self))
+    }
+
+    /// The turn once it comes, or none where the statement is stopped first: a
+    /// look at its stop before every [`A_TURNS_LOOK`] of waiting. One that goes
+    /// passes on the waking it may have been given.
+    fn take(&self) -> Option<TurnTaken<'_>> {
+        work_outside_the_columns_lock("ask for the turn");
+        #[cfg(test)]
+        self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+        let came = loop {
+            if cancel::cancel_requested() {
+                break false;
+            }
+            if !*taken {
+                break true;
+            }
+            taken = self.free.wait_timeout(taken, A_TURNS_LOOK).unwrap_or_else(|e| e.into_inner()).0;
+        };
+        #[cfg(test)]
+        self.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if came {
+            *taken = true;
+            return Some(TurnTaken(self));
+        }
+        if !*taken {
+            self.free.notify_one();
+        }
+        None
+    }
+}
+
+/// The turn, given to the next as this goes, however it goes.
+struct TurnTaken<'a>(&'a Turn);
+
+impl Drop for TurnTaken<'_> {
+    fn drop(&mut self) {
+        *self.0.taken.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.free.notify_one();
+    }
+}
+
+/// What a column asked for lined up with its label's members is
+/// ([`Graph::column_to_line_up`]).
+enum ToLineUp {
+    /// Lined up with them already.
+    Is(std::sync::Arc<Vec<Value>>),
+    /// The column, to be lined up.
+    Of(std::sync::Arc<Vec<(u64, Value)>>),
+}
+
 /// The property-column cache's lock as every road takes it
 /// ([`Graph::columns_lock`], ledger L-2626).
+///
+/// WHAT IS LET GO OF UNDER IT IS FREED ONCE IT IS LET GO. A column of a label of
+/// a million nodes is a million values to free, texts each on their own: every
+/// short read of the graph, and a commit about to note its changes, waited for
+/// that. A road that takes a column out of the cache hands it to
+/// [`PropColumnCache::free_later`], and it goes with this guard, after its lock
+/// ([`Graph::set_column_work_outside_lock`]; off, under it).
 struct ColumnsGuard<'a> {
+    /// First: fields go in their order, so the lock before what it let go of.
     guard: std::sync::MutexGuard<'a, PropColumnCache>,
+    let_go: LetGo<'a>,
+    outside: bool,
+}
+
+/// What the cache let go of under its lock, counted as held until it is freed
+/// ([`Graph::memory_report`]).
+struct LetGo<'a> {
+    gone: Vec<Gone>,
+    bytes: usize,
+    freeing: &'a std::sync::atomic::AtomicUsize,
+}
+
+/// A column taken out of the cache, or a copy lined up with its label's members
+/// that another took the place of, with what freeing it frees: nothing where a
+/// statement holds it still, which is told elsewhere ([`file_if_held`]).
+struct Gone {
+    _entry: Option<Box<PropColumnEntry>>,
+    _aligned: Option<AlignedColumn>,
+    bytes: usize,
+}
+
+impl Drop for LetGo<'_> {
+    fn drop(&mut self) {
+        if self.gone.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        LET_GO_HOOK.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook(self.bytes);
+            }
+        });
+        self.gone.clear();
+        self.freeing.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Told how many bytes a guard is about to free.
+#[cfg(test)]
+type LetGoHook = Box<dyn FnMut(usize)>;
+/// Given the graph while a column is lined up and not yet put back.
+#[cfg(test)]
+type LinedUpHook = Box<dyn FnMut(&Graph)>;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's look at what this thread's guards free, just before: how many
+    /// bytes.
+    static LET_GO_HOOK: std::cell::RefCell<Option<LetGoHook>> = const { std::cell::RefCell::new(None) };
+    /// A test's look at a column lined up and not yet put back, with no lock of
+    /// the cache held.
+    static LINED_UP_HOOK: std::cell::RefCell<Option<LinedUpHook>> = const { std::cell::RefCell::new(None) };
+}
+
+impl<'a> ColumnsGuard<'a> {
+    /// The lock let go, and what was let go of under it for the caller to free:
+    /// a commit has ended first, so that no reader waits for the freeing.
+    fn unlock(mut self) -> LetGo<'a> {
+        self.take_what_was_let_go_of();
+        let freeing = self.let_go.freeing;
+        std::mem::replace(&mut self.let_go, LetGo { gone: Vec::new(), bytes: 0, freeing })
+    }
+
+    /// Off the cache and onto this guard, still under the lock, so that no
+    /// report misses it: freed here where nothing is done outside.
+    fn take_what_was_let_go_of(&mut self) {
+        let gone = std::mem::take(&mut self.guard.gone);
+        if gone.is_empty() || !self.outside {
+            return;
+        }
+        let bytes = gone.iter().map(|g| g.bytes).sum::<usize>();
+        self.let_go.freeing.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.let_go.bytes += bytes;
+        self.let_go.gone.extend(gone);
+    }
 }
 
 impl std::ops::Deref for ColumnsGuard<'_> {
@@ -3318,9 +3723,10 @@ impl std::ops::DerefMut for ColumnsGuard<'_> {
     }
 }
 
-#[cfg(any(test, feature = "race-hooks-for-test"))]
 impl Drop for ColumnsGuard<'_> {
     fn drop(&mut self) {
+        self.take_what_was_let_go_of();
+        #[cfg(any(test, feature = "race-hooks-for-test"))]
         COLUMNS_LOCKED.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
@@ -3347,11 +3753,11 @@ fn columns_locked() -> bool {
 
 /// The work the size of a column that the cache's code still does with its
 /// lock held, by name (ledger L-2626): what [`work_outside_the_columns_lock`]
-/// lets pass there. An aligned copy is made under it (`align`) until the
-/// copies are made from the handles a statement takes (ledger L-2626, part
-/// 4b); a fold writes under it only where its column lies, in O(k).
+/// lets pass there. Nothing but what a graph is switched to do under it
+/// ([`Graph::set_column_work_outside_lock`]); a fold writes there only where its
+/// column lies, in O(k).
 #[cfg(any(test, feature = "race-hooks-for-test"))]
-const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align"];
+const STILL_UNDER_THE_COLUMNS_LOCK: &[&str] = &["align, switched to"];
 
 /// Work the size of a column, named `what` (ledger L-2626): in a build with
 /// the test hooks, a panic where this thread holds the property-column
@@ -3471,6 +3877,9 @@ struct PropColumnEntry {
     /// ([`newest_note_per_node`]), is the column at `at`. Charged to `bytes`
     /// ([`notes_bytes`]), so the memory reclaim lets them go with the column.
     pending: Vec<Note>,
+    /// Of `pending`, those that carry nothing: the nodes a fold reads, which
+    /// are held to a lower bound than the others ([`NotesBound`]).
+    to_read: usize,
     /// The cache's tick when the column was kept: a fold reads the nodes
     /// with no lock held, and installs only into the entry it read from.
     kept: u64,
@@ -3542,20 +3951,26 @@ struct GatherNote {
     /// The label's epoch before the gather's first read, or as the last
     /// commit that wrote its membership left it.
     label_at: u64,
-    /// The graph's commit point when the note was filed, with no commit of
-    /// the graph publishing (ledger L-2545): the column read holds every
-    /// commit stamped at or below it, and every commit that steps after the
-    /// note is stamped above it. What the kept column's `folded_ts` starts
-    /// at.
+    /// The graph's commit point when the note was filed (ledger L-2545), at
+    /// or above every commit that had taken its step then. With no commit of
+    /// the graph publishing, every commit that steps after the note is stamped
+    /// above it; beside one, a commit that steps after may be stamped below,
+    /// and what its notes carry is read again. What the kept column's
+    /// `folded_ts` starts at.
     begun_ts: u64,
     /// The nodes the commits since have changed, in the order the commits
     /// took their steps, with what each carried (ledger L-2340) and its
     /// commit's stamp (ledger L-2545).
     pending: Vec<Note>,
-    /// The most nodes worth noting: an eighth of the label's members, as
-    /// for a kept column, where the graph held its membership when the note
-    /// was filed.
-    bound: usize,
+    /// Of `pending`, those that carry nothing ([`to_read`]).
+    to_read: usize,
+    /// What `pending` takes ([`notes_bytes`]): in no column's charge while
+    /// the column is read, so taken from the room the cache's budget has
+    /// ([`PropColumnCache::room_for_notes`]).
+    bytes: usize,
+    /// The most notes worth taking, as for a kept column, by the label's
+    /// members where the graph held its membership when the note was filed.
+    bound: NotesBound,
 }
 
 /// Whole-label property columns, keyed by `(label token, property token,
@@ -3568,18 +3983,47 @@ struct PropColumnCache {
     /// The columns being gathered now (ledger L-2305): a handful at most,
     /// one a column a whole-label walk is reading.
     gathers: Vec<GatherNote>,
+    /// Let go of under the lock held now, for its guard to free. Empty whenever
+    /// the lock is free.
+    gone: Vec<Gone>,
 }
 
 impl PropColumnCache {
+    /// `e`, taken out of the cache with its bytes off the cache's sum: freed as
+    /// the lock's guard goes ([`ColumnsGuard`]).
+    fn free_later(&mut self, e: PropColumnEntry) {
+        let col_alone = !column_held(&e.col);
+        let aligned_alone = e.aligned.as_ref().is_none_or(|(_, a)| std::sync::Arc::strong_count(a) == 1);
+        let bytes = if col_alone { e.bytes.saturating_sub(e.aligned_bytes) } else { 0 };
+        let bytes = bytes + if aligned_alone { e.aligned_bytes } else { 0 };
+        self.gone.push(Gone { _entry: Some(Box::new(e)), _aligned: None, bytes });
+    }
+
     /// Every column of property `t` being gathered, out of step and holding
     /// no note: an `ENCRYPT` of it has landed, and a note carries what a
     /// commit wrote of the property (ledger L-2340). Such a gather is not
     /// kept.
     fn forget_gathers_of(&mut self, t: u32) {
-        for n in self.gathers.iter_mut().filter(|n| n.key.1 == t) {
+        self.forget_gathers(|key| key.1 == t);
+    }
+
+    /// The columns being gathered under a key `whose` picks, out of step and
+    /// holding no note.
+    fn forget_gathers(&mut self, whose: impl Fn((u32, u32, bool)) -> bool) {
+        for n in self.gathers.iter_mut().filter(|n| whose(n.key)) {
             n.pending = Vec::new();
+            n.to_read = 0;
+            n.bytes = 0;
             n.at = None;
         }
+    }
+
+    /// What the budget has left for notes past an eighth of a label
+    /// ([`NotesBound::takes`]): beside the columns' charge, and beside the
+    /// notes of the columns being gathered.
+    fn room_for_notes(&self) -> usize {
+        let gathering: usize = self.gathers.iter().map(|n| n.bytes).sum();
+        self.budget.saturating_sub(self.bytes.saturating_add(gathering))
     }
 
     fn new(budget: usize) -> Self {
@@ -3589,6 +4033,7 @@ impl PropColumnCache {
             budget,
             tick: 0,
             gathers: Vec::new(),
+            gone: Vec::new(),
         }
     }
 
@@ -3600,6 +4045,7 @@ impl PropColumnCache {
             if let Some(e) = self.entries.remove(&key) {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
                 file_if_held(&e);
+                self.free_later(e);
                 counted!("graph.property column evicted");
                 counters::PROP_COLUMNS_LET_GO_FOR_ROOM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -3624,12 +4070,47 @@ struct RelPropMemo {
     /// committed nothing since; the first read after any commit of its own
     /// drops them all — the coarse rule, and the one that needs no change log.
     at: u64,
-    /// property token -> `(rel id, value)` sorted by id, `Null` where the
-    /// relationship does not carry the property (it was read, and is absent).
-    cols: BTreeMap<u32, std::sync::Arc<Vec<(u64, Value)>>>,
+    /// property token -> its values.
+    cols: BTreeMap<u32, KeptRelProp>,
+    /// What `cols` are charged, together.
     bytes: usize,
 }
 
+/// One property's values in [`RelPropMemo`].
+struct KeptRelProp {
+    /// `(rel id, value)` sorted by id, `Null` where the relationship does not
+    /// carry the property (it was read, and is absent).
+    values: CachedValues,
+    /// What they are charged ([`rel_prop_charge`]): kept, so that neither a
+    /// report nor the memory reclaim walks them.
+    bytes: usize,
+    /// The hot stamp running statements' reads of it leave, as a column's
+    /// (`PropColumnEntry::hot_stamp`).
+    hot_stamp: u64,
+}
+
+/// What a property's kept relationship values are charged: a column's slot
+/// each, and what each holds on the heap (ledger L-2778). Walked with no lock
+/// held.
+fn rel_prop_charge(values: &[(u64, Value)]) -> usize {
+    std::mem::size_of_val(values) + values.iter().map(|(_, v)| value_heap_bytes(v)).sum::<usize>()
+}
+
+
+/// What the kept values hold of one property of the relationships asked for,
+/// and which of them they lack ([`Graph::rel_props_aligned`]).
+struct RelPropHeld {
+    /// The property's token.
+    pt: u32,
+    /// The values kept of it, of whatever relationships, and what they are
+    /// charged ([`rel_prop_charge`]).
+    cached: Option<(CachedValues, usize)>,
+    /// The column asked for, `Null` where a value is lacking.
+    out: Vec<Value>,
+    /// The relationships lacking, ascending, and where each stands in `out`.
+    missing: Vec<u64>,
+    miss_at: Vec<usize>,
+}
 
 /// A vector property's payload (after its tag): the u32 byte length, then
 /// the coordinates at the tag's width. `None` for a truncated payload, a
@@ -3721,18 +4202,20 @@ fn decode_matrix(tag: engram_key::value::Tag, body: &[u8]) -> Option<engram_cyph
     Some(MatrixValue { rows, dim, codes })
 }
 
-/// An estimate of a value's heap footprint beside its 32-byte enum slot —
+/// An estimate of a value's heap footprint beside its own slot —
 /// the string bytes that dominate a column of titles or ids.
 fn value_heap_bytes(v: &Value) -> usize {
     match v {
-        Value::Str(s) => s.len(),
+        Value::Str(s) | Value::DateTime { zone: Some(s), .. } => s.len(),
         Value::Vector(x) => x.len() * 8,
         Value::Matrix(m) => m.payload_bytes(),
         Value::Sparse(s) => s.len() * 8,
-        Value::List(items) => items.iter().map(value_heap_bytes).sum::<usize>() + items.len() * 32,
+        Value::List(items) => {
+            items.iter().map(value_heap_bytes).sum::<usize>() + items.len() * std::mem::size_of::<Value>()
+        }
         Value::Map(m) => m
             .iter()
-            .map(|(k, v)| k.len() + 32 + value_heap_bytes(v))
+            .map(|(k, v)| k.len() + std::mem::size_of::<(String, Value)>() + value_heap_bytes(v))
             .sum::<usize>(),
         _ => 0,
     }
@@ -4759,28 +5242,10 @@ const ADJ_REPAIR_MAX_NODES: usize = ADJ_LOG_CAP;
 /// (node, direction tag) — keyed by the commit epoch they were read at.
 type AdjCache = BTreeMap<(u64, u8), (u64, std::sync::Arc<Vec<(u32, u64)>>)>;
 
-/// A single-source forward-BFS tree: the distance from the source to each
-/// reachable node and the `(predecessor, rel)` that first reached it — enough to
-/// answer a BOUNDED `shortestPath`'s length and reconstruct one such path.
-#[derive(Default)]
-pub(crate) struct BfsTree {
-    pub dist: BTreeMap<u64, u64>,
-    pub parent: BTreeMap<u64, (u64, u64)>,
-}
-/// `(source, dir tag, sorted type tokens, max)` → `(epoch, tree)`.
-type BfsMemo = BTreeMap<(u64, u8, Vec<u32>, u64), (u64, std::sync::Arc<BfsTree>)>;
-
-/// Fix 73: `(label, key, value, property epoch, sorted ids)` — see
-/// `Graph::constant_end_ids`.
-type EndSetMemo = Vec<(String, String, Value, u64, std::sync::Arc<Vec<u64>>)>;
-
 /// Fix 73: how many ids a resolved constant end may hold — over this the
 /// hop keeps its per-peer record test (a set this wide is no longer the
 /// selective side of the hop).
 pub(crate) const CONSTANT_END_CAP: usize = 65_536;
-
-/// Fix 73: entries kept in the constant-end memo before it is cleared.
-const END_SET_MEMO_MAX: usize = 64;
 
 /// Per-label membership snapshots keyed by the commit epoch they were
 /// read at — see `Graph::members`.
@@ -5203,7 +5668,7 @@ const WHY_SET_MOVED: &str = "of a sealed set the graph has left";
 const WHY_COMPACTED: &str = "whose segments a compaction since the open merged";
 const WHY_PAST_COST: &str = "with more written since than a build reads";
 const WHY_NO_ROOM: &str = "whose catch-up had no room";
-const WHY_UNORDERABLE: &str = "with a value the index cannot order";
+const WHY_UNORDERABLE: &str = "that declined to be caught up";
 const WHY_MEMBERS_UNREAD: &str = "whose label's members could not be read";
 const WHY_VIEW_POINT: &str = "past a view's point";
 
@@ -5811,6 +6276,8 @@ impl Drop for FoldPin {
 struct RangeChanges {
     keyed: BTreeMap<Vec<u8>, engram_store::KeyedChange>,
     bodied: BTreeMap<Vec<u8>, Option<engram_store::IndexKey>>,
+    /// Nodes of the index's that have come to hold a value it cannot order.
+    unordered: u64,
     foreign: u64,
     /// Entries read: every one since the snapshot's stamp.
     read: u64,
@@ -5912,6 +6379,9 @@ fn range_changes<'a>(
             continue; // nothing the snapshot has not applied
         };
         let new = scoped(&node.last.new, node.last.labels_after).ok()?;
+        if node.last.unordered && scope.is_none_or(|label| LabelSets::holds(sets, node.last.labels_after, label) == Some(true)) {
+            out.unordered += 1;
+        }
         let held = if node.unsure {
             Err(())
         } else if let Some(applied) = node.applied {
@@ -5955,6 +6425,7 @@ mod range_changes_tests {
             id,
             old,
             new,
+            unordered: false,
             ts,
             replaced,
             labels_before: 1,
@@ -5970,6 +6441,22 @@ mod range_changes_tests {
     /// The changes, read when every write up to `snap_at` was logged.
     fn changes(entries: &[PropChange], snap_at: u64, mark: LogMark, scope: Option<u32>) -> RangeChanges {
         changes_logged_to(entries, snap_at, snap_at, mark, scope)
+    }
+
+    /// A node that has come to hold a value no index orders is told to the index it is in, once,
+    /// and to no other; one that lost it again is not.
+    #[test]
+    fn a_value_no_index_orders_is_told_to_the_index_of_its_node() {
+        let away = |id: u64, ts: u64| PropChange {
+            unordered: true,
+            ..write(id, Some(IndexKey::Int(1)), None, ts, 5)
+        };
+        let mark = LogMark { applied_below: 0, unsure_to: 0 };
+        for (scope, told) in [(None, 2), (Some(1), 2), (Some(2), 0)] {
+            let entries = [away(7, 11), away(7, 12), away(8, 12), away(9, 11), write(9, None, Some(IndexKey::Int(3)), 13, 11)];
+            assert_eq!(changes(&entries, 10, mark, scope).unordered, told, "{scope:?}");
+        }
+        assert_eq!(changes(&[away(7, 9)], 10, mark, None).unordered, 0, "held already");
     }
 
     fn changes_logged_to(
@@ -6299,35 +6786,48 @@ fn composite_carry_bound(entries: usize) -> usize {
 /// here.
 type ComponentKeys<'a> = Vec<(&'a [u8], &'a engram_store::IndexKey)>;
 
+/// The key of a date, a time or a datetime a statement compares with, `None`
+/// for any other value: every field `=` compares, as the value has it, in the
+/// form an index files a stored one under.
+fn time_key(v: &Value) -> Option<engram_store::IndexKey> {
+    use engram_store::IndexKey;
+    Some(match v {
+        Value::Date(days) => IndexKey::Date(*days),
+        Value::Time { nanos, offset_seconds } => {
+            IndexKey::Time(nanos.checked_sub(i64::from(*offset_seconds) * 1_000_000_000)?, *offset_seconds)
+        }
+        Value::LocalTime(nanos) => IndexKey::LocalTime(*nanos),
+        Value::DateTime { epoch_seconds, nanos, offset_seconds, zone } => {
+            IndexKey::datetime(*epoch_seconds, *nanos, *offset_seconds, zone.as_deref())
+        }
+        Value::LocalDateTime { epoch_seconds, nanos } => IndexKey::LocalDateTime(*epoch_seconds, *nanos),
+        _ => return None,
+    })
+}
+
+/// A declared composite a seek could be served from
+/// ([`Graph::declared_composites_for`]).
+pub(crate) struct CompositeFit {
+    pub(crate) label: String,
+    pub(crate) props: Vec<String>,
+    /// How many of its properties, from the first, the seek gives a value for:
+    /// two or more, and all of them for an index of strings alone.
+    pub(crate) sought: usize,
+}
+
+impl CompositeFit {
+    /// The properties it is sought by.
+    fn sought_keys(&self) -> &[String] {
+        &self.props[..self.sought]
+    }
+}
+
 /// The key `body` carries in a component's lookup, if it carries one.
 fn component_key<'a>(m: &ComponentKeys<'a>, body: &[u8]) -> Option<&'a engram_store::IndexKey> {
     let at = m.partition_point(|(b, _)| *b <= body);
     at.checked_sub(1).filter(|&i| m[i].0 == body).map(|i| m[i].1)
 }
 
-/// The bytes a COMPOSITE index orders a tuple of STRING values by: each
-/// component escaped (`0x00` → `0x00 0xFF`) and terminated by `0x00 0x00`,
-/// concatenated. Byte order over the whole is lexicographic order over the
-/// tuple, and no encoding is a proper prefix of another (a terminator never
-/// occurs inside an escaped component) — so an equality on every key is
-/// ONE exact probe of the index, and an equality on the leading keys is
-/// one contiguous range of it. Only strings are encoded: a tuple with a
-/// non-string component is left out of the index, and a probe carrying one
-/// declines to the per-key path, which orders numbers itself.
-fn composite_key_bytes(parts: &[&[u8]]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(parts.iter().map(|p| p.len() + 2).sum());
-    for part in parts {
-        for &b in part.iter() {
-            out.push(b);
-            if b == 0 {
-                out.push(0xFF);
-            }
-        }
-        out.push(0);
-        out.push(0);
-    }
-    out
-}
 /// The sets [`Graph::let_go_of_persisted_indexes_past_adoption`] last judged
 /// a graph's loaded range indexes by: its sealed set as it stands, as the
 /// store's open found it, and the set a partition-wide file is held to; and
@@ -6387,20 +6887,69 @@ struct Note {
     ts: u64,
 }
 
-/// What `notes` are charged on their column: 16 bytes a node (its id and its
-/// commit's stamp), and the bytes a note carries. The bytes charge the
-/// cache's budget alone: a column's pending notes are bounded by how many
-/// they are, never by these bytes (`Graph::restamp_prop_columns`).
+/// What `notes` are charged on their column: what a note takes (ledger
+/// L-2778), and the block the bytes it carries stand in, two counts and the
+/// bytes to a whole word. A column's notes are bounded by how many they are
+/// ([`NotesBound`]); past an eighth of the label they must fit what the
+/// cache's budget has left too.
 fn notes_bytes(notes: &[Note]) -> usize {
     notes
         .iter()
         .map(|n| {
-            16 + match &n.wrote {
-                Some(Wrote::Bytes(b)) => b.len(),
+            std::mem::size_of::<Note>() + match &n.wrote {
+                Some(Wrote::Bytes(b)) => 2 * std::mem::size_of::<usize>() + b.len().next_multiple_of(8),
                 _ => 0,
             }
         })
         .sum()
+}
+
+/// How many of `notes` carry nothing: the nodes a fold of them reads.
+fn to_read(notes: &[Note]) -> usize {
+    notes.iter().filter(|n| n.wrote.is_none()).count()
+}
+
+/// The most notes a column takes past an eighth of its label. A fold copies
+/// the column's list of notes under the cache's lock, where commits wait: at
+/// 40 bytes a note, 10 MiB.
+const NOTES_MOST: usize = 262_144;
+
+/// How many notes a column takes before its label is walked again: what a
+/// fold of them is worth beside a walk.
+///
+/// A count is the cost here, and needs no clock. A walk reads every member's
+/// record and a fold reads the noted ones of the same records, so what a
+/// record costs, wide or narrow, warm or cold, stands on both sides and goes
+/// out. What is left is how the noted records lie. Where a block holds one
+/// record, an eighth of the members is an eighth of the blocks. Where it holds
+/// five, an eighth spread over the label touches half of them, and a half
+/// touches nearly all: past an eighth to be read, a walk is as good.
+///
+/// A note that carries what its commit wrote reads no record. Its fold is a
+/// step in memory, whatever the records' width, and half a label of them is
+/// far under a walk. They are held to a half, and to [`NOTES_MOST`], for the
+/// memory they take and for the time their list is copied under the lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NotesBound {
+    /// The most that carry nothing, and the most of all where the cache's
+    /// budget has no room for more: an eighth of the members.
+    read: usize,
+    /// The most of all.
+    notes: usize,
+}
+
+impl NotesBound {
+    /// The bound of a column of a label of `members`.
+    fn of(members: usize) -> NotesBound {
+        let read = members / 8;
+        NotesBound { read, notes: read.max((members / 2).min(NOTES_MOST)) }
+    }
+
+    /// Whether a column takes `notes` in all, `to_read` of them carrying
+    /// nothing; `fits`: whether the budget has room for those it takes on.
+    fn takes(self, notes: usize, to_read: usize, fits: bool) -> bool {
+        to_read <= self.read && notes <= if fits { self.notes } else { self.read }
+    }
 }
 
 /// The note a fold takes for each node of `taken`, a column's pending notes
@@ -6510,6 +7059,10 @@ pub(crate) struct PropChange {
     pub(crate) old: Option<engram_store::IndexKey>,
     /// The index key it has after the write, `None` as for `old`.
     pub(crate) new: Option<engram_store::IndexKey>,
+    /// Whether it has a value after the write that no index orders, so that `new`
+    /// is `None` for it. An index carried over the write counts it
+    /// ([`engram_store::RangeIndex::having_met`]).
+    pub(crate) unordered: bool,
     /// The write's commit stamp. The log may stamp the entry later: one
     /// recorded after a later write's entry takes that entry's stamp.
     pub(crate) ts: u64,
@@ -6646,19 +7199,25 @@ fn record_has_label(record: &[u8], label: u32) -> bool {
         if id != P_LABELS {
             continue;
         }
-        if tagged.first() != Some(&engram_key::value::Tag::BYTES.byte()) || tagged.len() < 5 {
-            return false;
-        }
-        let len = u32::from_le_bytes(tagged[1..5].try_into().expect("4")) as usize;
-        let Some(payload) = tagged.get(5..5 + len) else {
-            return false;
-        };
-        return payload.len() % 4 == 0
-            && payload
-                .chunks_exact(4)
-                .any(|c| u32::from_le_bytes(c.try_into().expect("4")) == label);
+        return label_value_holds(tagged, label);
     }
     false
+}
+
+/// Whether `label` is among the labels of `tagged`, what a node's record has
+/// under [`P_LABELS`]. False of a damaged one.
+fn label_value_holds(tagged: &[u8], label: u32) -> bool {
+    if tagged.first() != Some(&engram_key::value::Tag::BYTES.byte()) || tagged.len() < 5 {
+        return false;
+    }
+    let len = u32::from_le_bytes(tagged[1..5].try_into().expect("4")) as usize;
+    let Some(payload) = tagged.get(5..5 + len) else {
+        return false;
+    };
+    payload.len() % 4 == 0
+        && payload
+            .chunks_exact(4)
+            .any(|c| u32::from_le_bytes(c.try_into().expect("4")) == label)
 }
 
 #[cfg(test)]
@@ -6996,16 +7555,36 @@ struct NamedSnapshot {
     /// The graph's commit point it was pinned at — what its bookmark names.
     ts: u64,
     expires_ms: i64,
-    graph: std::sync::Arc<Graph>,
+    /// `None` once an ENCRYPT ended it: its place is given back and it holds
+    /// nothing, and until it would have expired a read at its point is told
+    /// why.
+    graph: Option<std::sync::Arc<Graph>>,
 }
 
+/// The longest a snapshot may be pinned for (`engram.snapshot.pin`), in
+/// milliseconds, for every graph of the process: a pin keeps versions of
+/// every value it can read from being purged ([`set_snapshot_pin_max_ms`]).
+static SNAPSHOT_PIN_MAX_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_SNAPSHOT_PIN_MAX_SECS * 1000);
 
-/// A term index's identity: its name, labels and properties. Keyed by the
+/// Hold every snapshot pinned from now on (`engram.snapshot.pin`), in every
+/// graph of the process, to at most `ms` milliseconds. A server does at its
+/// start (`[limits] snapshot_pin_max_secs`).
+pub fn set_snapshot_pin_max_ms(ms: u64) {
+    SNAPSHOT_PIN_MAX_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The longest a snapshot may be pinned for unless a server sets it
+/// ([`set_snapshot_pin_max_ms`]), in seconds: a day.
+pub const DEFAULT_SNAPSHOT_PIN_MAX_SECS: u64 = 24 * 60 * 60;
+
+/// A term index's identity: its name, labels, properties and analyzer
+/// ([`fulltext_analyzers::term_key`]). Keyed by the
 /// DEFINITION, not the name alone, so a dropped and recreated index over other
 /// properties is never answered from its predecessor's snapshot — keyed by name,
 /// the old snapshot looked current whenever the new properties had not been
 /// written since it was built.
-type TermKey = (String, Vec<String>, Vec<String>);
+type TermKey = (String, Vec<String>, fulltext_analyzers::Covered);
 
 /// What a fulltext index's term index holds — see
 /// [`Graph::fulltext_index_stats`].
@@ -7020,10 +7599,6 @@ pub struct FulltextIndexStats {
 /// Term indexes, one slot per fulltext index definition.
 type TermCache = BTreeMap<TermKey, std::sync::Arc<Slot<engram_store::term::TermIndex>>>;
 
-/// One document gathered by the fulltext fallback scan: the node, its
-/// per-field term frequencies at each query position, its per-field lengths,
-/// and its id for the tie-break.
-type ScannedDoc = (Value, Vec<Vec<u32>>, Vec<u32>, u64);
 /// Undeclared composite slots the composite cache keeps
 /// (`Graph::composite_slot`): a composite is derived only for a declaration,
 /// so one is undeclared only once its index was dropped. A declared
@@ -7249,9 +7824,15 @@ impl<T: Default> Default for SyncRefCell<T> {
     }
 }
 
-/// Restrictions (§7) one transaction holds at most; see
+/// Restrictions (§7) one transaction holds one by one at most; those past it
+/// are held by the print of their values
+/// ([`crate::precision::PRINTS_PER_TXN_MAX`]). See
 /// `Graph::note_restriction_values`.
 pub(crate) const RESTRICTIONS_PER_TXN_MAX: usize = 10_000;
+
+/// In [`Graph::restrictions_cap`]'s cell, under a test's switch alone: past
+/// the cap a label is held whole, and nothing by its print.
+const WHOLE_PAST_THE_CAP: usize = 1 << (usize::BITS - 1);
 
 /// The ranges between a sought node and a bound one one transaction records
 /// at most (ledger L-2635), as many as its restrictions. Each is checked by
@@ -7330,6 +7911,11 @@ pub struct Graph {
     /// graph of the realm shares: what a statement's share of the row budget
     /// is divided by (`interp::realm_statements`, remediation plan M40).
     realm_statements: interp::RealmCount,
+    /// Whether the graph goes: asked before anything of it is kept or
+    /// published ([`going`]).
+    going: std::sync::Arc<going::Mark>,
+    /// See [`Graph::set_database_info`].
+    database_info: std::sync::OnceLock<std::sync::Arc<database_info::DatabaseInfo>>,
     /// See [`Graph::set_list_values`].
     list_values: OptUsizeCell,
     /// Entries one column read may cost per member before the columnar
@@ -7355,6 +7941,9 @@ pub struct Graph {
     /// `false` sends it through the ordinary chunk build + reduce (the
     /// differential-test arm).
     degree_aggregate: BoolCell,
+    /// Whether the distinct ids of a chunk's rows are gathered in a list and
+    /// sorted ([`Graph::set_sorted_distinct_ids`]).
+    sorted_distinct_ids: BoolCell,
     /// IC2's date-ordered k-way-merge fast path, bound to that benchmark's
     /// relationship names and OFF by default ([`Graph::set_ic2_ordered`]).
     ic2_ordered: BoolCell,
@@ -7364,6 +7953,9 @@ pub struct Graph {
     /// Whether a first `MATCH .. WITH ..` run ahead may hand on more than plain
     /// values, OFF by default ([`Graph::set_prelude_hands_on_entities`]).
     prelude_hands_on_entities: BoolCell,
+    /// Whether a list a first clause collects is made first where what follows
+    /// reads it only by `IN` ([`Graph::set_list_prelude`]).
+    list_prelude: BoolCell,
     /// BI7's 2-hop count-rollup fast path — `false` runs the ordinary expand +
     /// reduce (the differential-test arm).
     bi7_rollup: BoolCell,
@@ -7570,13 +8162,40 @@ pub struct Graph {
     /// relationships. Default on; see `set_bound_end_seek`.
     bound_end_seek: BoolCell,
     /// Whether the materialising matcher seeks a start whose map has several
-    /// keys, none of them declared, by its first key's undeclared index.
+    /// keys by the undeclared index of the key that names the fewest nodes.
     /// Default on; see `set_undeclared_map_seek`.
     undeclared_map_seek: BoolCell,
+    /// Which key each map of several undeclared keys was sought by last, and
+    /// what its starts have read since (ledger L-2755).
+    map_seeks: map_seek::MapSeeks,
     /// Whether a hop whose start has no label and no seek is driven from the
     /// relationships of its types where they are the smallest population.
     /// Default on; see `set_hop_from_relationships`.
     hop_from_relationships: BoolCell,
+    /// Whether a hop from a start its pattern leaves alone begins at its far
+    /// end where that is a few nodes ([`Graph::set_few_far_ends`]).
+    few_far_ends: BoolCell,
+    /// Whether a DISTINCT RETURN ordered by the names of its items is answered
+    /// in columns ([`Graph::set_distinct_by_alias`]).
+    distinct_by_alias: BoolCell,
+    /// Whether work the size of a cached column is done with the cache's lock
+    /// let go ([`Graph::set_column_work_outside_lock`]).
+    column_work_outside_lock: BoolCell,
+    /// Whether a statement waits for a commit that publishes by the price of the
+    /// walk it would take instead ([`Graph::set_wait_by_price`]).
+    wait_by_price: BoolCell,
+    /// Whether a walk's members are judged a batch at a time
+    /// ([`Graph::set_judged_by_batches`]).
+    judged_by_batches: BoolCell,
+    /// A turn to line a cached column up with its label's members: one at a time
+    /// in a graph, so that readers of one column make one copy and not one each.
+    /// Taken with no lock of the cache held, by no commit.
+    lining_up: Turn,
+    /// The copies kept beside columns so, for a reader that comes to its turn to
+    /// know that one was since it asked.
+    copies_kept: std::sync::atomic::AtomicU64,
+    /// The bytes of cached columns let go of and not yet freed.
+    columns_freeing: std::sync::atomic::AtomicUsize,
     /// Whether the seed's column filter, and the per-row matcher's test of a
     /// start whose label it walks, are made of the conjuncts the column
     /// evaluator takes, the others left to the WHERE. Default on; see
@@ -7601,6 +8220,9 @@ pub struct Graph {
     /// evaluated a conjunct at a time. Default on; see
     /// `set_staged_conjuncts`.
     staged_conjuncts: BoolCell,
+    /// Whether a stage's conditions are asked as soon as their names are bound
+    /// ([`Graph::set_stage_conditions_early`]).
+    stage_conditions_early: BoolCell,
     /// Whether the lock-free filter fronts that check, instead of every such
     /// read taking the change log's lock. Default on; see
     /// `set_adj_change_filter`.
@@ -7739,9 +8361,10 @@ pub struct Graph {
     /// [`Graph::read_clock`]). On; off only under a test's switch
     /// (`set_version_from_read_for_test`).
     version_from_read: BoolCell,
-    /// How many restrictions a transaction holds before a clause past them
-    /// holds its start's labels whole ([`RESTRICTIONS_PER_TXN_MAX`]); lower
-    /// only under a test's switch (`set_restrictions_cap_for_test`).
+    /// How many restrictions a transaction holds one by one
+    /// ([`RESTRICTIONS_PER_TXN_MAX`]); lower only under a test's switch
+    /// (`set_restrictions_cap_for_test`, which adds [`WHOLE_PAST_THE_CAP`],
+    /// and `set_restrictions_held_one_by_one_for_test`).
     restrictions_cap: UsizeCell,
     /// How many ranges between a sought node and a bound one a transaction
     /// records before a row past them is recorded wide
@@ -7753,19 +8376,29 @@ pub struct Graph {
     /// batch at a time. Default on; `false` forces the whole-chunk expand — the
     /// A/B lever proving the batched path is byte-identical.
     multistage_topk_batch: BoolCell,
+    /// Whether the rows first seen with a key of one or two ids, and the rows of a
+    /// join with one, are found by sorting the keys where there are many
+    /// (`sorted_keys`). Default on.
+    sorted_keys: BoolCell,
     /// Degree tables per (direction, type set), built from ONE walk of the
     /// adjacency prefix and keyed on the commit clock. MEASURED: the
     /// degree-histogram census made 1.79M `count_adjacent` calls at ~195 µs
     /// each — every call opened two k-way visitor scans over the compacted
     /// index partition, a setup cost proportional to its segment count that
-    /// no small repro reproduces. Engaged LAZILY after `DEGREE_TABLE_AFTER`
-    /// probes in one epoch, so a single-node query never pays a full walk.
+    /// no small repro reproduces. Built once the direct answers have read what
+    /// the walk would (`degree_rent`), so a few nodes never pay a full walk.
     degree_tables: arc_swap::ArcSwap<DegreeTables>,
     /// Probes served directly this epoch, and the epoch they count for.
     degree_probes: ProbeGate,
     /// Direct probes tolerated before a table builds — settable so tests
     /// and the sim reach the table on small graphs.
     degree_table_after: U64Cell,
+    /// What the direct answers of each direction and types have read, against
+    /// what a degree table's build would.
+    degree_rents: degree_rent::DegreeRents,
+    /// What the hops read of the store for want of an adjacency table, by its
+    /// side and types ([`hop_rent`]).
+    hop_rents: degree_rent::DegreeRents,
     /// The count store — `None` until rebuilt for a pre-populated store.
     stats: SyncRefCell<Option<Stats>>,
     /// The constraint list, cached against the schema epoch — see
@@ -7837,6 +8470,9 @@ pub struct Graph {
     /// Where a file export is written: the server's export directory, or
     /// none (`export::ExportSink`).
     export_sink: SyncRefCell<Option<std::sync::Arc<dyn export::ExportSink>>>,
+    /// Where `LOAD CSV` reads: the server's folder of CSV files, or none
+    /// (`csv_source::CsvSource`).
+    csv_source: SyncRefCell<Option<std::sync::Arc<dyn csv_source::CsvSource>>>,
     /// The installed executor's width (0 when none), kept beside it so a
     /// per-call check — `rels_of_where` runs on every row of a parallel
     /// stage — is a plain load, not the lock and `Arc` clone `exec()` costs
@@ -7866,7 +8502,10 @@ pub struct Graph {
     /// accounted for. The commit replay is accounted; the direct write path
     /// is accounted through [`Graph::note_direct_prop_write`]. A path that is
     /// neither would revive a stale column silently, so this ships off and is
-    /// turned on per-run until it has a differential of its own.
+    /// turned on per-run. Its differential is
+    /// `a_cached_column_answers_as_a_walk_under_random_writes`. A column kept
+    /// so is in step with its label's members alone, so a reader takes the
+    /// membership before the column and holds what it binds to that.
     prop_column_restamp: BoolCell,
     /// Ledger L-2217: whether a commit that touched a cached column notes the
     /// nodes it changed for the column to read again, instead of retiring
@@ -7880,6 +8519,10 @@ pub struct Graph {
     /// hid a permanent decline for the whole of the v82-v175 span.
     whole_label_read_max: U64Cell,
     path_estimate: BoolCell,
+    /// See [`Graph::set_index_order_page`].
+    index_order_page: BoolCell,
+    /// See [`Graph::set_composites_of_every_kind`].
+    composites_of_every_kind: BoolCell,
     /// Relationship populations by type set — see `Graph::rel_members`.
     /// Bounded by their number (32) and by what they hold together: no
     /// more relationships than one adjacency table may hold entries (ledger
@@ -8041,6 +8684,27 @@ pub struct Graph {
     /// `BTreeSet` under a `Mutex` held for one insert or one trim. See
     /// [`Graph::visible_point`].
     unnoted: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    /// The writers of this graph whose rows can be visible and which have not
+    /// recorded yet what they changed, by a stamp below every such row, and
+    /// how many are at it: a commit from the store's allocation of its stamp
+    /// ([`Publishing::allocated`]), a direct write for as long as its fence is
+    /// held. Its lowest is where a transaction's looks are held from
+    /// ([`Graph::settled_mark`]). Not `inflight`, where a commit is from
+    /// before its validation, waits and all, with no row that could be seen.
+    ///
+    /// WHO STANDS IN IT, AND FOR HOW LONG. While the graph serves, a commit alone,
+    /// from its rows' being visible to its record: as long as the changes of that
+    /// one commit take to record, which what a transaction may hold in memory
+    /// bounds. (Before they are visible it costs nothing: the clock has not passed
+    /// it.) A write in a transaction takes no fence of its own, and of the direct
+    /// writes only a node's and a relationship's creation is not made a
+    /// transaction (`Graph::own_txn_if_direct`): one entity's rows. An index or a
+    /// constraint is built under no fence. NOTHING BOUNDS a direct write under
+    /// bulk ingest (`--bulk-ingest`), which makes no transaction of any: a node
+    /// deleted with all its relationships stands here until the last is gone, and
+    /// the transactions that begin beside it are held from its start, refused
+    /// more often and tested by a walk of the store. None answers wrongly by it.
+    unrecorded: std::sync::Mutex<BTreeMap<u64, u32>>,
     /// Eight bytes more, in a measurement build's `Graph` only: the second
     /// build of RP6's +8-byte arm, the size the sequence's word added
     /// (remediation plan V12; `graph-pad-for-measurement`).
@@ -8113,17 +8777,16 @@ pub struct Graph {
     adj_cache_rows: std::sync::atomic::AtomicUsize,
     /// The hot stamp running statements' reads and keeps of one leave.
     adj_cache_hot: std::sync::atomic::AtomicU64,
-    /// Single-source forward-BFS trees for a BOUNDED `shortestPath`, keyed by the
-    /// commit epoch and `(source, dir, types, max)` — IC1's many `firstName='Ana'`
-    /// seeds share source p=10, so its bounded neighbourhood is built ONCE and each
-    /// seed is an O(path) distance lookup. Bounded: clears at 4,096 entries.
-    bfs_memo: SyncRefCell<BfsMemo>,
+    /// The trees a shortest path with an upper bound is answered from, kept for
+    /// the rows and statements that share a start: held to a bound in bytes and
+    /// let go of with the adjacency rung of the reclaim (`bfs_trees.rs`).
+    bfs_memo: SyncRefCell<bfs_trees::BfsTrees>,
     /// Fix 73: a hop end with a VAR-FREE one-key map on a declared key
     /// (`(:User {userId: $u})`) resolved ONCE into the sorted ids that carry
     /// the label and the value — `(label, key, value, property epoch, ids)`,
     /// a handful of entries, cleared when it overflows. Every peer of every
     /// row is then a binary search, never a projected record read.
-    end_set_memo: SyncRefCell<EndSetMemo>,
+    end_set_memo: SyncRefCell<constant_ends::ConstantEnds>,
     // ── Derived structures — see `derived.rs` for the one rule they share ──
     //
     // Each family below is: a SOURCE change log (append-only, epoch-stamped,
@@ -8180,6 +8843,14 @@ pub struct Graph {
     /// have asked of it.
     index_build_on_thread: BoolCell,
     index_asks: index_asks::IndexAsks,
+    /// The indexes whose count of what they left out is not known, built again.
+    recounts: recount::Recounts,
+    /// The indexes over relationships and of points asked of the build thread.
+    wanted_indexes: seek_builds::WantedIndexes,
+    /// Whether a start's range indexes are built a label at a time, and what its
+    /// warm does now.
+    warm_by_label: BoolCell,
+    warm_at: warm_ranges::WarmAt,
     /// Whether whole-label gathers of cold columns take turns
     /// ([`Graph::set_gathers_in_turn`]).
     gathers_in_turn: BoolCell,
@@ -8298,6 +8969,8 @@ pub struct Graph {
     /// Read at create and written into the catalogue row, never consulted at
     /// query time — see `IndexDef::Fulltext`'s `scoring` field.
     bm25_by_default: BoolCell,
+    /// See [`Graph::set_fulltext_query_language`].
+    fulltext_query_language: BoolCell,
     /// Term indexes, one slot per fulltext index — its NAME and what it
     /// covers (see `TermCache`).
     ///
@@ -8305,6 +8978,10 @@ pub struct Graph {
     /// spans labels times properties: the unit here is the index, not the
     /// column.
     term_cache: SyncRefCell<TermCache>,
+    /// Term indexes over RELATIONSHIPS, kept apart from the node ones, whose
+    /// name, words and properties may be the same (`fulltext_rel`). Whatever
+    /// empties `term_cache` empties this.
+    rel_term_cache: SyncRefCell<TermCache>,
     /// Named point-in-time views (`engram.snapshot.pin`), each holding its
     /// pin — and a graph over it, warm for repeated reads — until released
     /// or expired.
@@ -8316,6 +8993,8 @@ pub struct Graph {
     /// Whether a warm leaves the fulltext indexes for after the server
     /// listens (ledger L-2664): [`Graph::set_fulltext_after_listening`].
     fulltext_after_listening: BoolCell,
+    /// Those of them not built yet, for who waits for one.
+    owed_fulltext: await_index::OwedFulltext,
     /// Cached `mutate` results, by the user's own key.
     algo_cache: SyncRefCell<crate::algo::cache::ResultCache>,
     /// Decide repair-vs-rebuild of a stale adjacency table by COST — the
@@ -8416,7 +9095,7 @@ pub struct Graph {
     /// [`Graph::set_prop_column_round_members`].
     prop_column_round_members: UsizeCell,
     /// Relationship property values already read — see
-    /// [`Graph::rel_prop_aligned`].
+    /// [`Graph::rel_props_aligned`].
     rel_prop_memo: std::sync::Mutex<RelPropMemo>,
     /// Vector indexes, one slot per `(index, definition, dimension)` — see
     /// `vector_index.rs`.
@@ -8425,6 +9104,17 @@ pub struct Graph {
     /// catch up from `rel_prop_log`, so their log floors and retracts are
     /// their own.
     rel_vector_cache: arc_swap::ArcSwap<vector_index::VectorCache>,
+    /// The declared range indexes over relationships, which catch up from the
+    /// same log ([`rel_index`]).
+    rel_index_cache: arc_swap::ArcSwap<rel_index::RelIndexCache>,
+    /// The point indexes, which catch up from the property logs ([`point_index`]).
+    point_index_cache: arc_swap::ArcSwap<point_index::PointIndexCache>,
+    /// See [`Graph::set_relationship_indexes`].
+    relationship_indexes: BoolCell,
+    /// See [`Graph::set_ordered_page_behind`].
+    ordered_page_behind: BoolCell,
+    /// What the gathers of first rows have read for want of an index.
+    walk_rents: pipeline::WalkRents,
     /// The sparse index snapshots (D8), one per index — see `sparse_index`.
     sparse_cache: arc_swap::ArcSwap<sparse_index::SparseCache>,
     /// Where this graph's retrieval sidecars live (D3, D8) — see
@@ -8527,17 +9217,19 @@ pub struct Graph {
     /// a keyed hash (a new realm on a store that seals at rest), `None` — by
     /// the name (a store that does not seal, or a dictionary that predates the
     /// keyed form). Undecided while the dictionary is empty.
-    dict: std::sync::OnceLock<Option<engram_store::at_rest::NameHasher>>,
+    dict: going::KeyHandle,
     /// The key this graph's unique-constraint markers are keyed by, once
     /// asked (`Graph::marker_hasher`): `Some` — its namespace's own key
     /// (remediation plan NEW-3), the keyed dictionary's — on a store that
     /// seals at rest, whatever form the dictionary took; `None` on one that
     /// does not.
-    marker_keys: std::sync::OnceLock<Option<engram_store::at_rest::NameHasher>>,
+    marker_keys: going::KeyHandle,
     /// Whether this graph has adopted an imported identity (ledger L-2348,
     /// `identity::IDENTITIES_*`): read once from its flag row, set by an adopt.
     /// Until it reads present, no identity row is ever read.
     identities_present: UsizeCell,
+    /// See [`Graph::set_ids_name_the_graph`].
+    ids_name_the_graph: BoolCell,
     /// Whether this graph has put an identity in the resolver cache
     /// (`identity_cache`, ledger L-2362), so a shred looks for its entries
     /// only where there can be some: a point-in-time view never puts one.
@@ -8634,7 +9326,7 @@ pub struct ChangeLogsHeld {
     pub label_entries: usize,
     /// Their bytes in the logs: a stamp, an id and a flag each.
     pub label_bytes: usize,
-    /// Entries the property logs hold.
+    /// Entries the property logs hold, the nodes' and the relationships'.
     pub prop_entries: usize,
     /// Their bytes in the logs, as each is laid out there: a stamp, the
     /// node, its keys before and after the write and the write's stamps. A
@@ -8792,6 +9484,27 @@ const SEQ_ONE: u64 = 1 << PUBLISHING_BITS;
 /// The publisher count in the word.
 const PUBLISHING_MASK: u64 = SEQ_ONE - 1;
 
+/// A writer's place among those whose rows can be visible and whose changes
+/// are not recorded ([`Graph::note_unrecorded`]). Dropping it takes it out,
+/// on an unwind as well: one that ended so records nothing any more, and
+/// kept, it would hold every later transaction's looks from here on.
+struct Unrecorded<'g> {
+    graph: &'g Graph,
+    at: u64,
+}
+
+impl Drop for Unrecorded<'_> {
+    fn drop(&mut self) {
+        let mut held = self.graph.unrecorded.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = held.get_mut(&self.at) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.at);
+            }
+        }
+    }
+}
+
 /// One commit of a graph's in flight, from before its rows are visible to
 /// after what it changed is recorded — see [`Graph::cache_vintage`]. Ended
 /// by [`Publishing::published`] or [`Publishing::unpublished`]; dropped
@@ -8802,6 +9515,8 @@ const PUBLISHING_MASK: u64 = SEQ_ONE - 1;
 struct Publishing<'g> {
     graph: &'g Graph,
     ended: bool,
+    /// Its place among the unrecorded, from its allocation until it ends.
+    unrecorded: std::cell::Cell<Option<Unrecorded<'g>>>,
     /// Counted by one increment and nothing else, a measurement arm
     /// ([`levers::CommitWord::OneIncrement`]).
     #[cfg(feature = "commit-word-levers")]
@@ -8812,6 +9527,9 @@ struct Publishing<'g> {
     /// sequence: [`Publishing::finish`], or a drop, then owes the publisher
     /// count alone.
     stepped: std::cell::Cell<bool>,
+    /// How long it publishes: told as this goes, after its drop's own work,
+    /// whichever way it ended.
+    _timed: publishing_times::Timed,
 }
 
 impl Publishing<'_> {
@@ -8824,6 +9542,7 @@ impl Publishing<'_> {
     /// taken effect ([`noting_publishes`]).
     fn allocated(&self, ts: u64) {
         note_published();
+        self.unrecorded.set(Some(self.graph.note_unrecorded(ts.saturating_sub(1))));
         // The one-increment arm counts its commit by that increment alone,
         // and notes no point to let an unnoted commit go by.
         #[cfg(feature = "commit-word-levers")]
@@ -9035,6 +9754,30 @@ pub fn with_statement_clock<R>(at: Option<i64>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    /// See [`with_a_clients_params`].
+    static PARAMS_ARE_A_CLIENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, whose statement's parameters came from a client over a wire that
+/// carries no node, relationship or path to the server: no value made of them
+/// alone is looked through for what the statement wrote. Not said for a caller
+/// of this crate, whose parameters may be anything it holds.
+pub fn with_a_clients_params<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PARAMS_ARE_A_CLIENTS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(PARAMS_ARE_A_CLIENTS.with(|c| c.replace(true)));
+    f()
+}
+
+fn params_are_a_clients() -> bool {
+    PARAMS_ARE_A_CLIENTS.with(std::cell::Cell::get)
+}
+
 /// The clock [`with_statement_clock`] installed on this thread, if one.
 fn statement_clock() -> Option<i64> {
     STATEMENT_CLOCK.with(std::cell::Cell::get)
@@ -9186,10 +9929,16 @@ struct WriteFence<'g> {
     /// changed after its rows are visible. A transaction's commit counts
     /// itself, and only when it writes.
     publishing: bool,
+    /// How long a direct write publishes, its outermost fence's alone.
+    _timed: publishing_times::Timed,
     /// Not `Send`: a publishing fence is entered in its thread's
     /// [`PUBLISHING_FENCES`] and taken out of it as it drops, so it drops on
     /// the thread that made it.
     _on_its_thread: std::marker::PhantomData<*const ()>,
+    /// A direct write's place among the unrecorded: its rows are visible one
+    /// by one from its first, and it records what they changed before it
+    /// leaves. A transaction's commit takes its own as it is allocated.
+    _unrecorded: Option<Unrecorded<'g>>,
 }
 
 impl Drop for WriteFence<'_> {
@@ -9240,6 +9989,17 @@ fn publishing_fences_held(g: &Graph) -> usize {
     PUBLISHING_FENCES
         .try_with(|held| held.borrow().iter().filter(|&&a| a == at).count())
         .unwrap_or(0)
+}
+
+/// What the graph answers a commit the store refused.
+fn refused_commit(
+    (e, info): (engram_store::StoreError, Option<engram_store::ConflictInfo>),
+) -> (GraphError, Option<engram_store::ConflictInfo>) {
+    match e {
+        engram_store::StoreError::Conflict => (GraphError::TxnConflict, info),
+        engram_store::StoreError::Stopped => (GraphError::Cancelled, None),
+        e => (GraphError::Store(e), None),
+    }
 }
 
 /// An owned write transaction a session carries between statements. Opaque on
@@ -9313,13 +10073,15 @@ impl GraphTxn {
             + t.rel_props.values().map(|v| vecs(v.len(), 8)).sum::<u64>()
             + t.adj.values().map(|v| vecs(v.len(), 8)).sum::<u64>()
             + vecs(t.restrictions.len(), std::mem::size_of::<crate::precision::Restriction>())
+            + vecs(t.restrictions.past_the_cap(), 2 * std::mem::size_of::<u64>())
+            + t.owed.held_bytes()
             + t.restrictions.starts_held_bytes()
             + t.merge_ends
                 .values()
                 .map(|r| vecs(1 + r.as_ref().map_or(0, |r| r.len()), std::mem::size_of::<crate::precision::Restriction>() + 13))
                 .sum::<u64>()
             + t.hop_whole.iter().map(|k| k.len() as u64 + 24).sum::<u64>()
-            + vecs(t.hop_types.len(), 8)
+            + vecs(t.hop_types.len() + t.rel_types_read.len(), 8)
             + vecs(t.count_ranges.len(), 8)
             + vecs(t.identities_forgotten.len(), 8);
         self.inner.held_bytes().saturating_add(replays)
@@ -9383,6 +10145,9 @@ struct TxnTouched {
     /// sparse hop's carried set. One range over every node's outgoing rows,
     /// filtered to them, at commit.
     hop_types: std::collections::BTreeSet<u32>,
+    /// The types whose every relationship is in the read set, for a seek by an
+    /// index over them ([`Graph::note_rels_whole`]).
+    rel_types_read: std::collections::BTreeSet<u32>,
     /// The types of `hop_types` read with no token, by name (ledger L-2373).
     hop_types_pending: std::collections::BTreeSet<String>,
     /// A read of `hop_types` read rows of them it did not record each of (a
@@ -9461,6 +10226,9 @@ struct TxnTouched {
     /// transaction, and goes with it at its commit or rollback: the next
     /// transaction on the session or the thread starts without it.
     unseen_target: Option<(&'static str, u64)>,
+    /// The entities a write of this transaction left short of a required
+    /// property, asked again at its commit (`Graph::settle_what_is_owed`).
+    owed: owed_at_commit::Owed,
 }
 
 /// What a read of the columnar paths reads of the graph's nodes, as
@@ -9673,6 +10441,11 @@ struct RestampPlan {
     /// note carries nothing.
     label_ids: BTreeMap<u32, Option<Vec<u64>>>,
     prop_ids: BTreeMap<(u32, u32), Option<PlannedNodes>>,
+    /// Of a label's nodes that joined or left it, those the commit notes for
+    /// no property they hold, for a pair it notes some of. A node made, given
+    /// a label or deprived of one is noted for each property it holds, with
+    /// its value where that is carried: noted once, and not as a member too.
+    label_ids_to_read: BTreeMap<(u32, u32), Vec<u64>>,
 }
 
 /// The nodes a commit wrote a property of, each with what it left of the
@@ -9701,7 +10474,10 @@ impl RestampPlan {
         let (mut past_ids, mut not_planned) = (false, false);
         if touched_label {
             match self.label_ids.get(&lt) {
-                Some(Some(v)) => notes.extend(v.iter().map(|&id| Note { id, wrote: None, ts })),
+                Some(Some(v)) => {
+                    let v = self.label_ids_to_read.get(&(lt, pt)).unwrap_or(v);
+                    notes.extend(v.iter().map(|&id| Note { id, wrote: None, ts }));
+                }
                 Some(None) => past_ids = true,
                 None => not_planned = true,
             }
@@ -9796,7 +10572,8 @@ enum PropEntries {
 
 /// Room in `v` for `more`, and an eighth of its length where it must grow:
 /// doubled, the columns a label's reading holds at once would hold up to
-/// their bytes again in room nothing uses.
+/// their bytes again in room nothing uses, and so would the notes of the
+/// columns kept, in room nothing charges.
 fn grow_by_an_eighth<T>(v: &mut Vec<T>, more: usize) {
     if v.capacity() - v.len() < more {
         v.reserve_exact(more.max(v.len() / 8));
@@ -9979,12 +10756,12 @@ fn charged_slots(len: usize, capacity: usize) -> usize {
     len + capacity.saturating_sub(len).min(column_room(len))
 }
 
-/// What a cached column's slots are charged, 40 bytes a value and 8 an id of
-/// a presence column, without what its values hold on the heap: read off its
+/// What a cached column's slots are charged, what each takes: a value's
+/// ([`COLUMN_SLOT_BYTES`]) and 8 bytes an id of a presence column, without what its values hold on the heap: read off its
 /// length and capacity, with nothing walked.
 fn column_slot_bytes(col: &PropColumn) -> usize {
     match col {
-        PropColumn::Values(v) => charged_slots(v.len(), v.capacity()) * 40,
+        PropColumn::Values(v) => charged_slots(v.len(), v.capacity()) * COLUMN_SLOT_BYTES,
         PropColumn::Presence(ids) => charged_slots(ids.len(), ids.capacity()) * 8,
     }
 }
@@ -10001,16 +10778,16 @@ fn prop_column_charge(col: &PropColumn) -> (usize, usize) {
     (column_slot_bytes(col) + heap, heap)
 }
 
-/// What an aligned copy's slots are charged: 32 bytes a value and 8 a member
-/// id, each list for its length and room ([`charged_slots`]), with nothing
+/// What an aligned copy's slots are charged: what a value takes
+/// ([`ALIGNED_SLOT_BYTES`]) and 8 bytes a member id, each list for its length and room ([`charged_slots`]), with nothing
 /// walked.
 fn aligned_slot_bytes((members, values): &AlignedColumn) -> usize {
-    charged_slots(values.len(), values.capacity()) * 32 + charged_slots(members.len(), members.capacity()) * 8
+    charged_slots(values.len(), values.capacity()) * ALIGNED_SLOT_BYTES
+        + charged_slots(members.len(), members.capacity()) * 8
 }
 
 /// What an aligned copy is charged: its slots and what its values hold on the
 /// heap.
-#[cfg(any(test, debug_assertions))]
 fn aligned_charge(copy: &AlignedColumn) -> usize {
     aligned_slot_bytes(copy) + copy.1.iter().map(value_heap_bytes).sum::<usize>()
 }
@@ -10465,9 +11242,9 @@ enum StaleWhy {
     /// A node that joined the label falls below the copy's last member.
     Below,
     /// The fold read no values for the copy: none stood in the entry when
-    /// it took its notes, and one stands at its landing. Never, as a copy is
-    /// put in only by a serve with no note pending; let go of all the same,
-    /// rather than patched with Null at every node folded.
+    /// it took its notes, and one stands at its landing, put beside its column
+    /// meanwhile ([`Graph::keep_lined_up`]): let go of, rather than patched with
+    /// Null at every node folded.
     Unread,
 }
 
@@ -10691,7 +11468,6 @@ fn land_in_place(
     match e.aligned.take() {
         // A copy the fold read no values for ([`StaleWhy::Unread`]).
         Some(copy) if fresh.len() != read => {
-            debug_assert_eq!(fresh.len(), read, "road I read no values for an aligned copy that stood only at its landing");
             aligned_stale(StaleWhy::Unread);
             e.aligned_bytes = 0;
             e.aligned_gen += 1;
@@ -10863,6 +11639,8 @@ enum Fold {
     Landed {
         /// A copy lost to a commit ([`COPIES_BEFORE_A_WALK`]).
         lost: bool,
+        /// Whether it copied its column, lost or not.
+        copied: bool,
     },
     /// Nothing landed: nothing pending, the column not current, or another
     /// fold landed first.
@@ -10877,6 +11655,10 @@ enum Fold {
 pub(crate) enum NotServed {
     /// The reader walks the label, or the cache keeps nothing for it.
     Walk,
+    /// The cache holds the column, and a commit of the graph published still
+    /// once the serve's rounds were over: nothing said what the column holds of
+    /// it. The one reason a read waits for (`commit_ends`).
+    Publishing,
     /// A reader that may not copy the column declined it ([`Fold::Declined`]):
     /// it reads by id, or gathers what it needs.
     Declined,
@@ -10927,13 +11709,18 @@ fn land_aligned(e: &mut PropColumnEntry, aligned: Option<(AlignedColumn, usize)>
 }
 
 /// What every landing does past the charge: the notes it folded, `taken`,
-/// let go of from the head of the entry's list, the column's folded stamp
+/// let go of from the head of the entry's list, and the room a long list had,
+/// which no charge counts, with them; the column's folded stamp
 /// raised to the highest stamp among them (ledger L-2545), the cache's
 /// `total` moved by what the entry's bytes grew or shrank from `before`, the
 /// fold counted among those landed on the entry ([`fold_may_land`]), and the
 /// flag of a reader that may not copy cleared (ledger L-2626).
 fn landed(total: &mut usize, before: usize, e: &mut PropColumnEntry, taken: &[Note]) {
     e.pending.drain(..taken.len());
+    e.to_read = e.to_read.saturating_sub(to_read(taken));
+    if e.pending.capacity() > 4 * IN_PLACE_MAX && e.pending.len() <= IN_PLACE_MAX {
+        e.pending.shrink_to(IN_PLACE_MAX);
+    }
     e.folded_ts = taken.iter().map(|n| n.ts).fold(e.folded_ts, u64::max);
     *total = total.saturating_sub(before) + e.bytes;
     e.folds += 1;
@@ -11409,6 +12196,23 @@ fn refuse_unseen_target(what: &'static str, id: u64) {
 }
 
 impl Graph {
+    /// A transaction of the store, what it looks for held from the settled mark
+    /// ([`Graph::settled_mark`]) and not from its snapshot.
+    ///
+    /// A commit's rows are visible BEFORE the indexes, the memberships, the
+    /// adjacency tables and the counts are told of them. A transaction that
+    /// begins between the two has the commit under its snapshot, and its look
+    /// can answer that there is no such node: no commit after the snapshot
+    /// brings the node, and the transaction would make a second. Everything at
+    /// or below the mark had recorded before the transaction looked at
+    /// anything, and everything above it is tested at the commit.
+    fn begin_held(&self) -> engram_store::Transaction {
+        let settled = self.settled_mark();
+        let mut inner = self.store.begin();
+        inner.hold_from(settled);
+        inner
+    }
+
     /// Begin a write transaction on the current thread. Subsequent graph writes
     /// buffer into it — visible to this thread by read-your-writes, to no other
     /// session until [`Graph::commit_txn`]. A nested begin is refused.
@@ -11418,7 +12222,7 @@ impl Graph {
             if slot.is_some() {
                 return Err(GraphError::Txn("a transaction is already active".into()));
             }
-            *slot = Some(self.store.begin());
+            *slot = Some(self.begin_held());
             TXN_TOUCHED.with(|t| *t.borrow_mut() = Some(self.fresh_touched()));
             Ok(())
         })
@@ -11473,6 +12277,15 @@ impl Graph {
     /// published and [`GraphError::TxnConflict`] comes back, a fresh
     /// transaction installed all the same. Refused where none is installed.
     pub(crate) fn commit_installed_and_renew(&self) -> Result<(), GraphError> {
+        let done = self.commit_installed();
+        self.install_the_next();
+        done
+    }
+
+    /// [`Graph::commit_installed_and_renew`] with none installed after it: a
+    /// batch that waits before it is tried again waits here, holding no
+    /// snapshot. [`Graph::install_the_next`] follows, before anything is read.
+    pub(crate) fn commit_installed(&self) -> Result<(), GraphError> {
         let inner = ACTIVE_TXN
             .with(|t| t.borrow_mut().take())
             .ok_or_else(|| GraphError::Txn("no transaction is installed to commit".into()))?;
@@ -11482,34 +12295,34 @@ impl Graph {
             touched,
             log_pin: None,
         });
-        self.install_fresh_txn();
-        // What the statement's memos kept before is not read after, whether
-        // the commit stood or not (ledger L-2428).
-        interp::note_own_commit();
+        crate::algo::graph::settle_projections_over_writes(done.is_ok());
         done
     }
 
-    /// Drop the transaction installed on this thread, with what it buffered,
-    /// and install a fresh one in its place: a batch of a `CALL { .. } IN
-    /// TRANSACTIONS` whose body failed, or whose commit is run again.
-    pub(crate) fn rollback_installed_and_renew(&self) {
+    /// Drop the transaction installed on this thread, with what it buffered: a
+    /// batch of a `CALL { .. } IN TRANSACTIONS` whose body failed.
+    /// [`Graph::install_the_next`] follows.
+    pub(crate) fn rollback_installed(&self) {
         let dropped = (
             ACTIVE_TXN.with(|t| t.borrow_mut().take()),
             TXN_TOUCHED.with(|t| t.borrow_mut().take()),
         );
         drop(dropped);
-        self.install_fresh_txn();
-        // The statement's next era begins (ledger L-2428). No memo is kept
-        // past the batch's first write, so what it kept read committed data;
-        // a batch run again after a conflict still reads afresh, which costs
-        // one walk per site.
-        interp::note_own_commit();
+        crate::algo::graph::settle_projections_over_writes(false);
     }
 
-    fn install_fresh_txn(&self) {
+    /// Install a fresh transaction where the one before it was committed or
+    /// dropped.
+    pub(crate) fn install_the_next(&self) {
         let GraphTxn { inner, touched, .. } = self.open_txn();
         ACTIVE_TXN.with(|t| *t.borrow_mut() = Some(inner));
         TXN_TOUCHED.with(|t| *t.borrow_mut() = Some(touched));
+        // The statement's next era begins (ledger L-2428): what its memos kept
+        // before is not read after, whether the commit stood or not. No memo is
+        // kept past a batch's first write, so what it kept read committed data;
+        // a batch run again after a conflict still reads afresh, which costs
+        // one walk per site.
+        interp::note_own_commit();
     }
 
     /// Whether a write transaction is active on this thread.
@@ -11658,7 +12471,7 @@ impl Graph {
     /// statements. It is NOT active until installed with [`Graph::with_txn`];
     /// conclude it with [`Graph::commit_owned`] or [`Graph::rollback_owned`].
     pub fn open_txn(&self) -> GraphTxn {
-        let mut inner = self.store.begin();
+        let mut inner = self.begin_held();
         if self.guard_put_put_exempt.get() {
             // The store does not know what a key MEANS, so the class is
             // declared here: the guard row family, and nothing else.
@@ -11871,11 +12684,15 @@ impl Graph {
         let label_entries: usize = self.label_log.borrow().values().map(ChangeLog::len).sum();
         let prop_entries: usize = self.prop_log.borrow().values().map(ChangeLog::len).sum();
         let adj_entries: usize = self.adj_log.borrow().values().map(ChangeLog::len).sum();
+        // The relationship properties' logs, among the property logs: a
+        // stamp, an entry and the relationship's id each.
+        let rel_prop_entries: usize = self.rel_prop_log.borrow().values().map(ChangeLog::len).sum();
+        let rel_prop_entry = std::mem::size_of::<(u64, (Vec<u8>, Option<engram_store::IndexKey>))>() + 8;
         ChangeLogsHeld {
             label_entries,
             label_bytes: label_entries * std::mem::size_of::<(u64, (u64, bool))>(),
-            prop_entries,
-            prop_bytes: prop_entries * std::mem::size_of::<(u64, PropChange)>(),
+            prop_entries: prop_entries + rel_prop_entries,
+            prop_bytes: prop_entries * std::mem::size_of::<(u64, PropChange)>() + rel_prop_entries * rel_prop_entry,
             adj_entries,
             adj_bytes: adj_entries * std::mem::size_of::<(u64, u64)>(),
         }
@@ -12051,6 +12868,12 @@ impl Graph {
             self.rollback_owned(txn);
             return Err((GraphError::TxnConflict, None));
         }
+        // Required properties are asked here, of what the transaction leaves,
+        // on the one road every commit takes.
+        if let Err(e) = self.settle_what_is_owed(&txn) {
+            self.rollback_owned(txn);
+            return Err((e, None));
+        }
         // Schema statements ride a commit of their own (ledger L-2370).
         if txn.has_schema() {
             return self.commit_schema_owned(txn);
@@ -12058,6 +12881,7 @@ impl Graph {
         // Committing, it reads its snapshot no more.
         let GraphTxn { mut inner, touched, log_pin } = txn;
         drop(log_pin);
+        txn_folds::let_go();
         // §7 — install the predicate validator, if this transaction recorded
         // any restriction it could represent.
         //
@@ -12084,9 +12908,19 @@ impl Graph {
         // Between the predicates' build and their test under the latch, where
         // a name read with no token can be minted (ledger L-2373).
         self.fire_predicates_built_hook();
+        // OLDER THAN THE COMMIT WINDOW, its predicates are tested against the
+        // store itself, by a walk that can take seconds (ledger L-2773): here,
+        // before the graph hears that a commit publishes, or none of its caches
+        // would be served or kept as long as it walks.
+        inner.walk_ahead().map_err(refused_commit)?;
         // Fenced from BEFORE the publish until the entries are recorded.
         let (_fence, epoch) = self.commit_fence();
         let wrote = inner.has_writes();
+        // Asked under the fence: what is published to a graph that goes would
+        // stand behind the drop.
+        if wrote && self.going.goes() {
+            return Err((GraphError::Store(self.goes_unwritten()), None));
+        }
         if wrote && epoch != touched.column_epoch {
             self.refuse_across_column_change();
             return Err((GraphError::TxnConflict, None));
@@ -12127,10 +12961,7 @@ impl Graph {
                 if let Some(p) = publishing {
                     p.unpublished();
                 }
-                match e {
-                    (engram_store::StoreError::Conflict, info) => Err((GraphError::TxnConflict, info)),
-                    (e, _) => Err((GraphError::Store(e), None)),
-                }
+                Err(refused_commit(e))
             }
         }
     }
@@ -12243,6 +13074,7 @@ impl Graph {
     /// Discard an owned transaction (ROLLBACK) — its buffered writes never
     /// published, so nothing in the store is undone; the stats cache is dropped.
     pub fn rollback_owned(&self, txn: GraphTxn) {
+        txn_folds::let_go();
         // The constraints its COMMIT's prepare built, which no client was told
         // of, go with it (ledger L-2370).
         if !txn.touched.schema_made.is_empty() {
@@ -12528,7 +13360,11 @@ impl Graph {
     /// Record that a NODE became a binding — the read-set entry
     /// `store_get_peek` would have made when the node was materialised.
     pub(crate) fn note_node_read(&self, id: u64) {
-        self.store_note_read(&self.nodes, &id.to_be_bytes());
+        ACTIVE_TXN.with(|t| {
+            if let Some(txn) = t.borrow_mut().as_mut() {
+                txn.note_told(&self.nodes, &id.to_be_bytes());
+            }
+        });
     }
 
     /// [`Graph::note_node_read`] for every node of `ids`, where this thread's
@@ -12546,9 +13382,25 @@ impl Graph {
         ACTIVE_TXN.with(|t| {
             if let Some(txn) = t.borrow_mut().as_mut() {
                 for id in ids {
-                    txn.note_read(&self.nodes, &id.to_be_bytes());
+                    txn.note_told(&self.nodes, &id.to_be_bytes());
                 }
                 counted!("graph.nodes a columnar road tested noted for its transaction's commit", ids.len() as u64);
+            }
+        });
+    }
+
+    /// [`Graph::note_node_reads`] of nodes the look depends on `demand` of
+    /// alone: a change that touches nothing of it refuses nothing.
+    pub(crate) fn note_nodes_told(&self, ids: &[u64], demand: ReadDemand) {
+        if ids.is_empty() || !self.validates_reads() {
+            return;
+        }
+        ACTIVE_TXN.with(|t| {
+            if let Some(txn) = t.borrow_mut().as_mut() {
+                for id in ids {
+                    txn.note_told_demanding(&self.nodes, &id.to_be_bytes(), demand);
+                }
+                counted!("graph.nodes a set proved or refused noted for what it was told of them", ids.len() as u64);
             }
         });
     }
@@ -12638,6 +13490,24 @@ impl Graph {
                 touched.count_ranges.insert(range);
                 touched.ranges_recorded = true;
                 counted!("graph.a count in a writing transaction recorded its label's members as a range");
+            }
+        });
+    }
+
+    /// Which labels every node has, read in a transaction that validates its
+    /// reads: every label's membership rows are one range of the index, read
+    /// whole. So a label another gives a node or takes from one since the
+    /// snapshot refuses the commit, one with no token when it was read
+    /// included, and so does a node with a label, made or deleted.
+    pub(crate) fn note_every_label_read(&self) {
+        if !self.validates_reads() {
+            return;
+        }
+        TXN_TOUCHED.with(|t| {
+            if let Some(touched) = t.borrow_mut().as_mut() {
+                // What every `membership_prefix` begins with.
+                touched.hop_whole.insert(vec![b'L']);
+                touched.ranges_recorded = true;
             }
         });
     }
@@ -13277,16 +14147,13 @@ impl Graph {
     /// only by another's commit, which moves the store's clock: past it the
     /// rows are read again, so the answer is the one a count of them all gives.
     fn txn_row_delta(&self, prefix: &KeyPrefix, body_prefix: &[u8]) -> i64 {
-        thread_local! {
-            static COUNTED: std::cell::RefCell<Vec<PendingRowCount>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
         ACTIVE_TXN.with(|t| {
             let t = t.borrow();
             let Some(txn) = t.as_ref().filter(|x| x.has_writes()) else {
                 return 0;
             };
             let (serial, clock) = (txn.serial(), self.store.now_ts());
-            COUNTED.with(|c| {
+            txn_folds::ROW_COUNTS.with(|c| {
                 let mut c = c.borrow_mut();
                 c.retain(|e| e.serial == serial);
                 let at = match c.iter().position(|e| e.prefix == *prefix && e.body_prefix == body_prefix) {
@@ -13358,7 +14225,7 @@ impl Graph {
         let buffered = ACTIVE_TXN.with(|t| {
             t.borrow_mut().as_mut().map(|txn| {
                 txn.delete(prefix, body);
-                txn.held_bytes()
+                txn.held_bytes().saturating_add(owed_at_commit::held_here())
             })
         });
         if let Some(held) = buffered {
@@ -13407,7 +14274,9 @@ impl Graph {
             return WriteFence {
                 graph: self,
                 at: None,
+                _unrecorded: None,
                 publishing: false,
+                _timed: publishing_times::Timed::nothing(),
                 _on_its_thread: std::marker::PhantomData,
             };
         }
@@ -13419,6 +14288,7 @@ impl Graph {
         let publishing = !levers::one_increment();
         #[cfg(not(feature = "commit-word-levers"))]
         let publishing = true;
+        let mut timed = publishing_times::Timed::nothing();
         if publishing {
             let before = self
                 .commit_seq
@@ -13427,6 +14297,7 @@ impl Graph {
             // however deep its fences nest: at its outermost fence, when
             // another commit of the graph is publishing (ledger L-2545).
             if publishing_fences_held(self) == 0 {
+                timed = publishing_times::Timed::publishes();
                 self.note_publishing_beside(before);
             }
             let _ = PUBLISHING_FENCES.try_with(|held| held.borrow_mut().push(std::ptr::from_ref(self).addr()));
@@ -13443,7 +14314,9 @@ impl Graph {
         WriteFence {
             graph: self,
             at: Some(at),
+            _unrecorded: Some(self.note_unrecorded(at)),
             publishing,
+            _timed: timed,
             _on_its_thread: std::marker::PhantomData,
         }
     }
@@ -13465,11 +14338,72 @@ impl Graph {
             WriteFence {
                 graph: self,
                 at: Some(at),
+                _unrecorded: None,
                 publishing: false,
+                _timed: publishing_times::Timed::nothing(),
                 _on_its_thread: std::marker::PhantomData,
             },
             epoch,
         )
+    }
+
+    /// Enter a writer whose rows are all stamped above `at` among the
+    /// unrecorded, before any of them can be visible.
+    fn note_unrecorded(&self, at: u64) -> Unrecorded<'_> {
+        *self
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(at)
+            .or_insert(0) += 1;
+        Unrecorded { graph: self, at }
+    }
+
+    /// The lowest stamp of the unrecorded, below every row of theirs: `None`
+    /// where there is none. One load where nothing of the graph is publishing
+    /// ([`Graph::cache_vintage`]), else a latch held for one look at a map of
+    /// the writers between their allocation and their record.
+    fn lowest_unrecorded(&self) -> Option<u64> {
+        // Not in the one-increment measurement arm, which counts nothing
+        // publishing.
+        #[cfg(feature = "commit-word-levers")]
+        let vintage_answers = !levers::one_increment();
+        #[cfg(not(feature = "commit-word-levers"))]
+        let vintage_answers = true;
+        if vintage_answers && self.cache_vintage().is_some() {
+            return None;
+        }
+        let unrecorded = self.unrecorded.lock().unwrap_or_else(|e| e.into_inner());
+        unrecorded.keys().next().copied()
+    }
+
+    /// THE SETTLED MARK: a stamp such that every commit of this graph's at or
+    /// below it has recorded what it changed, so that every look from here on
+    /// finds what it wrote.
+    ///
+    /// The store's visible clock, or the lowest of the unrecorded where one is
+    /// below it: the lowest and not the last to finish, since commits record in
+    /// any order. The clock is read FIRST. A commit it covers had entered
+    /// before its rows were visible, so it is still there when the lowest is
+    /// read, or has recorded and left; one that enters after the clock was read
+    /// is stamped above it. Nothing is waited for.
+    fn settled_mark(&self) -> u64 {
+        let now = self.store.now_ts();
+        let low = self.lowest_unrecorded();
+        // Where a commit lands between the two reads.
+        #[cfg(test)]
+        {
+            if let Some(hook) = cache_vintage_tests::SETTLING_HOOK.with(|h| h.borrow_mut().take()) {
+                hook(self);
+            }
+        }
+        match low {
+            Some(low) if low < now => {
+                counted!("graph.a transaction's looks are held from below its snapshot");
+                low
+            }
+            _ => now,
+        }
     }
 
     /// Clamp a publish stamp below every in-flight writer: the lowest
@@ -13728,11 +14662,9 @@ impl Graph {
             Some(tally) => std::sync::Arc::new(counts::CarryCounts { inner, tally }),
             None => inner,
         };
-        // Who is asking, for an embedding provider's audit line.
-        let inner: std::sync::Arc<dyn ScopedExec> = match embed::current_embed_caller() {
-            Some(caller) => std::sync::Arc::new(embed::CarryCaller { inner, caller }),
-            None => inner,
-        };
+        // Who is asking, for an embedding provider's audit line, and what is
+        // given back before one is called.
+        let inner = embed::carried(inner, !self.embedders.borrow().is_empty());
         // And its key view (remediation plan NEW-1): a worker reads, and
         // opens keys, exactly as far as the statement may — and a refusal on
         // a worker fails the statement.
@@ -13768,7 +14700,9 @@ impl Graph {
 
     /// Fix 93 (strategy O4): turn the commit-time re-stamp on. OFF by
     /// default — see `Graph::restamp_prop_columns` for the soundness
-    /// argument it depends on.
+    /// argument it depends on. With it off a read that waits for a commit to end,
+    /// for a column held (`commit_ends`), gains nothing by it but where the property
+    /// has a change log: the commit retires the column.
     pub fn set_prop_column_restamp(&self, on: bool) {
         self.prop_column_restamp.set(on);
     }
@@ -13985,6 +14919,8 @@ impl Graph {
             })
             .collect();
         removed += crate::retrieval_sidecar::remove_orphan_sidecars(dir, realm, ns, &kept);
+        // And the algorithms' kept results, each by what it was computed from.
+        removed += self.sweep_kept_results();
         if removed > 0 {
             counted!("graph.orphan sidecars removed at open", removed as u64);
         }
@@ -14006,7 +14942,7 @@ impl Graph {
                 crate::IndexDef::Vector { prop: p, config, .. } => p == prop || config.filter_props.iter().any(|f| f == prop),
                 crate::IndexDef::Sparse { prop: p, config, .. } => p == prop || config.filter_props.iter().any(|f| f == prop),
                 crate::IndexDef::Fulltext { props, .. } => props.iter().any(|p| p == prop),
-                crate::IndexDef::Trigram { .. } | crate::IndexDef::Range { .. } => false,
+                crate::IndexDef::Trigram { .. } | crate::IndexDef::Range { .. } | crate::IndexDef::Point { .. } => false,
             })
             .map(|(name, _)| name)
             .collect();
@@ -14040,8 +14976,13 @@ impl Graph {
                 });
             }
         }
+        if let Some(t) = self.token_peek("prop:", &self.props, prop) {
+            self.let_go_of_rel_indexes(&|_, p| p != t);
+            self.let_go_of_point_indexes(&|p| p != t);
+        }
         self.sparse_cache.store(Default::default());
         self.term_cache.borrow_mut().retain(|(_, _, props), _| !props.iter().any(|p| p == prop));
+        self.rel_term_cache.borrow_mut().retain(|(_, _, props), _| !props.iter().any(|p| p == prop));
     }
 
     /// Why the last retrieval sidecar this graph did not adopt was refused:
@@ -14157,11 +15098,21 @@ impl Graph {
         (engram_cypher::eval::zone_offset_at_instant(spelled.unwrap_or(zone), utc_seconds), spelled)
     }
 
+    /// Give the store, once a process, what it makes the keys of a range
+    /// index by and does not know itself: the zone table (ledger L-2254) and
+    /// the digest of a value with no order. The first given stands. Every
+    /// graph gives them as it is made, before an index of its is built or
+    /// asked. WHOEVER OPENS A DIRECTORY GIVES THEM BEFORE THE OPEN, which
+    /// reads the index files there with no graph made yet: a file that holds
+    /// such a key says by which zone table, and is refused under none.
+    pub fn give_the_store_its_keys() {
+        engram_store::set_zone_table(Self::zone_table, engram_cypher::eval::ZONE_TABLE_VERSION);
+        engram_store::set_unordered_digest(unordered_key::digest_of_stored);
+    }
+
     /// A graph over `store`, scoped to one realm and namespace.
     pub fn new(store: Store, realm: Realm, ns: Namespace) -> Graph {
-        // Given once a process, before any index of this graph is built or
-        // asked (ledger L-2254): the first given stands.
-        engram_store::set_zone_table(Self::zone_table);
+        Self::give_the_store_its_keys();
         // The count store starts live over an EMPTY store (the first write
         // maintains it) and deferred over a pre-populated one (one rebuild
         // on first read). Decided before `store` moves into the struct.
@@ -14184,6 +15135,7 @@ impl Graph {
         // process holds, whose realm has the same number, moves no share
         // here (remediation plan M40).
         let realm_statements = interp::realm_statements(store.instance(), realm);
+        let going = going::of(store.instance(), (realm, ns));
         let p = Partition(0);
         Graph {
             coordinate: (realm, ns),
@@ -14216,6 +15168,8 @@ impl Graph {
             row_budget: OptUsizeCell::new(None),
             row_budget_whole: OptUsizeCell::new(None),
             realm_statements,
+            going,
+            database_info: std::sync::OnceLock::new(),
             list_values: OptUsizeCell::new(None),
             // Range-scan-vs-point-gather crossover: a range-scan entry is ~10x
             // cheaper than a scattered point-get, so a range scan over up to ~8x
@@ -14229,9 +15183,11 @@ impl Graph {
             agg_native_key: BoolCell::new(true),
             parallel_group_fold: BoolCell::new(false),
             degree_aggregate: BoolCell::new(true),
+            sorted_distinct_ids: BoolCell::new(true),
             ic2_ordered: BoolCell::new(false),
             ic11_semijoin: BoolCell::new(false),
             prelude_hands_on_entities: BoolCell::new(false),
+            list_prelude: BoolCell::new(true),
             bi7_rollup: BoolCell::new(true),
             parallel_expand: BoolCell::new(false),
             algo_parallel: BoolCell::new(false),
@@ -14280,13 +15236,23 @@ impl Graph {
             writer_clause_scan: BoolCell::new(true),
             bound_end_seek: BoolCell::new(true),
             undeclared_map_seek: BoolCell::new(true),
+            map_seeks: map_seek::MapSeeks::default(),
             hop_from_relationships: BoolCell::new(true),
+            few_far_ends: BoolCell::new(true),
+            distinct_by_alias: BoolCell::new(true),
+            column_work_outside_lock: BoolCell::new(true),
+            wait_by_price: BoolCell::new(true),
+            judged_by_batches: BoolCell::new(true),
+            lining_up: Turn::new(),
+            copies_kept: std::sync::atomic::AtomicU64::new(0),
+            columns_freeing: std::sync::atomic::AtomicUsize::new(0),
             seed_filter_by_conjunct: BoolCell::new(true),
             bind_at_the_breaker: BoolCell::new(true),
             windowed_expansion: BoolCell::new(true),
             rel_seed_table_ask: BoolCell::new(true),
             node_ids_past_the_tables_bound: std::sync::atomic::AtomicU8::new(0),
             staged_conjuncts: BoolCell::new(true),
+            stage_conditions_early: BoolCell::new(true),
             adj_change_filter_on: BoolCell::new(true),
             adj_overlay_fold: UsizeCell::new(ADJ_OVERLAY_FOLD),
             hop_membership_contains: BoolCell::new(true),
@@ -14320,9 +15286,12 @@ impl Graph {
             restrictions_cap: UsizeCell::new(RESTRICTIONS_PER_TXN_MAX),
             sought_pairs_cap: UsizeCell::new(SOUGHT_PAIRS_PER_TXN_MAX),
             multistage_topk_batch: BoolCell::new(true),
+            sorted_keys: BoolCell::new(true),
             degree_tables: arc_swap::ArcSwap::from_pointee(DegreeTables::new()),
             degree_probes: ProbeGate::new(),
             degree_table_after: U64Cell::new(DEGREE_TABLE_AFTER),
+            degree_rents: degree_rent::DegreeRents::new(),
+            hop_rents: degree_rent::DegreeRents::new(),
             stats: SyncRefCell::new(if fresh_store {
                 Some(Stats::default()) // empty store: maintain from the first write
             } else {
@@ -14340,6 +15309,7 @@ impl Graph {
             exec: SyncRefCell::new(None),
             embedders: SyncRefCell::new(BTreeMap::new()),
             export_sink: SyncRefCell::new(None),
+            csv_source: SyncRefCell::new(None),
             exec_width: UsizeCell::new(0),
             parallel_min_rows: UsizeCell::new(256),
             parallel_fold_min_rows: UsizeCell::new(2),
@@ -14352,6 +15322,8 @@ impl Graph {
             whole_label_read_max: U64Cell::new(crate::batch::WHOLE_LABEL_READ_MAX),
             // OFF by default, and the reason is measured, not cautious — see
             // `Graph::set_path_estimate`. `ENGRAM_PATH_ESTIMATE=1` turns it on.
+            index_order_page: BoolCell::new(true),
+            composites_of_every_kind: BoolCell::new(true),
             path_estimate: BoolCell::new(matches!(
                 std::env::var("ENGRAM_PATH_ESTIMATE").as_deref(),
                 Ok("1")
@@ -14405,6 +15377,7 @@ impl Graph {
             highest_stepped_ts: std::sync::atomic::AtomicU64::new(0),
             allocated_point: std::sync::atomic::AtomicU64::new(opened_at),
             unnoted: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            unrecorded: std::sync::Mutex::new(BTreeMap::new()),
             #[cfg(feature = "graph-pad-for-measurement")]
             measurement_pad: 0,
             rel_members_cache: arc_swap::ArcSwap::from_pointee(RelMembersCache::new()),
@@ -14424,8 +15397,8 @@ impl Graph {
             adj_cache: SyncRefCell::new(AdjCache::new()),
             adj_cache_rows: std::sync::atomic::AtomicUsize::new(0),
             adj_cache_hot: std::sync::atomic::AtomicU64::new(0),
-            bfs_memo: SyncRefCell::new(BfsMemo::new()),
-            end_set_memo: SyncRefCell::new(Vec::new()),
+            bfs_memo: SyncRefCell::default(),
+            end_set_memo: SyncRefCell::default(),
             members_cache: arc_swap::ArcSwap::from_pointee(MembersCache::new()),
             label_log: Default::default(),
             range_fold_at: UsizeCell::new(engram_store::RangeIndex::FOLD_AT),
@@ -14438,6 +15411,10 @@ impl Graph {
             adj_build_on_thread: BoolCell::new(false),
             index_build_on_thread: BoolCell::new(false),
             index_asks: index_asks::IndexAsks::default(),
+            recounts: recount::Recounts::default(),
+            warm_by_label: BoolCell::new(true),
+            warm_at: Default::default(),
+            wanted_indexes: Default::default(),
             gathers_in_turn: BoolCell::new(false),
             adj_build_asks: std::sync::Mutex::new(BTreeMap::new()),
             adj_served_by_the_untyped: arc_swap::ArcSwap::from_pointee(ServedByTheUntyped::new()),
@@ -14460,10 +15437,13 @@ impl Graph {
             trigram_indexes: BoolCell::new(true),
             bm25_scoring: BoolCell::new(true),
             bm25_by_default: BoolCell::new(true),
+            fulltext_query_language: BoolCell::new(true),
             term_cache: SyncRefCell::new(BTreeMap::new()),
+            rel_term_cache: SyncRefCell::new(BTreeMap::new()),
             snapshots: std::sync::Mutex::new(BTreeMap::new()),
             term_cache_max: UsizeCell::new(0),
             fulltext_after_listening: BoolCell::new(false),
+            owed_fulltext: await_index::OwedFulltext::default(),
             algo_cache: SyncRefCell::new(crate::algo::cache::ResultCache::default()),
             adj_cost_repair: BoolCell::new(true),
             guard_put_put_exempt: BoolCell::new(true),
@@ -14502,6 +15482,11 @@ impl Graph {
             }),
             vector_cache: Default::default(),
             rel_vector_cache: Default::default(),
+            rel_index_cache: Default::default(),
+            point_index_cache: Default::default(),
+            relationship_indexes: BoolCell::new(true),
+            ordered_page_behind: BoolCell::new(true),
+            walk_rents: pipeline::WalkRents::default(),
             sparse_cache: Default::default(),
             retrieval_dir: SyncRefCell::new(None),
             retrieval_persisted: std::sync::Mutex::new(BTreeMap::new()),
@@ -14522,9 +15507,10 @@ impl Graph {
             zone_provider: SyncRefCell::new(None),
             vector_exact_max: UsizeCell::new(VECTOR_EXACT_MAX_DEFAULT),
             alloc: std::sync::Mutex::new(()),
-            dict: std::sync::OnceLock::new(),
-            marker_keys: std::sync::OnceLock::new(),
+            dict: going::KeyHandle::default(),
+            marker_keys: going::KeyHandle::default(),
             identities_present: UsizeCell::new(identity::IDENTITIES_UNKNOWN),
+            ids_name_the_graph: BoolCell::new(false),
             identities_cached: std::sync::atomic::AtomicBool::new(false),
             identity_forgets: std::sync::atomic::AtomicU64::new(0),
             markers_state: std::sync::atomic::AtomicU8::new(schema::MARKERS_UNKNOWN),
@@ -15153,10 +16139,8 @@ impl Graph {
     /// those: a change for each node written, whatever its label, would
     /// leave every adopted index holding a removal for each. A node that
     /// joined the label after `at`, or left it, is the property's change
-    /// log's, which the slot catches up from. `Refused`, counted, where a
-    /// node's value at `at` is one the index cannot order, as a catch-up
-    /// declines then; `NoRoom` where `room` cannot hold the flags and the
-    /// changes it makes.
+    /// log's, which the slot catches up from. `NoRoom` where `room` cannot
+    /// hold the flags and the changes it makes.
     fn persisted_index_caught_up(
         &self,
         idx: &std::sync::Arc<engram_store::RangeIndex>,
@@ -15192,7 +16176,7 @@ impl Graph {
         }
         // The label's members now; a slot of no label holds any node.
         let members = match label {
-            Some((_, name)) => match self.members(Some(name)) {
+            Some((_, name)) => match self.members_committed(Some(name)) {
                 Ok(members) => Some(members),
                 Err(_) => return Err(CatchUpEnd::Refused(members_unread())),
             },
@@ -15231,6 +16215,7 @@ impl Graph {
             return Err(CatchUpEnd::PastCost);
         }
         let mut changes: BTreeMap<Vec<u8>, Option<engram_store::IndexKey>> = BTreeMap::new();
+        let mut met = 0u64;
         for (&id, &in_index) in written.iter().zip(&in_index) {
             if !in_index && !member(id) {
                 continue;
@@ -15238,17 +16223,12 @@ impl Graph {
             let body = id.to_be_bytes().to_vec();
             let key = match self.store.get_at(&self.nodes, &body, at) {
                 Some(record) if label.is_none_or(|(label_token, _)| record_has_label(&record, label_token)) => {
-                    match engram_store::get_property(&record, engram_store::PropertyId(token)) {
-                        Some(tagged) => match engram_store::IndexKey::from_tagged(&tagged) {
-                            Some(key) => Some(key),
-                            None => {
-                                counted!("graph.range index sidecar refused: a node written since holds a value it cannot order");
-                                crate::counters::RANGE_SIDECARS_REFUSED_UNORDERABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                return Err(CatchUpEnd::Refused(WHY_UNORDERABLE));
-                            }
-                        },
-                        None => None,
-                    }
+                    // One the index cannot order is under no key, as a build
+                    // leaves it, and is counted.
+                    let tagged = engram_store::get_property(&record, engram_store::PropertyId(token));
+                    let key = tagged.as_deref().and_then(engram_store::IndexKey::from_tagged);
+                    met += u64::from(tagged.is_some() && key.is_none());
+                    key
                 }
                 _ => None,
             };
@@ -15262,14 +16242,14 @@ impl Graph {
                 changes.insert(body, key);
             }
         }
-        if changes.is_empty() {
+        if changes.is_empty() && met == 0 {
             return Ok((std::sync::Arc::clone(idx), read));
         }
         counted!("graph.range index adopted from disk caught up over nodes written since its file", changes.len() as u64);
         match idx.with_changes(&changes, at) {
-            Some(next) => Ok((std::sync::Arc::new(next), read)),
+            Some(next) => Ok((std::sync::Arc::new(next.having_met(met)), read)),
             None => {
-                counted!("graph.range index sidecar refused: it holds a row it cannot order, so it cannot be caught up");
+                counted!("graph.range index sidecar refused: it declined to be caught up");
                 crate::counters::RANGE_SIDECARS_REFUSED_UNORDERABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Err(CatchUpEnd::Refused(WHY_UNORDERABLE))
             }
@@ -15358,7 +16338,9 @@ impl Graph {
                 ended: false,
                 one_increment: true,
                 noted: std::cell::Cell::new(false),
+                unrecorded: std::cell::Cell::new(None),
                 stepped: std::cell::Cell::new(false),
+                _timed: publishing_times::Timed::nothing(),
             };
         }
         let before = self
@@ -15367,7 +16349,9 @@ impl Graph {
         debug_assert!(before & PUBLISHING_MASK != PUBLISHING_MASK, "publisher count overflow");
         // A row of a fenced direct write is that write's, counted at its
         // fence ([`Graph::fence`]), whose own publisher `before` holds.
+        let mut timed = publishing_times::Timed::nothing();
         if publishing_fences_held(self) == 0 {
+            timed = publishing_times::Timed::publishes();
             self.note_publishing_beside(before);
         }
         Publishing {
@@ -15376,7 +16360,9 @@ impl Graph {
             #[cfg(feature = "commit-word-levers")]
             one_increment: false,
             noted: std::cell::Cell::new(false),
+            unrecorded: std::cell::Cell::new(None),
             stepped: std::cell::Cell::new(false),
+            _timed: timed,
         }
     }
 
@@ -15672,6 +16658,15 @@ impl Graph {
         Some((rows(&idx), rows(&fresh)))
     }
 
+    /// How many values the index over `prop` says it could not order, 0 where it
+    /// says that it holds every one. Only a test build has it.
+    #[doc(hidden)]
+    #[must_use]
+    #[cfg(any(test, feature = "race-hooks-for-test"))]
+    pub fn range_index_values_left_out_for_test(&self, prop: &str, label: Option<&str>) -> Option<u64> {
+        Some(self.ensure_range_index_scoped(prop, label)?.unindexable())
+    }
+
     /// The node ids the scoped index over `prop` returns for integer `value`.
     /// See [`Graph::range_index_len_for_test`] for why this exists, and why
     /// only a test build has it.
@@ -15709,7 +16704,11 @@ impl Graph {
     ///   that double: one integer below 2^53, and from 2^53 on a run of
     ///   them (`9007199254740992.0` is the double of 2^53 and of 2^53 + 1);
     /// - a NaN is sought under nothing;
-    /// - a string under itself.
+    /// - a string under itself;
+    /// - a date, a time or a datetime under itself ([`time_key`]): one instant
+    ///   under two offsets, or in two zones, is two values and two keys;
+    /// - a boolean, a duration, a point or a list under its digest
+    ///   ([`unordered_key`]).
     ///
     /// What is found is a SUPERSET of what `=` joins and never the answer:
     /// an integer sought under its double finds there the other integers
@@ -15736,6 +16735,17 @@ impl Graph {
                 }
                 probes
             }
+            Value::Date(_)
+            | Value::Time { .. }
+            | Value::LocalTime(_)
+            | Value::DateTime { .. }
+            | Value::LocalDateTime { .. } => {
+                counted!("graph.index equality probe took a time");
+                vec![point(time_key(value)?)]
+            }
+            Value::Bool(_) | Value::Duration { .. } | Value::Point(_) | Value::List(_) => {
+                vec![point(IndexKey::Unordered(unordered_key::digest(value)?))]
+            }
             Value::Str(t) => vec![point(IndexKey::Str(t.as_bytes().to_vec()))],
             _ => return None,
         })
@@ -15754,9 +16764,16 @@ impl Graph {
                 nb.push(0);
                 IndexKey::Str(nb)
             }
-            // Temporal keys: `equality_probes` builds no temporal probe
-            // today, but the range they would need is the same one.
+            // A date's, a time's or a datetime's.
             other => other.successor(),
+        }
+    }
+
+    /// Whether `prop` is a property of an index declared on `label`.
+    fn declares_an_index_over(&self, prop: &str, label: Option<&str>) -> Result<bool, GraphError> {
+        match label {
+            Some(l) => Ok(self.declared_scope_for(&[l.to_string()], prop)?.is_some()),
+            None => Ok(false),
         }
     }
 
@@ -15781,6 +16798,13 @@ impl Graph {
             // nothing is found, whatever the index holds.
             return Ok(Some(Vec::new()));
         }
+        let unordered = unordered_key::has_no_order(value);
+        // A VALUE WITH NO ORDER IS SOUGHT BY A DECLARED INDEX ALONE: none is
+        // built of itself for a boolean, which half the label may hold.
+        if unordered && !self.declares_an_index_over(prop, label)? {
+            counted!("graph.index equality probe of a value with no order declined: no index is declared on it");
+            return Ok(None);
+        }
         let idx = match self.range_index_look(prop, label) {
             RangeLook::Index(idx) => idx,
             // Never minted: nothing can match.
@@ -15788,6 +16812,17 @@ impl Graph {
             // Its build did not fit under the memory ceiling: scan instead.
             RangeLook::Declined => return Ok(None),
         };
+        // AN INDEX THAT LEFT A VALUE OUT MAY HAVE LEFT OUT THIS ONE: it stands
+        // on a file from before such values had a key, whatever was carried
+        // into it since. Which it left out it does not say, so any count but 0
+        // sends the caller to the rows.
+        if unordered && idx.unindexable() > 0 {
+            counted!("graph.index equality probe of a value with no order declined: the index left a value out");
+            return Ok(None);
+        }
+        if unordered {
+            counted!("graph.index equality probe took a value with no order");
+        }
         let mut ids = Self::probe_ids(&idx, &probes, cap);
         // Inside a transaction with buffered writes, the nodes it has written
         // whose value keys into the probe are CANDIDATES too: the shared index
@@ -15827,15 +16862,12 @@ impl Graph {
         prop: u32,
         probes: &[(engram_store::IndexKey, engram_store::IndexKey)],
     ) -> Option<Vec<u64>> {
-        thread_local! {
-            static WRITTEN: std::cell::RefCell<Vec<WrittenKeys>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
         ACTIVE_TXN.with(|t| {
             let t = t.borrow();
             let txn = t.as_ref().filter(|x| x.has_writes())?;
             let serial = txn.serial();
             let nodes = self.nodes;
-            Some(WRITTEN.with(|w| {
+            Some(txn_folds::WRITTEN_KEYS.with(|w| {
                 let mut w = w.borrow_mut();
                 w.retain(|e| e.serial == serial);
                 let at = match w.iter().position(|e| e.prefix == nodes && e.prop == prop) {
@@ -15985,7 +17017,7 @@ impl Graph {
             Value::Str(_) => Some(0u8),
             Value::Int(_) => Some(1),
             Value::Float(_) => Some(2),
-            _ => None,
+            other => time_key(other).map(|k| k.class()),
         };
         // A bound of no class a range takes (a null, a list) declines here
         // as it does alone; one of another class than the first is counted.
@@ -16084,8 +17116,8 @@ impl Graph {
     /// index makes the probe decline (see
     /// [`Graph::index_probe_range_scoped`]). `None` for an operator that is
     /// not `<`, `<=`, `>` or `>=`, a bound that is neither a string, an
-    /// integer nor a float, a NaN bound, or a numeric bound with `ordered`
-    /// off (ledger L-2501).
+    /// integer, a float nor a time, a NaN bound, or a bound that is no string
+    /// with `ordered` off (ledger L-2501).
     ///
     /// - A STRING (fix 47): from the empty string up to a single 0xFF byte,
     ///   which no UTF-8 string carries; `v ++ 0x00` is the least string
@@ -16098,6 +17130,9 @@ impl Graph {
     ///   NaN, which no comparison holds true. The two zeroes are one value
     ///   to a comparison and neighbours in the order, `-0.0` first: a bound
     ///   of either zero takes both (`>=`, `<=`) or neither (`>`, `<`).
+    /// - A DATE, A TIME OR A DATETIME: its own kind's keys, whose order is
+    ///   `<`'s. A value of another kind compares as null with it, and is
+    ///   outside them.
     ///
     /// `> +Inf`, `< -Inf`, `> i64::MAX` and `< i64::MIN` give an empty range
     /// (`lo >= hi`).
@@ -16137,6 +17172,12 @@ impl Graph {
                 let ints = (IndexKey::Int(i64::MIN), IndexKey::Float(f64::from_bits(u64::MAX)));
                 let end = Self::key_after(&IndexKey::Float(f64::INFINITY));
                 (at, after, IndexKey::Float(f64::NEG_INFINITY), end, Some(ints))
+            }
+            other if ordered => {
+                let at = time_key(other)?;
+                let (min, end) = at.class_of_times()?;
+                counted!("graph.index range probe took a time's bound");
+                (at.clone(), at.successor(), min, end, None)
             }
             _ => return None,
         };
@@ -16933,6 +17974,7 @@ impl Graph {
         name: &str,
         labels: &[String],
         props: &[String],
+        analyzer: engram_store::fulltext::analyzers::Analyzer,
     ) -> Option<std::sync::Arc<engram_store::term::TermIndex>> {
         // Never built over an encrypted property — not by a query, which is
         // refused before it gets here, and not by the warm-up, which is not
@@ -16957,7 +17999,7 @@ impl Graph {
         self.index_build_seam();
 
         let slot = {
-            let key: TermKey = (name.to_string(), labels.to_vec(), props.to_vec());
+            let key = fulltext_analyzers::term_key(name, labels, props, analyzer);
             let mut cache = self.term_cache.borrow_mut();
             // THE BOUND READ WITH THE LOCK LET GO OF, and only for an index the
             // cache does not hold (the review of ledger L-2667): it reads the
@@ -16970,7 +18012,7 @@ impl Graph {
                 usize::MAX
             } else {
                 drop(cache);
-                let bound = self.term_cache_bound();
+                let bound = self.term_cache_bound(false);
                 cache = self.term_cache.borrow_mut();
                 bound
             };
@@ -17041,7 +18083,8 @@ impl Graph {
         // A transaction's view of its snapshot takes the index from its
         // graph, carried to the snapshot (L-1088): the delta's documents read
         // again, where the build below reads every member of its labels.
-        if let Some(idx) = self.view_seeded(|graph, ts| graph.term_index_at_view_point(name, labels, props, ts, self)) {
+        let key = fulltext_analyzers::term_key(name, labels, props, analyzer);
+        if let Some(idx) = self.view_seeded(|graph, ts| graph.term_index_at_view_point(&key, ts, self)) {
             counted!("graph.a view of a transaction's snapshot took a term index from its graph");
             // Encrypted since its look: it serves this statement, and no
             // cache keeps it.
@@ -17071,7 +18114,7 @@ impl Graph {
         let held = self.held_before_the_members(at);
         let mut bodies: Vec<u64> = Vec::new();
         for l in labels {
-            bodies.extend(self.members(Some(l)).ok()?.iter());
+            bodies.extend(self.members_committed(Some(l)).ok()?.iter());
         }
         build_members_read_seam(self);
         bodies.sort_unstable();
@@ -17092,7 +18135,8 @@ impl Graph {
         // it the build reads no more, publishes nothing, and its statement
         // is answered as stopped.
         let stopped = std::cell::Cell::new(false);
-        let idx = std::sync::Arc::new(engram_store::term::TermIndex::build_over(
+        let idx = std::sync::Arc::new(engram_store::term::TermIndex::build_by(
+            analyzer,
             &self.store,
             &self.nodes,
             fields,
@@ -17181,7 +18225,7 @@ impl Graph {
         for id in ids {
             let body = id.to_be_bytes().to_vec();
             let change = if members.iter().any(|m| m.contains(id)) {
-                engram_store::term::document_at(&self.store, &self.nodes, &fields, &body, read_at)
+                engram_store::term::document_at(&self.store, &self.nodes, &fields, snap.value.analyzer(), &body, read_at)
             } else {
                 engram_store::term::DocChange {
                     fields: Vec::new(),
@@ -17219,141 +18263,62 @@ impl Graph {
             .min()
     }
 
-    /// Answer a fulltext query from the term index, or `None` to scan.
-    ///
-    /// `reach` bounds how many of the best hits are wanted (a query's `skip +
-    /// limit`): only those are selected, and only those are materialised as
-    /// nodes, which is where an unbounded query spent its time.
-    pub(crate) fn fulltext_bm25(
+    /// `idx`, the term index over `labels`' `props`, with the active
+    /// transaction's own writes laid over it: each node it wrote a covered
+    /// property of, made, deleted, or moved into or out of a covered label,
+    /// read as the transaction sees it. The index is committed state, which
+    /// every session shares; this copy is the statement's, and is kept
+    /// nowhere. `idx` itself where the transaction wrote none of them, and
+    /// outside one; `None` where it wrote more than an index folds in one
+    /// step, and the scan answers, which reads through the transaction.
+    /// `held` is charged what the copy holds, the texts read for it and every
+    /// document's lengths, before the copy is made.
+    fn term_index_with_own_writes(
         &self,
-        name: &str,
+        idx: std::sync::Arc<engram_store::term::TermIndex>,
         labels: &[String],
         props: &[String],
-        query: &str,
-        reach: Option<usize>,
-    ) -> Result<Option<Vec<(Value, f64)>>, GraphError> {
-        let Some(idx) = self.ensure_term_index(name, labels, props) else {
-            // STOPPED WAITING ON THE INDEX'S BUILD, OR BUILDING IT (ledger
-            // L-2664): answered as stopped, by its stop's name, and never by
-            // the scan, which would read every document for an answer its
-            // stop has already taken.
-            if crate::cancel::cancel_requested() {
-                return Err(GraphError::Cancelled);
-            }
-            return Ok(None);
-        };
-        let mut out = Vec::new();
-        // Each hit it builds a node for, charged to its statement's meter
-        // (ledger L-2056's review).
-        let mut held = stmt_memory::Charge::new();
-        for hit in idx.query_top(query, reach) {
-            let Ok(b) = <[u8; 8]>::try_from(&hit.body[..]) else {
-                continue;
+        held: &mut stmt_memory::Charge,
+    ) -> Result<Option<std::sync::Arc<engram_store::term::TermIndex>>, GraphError> {
+        use engram_store::term::{DocChange, FieldContent, FieldId};
+        if !self.in_txn_with_writes() {
+            return Ok(Some(idx));
+        }
+        let prop_tokens: Vec<u32> = props.iter().filter_map(|p| self.token_peek("prop:", &self.props, p)).collect();
+        let label_tokens: Vec<u32> = labels.iter().filter_map(|l| self.token_peek("lbl:", &self.labels, l)).collect();
+        let touched = self.txn_touched_ids(&prop_tokens, &label_tokens);
+        if touched.is_empty() {
+            return Ok(Some(idx));
+        }
+        let mut changes: BTreeMap<Vec<u8>, DocChange> = BTreeMap::new();
+        let mut bytes = idx.docs_bytes() as u64;
+        held.set(bytes).map_err(stmt_memory::graph_err)?;
+        for id in touched {
+            cancel::check().map_err(stmt_memory::graph_err)?;
+            let change = match self.node(id)? {
+                Some(Value::Node { labels: have, props: values, .. }) if have.iter().any(|l| labels.contains(l)) => {
+                    let fields = props
+                        .iter()
+                        .enumerate()
+                        .map(|(f, p)| {
+                            let content = match values.get(p) {
+                                Some(Value::Str(text)) => Some(FieldContent::by(idx.analyzer(), text)),
+                                _ => None,
+                            };
+                            (f as FieldId, content)
+                        })
+                        .collect();
+                    DocChange { fields, whole: true, gone: false }
+                }
+                _ => DocChange { fields: Vec::new(), whole: false, gone: true },
             };
-            if let Some(node) = self.node(u64::from_be_bytes(b))? {
-                out.push((node, hit.score));
-                held.rows(out.len(), || out.last().map_or(0, |(n, _)| stmt_memory::value_bytes(n) + 8))
-                    .map_err(stmt_memory::graph_err)?;
-            }
+            // Each term twice: as it was read, and in the copy's postings.
+            let terms = change.fields.iter().filter_map(|(_, c)| c.as_ref()).flat_map(|c| &c.freqs);
+            bytes += terms.map(|(term, _)| 2 * (term.len() + 48) as u64).sum::<u64>();
+            held.set(bytes).map_err(stmt_memory::graph_err)?;
+            changes.insert(id.to_be_bytes().to_vec(), change);
         }
-        counted!("graph.fulltext queries");
-        Ok(Some(out))
-    }
-
-    /// The BM25 answer computed the slow way — a scan.
-    ///
-    /// **THE SAME SCORER, NOT AN APPROXIMATION OF IT.** This gathers the same
-    /// corpus statistics and calls the same summation, so a differential test
-    /// can compare the two arms bit for bit. A second scoring implementation
-    /// here would be a second set of rounding decisions, and the test
-    /// comparing them would have to loosen until it stopped catching anything.
-    pub(crate) fn fulltext_bm25_by_scan(
-        &self,
-        labels: &[String],
-        props: &[String],
-        query: &str,
-    ) -> Result<Vec<(Value, f64)>, GraphError> {
-        use engram_store::term::{Corpus, QueryPlan};
-        let tokens = engram_store::text::analyse(query);
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-        let nf = props.len();
-
-        let mut seen = std::collections::BTreeSet::new();
-        let mut docs: Vec<ScannedDoc> = Vec::new();
-        let mut held = stmt_memory::Charge::new();
-        let mut corpus = Corpus {
-            docs: 0,
-            with_field: vec![0; nf],
-            sum_len: vec![0; nf],
-        };
-        // Document frequency per (field, TERM) — keyed by the term itself, so
-        // a query repeating a token counts that term's df once.
-        let mut df: BTreeMap<(u16, String), u64> = BTreeMap::new();
-
-        for label in labels {
-            for id in self.nodes_by_label(Some(label))? {
-                if !seen.insert(id) {
-                    continue;
-                }
-                let Some(node) = self.node(id)? else { continue };
-                let Value::Node { props: nprops, .. } = &node else {
-                    continue;
-                };
-                corpus.docs += 1;
-                let mut tfs = vec![vec![0u32; tokens.len()]; nf];
-                let mut dl = vec![0u32; nf];
-                for (f, p) in props.iter().enumerate() {
-                    let Some(Value::Str(text)) = nprops.get(p) else {
-                        continue;
-                    };
-                    let (freqs, len) = engram_store::text::term_freqs(text);
-                    if len == 0 {
-                        continue;
-                    }
-                    dl[f] = len;
-                    corpus.with_field[f] += 1;
-                    corpus.sum_len[f] += u64::from(len);
-                    let mut counted_here: std::collections::BTreeSet<&str> =
-                        std::collections::BTreeSet::new();
-                    for (i, tok) in tokens.iter().enumerate() {
-                        if let Ok(k) = freqs.binary_search_by(|(t, _)| t.as_str().cmp(tok)) {
-                            tfs[f][i] = freqs[k].1;
-                            if counted_here.insert(tok.as_str()) {
-                                *df.entry((f as u16, tok.clone())).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                }
-                docs.push((node, tfs, dl, id));
-                // Every document of the labels, held until each is scored:
-                // charged to the statement's meter (ledger L-2056's review).
-                held.rows(docs.len(), || {
-                    docs.last().map_or(0, |(n, tfs, dl, _)| {
-                        stmt_memory::value_bytes(n)
-                            + (tfs.iter().map(|t| t.len() * 4 + 24).sum::<usize>() + dl.len() * 4 + 56) as u64
-                    })
-                })
-                .map_err(stmt_memory::graph_err)?;
-            }
-        }
-
-        let plan = QueryPlan::new(nf, tokens, &corpus, &mut |f, t| {
-            df.get(&(f, t.to_string())).copied().unwrap_or(0)
-        });
-
-        let mut scored: Vec<(u64, Value, f64)> = Vec::new();
-        for (node, tfs, dl, id) in docs {
-            let score = plan.score(&tfs, &dl);
-            if score > 0.0 {
-                scored.push((id, node, score));
-            }
-        }
-        // The SAME total order the index arm uses: score descending, then id.
-        scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        counted!("graph.fulltext queries");
-        Ok(scored.into_iter().map(|(_, n, s)| (n, s)).collect())
+        Ok(idx.with_changes(&changes, self.store.now_ts()).map(std::sync::Arc::new))
     }
 
     pub(crate) fn ensure_trigram_index_scoped(
@@ -17451,7 +18416,7 @@ impl Graph {
         let held = self.held_before_the_members(at);
         counted!("graph.trigram index built");
         let def = engram_store::IndexDef::new(token, engram_store::PropertyId(token));
-        let view = self.members(Some(label)).ok()?;
+        let view = self.members_committed(Some(label)).ok()?;
         build_members_read_seam(self);
         let bodies: Vec<Vec<u8>> = view.iter().map(|id| id.to_be_bytes().to_vec()).collect();
         // EARN A LOG WIDE ENOUGH TO BE WORTH KEEPING (fix 88b), from the one
@@ -17686,8 +18651,8 @@ impl Graph {
         Some(std::sync::Arc::new(snap.value.with_changes(&changes, ts)?))
     }
 
-    /// This graph's term index of fulltext index `name` over `labels` and
-    /// `props` as it stood at `ts`, for `view`, a view of one of its
+    /// This graph's term index of the fulltext index `key` names, over its
+    /// labels and properties, as it stood at `ts`, for `view`, a view of one of its
     /// transactions' snapshots there (L-1088): this graph's snapshot of the
     /// index, whichever side of `ts` it stands, with every document the
     /// properties' and the labels' change logs name since the older of the
@@ -17700,15 +18665,13 @@ impl Graph {
     /// documents changed than the index carries in one step.
     fn term_index_at_view_point(
         &self,
-        name: &str,
-        labels: &[String],
-        props: &[String],
+        key: &TermKey,
         ts: u64,
         view: &Graph,
     ) -> Option<std::sync::Arc<engram_store::term::TermIndex>> {
         let forgotten = self.prop_logs_forgotten.load(std::sync::atomic::Ordering::SeqCst);
-        let key: TermKey = (name.to_string(), labels.to_vec(), props.to_vec());
-        let slot = self.term_cache.borrow().get(&key).cloned();
+        let (_, labels, props) = key;
+        let slot = self.term_cache.borrow().get(key).cloned();
         // ITS GRAPH'S BUILD IN FLIGHT IS WAITED FOR (ledger L-2664), under
         // the view's statement's stop, so the view takes that index rather
         // than building the same one beside it.
@@ -17758,7 +18721,7 @@ impl Graph {
         for id in named {
             let body = id.to_be_bytes().to_vec();
             let change = if label_tokens.iter().any(|t| view.member_as_viewed(*t, id)) {
-                engram_store::term::document_at(&view.store, &view.nodes, &fields, &body, ts)
+                engram_store::term::document_at(&view.store, &view.nodes, &fields, snap.value.analyzer(), &body, ts)
             } else {
                 engram_store::term::DocChange {
                     fields: Vec::new(),
@@ -18989,6 +19952,15 @@ impl Graph {
     }
 
     pub(crate) fn range_index_look(&self, prop: &str, label: Option<&str>) -> RangeLook {
+        self.range_index_look_or_anew(prop, label, false)
+    }
+
+    /// [`Graph::range_index_look`]; or with `anew` the index built from the
+    /// records whatever is held of it, in its slot or in a file, and put in
+    /// the place of the one there, which serves until then
+    /// ([`Graph::publish_counted`]): in the room free now, and `Declined`
+    /// where it was not put there.
+    pub(crate) fn range_index_look_or_anew(&self, prop: &str, label: Option<&str>, anew: bool) -> RangeLook {
         let Some(token) = self.token_peek("prop:", &self.props, prop) else {
             return RangeLook::Absent;
         };
@@ -19024,7 +19996,7 @@ impl Graph {
         // guard, but a DIFFERENT snapshot there is the winner's fenced
         // publish and is caught up rather than rebuilt.
         let mut tried: Option<std::sync::Arc<Snapshot<Ranged>>> = None;
-        if let Some(snap) = slot.load() {
+        if let Some(snap) = slot.load().filter(|_| !anew) {
             if snap.at >= self.store.now_ts() {
                 // Counted, because this is the path that SHOULD dominate —
                 // an index serving a read with no work at all. It went
@@ -19095,7 +20067,7 @@ impl Graph {
         // BEFORE the slot's guard, which the thread holds as it builds: a
         // statement that waited there held its worker past the most that may.
         let scope = label.filter(|_| label_token.is_some());
-        let its_own = self.asks_for_its_build(key);
+        let its_own = !anew && self.asks_for_its_build(key);
         if its_own && !self.its_build_stays(scope) {
             return self.range_index_asked_for(prop, label, token, label_token, key);
         }
@@ -19103,7 +20075,7 @@ impl Graph {
             counted!("graph.a statement stopped while it waited on another's range index build");
             return RangeLook::Declined;
         };
-        if let Some(snap) = slot.load() {
+        if let Some(snap) = slot.load().filter(|_| !anew) {
             let epoch = if incremental {
                 self.prop_epoch(token)
             } else {
@@ -19148,10 +20120,17 @@ impl Graph {
             .borrow_mut()
             .entry(token)
             .or_insert_with(|| self.new_prop_log());
+        // Readers carry the index this one is to replace past its stamp, and
+        // prune the log behind them: held from before the stamp is read until
+        // the index stands.
+        let pin = anew.then(|| DerivationPin::new(&self.composite_derivation_pins, &[token]));
         let at = self.store.now_ts();
         // What the slot is published at, whether built or taken from a file:
         // each road below may read the label's members.
         let held = self.held_before_the_members(at);
+        if let Some(pin) = &pin {
+            pin.at(held);
+        }
         // What a build reserves for is judged against the graph's share less
         // the stale index the slot holds now, which it replaces; and its
         // first decline is named in the log for a declared index
@@ -19168,7 +20147,7 @@ impl Graph {
         // and every seek over it scanning. A view's slots are its own and
         // are left as they were.
         let mut stale_credit = 0u64;
-        if self.view_ts().is_none() {
+        if self.view_ts().is_none() && !anew {
             if let Some(stale) = slot.load() {
                 let unreachable = !incremental
                     || !self
@@ -19212,13 +20191,13 @@ impl Graph {
         // Whether the store held a file for this slot to refuse, for the
         // build's count below (ledger L-2707). What a view refuses, which
         // reads an older point, is no end of the file: its graph may take it.
-        let mut held_a_file = false;
+        let mut held_a_file = anew;
         let refused = |scope: u32, why: &'static str| {
             if self.view_ts().is_none() {
                 self.store.note_persisted_refused(self.realm(), self.namespace(), token, scope, why);
             }
         };
-        if let (Some(lt), Some(l)) = (label_token, label) {
+        if let (Some(lt), Some(l), false) = (label_token, label, anew) {
             if let Some((idx, set)) =
                 self.store
                     .persisted_scoped_index_with_set(self.realm(), self.namespace(), lt, token)
@@ -19290,6 +20269,7 @@ impl Graph {
         if let Some((idx, set)) = self
             .store
             .persisted_index_with_set(self.realm(), self.namespace(), token)
+            .filter(|_| !anew)
         {
             held_a_file = true;
             // A FILE OF A SET THE GRAPH HAS LEFT — neither its set as it
@@ -19351,7 +20331,7 @@ impl Graph {
                     // one membership test per entry, no store read, once per
                     // slot; the unscoped slot still takes it whole.
                     Some(l) if label_token.is_some() => {
-                        let Ok(members) = self.members(Some(l)) else {
+                        let Ok(members) = self.members_committed(Some(l)) else {
                             return RangeLook::Absent;
                         };
                         // The restriction copies the label's entries out of
@@ -19430,10 +20410,16 @@ impl Graph {
                 return RangeLook::Index(idx);
             }
         }
+        // A start takes what files hold first, and builds the rest together.
+        if warm_ranges::adopts_only() {
+            return RangeLook::Declined;
+        }
         let def = engram_store::IndexDef::new(token, engram_store::PropertyId(token));
         // An undeclared index's build, counted begun, and finished or thrown
         // away (ledger L-2709).
         let mut undeclared: Option<index_asks::UndeclaredBuild> = None;
+        // Built again for no statement, it takes no other index's room.
+        let room = if anew { BuildRoom::FreeQuietly } else { BuildRoom::Made };
         // THE BUILD'S PEAK, reserved against the memory ceiling before a
         // record is read, and held until it is published (`build_budget`):
         // the rows it may index times what one costs at the peak. A build
@@ -19447,7 +20433,7 @@ impl Graph {
             // members at its scan, less any the snapshot lacked, which is
             // what the keyed catch-up needs it to hold (`range_index_delta`).
             (Some(l), Some(lt)) => {
-                let Ok(view) = self.members(Some(l)) else {
+                let Ok(view) = self.members_committed(Some(l)) else {
                     return RangeLook::Absent;
                 };
                 build_members_read_seam(self);
@@ -19462,7 +20448,7 @@ impl Graph {
                     build_budget::IndexSlot::Range(key),
                     &declared,
                     &|| self.range_key_named(key),
-                    BuildRoom::Made,
+                    room,
                 ) else {
                     return RangeLook::Declined;
                 };
@@ -19482,22 +20468,23 @@ impl Graph {
                 // own stops.
                 let mut stopped: Option<bool> = None;
                 let mut seen = 0usize;
-                let bodies = view.iter().map(|id| id.to_be_bytes().to_vec()).take_while(|_| {
+                let mut goes_on = || {
                     seen += 1;
                     if seen.is_multiple_of(1024) {
                         slot.wake_waiters();
                         stopped = build_budget::stop_asked();
                     }
                     stopped.is_none()
-                });
-                let idx = engram_store::RangeIndex::build_over_where_sized(
+                };
+                let run = engram_store::RangeRun::read(
                     &self.store,
                     &self.nodes,
-                    def,
+                    &[def.property()],
                     at,
-                    bodies,
-                    rows,
-                    &mut |record| record_has_label(record, lt),
+                    &view.to_arc_vec(),
+                    P_LABELS,
+                    &mut |labels| labels.is_some_and(|l| label_value_holds(l, lt)),
+                    &mut goes_on,
                 );
                 if let Some(for_memory) = stopped {
                     build_budget::note_stopped(for_memory, &|| self.range_key_named(key));
@@ -19506,7 +20493,7 @@ impl Graph {
                     }
                     return RangeLook::Declined;
                 }
-                (std::sync::Arc::new(idx), reserved)
+                (std::sync::Arc::new(engram_store::RangeIndex::of_runs(def, at, run)), reserved)
             }
             _ => {
                 // Asked again behind the build guard: a statement that waited
@@ -19564,7 +20551,7 @@ impl Graph {
                     build_budget::IndexSlot::Range(key),
                     &declared,
                     &|| self.range_key_named(key),
-                    BuildRoom::Made,
+                    room,
                 ) else {
                     declined_in_this_room();
                     return RangeLook::Declined;
@@ -19651,10 +20638,16 @@ impl Graph {
         // (`LogMark::unsure_to`).
         let scan_at = at;
         let at = held;
-        slot.publish(
-            at,
-            std::sync::Arc::new(Ranged::scanned(std::sync::Arc::clone(&idx), scan_at)),
-        );
+        let ranged = std::sync::Arc::new(Ranged::scanned(std::sync::Arc::clone(&idx), scan_at));
+        let (idx, at) = if anew {
+            match self.publish_counted(&slot, token, label_token, Snapshot { at, value: ranged }) {
+                Some(published) => published,
+                None => return RangeLook::Declined,
+            }
+        } else {
+            slot.publish(at, ranged);
+            (idx, at)
+        };
         tally_range_look(|t| {
             t.built += 1;
             t.no_file += usize::from(!held_a_file);
@@ -19676,6 +20669,7 @@ impl Graph {
         // so the reservation is given back.
         self.note_index_published(&idx, replacing, true);
         drop(reserved);
+        drop(pin);
         RangeLook::Index(idx)
     }
 
@@ -19711,10 +20705,8 @@ impl Graph {
     /// nothing, so a log made since ([`ChangeLog::born`]) holds none of what
     /// was written before it.
     ///
-    /// `None` — the view builds the index — on its grounds, when the
-    /// property's log was made after the older of the two, and when the
-    /// index holds a row it cannot order or a node read again holds one: the
-    /// index declines every delta then (`RangeIndex::with_changes`).
+    /// `None` — the view builds the index — on its grounds, and when the
+    /// property's log was made after the older of the two.
     fn range_index_at_view_point(
         &self,
         key: u64,
@@ -19733,10 +20725,6 @@ impl Graph {
             counted!("graph.a view's range index was built: its graph holds none");
             return None;
         };
-        if snap.value.unindexable() > 0 {
-            counted!("graph.a view's range index was built: its graph's holds a row it cannot order");
-            return None;
-        }
         if !self.settle_writers_visible_now() {
             counted!("graph.a view's range index was built: a writer of its graph did not settle");
             return None;
@@ -19781,6 +20769,7 @@ impl Graph {
             return None;
         }
         let mut changes: BTreeMap<Vec<u8>, Option<engram_store::IndexKey>> = BTreeMap::new();
+        let mut met = 0u64;
         for id in named {
             let body = id.to_be_bytes();
             let tagged = view
@@ -19788,22 +20777,16 @@ impl Graph {
                 .get(&view.nodes, &body)
                 .filter(|record| scope.is_none_or(|label| record_has_label(record, label)))
                 .and_then(|record| engram_store::get_property(&record, engram_store::PropertyId(token)));
-            let key = match tagged {
-                None => None,
-                Some(tagged) => match engram_store::IndexKey::from_tagged(&tagged) {
-                    Some(key) => Some(key),
-                    None => {
-                        counted!("graph.a view's range index was built: a node read again holds a value it cannot order");
-                        return None;
-                    }
-                },
-            };
+            // One the index cannot order is under no key, as a build leaves it,
+            // and is counted.
+            let key = tagged.as_deref().and_then(engram_store::IndexKey::from_tagged);
+            met += u64::from(tagged.is_some() && key.is_none());
             changes.insert(body.to_vec(), key);
         }
         // Never folded: the overlay is the delta, and a fold would copy the
         // index beside the graph's own for one transaction.
         let carried = snap.value.index.with_changes_folding_at(&changes, ts, usize::MAX)?;
-        Some(std::sync::Arc::new(carried))
+        Some(std::sync::Arc::new(carried.having_met(met)))
     }
 
     /// Carry `snap` forward over the property log's entries since it and
@@ -19835,7 +20818,7 @@ impl Graph {
                     index: std::sync::Arc::clone(&snap.value.index),
                     mark,
                 });
-                if slot.publish(at, same) {
+                if slot.publish_preferring(at, same, &recount::ranged_by_count) {
                     self.prune_prop_log(token, at);
                 }
                 Some(std::sync::Arc::clone(&snap.value.index))
@@ -19860,7 +20843,7 @@ impl Graph {
                     }
                 }
                 let next = std::sync::Arc::new(next);
-                if slot.publish(at, std::sync::Arc::clone(&next)) {
+                if slot.publish_preferring(at, std::sync::Arc::clone(&next), &recount::ranged_by_count) {
                     self.prune_prop_log(token, at);
                 } else {
                     counted!("graph.range index catch-up publish lost, slot unchanged");
@@ -19939,6 +20922,7 @@ impl Graph {
         let Some(RangeChanges {
             keyed,
             bodied,
+            unordered,
             foreign,
             read,
         }) = changes
@@ -19961,13 +20945,11 @@ impl Graph {
         // advances, so a scoped index is caught up by writes to other labels'
         // nodes; publishing the same index at the newer stamp is an `Arc`
         // clone, and it advances the snapshot so the log prunes behind it.
-        if keyed.is_empty() && bodied.is_empty() {
+        // A value it cannot order changes no entry, and is said once: an index
+        // that knows of one is told no more by another.
+        let met = if snap.value.unindexable() > 0 { 0 } else { unordered };
+        if keyed.is_empty() && bodied.is_empty() && met == 0 {
             return Some(RangeDelta::Unchanged(at, next_mark));
-        }
-        if snap.value.unindexable() > 0 {
-            // The index declines every delta while it holds a row it cannot
-            // order (`RangeIndex::with_changes`): a rebuild is due.
-            return None;
         }
         // Never folds here: `usize::MAX` is "no threshold". Who folds, and
         // when, is the caller's decision — except on the off arm of
@@ -20008,11 +20990,14 @@ impl Graph {
             };
             next = Some(carried);
         }
-        let next = next.expect("a keyed or a bodied change");
+        let next = match next {
+            Some(next) => next,
+            None => snap.value.index.with_changes_folding_at(&BTreeMap::new(), at, fold_at)?,
+        };
         Some(RangeDelta::Changed(
             at,
             Ranged {
-                index: std::sync::Arc::new(next),
+                index: std::sync::Arc::new(next.having_met(met)),
                 mark: next_mark,
             },
         ))
@@ -20177,7 +21162,7 @@ impl Graph {
                 Some(RangeDelta::Changed(at, v)) => (at, std::sync::Arc::new(v)),
             };
             let won = if at > cur.at {
-                slot.publish(at, std::sync::Arc::clone(&value))
+                slot.publish_preferring(at, std::sync::Arc::clone(&value), &recount::ranged_by_count)
             } else if at == cur.at {
                 slot.publish_refold(
                     &cur,
@@ -20302,6 +21287,7 @@ impl Graph {
         let term_oldest = self.term_log_floor(Some(token), None);
         let sparse_oldest = self.sparse_log_floor(Some(token), None);
         let stats_oldest = self.stats_log_floor(Some(token), None);
+        let points_oldest = self.point_index_log_floor(token);
         // And the composites over this property, which catch up from this
         // log too (`composite_caught_up`, ledger L-2679): the held ones by
         // their stamps, and those being derived by their pins. Left out, a
@@ -20349,6 +21335,7 @@ impl Graph {
             term_oldest,
             sparse_oldest,
             stats_oldest,
+            points_oldest,
             fold_oldest,
             composite_oldest,
             derivation_oldest,
@@ -20831,9 +21818,10 @@ impl Graph {
             }
             // Current: written over the graph's set, or over one a
             // compaction since carried to it (ledger L-2131).
-            if engram_store::scoped_index_sidecar_set(dir, realm, ns, label, token)
-                .map(|named| self.store.carried_index_set(realm, ns, named))
-                == Some(set)
+            if !self.owes_a_range_file(label, token)
+                && engram_store::scoped_index_sidecar_set(dir, realm, ns, label, token)
+                    .map(|named| self.store.carried_index_set(realm, ns, named))
+                    == Some(set)
             {
                 continue;
             }
@@ -20889,6 +21877,7 @@ impl Graph {
                 self.store.at_rest().map(|a| a.as_ref()),
                 &self.store.bulk_write(),
             )?;
+            self.range_file_written(label, token, &idx);
             if let Some(hook) = crate::vector_index::take_range_sidecar_written_hook() {
                 hook(self);
             }
@@ -21075,9 +22064,10 @@ impl Graph {
             // Named for the set as it stands: a tick at rest, or a
             // compaction, left it so.
             counted!("graph.range index sidecar's header read beside writes");
-            if engram_store::scoped_index_sidecar_set(dir, realm, ns, label, token)
-                .map(|named| self.store.carried_index_set(realm, ns, named))
-                == Some(set)
+            if !self.owes_a_range_file(label, token)
+                && engram_store::scoped_index_sidecar_set(dir, realm, ns, label, token)
+                    .map(|named| self.store.carried_index_set(realm, ns, named))
+                    == Some(set)
             {
                 self.found_named_for.lock().unwrap_or_else(|e| e.into_inner()).1.insert((label, token));
                 done.standing += 1;
@@ -21116,8 +22106,7 @@ impl Graph {
             }
             // Its content is as it is; its stamp is the newest commit of this
             // graph's at or below `c`, the tail read before the segments a seal
-            // moves it to, as the derived file's is. One that holds a value it
-            // cannot order is never caught up, and is not written.
+            // moves it to, as the derived file's is.
             // It hides nothing: every row of the graph's at or below `c`, a
             // delete's tombstone among them, was in the tail or in a segment as
             // these are read, or in what a compaction was given and says it was
@@ -21151,6 +22140,7 @@ impl Graph {
                     self.store.bulk_write()
                 },
             )?;
+            self.range_file_written(label, token, &stamped);
             done.left -= 1;
             // As at a persist at rest: a drop, an `ENCRYPT` or a shred while
             // it was written.
@@ -21440,6 +22430,11 @@ impl Graph {
     /// unique), so the result is the unique true top-k — byte-identical to the
     /// expand-then-`native_topk` path it replaces. `None` if `order_prop` is not
     /// minted (nothing to rank).
+    ///
+    /// The walk asks for its statement's stop at every 1,024 entries. Of a long
+    /// group of equal keys at the last place it holds no more than
+    /// `TIES_AT_ONCE` past the page: these are ranked by the tie, the page kept
+    /// of them, and the walk goes on.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn index_ordered_topk_semijoin(
         &self,
@@ -21452,6 +22447,8 @@ impl Graph {
         limit: usize,
         scan_budget: usize,
     ) -> Result<Option<Vec<u64>>, GraphError> {
+        /// The entries held past the page before they are ranked.
+        const TIES_AT_ONCE: usize = 4_096;
         // An encrypted property is served by no index: decline, so the caller
         // scans and each row is judged by its decoded value (`columns.rs`).
         if self.is_encrypted_property(order_prop) {
@@ -21461,6 +22458,9 @@ impl Graph {
         if matches!(upper, IndexKey::Float(_) | IndexKey::Str(_)) {
             counted!("graph.index-ordered topk declined (a float or string bound)");
             return Ok(None);
+        }
+        if !self.range_index_held_without_a_build(order_prop, None) {
+            counted!("interp.pipeline index-ordered topk had its index built within its statement");
         }
         let idx = match self.range_index_look(order_prop, None) {
             RangeLook::Index(idx) => idx,
@@ -21486,9 +22486,12 @@ impl Graph {
         // (key-DESC) order. The tie property is NOT read here — reading it per
         // candidate would materialise a node for every scanned message. Instead
         // keep EVERY candidate whose key is >= the K-th largest key buffered
-        // (so a boundary tie group is complete), then a SINGLE bulk gather
-        // reads the tie key for just this bounded set.
+        // (so a boundary tie group is complete), and read the tie key of them
+        // in bulk: once, or a part of a long group at a time.
         let mut buf: Vec<(IndexKey, u64)> = Vec::new();
+        // The page of those ranked so far, best first: none, or a full one.
+        let mut page: Vec<(IndexKey, i64, u64)> = Vec::new();
+        let most = limit.saturating_add(TIES_AT_ONCE);
         let mut scanned = 0usize;
         for (key, body) in idx.iter_desc_below(upper) {
             // Cost-model bail: if the buffer is not even filled to K after
@@ -21496,7 +22499,11 @@ impl Graph {
             // for the index-ordered scan to pay off (IC2's sparse friend set) —
             // decline so the caller uses expand-then-topk instead.
             scanned += 1;
-            if scanned > scan_budget && buf.len() < limit {
+            if crate::cancel::every(scanned as u32) && crate::cancel::cancel_requested() {
+                return Err(GraphError::Cancelled);
+            }
+            let found = page.len() + buf.len();
+            if scanned > scan_budget && found < limit {
                 counted!("graph.index-ordered topk bailed (filter too selective)");
                 return Ok(None);
             }
@@ -21511,7 +22518,8 @@ impl Graph {
             // below the K-th largest buffered key, nothing later can qualify
             // (every remaining key is <= this one). Ties on that key are still
             // captured — they compare EQUAL here and are appended above.
-            if buf.len() >= limit && *key < buf[limit - 1].0 {
+            let last = page.last().map(|(k, _, _)| k).or_else(|| buf.get(limit - 1).map(|(k, _)| k));
+            if last.is_some_and(|last| key < last) {
                 break;
             }
             let ord = key.clone();
@@ -21538,12 +22546,34 @@ impl Graph {
             }
             if in_set == 1 {
                 buf.push((ord, node_id)); // date-DESC by construction
+                if page.len() + buf.len() >= most {
+                    counted!("graph.index-ordered topk cut a long group of equal keys to its page");
+                    if self.rank_into_the_page(&mut page, &mut buf, tie_prop, limit)?.is_none() {
+                        return Ok(None);
+                    }
+                }
             }
         }
-        // ONE bulk gather of the tie key over the bounded buffer — point-gather,
-        // not a per-candidate node materialisation (the late-materialise budget
-        // the expand path also respects).
-        let node_ids: Vec<u64> = buf.iter().map(|&(_, n)| n).collect();
+        if self.rank_into_the_page(&mut page, &mut buf, tie_prop, limit)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(page.into_iter().map(|(_, _, n)| n).collect()))
+    }
+
+    /// Rank what [`Graph::index_ordered_topk_semijoin`] `met` among its `page` by
+    /// (key DESC, tie ASC), and keep the first `limit`. `None` where a tie is of
+    /// a value this rank doesn't order.
+    fn rank_into_the_page(
+        &self,
+        page: &mut Vec<(engram_store::IndexKey, i64, u64)>,
+        met: &mut Vec<(engram_store::IndexKey, u64)>,
+        tie_prop: &str,
+        limit: usize,
+    ) -> Result<Option<()>, GraphError> {
+        // A bulk gather of the tie key — point-gather, not a per-candidate
+        // node materialisation (the late-materialise budget the expand path
+        // also respects).
+        let node_ids: Vec<u64> = met.iter().map(|&(_, n)| n).collect();
         let tie_col = self.column_entries_gather(ColumnFamily::Nodes, tie_prop, &node_ids)?;
         let mut tie_of: std::collections::BTreeMap<u64, i64> = std::collections::BTreeMap::new();
         for (nid, v) in tie_col {
@@ -21556,14 +22586,11 @@ impl Graph {
             };
             tie_of.insert(nid, i);
         }
-        // Rank by (key DESC, tie ASC) — a total order — and take K.
-        let mut ranked: Vec<(IndexKey, i64, u64)> = buf
-            .into_iter()
-            .map(|(key, nid)| (key, tie_of.get(&nid).copied().unwrap_or(i64::MAX), nid))
-            .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        ranked.truncate(limit);
-        Ok(Some(ranked.into_iter().map(|(_, _, n)| n).collect()))
+        // Equal ones stay as they were met: the page's own were met first.
+        page.extend(met.drain(..).map(|(key, nid)| (key, tie_of.get(&nid).copied().unwrap_or(i64::MAX), nid)));
+        page.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        page.truncate(limit);
+        Ok(Some(()))
     }
 
     /// **Anchored hierarchy collect** — IC12's stage-1 lever. Computes the same
@@ -21748,15 +22775,15 @@ impl Graph {
         mint: bool,
     ) -> Result<Option<Option<engram_store::at_rest::NameHasher>>, GraphError> {
         if let Some(m) = self.dict.get() {
-            return Ok(Some(m.clone()));
+            return Ok(Some(m));
         }
         let Some(ar) = self.store.at_rest() else {
-            return Ok(Some(self.dict.get_or_init(|| None).clone()));
+            return Ok(Some(self.dict.keep(None, &self.going)));
         };
         let keyed = || ar.name_hasher(self.realm(), self.namespace()).map_err(name_key_refused);
         if self.store.get(&self.kv, DICT_KEYED).is_some() {
             let h = keyed()?;
-            return Ok(Some(self.dict.get_or_init(|| Some(h)).clone()));
+            return Ok(Some(self.dict.keep(Some(h), &self.going)));
         }
         let minted_before = ["lbl:", "typ:", "prop:"]
             .iter()
@@ -21765,7 +22792,7 @@ impl Graph {
             // A dictionary written before the keyed form: its names stay as
             // they are (a migration tool is a follow-on), and say so once.
             sometimes!("graph.a plaintext schema dictionary was kept", true);
-            return Ok(Some(self.dict.get_or_init(|| None).clone()));
+            return Ok(Some(self.dict.keep(None, &self.going)));
         }
         if !mint {
             return Ok(None);
@@ -21777,7 +22804,20 @@ impl Graph {
             .put(&self.kv, DICT_KEYED, StoredValue::Plain(vec![1]))
             .map_err(GraphError::Store)?;
         sometimes!("graph.a schema dictionary was keyed", true);
-        Ok(Some(self.dict.get_or_init(|| Some(h)).clone()))
+        Ok(Some(self.dict.keep(Some(h), &self.going)))
+    }
+
+    /// The mark that says whether this graph goes ([`going`]): one for every
+    /// handle on it.
+    #[must_use]
+    pub fn mark(&self) -> &std::sync::Arc<going::Mark> {
+        &self.going
+    }
+
+    /// The refusal of a write to a graph that goes.
+    fn goes_unwritten(&self) -> engram_store::StoreError {
+        counted!("graph.a write to a graph that goes was refused");
+        engram_store::StoreError::OutsideView { realm: self.realm(), namespace: self.namespace(), write: true }
     }
 
     /// The dictionary row a name is stored under: `family ‖ name`, or
@@ -21869,6 +22909,17 @@ impl Graph {
 
     /// The COMMITTED membership of a label — the shared snapshot, never a
     /// transaction's private view. See [`Graph::members`].
+    ///
+    /// WHAT AN INDEX IS BUILT OVER, whoever builds it. An index is every
+    /// session's once it is published, and the statement that builds it may
+    /// stand in a transaction that has taken a node out of the label, or put
+    /// one in. Built over [`Graph::members`], which lays those writes over
+    /// the snapshot, the index lacks a node of the label for good when the
+    /// transaction rolls back: a seek misses it, and a `MERGE` of its key
+    /// makes a second one. Its records are read from the store at the build's
+    /// point, which holds nothing a transaction has buffered. What the
+    /// transaction itself wrote is laid over the index at each probe, for
+    /// that transaction alone.
     fn members_committed(&self, label: Option<&str>) -> Result<MembersView, GraphError> {
         let token = match label {
             None => u32::MAX,
@@ -22991,9 +24042,11 @@ impl Graph {
     }
 
     /// Every DECLARED COMPOSITE index a multi-key equality seek on `keys`
-    /// could be served from — `(label, props)` of each catalogue entry with
-    /// two or more properties, on a label the pattern REQUIRES, whose every
-    /// property is one of `keys` — the widest first, and of equal widths the
+    /// could be served from — each catalogue entry with two or more
+    /// properties, on a label the pattern REQUIRES, whose every property is one
+    /// of `keys`, or whose first two or more are where composites hold every
+    /// kind ([`Graph::set_composites_of_every_kind`]) — the one sought by the
+    /// most keys first, of those the one with the fewest, and of equal ones the
     /// first in the catalogue: the order a seek tries them in. Deterministic
     /// given the data: the catalogue is sorted.
     ///
@@ -23016,19 +24069,19 @@ impl Graph {
         &self,
         labels: &[String],
         keys: &[&str],
-    ) -> Result<Vec<(String, Vec<String>)>, GraphError> {
+    ) -> Result<Vec<CompositeFit>, GraphError> {
         if labels.is_empty() || keys.len() < 2 {
             return Ok(Vec::new());
         }
         let declared = self.declared_range_indexes()?;
-        let mut fits: Vec<(String, Vec<String>)> = declared
+        let every = self.composites_hold_every_kind();
+        let mut fits: Vec<CompositeFit> = declared
             .iter()
-            .filter(|d| {
-                d.props.len() >= 2
-                    && labels.contains(&d.label)
-                    && d.props.iter().all(|p| keys.contains(&p.as_str()))
-            })
-            .map(|d| (d.label.clone(), d.props.clone()))
+            .filter(|d| d.props.len() >= 2 && labels.contains(&d.label))
+            .map(|d| (d, d.props.iter().take_while(|p| keys.contains(&p.as_str())).count()))
+            // By a prefix of its keys where it holds every node that has the first.
+            .filter(|(d, sought)| *sought == d.props.len() || (every && *sought >= 2))
+            .map(|(d, sought)| CompositeFit { label: d.label.clone(), props: d.props.clone(), sought })
             .collect();
         // The WIDEST composite the keys cover first: the platform declares
         // both `Alder(userId, nodeType)` and `(userId, nodeType,
@@ -23036,30 +24089,83 @@ impl Graph {
         // three rather than leaving a key to re-verification. A stable sort,
         // so of equal widths the catalogue's first — deterministic given the
         // catalogue.
-        fits.sort_by_key(|(_, props)| std::cmp::Reverse(props.len()));
+        // Of those sought by as many keys, the one with the fewest.
+        fits.sort_by_key(|f| (std::cmp::Reverse(f.sought), f.props.len()));
         Ok(fits)
     }
 
+    /// [`Graph::declared_composites_for`], THE ONE THAT NAMES THE FEWEST NODES FIRST: an owner and
+    /// a kind before a kind and a flag, whichever the catalogue has first. `value`, what the
+    /// seek gives a key.
+    ///
+    /// A composite names no more nodes than any of its keys does alone, which the keys' own
+    /// indexes say, those that are held, with no build and no catching up: about, so it
+    /// chooses a road and answers nothing. Of equal ones, first those with no key of which
+    /// nothing is known but that it is no string, as a flag, which divides a label into few
+    /// parts; unless its other keys have a composite of their own, than which it names fewer.
+    /// Then the one sought by the most keys, and then as the catalogue has them.
+    ///
+    /// A SESSION THAT ROWS ARE HIDDEN FROM is told of no count, of any key: EXPLAIN names
+    /// the indexes in this order, and the order would say which of two values more nodes
+    /// have that the session may not see. The seek goes by the same, as EXPLAIN says it does.
+    pub(crate) fn composites_for_the_seek(
+        &self,
+        labels: &[String],
+        keys: &[&str],
+        value: &dyn Fn(&str) -> Option<Value>,
+    ) -> Result<Vec<CompositeFit>, GraphError> {
+        let fits = self.declared_composites_for(labels, keys)?;
+        if !fits.windows(2).any(|two| two[0].sought_keys() != two[1].sought_keys()) {
+            return Ok(fits);
+        }
+        counted!("graph.composites a seek fits were ordered by what they name");
+        let is_text = |p: &String| matches!(value(p), Some(Value::Str(_)));
+        let held = self.range_cache.load();
+        let is_restricted = access::rows_restricted_now();
+        // About how many nodes a key names; `None` where its own index is not held, and to
+        // a session that may not know.
+        let names = |fit: &CompositeFit, p: &String| -> Option<usize> {
+            if is_restricted {
+                return None;
+            }
+            let (label, prop) = (self.token_peek("lbl:", &self.labels, &fit.label)?, self.token_peek("prop:", &self.props, p)?);
+            let own = held.get(&range_key(Some(label), prop))?.load()?;
+            let ranges = Self::equality_probes(&value(p)?)?;
+            Some(ranges.iter().map(|(lo, hi)| own.value.index.range_count_about(lo, hi)).fold(0, usize::saturating_add))
+        };
+        let ranks: Vec<(usize, bool)> = fits
+            .iter()
+            .map(|fit| {
+                let named: Vec<Option<usize>> = fit.sought_keys().iter().map(|p| names(fit, p)).collect();
+                let is_unsure = fit.sought_keys().iter().zip(&named).any(|(p, n)| n.is_none() && !is_text(p))
+                    && !fits.iter().any(|other| {
+                        other.sought < fit.sought && other.sought_keys().iter().all(|p| fit.sought_keys().contains(p) && is_text(p))
+                    });
+                (named.into_iter().flatten().min().unwrap_or(usize::MAX), is_unsure)
+            })
+            .collect();
+        let mut ranked: Vec<((usize, bool), CompositeFit)> = ranks.into_iter().zip(fits).collect();
+        // Stable, so of equal ones the most keys first, as they came.
+        ranked.sort_by_key(|(rank, _)| *rank);
+        Ok(ranked.into_iter().map(|(_, fit)| fit).collect())
+    }
+
     /// The nodes the active transaction has written that a composite over
-    /// `props` could hold under `tuple` ([`composite_key_bytes`] of the
-    /// probe's values), ascending: those whose record, as the transaction
-    /// leaves it, holds that tuple, and those with a component no index orders
-    /// (ledger L-2689). `None` outside a transaction that has written. Of any
+    /// `props` could hold under a tuple that begins with `tuple`, the parts of
+    /// the probe's values ([`composite_key`]), ascending: by their records, as
+    /// the transaction leaves them (ledger L-2689). `None` outside a transaction that has written. Of any
     /// label: a candidate is held to its label by its record. Kept per
     /// transaction and list of properties ([`WrittenTuples`]) and folded
     /// forward over the writes since the last probe, as
     /// [`Graph::txn_written_keyed_into`] keeps one property's. It is told what
     /// the transaction buffered and reads no record, so it notes no read.
     fn txn_written_in_tuple(&self, props: &[u32], tuple: &[u8]) -> Option<Vec<u64>> {
-        thread_local! {
-            static WRITTEN: std::cell::RefCell<Vec<WrittenTuples>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
         ACTIVE_TXN.with(|t| {
             let t = t.borrow();
             let txn = t.as_ref().filter(|x| x.has_writes())?;
             let serial = txn.serial();
             let nodes = self.nodes;
-            Some(WRITTEN.with(|w| {
+            Some(txn_folds::WRITTEN_TUPLES.with(|w| {
                 let mut w = w.borrow_mut();
                 w.retain(|e| e.serial == serial);
                 let at = match w.iter().position(|e| e.prefix == nodes && e.props == props) {
@@ -23100,8 +24206,10 @@ impl Graph {
     /// derivation reads, re-derive it from the (caught-up) components,
     /// O(label) with no store read, under the slot's single-flight guard.
     ///
-    /// Only all-STRING tuples are indexed (see `composite_key_bytes`); the
-    /// `unindexable` floor carries the components' plus the tuples left out.
+    /// It holds every node that has the first property under a key
+    /// ([`composite_key`]), or only those whose values are all strings
+    /// ([`Graph::set_composites_of_every_kind`]); its `unindexable` count is
+    /// its components' and what it leaves out beside, never too low.
     /// `None` when composites are off with label scoping, when a property or
     /// the label was never minted, when a component cannot be served, or when
     /// the derivation does not fit under the memory ceiling (`build_budget`)
@@ -23110,6 +24218,18 @@ impl Graph {
         &self,
         label: &str,
         props: &[String],
+    ) -> Option<std::sync::Arc<engram_store::RangeIndex>> {
+        self.composite_index_or_anew(label, props, false)
+    }
+
+    /// [`Graph::ensure_composite_index`]; or with `anew` derived whatever is
+    /// held of it, and put in the place of the one there, which serves until
+    /// then ([`Graph::publish_composite_counted`]): in the room free now.
+    pub(crate) fn composite_index_or_anew(
+        &self,
+        label: &str,
+        props: &[String],
+        anew: bool,
     ) -> Option<std::sync::Arc<engram_store::RangeIndex>> {
         if props.len() < 2 || !self.label_scoped_indexes.get() {
             return None;
@@ -23133,7 +24253,7 @@ impl Graph {
         };
         // Why a derivation below is made, for its count (ledger L-2166).
         let mut cause = &counters::COMPOSITES_DERIVED_FIRST;
-        if let Some(snap) = slot.load() {
+        if let Some(snap) = slot.load().filter(|_| !anew) {
             if snap.at >= self.store.now_ts() {
                 counted!("graph.composite index cache hit");
                 return Some(std::sync::Arc::clone(&snap.value));
@@ -23181,7 +24301,7 @@ impl Graph {
             counted!("graph.a statement stopped while it waited on another's build");
             return None;
         };
-        if let Some(snap) = slot.load() {
+        if let Some(snap) = slot.load().filter(|_| !anew) {
             if snap.at >= epoch {
                 counted!("graph.composite index derived by another worker");
                 return Some(std::sync::Arc::clone(&snap.value));
@@ -23210,15 +24330,16 @@ impl Graph {
         for p in props {
             components.push(self.ensure_range_index_scoped(p, Some(label))?);
         }
-        let (last, leading) = components.split_last()?;
+        let (first, rest) = components.split_first()?;
+        let every = self.composites_hold_every_kind();
         // THE DERIVATION'S PEAK, reserved against the memory ceiling and
         // the graph's share before it allocates and held until it is
-        // published (`build_budget`): a lookup of each leading component at
-        // that component's own size, and a tuple per live entry of the last.
+        // published (`build_budget`): a lookup of each component after the
+        // first at that component's own size, and a tuple per entry it makes.
         // One that does not fit is not derived, and every caller keeps its
         // per-key path.
         let replacing = slot.peek().as_ref().map_or(0, |s| s.value.approx_bytes() as u64);
-        let bytes = build_budget::composite_build_bytes(&components);
+        let bytes = build_budget::composite_build_bytes(&components, every);
         // A DERIVATION THAT REPLACES A HELD COMPOSITE (ledger L-2166) is
         // reserved at its whole peak: the one it replaces stays in its slot,
         // and in its readers' hands, until the new one is published, and the
@@ -23237,18 +24358,21 @@ impl Graph {
             build_budget::IndexSlot::Composite(key.clone()),
             &|| self.declared_index_keys().is_some_and(|d| d.composite.contains(&key)),
             &|| self.composite_key_named(&key),
-            BuildRoom::Made,
+            if anew { BuildRoom::FreeQuietly } else { BuildRoom::Made },
         ) else {
-            counters::COMPOSITE_DERIVATIONS_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !anew {
+                counters::COMPOSITE_DERIVATIONS_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return None;
         };
         build_budget::reserved_seam();
-        // Body → key of every leading component, sorted by body; the LAST
-        // component's live entries drive the join, so a body absent from any
-        // component (no value, or one the index does not order) is simply
-        // not a tuple. A sorted run of references, where a map of them took
-        // about three times the bytes for the same lookups.
-        let maps: Vec<ComponentKeys<'_>> = leading
+        // Body → key of every component after the first, sorted by body; the
+        // FIRST component's live entries drive the join, so a node with no
+        // first value is no tuple, and a body absent from another (no value,
+        // or one under no key) has nothing in that part's place. A sorted run
+        // of references, where a map of them took about three times the bytes
+        // for the same lookups.
+        let maps: Vec<ComponentKeys<'_>> = rest
             .iter()
             .map(|c| {
                 let mut m: ComponentKeys<'_> = Vec::with_capacity(c.len_at_most());
@@ -23262,11 +24386,12 @@ impl Graph {
                 m
             })
             .collect();
-        let mut entries: Vec<(engram_store::IndexKey, Vec<u8>)> = Vec::with_capacity(last.len_at_most());
+        let mut entries: Vec<(engram_store::IndexKey, Vec<u8>)> =
+            Vec::with_capacity(build_budget::composite_rows(&components, every));
         let mut left_out = 0u64;
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(props.len());
+        let mut parts: Vec<Option<&engram_store::IndexKey>> = Vec::with_capacity(props.len());
         let mut joined = 0u64;
-        for (k_last, body) in last.live_entries() {
+        for (k_first, body) in first.live_entries() {
             // Its stops read every 1,024 entries joined (ledger L-2096): the
             // server telling builds to stop, or its statement's stop, ends
             // it, nothing of it published, and its waiters are woken to read
@@ -23280,43 +24405,27 @@ impl Graph {
                 }
             }
             parts.clear();
-            let mut all_str = true;
-            for m in &maps {
-                match component_key(m, body) {
-                    Some(engram_store::IndexKey::Str(b)) => parts.push(b.as_slice()),
-                    _ => {
-                        all_str = false;
-                        break;
-                    }
-                }
-            }
-            if !all_str {
+            parts.push(Some(k_first));
+            parts.extend(maps.iter().map(|m| component_key(m, body)));
+            if !every && !parts.iter().all(|k| matches!(k, Some(engram_store::IndexKey::Str(_)))) {
                 left_out += 1;
                 continue;
             }
-            let engram_store::IndexKey::Str(b_last) = k_last else {
-                left_out += 1;
-                continue;
-            };
-            parts.push(b_last.as_slice());
-            entries.push((
-                engram_store::IndexKey::Str(composite_key_bytes(&parts)),
-                body.to_vec(),
-            ));
+            entries.push((engram_store::IndexKey::Str(composite_key::tuple(&parts)), body.to_vec()));
         }
-        // A composite answers exact probes of all-string tuples only, and a
-        // probe carrying any other value declines before it is asked: the
-        // tuples it leaves out are no census it must keep. Counted as none,
-        // so a catch-up can carry its label's written nodes into it
-        // (`RangeIndex::with_changes` declines over an unindexable count it
-        // cannot maintain; ledger L-2183).
         if left_out > 0 {
             counted!("graph.composite tuples left out: a property absent or not a string", left_out);
         }
+        // What its components left out has nothing in its place here, though it
+        // is there: what an index of them is asked by its digest rests on it
+        // (`Graph::index_probe_composite`).
+        let unsaid = components.iter().map(|c| c.unindexable()).fold(left_out, u64::saturating_add);
         let def = engram_store::IndexDef::new(key[1], engram_store::PropertyId(key[1]));
-        let idx = std::sync::Arc::new(engram_store::RangeIndex::from_entries(def, at, entries, 0));
+        let idx = std::sync::Arc::new(engram_store::RangeIndex::from_entries(def, at, entries, unsaid));
         counted!("graph.composite index derived");
-        cause.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !anew {
+            cause.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         reserved.measured(idx.approx_bytes() as u64);
         // A component built across an ENCRYPT of its property serves this
         // derivation and is not kept; nor is what was derived from it.
@@ -23324,7 +24433,12 @@ impl Graph {
             unkeep_slot(&self.composite_cache, &key, &slot);
             return Some(idx);
         }
-        slot.publish(self.fenced(at), std::sync::Arc::clone(&idx));
+        let built = Snapshot { at: self.fenced(at), value: std::sync::Arc::clone(&idx) };
+        if anew {
+            self.publish_composite_counted(&key, &slot, built);
+        } else {
+            slot.publish(built.at, built.value);
+        }
         // Held again, if the reclaim let it go (ledger L-2114).
         self.declared_let_go.built(&build_budget::IndexSlot::Composite(key.clone()));
         self.undeclared_let_go.built(&build_budget::IndexSlot::Composite(key.clone()));
@@ -23424,21 +24538,27 @@ impl Graph {
                 "a composite carry read its nodes at {read_at}, below its logs' stamp {}",
                 stamp.logs()
             );
-            let Some(next) = self.composite_carried(label, props, snap, &written, read_at) else {
+            let Some(mut next) = self.composite_carried(label, props, snap, &written, read_at) else {
                 return CompositeLook::LabelWritten;
             };
+            // One at a time folds, and nobody publishes meanwhile (`seek_builds`).
+            let due = seek_builds::is_due(&next);
+            let turn = if due { slot.try_enter_build() } else { None };
+            if turn.is_some() {
+                next = self.folded(next);
+            }
             if at < stamp.logs() {
                 counted!("graph.composite carry read above a stamp a writer in flight held below its logs");
                 counters::COMPOSITE_CARRIES_HELD_BELOW_THEIR_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let next = std::sync::Arc::new(next);
-            if slot.publish(at, std::sync::Arc::clone(&next)) {
+            if (!due || turn.is_some()) && slot.publish_preferring(at, std::sync::Arc::clone(&next), &recount::by_count) {
                 self.note_index_published(&next, snap.value.approx_bytes() as u64, false);
             }
             return CompositeLook::Carried(next);
         }
         if at > snap.at {
-            slot.publish(at, std::sync::Arc::clone(&snap.value));
+            slot.publish_preferring(at, std::sync::Arc::clone(&snap.value), &recount::by_count);
         }
         CompositeLook::Current
     }
@@ -23447,7 +24567,7 @@ impl Graph {
     /// `written` carried into it (ledger L-2183): each node's record read as
     /// it stood at `read_at`, the store's clock read after the catch-up's
     /// looks (ledger L-2554), and its tuple keyed as a derivation keys it
-    /// (every property a string, or the node is left out of the composite),
+    /// ([`composite_key::filed`]),
     /// replacing whatever the composite held for it; a node gone, or no
     /// longer of the label, is withdrawn. The composite is published at the
     /// catch-up's clamped stamp, below `read_at`: a node written past that
@@ -23469,33 +24589,22 @@ impl Graph {
         if !self.may_keep_build_over(props.iter().copied()) {
             return None;
         }
+        let every = self.composites_hold_every_kind();
         let mut changes: BTreeMap<Vec<u8>, Option<engram_store::IndexKey>> = BTreeMap::new();
-        let mut parts: Vec<Vec<u8>> = Vec::with_capacity(props.len());
+        let mut left_out = 0u64;
         for &id in written {
             let body = id.to_be_bytes().to_vec();
             let key = match self.store.get_at(&self.nodes, &body, read_at) {
                 Some(record) if record_has_label(&record, label) => {
-                    parts.clear();
-                    for &t in props {
-                        match engram_store::get_property(&record, engram_store::PropertyId(t))
-                            .and_then(|tagged| engram_store::IndexKey::from_tagged(&tagged))
-                        {
-                            Some(engram_store::IndexKey::Str(b)) => parts.push(b),
-                            _ => break,
-                        }
-                    }
-                    if parts.len() == props.len() {
-                        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-                        Some(engram_store::IndexKey::Str(composite_key_bytes(&refs)))
-                    } else {
-                        None
-                    }
+                    let filed = composite_key::filed(&record, props, every);
+                    left_out += u64::from(filed.left_out);
+                    filed.tuple.map(engram_store::IndexKey::Str)
                 }
                 _ => None,
             };
             changes.insert(body, key);
         }
-        let next = snap.value.with_changes(&changes, read_at)?;
+        let next = snap.value.with_changes_folding_at(&changes, read_at, usize::MAX)?.having_met(left_out);
         counted!("graph.composite index carried its own label's written nodes");
         counted!("graph.composite nodes carried", written.len() as u64);
         counters::COMPOSITES_CARRIED_THEIR_LABEL_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -23544,10 +24653,40 @@ impl Graph {
         index
     }
 
-    /// The ids whose `props` equal `values` (one STRING per property, in the
-    /// composite's declaration order), from the declared composite index
-    /// over `label` — `None` when a value is not a string (the per-key path
-    /// orders numbers), when the composite cannot be served, or when the
+    /// The index of `label`'s own over `prop`, where it is to be had without a
+    /// build (ledger L-2780).
+    pub(crate) fn label_index_at_hand(&self, label: &str, prop: &str) -> Option<std::sync::Arc<engram_store::RangeIndex>> {
+        if !self.range_index_held_without_a_build(prop, Some(label)) {
+            return None;
+        }
+        self.range_index_look(prop, Some(label)).index()
+    }
+
+    /// The index over every node's `prop`, where it is to be had without a build.
+    pub(crate) fn partition_index_at_hand(&self, prop: &str) -> Option<std::sync::Arc<engram_store::RangeIndex>> {
+        if !self.range_index_held_without_a_build(prop, None) {
+            return None;
+        }
+        self.range_index_look(prop, None).index()
+    }
+
+    /// The composite over `label`'s `props`, current, where no record of the
+    /// label need be read for it but those written since (ledger L-2780): held,
+    /// or joined in memory from its parts, each of them held. A page of a few
+    /// rows is never what the whole label is read for.
+    pub(crate) fn composite_at_hand(&self, label: &str, props: &[String]) -> Option<std::sync::Arc<engram_store::RangeIndex>> {
+        if !props.iter().all(|p| self.range_index_held_without_a_build(p, Some(label))) {
+            return None;
+        }
+        self.ensure_composite_index(label, props)
+    }
+
+    /// The ids whose first `props` equal `values` (in the composite's
+    /// declaration order: one a property, or for the first of them where the
+    /// composite holds every kind), from the declared composite index
+    /// over `label` — `None` when a value is one the composite is not sought by
+    /// (`composite_key::sought`; for one of strings alone, any other), when
+    /// the composite cannot be served, or when the
     /// match set would exceed `cap`. The ids are a CANDIDATE set exactly as
     /// [`Graph::index_probe_eq_scoped`]'s are: ascending, overlaid with a
     /// transaction's own buffered writes, and re-verified by every caller.
@@ -23561,22 +24700,30 @@ impl Graph {
         if props.iter().any(|p| self.is_encrypted_property(p)) {
             return Ok(None);
         }
-        if values.len() != props.len() {
+        let every = self.composites_hold_every_kind();
+        if values.is_empty() || values.len() > props.len() || (!every && values.len() < props.len()) {
             return Ok(None);
         }
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(values.len());
+        let mut tuple = Vec::new();
+        let mut by_a_digest = false;
         for v in values {
-            match v {
-                Value::Str(s) => parts.push(s.as_bytes()),
-                _ => return Ok(None),
-            }
+            let Some(key) = composite_key::sought(v).filter(|k| every || matches!(k, engram_store::IndexKey::Str(_))) else {
+                return Ok(None);
+            };
+            by_a_digest |= matches!(key, engram_store::IndexKey::Unordered(_));
+            composite_key::part_into(&mut tuple, Some(&key));
         }
         let Some(idx) = self.composite_for_the_statement(label, props) else {
             return Ok(None);
         };
-        let tuple = composite_key_bytes(&parts);
+        // As a single key's index is not asked for one ([`Graph::index_probe_eq_scoped`]):
+        // it may be among what a component left out.
+        if by_a_digest && idx.unindexable() > 0 {
+            counted!("graph.composite probe of a value with no order declined: the index left a value out");
+            return Ok(None);
+        }
         let probe = engram_store::IndexKey::Str(tuple.clone());
-        let after = Self::key_after(&probe);
+        let after = engram_store::IndexKey::Str(composite_key::past(&tuple));
         let mut ids = Self::probe_ids(&idx, &[(probe, after)], cap);
         if let Some(ids) = ids.as_mut() {
             // As `index_probe_eq_scoped`: the index is committed state, so
@@ -23659,7 +24806,9 @@ impl Graph {
         {
             let cache = self.columns_lock();
             r.prop_columns = cache.entries.len();
-            r.prop_column_bytes = cache.bytes;
+            // And what was let go of and is being freed, which the process holds
+            // still.
+            r.prop_column_bytes = cache.bytes + self.columns_freeing.load(std::sync::atomic::Ordering::Relaxed);
             // Of them, from what each column carries, under the same lock
             // (ledger L-2555): its values' heap and its aligned copy as it is
             // charged, and whether a running statement has read it within
@@ -23674,6 +24823,14 @@ impl Graph {
                     r.prop_column_unserved_bytes += e.bytes;
                 }
             }
+        }
+        // The relationship property values kept (ledger L-2778), which no line
+        // counted: up to as much again as the columns' budget.
+        r.rel_prop_bytes = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner()).bytes;
+        r.prop_column_bytes += r.rel_prop_bytes;
+        for (indexes, bytes) in [self.rel_indexes_held(), self.point_indexes_held()] {
+            r.range_indexes += indexes;
+            r.range_index_bytes += bytes;
         }
         // What the graph holds beside those, which no line counted and the
         // memory line called unattributed (ledger L-2281): its vector
@@ -23699,10 +24856,12 @@ impl Graph {
                 r.text_index_bytes += snap.value.approx_bytes();
             }
         }
-        for slot in self.term_cache.borrow().values() {
-            if let Some(snap) = slot.load() {
-                r.text_indexes += 1;
-                r.text_index_bytes += snap.value.approx_bytes();
+        for cache in [&self.term_cache, &self.rel_term_cache] {
+            for slot in cache.borrow().values() {
+                if let Some(snap) = slot.load() {
+                    r.text_indexes += 1;
+                    r.text_index_bytes += snap.value.approx_bytes();
+                }
             }
         }
         for (_, table) in self.degree_tables.load().values() {
@@ -23726,6 +24885,18 @@ impl Graph {
                 + types.len() * std::mem::size_of::<u32>()
                 + ends.len() * std::mem::size_of::<(u64, u64)>();
         }
+        {
+            let (trees, bytes) = self.bfs_memo.borrow().held();
+            r.path_trees = trees;
+            r.path_tree_bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        }
+        {
+            let (sets, bytes) = self.end_set_memo.borrow().held();
+            r.known_ends = sets;
+            r.known_end_bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        }
+        (r.algo_results, r.algo_result_bytes) = self.algo_cache.borrow().held();
+        (r.kept_projections, r.kept_projection_bytes) = self.kept_projections();
         // What this graph's views judge its indexes by, sized again as the
         // memory line sizes them: a catch-up or a fold moves what an index
         // holds with no build to note it.
@@ -23797,6 +24968,7 @@ impl Graph {
         let view = self.view_ts().is_some();
         if !view {
             self.index_share.set_share(bytes);
+            self.index_share.judged.bind_indexes();
         }
         if bytes == was {
             return;
@@ -23806,6 +24978,13 @@ impl Graph {
         if bytes > was || view {
             return;
         }
+        self.let_go_of_indexes_past(bytes);
+    }
+
+    /// Let go of the undeclared indexes the graph holds past `bytes`, least
+    /// recently used first, and then of the change feed's index of its log:
+    /// what a lowered share does ([`Graph::set_derived_index_budget`]).
+    pub(crate) fn let_go_of_indexes_past(&self, bytes: usize) {
         let held = self.held_index_bytes();
         self.index_share.note_graph_held(held);
         if held <= bytes as u64 {
@@ -23849,9 +25028,25 @@ impl Graph {
     /// The byte budget of the property-column cache (default
     /// [`PROP_COLUMN_BUDGET_BYTES`]); `0` disables caching.
     pub fn set_prop_column_budget(&self, bytes: usize) {
-        let mut cache = self.columns_lock();
-        cache.budget = bytes;
-        cache.evict_to(0);
+        if self.view_ts().is_none() {
+            self.index_share.judged.bind_columns();
+        }
+        {
+            let mut cache = self.columns_lock();
+            cache.budget = bytes;
+            cache.evict_to(0);
+        }
+        self.hold_bfs_trees_beside(bytes);
+        self.hold_constant_ends_beside(bytes);
+        // The relationship values kept are held to the same figure, beside the
+        // columns: a lowered one, a graph's share as more are opened, takes
+        // back what no longer fits it (ledger L-2778).
+        let mut memo = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner());
+        if memo.bytes > bytes {
+            let gone = memo.emptied();
+            drop(memo);
+            self.free_rel_props(gone);
+        }
     }
 
     /// How long a note of a walk that gave up at its statement's share
@@ -23952,7 +25147,7 @@ impl Graph {
     ///
     /// # Budget
     ///
-    /// Least-recently-used under `set_prop_column_budget` (512 MB default);
+    /// Least-recently-used under `set_prop_column_budget` (1 GiB default);
     /// a column wider than the whole budget is handed back but not kept.
     /// Fix 124: the epoch pair to stamp a property column with, or `None`
     /// when one of the two epochs cannot be trusted to move.
@@ -24015,7 +25210,7 @@ impl Graph {
         if !self.prop_column_restamp.get() {
             return;
         }
-        let mut cache = self.columns_lock();
+        let mut cache = self.columns_lock_to_publish();
         let doomed: Vec<(u32, u32, bool)> = cache
             .entries
             .keys()
@@ -24026,6 +25221,7 @@ impl Graph {
             if let Some(e) = cache.entries.remove(&k) {
                 cache.bytes = cache.bytes.saturating_sub(e.bytes);
                 file_if_held(&e);
+                cache.free_later(e);
                 counted!("graph.property column retired by a direct write");
             }
         }
@@ -24084,8 +25280,9 @@ impl Graph {
     /// its property and nothing else. The column moves onto the step chain
     /// here: an entry with an epoch pair drops it, since the epochs read
     /// after this commit may count a later one whose nodes it does not hold.
-    /// Past an eighth of the label's members pending, or a commit whose
-    /// changes were not carried, the column retires as before.
+    /// Past the notes a column takes ([`NotesBound`]: half the label's
+    /// members, an eighth of them to be read), or a commit whose changes were
+    /// not carried, the column retires as before.
     ///
     /// # The step and the note are one
     ///
@@ -24134,10 +25331,11 @@ impl Graph {
         if !p.noted.get() {
             p.visible(ts);
         }
-        let mut cache = self.columns_lock();
+        let mut cache = self.columns_lock_to_publish();
         let seq = p.step(ts);
         let mut retire: Vec<(u32, u32, bool)> = Vec::new();
         let mut grew = 0usize;
+        let mut room = cache.room_for_notes();
         for (&(lt, pt, presence), e) in cache.entries.iter_mut() {
             let follows = e.at.is_some_and(|at| at + 1 == seq);
             let touched_label = plan.labels.contains(&lt);
@@ -24164,11 +25362,15 @@ impl Graph {
             // know of.
             let (ids, carried, past_ids, not_planned) = plan.notes_for(lt, pt, touched_label, touched_prop, ts);
             let label_at = if touched_label { label_now.get(&lt).copied() } else { Some(e.label_at) };
-            let bound = e.members.max(column_len(&e.col)) / 8;
+            let bound = NotesBound::of(e.members.max(column_len(&e.col)));
+            let (more, unread) = (notes_bytes(&ids), to_read(&ids));
+            let fits = more <= room;
             match label_at {
-                Some(label_at) if carried && e.pending.len() + ids.len() <= bound => {
-                    let more = notes_bytes(&ids);
+                Some(label_at) if carried && bound.takes(e.pending.len() + ids.len(), e.to_read + unread, fits) => {
+                    room = room.saturating_sub(more);
+                    grow_by_an_eighth(&mut e.pending, ids.len());
                     e.pending.extend(ids);
+                    e.to_read += unread;
                     e.bytes += more;
                     grew += more;
                     e.at = Some(seq);
@@ -24196,6 +25398,7 @@ impl Graph {
             if let Some(e) = cache.entries.remove(&k) {
                 cache.bytes = cache.bytes.saturating_sub(e.bytes);
                 file_if_held(&e);
+                cache.free_later(e);
                 counted!("graph.property column retired past the fold bound");
                 counters::PROP_COLUMNS_RETIRED_PAST_THE_FOLD_BOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 counters::PROP_COLUMNS_RETIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -24207,6 +25410,7 @@ impl Graph {
         // nodes were not carried, or pass what a fold is worth, or that an
         // earlier step went by, falls out of step: it is kept as a column
         // always was, a step behind.
+        let mut room = cache.room_for_notes();
         for n in cache.gathers.iter_mut() {
             let Some(at) = n.at else { continue };
             if at + 1 != seq {
@@ -24226,9 +25430,15 @@ impl Graph {
             let (ids, carried, _, _) = plan.notes_for(lt, pt, touched_label, touched_prop, ts);
             let carried = carried && fold;
             let label_at = if touched_label { label_now.get(&lt).copied() } else { Some(n.label_at) };
+            let (more, unread) = (notes_bytes(&ids), to_read(&ids));
+            let fits = more <= room;
             match label_at {
-                Some(label_at) if carried && n.pending.len() + ids.len() <= n.bound => {
+                Some(label_at) if carried && n.bound.takes(n.pending.len() + ids.len(), n.to_read + unread, fits) => {
+                    room = room.saturating_sub(more);
+                    grow_by_an_eighth(&mut n.pending, ids.len());
                     n.pending.extend(ids);
+                    n.to_read += unread;
+                    n.bytes += more;
                     n.at = Some(seq);
                     n.label_at = label_at;
                     counted!("graph.property column gather noted a commit's delta");
@@ -24240,8 +25450,11 @@ impl Graph {
                 }
             }
         }
-        drop(cache);
+        // The commit ends before what it let go of is freed: no reader waits
+        // for that.
+        let let_go = cache.unlock();
         p.finish();
+        drop(let_go);
     }
 
     /// The property-column cache's lock, the one way every road takes it
@@ -24251,11 +25464,23 @@ impl Graph {
     /// as holding it for as long as the guard lives
     /// ([`work_outside_the_columns_lock`]).
     fn columns_lock(&self) -> ColumnsGuard<'_> {
+        self.columns_lock_by(false)
+    }
+
+    /// [`Graph::columns_lock`] for a commit that publishes, or a direct write:
+    /// what it waits for the lock is told (`publishing_times`), since every
+    /// reader of the graph's caches waits with it.
+    fn columns_lock_to_publish(&self) -> ColumnsGuard<'_> {
+        self.columns_lock_by(true)
+    }
+
+    fn columns_lock_by(&self, publishes: bool) -> ColumnsGuard<'_> {
         let guard = match self.prop_columns.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 counters::PROP_COLUMN_LOCK_FOUND_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _waits = publishes.then(publishing_times::Timed::waits_for_the_column_cache);
                 self.prop_columns.lock().unwrap_or_else(|e| e.into_inner())
             }
         };
@@ -24263,7 +25488,11 @@ impl Graph {
         COLUMNS_LOCKED.with(|d| d.set(d.get() + 1));
         #[cfg(test)]
         COLUMNS_LOCK_TAKINGS.with(|n| n.set(n.get() + 1));
-        ColumnsGuard { guard }
+        ColumnsGuard {
+            guard,
+            let_go: LetGo { gone: Vec::new(), bytes: 0, freeing: &self.columns_freeing },
+            outside: self.column_work_outside_lock.get(),
+        }
     }
 
     /// Wait, bounded, for a commit of this graph's that is publishing, when
@@ -24326,6 +25555,7 @@ impl Graph {
         if let Some(e) = cache.entries.remove(&key) {
             cache.bytes = cache.bytes.saturating_sub(e.bytes);
             file_if_held(&e);
+            cache.free_later(e);
             counted!("graph.property column retired: its property is encrypted");
             counters::PROP_COLUMNS_RETIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -24463,9 +25693,11 @@ impl Graph {
             let mut got = if read.is_empty() {
                 Vec::new()
             } else {
+                // One missing would be folded in as a property none of them
+                // carries: not folded, and the column is read again.
                 match self.column_entries_gather_many(ColumnFamily::Nodes, &[prop.to_string()], &read) {
-                    Ok(mut cols) => cols.pop().unwrap_or_default(),
-                    Err(_) => return Fold::Not,
+                    Ok(cols) if cols.len() == 1 => cols.into_iter().flatten().collect(),
+                    _ => return Fold::Not,
                 }
             };
             for (&id, w) in &last {
@@ -24473,7 +25705,7 @@ impl Graph {
                     match decode_visible_of(pt, columns::Row::node(id), tagged) {
                         Ok(Some(v)) => got.push((id, v)),
                         Ok(None) => {}
-                        Err(()) => return Fold::Not,
+                        Err(_) => return Fold::Not,
                     }
                 }
             }
@@ -24544,6 +25776,7 @@ impl Graph {
         let mut correction: Option<ChargeCorrection<'_>> = None;
         // A copy landed with a commit's notes still pending ([`Fold::Landed`]).
         let mut lost = false;
+        let mut copied = false;
         let mut guard = self.columns_lock();
         let cache: &mut PropColumnCache = &mut guard;
         if !self.may_keep_build_over([pt]) {
@@ -24618,6 +25851,10 @@ impl Graph {
                 let aligned = aligned.map(|copy| (copy, 0, aligned_held));
                 drop(guard);
                 let (folded, heap) = self.fold_a_held_column(&col, got, aligned, &known, why == CopyWhy::Held);
+                // A copy put beside the column meanwhile, which the landing lets
+                // go of: freed after the lock, as `col` is, so it is named before.
+                #[allow(clippy::needless_late_init)]
+                let _beside: Option<AlignedColumn>;
                 let mut guard = self.columns_lock();
                 let cache: &mut PropColumnCache = &mut guard;
                 if !self.may_keep_build_over([pt]) {
@@ -24644,8 +25881,10 @@ impl Graph {
                     _ => false,
                 });
                 let notes = notes_part(e).saturating_sub(taken_bytes);
+                _beside = e.aligned.clone();
                 fold_landed_sized(&mut cache.bytes, e, folded.col, heap, patched, notes, &taken);
                 lost = !e.pending.is_empty();
+                copied = true;
             }
         }
         // No lock of the cache held: a landing by what was known is corrected
@@ -24675,7 +25914,7 @@ impl Graph {
         if !read.is_empty() {
             counted!("graph.property column folded nodes by reading them", read.len() as u64);
         }
-        Fold::Landed { lost }
+        Fold::Landed { lost, copied }
     }
 
     /// [`fold_into`] for a column copied with no lock of the cache held (road
@@ -24697,6 +25936,7 @@ impl Graph {
             folded_a_held_column();
         }
         work_outside_the_columns_lock("fold_a_held_column");
+        let _copied = spent::spending(SpentOn::ColumnCopy);
         #[cfg(test)]
         self.fold_hook_for_test(FoldAt::Merging { held });
         let copy = match col {
@@ -24875,6 +26115,7 @@ impl Graph {
             props: std::collections::BTreeSet::new(),
             label_ids: BTreeMap::new(),
             prop_ids: BTreeMap::new(),
+            label_ids_to_read: BTreeMap::new(),
         })
     }
 
@@ -24885,7 +26126,7 @@ impl Graph {
         // The ids only for the tokens a cached column is keyed by: a commit
         // that touches no cached column copies none (ledger L-2217).
         let (cached_labels, cached_columns) = if self.prop_column_fold.get() {
-            let cache = self.columns_lock();
+            let cache = self.columns_lock_to_publish();
             // The columns kept, and the ones being gathered (ledger L-2305),
             // by label and property (ledger L-2330).
             let columns: std::collections::BTreeSet<(u32, u32)> = cache
@@ -24914,6 +26155,7 @@ impl Graph {
         // every set a change names is interned here.
         let sets = self.label_sets.sets();
         let mut prop_ids: BTreeMap<(u32, u32), Option<PlannedNodes>> = BTreeMap::new();
+        let mut label_ids_to_read: BTreeMap<(u32, u32), Vec<u64>> = BTreeMap::new();
         let mut passed_over = 0usize;
         for &(lt, pt) in &cached_columns {
             let Some(cs) = touched.props.get(&pt) else {
@@ -24926,6 +26168,20 @@ impl Graph {
                 .map(|c| (c.id, carries.get(&(c.id, pt)).cloned()))
                 .collect();
             passed_over += cs.len() - mine.len();
+            // A NODE NOTED FOR THE PROPERTY IS NOTED ONCE. Its note as a member
+            // that joined or left would carry nothing, and the fold passes that
+            // one over for this, of the same stamp: noted, it would count
+            // against the nodes a fold must read, where the value is carried
+            // for nothing, and where it is not a second time.
+            let joined = touched.labels.get(&lt).filter(|es| es.len().max(mine.len()) <= FOLD_IDS_PER_TOKEN);
+            if let Some(joined) = joined {
+                let mut told: Vec<u64> = mine.iter().map(|(id, _)| *id).collect();
+                if !told.is_empty() {
+                    told.sort_unstable();
+                    let ids = joined.iter().map(|(id, _)| *id).filter(|id| told.binary_search(id).is_err());
+                    label_ids_to_read.insert((lt, pt), ids.collect());
+                }
+            }
             prop_ids.insert((lt, pt), fold_ids(mine.len(), mine.into_iter()));
         }
         if passed_over > 0 {
@@ -24941,6 +26197,7 @@ impl Graph {
                 .map(|(lt, es)| (*lt, fold_ids(es.len(), es.iter().map(|(id, _)| *id))))
                 .collect(),
             prop_ids,
+            label_ids_to_read,
         })
     }
 
@@ -25086,6 +26343,41 @@ impl Graph {
         presence: bool,
         reader: ColumnReader,
     ) -> Result<PropColumn, NotServed> {
+        self.prop_column_served_within(label, prop, presence, reader, &std::cell::Cell::default())
+    }
+
+    /// [`Graph::prop_column_served`] for a read that may ask for a column again
+    /// (`commit_ends`): why it was not served is noted on `said`, by the serve
+    /// itself; the copies its serves make of a column count together there; and one
+    /// it is to ask for no more is not looked for.
+    pub(crate) fn prop_column_asked(
+        &self,
+        label: &str,
+        prop: &str,
+        presence: bool,
+        reader: ColumnReader,
+        said: &commit_ends::Said,
+    ) -> Result<PropColumn, NotServed> {
+        said.of(self.column_key_peek(label, prop, presence), |copies| {
+            self.prop_column_served_within(label, prop, presence, reader, copies)
+        })
+    }
+
+    /// The cache's key of `label`'s column of `prop`, its names minted.
+    fn column_key_peek(&self, label: &str, prop: &str, presence: bool) -> Option<gather_gate::ColumnKey> {
+        let lt = self.token_peek("lbl:", &self.labels, label)?;
+        self.token_peek("prop:", &self.props, prop).map(|pt| (lt, pt, presence))
+    }
+
+    /// [`Graph::prop_column_served`], `copies` counting the read's.
+    fn prop_column_served_within(
+        &self,
+        label: &str,
+        prop: &str,
+        presence: bool,
+        reader: ColumnReader,
+        copies: &std::cell::Cell<commit_ends::Copies>,
+    ) -> Result<PropColumn, NotServed> {
         let lt = self.token_peek("lbl:", &self.labels, label).ok_or(NotServed::Walk)?;
         let pt = self.token_peek("prop:", &self.props, prop).ok_or(NotServed::Walk)?;
         // A column kept before its property was encrypted is dropped by the
@@ -25093,7 +26385,7 @@ impl Graph {
         if self.is_encrypted_token(pt) {
             return Err(NotServed::Walk);
         }
-        let mut cache = self.prop_column_to_serve((lt, pt, presence), prop, reader)?;
+        let mut cache = self.prop_column_to_serve((lt, pt, presence), prop, reader, copies)?;
         cache.tick += 1;
         let tick = cache.tick;
         let e = cache.entries.get_mut(&(lt, pt, presence)).expect("present");
@@ -25116,12 +26408,15 @@ impl Graph {
     /// again, and only past its rounds to the walk: [`rounds_for`] the
     /// column's members, so a small label's read walks after one round, as
     /// before (ledger L-2346). A column not current once no commit publishes
-    /// is retired here.
+    /// is retired here. `copies`: what the serves of the column by one read made
+    /// of it; a serve after one that copied it copies no more than are left of
+    /// [`COPIES_BEFORE_A_WALK`].
     fn prop_column_to_serve(
         &self,
         key: (u32, u32, bool),
         prop: &str,
         reader: ColumnReader,
+        copies: &std::cell::Cell<commit_ends::Copies>,
     ) -> Result<ColumnsGuard<'_>, NotServed> {
         // NOT HELD, TOLD WITH NO LOCK (ledger L-2672). What the rounds below say
         // of a column with no entry is this, after taking the cache's lock
@@ -25129,6 +26424,7 @@ impl Graph {
         // serve: a commit's notes lie in the entries they are noted on, so a
         // column not held has none.
         if !self.columns_held.may_hold(key) {
+            copies.set(copies.get().because(commit_ends::WhyNot::NotHeld));
             counted!("graph.property column not held: told without the cache's lock");
             return Err(NotServed::Walk);
         }
@@ -25158,17 +26454,27 @@ impl Graph {
         // The road II copies lost to commits over the serve's rounds
         // ([`COPIES_BEFORE_A_WALK`], ledger L-2626).
         let mut lost = 0;
+        let asked_again = copies.get().made > 0;
         loop {
             self.wait_out_a_publishing_commit(&[key]);
             for _ in 0..FOLDS_BEFORE_A_WALK {
-                let may_copy = reader == ColumnReader::Whole && lost < COPIES_BEFORE_A_WALK;
+                let some_left = !asked_again || copies.get().made < COPIES_BEFORE_A_WALK;
+                let may_copy = reader == ColumnReader::Whole && lost < COPIES_BEFORE_A_WALK && some_left;
                 match self.fold_prop_column(key, prop, reader, may_copy) {
-                    Fold::Landed { lost: copy_lost } => lost += usize::from(copy_lost),
+                    Fold::Landed { lost: copy_lost, copied } => {
+                        lost += usize::from(copy_lost);
+                        copies.set(copies.get().and(copied));
+                    }
                     Fold::Not => break,
                     Fold::Declined if reader == ColumnReader::Whole => {
-                        counted!("graph.property column serve walked its label past its copies");
-                        counters::PROP_COLUMN_SERVES_WALKED_PAST_THEIR_COPIES
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        copies.set(copies.get().because(commit_ends::WhyNot::Copies));
+                        // Once a read, however often it asks.
+                        if copies.get().tell() {
+                            copies.set(copies.get().told());
+                            counted!("graph.property column serve walked its label past its copies");
+                            counters::PROP_COLUMN_SERVES_WALKED_PAST_THEIR_COPIES
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         return Err(NotServed::Walk);
                     }
                     Fold::Declined => return Err(NotServed::Declined),
@@ -25176,6 +26482,7 @@ impl Graph {
             }
             let mut cache = self.columns_lock();
             if cache.budget == 0 {
+                copies.set(copies.get().because(commit_ends::WhyNot::KeepsNothing));
                 return Err(NotServed::Walk);
             }
             let now = self.cache_vintage();
@@ -25187,6 +26494,9 @@ impl Graph {
                 // With a commit publishing nothing says yet whether it retires
                 // the column: it is not served, and it stays for the read after.
                 if now.is_some() {
+                    let is_held = cache.entries.contains_key(&key);
+                    let why = if is_held { commit_ends::WhyNot::Behind } else { commit_ends::WhyNot::NotHeld };
+                    copies.set(copies.get().because(why));
                     if let Some(e) = cache.entries.remove(&key) {
                         cache.bytes = cache.bytes.saturating_sub(e.bytes);
                         file_if_held(&e);
@@ -25200,6 +26510,7 @@ impl Graph {
                         if e.epochs.is_none() && e.at != now {
                             counters::PROP_COLUMNS_RETIRED_OUT_OF_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
+                        cache.free_later(e);
                     }
                 } else if let Some(members) = cache.entries.get(&key).map(|e| column_len(&e.col)) {
                     if round < rounds_for(members, self.prop_column_round_members.get()) {
@@ -25208,9 +26519,13 @@ impl Graph {
                         round += 1;
                         continue;
                     }
+                    copies.set(copies.get().because(commit_ends::WhyNot::Publishing));
                     counted!("graph.property column read walked past a commit still publishing");
                     counters::PROP_COLUMN_READS_WALKED_WITH_A_COLUMN_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     counters::PROP_COLUMN_READS_WALKED_PAST_A_PUBLISHING_COMMIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(NotServed::Publishing);
+                } else {
+                    copies.set(copies.get().because(commit_ends::WhyNot::NotHeld));
                 }
                 return Err(NotServed::Walk);
             }
@@ -25223,6 +26538,7 @@ impl Graph {
                     round += 1;
                     continue;
                 }
+                copies.set(copies.get().because(commit_ends::WhyNot::NotePending));
                 counted!("graph.property column not served: a delta noted since its fold");
                 counters::PROP_COLUMN_READS_WALKED_WITH_A_COLUMN_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 counters::PROP_COLUMN_READS_WALKED_WITH_A_DELTA_PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -25373,51 +26689,67 @@ impl Graph {
     /// past it would let go of one built before it, for its first query to
     /// build again.
     pub fn warm_fulltext_after_listening(&self) -> FulltextWarm {
-        engram_store::with_key_view(crate::statement_view::maintenance_view(self), || self.warm_fulltext_in_view())
+        self.warm_fulltext_between(&mut || {})
     }
 
-    /// [`Graph::warm_fulltext_after_listening`], under the graph's
-    /// maintenance view.
-    fn warm_fulltext_in_view(&self) -> FulltextWarm {
+    /// [`Graph::warm_fulltext_after_listening`], which runs `between` before each
+    /// index it builds, the first among them: what somebody waits for meanwhile.
+    pub fn warm_fulltext_between(&self, between: &mut dyn FnMut()) -> FulltextWarm {
+        engram_store::with_key_view(crate::statement_view::maintenance_view(self), || self.warm_fulltext_in_view(between))
+    }
+
+    /// [`Graph::warm_fulltext_between`], under the graph's maintenance view.
+    fn warm_fulltext_in_view(&self, between: &mut dyn FnMut()) -> FulltextWarm {
         let declared = |name: &str| {
             self.scan_index_defs().into_iter().find(|(n, _)| n == name).and_then(|(_, def)| match def {
-                crate::schema::IndexDef::Fulltext { labels, props, .. } => Some((labels, props)),
+                crate::schema::IndexDef::Fulltext { labels, props, analyzer, on_relationships, .. } => {
+                    Some((labels, props, analyzer, on_relationships))
+                }
                 _ => None,
             })
         };
-        let mut owed: Vec<(u64, String)> = self
+        let mut owed: Vec<(u64, String, bool)> = self
             .scan_index_defs()
             .into_iter()
             .filter_map(|(name, def)| match def {
+                crate::schema::IndexDef::Fulltext { labels, on_relationships: true, .. } => {
+                    Some((self.rels_of_types(&labels), name, true))
+                }
                 crate::schema::IndexDef::Fulltext { labels, .. } => {
-                    Some((labels.iter().map(|l| self.count_label_nodes(l)).sum(), name))
+                    Some((labels.iter().map(|l| self.count_label_nodes(l)).sum(), name, false))
                 }
                 _ => None,
             })
             .collect();
         owed.sort();
         let mut done = FulltextWarm { declared: owed.len(), ..Default::default() };
-        let bound = self.term_cache_bound();
+        // Of each cache, the nodes' and the relationships'.
+        let bounds = [false, true].map(|on_relationships| self.term_cache_bound(on_relationships));
+        let mut built = [0usize; 2];
         // Each index not built counted by why (the review of ledger L-2664):
         // the reasons `ensure_term_index` answers no index for, asked before
         // it, so that only one it gives up on for a reason not asked here is
         // unnamed.
-        for (i, (_, name)) in owed.iter().enumerate() {
+        let pass = self.owed_fulltext.pass();
+        for (i, (_, name, on_relationships)) in owed.iter().enumerate() {
+            pass.left(owed[i..].iter().map(|(_, name, _)| name));
+            between();
+            let cache = usize::from(*on_relationships);
             let rest = owed.len() - i;
             if crate::cancel::cancel_requested() {
                 done.not_built[FulltextWarm::STOPPED] += rest;
                 break;
             }
-            if done.built >= bound {
-                done.not_built[FulltextWarm::PAST_THE_BOUND] += rest;
-                break;
+            if built[cache] >= bounds[cache] {
+                done.not_built[FulltextWarm::PAST_THE_BOUND] += 1;
+                continue;
             }
             if build_budget::short_of(0, 0).is_some() {
                 (0..rest).for_each(|_| warm_left_to_a_reader());
                 done.not_built[FulltextWarm::PAST_THE_LINE] += rest;
                 break;
             }
-            let Some((labels, props)) = declared(name) else {
+            let Some((labels, props, analyzer, on_relationships)) = declared(name) else {
                 done.not_built[FulltextWarm::DROPPED] += 1;
                 continue;
             };
@@ -25425,7 +26757,8 @@ impl Graph {
                 done.not_built[FulltextWarm::ENCRYPTED] += 1;
             } else if props.iter().any(|p| self.token_peek("prop:", &self.props, p).is_none()) {
                 done.not_built[FulltextWarm::UNWRITTEN] += 1;
-            } else if as_the_warm(|| self.ensure_term_index(name, &labels, &props)).is_some() {
+            } else if self.warm_term_index(name, &labels, &props, analyzer, on_relationships) {
+                built[usize::from(on_relationships)] += 1;
                 done.built += 1;
                 counters::WARM_TERM_INDEXES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if crate::cancel::cancel_requested() {
@@ -25623,7 +26956,7 @@ impl Graph {
             .iter()
             .map(|c| Some((if c.key.2 { PropEntries::Ids(Vec::new()) } else { PropEntries::Values(Vec::new()) }, 0)))
             .collect();
-        let part_len = (self.prop_column_budget() / (8 * 40 * group.len())).clamp(GATHER_SPLIT_MIN, WARM_GATHER_PART);
+        let part_len = (self.prop_column_budget() / (8 * COLUMN_SLOT_BYTES * group.len())).clamp(GATHER_SPLIT_MIN, WARM_GATHER_PART);
         for part in ids.chunks(part_len) {
             if stopping() {
                 return Some(came);
@@ -25642,7 +26975,8 @@ impl Graph {
             let (got, present) = self.gather_values_and_presence(&props(&values), &props(&presence), part).ok()?;
             for (&j, more) in values.iter().zip(got) {
                 if let Some((PropEntries::Values(v), bytes)) = &mut held[j] {
-                    *bytes += more.len() * 40 + more.iter().map(|(_, x)| value_heap_bytes(x)).sum::<usize>();
+                    *bytes += more.len() * COLUMN_SLOT_BYTES
+                        + more.iter().map(|(_, x)| value_heap_bytes(x)).sum::<usize>();
                     grow_by_an_eighth(v, more.len());
                     v.extend(more);
                 }
@@ -25739,7 +27073,7 @@ impl Graph {
             .collect();
         counted!("graph.column entries gathered", ids.len() as u64);
         crate::counters::note_column_gather(crate::counters::GATHER_SERIAL_NO_EXECUTOR, ids.len());
-        let mut got = self.gather_run(&self.nodes, &tokens, &props, values.len(), ids, &self.gather_reads())?;
+        let (mut got, _) = self.gather_run(&self.nodes, &tokens, &props, values.len(), ids, &self.gather_reads())?;
         for col in &mut got {
             settle_column(col);
         }
@@ -25899,7 +27233,7 @@ impl Graph {
                 let mut entries: Vec<(u64, Value)> = Vec::new();
                 let mut bytes = 0usize;
                 let mut gathered = true;
-                let part_len = (budget / (8 * 40)).clamp(GATHER_SPLIT_MIN, WARM_GATHER_PART);
+                let part_len = (budget / (8 * COLUMN_SLOT_BYTES)).clamp(GATHER_SPLIT_MIN, WARM_GATHER_PART);
                 for part in ids.chunks(part_len) {
                     // PAST THE BUILD LINE, BETWEEN ITS PARTS (ledger L-2657):
                     // a warm builds for speed alone, and a column gathered
@@ -25924,7 +27258,7 @@ impl Graph {
                         break;
                     };
                     bytes = bytes.saturating_add(
-                        got.len() * 40 + got.iter().map(|(_, x)| value_heap_bytes(x)).sum::<usize>(),
+                        got.len() * COLUMN_SLOT_BYTES + got.iter().map(|(_, x)| value_heap_bytes(x)).sum::<usize>(),
                     );
                     if budget == 0 || bytes > budget {
                         counted!("graph.the warm stopped gathering a column past the property-column budget");
@@ -25984,13 +27318,19 @@ impl Graph {
         gather_gate::Reads::here(self.gathers_in_turn(), WARMING_COLUMNS.with(std::cell::Cell::get))
     }
 
-    /// The columns of `label` among `props` and `presence` the cache holds NOTHING
-    /// of, which a walk of the whole label gathers (ledger L-2708): not one it
-    /// holds behind a commit, which its reader folds. None where the cache keeps
-    /// nothing, and not one of an encrypted property, which it never keeps.
-    pub(crate) fn cold_columns(&self, label: &str, props: &[String], presence: &[String]) -> Vec<gather_gate::ColumnKey> {
+    /// The columns of `label` among `props` and `presence` that the cache may
+    /// keep, and of those the ones it holds NOTHING of, which a walk of the whole
+    /// label gathers (ledger L-2708): not one it holds behind a commit, which its
+    /// reader folds. None where the cache keeps nothing, and not one of an
+    /// encrypted property, which it never keeps.
+    pub(crate) fn asked_and_cold_columns(
+        &self,
+        label: &str,
+        props: &[String],
+        presence: &[String],
+    ) -> (Vec<gather_gate::ColumnKey>, Vec<gather_gate::ColumnKey>) {
         let Some(lt) = self.token_peek("lbl:", &self.labels, label) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let asked: Vec<gather_gate::ColumnKey> = props
             .iter()
@@ -26001,9 +27341,26 @@ impl Graph {
             .collect();
         let cache = self.columns_lock();
         if cache.budget == 0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        asked.into_iter().filter(|k| !cache.entries.contains_key(k)).collect()
+        let cold = asked.iter().filter(|k| !cache.entries.contains_key(k)).copied().collect();
+        (asked, cold)
+    }
+
+    /// How many statements asked for columns of each of `labels` that the cache
+    /// held nothing of, within the last minute: what the working set's rebuild
+    /// reads first. All 0 where gathers take no turns
+    /// ([`Graph::set_gathers_in_turn`]), as nothing is asked then.
+    #[must_use]
+    pub fn labels_wanted(&self, labels: &[&str]) -> Vec<u64> {
+        let tokens: Vec<Option<u32>> = labels.iter().map(|l| self.token_peek("lbl:", &self.labels, l)).collect();
+        gather_gate::wanted(self.graph_id, &tokens)
+    }
+
+    /// The most nodes one of the columns `keys` that the cache holds has.
+    pub(crate) fn nodes_of_columns_held(&self, keys: &[gather_gate::ColumnKey]) -> usize {
+        let cache = self.columns_lock();
+        keys.iter().filter_map(|k| cache.entries.get(k)).map(|e| e.members.max(column_len(&e.col))).max().unwrap_or(0)
     }
 
     /// What the cache holds of the columns `keys` name, in bytes.
@@ -26013,20 +27370,23 @@ impl Graph {
     }
 
     /// Ask for a turn to gather `keys`, columns of a label the cache holds
-    /// nothing of ([`gather_gate::ask_beside_a_warm`]).
+    /// nothing of or did not serve ([`gather_gate::ask_beside_a_warm`]). `stops`
+    /// is asked as it waits.
     pub(crate) fn ask_to_gather(
         &self,
         keys: &[gather_gate::ColumnKey],
         bytes: u64,
         wait: bool,
         warm: &mut gather_gate::WarmWait,
+        stops: &dyn Fn() -> bool,
     ) -> gather_gate::Asked {
-        gather_gate::ask_beside_a_warm(self.graph_id, keys, bytes, wait, warm, &crate::cancel::cancel_requested)
+        gather_gate::ask_beside_a_warm(self.graph_id, keys, bytes, wait, warm, stops)
     }
 
     /// Whether the cache holds the column `key` current: one a statement kept
-    /// while the warm read its label (ledger L-2708).
-    fn holds_column_current(&self, key: gather_gate::ColumnKey) -> bool {
+    /// while the warm read its label (ledger L-2708), or one a walk waits to be
+    /// served.
+    pub(crate) fn holds_column_current(&self, key: gather_gate::ColumnKey) -> bool {
         let cache = self.columns_lock();
         let now = self.cache_vintage();
         cache.entries.get(&key).is_some_and(|e| self.prop_column_entry_current(e, key.0, key.1, now))
@@ -26038,9 +27398,19 @@ impl Graph {
     /// read, its members among them, so that every commit that lands from
     /// here on finds the note. `None` where there is nothing to file: the
     /// fold or the re-stamp is off, the cache keeps nothing, the graph is a
-    /// view at a point, every column asked for is in the cache and in step,
-    /// or a commit of the graph's was publishing and stayed so past a
-    /// bounded wait (the column is then kept, or not, as it always was).
+    /// view at a point, or every column asked for is in the cache and in step.
+    ///
+    /// BESIDE A COMMIT STILL PUBLISHING the note is filed too, once a bounded
+    /// wait for it has run out. The note is filed under the cache's lock, the
+    /// lock a commit takes its step and writes its notes under
+    /// (`Graph::restamp_prop_columns`). So each commit, as the note is filed,
+    /// has taken its step, and then its rows were visible before that and the
+    /// gather, which reads after this, reads them; or takes it later, and finds
+    /// the note. One that made its plan before the note was filed knows no such
+    /// column: where it wrote the property or the label's membership, the
+    /// gather falls out of step (`PROP_COLUMN_GATHERS_NOT_CARRIED`). A write
+    /// that leaves no notes moves the sequence, and the next step, or the next
+    /// read of the column, finds the gather behind it.
     pub(crate) fn begin_column_gather(
         &self,
         label: &str,
@@ -26062,21 +27432,27 @@ impl Graph {
         if keys.is_empty() {
             return None;
         }
-        // Before the cache's lock, which stays a leaf (fix 93).
+        // Before the cache's lock, which stays a leaf (fix 93). A commit that
+        // has logged its label but not stepped: the epoch counts nodes not
+        // noted yet, its own step then notes them. One that logs between the
+        // read and the filing and steps before the filing: the epoch is older
+        // than the label's, and the column is retired at its next read, never
+        // served short; as with a kept column.
         let label_at = self.label_epoch(lt);
-        // What a fold is worth, as for a kept column: an eighth of the
-        // label's members, where the graph holds its membership (a look,
-        // never a build or a read of the store). Where it holds none yet,
-        // the most a commit's plan carries, and the keep holds the nodes
-        // noted to an eighth of what the walk read.
+        // What a fold is worth, as for a kept column, by the label's members
+        // where the graph holds its membership (a look, never a build or a
+        // read of the store). Where it holds none yet, the most a commit's
+        // plan carries, and the keep holds the nodes noted to what the walk
+        // read.
+        let unknown = NotesBound { read: FOLD_IDS_PER_TOKEN, notes: FOLD_IDS_PER_TOKEN };
         let bound = match self.members_cache.load().get(&lt) {
-            Some(slot) => slot.peek().as_ref().map_or(FOLD_IDS_PER_TOKEN, |snap| snap.value.len() / 8),
-            None => FOLD_IDS_PER_TOKEN,
+            Some(slot) => slot.peek().as_ref().map_or(unknown, |snap| NotesBound::of(snap.value.len())),
+            None => unknown,
         };
-        // A commit publishing now is one nothing can be said of yet: waited
-        // for, a bounded few yields, as a read of a kept column waits
-        // (`wait_out_a_publishing_commit`).
-        for _ in 0..=SETTLE_SPINS {
+        // A commit publishing now may have made its plan, and could not note
+        // on this gather what it changed: waited for, a bounded few yields, as
+        // a read of a kept column waits (`wait_out_a_publishing_commit`).
+        for round in 0..=SETTLE_SPINS {
             {
                 let mut guard = self.columns_lock();
                 let cache: &mut PropColumnCache = &mut guard;
@@ -26090,7 +27466,22 @@ impl Graph {
                 // point has published, and every commit that steps after this
                 // began publishing after it, so is stamped above it.
                 let begun_ts = self.commit_point();
-                if let Some(stamp) = self.cache_vintage() {
+                let begun = match self.cache_vintage() {
+                    Some(stamp) => Some((stamp, begun_ts)),
+                    // Beside one publishing still, the sequence first: a commit
+                    // notes its point before its step, so the point read after
+                    // it is at or above every commit that has stepped. One that
+                    // steps later may be stamped below, and may have written a
+                    // node such a commit wrote after it: its note is then older
+                    // than the column, and its node is read again.
+                    None if round == SETTLE_SPINS => {
+                        counted!("graph.property column gather noted beside a commit still publishing");
+                        let stamp = self.commit_seq();
+                        Some((stamp, self.commit_point()))
+                    }
+                    None => None,
+                };
+                if let Some((stamp, begun_ts)) = begun {
                     let mut notes = Vec::with_capacity(keys.len());
                     for &key in &keys {
                         // A column the cache holds in step needs no note: a
@@ -26107,6 +27498,8 @@ impl Graph {
                             label_at,
                             begun_ts,
                             pending: Vec::new(),
+                            to_read: 0,
+                            bytes: 0,
                             bound,
                         });
                         notes.push((key, id));
@@ -26120,8 +27513,6 @@ impl Graph {
             }
             std::thread::yield_now();
         }
-        counted!("graph.property column gather not noted: a commit was publishing");
-        counters::PROP_COLUMN_GATHERS_UNNOTED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         None
     }
 
@@ -26268,12 +27659,14 @@ impl Graph {
             None if quiet => point,
             None => 0,
         };
+        // No more nodes than a fold is worth, as a commit's step holds a kept
+        // column to, by what the walk read: past it the column is kept a step
+        // behind and the next read walks.
+        let bound = NotesBound::of(members.max(column_len(&col)));
+        let budget = cache.budget;
         let in_step = note
             .filter(|n| n.at.is_some() && n.at != at)
-            // No more nodes than a fold is worth, as a commit's step holds a
-            // kept column to: past an eighth of what the walk read, the
-            // column is kept a step behind and the next read walks.
-            .filter(|n| n.pending.len() <= members.max(column_len(&col)) / 8)
+            .filter(|n| bound.takes(n.pending.len(), n.to_read, bytes.saturating_add(n.bytes) <= budget))
             .map(|n| (n.at, n.label_at, n.pending.clone()));
         // Such a column lives by its stamp and its pending nodes, and by no
         // epoch pair: a commit can land between the pair's check above and
@@ -26292,6 +27685,7 @@ impl Graph {
             }
         };
         let bytes = bytes + notes_bytes(&pending);
+        let unread = to_read(&pending);
         if let Some(old) = cache.entries.remove(&key) {
             file_if_held(&old);
             // Strategy L4, Phase 0 — the REDUNDANCY INSTRUMENT, and the only
@@ -26335,6 +27729,7 @@ impl Graph {
                 counted!("graph.property column rebuilt while a current one was already cached");
             }
             cache.bytes = cache.bytes.saturating_sub(old.bytes);
+            cache.free_later(old);
         }
         cache.evict_to(bytes);
         cache.tick += 1;
@@ -26355,6 +27750,7 @@ impl Graph {
                 used,
                 hot_stamp: if stmt_memory::in_statement() { reclaim::stamped(0) } else { 0 },
                 pending,
+                to_read: unread,
                 kept: used,
                 members,
                 folds: 0,
@@ -26407,9 +27803,19 @@ impl Graph {
         if self.is_encrypted_token(pt) {
             return None;
         }
-        // As `Graph::prop_column`: in rounds, and served under the lock.
         let key = (lt, pt, false);
-        let mut guard = self.prop_column_to_serve(key, prop, ColumnReader::Whole).ok()?;
+        if self.column_work_outside_lock.get() {
+            return self.line_up_outside_the_lock(key, prop, members);
+        }
+        // As `Graph::prop_column`: in rounds, and served under the lock.
+        let copies = std::cell::Cell::default();
+        let mut guard = match self.prop_column_to_serve(key, prop, ColumnReader::Whole, &copies) {
+            Ok(guard) => guard,
+            Err(_) => {
+                copies.get().count_not_lined_up();
+                return None;
+            }
+        };
         let cache: &mut PropColumnCache = &mut guard;
         cache.tick += 1;
         let tick = cache.tick;
@@ -26447,10 +27853,13 @@ impl Graph {
         };
         // Made with its room, as its member list is below (ledger L-2626): a
         // fold teaches it the members that join the label where it lies.
-        let aligned = std::sync::Arc::new(crate::vectorized::align_with_room(members, col));
+        let aligned = {
+            let _lined_up = spent::spending(SpentOn::ColumnCopy);
+            std::sync::Arc::new(crate::vectorized::align_under_the_lock(members, col))
+        };
         counted!("graph.property column aligned");
         // As `aligned_charge` charges it, the member list made with its room.
-        let bytes = charged_slots(aligned.len(), aligned.capacity()) * 32
+        let bytes = charged_slots(aligned.len(), aligned.capacity()) * ALIGNED_SLOT_BYTES
             + aligned.iter().map(value_heap_bytes).sum::<usize>()
             + charged_slots(members.len(), members.len() + column_room(members.len())) * 8;
         // Kept beside the column when it fits the budget as it stands (no
@@ -26472,6 +27881,163 @@ impl Graph {
             counted!("graph.property column kept aligned");
         }
         Some(aligned)
+    }
+
+    /// [`Graph::prop_column_aligned`] with nothing the size of a column done
+    /// under the cache's lock.
+    ///
+    /// UNDER IT, handles alone are taken: the column's, served as every column
+    /// is, current and with no note pending, and that of the copy beside it. A
+    /// handle is the version: while one is held nobody writes the column where
+    /// it lies, and a fold makes another ([`Graph::fold_prop_column`]).
+    ///
+    /// OUTSIDE IT the copy's members are compared with `members`, and where they
+    /// differ the column is lined up anew. The answer is right whatever happens
+    /// meanwhile: it is of the column as it was served, at one moment, as a walk
+    /// that binds a view of it is.
+    ///
+    /// PUT BACK only over the very column it was made of ([`Graph::keep_lined_up`]).
+    ///
+    /// ONE AT A TIME IN A GRAPH ([`Graph::lining_up`]). A reader that finds
+    /// another at it waits, holding no handle and no lock of the cache, and asks
+    /// again once it has the turn: it finds the other's copy, or makes its own.
+    /// So a reader lines a column up once at the most, and asks for it twice. The
+    /// turn is held over that work and over nothing that waits for a reader; a
+    /// commit never takes it.
+    fn line_up_outside_the_lock(
+        &self,
+        key: (u32, u32, bool),
+        prop: &str,
+        members: &[u64],
+    ) -> Option<std::sync::Arc<Vec<Value>>> {
+        // Read before the column is: a copy kept since is looked for again.
+        let kept = self.copies_kept.load(std::sync::atomic::Ordering::Acquire);
+        let mut asked = match self.column_to_line_up(key, prop, members)? {
+            ToLineUp::Is(aligned) => return Some(aligned),
+            ToLineUp::Of(col) => Some(col),
+        };
+        let _turn = match self.lining_up.try_take() {
+            Some(turn) => turn,
+            None => {
+                counted!("graph.property column lined up by another: a reader waits for its turn");
+                // Held, it would have a fold copy the column.
+                asked = None;
+                let _place = waits::counted_on_a_worker();
+                // Stopped before it came: the statement ends at its next look.
+                self.lining_up.take()?
+            }
+        };
+        if self.copies_kept.load(std::sync::atomic::Ordering::Acquire) != kept {
+            asked = None;
+        }
+        let asked = match asked {
+            Some(col) => col,
+            None => match self.column_to_line_up(key, prop, members)? {
+                ToLineUp::Is(aligned) => return Some(aligned),
+                ToLineUp::Of(col) => col,
+            },
+        };
+        let _copied = spent::spending(SpentOn::ColumnCopy);
+        // Made with its room, as its member list is (ledger L-2626): a fold
+        // teaches it the members that join the label where it lies.
+        let aligned = std::sync::Arc::new(crate::vectorized::align_with_room(members, &asked));
+        counted!("graph.property column aligned");
+        #[cfg(test)]
+        LINED_UP_HOOK.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook(self);
+            }
+        });
+        self.keep_lined_up(key, &asked, members, &aligned);
+        Some(aligned)
+    }
+
+    /// The column `key` as it is served to be lined up with `members`: the copy
+    /// beside it where that is aligned to them, or a handle on the column. `None`
+    /// where it is not served, counted by why.
+    fn column_to_line_up(&self, key: (u32, u32, bool), prop: &str, members: &[u64]) -> Option<ToLineUp> {
+        let copies = std::cell::Cell::default();
+        let Ok(mut cache) = self.prop_column_to_serve(key, prop, ColumnReader::Whole, &copies) else {
+            copies.get().count_not_lined_up();
+            return None;
+        };
+        cache.tick += 1;
+        let tick = cache.tick;
+        let e = cache.entries.get_mut(&key).expect("present");
+        e.used = tick;
+        if stmt_memory::in_statement() {
+            e.hot_stamp = reclaim::stamped(e.hot_stamp);
+        }
+        counted!("graph.property column served");
+        counters::PROP_COLUMNS_SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let PropColumn::Values(col) = &e.col else {
+            return None;
+        };
+        let (col, beside) = (std::sync::Arc::clone(col), e.aligned.clone());
+        drop(cache);
+        // Served only to the members it was aligned to (ledger L-2217).
+        if let Some((_, aligned)) = beside.filter(|(of, _)| of.as_slice() == members) {
+            counted!("graph.property column served aligned");
+            return Some(ToLineUp::Is(aligned));
+        }
+        Some(ToLineUp::Of(col))
+    }
+
+    /// Keep `aligned`, the column `of` lined up with `members`, beside the column
+    /// `key` the cache holds, where it fits the budget as it stands: no column is
+    /// let go of for a derived copy.
+    ///
+    /// ONLY WHERE THE CACHE HOLDS `of` ITSELF STILL, the very column and not one
+    /// equal to it. A commit folded in since, a column let go of and kept anew,
+    /// or one whose property was encrypted since: each is another column, or none,
+    /// and a copy of the old one beside it would be served to every statement
+    /// after as the new one's. Then the copy is this statement's alone. `of` is
+    /// held by the caller, so no other column can lie at its address, and nobody
+    /// has written into it.
+    ///
+    /// Not where the statement may keep nothing it read ([`statement_view::keeps`],
+    /// remediation plan M26). Notes may be pending: a fold that looks after this
+    /// patches the copy as it lands, and one that looked before lets it go.
+    fn keep_lined_up(
+        &self,
+        key: (u32, u32, bool),
+        of: &std::sync::Arc<Vec<(u64, Value)>>,
+        members: &[u64],
+        aligned: &std::sync::Arc<Vec<Value>>,
+    ) {
+        if !statement_view::keeps() {
+            return;
+        }
+        let copy: AlignedColumn = (std::sync::Arc::new(with_room(members)), std::sync::Arc::clone(aligned));
+        let bytes = aligned_charge(&copy);
+        let mut cache = self.columns_lock();
+        if !self.may_keep_build_over([key.1]) {
+            return;
+        }
+        let (budget, held) = (cache.budget, cache.bytes);
+        let Some(e) = cache.entries.get_mut(&key) else {
+            counted!("graph.property column's copy not kept: its column was let go of");
+            return;
+        };
+        if !matches!(&e.col, PropColumn::Values(now) if std::sync::Arc::ptr_eq(now, of)) {
+            counted!("graph.property column's copy not kept: its column is another since");
+            return;
+        }
+        let without = e.bytes.saturating_sub(e.aligned_bytes);
+        if (held.saturating_sub(e.bytes) + without).saturating_add(bytes) > budget {
+            return;
+        }
+        let was = e.aligned.replace(copy);
+        let was_bytes = std::mem::replace(&mut e.aligned_bytes, bytes);
+        e.aligned_gen += 1;
+        let before = std::mem::replace(&mut e.bytes, without + bytes);
+        cache.bytes = cache.bytes.saturating_sub(before) + without + bytes;
+        self.copies_kept.fetch_add(1, std::sync::atomic::Ordering::Release);
+        if let Some(was) = was {
+            let bytes = if std::sync::Arc::strong_count(&was.1) == 1 { was_bytes } else { 0 };
+            cache.gone.push(Gone { _entry: None, _aligned: Some(was), bytes });
+        }
+        counted!("graph.property column kept aligned");
     }
 
     /// Whether every one of `props` (values) and `presence` (presence-only)
@@ -26741,6 +28307,70 @@ impl Graph {
         self.path_estimate.set(on);
     }
 
+    /// Read the first page of an `ORDER BY` by the keys of a declared index, `WHERE
+    /// n.owner = $x .. ORDER BY n.time DESC LIMIT 200` or `ORDER BY n.time LIMIT 20`
+    /// over a whole label, from the index's end or beginning (ledger L-2780),
+    /// rather than read every node and sort them. On by default. The rows are
+    /// the same.
+    pub fn set_index_order_page(&self, on: bool) {
+        self.index_order_page.set(on);
+    }
+
+    /// See [`Graph::set_index_order_page`].
+    pub(crate) fn index_order_page_enabled(&self) -> bool {
+        self.index_order_page.get()
+    }
+
+    /// Whether a declared index over a property of relationships is sought by a
+    /// pattern of one hop that says a value or a range of it, rather than every
+    /// relationship of the type read. On by default. Off, none is made. The rows
+    /// are the same.
+    pub fn set_relationship_indexes(&self, on: bool) {
+        self.relationship_indexes.set(on);
+        if !on {
+            self.rel_index_cache.store(Default::default());
+        }
+    }
+
+    /// See [`Graph::set_relationship_indexes`].
+    pub(crate) fn relationship_indexes_enabled(&self) -> bool {
+        self.relationship_indexes.get()
+    }
+
+    /// Whether the first rows of an `ORDER BY m.day LIMIT 20` behind a set of
+    /// nodes, `MATCH .. (a)-->(m)`, are gathered a part of the set at a time and
+    /// each `m` read once for its conditions and its order, or found by walking an
+    /// index over `day` that is at hand from its end, whichever costs less,
+    /// rather than every row made first and read for each apart. On by default.
+    /// The rows are the same.
+    pub fn set_ordered_page_behind(&self, on: bool) {
+        self.ordered_page_behind.set(on);
+    }
+
+    /// See [`Graph::set_ordered_page_behind`].
+    pub(crate) fn ordered_page_behind_enabled(&self) -> bool {
+        self.ordered_page_behind.get()
+    }
+
+    /// Whether a declared composite holds every node that has its first
+    /// property, a value of any kind or a missing one in the place of each other
+    /// (`composite_key`), and is sought by its first two keys or more. On by
+    /// default. Off, it holds the nodes whose values are all strings, and is sought
+    /// by all of its keys with strings alone: fewer entries in memory, and a seek
+    /// it does not serve is each key's own. The rows are the same.
+    pub fn set_composites_of_every_kind(&self, on: bool) {
+        if self.composites_of_every_kind.get() != on {
+            self.composites_of_every_kind.set(on);
+            // One made under the other rule lacks nodes, or holds more of them.
+            self.composite_cache.store(std::sync::Arc::default());
+        }
+    }
+
+    /// See [`Graph::set_composites_of_every_kind`].
+    pub(crate) fn composites_hold_every_kind(&self) -> bool {
+        self.composites_of_every_kind.get()
+    }
+
     /// See [`Graph::set_path_estimate`].
     pub(crate) fn path_estimate_enabled(&self) -> bool {
         self.path_estimate.get()
@@ -26815,7 +28445,7 @@ impl Graph {
     }
 
     /// The relationships `st` counts of `tokens` (`None`: of every type).
-    fn edges_in(st: &Stats, tokens: &Option<Vec<u32>>) -> u64 {
+    pub(crate) fn edges_in(st: &Stats, tokens: &Option<Vec<u32>>) -> u64 {
         match tokens {
             None => st.rels,
             Some(ts) => ts
@@ -27003,7 +28633,9 @@ impl Graph {
         // Hand `value` to the transaction, or take it back for autocommit —
         // moved, never cloned.
         let value = ACTIVE_TXN.with(|t| match t.borrow_mut().as_mut() {
-            Some(txn) => txn.put(prefix, body, value).map(|()| Err(txn.held_bytes())),
+            Some(txn) => txn
+                .put(prefix, body, value)
+                .map(|()| Err(txn.held_bytes().saturating_add(owed_at_commit::held_here()))),
             None => Ok(Ok(value)),
         })?;
         let value = match value {
@@ -27035,6 +28667,10 @@ impl Graph {
         put: impl FnOnce(&dyn Fn(u64)) -> Result<u64, engram_store::StoreError>,
     ) -> Result<u64, engram_store::StoreError> {
         let publishing = self.publishing();
+        if self.going.goes() {
+            publishing.unpublished();
+            return Err(self.goes_unwritten());
+        }
         match put(&|ts| publishing.allocated(ts)) {
             Ok(ts) => {
                 self.commit_window(ts);
@@ -27077,7 +28713,8 @@ impl Graph {
         let value = ACTIVE_TXN.with(|t| match t.borrow_mut().as_mut() {
             Some(txn) => {
                 counted!("graph.guard rows written volatile");
-                txn.put_volatile(prefix, body, value).map(|()| Err(txn.held_bytes()))
+                txn.put_volatile(prefix, body, value)
+                    .map(|()| Err(txn.held_bytes().saturating_add(owed_at_commit::held_here())))
             }
             None => Ok(Ok(value)),
         })?;
@@ -27123,6 +28760,9 @@ impl Graph {
     /// one built under a hundred entries, kept through a zero, is retired by
     /// a budget of fifty.
     pub fn set_adj_table_max_entries(&self, n: usize) {
+        if self.view_ts().is_none() {
+            self.index_share.judged.bind_adjacency();
+        }
         // Stored BEFORE the tables are looked at: a table published from now
         // on is checked against it by its publisher
         // (`retire_adj_over_budget`), and one published before is retired
@@ -27149,9 +28789,13 @@ impl Graph {
     /// overlay alone (`AdjTable::budgeted_entries`): its graph's budget
     /// counts the base. Counted whole against the view's part, a table its
     /// graph holds was retired from the view as soon as it was taken.
+    ///
+    /// One built before its graph's share of its realm's budget fell may
+    /// stand past it for a while ([`shares`]).
     fn retire_adj_over_budget(&self, slot: &Slot<AdjTable>) {
         let max = self.adj_table_max_entries.get();
-        if max > 0 && slot.peek().as_ref().is_some_and(|snap| snap.value.budgeted_entries() > max) {
+        let stands = max.max(self.adj_may_stand());
+        if max > 0 && slot.peek().as_ref().is_some_and(|snap| snap.value.budgeted_entries() > stands) {
             slot.retract();
             slot.note_emptied_by(AdjEmptied::RetiredOverBudget as u8);
             counted!("graph.adjacency tables retired by a lowered entry budget");
@@ -27615,6 +29259,7 @@ impl Graph {
         // What a count store installed on this thread before this warm was
         // had by is not this warm's to report (ledger L-2654).
         LAST_COUNTS.with(|c| c.set(None));
+        self.warm_at.begins(warm_ranges::WarmPhase::Members);
         let members = self.warm_membership(None).unwrap_or(0);
 
         // PER-LABEL MEMBERSHIPS, not just the untyped aggregate.
@@ -27652,6 +29297,7 @@ impl Graph {
         // where the outgoing is not current, which this keeps, repairs or
         // builds. Nothing here reads the count store: a side that
         // must be walked takes its types from the catalogue.
+        self.warm_at.begins(warm_ranges::WarmPhase::Adjacency);
         let mut edges = [0usize; 2];
         let mut tables = 0usize;
         let (mut table_bytes, mut table_capacity_bytes) = (0usize, 0usize);
@@ -27699,6 +29345,7 @@ impl Graph {
         // 221 s of a 302 s warm. Else built through `with_stats`, so a warmed
         // store is the object a lazy one would be; a store whose counts are
         // already maintained is left alone and counts nothing.
+        self.warm_at.begins(warm_ranges::WarmPhase::Counts);
         if self.stats.borrow().is_none() {
             if !self.counts_from_structures(now_ms) {
                 self.with_stats(|_| ());
@@ -27718,10 +29365,12 @@ impl Graph {
         // already said they intend it to be used; building it at boot is what
         // the declaration means.
         //
-        // Each is built through the ordinary scoped path, so a warmed index is
-        // the same object a lazily built one would be — no second code path to
-        // diverge. Failures are counted, not fatal: a boot that cannot warm an
-        // index must still serve, exactly as it did before.
+        // Those no file supplies are built a label's together
+        // (`warm_ranges`), by the same reading and the same publish as a look
+        // that builds one. Then each is looked for through the ordinary scoped
+        // path, which builds what that left. Failures are counted, not fatal: a
+        // boot that cannot warm an index must still serve.
+        self.warm_at.begins(warm_ranges::WarmPhase::Ranges);
         let mut indexes = 0usize;
         // What the looks below adopted and built, read off this thread's
         // tally of its range-index looks.
@@ -27730,6 +29379,7 @@ impl Graph {
         // it (ledger L-2707), for as long as this phase takes.
         *self.past_older_sets.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
         let keeping = KeepingPastOlderSets(self);
+        self.warm_ranges_by_label();
         if let Ok(declared) = self.declared_range_indexes() {
             for def in declared.iter() {
                 for prop in &def.props {
@@ -27768,6 +29418,7 @@ impl Graph {
         // Each goes through its ordinary `ensure_*` path and each carries its
         // own counter, so a pass that silently builds nothing is visible
         // rather than assumed.
+        self.warm_at.begins(warm_ranges::WarmPhase::Composites);
         let mut composites = 0usize;
         if let Ok(declared) = self.declared_range_indexes() {
             for def in declared.iter().filter(|d| d.props.len() >= 2) {
@@ -27788,6 +29439,7 @@ impl Graph {
         // Past the build line, the trigram, fulltext, vector and sparse
         // indexes are left to their first readers: their builds reserve
         // nothing the line declines (see the head of this function).
+        self.warm_at.begins(warm_ranges::WarmPhase::Texts);
         let left_to_readers = build_budget::short_of(0, 0).is_some();
         let mut trigrams = 0usize;
         if self.trigram_indexes.get() {
@@ -27809,7 +29461,7 @@ impl Graph {
 
         let mut terms = 0usize;
         for (name, def) in self.scan_index_defs() {
-            if let crate::schema::IndexDef::Fulltext { labels, props, .. } = def {
+            if let crate::schema::IndexDef::Fulltext { labels, props, analyzer, on_relationships, .. } = def {
                 // LEFT FOR AFTER THE SERVER LISTENS (ledger L-2664), where the
                 // server says so: built then, one at a time, on the working
                 // set's thread (`Graph::warm_fulltext_after_listening`).
@@ -27821,7 +29473,7 @@ impl Graph {
                     warm_left_to_a_reader();
                     continue;
                 }
-                if as_the_warm(|| self.ensure_term_index(&name, &labels, &props)).is_some() {
+                if self.warm_term_index(&name, &labels, &props, analyzer, on_relationships) {
                     terms += 1;
                     counters::WARM_TERM_INDEXES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -27833,6 +29485,7 @@ impl Graph {
 
         // Adopted and refused told apart from built (ledger L-2654): the
         // line said only how many were warmed.
+        self.warm_at.begins(warm_ranges::WarmPhase::Vectors);
         let vector_looked = crate::vector_index::vector_look_tally();
         // VECTOR INDEXES, the last declared kind no pass covered. A snapshot
         // is per query DIMENSION, so an index is warmed at the dimension it
@@ -27885,6 +29538,7 @@ impl Graph {
         phases.sparse_ms = lap();
         phases.blocks.sparse = blocks();
 
+        self.warm_at.begins(warm_ranges::WarmPhase::None);
         counted!("graph.warmed");
         WarmReport {
             nodes: members,
@@ -27971,6 +29625,21 @@ impl Graph {
     /// recorded in their catalogue row.
     pub fn set_bm25_by_default(&self, on: bool) {
         self.bm25_by_default.set(on);
+    }
+
+    /// Whether a full-text question under Neo4j's names, the procedures
+    /// `db.index.fulltext.*` and the SEARCH clause, is read in the query
+    /// language: AND, OR, NOT, `+`, `-`, parentheses, fields, phrases and
+    /// `lat*`. Off, each is read as plain words and its signs part them, as
+    /// `engram.fulltext.search` always reads one.
+    pub fn set_fulltext_query_language(&self, on: bool) {
+        self.fulltext_query_language.set(on);
+    }
+
+    /// See [`Graph::set_fulltext_query_language`].
+    #[must_use]
+    pub fn fulltext_query_language_enabled(&self) -> bool {
+        self.fulltext_query_language.get()
     }
 
     /// The scoring a newly created fulltext index is stamped with.
@@ -28796,7 +30465,8 @@ impl Graph {
         self.frontier_expand.get()
     }
 
-    /// Push an `all(x IN <var-length rels> WHERE p)` predicate into the
+    /// Push an `all(x IN <var-length rels> WHERE p)` predicate, and what a
+    /// WHERE says of a hop's nodes or its relationship alone, into the
     /// expansion instead of filtering the finished paths. Off restores the
     /// enumerate-then-filter behaviour, which is what makes the two arms
     /// comparable: the predicate is still applied either way, so the arms
@@ -28837,6 +30507,18 @@ impl Graph {
     /// off forces the whole-chunk expand (the A/B byte-identity lever).
     pub fn set_multistage_topk_batch(&self, on: bool) {
         self.multistage_topk_batch.set(on);
+    }
+
+    /// Whether the distinct rows and the joined rows of a pipeline with a key of
+    /// one or two ids are found by sorting the keys, where there are many. Default
+    /// on; off, by a tree of keys. The rows and their order are the same.
+    pub fn set_sorted_keys(&self, on: bool) {
+        self.sorted_keys.set(on);
+    }
+
+    /// Whether many keys of one or two ids are sorted.
+    pub(crate) fn sorted_keys_enabled(&self) -> bool {
+        self.sorted_keys.get()
     }
 
     /// Whether the two-stage top-k tail batches its stage-2 expansion.
@@ -29628,6 +31310,9 @@ impl Graph {
                 repaired += r;
                 built += b;
             }
+            // And the degree tables whose direct answers have paid for them
+            // (`degree_rent`).
+            built += self.build_asked_degree_tables(stop);
             (repaired, built)
         })
     }
@@ -30073,7 +31758,9 @@ impl Graph {
     /// relationship it holds and each node it reached. Taken in a
     /// transaction that can write: a writing statement's, its EXISTS, COUNT
     /// and pattern comprehensions included, or any statement's in an
-    /// explicit transaction that can write. Default on.
+    /// explicit transaction that can write. A read's lone hop whose far end a
+    /// unique key of its row names reads the relationships to that end alone.
+    /// Default on.
     ///
     /// Off, every such hop walks its bound node, as before: the same rows,
     /// in the bound node's adjacency order, and its range recorded where the
@@ -30088,9 +31775,10 @@ impl Graph {
     }
 
     /// Whether the matcher a writing statement takes seeks a start whose map
-    /// has several keys, none of them declared and no uniqueness constraint
-    /// over them, by its first key's undeclared index (ledger L-2480): the
-    /// index a read of the same map seeks, its label's or its partition's.
+    /// has several keys, and no uniqueness constraint over them, by the
+    /// undeclared index of the key that names the fewest nodes, its label's or
+    /// its partition's (ledgers L-2480, L-2755): where none of the keys is
+    /// declared, or the declared ones name many.
     /// The seek's answer is a candidate set, each read and held to the whole
     /// pattern, and taken where it beats the walk: a MERGE's where it names
     /// no more nodes than the label holds, any other start's where it would
@@ -30103,8 +31791,7 @@ impl Graph {
         self.undeclared_map_seek.set(on);
     }
 
-    /// Whether a start of several undeclared keys may seek its first key's
-    /// index.
+    /// Whether a start of several keys may seek an undeclared one's index.
     pub(crate) fn undeclared_map_seek_enabled(&self) -> bool {
         self.undeclared_map_seek.get()
     }
@@ -30125,6 +31812,106 @@ impl Graph {
     /// Whether a hop may be driven from its relationships by their share.
     pub(crate) fn hop_from_relationships_enabled(&self) -> bool {
         self.hop_from_relationships.get()
+    }
+
+    /// Whether a hop from a start its pattern leaves alone, to a small label
+    /// or to nodes a key of its WHERE names, begins at those where their own
+    /// relationships cost less to read than the walk the start is left to.
+    /// On by default. Off, every relationship is walked, of the graph where
+    /// the types' table is not held. The rows are the same and in one order.
+    pub fn set_few_far_ends(&self, on: bool) {
+        self.few_far_ends.set(on);
+    }
+
+    /// Whether a hop may begin at its few far ends.
+    pub(crate) fn few_far_ends_enabled(&self) -> bool {
+        self.few_far_ends.get()
+    }
+
+    /// Whether `RETURN DISTINCT n.k AS k ORDER BY k` over a hop is answered in
+    /// columns, as `ORDER BY n.k` is. On by default. Off, the general plan
+    /// answers it, to the same rows in the same order.
+    pub fn set_distinct_by_alias(&self, on: bool) {
+        self.distinct_by_alias.set(on);
+    }
+
+    /// Whether a cached column is lined up with its label's members, and one the
+    /// cache lets go of is freed, with the cache's lock let go. On by default.
+    /// Off, both are done under it, and every short read of the graph and every
+    /// commit waits for them; the answers are the same.
+    pub fn set_column_work_outside_lock(&self, on: bool) {
+        self.column_work_outside_lock.set(on);
+    }
+
+    /// Whether a statement whose conditions could be asked over cached columns,
+    /// one of them not served as a commit publishes, waits for the commit at the
+    /// most as long as the walk of its label would take, by what the process has
+    /// measured such walks at, and once in all (`commit_ends`). On by default.
+    /// Off, it walks at once; the answers are the same.
+    pub fn set_wait_by_price(&self, on: bool) {
+        self.wait_by_price.set(on);
+    }
+
+    /// The stamp of the newest change of `label`'s membership; `None` for a label
+    /// nothing carries a token of.
+    pub(crate) fn membership_epoch(&self, label: &str) -> Option<u64> {
+        self.token_peek("lbl:", &self.labels, label).map(|lt| self.label_epoch(lt))
+    }
+
+    /// Whether the cache holds the very column `of` for `label` and `prop`.
+    fn holds_this_column(&self, label: &str, prop: &str, of: &std::sync::Arc<Vec<(u64, Value)>>) -> bool {
+        let (Some(lt), Some(pt)) =
+            (self.token_peek("lbl:", &self.labels, label), self.token_peek("prop:", &self.props, prop))
+        else {
+            return false;
+        };
+        let cache = self.columns_lock();
+        let held = cache.entries.get(&(lt, pt, false)).map(|e| &e.col);
+        matches!(held, Some(PropColumn::Values(now)) if std::sync::Arc::ptr_eq(now, of))
+    }
+
+    /// The column `of`, which the caller holds, lined up with `members`; `None`
+    /// where the cache holds another by now, a commit folded into it.
+    ///
+    /// ASKED AFTER THE COPY WAS HAD, as before it. While the caller holds `of` a
+    /// fold makes another column of it, and the cache never comes back to one it
+    /// has left: held still, it is the column the copy was made of.
+    pub(crate) fn this_column_aligned(
+        &self,
+        label: &str,
+        prop: &str,
+        of: &std::sync::Arc<Vec<(u64, Value)>>,
+        members: &[u64],
+    ) -> Option<std::sync::Arc<Vec<Value>>> {
+        if !self.holds_this_column(label, prop, of) {
+            return None;
+        }
+        let aligned = self.prop_column_aligned(label, prop, members)?;
+        self.holds_this_column(label, prop, of).then_some(aligned)
+    }
+
+    /// Whether the members of a walk that no cached column was lined up with are
+    /// judged a batch at a time, over the walk's own columns. On by default. Off,
+    /// each is asked every condition by itself; the rows and the errors are the
+    /// same. Judging over cached columns has a switch of its own
+    /// ([`Graph::set_staged_conjuncts`]), which this one needs on.
+    pub fn set_judged_by_batches(&self, on: bool) {
+        self.judged_by_batches.set(on);
+    }
+
+    /// Whether a walk's members are judged a batch at a time.
+    pub(crate) fn judged_by_batches_enabled(&self) -> bool {
+        self.judged_by_batches.get()
+    }
+
+    /// Whether a statement waits for a commit by the price of its walk.
+    pub(crate) fn wait_by_price_enabled(&self) -> bool {
+        self.wait_by_price.get()
+    }
+
+    /// Whether a DISTINCT may be ordered by an item's name in columns.
+    pub(crate) fn distinct_by_alias_enabled(&self) -> bool {
+        self.distinct_by_alias.get()
     }
 
     /// Whether the seed's column filter is made of the conjuncts the column
@@ -30225,6 +32012,19 @@ impl Graph {
     /// and the whole one declines to the per-member path.
     pub fn set_staged_conjuncts(&self, on: bool) {
         self.staged_conjuncts.set(on);
+    }
+
+    /// Whether, in a statement of several stages (`MATCH .. WITH .. MATCH ..`)
+    /// run over columns, each condition of a later stage is asked as soon as
+    /// every name it reads is bound, the cheapest first, and not after the
+    /// stage's last hop. On by default; the rows and their order are the same.
+    pub fn set_stage_conditions_early(&self, on: bool) {
+        self.stage_conditions_early.set(on);
+    }
+
+    /// Whether a stage's conditions are asked as soon as their names are bound.
+    pub(crate) fn stage_conditions_early_enabled(&self) -> bool {
+        self.stage_conditions_early.get()
     }
 
     /// Whether a columnar predicate is evaluated a conjunct at a time.
@@ -30728,12 +32528,27 @@ impl Graph {
     #[doc(hidden)]
     #[cfg(any(test, feature = "race-hooks-for-test"))]
     pub fn set_restrictions_cap_for_test(&self, cap: usize) {
+        self.restrictions_cap.set(cap | WHOLE_PAST_THE_CAP);
+    }
+
+    /// How many restrictions a transaction holds one by one before it holds
+    /// them by the print of their values (ledger L-2770), lowered for a test
+    /// that goes past it without holding ten thousand first.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "race-hooks-for-test"))]
+    pub fn set_restrictions_held_one_by_one_for_test(&self, cap: usize) {
         self.restrictions_cap.set(cap);
     }
 
     /// [`RESTRICTIONS_PER_TXN_MAX`], or what a test lowered it to.
     pub(crate) fn restrictions_cap(&self) -> usize {
-        self.restrictions_cap.get()
+        self.restrictions_cap.get() & !WHOLE_PAST_THE_CAP
+    }
+
+    /// [`crate::precision::PRINTS_PER_TXN_MAX`], or none under a test's
+    /// switch.
+    fn prints_cap(&self) -> usize {
+        if self.restrictions_cap.get() & WHOLE_PAST_THE_CAP == 0 { crate::precision::PRINTS_PER_TXN_MAX } else { 0 }
     }
 
     /// Set how many ranges between a sought node and a bound one a
@@ -30815,7 +32630,8 @@ impl Graph {
     }
 
     /// How many more restrictions this thread's transaction may register
-    /// before its cap ([`RESTRICTIONS_PER_TXN_MAX`]): what a clause that
+    /// before it has room for none, one by one ([`RESTRICTIONS_PER_TXN_MAX`])
+    /// or by the print of its values (ledger L-2770): what a clause that
     /// would register many at once asks first (ledger L-2303), so that it
     /// registers all of them or takes another road. No bound where nothing
     /// is registered: precision locking off, or no transaction recording.
@@ -30824,17 +32640,21 @@ impl Graph {
             return usize::MAX;
         }
         TXN_TOUCHED.with(|t| match t.borrow().as_ref() {
-            Some(touched) => self.restrictions_cap().saturating_sub(touched.restrictions.len()),
+            Some(touched) => {
+                let by_print = self.prints_cap().saturating_sub(touched.restrictions.past_the_cap());
+                self.restrictions_cap().saturating_sub(touched.restrictions.len()) + by_print
+            }
             None => usize::MAX,
         })
     }
 
     /// §7, per row — register the restriction `labels` × `props` imposes for
     /// ONE driving row (a correlated map's values, a MERGE's pattern). At most
-    /// [`RESTRICTIONS_PER_TXN_MAX`] are held per transaction; past it the
-    /// rest fall back to read-set validation, which is sound — an absent
-    /// restriction only admits the anomaly the engine already admits — and
-    /// keeps the commit latch's work bounded.
+    /// [`RESTRICTIONS_PER_TXN_MAX`] are held one by one; past it each is held
+    /// by the print of its values under the labels of its own row (ledger
+    /// L-2770), and where there is no room for one, or no value a print can
+    /// say, those labels are held whole. None is let go of: a MERGE whose key
+    /// is not registered makes a second node of it beside another's.
     pub(crate) fn note_restriction_values(&self, labels: &[String], props: &[(String, Value)]) {
         self.note_restriction_holding(labels, props, false);
     }
@@ -30846,6 +32666,33 @@ impl Graph {
     /// not where the extractor declined it or the cap dropped it.
     pub(crate) fn note_start_values(&self, labels: &[String], props: &[(String, Value)]) {
         self.note_restriction_holding(labels, props, true);
+    }
+
+    /// Hold `r`, the restriction of a start of `labels` a WHERE says more of,
+    /// with what its statement reads of the node; past the cap by the print of its
+    /// value, and the labels whole where there is no room for that.
+    pub(crate) fn note_where_restriction(&self, labels: &[String], r: crate::precision::Restriction) {
+        if !self.precision_locking.get() {
+            return;
+        }
+        let whole = TXN_TOUCHED.with(|t| {
+            let mut t = t.borrow_mut();
+            let Some(touched) = t.as_mut() else {
+                return false;
+            };
+            if touched.restrictions.len() >= self.restrictions_cap() {
+                let held = touched.restrictions.insert_past_the_cap(&r, self.prints_cap());
+                return held == crate::precision::PastCap::Whole;
+            }
+            if touched.restrictions.insert(r) {
+                counted!("graph.a start was registered by its WHERE's equality");
+            }
+            false
+        });
+        if whole && self.note_label_wide_restriction(labels) {
+            counters::LABEL_WIDE_RESTRICTIONS_PAST_THE_CAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::interp::note_label_held_whole(labels);
+        }
     }
 
     /// Whether this thread's transaction holds the restriction of a start of
@@ -30874,11 +32721,17 @@ impl Graph {
             return;
         };
         let r = r.with_demand(restriction_demand());
-        TXN_TOUCHED.with(|t| {
+        let whole = TXN_TOUCHED.with(|t| {
             if let Some(touched) = t.borrow_mut().as_mut() {
                 if touched.restrictions.len() >= self.restrictions_cap() {
-                    counted!("graph.a transaction's restrictions reached their cap");
-                    return;
+                    return match touched.restrictions.insert_past_the_cap(&r, self.prints_cap()) {
+                        crate::precision::PastCap::Held => {
+                            counted!("graph.a restriction past the cap held by the print of its values");
+                            false
+                        }
+                        crate::precision::PastCap::HeldAlready => false,
+                        crate::precision::PastCap::Whole => true,
+                    };
                 }
                 let new = if hold {
                     touched.restrictions.insert_start(r, labels, props)
@@ -30889,7 +32742,12 @@ impl Graph {
                     counted!("graph.predicate restrictions recorded per row");
                 }
             }
+            false
         });
+        if whole && self.note_label_wide_restriction(labels) {
+            counters::LABEL_WIDE_RESTRICTIONS_PAST_THE_CAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::interp::note_label_held_whole(labels);
+        }
     }
 
     /// ONE RESTRICTION OF `labels` WHOLE, held past the cap (ledger L-2521):
@@ -30900,21 +32758,25 @@ impl Graph {
     /// rows would have registered, so that they never register nothing. Held
     /// though the transaction holds its cap, and held once, so a transaction
     /// holds at most one more for each set of labels its clauses start from.
-    pub(crate) fn note_label_wide_restriction(&self, labels: &[String]) {
+    /// Whether it was not held before.
+    pub(crate) fn note_label_wide_restriction(&self, labels: &[String]) -> bool {
         if !self.precision_locking.get() {
-            return;
+            return false;
         }
         // Of no value, so never declined: only a null equality is.
         let Some(r) = crate::precision::Restriction::of_values(self, labels, &[]) else {
-            return;
+            return false;
         };
         TXN_TOUCHED.with(|t| {
-            if let Some(touched) = t.borrow_mut().as_mut() {
-                if touched.restrictions.insert(r.with_demand(restriction_demand())) {
-                    counted!("graph.a restriction of a label whole recorded past the cap");
-                }
+            let new = t
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|touched| touched.restrictions.insert(r.with_demand(restriction_demand())));
+            if new {
+                counted!("graph.a restriction of a label whole recorded past the cap");
             }
-        });
+            new
+        })
     }
 
     /// The honest test forcing: with the columnar scans off, a query that
@@ -31062,6 +32924,21 @@ impl Graph {
         self.degree_aggregate.set(enabled);
     }
 
+    /// Whether the distinct ids of a chunk's rows, which a condition, a page's
+    /// order and a grouping are each asked of once, are gathered in one list,
+    /// sorted there and charged to the statement, and a condition's rows then
+    /// asked by a set of one bit an id. On by default. Off, they go through a
+    /// tree, uncharged, and each row is searched for among those that passed.
+    /// The rows are the same.
+    pub fn set_sorted_distinct_ids(&self, enabled: bool) {
+        self.sorted_distinct_ids.set(enabled);
+    }
+
+    /// Whether a chunk's distinct ids are gathered in a list and sorted.
+    pub(crate) fn sorted_distinct_ids_enabled(&self) -> bool {
+        self.sorted_distinct_ids.get()
+    }
+
     /// Whether the degree short-circuit is on.
     pub(crate) fn degree_aggregate_enabled(&self) -> bool {
         self.degree_aggregate.get()
@@ -31076,6 +32953,20 @@ impl Graph {
     /// plan answers such a statement. For tests, which hold what is left of the plan.
     pub fn set_prelude_hands_on_entities(&self, enabled: bool) {
         self.prelude_hands_on_entities.set(enabled);
+    }
+
+    /// Whether a statement's first `MATCH .. WITH collect(v.p) AS l`, where what
+    /// follows reads `l` only as the right side of an `IN` and is a shape the
+    /// columnar pipeline takes, is run first and its list put in as a parameter.
+    /// On by default; off, the general plan answers such a statement, with the
+    /// same rows.
+    pub fn set_list_prelude(&self, enabled: bool) {
+        self.list_prelude.set(enabled);
+    }
+
+    /// Whether a list a first clause collects is made first.
+    pub(crate) fn list_prelude_enabled(&self) -> bool {
+        self.list_prelude.get()
     }
 
     /// Whether a first clause run ahead may hand on more than plain values.
@@ -31535,6 +33426,7 @@ impl Graph {
         *view.embedders.borrow_mut() = self.embedders.borrow().clone();
         // An export from a point in time goes where the graph's own does.
         *view.export_sink.borrow_mut() = self.export_sink.borrow().clone();
+        *view.csv_source.borrow_mut() = self.csv_source.borrow().clone();
         view.set_exec(self.exec.borrow().clone());
         // The precision-locking switch (ledger L-2382): a served transaction
         // that has written nothing reads its snapshot's view with itself
@@ -31549,6 +33441,9 @@ impl Graph {
         view.row_budget_whole.set(self.row_budget_whole.get());
         view.row_budget.set(self.row_budget.get());
         view.list_values.set(self.list_values.get());
+        if let Some(info) = self.database_info() {
+            view.set_database_info(std::sync::Arc::clone(info));
+        }
         view.algo_node_ceiling.set(self.algo_node_ceiling.get());
         view.algo_edge_ceiling.set(self.algo_edge_ceiling.get());
         view.algo_byte_ceiling.set(self.algo_byte_ceiling.get());
@@ -31560,10 +33455,16 @@ impl Graph {
         view.exists_semi_seek.set(self.exists_semi_seek.get());
         view.ordered_range_seek.set(self.ordered_range_seek.get());
         view.range_bound_window.set(self.range_bound_window.get());
+        view.composites_of_every_kind.set(self.composites_of_every_kind.get());
+        view.index_order_page.set(self.index_order_page.get());
+        // What a question means is the server's to say, and not the point in time's.
+        view.fulltext_query_language.set(self.fulltext_query_language.get());
         view.sought_rows_from_columns.set(self.sought_rows_from_columns.get());
         // A view reads identity rows at its own point (ledger L-2348); it is told
         // only whether there are any to read.
         view.identities_present.set(self.identities_present.get());
+        // And its entities are this graph's, so their ids are.
+        view.ids_name_the_graph.set(self.ids_name_the_graph.get());
     }
 
     /// The graph as it stood at `ts`, a point of its OWN stream — a commit
@@ -31631,9 +33532,27 @@ impl Graph {
     /// The point is the graph's own commit point, not the store's clock: only
     /// this graph's commits move it, so pinning twice with nothing committed
     /// between names one point — whatever other tenants did meanwhile.
+    ///
+    /// A graph with a live pin is kept open, and one that has none takes one
+    /// only where its keeper has room for that ([`Graph::set_may_pin`]).
     pub fn snapshot_pin(&self, name: &str, ttl_ms: u64, now_ms: i64) -> Result<u64, GraphError> {
+        self.may_pin_here()?;
+        let most = SNAPSHOT_PIN_MAX_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if ttl_ms > most {
+            return Err(GraphError::SchemaConflict(format!(
+                "a snapshot is pinned for at most {} seconds, and this asks for {}: pin it again before it expires, or \
+                 raise `snapshot_pin_max_secs`",
+                most / 1000,
+                ttl_ms / 1000
+            )));
+        }
         let mut s = self.snapshots_live(now_ms);
-        if !s.contains_key(name) && s.len() >= SNAPSHOT_PIN_MAX {
+        if self.going.goes() {
+            return Err(GraphError::Store(self.goes_unwritten()));
+        }
+        if s.get(name).is_none_or(|v| v.graph.is_none())
+            && s.values().filter(|v| v.graph.is_some()).count() >= SNAPSHOT_PIN_MAX
+        {
             return Err(GraphError::SchemaConflict(format!(
                 "{SNAPSHOT_PIN_MAX} snapshots are already pinned; release one first"
             )));
@@ -31644,7 +33563,7 @@ impl Graph {
         // refused for want of one; the earlier view gives its share up as it
         // is dropped, once no statement still reads it. A new name takes a
         // place, the expired pins already let go under this lock.
-        let place = match s.get(name).and_then(|old| old.graph.view_place.get()) {
+        let place = match s.get(name).and_then(|old| old.graph.as_ref()).and_then(|old| old.view_place.get()) {
             Some(place) => std::sync::Arc::clone(place),
             None => std::sync::Arc::new(self.take_view_place(true)?),
         };
@@ -31654,16 +33573,41 @@ impl Graph {
             NamedSnapshot {
                 ts,
                 expires_ms: now_ms.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX)),
-                graph,
+                graph: Some(graph),
             },
         );
+        self.note_pins(s.values().filter(|v| v.graph.is_some()).map(|v| v.expires_ms));
         counted!("graph.snapshots pinned");
         Ok(ts)
     }
 
     /// `engram.snapshot.release(name)`: whether a live pin was released.
     pub fn snapshot_release(&self, name: &str, now_ms: i64) -> bool {
-        self.snapshots_live(now_ms).remove(name).is_some()
+        let mut s = self.snapshots_live(now_ms);
+        let released = s.remove(name).is_some_and(|v| v.graph.is_some());
+        self.note_pins(s.values().filter(|v| v.graph.is_some()).map(|v| v.expires_ms));
+        released
+    }
+
+    /// End every pin: a property has just been encrypted, and each pin keeps
+    /// the versions before it, in the clear, and may have cached them. Its
+    /// name stays until it would have expired, for a read at its point to be
+    /// told ([`Graph::snapshot_graph`]).
+    pub(crate) fn end_the_pins(&self) {
+        let ended: Vec<std::sync::Arc<Graph>> = {
+            let mut s = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            let ended = s.values_mut().filter_map(|v| v.graph.take()).collect();
+            self.note_pins(std::iter::empty());
+            ended
+        };
+        for view in &ended {
+            // A transaction may read it still, and reads it again from the
+            // store.
+            view.forget_all_cached();
+        }
+        if !ended.is_empty() {
+            counted!("graph.snapshot pins ended by an ENCRYPT", ended.len() as u64);
+        }
     }
 
     /// `engram.snapshot.list()`: `(name, ts, whole seconds left)` of every
@@ -31672,6 +33616,7 @@ impl Graph {
     pub fn snapshots(&self, now_ms: i64) -> Vec<(String, u64, u64)> {
         self.snapshots_live(now_ms)
             .iter()
+            .filter(|(_, v)| v.graph.is_some())
             .map(|(n, v)| {
                 let left_ms = v.expires_ms.saturating_sub(now_ms).max(0);
                 (n.clone(), v.ts, (left_ms / 1000) as u64)
@@ -31693,10 +33638,24 @@ impl Graph {
     /// ([`GraphError::SnapshotViewsHeld`]).
     pub fn snapshot_graph(&self, ts: u64, now_ms: i64) -> Result<std::sync::Arc<Graph>, GraphError> {
         let mut s = self.snapshots_live(now_ms);
-        if let Some(pin) = s.values_mut().find(|v| v.ts == ts) {
-            pin.graph = self.view_refreshed(&pin.graph)?;
+        let mut ended = false;
+        for pin in s.values_mut().filter(|v| v.ts == ts) {
+            let Some(view) = pin.graph.as_ref() else {
+                ended = true;
+                continue;
+            };
+            let view = self.view_refreshed(view)?;
+            pin.graph = Some(std::sync::Arc::clone(&view));
             counted!("graph.snapshot read through a pinned view");
-            return Ok(std::sync::Arc::clone(&pin.graph));
+            return Ok(view);
+        }
+        if ended {
+            counted!("graph.a read at a pin an ENCRYPT ended was refused");
+            return Err(GraphError::SchemaConflict(
+                "the snapshot pinned at this point has ended: a property of the graph was encrypted after it was \
+                 pinned. Pin the graph again"
+                    .into(),
+            ));
         }
         drop(s);
         let place = std::sync::Arc::new(self.take_view_place(false)?);
@@ -31789,12 +33748,16 @@ impl Graph {
 
     /// How many term indexes `term_cache` holds (ledger L-2667): what the
     /// operator set ([`Graph::set_term_cache_max`]), or else the fulltext
-    /// indexes the graph declares, at least one.
-    fn term_cache_bound(&self) -> usize {
+    /// indexes the graph declares, at least one. The indexes over
+    /// relationships (`of_relationships`) have a cache of their own, bounded
+    /// alike by their own number.
+    fn term_cache_bound(&self, of_relationships: bool) -> usize {
         match self.term_cache_max.get() {
             0 => {
-                let declared = self.scan_index_defs();
-                declared.iter().filter(|(_, d)| matches!(d, crate::schema::IndexDef::Fulltext { .. })).count().max(1)
+                let ours = |def: &crate::schema::IndexDef| {
+                    matches!(def, crate::schema::IndexDef::Fulltext { on_relationships, .. } if *on_relationships == of_relationships)
+                };
+                self.scan_index_defs().iter().filter(|(_, d)| ours(d)).count().max(1)
             }
             n => n,
         }
@@ -31919,6 +33882,11 @@ impl Graph {
         out
     }
 
+    /// The token of `name`, MADE where it has none: three durable writes, of a
+    /// name that is then in the dictionary for good. For what writes the name
+    /// alone. A read looks it up ([`Graph::token_peek`]): a name with no token
+    /// is one nothing carries. The functions that may ask this are listed in
+    /// `tests/a_read_makes_no_name.rs` (ledger L-2771).
     fn token(
         &self,
         family: &'static str,
@@ -31956,6 +33924,7 @@ impl Graph {
             self.learn_name(family, t, name);
             return Ok(t);
         }
+        crate::interp::named::one_more_name()?;
         // Mint, under the alloc latch taken above: the counter read-modify-write
         // is atomic against other threads (the D2-revision replacement for the
         // old "one shard, no await between" argument, which real threads break).
@@ -32116,6 +34085,7 @@ impl Graph {
                     .map_err(GraphError::Store)?;
             }
             res.insert(what.to_string(), (start + 1, start + range));
+            self.index_share.judged.note_minted(what, start + range);
             if what == "node" {
                 self.note_node_ids_end(start + range);
             }
@@ -32138,6 +34108,7 @@ impl Graph {
                 StoredValue::Plain((next + 1).to_le_bytes().to_vec()),
             )
             .map_err(GraphError::Store)?;
+        self.index_share.judged.note_minted(what, next + 1);
         if what == "node" {
             self.note_node_ids_end(next + 1);
         }
@@ -32356,7 +34327,7 @@ impl Graph {
             }
         };
         if poisoned {
-            self.retract_rel_vector_indexes();
+            self.retract_rel_prop_readers();
         }
     }
 
@@ -32374,14 +34345,25 @@ impl Graph {
     }
 
     /// Drop a relationship property log's entries behind the OLDEST
-    /// snapshot any relationship vector index over it stands at.
+    /// snapshot any reader of it stands at.
     pub(crate) fn prune_rel_prop_log(&self, token: u32) {
-        let Some(floor) = self.rel_vector_log_floor(token) else {
+        let floors = [self.rel_prop_log_floor(token), self.rel_index_log_floor(token)];
+        let Some(floor) = floors.into_iter().flatten().min() else {
             return;
         };
+        let largest = self.rel_term_docs_at_most(token);
         if let Some(log) = self.rel_prop_log.borrow_mut().get_mut(&token) {
-            log.prune_below(floor);
+            // Nor behind an open transaction's snapshot, whose view carries
+            // the full-text index over it from the entries since.
+            let held = self.snapshot_log_floor_in(log, largest);
+            log.prune_below(held.map_or(floor, |at| at.min(floor)));
         }
+    }
+
+    /// A new change log for a relationship property, stamped as a node
+    /// property's is ([`Graph::new_prop_log`]).
+    pub(crate) fn new_rel_prop_log(&self) -> ChangeLog<(Vec<u8>, Option<engram_store::IndexKey>)> {
+        ChangeLog::born_at(PROP_LOG_CAP, self.store.now_ts())
     }
 
     fn note_prop_change(&self, token: u32, mut change: PropChange) {
@@ -32389,6 +34371,7 @@ impl Graph {
         // exist over it, so the entry need only say the row moved.
         if self.is_encrypted_token(token) {
             change.old = None;
+            change.unordered |= change.new.is_some();
             change.new = None;
         }
         if self.in_txn() {
@@ -32581,7 +34564,7 @@ impl Graph {
             }
         }
         if poisoned_rel_props {
-            self.retract_rel_vector_indexes();
+            self.retract_rel_prop_readers();
         }
         if !touched.adj.is_empty() {
             let types: std::collections::BTreeSet<u32> =
@@ -32622,13 +34605,26 @@ impl Graph {
         counted!("graph.transaction replayed its changes at commit");
     }
 
-    /// The index key a property VALUE presents, or `None` when this index
-    /// cannot order it. One conversion point, so a value that is indexable on
-    /// the write path is indexable on the build path and vice versa.
+    /// The key a range index files `v` under, and whether it is a value under no
+    /// key: a null is none. By way of the stored form, as a build makes it, so
+    /// a value has one key on every road.
+    fn indexed_as(v: &Value) -> (Option<engram_store::IndexKey>, bool) {
+        if matches!(v, Value::Null) {
+            return (None, false);
+        }
+        let key = encode_prop(v).ok().and_then(|tagged| engram_store::IndexKey::from_tagged(&tagged));
+        let unordered = key.is_none();
+        (key, unordered)
+    }
+
+    /// The key a property VALUE is ORDERED by in a range index, or `None` for
+    /// one with no order there: what a bound or a sort is held against, so
+    /// never a digest ([`unordered_key`]).
     pub(crate) fn index_key_of(v: &Value) -> Option<engram_store::IndexKey> {
-        encode_prop(v)
-            .ok()
-            .and_then(|tagged| engram_store::IndexKey::from_tagged(&tagged))
+        if unordered_key::has_no_order(v) {
+            return None;
+        }
+        Self::indexed_as(v).0
     }
 
     /// Record that `id` joined (or left) the membership of `tokens`.
@@ -33071,12 +35067,14 @@ impl Graph {
                 continue;
             }
             if let Some(t) = self.token_peek("prop:", &self.props, k) {
+                let (new, unordered) = Self::indexed_as(v);
                 self.note_prop_change(
                     t,
                     PropChange {
                         id,
                         old: None,
-                        new: Self::index_key_of(v),
+                        new,
+                        unordered,
                         ts: stamp,
                         replaced: 0,
                         labels_before: 0,
@@ -33373,16 +35371,14 @@ impl Graph {
             // which is exactly what `None` means here. Passing the new value
             // blindly would leave a stale entry behind under its old key.
             let labels = self.label_sets.id(&label_tokens);
+            let (new, unordered) = Self::indexed_as(v);
             self.note_prop_change(
                 t,
                 PropChange {
                     id,
                     old: old.as_deref().and_then(engram_store::IndexKey::from_tagged),
-                    new: if matches!(v, Value::Null) {
-                        None
-                    } else {
-                        Self::index_key_of(v)
-                    },
+                    new,
+                    unordered,
                     ts: stamp,
                     replaced,
                     labels_before: labels,
@@ -33429,8 +35425,9 @@ impl Graph {
     /// * a key named twice, which is two writes of it in their order;
     /// * a key a constraint of the entity names (of a node's label, or of a
     ///   relationship's type): each write is held to the constraint as it
-    ///   is made, so a value that breaks one is refused though a later item
-    ///   would have replaced it, and the markers move with each.
+    ///   is made, so a value another entity holds is refused though a later
+    ///   item would have replaced it, a required property taken away is noted
+    ///   for the commit (`owed_at_commit`), and the markers move with each.
     ///
     /// Where no constraint of the entity names a key of the run there is no
     /// check between its properties' writes to move: every constraint sees
@@ -33594,16 +35591,14 @@ impl Graph {
             Some(tokens) => {
                 let labels = self.label_sets.id(tokens);
                 for c in changes {
+                    let (new, unordered) = Self::indexed_as(c.value);
                     self.note_prop_change(
                         c.token,
                         PropChange {
                             id,
                             old: c.old.as_deref().and_then(engram_store::IndexKey::from_tagged),
-                            new: if matches!(c.value, Value::Null) {
-                                None
-                            } else {
-                                Self::index_key_of(c.value)
-                            },
+                            new,
+                            unordered,
                             ts: stamp,
                             replaced,
                             labels_before: labels,
@@ -33733,6 +35728,7 @@ impl Graph {
                 pid.0,
                 PropChange {
                     id,
+                    unordered: key.is_none(),
                     old: key.clone(),
                     new: key,
                     ts: stamp,
@@ -33944,6 +35940,7 @@ impl Graph {
                     id,
                     old: engram_store::IndexKey::from_tagged(tagged),
                     new: None,
+                    unordered: false,
                     ts: stamp,
                     replaced,
                     labels_before,
@@ -34119,7 +36116,7 @@ impl Graph {
                 None => self.token_name("prop:", pid.0)?,
             };
             let Some(v) = decode_visible_of(pid.0, columns::Row::node(id), tagged)
-                .map_err(|()| GraphError::Corrupt(format!("undecodable property {name}")))?
+                .map_err(|why| undecodable(&name, why))?
             else {
                 continue;
             };
@@ -34201,15 +36198,31 @@ impl Graph {
                 None => return Ok(None),
             },
         };
+        let read = match &got {
+            engram_store::Projected::Record(bytes) => engram_store::Gathered::Record(bytes),
+            engram_store::Projected::Columns(cols) => engram_store::Gathered::Columns(cols),
+        };
+        self.node_of_projected(id, read, props, &want).map(Some)
+    }
+
+    /// The node `id` of the properties `props`, whose tokens and the labels'
+    /// are `want`, as a projected read of its record gave them.
+    fn node_of_projected(
+        &self,
+        id: u64,
+        got: engram_store::Gathered<'_>,
+        props: &std::collections::BTreeSet<String>,
+        want: &[u32],
+    ) -> Result<Value, GraphError> {
         let mut labels = Vec::new();
         let mut out = BTreeMap::new();
         match got {
-            engram_store::Projected::Record(bytes) => {
+            engram_store::Gathered::Record(bytes) => {
                 // Only the wanted tokens are decoded — the rest of the record
                 // is walked, not copied, and never NAMED: naming every
                 // property to test whether it was wanted was thirty token
                 // lookups and thirty `String`s per row on a wide label.
-                let rec = Record::decode_projected(&bytes, &want)
+                let rec = Record::decode_projected(bytes, want)
                     .map_err(|e| GraphError::Corrupt(format!("{e:?}")))?;
                 for t in decode_label_set(rec.get(P_LABELS))? {
                     labels.push(self.token_name("lbl:", t)?);
@@ -34223,27 +36236,28 @@ impl Graph {
                         continue; // a token the caller did not ask for cannot be here
                     }
                     let Some(v) = decode_visible_of(pid.0, columns::Row::node(id), tagged)
-                        .map_err(|()| GraphError::Corrupt(format!("undecodable property {name}")))?
+                        .map_err(|why| undecodable(&name, why))?
                     else {
                         continue;
                     };
                     out.insert(name, v);
                 }
             }
-            engram_store::Projected::Columns(cols) => {
+            engram_store::Gathered::Columns(cols) => {
                 counted!("graph.projected gets served from columns");
                 let mut seen_labels = false;
                 for (pid, tagged) in cols {
+                    let pid = *pid;
                     if pid == P_LABELS.0 {
                         seen_labels = true;
-                        for t in decode_label_set(Some(&tagged))? {
+                        for t in decode_label_set(Some(tagged))? {
                             labels.push(self.token_name("lbl:", t)?);
                         }
                         continue;
                     }
                     let name = self.token_name("prop:", pid)?;
-                    let Some(v) = decode_visible_of(pid, columns::Row::node(id), &tagged)
-                        .map_err(|()| GraphError::Corrupt(format!("undecodable property {name}")))?
+                    let Some(v) = decode_visible_of(pid, columns::Row::node(id), tagged)
+                        .map_err(|why| undecodable(&name, why))?
                     else {
                         continue;
                     };
@@ -34257,7 +36271,72 @@ impl Graph {
             }
         }
         counted!("graph.projected node materialisations");
-        Ok(Some(crate::materialise::node(id, labels, out)))
+        Ok(crate::materialise::node(id, labels, out))
+    }
+
+    /// [`Graph::node_projected`] of each of `ids`, aligned to them, read as one
+    /// run in the order of the ids and over the executor where there are enough
+    /// (ledger L-2779): records in one block cost one read of it, and several
+    /// blocks are waited for at once. An error is its own node's, for a caller
+    /// that stops short of it never to meet.
+    ///
+    /// Of what is committed, and nothing is noted: not for a transaction that
+    /// has written, nor for one that validates its reads
+    /// ([`Graph::validates_reads`]).
+    pub(crate) fn nodes_projected(
+        &self,
+        ids: &[u64],
+        props: &std::collections::BTreeSet<String>,
+    ) -> Vec<Result<Option<Value>, GraphError>> {
+        let hide = self.withheld();
+        let mut want: Vec<u32> = props
+            .iter()
+            .filter_map(|p| self.token_peek("prop:", &self.props, p))
+            .filter(|t| !hide.hides(*t))
+            .collect();
+        want.push(P_LABELS.0);
+        self.statement_read_seam();
+        for &id in ids {
+            node_read_seam(self, id);
+        }
+        counted!("graph.nodes read together by projected reads", ids.len() as u64);
+        let mut places: Vec<usize> = (0..ids.len()).collect();
+        places.sort_unstable_by_key(|&at| ids[at]);
+        // Those of `run` there is a record of, each with its place.
+        type Read = Vec<(usize, Result<Value, GraphError>)>;
+        let read = |run: &[usize]| -> Read {
+            let mut out = Vec::with_capacity(run.len());
+            self.store.get_each_projected_with(&self.nodes, run.iter().map(|&at| ids[at].to_be_bytes()), &want, |k, got| {
+                out.push((run[k], self.node_of_projected(ids[run[k]], got, props, &want)));
+            });
+            out
+        };
+        let mut out: Vec<Result<Option<Value>, GraphError>> = ids.iter().map(|_| Ok(None)).collect();
+        let exec = if ids.len() < NODES_READ_SPLIT_MIN || gathers_alone() {
+            None
+        } else {
+            self.exec().filter(|e| e.width() > 1)
+        };
+        let Some(exec) = exec else {
+            for (at, node) in read(&places) {
+                out[at] = node.map(Some);
+            }
+            return out;
+        };
+        // More runs than workers: a record may be a thousand times another.
+        let per = places.len().div_ceil(exec.width() * 4).max(4);
+        let runs: Vec<&[usize]> = places.chunks(per).collect();
+        let slots: Vec<std::sync::Mutex<Read>> = runs.iter().map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        exec.for_each(runs.len(), &|k| {
+            let got = read(runs[k]);
+            *slots[k].lock().unwrap_or_else(|e| e.into_inner()) = got;
+        });
+        for slot in slots {
+            for (at, node) in slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                out[at] = node.map(Some);
+            }
+        }
+        out
     }
 
     /// Whether the relationships of `types` can be walked now without
@@ -34518,6 +36597,59 @@ impl Graph {
         table
     }
 
+    /// The out side's UNTYPED adjacency table where it holds every relationship
+    /// of `type_tokens` as of `epoch`, theirs, or can be brought to (ledger
+    /// L-2781): what a reader of all of them takes where their own table is not
+    /// held. `None`: it is not held, or its repair was refused. Nothing is built
+    /// or asked for.
+    ///
+    /// A warm keeps that table and builds the typed ones of what is asked, and
+    /// a node's row of a missing typed table is served from it already
+    /// ([`Graph::adj_row_from_the_untyped`]). A population alone was not: with
+    /// the table in memory, it read every key of the out side from the store.
+    fn every_rel_from_the_untyped(&self, type_tokens: &[u32], epoch: u64) -> Option<std::sync::Arc<Snapshot<AdjTable>>> {
+        if type_tokens.is_empty() || !self.adj_tables_usable() {
+            return None;
+        }
+        let held = self.adj_tables.load().get(&(b'O', Vec::new())).and_then(|slot| {
+            slot.touch_for_statement();
+            slot.load()
+        })?;
+        if adj_current(&held, epoch) {
+            return Some(held);
+        }
+        // Behind a change to these types: brought up from the change log, at
+        // the price of the walk it saves, as a type's own table is.
+        let walk_rows = usize::try_from(self.type_edge_estimate(&None)).unwrap_or(usize::MAX);
+        self.adj_table_snapshot_walk_priced(b'O', &None, self.adjacency_epoch(&None), false, walk_rows)
+            .filter(|table| adj_current(table, epoch))
+    }
+
+    /// Whether every relationship of `types` can be had without a walk of a
+    /// large out side (ledger L-2781): for a reader they only save work, which
+    /// goes on without them where not. Then their table has been asked of the
+    /// build thread, and a later statement finds it. On a graph with no build
+    /// thread nothing would build it, and it is `true`, as before.
+    pub(crate) fn rel_population_is_at_hand(&self, types: &[String]) -> bool {
+        if !self.adj_build_on_thread.get()
+            || !self.rel_seed_table_ask_enabled()
+            || self.type_edge_estimate(&None) <= POPULATION_WALK_MAX
+            || self.rel_members_held(types).is_some()
+        {
+            return true;
+        }
+        let tokens = self.type_tokens_peek(types);
+        let epoch = self.adjacency_epoch(&tokens);
+        match &tokens {
+            Some(t) if t.is_empty() => true,
+            _ if self.a_node_id_is_past_the_tables_bound() => false,
+            _ => {
+                self.every_rel_table(&tokens, epoch, false).is_some()
+                    || tokens.as_deref().is_some_and(|t| self.every_rel_from_the_untyped(t, epoch).is_some())
+            }
+        }
+    }
+
     /// Stream every live relationship, optionally type-filtered — the seed
     /// a `()-[r:T]->()` pattern wants. Driving that shape from the NODES
     /// side materialised 1.79M start candidates to visit 5.3M rels; this
@@ -34754,14 +36886,9 @@ impl Graph {
             return Ok(Some(std::sync::Arc::new(Vec::new())));
         };
         let epoch = self.prop_epoch(token);
-        {
-            let memo = self.end_set_memo.borrow();
-            for (l, k, v, e, ids) in memo.iter() {
-                if *e == epoch && l == label && k == key && v == value {
-                    counted!("graph.constant end set served from the memo");
-                    return Ok(Some(std::sync::Arc::clone(ids)));
-                }
-            }
+        if let Some(ids) = self.kept_constant_ends(label, key, value, epoch) {
+            counted!("graph.constant end set served from the memo");
+            return Ok(Some(ids));
         }
         let Some(mut ids) = self.index_probe_eq_scoped(key, value, Some(cap), Some(label))? else {
             return Ok(None);
@@ -34780,17 +36907,11 @@ impl Graph {
         if !statement_view::keeps() {
             return Ok(Some(ids));
         }
-        let mut memo = self.end_set_memo.borrow_mut();
-        if memo.len() >= END_SET_MEMO_MAX {
-            memo.clear();
+        self.keep_constant_ends(label, key, value, epoch, &ids);
+        // Asked once they are there: a drop finds them, or is seen here.
+        if self.going.goes() {
+            self.end_set_memo.borrow_mut().clear();
         }
-        memo.push((
-            label.to_string(),
-            key.to_string(),
-            value.clone(),
-            epoch,
-            std::sync::Arc::clone(&ids),
-        ));
         counted!("graph.constant end set resolved");
         Ok(Some(ids))
     }
@@ -34866,7 +36987,7 @@ impl Graph {
                 return Ok(()); // a token the caller did not ask for cannot be here
             }
             let Some(v) = decode_visible_of(pid, columns::Row::rel(id), tagged)
-                .map_err(|()| GraphError::Corrupt(format!("undecodable property {name}")))?
+                .map_err(|why| undecodable(&name, why))?
             else {
                 return Ok(());
             };
@@ -35119,18 +37240,33 @@ impl Graph {
         rec: &Record,
         reserved: &[PropertyId],
     ) -> Result<BTreeMap<String, Value>, GraphError> {
+        self.decode_props_or(hide, row, rec, reserved, &mut |name, _, why| Err(undecodable(name, why)))
+    }
+
+    /// [`Graph::decode_props_withholding`], `unread` told of each property whose
+    /// bytes are no value, by its name and with them: the rest are read where
+    /// it lets them be.
+    fn decode_props_or(
+        &self,
+        hide: &columns::Withheld,
+        row: columns::Row,
+        rec: &Record,
+        reserved: &[PropertyId],
+        unread: &mut TellUnread<'_>,
+    ) -> Result<BTreeMap<String, Value>, GraphError> {
         let mut out = BTreeMap::new();
         for (pid, tagged) in rec.iter() {
             if reserved.contains(&pid) || hide.hides(pid.0) {
                 continue;
             }
             let name = self.token_name("prop:", pid.0)?;
-            let Some(v) = decode_visible_of(pid.0, row, tagged)
-                .map_err(|()| GraphError::Corrupt(format!("undecodable property {name}")))?
-            else {
-                continue;
-            };
-            out.insert(name, v);
+            match decode_visible_of(pid.0, row, tagged) {
+                Ok(Some(v)) => {
+                    out.insert(name, v);
+                }
+                Ok(None) => {}
+                Err(why) => unread(&name, tagged, why)?,
+            }
         }
         Ok(out)
     }
@@ -35309,10 +37445,9 @@ impl Graph {
     /// its seed held up to its whole label's ids, 8 bytes a member, charged
     /// to no meter for the length of its loop.
     pub(crate) fn label_ids_first(&self, l: &str, cap: usize) -> Result<HeldIds, GraphError> {
-        if self.token_peek("lbl:", &self.labels, l).is_none() {
+        let Some(t) = self.label_token_peek(l) else {
             return Ok(HeldIds::uncharged(std::sync::Arc::new(Vec::new())));
-        }
-        let t = self.token("lbl:", &self.labels, l)?;
+        };
         let want = membership_prefix(t);
         let mut charge = stmt_memory::Charge::new();
         let mut step = |ids: &Vec<u64>| {
@@ -35365,10 +37500,9 @@ impl Graph {
     ) -> Result<Vec<u64>, GraphError> {
         // A label never seen has no token and therefore no members — NOT an
         // error; MATCH on it answers zero rows.
-        if self.token_peek("lbl:", &self.labels, l).is_none() {
+        let Some(t) = self.label_token_peek(l) else {
             return Ok(Vec::new());
-        }
-        let t = self.token("lbl:", &self.labels, l)?;
+        };
         let want = membership_prefix(t);
         // Bounded by the membership prefix: O(label size), never O(index
         // partition) — the bench harness's first finding. By key, an id each,
@@ -35433,7 +37567,7 @@ impl Graph {
         type_tokens: &Option<Vec<u32>>,
     ) -> Vec<SlimAdj> {
         let mut out = Vec::new();
-        self.adjacent_slim_visit(node, dir, type_tokens, false, None, &mut |e| out.push(*e));
+        self.adjacent_slim_visit(node, dir, type_tokens, false, None, None, &mut |e| out.push(*e));
         out
     }
 
@@ -35550,7 +37684,7 @@ impl Graph {
         type_tokens: &Option<Vec<u32>>,
         mut f: F,
     ) {
-        self.adjacent_slim_visit(node, dir, type_tokens, false, None, &mut f);
+        self.adjacent_slim_visit(node, dir, type_tokens, false, None, None, &mut f);
     }
 
     /// [`Graph::adjacent_slim_for_each`], except that a side's row of more
@@ -35569,78 +37703,24 @@ impl Graph {
         rows: &mut Vec<(u8, AdjRow)>,
         mut f: F,
     ) {
-        self.adjacent_slim_visit(node, dir, type_tokens, false, Some((past, rows)), &mut f);
+        self.adjacent_slim_visit(node, dir, type_tokens, false, Some((past, rows)), None, &mut f);
     }
 
-    /// The single-source forward-BFS tree from `source` to depth `max` over `dir`
-    /// with `type_tokens`, MEMOISED per commit epoch and `(source, dir, types,
-    /// max)`. For a BOUNDED `shortestPath` whose source is reused across seeds
-    /// (IC1's `firstName='Ana'` all share source p=10): the neighbourhood is built
-    /// once, then each seed is an O(path) distance lookup. Bounded: clears at 4,096
-    /// entries.
-    pub(crate) fn forward_bfs_tree(
+    /// [`Graph::adjacent_slim_for_each_or_rows`], except that a side NO TABLE
+    /// SERVES is not read: its tag is pushed onto `unread`, for a caller that
+    /// reads the store an entry at a time and may end its read.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn adjacent_slim_for_each_or_unread<F: FnMut(&SlimAdj)>(
         &self,
-        source: u64,
+        node: u64,
         dir: Dir,
         type_tokens: &Option<Vec<u32>>,
-        max: u64,
-    ) -> std::sync::Arc<BfsTree> {
-        let dir_tag: u8 = match dir {
-            Dir::Out => 0,
-            Dir::In => 1,
-            Dir::Both => 2,
-        };
-        let key = (
-            source,
-            dir_tag,
-            type_tokens.clone().unwrap_or_default(),
-            max,
-        );
-        // Keyed on the adjacency epoch of these types (read BEFORE the walk):
-        // a node or property write leaves a memoised tree current.
-        let epoch = self.adjacency_epoch(type_tokens);
-        // A memoised tree is committed state: neither served nor stored while
-        // a transaction with buffered writes is active.
-        let private = self.in_txn_with_writes();
-        if !private {
-            let cache = self.bfs_memo.borrow();
-            if let Some((at, tree)) = cache.get(&key) {
-                if *at >= epoch {
-                    return std::sync::Arc::clone(tree);
-                }
-            }
-        }
-        counted!("graph.bfs forward trees built");
-        let mut dist: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut parent: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-        dist.insert(source, 0);
-        let mut frontier: Vec<u64> = vec![source];
-        let mut d = 0u64;
-        while d < max && !frontier.is_empty() {
-            d += 1;
-            let mut next: Vec<u64> = Vec::new();
-            for &node in &frontier {
-                self.adjacent_slim_for_each(node, dir, type_tokens, |e| {
-                    if let std::collections::btree_map::Entry::Vacant(slot) = dist.entry(e.peer) {
-                        slot.insert(d);
-                        parent.insert(e.peer, (node, e.rel));
-                        next.push(e.peer);
-                    }
-                });
-            }
-            frontier = next;
-        }
-        let tree = std::sync::Arc::new(BfsTree { dist, parent });
-        // A tree walked across a refused read is missing the edges it was
-        // not shown: never kept (remediation plan M26).
-        if !private && statement_view::keeps() {
-            let mut cache = self.bfs_memo.borrow_mut();
-            if cache.len() >= 4096 {
-                cache.clear();
-            }
-            cache.insert(key, (epoch, std::sync::Arc::clone(&tree)));
-        }
-        tree
+        past: usize,
+        rows: &mut Vec<(u8, AdjRow)>,
+        unread: &mut Vec<u8>,
+        mut f: F,
+    ) {
+        self.adjacent_slim_visit(node, dir, type_tokens, false, Some((past, rows)), Some(unread), &mut f);
     }
 
     /// `adjacent_slim_for_each` in REVERSE — the exact sequence
@@ -35656,7 +37736,7 @@ impl Graph {
         type_tokens: &Option<Vec<u32>>,
         mut f: F,
     ) {
-        self.adjacent_slim_visit(node, dir, type_tokens, true, None, &mut f);
+        self.adjacent_slim_visit(node, dir, type_tokens, true, None, None, &mut f);
     }
 
     /// The shared adjacency walk behind `adjacent_slim` and the two
@@ -35666,6 +37746,7 @@ impl Graph {
     /// probe is charged per call, as `adjacent_slim` always did, so `use_table`
     /// admission is unchanged; migrating a caller from `adjacent_slim` to a
     /// `*_for_each` is 1:1 in probes.
+    #[allow(clippy::too_many_arguments)]
     fn adjacent_slim_visit<F: FnMut(&SlimAdj)>(
         &self,
         node: u64,
@@ -35675,6 +37756,9 @@ impl Graph {
         // A forward visit's window, and where its rows past it go (see
         // `adjacent_slim_for_each_or_rows`). `None`: every row is visited.
         mut big: Option<(usize, &mut Vec<(u8, AdjRow)>)>,
+        // Where the tag of a side no table serves goes, for its caller to
+        // read. `None`: it is read here.
+        mut unread: Option<&mut Vec<u8>>,
         f: &mut F,
     ) {
         // An UNMINTED type — a named type this graph has never seen —
@@ -35721,7 +37805,7 @@ impl Graph {
         } else {
             self.degree_probes.tick(probe_epoch)
         };
-        let admit = n >= after && table_ok;
+        let admit = hop_rent::Admit::once(n >= after && table_ok, 0);
         let both = matches!(dir, Dir::Both);
         let sides: &[u8] = match (dir, rev) {
             (Dir::Out, _) => b"O",
@@ -35816,6 +37900,14 @@ impl Graph {
                 } else {
                     ADJ_WALK_NO_CURRENT_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                if let Some(unread) = unread.as_mut() {
+                    // Its caller reads the store, and may end at the first row.
+                    if table_ok && !overlaid {
+                        self.pay_for_a_walk(tag, type_tokens, 0);
+                    }
+                    unread.push(tag);
+                    continue;
+                }
                 {
                     // The prefix walk is forward-only, so `rev` buffers this
                     // side's rows and replays them reversed. This is the cold,
@@ -35830,7 +37922,17 @@ impl Graph {
                     // scan a type, in the order the whole row gives them
                     // ([`Graph::adj_bodies`]), the transaction's own rows
                     // laid over each as they were over the whole.
-                    for body in self.adj_bodies(tag, node, type_tokens.as_deref(), true) {
+                    let bodies = {
+                        // Told as time of its own where a table would have
+                        // served (ledger L-2782): the read alone, not what is
+                        // done with its rows.
+                        let _spent = (table_ok && !overlaid).then(|| spent::spending(SpentOn::AdjacencyWalk));
+                        self.adj_bodies(tag, node, type_tokens.as_deref(), true)
+                    };
+                    if table_ok && !overlaid {
+                        self.pay_for_a_walk(tag, type_tokens, bodies.len() as u64);
+                    }
+                    for body in bodies {
                         if body.len() != 1 + 8 + 4 + 8 + 8 {
                             continue;
                         }
@@ -37446,6 +39548,12 @@ impl Graph {
             }
             return (None, AdjOutcome::Declined);
         }
+        // Not for a few nodes, whose rows are read: how many others were asked
+        // about before them is no reason (`few_starts`).
+        if reader && few_starts::theirs_alone() {
+            counted!("graph.adjacency table not built for a few nodes");
+            return (None, AdjOutcome::Declined);
+        }
         // THE BUILD THREAD (`set_adj_build_on_thread`): this caller would
         // build or rebuild the table here — a walk of the side's span — and
         // every other caller missing it would wait on the guard below for
@@ -37668,7 +39776,7 @@ impl Graph {
             seen = self.degree_probes.tick(probe_epoch) + 1;
             charged += 1;
         }
-        let admit = seen >= after;
+        let admit = hop_rent::Admit::once(seen >= after, rows);
         self.with_adj_table(tag, type_tokens, epoch, admit, None, f)
     }
 
@@ -37874,7 +39982,7 @@ impl Graph {
         tag: u8,
         type_tokens: &Option<Vec<u32>>,
         epoch: u64,
-        admit: bool,
+        admit: impl Into<hop_rent::Admit>,
         node: Option<u64>,
         f: impl FnOnce(Option<&AdjTable>) -> R,
     ) -> R {
@@ -38022,11 +40130,16 @@ impl Graph {
         // UNTYPED TABLE while that is current for its types (ledger L-2523),
         // before the path below would build it, walk for it, or ask the
         // build thread and walk the row meanwhile.
+        let admit = admit.into();
         if !published && type_tokens.is_some() {
-            if let Some(one) = self.adj_row_from_the_untyped(&key, epoch, node, admit, reclaimed) {
+            let asks = admit != hop_rent::Admit::No;
+            if let Some(one) = self.adj_row_from_the_untyped(&key, epoch, node, asks, reclaimed) {
                 return f(one.as_ref());
             }
         }
+        // No table answers: what follows builds one, or asks for it, where the
+        // walks without it have paid for that (`hop_rent`).
+        let (admit, _bought) = self.table_admitted(tag, type_tokens, admit);
         match self.adj_table_snapshot_walk_priced(tag, type_tokens, epoch, admit, walk_rows) {
             Some(snap) => f(Some(&snap.value)),
             None => f(None),
@@ -38353,7 +40466,7 @@ impl Graph {
         let epoch = self.adjacency_epoch(type_tokens);
         let n = self.degree_probes.peek(self.adj_epoch_now());
         let table_ok = from <= DEGREE_TABLE_MAX_ID;
-        let admit = n >= self.degree_table_after.get() && table_ok;
+        let admit = hop_rent::Admit::once(n >= self.degree_table_after.get() && table_ok, 0);
         let both = matches!(dir, Dir::Both);
         let sides: &[u8] = match dir {
             Dir::Out => b"O",
@@ -38448,7 +40561,7 @@ impl Graph {
         let epoch = self.adjacency_epoch(type_tokens);
         let n = self.degree_probes.peek(self.adj_epoch_now());
         let table_ok = from <= DEGREE_TABLE_MAX_ID;
-        let admit = n >= self.degree_table_after.get() && table_ok;
+        let admit = hop_rent::Admit::once(n >= self.degree_table_after.get() && table_ok, 0);
         let both = matches!(dir, Dir::Both);
         let sides: &[u8] = match dir {
             Dir::Out => b"O",
@@ -38501,6 +40614,7 @@ impl Graph {
                 );
             if !served {
                 self.adj_pair_entries(tag, from, token, to, &mut f);
+                self.pay_for_a_walk(tag, type_tokens, 0);
                 continue;
             }
         }
@@ -38713,104 +40827,6 @@ impl Graph {
         self.degree_memo(node, dir, type_tokens)
     }
 
-    /// `count_adjacent`, answered from a per-epoch degree table once the
-    /// statement has proven it will ask many times. The first
-    /// `DEGREE_TABLE_AFTER` probes of an epoch go direct; the next one
-    /// builds the table for its (direction, types) in a single walk of the
-    /// O (and I) prefix, and every later probe is an array read. Where the
-    /// graph holds an adjacency table of the types, a direct probe reads its
-    /// row's length and no degree table is built (ledger L-2222).
-    /// Recorded nowhere: an estimate's read
-    /// ([`Graph::count_adjacent_memo`] records an answer's).
-    fn degree_memo(&self, node: u64, dir: Dir, type_tokens: &Option<Vec<u32>>) -> u64 {
-        // Keyed on the ADJACENCY epoch of these types, not the commit clock: a
-        // node or property write leaves every degree table current, and the
-        // probe count it gates keeps counting.
-        // The gate itself counts per GLOBAL adjacency epoch (one atomic, and a
-        // count that alternating type sets in one statement share), so only a
-        // relationship write resets it.
-        if self.in_txn_with_writes() {
-            // A degree table is committed state; the direct count overlays
-            // the transaction's own rows.
-            return self.count_adjacent(node, dir, type_tokens);
-        }
-        let epoch = self.adjacency_epoch(type_tokens);
-        let n = self.degree_probes.peek(self.adj_epoch_now());
-        if n < self.degree_table_after.get() || node > DEGREE_TABLE_MAX_ID {
-            self.degree_probes.tick(self.adj_epoch_now());
-            // The direct count reads the node's every adjacency key of the
-            // types from the store, a body allocated for each: about 1 ms a
-            // node of 220 edges on a loaded server, for a figure the adjacency
-            // table's row holds as its length (ledger L-2222).
-            if let Some(n) = self.degree_from_adj_tables(node, dir, type_tokens, epoch) {
-                return n;
-            }
-            return self.count_adjacent(node, dir, type_tokens);
-        }
-        let key_types = type_tokens.clone().unwrap_or_default();
-        let tag = match dir {
-            Dir::Out => b'O',
-            Dir::In => b'I',
-            Dir::Both => b'B',
-        };
-        let read_at = |table: &DegreeTable| -> u64 {
-            sometimes!("graph.degree answered from a table", true);
-            let idx = node as usize;
-            let counts = table.counts.get(idx).copied().unwrap_or(0) as u64;
-            let loops = table.loops.get(idx).copied().unwrap_or(0) as u64;
-            counts - loops
-        };
-        // Fast path: borrow the degree table from the arc-swap guard WITHOUT
-        // cloning the inner `Arc`. 16 workers each RMWing one shared table's
-        // refcount is a cache-line ping-pong that collapses concurrent
-        // complex-join reads (the memo HIT still contended before this).
-        {
-            let cache = self.degree_tables.load();
-            if let Some((e, t)) = cache.get(&(tag, key_types.clone())) {
-                if *e >= epoch {
-                    return read_at(t);
-                }
-            }
-        }
-        // A transaction's view of its snapshot reads the degree from the
-        // adjacency tables it takes from its graph (L-1088): a row's length,
-        // where the degree table below walks the whole side, once per
-        // transaction.
-        if let Some(n) = self.view_degree(node, dir, type_tokens) {
-            return n;
-        }
-        // An adjacency table held answers before a degree table is built by
-        // a walk of the whole side.
-        if let Some(n) = self.degree_from_adj_tables(node, dir, type_tokens, epoch) {
-            return n;
-        }
-        // Miss: build once (owned), publish, read from the owned copy. A build
-        // stopped part way publishes nothing, and the node's own count
-        // answers.
-        let Some(t) = self.build_degree_table(dir, type_tokens) else {
-            return self.count_adjacent(node, dir, type_tokens);
-        };
-        let t = std::sync::Arc::new(t);
-        counted!("graph.degree tables built");
-        if self.view_parent.get().is_some() {
-            Self::note_view_structure(false);
-        }
-        // Built across a refused read, it counts the edges it was not shown
-        // as absent: it answers this statement, and is never kept
-        // (remediation plan M26).
-        if statement_view::keeps() {
-            self.degree_tables.rcu(|old| {
-                let mut new: DegreeTables = (**old).clone();
-                if new.len() >= 64 {
-                    new.clear();
-                }
-                new.insert((tag, key_types.clone()), (epoch, std::sync::Arc::clone(&t)));
-                std::sync::Arc::new(new)
-            });
-        }
-        read_at(&t)
-    }
-
     /// On a transaction's view of its snapshot, `node`'s degree in `dir` over
     /// `type_tokens`, read from the adjacency tables the view takes from its
     /// graph ([`Graph::view_side_rows`]): a row's length, and for `Both` the
@@ -38880,7 +40896,13 @@ impl Graph {
     /// it counted one, holding a whole side of the adjacency with no
     /// reservation and no stop. `None` when a stop ended it: nothing of it is
     /// published, and the node's own count answers.
-    fn build_degree_table(&self, dir: Dir, type_tokens: &Option<Vec<u32>>) -> Option<DegreeTable> {
+    fn build_degree_table(
+        &self,
+        dir: Dir,
+        type_tokens: &Option<Vec<u32>>,
+        // Asked beside the statement's own stop and the server's.
+        stop: &dyn Fn() -> bool,
+    ) -> Option<DegreeTable> {
         let mut counts: Vec<u32> = Vec::new();
         let mut loops: Vec<u32> = Vec::new();
         let bump = |v: &mut Vec<u32>, id: u64| {
@@ -38910,7 +40932,7 @@ impl Graph {
                     while holds > reserved.bytes() {
                         reserved.grow_always(build_budget::BUILD_STEP_BYTES);
                     }
-                    stopped = build_budget::stop_asked();
+                    stopped = build_budget::stop_asked().or_else(|| stop().then_some(false));
                     if stopped.is_some() {
                         return false;
                     }
@@ -39135,7 +41157,11 @@ impl Graph {
         // port probing adjacency per member.
         if far.is_none() {
             let mut n = 0u64;
-            for node in iter.iter() {
+            self.degrees_asked_of(iter.len(), walk_dir, &type_tokens);
+            for (at, node) in iter.iter().enumerate() {
+                if cancel::every(at as u32) && cancel::cancel_requested() {
+                    return Err(GraphError::Cancelled);
+                }
                 n += self.count_adjacent_memo(node, walk_dir, &type_tokens);
             }
             sometimes!("graph.hop count summed from the degree table", true);
@@ -39216,6 +41242,13 @@ impl Graph {
             Some(n) => n,
             None if self.view_parent.get().is_some() && self.stats.borrow().is_none() => {
                 counted!("graph.a view left a hop to find whether its types have relationships");
+                return false;
+            }
+            // Nor are the counts of a graph just opened made for it, by a walk
+            // of its every key: asked of nearly every statement's hops, it was
+            // the first to make them.
+            None if self.stats.borrow().is_none() => {
+                counted!("graph.a hop was left to find whether its types have relationships: no counts yet");
                 return false;
             }
             None => self.with_stats(|st| {
@@ -39459,6 +41492,7 @@ impl Graph {
                 }
             }
         }
+        let _spent = spent::spending(SpentOn::RelPopulation);
         let mut pairs: Vec<(u64, u32, u64, u64)> = Vec::new();
         let (mut walked, mut declined) = (0u64, false);
         let max = self.adj_table_max_entries.get();
@@ -39480,6 +41514,16 @@ impl Graph {
         } else {
             self.every_rel_table(&tokens, epoch, false)
         };
+        // Else from the side's untyped table (ledger L-2781), under the same
+        // bound: it is what the walk below reads, held in memory.
+        let untyped = match &tokens {
+            Some(types)
+                if table.is_none() && self.rel_seed_table_ask_enabled() && !self.a_node_id_is_past_the_tables_bound() =>
+            {
+                self.every_rel_from_the_untyped(types, epoch).map(|table| (types, table))
+            }
+            _ => None,
+        };
         // The epoch the population is current at: the types' epoch, or the
         // stamp of the table it is read from where that stands below it.
         let kept_at = table.as_ref().map_or(epoch, |table| table.at.min(epoch));
@@ -39489,6 +41533,27 @@ impl Graph {
                 for e in table.value.slice(src) {
                     pairs.push((e.rel, e.type_token, src, e.peer));
                 }
+            }
+        } else if let Some((types, table)) = untyped {
+            counted!("graph.relationship population read from the untyped adjacency table");
+            let (mut seen, mut stopped) = (0u64, false);
+            table.value.for_each_row(&mut |src, row| {
+                seen += 1;
+                if seen.is_multiple_of(1 << 16) && crate::cancel::cancel_requested() {
+                    stopped = true;
+                    return false;
+                }
+                for e in row.iter().filter(|e| types.binary_search(&e.type_token).is_ok()) {
+                    if pairs.len() >= max {
+                        declined = true;
+                        return false;
+                    }
+                    pairs.push((e.rel, e.type_token, src, e.peer));
+                }
+                true
+            });
+            if stopped {
+                return Err(GraphError::Cancelled);
             }
         } else {
             // Visited in place, holding only the types' rows: every row of
@@ -39718,7 +41783,7 @@ impl Graph {
         self.statement_read_seam();
         let hi_body = hi.map(u64::to_be_bytes);
         let mut out: Vec<(u64, Value)> = Vec::new();
-        let mut undecodable = false;
+        let mut damaged: Option<NoValue> = None;
         // The statement's stop read as it walks, and what the read holds on
         // its meter (ledger L-2099): what the store's walk holds, and the
         // column this read has decoded so far (ledger L-2056). Told only the
@@ -39751,7 +41816,7 @@ impl Graph {
                         out.push((id, v));
                     }
                     Ok(None) => {}
-                    Err(()) => undecodable = true,
+                    Err(why) => damaged = Some(why),
                 }
             },
         );
@@ -39771,8 +41836,8 @@ impl Graph {
                 return Err(stop.stopped());
             }
         }
-        if undecodable {
-            return Err(GraphError::Corrupt(format!("undecodable property {prop}")));
+        if let Some(why) = damaged {
+            return Err(undecodable(prop, why));
         }
         crate::counters::note_column_gather(crate::counters::GATHER_SPAN_WALK, out.len());
         settle_column(&mut out);
@@ -39823,7 +41888,7 @@ impl Graph {
         counted!("graph.column point-gather");
         crate::counters::note_column_gather(crate::counters::GATHER_PER_PROPERTY, ids.len());
         let mut out: Vec<(u64, Value)> = Vec::with_capacity(ids.len());
-        let mut corrupt = false;
+        let mut corrupt: Option<NoValue> = None;
         // What the gather holds is charged to its statement's meter as it
         // grows, a mebibyte at a time, and a statement past its share is
         // refused here by name, as `gather_run` is (ledger L-2184): its
@@ -39831,7 +41896,7 @@ impl Graph {
         // paths' per-member columns, the tie and collect columns — held a
         // whole column of decoded values with the statement's meter at none
         // of it.
-        let mut held = stmt_memory::Charge::new();
+        let mut held = stmt_memory::GatherHeld::new();
         let (mut gathered, mut charged) = (0u64, 0u64);
         let mut refused: Option<GraphError> = None;
         // Fix 98: the property is read off the store's borrowed bytes —
@@ -39844,7 +41909,7 @@ impl Graph {
         // chunks opens only the chunks that hold it.
         self.store
             .get_many_projected_with(prefix, ids.iter().map(|id| id.to_be_bytes()), &[token], |i, g| {
-                if corrupt || refused.is_some() {
+                if corrupt.is_some() || refused.is_some() {
                     return;
                 }
                 if let Some(tagged) = gathered_property(g, token) {
@@ -39856,7 +41921,7 @@ impl Graph {
                             out.push((ids[i], v));
                         }
                         Ok(None) => {}
-                        Err(()) => corrupt = true,
+                        Err(why) => corrupt = Some(why),
                     }
                 }
                 if gathered >= charged.saturating_add(stmt_memory::CHARGE_STEP_BYTES) {
@@ -39867,8 +41932,8 @@ impl Graph {
                     }
                 }
             });
-        if corrupt {
-            return Err(GraphError::Corrupt(format!("undecodable property {prop}")));
+        if let Some(why) = corrupt {
+            return Err(undecodable(prop, why));
         }
         if let Some(e) = refused {
             counted!("graph.a column gather past its statement's share was refused");
@@ -39878,54 +41943,116 @@ impl Graph {
         Ok(out)
     }
 
-    /// `prop` of each relationship in `ids` (sorted, distinct), ALIGNED to
-    /// `ids` — `Null` where a relationship does not carry it — served from
-    /// the values earlier statements read ([`RelPropMemo`]) and gathered
-    /// only for the rest, which are then kept.
+    /// Each of `props` of each relationship in `ids` (sorted, distinct),
+    /// ALIGNED to `ids` — `Null` where a relationship does not carry it —
+    /// served from the values earlier statements read ([`RelPropMemo`]) and
+    /// gathered only for the rest, which are then kept.
     ///
-    /// The values are [`Graph::column_entries_gather`]'s, unchanged, so the
+    /// A RELATIONSHIP'S RECORD IS READ ONCE for all of them (ledger L-2777).
+    /// Each property was gathered by itself, on one thread, so a condition on
+    /// two of a hop's relationships read every record twice; a gather of
+    /// several takes them all from one read and splits over the executor
+    /// ([`Graph::column_entries_gather_many`]).
+    ///
+    /// The values are [`Graph::column_entries_gather`]'s, unchanged, so each
     /// column is byte-identical to the gather it replaces. `None` inside a
-    /// transaction with buffered writes: the committed values here cannot see
-    /// them, and the caller's own path must answer.
-    pub(crate) fn rel_prop_aligned(
+    /// transaction with buffered writes, where the committed values here cannot
+    /// see them, and for an encrypted property: the caller's own path must
+    /// answer.
+    pub(crate) fn rel_props_aligned<'p>(
         &self,
-        prop: &str,
+        props: impl IntoIterator<Item = &'p String>,
         ids: &[u64],
-    ) -> Result<Option<Vec<Value>>, GraphError> {
+    ) -> Result<Option<Vec<Vec<Value>>>, GraphError> {
         if self.in_txn_with_writes() {
             return Ok(None);
         }
+        // Before anything is read, so that the values gathered are filed only
+        // if nothing committed since.
+        let vintage = self.cache_vintage();
+        let mut asked: Vec<(&String, Result<Vec<Value>, RelPropHeld>)> = Vec::new();
+        for prop in props {
+            match self.rel_prop_held(prop, ids, vintage) {
+                Some(held) => asked.push((prop, held)),
+                None => return Ok(None),
+            }
+        }
+        // What any of them lacks, read for all that lack something: one that
+        // holds some of it already takes only what it lacks.
+        let mut lacking: Vec<u64> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (prop, held) in &asked {
+            if let Err(held) = held {
+                if names.is_empty() {
+                    lacking.clone_from(&held.missing);
+                } else if lacking != held.missing {
+                    lacking.extend_from_slice(&held.missing);
+                    lacking.sort_unstable();
+                    lacking.dedup();
+                }
+                names.push((*prop).clone());
+            }
+        }
+        let asked = asked.into_iter().map(|(_, held)| held);
+        if names.is_empty() {
+            return Ok(Some(asked.filter_map(Result::ok).collect()));
+        }
+        self.rel_props_made_whole(asked.collect(), &names, lacking, vintage).map(Some)
+    }
+
+    /// [`Graph::rel_props_aligned`] of one property.
+    #[cfg(test)]
+    pub(crate) fn rel_prop_aligned(&self, prop: &str, ids: &[u64]) -> Result<Option<Vec<Value>>, GraphError> {
+        Ok(self.rel_props_aligned([&prop.to_string()], ids)?.and_then(|mut cols| cols.pop()))
+    }
+
+    /// `prop` of `ids` from the values kept at `vintage`: the whole column, or
+    /// what there is of it and which ids it lacks. `None` where the kept values
+    /// may not answer for the property at all.
+    fn rel_prop_held(
+        &self,
+        prop: &str,
+        ids: &[u64],
+        vintage: Option<u64>,
+    ) -> Option<Result<Vec<Value>, RelPropHeld>> {
         let Some(pt) = self.token_peek("prop:", &self.props, prop) else {
-            return Ok(Some(vec![Value::Null; ids.len()]));
+            return Some(Ok(vec![Value::Null; ids.len()]));
         };
         // An encrypted property's values are never served from the memo,
         // which holds them decoded and opens nothing (the review of #28): a
         // memo filled before an ENCRYPT outlives it on a frozen view's clock.
         if self.is_encrypted_token(pt) {
-            return Ok(None);
+            return None;
         }
         // The graph's own vintage, not the store's clock: another tenant's
         // commit retires nothing here (remediation plan M39). While one of
         // this graph's commits is publishing there is none, and the values
         // are neither served nor kept.
-        let vintage = self.cache_vintage();
+        let mut passed = BTreeMap::new();
         let cached = vintage.and_then(|now| {
             let mut memo = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner());
             if memo.at != now {
                 if !memo.cols.is_empty() {
                     counted!("graph.relationship property values dropped by a commit");
                 }
-                memo.cols.clear();
-                memo.bytes = 0;
+                passed = memo.emptied();
                 memo.at = now;
             }
-            memo.cols.get(&pt).cloned()
+            memo.cols.get_mut(&pt).map(|kept| {
+                if stmt_memory::in_statement() {
+                    kept.hot_stamp = reclaim::stamped(kept.hot_stamp);
+                }
+                (std::sync::Arc::clone(&kept.values), kept.bytes)
+            })
         });
+        if !passed.is_empty() {
+            self.free_rel_props(passed);
+        }
         let mut out: Vec<Value> = Vec::with_capacity(ids.len());
         let mut missing: Vec<u64> = Vec::new();
         let mut miss_at: Vec<usize> = Vec::new();
         match &cached {
-            Some(col) => {
+            Some((col, _)) => {
                 // A few ids against a long column are each found by a binary
                 // search over the rest of it; the step-by-step merge walked
                 // the column up to the largest id asked, so a statement asking
@@ -39959,87 +42086,9 @@ impl Graph {
             counted!("graph.relationship property served from values already read");
         }
         if missing.is_empty() {
-            return Ok(Some(out));
+            return Some(Ok(out));
         }
-        let gathered = self.column_entries_gather(ColumnFamily::Rels, prop, &missing)?;
-        let mut fresh: Vec<(u64, Value)> = Vec::with_capacity(missing.len());
-        let mut g = 0usize;
-        for (k, &id) in missing.iter().enumerate() {
-            while g < gathered.len() && gathered[g].0 < id {
-                g += 1;
-            }
-            let v = if g < gathered.len() && gathered[g].0 == id {
-                gathered[g].1.clone()
-            } else {
-                Value::Null
-            };
-            out[miss_at[k]] = v.clone();
-            fresh.push((id, v));
-        }
-        // File the union: the cached entries and the fresh ones, both sorted.
-        // Not when the fresh ones are few against what is kept: filing them
-        // copies the whole column, so a run of small statements each asking
-        // for relationships not yet kept would copy it once apiece. They are
-        // read again next time instead.
-        let old = cached.as_deref().map_or(&[][..], Vec::as_slice);
-        if fresh.len().saturating_mul(16) < old.len() {
-            counted!("graph.relationship property values not kept: too few to file");
-            return Ok(Some(out));
-        }
-        let mut merged: Vec<(u64, Value)> = Vec::with_capacity(old.len() + fresh.len());
-        let (mut a, mut b) = (old.iter().peekable(), fresh.into_iter().peekable());
-        loop {
-            let take_old = match (a.peek(), b.peek()) {
-                (Some(x), Some(y)) => x.0 < y.0,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
-            if take_old {
-                merged.extend(a.next().cloned());
-            } else {
-                merged.extend(b.next());
-            }
-        }
-        let bytes = merged.len() * 40 + merged.iter().map(|(_, v)| value_heap_bytes(v)).sum::<usize>();
-        // THE BUDGET IS THE PROPERTY-COLUMN CACHE'S (`set_prop_column_budget`,
-        // `--prop-column-budget-mb`): one knob for what property values are
-        // kept between statements, nodes' and relationships' alike, 512 MB by
-        // default as this memo's own constant was. The constant was sized at
-        // SF3, where IC5's HAS_MEMBER dates are 4.7M values (~190 MB); at SF10
-        // they are 14.8M (~590 MB), so they were never kept and every
-        // statement gathered them again -- 25 s of IC5's 30 against Neo4j's
-        // 22. Read before the memo's lock, which the column cache's never
-        // nests inside.
-        let budget = self.prop_column_budget();
-        let Some(now) = vintage else {
-            return Ok(Some(out));
-        };
-        // Gathered across a refused read — a value's key unavailable — every
-        // value it was not shown reads as absent: kept, the memo answered the
-        // statements after the key came back with those values missing
-        // (remediation plan M26). It answers this statement's failure only.
-        if !statement_view::keeps() {
-            return Ok(Some(out));
-        }
-        let mut memo = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner());
-        // Kept only if nothing committed while it was read, and it fits.
-        if memo.at == now {
-            let old_bytes = memo.cols.get(&pt).map_or(0, |c| {
-                c.len() * 40 + c.iter().map(|(_, v)| value_heap_bytes(v)).sum::<usize>()
-            });
-            let total = memo.bytes.saturating_sub(old_bytes).saturating_add(bytes);
-            if total <= budget {
-                if !self.is_encrypted_token(pt) {
-                    memo.cols.insert(pt, std::sync::Arc::new(merged));
-                }
-                memo.bytes = total;
-                counted!("graph.relationship property values kept for the next statement");
-            } else {
-                counted!("graph.relationship property values not kept: over budget");
-            }
-        }
-        Ok(Some(out))
+        Some(Err(RelPropHeld { pt, cached, out, missing, miss_at }))
     }
 
     /// The PRESENCE form of [`Graph::column_entries_gather`]: which of `ids`
@@ -40067,8 +42116,8 @@ impl Graph {
         counted!("graph.column presence point-gather");
         let reads = self.gather_reads();
         // A LARGE gather splits across the executor as the record gather does
-        // (`column_entries_gather_many`): one contiguous run of the ids per
-        // worker, each with its own block cursors. The warm's presence
+        // (`column_entries_gather_many`): contiguous runs of the ids, more of
+        // them than workers, each with its own block cursors. The warm's presence
         // columns moved here from the record gather, which split, and a
         // serial point read per member would have made the property working
         // set's rebuild the slower for it. Not inside a transaction that has
@@ -40076,17 +42125,11 @@ impl Graph {
         if ids.len() >= GATHER_SPLIT_MIN && !self.in_txn_with_writes() && !gathers_alone() {
             if let Some(exec) = self.exec().filter(|e| e.width() > 1) {
                 counted!("graph.column presence point-gather split across the executor");
-                let per = ids.len().div_ceil(exec.width()).max(GATHER_SPLIT_MIN / 4);
-                let runs: Vec<&[u64]> = ids.chunks(per).collect();
-                let slots: Vec<std::sync::Mutex<Result<Vec<u64>, GraphError>>> =
-                    runs.iter().map(|_| std::sync::Mutex::new(Ok(Vec::new()))).collect();
-                exec.for_each(runs.len(), &|k| {
-                    let got = self.presence_run(prefix, token, runs[k], &reads);
-                    *slots[k].lock().unwrap_or_else(|e| e.into_inner()) = got;
-                });
+                let runs = gather_runs::cut(ids, exec.width());
+                let read = gather_runs::read(&*exec, &runs, &reads, &|run| self.presence_run(prefix, token, run, &reads));
                 let mut out: Vec<u64> = Vec::with_capacity(ids.len());
-                for slot in slots {
-                    out.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner())?);
+                for part in read.runs? {
+                    out.extend(part);
                 }
                 out.sort_unstable();
                 out.dedup();
@@ -40138,6 +42181,57 @@ impl Graph {
         Ok(out)
     }
 
+    /// Whether `props` properties of `ids` ids lying in `[lo, hi]` are read by
+    /// one gather of their records rather than by a walk of the span for each
+    /// property (ledger L-2779). The walk is one thread's, reads every row
+    /// between them, and does it again for the next property; the gather reads
+    /// each id's record once for all of them, over the executor. Neither
+    /// changes a value.
+    ///
+    /// Asked only of a store in segment files; one in memory walks. There:
+    /// where the walk would read more than it may hold, it would decline after
+    /// reading that much, once a property, so it is not begun. Else the
+    /// cheaper by the rows each goes through, a point read taken for
+    /// [`POINT_READ_IN_ROWS`] rows of a walk: a few small records close
+    /// together, asked for by one thread, are walked.
+    pub(crate) fn span_is_gathered(&self, family: ColumnFamily, (lo, hi): (u64, u64), ids: usize, props: usize) -> bool {
+        let prefix = match family {
+            ColumnFamily::Nodes => &self.nodes,
+            ColumnFamily::Rels => &self.rels,
+        };
+        let end = hi.checked_add(1).map(u64::to_be_bytes);
+        let Some(declines) = self.store.a_span_passes_the_walks_bytes(prefix, &lo.to_be_bytes(), end.as_ref().map(<[u8; 8]>::as_slice))
+        else {
+            return false;
+        };
+        if declines {
+            return true;
+        }
+        if ids < GATHER_SPLIT_MIN {
+            return false;
+        }
+        let workers = if self.in_txn_with_writes() || gathers_alone() {
+            1
+        } else {
+            self.exec.borrow().as_ref().map_or(1, |e| e.width().max(1))
+        };
+        let rows = usize::try_from(hi.saturating_sub(lo)).unwrap_or(usize::MAX).saturating_add(1);
+        ids.saturating_mul(POINT_READ_IN_ROWS) <= rows.saturating_mul(props).saturating_mul(workers)
+    }
+
+    /// Whether a budgeted walk of one property over `[lo, hi)` would read more than it may
+    /// hold, and so be given up after reading that much. By the segment files, with nothing of
+    /// them read; an estimate, which counts a row that stands in two files in both. Never of a
+    /// store in memory.
+    pub(crate) fn a_walk_is_given_up(&self, family: ColumnFamily, lo: u64, hi: Option<u64>) -> bool {
+        let prefix = match family {
+            ColumnFamily::Nodes => &self.nodes,
+            ColumnFamily::Rels => &self.rels,
+        };
+        let hi = hi.map(u64::to_be_bytes);
+        self.store.a_span_passes_the_walks_bytes(prefix, &lo.to_be_bytes(), hi.as_ref().map(<[u8; 8]>::as_slice)) == Some(true)
+    }
+
     /// The RECORD-GATHER form of [`Graph::column_entries_gather`] for SEVERAL
     /// properties at once: each id's record is fetched ONCE and every
     /// requested property is taken from it, so a population whose range
@@ -40153,6 +42247,18 @@ impl Graph {
         props: &[String],
         ids: &[u64],
     ) -> Result<Vec<Vec<(u64, Value)>>, GraphError> {
+        self.column_entries_gather_held(family, props, ids).map(|(columns, _)| columns)
+    }
+
+    /// [`Graph::column_entries_gather_many`], and what it holds, still on its
+    /// statement's meter: for a caller that goes on holding the columns, which
+    /// drops it as it charges them itself or hands them to a cache that does.
+    pub(crate) fn column_entries_gather_held(
+        &self,
+        family: ColumnFamily,
+        props: &[String],
+        ids: &[u64],
+    ) -> Result<GatheredHeld, GraphError> {
         let prefix = match family {
             ColumnFamily::Nodes => &self.nodes,
             ColumnFamily::Rels => &self.rels,
@@ -40166,7 +42272,7 @@ impl Graph {
             .collect();
         if tokens.iter().all(Option::is_none) {
             // properties nothing ever wrote — absent everywhere
-            return Ok(props.iter().map(|_| Vec::new()).collect());
+            return Ok((props.iter().map(|_| Vec::new()).collect(), Vec::new()));
         }
         // Counted as a point-gather too: that is what it is, and the sparse-
         // population tests read that counter to prove the fallback fired.
@@ -40174,9 +42280,10 @@ impl Graph {
         counted!("graph.column record-gather");
         counted!("graph.column entries gathered", ids.len() as u64);
         let reads = self.gather_reads();
-        // A LARGE gather splits across the executor: one contiguous run of
-        // the ids per worker, each with its own block cursor, the runs'
-        // columns concatenated in run order — the serial gather's order.
+        // A LARGE gather splits across the executor: contiguous runs of the
+        // ids, more of them than workers (`gather_runs`), each with its own
+        // block cursor, the runs' columns concatenated in run order — the
+        // serial gather's order.
         // SNB Interactive IC8's pipeline gathered 3,110 comments' dates by
         // point reads on one thread (~4 µs each: most of its 15 ms, against
         // Neo4j's 11). Not inside a transaction that has WRITTEN: a worker
@@ -40188,24 +42295,32 @@ impl Graph {
         if ids.len() >= GATHER_SPLIT_MIN && !self.in_txn_with_writes() && !gathers_alone() {
             if let Some(exec) = self.exec().filter(|e| e.width() > 1) {
                 counted!("graph.column record-gather split across the executor");
-                crate::counters::note_column_gather(crate::counters::GATHER_SPLIT, ids.len());
-                let per = ids.len().div_ceil(exec.width()).max(GATHER_SPLIT_MIN / 4);
-                let runs: Vec<&[u64]> = ids.chunks(per).collect();
-                type Run = std::sync::Mutex<Option<Result<Vec<Vec<(u64, Value)>>, GraphError>>>;
-                let slots: Vec<Run> = runs.iter().map(|_| std::sync::Mutex::new(None)).collect();
-                exec.for_each(runs.len(), &|k| {
-                    let got = self.gather_run(prefix, &tokens, props, props.len(), runs[k], &reads);
-                    *slots[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
+                let runs = gather_runs::cut(ids, exec.width());
+                let reads = reads.of_one_run_in(gather_runs::RUNS_A_THREAD);
+                let read = gather_runs::read(&*exec, &runs, &reads, &|run| {
+                    self.gather_run(prefix, &tokens, props, props.len(), run, &reads)
                 });
-                let mut out: Vec<Vec<(u64, Value)>> = props
+                // By what it got, and not by what it asked for.
+                let road = if read.helped {
+                    crate::counters::GATHER_SPLIT
+                } else {
+                    counted!("graph.column record-gather split, and read by its own thread alone");
+                    crate::counters::GATHER_SPLIT_ALONE
+                };
+                crate::counters::note_column_gather(road, ids.len());
+                // With the room a kept column has ([`give_room`]): given it
+                // after, a column of a large label was moved whole to a larger
+                // place, and stood there twice.
+                let mut out: GatheredColumns = props
                     .iter()
-                    .map(|_| Vec::with_capacity(ids.len()))
+                    .map(|_| Vec::with_capacity(ids.len() + column_room(ids.len())))
                     .collect();
-                for slot in slots {
-                    let part = slot
-                        .into_inner()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .expect("every run ran")?;
+                // Each run's charge stands until the whole is handed over. Its
+                // values are moved, and its own list is freed as the next
+                // run's is taken: they are held once.
+                let mut held = Vec::with_capacity(runs.len());
+                for (part, of_part) in read.runs? {
+                    held.push(of_part);
                     for (col, more) in out.iter_mut().zip(part) {
                         col.extend(more);
                     }
@@ -40213,7 +42328,7 @@ impl Graph {
                 for col in &mut out {
                     settle_column(col);
                 }
-                return Ok(out);
+                return Ok((out, held));
             }
         }
         let road = if ids.len() < GATHER_SPLIT_MIN {
@@ -40224,11 +42339,11 @@ impl Graph {
             crate::counters::GATHER_SERIAL_NO_EXECUTOR
         };
         crate::counters::note_column_gather(road, ids.len());
-        let mut out = self.gather_run(prefix, &tokens, props, props.len(), ids, &reads)?;
+        let (mut out, held) = self.gather_run(prefix, &tokens, props, props.len(), ids, &reads)?;
         for col in &mut out {
             settle_column(col);
         }
-        Ok(out)
+        Ok((out, vec![held]))
     }
 
     /// One run of `column_entries_gather_many`: the columns of `props`
@@ -40245,8 +42360,8 @@ impl Graph {
         values: usize,
         ids: &[u64],
         reads: &gather_gate::Reads,
-    ) -> Result<Vec<Vec<(u64, Value)>>, GraphError> {
-        let mut out: Vec<Vec<(u64, Value)>> = props
+    ) -> Result<(GatheredColumns, stmt_memory::GatherHeld), GraphError> {
+        let mut out: GatheredColumns = props
             .iter()
             .map(|_| Vec::with_capacity(ids.len()))
             .collect();
@@ -40257,13 +42372,14 @@ impl Graph {
         // (`get_many_with`, fix 100's pass), so a sorted id set touches each
         // block once here too. An id with no record is absent, as the scan
         // omits it; a record without a property is absent from that column.
-        let mut corrupt: Option<usize> = None;
+        let mut corrupt: Option<(usize, NoValue)> = None;
         // What the run gathers is charged to its statement's meter as it
         // grows, a mebibyte at a time, and a statement past its share is
         // refused here by name (ledger L-2056): gathered uncharged, a column
         // of large text — a read's per-member path once its scan declined —
         // held the whole label's values with its statement's meter at 0 MB.
-        let mut held = stmt_memory::Charge::new();
+        // It is the caller's to give back, with the values.
+        let mut held = stmt_memory::GatherHeld::new();
         let (mut gathered, mut charged) = (0u64, 0u64);
         let mut refused: Option<GraphError> = None;
         // Projected to the properties asked for (ledger L-2363): a record
@@ -40317,8 +42433,8 @@ impl Graph {
                         out[j].push((ids[i], v));
                     }
                     Ok(None) => {}
-                    Err(()) => {
-                        corrupt = Some(j);
+                    Err(why) => {
+                        corrupt = Some((j, why));
                         over.set(true);
                         return;
                     }
@@ -40344,20 +42460,30 @@ impl Graph {
             self.store.get_many_projected_with(prefix, bodies, &wanted, &mut take);
         }
         reads.gathered(gathered);
+        // And what it read since the last mebibyte, for as long as it waits to
+        // be handed over: up to one a run, sixteen of a split gather's.
+        if gathered > charged && gathered >= reads.told_from && refused.is_none() && !stopped.get() {
+            match held.set(gathered) {
+                // It has read all it was asked for: a stop is its statement's
+                // to hear, at its next look.
+                Ok(()) | Err(RunError::Cancelled) => {}
+                Err(e) => {
+                    stmt_memory::note_gather_refused(&e);
+                    refused = Some(stmt_memory::graph_err(e));
+                }
+            }
+        }
         if stopped.get() {
             return Err(GraphError::Cancelled);
         }
-        if let Some(j) = corrupt {
-            return Err(GraphError::Corrupt(format!(
-                "undecodable property {}",
-                props[j]
-            )));
+        if let Some((j, why)) = corrupt {
+            return Err(undecodable(&props[j], why));
         }
         if let Some(e) = refused {
             counted!("graph.a column gather past its statement's share was refused");
             return Err(e);
         }
-        Ok(out)
+        Ok((out, held))
     }
 
     /// The column budget for a scan over `members` ids: `factor ×
@@ -40397,6 +42523,16 @@ impl Graph {
         self.token_peek("lbl:", &self.labels, name)
     }
 
+    /// The tokens a read of a node's relationships looks for: `None` for any
+    /// type, else those of `types` that have one, each once. A type nothing
+    /// was made with has no token and no relationship, so a list of such
+    /// types alone is an empty list, which finds nothing. It is only looked
+    /// up (ledger L-2771): minted here, a read wrote each name it asked for
+    /// to the dictionary and the log, for good.
+    fn types_sought(&self, types: Option<&[String]>) -> Option<Vec<u32>> {
+        types.map(|ts| self.type_tokens_peek(ts).unwrap_or_default())
+    }
+
     /// Incident relationship IDS — the same rows [`Graph::rels_of`] walks, in
     /// the same order, WITHOUT fetching or decoding a single relationship
     /// record.
@@ -40420,16 +42556,7 @@ impl Graph {
         dir: Dir,
         types: Option<&[String]>,
     ) -> Result<Vec<u64>, GraphError> {
-        let mut type_tokens = None;
-        if let Some(ts) = types {
-            let mut v = Vec::with_capacity(ts.len());
-            for t in ts {
-                v.push(self.token("typ:", &self.types, t)?);
-            }
-            v.sort_unstable();
-            v.dedup(); // a type named twice is one type (ledger L-2290)
-            type_tokens = Some(v);
-        }
+        let type_tokens = self.types_sought(types);
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for tag in match dir {
@@ -40480,16 +42607,7 @@ impl Graph {
         types: Option<&[String]>,
         keep: &dyn Fn(u64) -> bool,
     ) -> Result<Vec<RelRow>, GraphError> {
-        let mut type_tokens = None;
-        if let Some(ts) = types {
-            let mut v = Vec::with_capacity(ts.len());
-            for t in ts {
-                v.push(self.token("typ:", &self.types, t)?);
-            }
-            v.sort_unstable();
-            v.dedup(); // a type named twice is one type (ledger L-2290)
-            type_tokens = Some(v);
-        }
+        let type_tokens = self.types_sought(types);
         // With an executor that could split them (`rels_by_id`), the records'
         // ids are gathered first; otherwise each record is read as its entry is
         // met, as it always was — a reader racing a writer's detach-delete sees
@@ -40787,82 +42905,47 @@ struct WrittenTuples {
     prefix: engram_key::KeyPrefix,
     props: Vec<u32>,
     mark: usize,
-    /// Each written node a probe may find: under its tuple, or `None` for one
-    /// with a component no index orders.
-    by_id: BTreeMap<u64, Option<Vec<u8>>>,
+    /// The tuple of each written node that has one.
+    by_id: BTreeMap<u64, Vec<u8>>,
     by_tuple: BTreeMap<Vec<u8>, std::collections::BTreeSet<u64>>,
-    unordered: std::collections::BTreeSet<u64>,
 }
 
 impl WrittenTuples {
     fn new(serial: u64, prefix: engram_key::KeyPrefix, props: &[u32]) -> Self {
-        WrittenTuples {
-            serial,
-            prefix,
-            props: props.to_vec(),
-            mark: 0,
-            by_id: BTreeMap::new(),
-            by_tuple: BTreeMap::new(),
-            unordered: std::collections::BTreeSet::new(),
-        }
+        WrittenTuples { serial, prefix, props: props.to_vec(), mark: 0, by_id: BTreeMap::new(), by_tuple: BTreeMap::new() }
     }
 
     /// One write of the journal: the node withdrawn from where its last write
-    /// put it, and put where the record the transaction leaves it at says. A
-    /// delete leaves nothing, and neither does a record that lacks a component
-    /// or holds one of another type than a string: a composite is probed with
-    /// strings alone, which neither equals. A component no index orders is
-    /// left for the record to judge, as `WrittenKeys` leaves one.
+    /// put it, and put where the record the transaction leaves it at says
+    /// ([`composite_key::filed`]). A delete leaves nothing, and neither does a
+    /// record with no first property. What is under no key equals nothing a
+    /// probe asks for.
     fn fold(&mut self, body: &[u8], value: Option<&[u8]>) {
         let Ok(b) = <[u8; 8]>::try_from(body) else {
             return;
         };
         let id = u64::from_be_bytes(b);
-        match self.by_id.remove(&id) {
-            Some(Some(old)) => {
-                if let Some(set) = self.by_tuple.get_mut(&old) {
-                    set.remove(&id);
-                    if set.is_empty() {
-                        self.by_tuple.remove(&old);
-                    }
+        if let Some(old) = self.by_id.remove(&id) {
+            if let Some(set) = self.by_tuple.get_mut(&old) {
+                set.remove(&id);
+                if set.is_empty() {
+                    self.by_tuple.remove(&old);
                 }
             }
-            Some(None) => {
-                self.unordered.remove(&id);
-            }
-            None => {}
         }
-        let Some(record) = value else {
+        // Of every kind, whatever the index holds: a probe of one of strings
+        // alone asks for strings.
+        let Some(tuple) = value.and_then(|record| composite_key::filed(record, &self.props, true).tuple) else {
             return;
         };
-        let mut parts: Vec<Vec<u8>> = Vec::with_capacity(self.props.len());
-        let mut unordered = false;
-        for &t in &self.props {
-            let Some(tagged) = get_property(record, PropertyId(t)) else {
-                return;
-            };
-            match engram_store::IndexKey::from_tagged(&tagged) {
-                Some(engram_store::IndexKey::Str(b)) => parts.push(b),
-                Some(_) => return,
-                None => unordered = true,
-            }
-        }
-        if unordered {
-            self.unordered.insert(id);
-            self.by_id.insert(id, None);
-            return;
-        }
-        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-        let tuple = composite_key_bytes(&refs);
         self.by_tuple.entry(tuple.clone()).or_default().insert(id);
-        self.by_id.insert(id, Some(tuple));
+        self.by_id.insert(id, tuple);
     }
 
-    /// The nodes under `tuple`, and those with a component no index orders,
-    /// ascending.
-    fn holding(&self, tuple: &[u8]) -> Vec<u64> {
-        let mut out: Vec<u64> = self.by_tuple.get(tuple).into_iter().flatten().copied().collect();
-        out.extend(self.unordered.iter().copied());
+    /// The nodes under a tuple that begins with `parts`, ascending.
+    fn holding(&self, parts: &[u8]) -> Vec<u64> {
+        let mut out: Vec<u64> =
+            self.by_tuple.range(parts.to_vec()..composite_key::past(parts)).flat_map(|(_, ids)| ids).copied().collect();
         out.sort_unstable();
         out
     }
@@ -41002,7 +43085,7 @@ fn encode_written(v: &Value) -> Result<Vec<u8>, GraphError> {
     if crate::interp::is_presence_stand_in(v) {
         counted!("graph.a write met a presence stand-in and was refused");
         counters::PRESENCE_STAND_INS_MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return Err(GraphError::BadPropertyValue(
+        return Err(GraphError::NotStorable(
             "a presence stand-in cannot be stored as a property: a property its statement bound by its presence \
              reached a write without its value (ledger L-2646)"
                 .into(),
@@ -41088,7 +43171,34 @@ pub fn encode_prop(v: &Value) -> Result<Vec<u8>, GraphError> {
             out.extend_from_slice(s.as_bytes());
             out
         }
+        Value::Point(p) => encode_point(p),
         Value::List(items) => {
+            // A LIST OF POINTS, in the LIST_TEMPORAL envelope, each element as
+            // it is stored by itself. Of points alone and of one system, as
+            // Neo4j has it.
+            let points = || items.iter().filter_map(|v| if let Value::Point(p) = v { Some(p.srid()) } else { None });
+            if let Some(srid) = points().next() {
+                if points().count() < items.len() {
+                    return Err(GraphError::NotStorable(
+                        "a list property that holds a point may hold only points".into(),
+                    ));
+                }
+                if points().any(|s| s != srid) {
+                    return Err(GraphError::NotStorable(
+                        "a list property may hold only points of one coordinate system".into(),
+                    ));
+                }
+                let mut payload = (items.len() as u32).to_le_bytes().to_vec();
+                for item in items.iter() {
+                    let enc = encode_prop(item)?;
+                    payload.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(&enc);
+                }
+                let mut out = vec![Tag::LIST_TEMPORAL.byte()];
+                out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                out.extend_from_slice(&payload);
+                return Ok(out);
+            }
             // A TEMPORAL array is variable-width, so it uses the LIST_TEMPORAL
             // envelope: a u32 LENGTH (so the skip rule steps over it as a
             // length-prefixed value), then a u32 count and each element as its
@@ -41105,6 +43215,12 @@ pub fn encode_prop(v: &Value) -> Result<Vec<u8>, GraphError> {
                         | Value::Duration { .. }
                 )
             }) {
+                // Never one that is not read again.
+                if lists_past(items, ENVELOPES_DEEP) {
+                    return Err(GraphError::NotStorable(format!(
+                        "a list property nested more than {ENVELOPES_DEEP} deep"
+                    )));
+                }
                 let mut payload = (items.len() as u32).to_le_bytes().to_vec();
                 for item in (items).iter() {
                     let enc = encode_prop(item)?;
@@ -41137,7 +43253,7 @@ pub fn encode_prop(v: &Value) -> Result<Vec<u8>, GraphError> {
                     Value::Bool(_) => Elem::Bool,
                     Value::Str(_) => Elem::Str,
                     other => {
-                        return Err(GraphError::BadPropertyValue(format!(
+                        return Err(GraphError::NotStorable(format!(
                             "a list property may hold only scalars, got {}",
                             other.type_name()
                         )));
@@ -41153,7 +43269,7 @@ pub fn encode_prop(v: &Value) -> Result<Vec<u8>, GraphError> {
                         kind = Some(Elem::Float);
                     }
                     (Some(prev), k) if prev != k => {
-                        return Err(GraphError::BadPropertyValue(
+                        return Err(GraphError::NotStorable(
                             "property arrays are homogeneous (Neo4j's rule)".into(),
                         ));
                     }
@@ -41274,7 +43390,7 @@ pub fn encode_prop(v: &Value) -> Result<Vec<u8>, GraphError> {
             out
         }
         other => {
-            return Err(GraphError::BadPropertyValue(format!(
+            return Err(GraphError::NotStorable(format!(
                 "a {} cannot be stored as a property",
                 other.type_name()
             )));
@@ -41292,6 +43408,39 @@ pub fn encode_prop(v: &Value) -> Result<Vec<u8>, GraphError> {
 /// (`column_entries_gather_many`): a point read costs ~4 µs, so a thousand
 /// of them are a few milliseconds against a dispatch of tens of microseconds.
 const GATHER_SPLIT_MIN: usize = 1024;
+
+/// What a gather holds from which its last part is charged too
+/// ([`Graph::column_entries_gather_held`]): under it a small gather moves no
+/// meter, as it moves none for a mebibyte it does not reach. Of a split one,
+/// a run's is as much less as there are more runs than workers.
+const GATHER_TOLD_FROM: u64 = 64 * 1024;
+
+/// The columns a gather read, each its entries `(id, value)`.
+type GatheredColumns = Vec<Vec<(u64, Value)>>;
+
+/// What [`Graph::decode_props_or`] tells a property's name, bytes and fault.
+type TellUnread<'a> = dyn FnMut(&str, &[u8], NoValue) -> Result<(), GraphError> + 'a;
+
+/// The columns of a gather and what they are charged, which stands until it is
+/// dropped ([`Graph::column_entries_gather_held`]).
+type GatheredHeld = (GatheredColumns, Vec<stmt_memory::GatherHeld>);
+
+/// The fewest nodes a read of several splits across the executor for
+/// ([`Graph::nodes_projected`]). Far under [`GATHER_SPLIT_MIN`]: these are a
+/// seek's records, whose size nobody knows, and helpers join only a run that
+/// has lasted.
+const NODES_READ_SPLIT_MIN: usize = 32;
+
+/// The most relationships of a graph whose out side is walked for a population
+/// that only saves work ([`Graph::rel_population_is_at_hand`]): some tens of
+/// milliseconds of keys.
+const POPULATION_WALK_MAX: u64 = 1 << 16;
+
+/// What a point read of a record costs beside a row of a span walk, in rows of
+/// the walk ([`Graph::span_is_gathered`]). Both open and decode the record; the
+/// point read searches for its block and its row besides. An estimate, for the
+/// choice of a road alone.
+const POINT_READ_IN_ROWS: usize = 4;
 
 /// How many ids a gather reads between two looks at who waits for it.
 const GATHER_LOOKS_EVERY: usize = 256;
@@ -41317,6 +43466,40 @@ fn settle_column<T>(col: &mut Vec<(u64, T)>) {
 /// [`decode_visible`] of a value of property `token`, its read counted for
 /// the statement's audit when it is a plaintext value of an encrypted column
 /// (`columns::note_plain_read`).
+/// `gathered`, what a gather of `props` properties gave, where that is a
+/// column for each; an error where it is not (ledger L-2777). No gather gives
+/// another number. Were one to, a column missing read as a property no entity
+/// carries, null for every one of them, and the statement answered so.
+pub(crate) fn one_column_each<T>(gathered: Vec<T>, props: usize) -> Result<Vec<T>, GraphError> {
+    if gathered.len() == props {
+        Ok(gathered)
+    } else {
+        Err(not_a_column_each(props, gathered.len()))
+    }
+}
+
+fn not_a_column_each(props: usize, columns: usize) -> GraphError {
+    GraphError::Corrupt(format!("a gather of {props} properties gave {columns} columns"))
+}
+
+#[cfg(test)]
+mod one_column_each_tests {
+    use super::{GraphError, one_column_each};
+
+    #[test]
+    fn a_gather_that_gave_another_number_of_columns_is_an_error() {
+        assert_eq!(one_column_each(vec!["a", "b"], 2).expect("a column each"), ["a", "b"]);
+        assert_eq!(one_column_each(Vec::<&str>::new(), 0).expect("nothing asked"), [""; 0]);
+        for (gave, asked) in [(vec!["a"], 2), (vec![], 1), (vec!["a", "b"], 1)] {
+            let n = gave.len();
+            match one_column_each(gave, asked) {
+                Err(GraphError::Corrupt(why)) => assert_eq!(why, format!("a gather of {asked} properties gave {n} columns")),
+                other => panic!("{n} columns for {asked} properties were taken: {other:?}"),
+            }
+        }
+    }
+}
+
 /// Property `token`'s tagged bytes in a gathered value (ledger L-2363): taken from a whole record, or found among the
 /// columns a chunked record's projected open returned, ascending by id. `None` where the record does not carry it.
 fn gathered_property(g: engram_store::Gathered<'_>, token: u32) -> Option<std::borrow::Cow<'_, [u8]>> {
@@ -41329,18 +43512,49 @@ fn gathered_property(g: engram_store::Gathered<'_>, token: u32) -> Option<std::b
     }
 }
 
-fn decode_visible_of(token: u32, row: columns::Row, tagged: &[u8]) -> Result<Option<Value>, ()> {
+/// Why stored bytes are no value: said to whoever reads the property, never taken for a property
+/// that is not there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoValue {
+    /// A tag this version has no value for, or bytes that are not its tag's.
+    Undecodable,
+    /// A list with a point's mark behind it, which is no point.
+    DamagedPoint,
+    /// A list with a mark behind it that this version does not know.
+    Newer(u8),
+}
+
+impl std::fmt::Display for NoValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoValue::Undecodable => Ok(()),
+            NoValue::DamagedPoint => f.write_str(": it is marked as a point and its parts are none"),
+            NoValue::Newer(mark) => write!(f, ": written by a newer version, whose mark {mark:#04x} this one does not know"),
+        }
+    }
+}
+
+/// The refusal of a read of property `name`, whose stored bytes are no value.
+fn undecodable(name: &str, why: NoValue) -> GraphError {
+    GraphError::Corrupt(format!("undecodable property {name}{why}"))
+}
+
+fn decode_visible_of(token: u32, row: columns::Row, tagged: &[u8]) -> Result<Option<Value>, NoValue> {
     columns::note_plain_read(token, tagged);
     decode_visible(row, tagged)
 }
 
 /// [`decode_prop_at`], with an encrypted value it does not open told apart
-/// from bytes that decode as nothing.
-fn decode_visible(row: columns::Row, tagged: &[u8]) -> Result<Option<Value>, ()> {
-    match decode_prop_at(row, tagged) {
-        Some(v) => Ok(Some(v)),
-        None if columns::is_encrypted(tagged) => Ok(None),
-        None => Err(()),
+/// from bytes that decode as nothing. One that it opens and that is a point
+/// damaged, or a newer version's, is refused as one in the clear is.
+fn decode_visible(row: columns::Row, tagged: &[u8]) -> Result<Option<Value>, NoValue> {
+    match decode_at(row, tagged) {
+        Ok(v) => Ok(Some(v)),
+        Err(NoValue::Undecodable) if columns::is_encrypted(tagged) => {
+            columns::note_unopened();
+            Ok(None)
+        }
+        Err(why) => Err(why),
     }
 }
 
@@ -41349,13 +43563,137 @@ fn decode_visible(row: columns::Row, tagged: &[u8]) -> Result<Option<Value>, ()>
 /// another row does not open (remediation plan L16) — and is absent
 /// otherwise.
 pub(crate) fn decode_prop_at(row: columns::Row, tagged: &[u8]) -> Option<Value> {
-    if columns::is_encrypted(tagged) {
-        return columns::open_stored(row, tagged).and_then(|plain| decode_prop_opt(&plain));
-    }
-    decode_prop_opt(tagged)
+    decode_at(row, tagged).ok()
 }
 
+fn decode_at(row: columns::Row, tagged: &[u8]) -> Result<Value, NoValue> {
+    if columns::is_encrypted(tagged) {
+        return decode_stored(&columns::open_stored(row, tagged).ok_or(NoValue::Undecodable)?);
+    }
+    decode_stored(tagged)
+}
+
+/// [`decode_stored`] for a caller that takes one kind of value and does
+/// without every other, whatever keeps it from being that kind.
 fn decode_prop_opt(tagged: &[u8]) -> Option<Value> {
+    decode_stored(tagged).ok()
+}
+
+/// The most LIST_TEMPORALs one within another that are written or read. A list
+/// of dates may hold a list of dates, so they nest; a value no expression
+/// builds deeper than half of this ([`engram_cypher::eval::MAX_VALUE_DEPTH`]).
+/// Bytes can say any depth, a level every nine of them, and each level is a
+/// frame of the stack, whose end is the process's.
+const ENVELOPES_DEEP: usize = 256;
+
+/// What a property's stored bytes are.
+fn decode_stored(tagged: &[u8]) -> Result<Value, NoValue> {
+    decode_within(tagged, ENVELOPES_DEEP)
+}
+
+/// [`decode_stored`] with `deep` LIST_TEMPORALs yet to be opened.
+fn decode_within(tagged: &[u8], deep: usize) -> Result<Value, NoValue> {
+    if tagged.first() == Some(&engram_key::value::Tag::LIST_TEMPORAL.byte()) {
+        return decode_enveloped(&tagged[1..], deep.checked_sub(1).ok_or(NoValue::Undecodable)?);
+    }
+    decode_plain(tagged).ok_or(NoValue::Undecodable)
+}
+
+/// A LIST_TEMPORAL's body: a u32 total length (skip framing), then within it
+/// a u32 count and each element as a u32 length and its own tagged encoding;
+/// and behind the last element nothing, which is a list, or a mark, which
+/// says what else it is ([`encode_point`]). A mark this version does not know
+/// is a newer one's, and never passed over: a version that did would answer a
+/// list where there is none.
+fn decode_enveloped(body: &[u8], deep: usize) -> Result<Value, NoValue> {
+    use engram_key::value::Tag;
+    let framed = |b: &[u8], at: usize| -> Option<(usize, usize)> {
+        let from = at.checked_add(4)?;
+        Some((from, u32::from_le_bytes(b.get(at..from)?.try_into().ok()?) as usize))
+    };
+    let part = |b: &[u8], at: usize| -> Option<std::ops::Range<usize>> {
+        let (from, len) = framed(b, at)?;
+        let to = from.checked_add(len)?;
+        (to <= b.len()).then_some(from..to)
+    };
+    let payload = &body[part(body, 0).ok_or(NoValue::Undecodable)?];
+    let (mut at, count) = framed(payload, 0).ok_or(NoValue::Undecodable)?;
+    // No more than there are bytes for, whatever the count says.
+    let mut items = Vec::with_capacity(count.min(payload.len() / 5));
+    for _ in 0..count {
+        let item = part(payload, at).ok_or(NoValue::Undecodable)?;
+        at = item.end;
+        items.push(decode_within(&payload[item], deep)?);
+    }
+    match payload[at..].split_first() {
+        None => Ok(Value::List(items.into())),
+        Some((mark, srid)) if [Tag::POINT_2D.byte(), Tag::POINT_3D.byte()].contains(mark) => {
+            // Its numbers are nine bytes each, so whatever is longer is no point.
+            let whole = payload.len() == 4 + 13 * items.len() + 5;
+            let point = if whole { decode_point(*mark, srid, &items) } else { None };
+            point.map(Value::Point).ok_or(NoValue::DamagedPoint)
+        }
+        Some((mark, _)) => Err(NoValue::Newer(*mark)),
+    }
+}
+
+/// The point of `numbers` under `mark` and the number of its system, `None`
+/// where they are not what [`encode_point`] writes of one: held to what makes
+/// a point, bit for bit, since equal points are equal bytes.
+fn decode_point(mark: u8, srid: &[u8], numbers: &[Value]) -> Option<engram_cypher::PointValue> {
+    let srid = engram_cypher::Srid::from_id(i64::from(u32::from_le_bytes(srid.try_into().ok()?)))?;
+    let coordinates: Vec<f64> = numbers
+        .iter()
+        .map(|v| match v {
+            Value::Float(f) => Some(*f),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let point = engram_cypher::PointValue::new(srid, &coordinates).ok()?;
+    let held = [Some(point.x()), Some(point.y()), point.z()].into_iter().flatten().map(f64::to_bits);
+    (mark == point_mark(&point) && held.eq(coordinates.iter().map(|c| c.to_bits()))).then_some(point)
+}
+
+/// Whether a list of `items` holds lists more than `deep` deep, itself the
+/// first.
+fn lists_past(items: &[Value], deep: usize) -> bool {
+    deep == 0 || items.iter().any(|v| matches!(v, Value::List(inner) if lists_past(inner, deep - 1)))
+}
+
+/// The mark of a point by its dimensions.
+fn point_mark(p: &engram_cypher::PointValue) -> u8 {
+    use engram_key::value::Tag;
+    if p.z().is_some() { Tag::POINT_3D.byte() } else { Tag::POINT_2D.byte() }
+}
+
+/// A POINT AS THE LIST OF ITS NUMBERS, WITH A MARK BEHIND IT: a LIST_TEMPORAL of
+/// two or three FLOAT64, and within its length five bytes more, the mark and
+/// the number of its system, a u32. A version from before there were points
+/// steps over it by its length and reads the list, so its nodes are read,
+/// written and deleted there; under a tag of its own the whole record would be
+/// refused. Written back there, it stays a list. A LIST of points is a list of
+/// lists there: its node is read, deleted and written in every other property,
+/// whose bytes are kept as they are, and the value itself is refused where it
+/// is written again, to that property or another.
+fn encode_point(p: &engram_cypher::PointValue) -> Vec<u8> {
+    use engram_key::value::Tag;
+    let numbers: Vec<f64> = [Some(p.x()), Some(p.y()), p.z()].into_iter().flatten().collect();
+    let mut payload = (numbers.len() as u32).to_le_bytes().to_vec();
+    for n in numbers {
+        payload.extend_from_slice(&9u32.to_le_bytes());
+        payload.push(Tag::FLOAT64.byte());
+        payload.extend_from_slice(&n.to_le_bytes());
+    }
+    payload.push(point_mark(p));
+    payload.extend_from_slice(&p.srid().id().to_le_bytes());
+    let mut out = vec![Tag::LIST_TEMPORAL.byte()];
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// A value of any tag but a LIST_TEMPORAL's ([`decode_enveloped`]).
+fn decode_plain(tagged: &[u8]) -> Option<Value> {
     use engram_key::value::Tag;
     let tag = *tagged.first()?;
     if tag == columns::ENCRYPTED_TAG {
@@ -41412,22 +43750,6 @@ fn decode_prop_opt(tagged: &[u8]) -> Option<Value> {
                     e if e == Tag::BOOL => Value::Bool(*payload.get(i)? != 0),
                     _ => return None,
                 });
-            }
-            Value::List((items).into())
-        }
-        t if t == Tag::LIST_TEMPORAL => {
-            // u32 total length (skip framing), then u32 count, then each element
-            // as a u32 length + its own tagged encoding, decoded recursively.
-            let total = u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize;
-            let payload = body.get(4..4 + total)?;
-            let count = u32::from_le_bytes(payload.get(..4)?.try_into().ok()?) as usize;
-            let mut at = 4usize;
-            let mut items = Vec::with_capacity(count);
-            for _ in 0..count {
-                let len = u32::from_le_bytes(payload.get(at..at + 4)?.try_into().ok()?) as usize;
-                at += 4;
-                items.push(decode_prop_opt(payload.get(at..at + len)?)?);
-                at += len;
             }
             Value::List((items).into())
         }
@@ -41507,11 +43829,215 @@ fn decode_prop_opt(tagged: &[u8]) -> Option<Value> {
     })
 }
 
+#[cfg(test)]
+mod stored_point_tests {
+    use super::{NoValue, decode_prop_opt, decode_stored, encode_prop};
+    use engram_cypher::{PointValue, Srid, Value};
+    use engram_key::value::{Tag, skip_value};
+
+    fn at(srid: Srid, c: &[f64]) -> Value {
+        Value::Point(PointValue::new(srid, c).expect("a point"))
+    }
+
+    /// The envelope of `items`, `behind` within its length after the last.
+    fn enveloped(items: &[Vec<u8>], behind: &[u8]) -> Vec<u8> {
+        let mut payload = (items.len() as u32).to_le_bytes().to_vec();
+        for i in items {
+            payload.extend_from_slice(&(i.len() as u32).to_le_bytes());
+            payload.extend_from_slice(i);
+        }
+        payload.extend_from_slice(behind);
+        let mut out = vec![0x08];
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn number(n: f64) -> Vec<u8> {
+        encode_prop(&Value::Float(n)).expect("a number")
+    }
+
+    fn mark(kind: u8, srid: u32) -> Vec<u8> {
+        [&[kind][..], &srid.to_le_bytes()].concat()
+    }
+
+    /// What a version from before there were points reads: the elements the count names, and
+    /// nothing asked of what is behind them.
+    fn as_read_before(tagged: &[u8]) -> Option<Value> {
+        let four = |at: usize| Some(u32::from_le_bytes(tagged.get(at..at + 4)?.try_into().ok()?) as usize);
+        let mut at = 9;
+        let mut items = Vec::new();
+        for _ in 0..four(5)? {
+            let len = four(at)?;
+            items.push(decode_prop_opt(tagged.get(at + 4..at + 4 + len)?)?);
+            at += 4 + len;
+        }
+        Some(Value::List(items.into()))
+    }
+
+    #[test]
+    fn a_point_is_the_list_of_its_numbers_with_a_mark_behind_it() {
+        for (p, numbers, bytes) in [
+            (at(Srid::Wgs84, &[12.5, 55.25]), vec![12.5, 55.25], 40),
+            (at(Srid::Cartesian, &[-0.0, 1e308]), vec![0.0, 1e308], 40),
+            (at(Srid::Wgs84In3d, &[1.0, 2.0, 3.0]), vec![1.0, 2.0, 3.0], 53),
+            (at(Srid::CartesianIn3d, &[1.0, 2.0, -3.0]), vec![1.0, 2.0, -3.0], 53),
+        ] {
+            let stored = encode_prop(&p).expect("stored");
+            assert_eq!((stored.len(), skip_value(&stored)), (bytes, Some(bytes)), "{p:?}");
+            assert_eq!(decode_stored(&stored), Ok(p.clone()));
+            let list = Value::List(numbers.into_iter().map(Value::Float).collect::<Vec<_>>().into());
+            assert_eq!(as_read_before(&stored), Some(list), "{p:?}: an earlier version reads something else than its numbers");
+        }
+        let list = Value::List(vec![at(Srid::Wgs84, &[1.0, 2.0]), at(Srid::Wgs84, &[3.0, 4.0])].into());
+        assert_eq!(decode_stored(&encode_prop(&list).expect("stored")), Ok(list));
+    }
+
+    /// WHAT IS NO POINT IS SAID, whatever is wrong with it, and is no list and no value that is
+    /// not there; in a list and by itself.
+    #[test]
+    fn a_mark_that_makes_no_point_is_an_error_that_names_it() {
+        let (two, three) = (vec![number(1.0), number(2.0)], vec![number(1.0), number(2.0), number(3.0)]);
+        let date = encode_prop(&Value::Date(7)).expect("a date");
+        let whole = encode_prop(&Value::Int(7)).expect("an integer");
+        let long = [number(2.0), vec![0]].concat();
+        let (flat, solid) = (Tag::POINT_2D.byte(), Tag::POINT_3D.byte());
+        for (what, bytes, why) in [
+            ("a system that is none", enveloped(&two, &mark(flat, 4327)), NoValue::DamagedPoint),
+            ("the mark of three on two", enveloped(&two, &mark(solid, 7203)), NoValue::DamagedPoint),
+            ("a system of three on two", enveloped(&two, &mark(flat, 9157)), NoValue::DamagedPoint),
+            ("the mark of two on three", enveloped(&three, &mark(flat, 9157)), NoValue::DamagedPoint),
+            ("a system of two on three", enveloped(&three, &mark(solid, 7203)), NoValue::DamagedPoint),
+            ("one number", enveloped(&two[..1], &mark(flat, 7203)), NoValue::DamagedPoint),
+            ("no number", enveloped(&[], &mark(flat, 7203)), NoValue::DamagedPoint),
+            ("a date", enveloped(&[number(1.0), date.clone()], &mark(flat, 7203)), NoValue::DamagedPoint),
+            ("an integer", enveloped(&[number(1.0), whole], &mark(flat, 7203)), NoValue::DamagedPoint),
+            ("a number and a byte", enveloped(&[number(1.0), long], &mark(flat, 7203)), NoValue::DamagedPoint),
+            ("no finite number", enveloped(&[number(1.0), number(f64::NAN)], &mark(flat, 7203)), NoValue::DamagedPoint),
+            ("a latitude past the pole", enveloped(&[number(1.0), number(91.0)], &mark(flat, 4326)), NoValue::DamagedPoint),
+            ("a longitude past 180", enveloped(&[number(181.0), number(1.0)], &mark(flat, 4326)), NoValue::DamagedPoint),
+            ("a zero below zero", enveloped(&[number(-0.0), number(1.0)], &mark(flat, 7203)), NoValue::DamagedPoint),
+            ("a mark cut short", enveloped(&two, &mark(flat, 7203)[..4]), NoValue::DamagedPoint),
+            ("a mark alone", enveloped(&two, &[flat]), NoValue::DamagedPoint),
+            ("a byte behind the mark", enveloped(&two, &[mark(flat, 7203), vec![0]].concat()), NoValue::DamagedPoint),
+            ("two marks", enveloped(&two, &[mark(flat, 7203), mark(flat, 7203)].concat()), NoValue::DamagedPoint),
+            ("another mark", enveloped(&two, &mark(0x72, 7203)), NoValue::Newer(0x72)),
+            ("another mark on dates", enveloped(&[date.clone(), date.clone()], &[0x90]), NoValue::Newer(0x90)),
+            ("a mark of nothing", enveloped(&two, &[0]), NoValue::Newer(0)),
+        ] {
+            assert_eq!(skip_value(&bytes), Some(bytes.len()), "{what}: the record's next property is lost");
+            assert_eq!(decode_stored(&bytes), Err(why), "{what}: read as a value");
+            assert_eq!(decode_stored(&enveloped(std::slice::from_ref(&bytes), &[])), Err(why), "{what}, in a list: read as a value");
+        }
+        assert!(NoValue::Newer(0x72).to_string().contains("written by a newer version, whose mark 0x72"));
+        // And what no list was cut to is none, with no room taken for what its count says.
+        let stored = encode_prop(&at(Srid::Wgs84, &[1.0, 2.0])).expect("stored");
+        for cut in 1..stored.len() {
+            assert!(decode_stored(&stored[..cut]).is_err(), "cut at {cut}");
+        }
+        assert_eq!(decode_stored(&[0x08, 4, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]), Err(NoValue::Undecodable));
+    }
+
+    /// `deep` envelopes, each but the innermost with the next for its one element.
+    fn nested(deep: usize) -> Vec<u8> {
+        let inner = encode_prop(&Value::Date(7)).expect("a date");
+        let whole = 13 * deep + inner.len();
+        let mut out = Vec::with_capacity(whole);
+        for level in 0..deep {
+            let here = whole - 13 * level;
+            out.push(0x08);
+            out.extend_from_slice(&((here - 5) as u32).to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&((here - 13) as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&inner);
+        out
+    }
+
+    /// HOWEVER DEEP BYTES SAY A LIST IS, reading them ends: as deep as one may be written it is
+    /// read, a level deeper it is no value, and so are three hundred thousand levels, which would
+    /// be the end of the stack and of the process.
+    #[test]
+    fn an_envelope_nested_without_end_is_no_value() {
+        let depth = |v: &Value| {
+            let (mut v, mut deep) = (v.clone(), 0);
+            while let Value::List(items) = &v {
+                let inner = items[0].clone();
+                (v, deep) = (inner, deep + 1);
+            }
+            deep
+        };
+        for deep in [1, 2, 128, 256] {
+            let read = decode_stored(&nested(deep)).expect("no deeper than one may be written");
+            assert_eq!(depth(&read), deep);
+        }
+        assert_eq!(decode_stored(&nested(257)), Err(NoValue::Undecodable), "a list deeper than one may be written is read");
+        assert_eq!(decode_stored(&nested(300_000)), Err(NoValue::Undecodable));
+        // One is written where each list within holds a date itself, and as deep as it is read.
+        let written = |deep: usize| (0..deep).fold(Value::Date(7), |v, _| Value::List(vec![v, Value::Date(7)].into()));
+        assert_eq!(decode_stored(&encode_prop(&written(256)).expect("written")), Ok(written(256)));
+        assert!(encode_prop(&written(257)).is_err(), "a list is written that is not read again");
+        // Lists within a list of dates, as they have been written: read as they were.
+        let lists = Value::List(
+            vec![
+                Value::Date(1),
+                Value::List(vec![Value::Int(1), Value::Int(2)].into()),
+                Value::List(vec![Value::Date(2), Value::List(vec![Value::Str("a".into())].into())].into()),
+            ]
+            .into(),
+        );
+        assert_eq!(decode_stored(&encode_prop(&lists).expect("written")), Ok(lists));
+    }
+
+    /// EVERY LIST THE ENCODER HAS WRITTEN IS THE LIST IT WAS, ten thousand of them: of dates, of
+    /// dates among numbers, and of numbers, two and three as often as any other count.
+    #[test]
+    fn a_list_without_a_mark_is_the_list_it_was() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut enveloped = 0;
+        for round in 0..10_000 {
+            let len = if next() % 2 == 0 { 2 + next() % 2 } else { next() % 9 };
+            let numbers_alone = next() % 3 == 0;
+            let items: Vec<Value> = (0..len)
+                .map(|_| {
+                    let n = next();
+                    match if numbers_alone { 0 } else { n % 6 } {
+                        0 => Value::Float((n >> 12) as f64 / 1e6 - 1e9),
+                        1 => Value::Date((n % 100_000) as i64 - 50_000),
+                        2 => Value::LocalTime((n % 86_400_000_000_000) as i64),
+                        3 => Value::LocalDateTime { epoch_seconds: (n % (1 << 40)) as i64, nanos: (n % 1_000_000_000) as u32 },
+                        4 => Value::Duration { months: (n % 99) as i64, days: 0x70, seconds: 0x71, nanos: (n % 1_000) as i32 },
+                        _ => Value::Time { nanos: (n % 86_400_000_000_000) as i64, offset_seconds: 4326 },
+                    }
+                })
+                .collect();
+            let list = Value::List(items.into());
+            let stored = encode_prop(&list).expect("stored");
+            assert_eq!(decode_stored(&stored), Ok(list.clone()), "round {round}: a list is read as another value");
+            if stored[0] == 0x08 {
+                enveloped += 1;
+                assert_eq!(as_read_before(&stored), Some(list), "round {round}");
+            }
+        }
+        assert!(enveloped > 5_000, "the premise: {enveloped} of them in the envelope a point has");
+    }
+}
+
 /// One property read without decoding the whole record — the skip rule's
 /// payoff surfaced at the facade. An encrypted property reads as absent: it
-/// opens only bound to its row, which bytes alone do not name.
-pub fn point_read_prop(node_bytes: &[u8], token: u32) -> Option<Value> {
-    get_property(node_bytes, PropertyId(token)).and_then(|t| decode_prop_opt(&t))
+/// opens only bound to its row, which bytes alone do not name. One whose bytes
+/// are no value is an error.
+pub fn point_read_prop(node_bytes: &[u8], token: u32) -> Result<Option<Value>, GraphError> {
+    match get_property(node_bytes, PropertyId(token)) {
+        Some(t) if !columns::is_encrypted(&t) => decode_stored(&t).map(Some).map_err(|why| undecodable(&token.to_string(), why)),
+        _ => Ok(None),
+    }
 }
 
 // ─── D3 registration ────────────────────────────────────────────────────────
@@ -41630,13 +44156,30 @@ impl Subsystem for GraphLayer {
             .counter("algo.result published")
             .counter("algo.result not kept: a read under its view was refused")
             .counter("algo.result evicted for budget")
+            // Counted in algo/kept.rs and algo/cache.rs.
+            .counter("algo.result kept over a restart")
+            .counter("algo.kept result read again from its file")
+            .counter("algo.kept result not held in memory: no room but what results without a file hold")
+            .counter("algo.kept result removed: a property it may be computed from is encrypted")
+            .counter("algo.kept result removed: its file is not one this graph can use")
+            .counter("algo.kept result's file could not be removed")
+            .counter("graph.kept algorithm result let go of under memory pressure")
             .counter("algo.result served from the cache")
             .counter("algo.write chunks")
+            // Counted in algo/pairs_write.rs.
+            .counter("algo.write of pairs")
             .counter("algo.weights defaulted")
             .counter("algo.fixpoint parallel")
             .counter("algo.fixpoint morsels above one")
             .counter("algo.fixpoint below the parallel floor")
             .counter("algo.betweenness runs")
+            // Counted in algo/knn_descent.rs.
+            .counter("algo.knn rounds of an approximate search")
+            // Counted in algo/centrality.rs and algo/astar.rs.
+            .counter("algo.betweenness sampled its sources")
+            .counter("algo.articlerank runs")
+            .counter("algo.eigenvector runs")
+            .counter("algo.astar runs")
             .counter("algo.refused for all-pairs work")
             .counter("algo.kshortest runs")
             .counter("algo.scc runs")
@@ -41680,6 +44223,9 @@ impl Subsystem for GraphLayer {
             .counter("interp.procedure refused: unknown name")
             .counter("interp.procedure refused: YIELD required")
             .counter("interp.awaitIndexes answered immediately")
+            .counter("interp.awaitIndex waited for an index")
+            .counter("interp.awaitIndex ran out of its time")
+            .counter("interp.awaitIndex was refused: half the workers wait")
             .sometimes("trigram.query analysis returned match-all")
             .sometimes("interp.a standalone CALL produced its default columns")
             .sometimes("interp.a CALL without YIELD was refused for not being last")
@@ -41695,6 +44241,7 @@ impl Subsystem for GraphLayer {
             // Ledger L-2644: an IN over the columns whose every row's list
             // was null or empty, answered without its left side.
             .counter("interp.columnar IN answered by its list alone: null or empty")
+            .counter("interp.columnar IN looked its needles up in the list's sorted values")
             .sometimes("interp.columnar projection read items over the survivors")
             .sometimes("interp.columnar stage concluded at the RETURN")
             .sometimes("interp.columnar scan bound a degree from the adjacency table")
@@ -41711,6 +44258,7 @@ impl Subsystem for GraphLayer {
             .sometimes("interp.dead projection demanded presence only")
             .counter("interp.live projection demanded only the properties read after it")
             .counter("interp.columnar column read skipped the span walk for a sparse label")
+            .counter("interp.columnar column read skipped a span walk past the bytes it may hold")
             .counter("graph.count fast paths")
             .counter("graph.projected node materialisations")
             .counter("graph.nodes materialised in full")
@@ -41718,6 +44266,10 @@ impl Subsystem for GraphLayer {
             .counter("graph.column visits sorted across blocks")
             .counter("graph.column point-gather")
             .counter("interp.columnar column read skipped the span walk for a sparse population")
+            .counter("interp.columnar column read gathered the properties of ids close together")
+            .counter("graph.nodes read together by projected reads")
+            .counter("interp.columnar sought rows read a batch at a time")
+            .counter("interp.columnar sought rows read one at a time: a batch passed its statement's room")
             .counter("interp.pipeline reduce folded its rows per distinct id")
             .counter("interp.columnar aggregate folded over cached columns")
             .counter("interp.columnar projection walked its label whole to keep the columns for its limit")
@@ -41767,8 +44319,7 @@ impl Subsystem for GraphLayer {
             .counter("graph.range index adopted from disk caught up over nodes written since its file")
             .counter("graph.range index sidecar refused: a compaction merged the files it names since the open")
             .counter("graph.range index sidecar refused: its graph's sealed set moved while it was caught up")
-            .counter("graph.range index sidecar refused: a node written since holds a value it cannot order")
-            .counter("graph.range index sidecar refused: it holds a row it cannot order, so it cannot be caught up")
+            .counter("graph.range index sidecar refused: it declined to be caught up")
             .counter("graph.segments sealed since the store's open walked for a range index's adoption")
             .counter("graph.range index sidecar not adopted: its catch-up had no room, so the slot goes on to its build")
             .counter("graph.range index sidecar not adopted: a step of its catch-up passed its graph's share")
@@ -41821,6 +44372,11 @@ impl Subsystem for GraphLayer {
             // statement meter's stops and refusals (stmt_memory.rs), the build
             // budget's classes, the restore's room gate.
             .counter("interp.a statement stopped for memory was answered with what it held")
+            .counter("interp.a clause took its names from its rows")
+            .counter("interp.a CSV file was opened")
+            .counter("interp.a CSV file that changed under its statement was refused")
+            .counter("interp.a replayed LOAD CSV was refused")
+            .counter("interp.a statement that chooses names was refused past its bound of new ones")
             .counter("graph.a statement stopped for memory three times in a minute was refused at its start")
             .counter("graph.membership rebuild reserved its bytes, which nothing declines")
             .counter("graph.a small derived build was admitted past the low-water mark")
@@ -41931,6 +44487,8 @@ impl Subsystem for GraphLayer {
             .counter("interp.a pushed conjunct's error of value was left to the WHERE")
             .counter("graph.relationship population read from its types' adjacency table")
             .counter("graph.relationship population took no table: a node id is past the tables' bound")
+            .counter("graph.relationship population read from the untyped adjacency table")
+            .counter("interp.hop went without a sparse type's starts: their table was asked of the build thread")
             .counter("graph.relationship population not kept: its types' table stood below their epoch")
             .counter("graph.rel-driven seed took no table: a node id is past the tables' bound")
             .counter("graph.a type's relationships are not held as a table: a node id is past the tables' bound")
@@ -41951,7 +44509,14 @@ impl Subsystem for GraphLayer {
             .counter("graph.a term or trigram index build was stopped with its statement")
             .counter("graph.a composite index derivation was stopped part way")
             .counter("interp.columnar projection predicate evaluated column-at-a-time")
+            .counter("interp.columnar hop scan left out a relationship gone since its ends were read")
             .counter("interp.columnar predicate asked a later conjunct of the rows left alive alone")
+            .counter("interp.columnar walk judged a batch of its members")
+            .counter("interp.columns lined up once a commit had ended")
+            .counter("interp.a label's members were read again: a commit changed them as its columns were lined up")
+            .counter("interp.columnar projection left out a row that a commit had changed since it was found")
+            .counter("interp.columnar projection declined a page a commit had taken a row from")
+            .counter("interp.columnar predicate values gathered for a later conjunct")
             .counter("interp.pipeline hop borrowed its adjacency table once")
             // Fix 119. The fold's own row floor is 2, not 
             // (256): a fold's driving row is a whole nested walk, and q3's
@@ -42007,6 +44572,11 @@ impl Subsystem for GraphLayer {
             .counter("interp.pipeline scalar prelude declined: its name is bound again")
             .counter("interp.pipeline scalar prelude declined: it hands on more than a plain value")
             .counter("interp.pipeline scalar prelude served")
+            .counter("interp.pipeline list prelude served")
+            .counter("interp.pipeline list prelude left: the pipeline has no road for what follows the list")
+            .counter("interp.pipeline list prelude left: a list holds a value that is no plain one")
+            .counter("interp.pipeline list prelude left: a null of one condition would hide the error of another")
+            .counter("interp.pipeline list prelude made for nothing: what follows the list declined as it ran")
             .counter("interp.a far end's map read a name the path binds: the path kept its direction")
             .counter("interp.type filter folded into its hop from a parameter")
             .counter("interp.columnar label test answered from membership")
@@ -42028,6 +44598,9 @@ impl Subsystem for GraphLayer {
             .counter("graph.adjacency snapshots built")
             .counter("graph.hop counts answered from adjacency")
             .counter("graph.degree tables built")
+            .counter("graph.degree rows read from the nodes' own rows")
+            .counter("graph.degree table built before a statement asked it of many nodes")
+            .counter("graph.degree table asked of the build thread")
             .counter("graph.degree answered from an adjacency table's row")
             .counter("graph.adjacency tables built")
             // Ledger L-2653: why the build thread built each table.
@@ -42048,7 +44621,14 @@ impl Subsystem for GraphLayer {
             .counter("graph.adjacency tables published by compaction")
             .counter("graph.the warm gave up a column past the build line")
             .counter("graph.an undeclared range index was asked of the build thread")
+            .counter("graph.a label's records read once for all its missing range indexes")
+            .counter("graph.records read for a label's range indexes")
+            .counter("graph.a label's reading for its range indexes was cut in parts")
             .counter("graph.an undeclared range index build was thrown away")
+            .counter("graph.an index whose count of what it left out was not known was built again")
+            .counter("graph.an index built again was given up: the one it replaces went on without it")
+            .counter("graph.a dropped range index was let go of in memory")
+            .counter("graph.a dropped composite index was let go of in memory")
             .counter("graph.a statement read its label past the most that wait for an index")
             .counter("graph.adjacency tables retired by a lowered entry budget")
             .counter("graph.adjacency tables not adopted: over the entry budget")
@@ -42181,6 +44761,11 @@ impl Subsystem for GraphLayer {
             .counter("interp.seeds filtered by columns")
             .counter("interp.columnar stages")
             .counter("interp.columnar hop aggregate scans")
+            .counter("interp.a hop's aggregate was matched from a few nodes and not scanned")
+            .counter("graph.adjacency table not built for a few nodes")
+            .counter("graph.adjacency table was paid for by the walks without it")
+            .counter("graph.adjacency table not begun: its relationships are past the entry budget")
+            .counter("graph.relationships counted to see whether a few nodes have few")
             .counter("interp.columnar hop scan seeded from a sought end")
             .counter("interp.columnar seeded hop filtered its seeds by the start's predicate")
             .counter("interp.columnar seeded hop summed degrees per seed")
@@ -42227,9 +44812,15 @@ impl Subsystem for GraphLayer {
             .counter("graph.point-in-time view given its graph's declared-index catalogue")
             .counter("interp.pattern map seeks")
             .counter("interp.pattern map seeks declined")
-            .counter("interp.pattern map sought its first undeclared key's index")
-            .counter("interp.pattern map's first undeclared key lost to the walk")
-            .counter("interp.pattern map's first undeclared key left to the walk: a writer whose rows are visible had not recorded them")
+            .counter("interp.pattern map sought an undeclared key's index")
+            .counter("interp.pattern map sought by its first key")
+            .counter("interp.pattern map sought by its second key")
+            .counter("interp.pattern map sought by its third key")
+            .counter("interp.pattern map sought by a key past its third")
+            .counter("graph.a map's keys were looked at in a sample of the label")
+            .counter("interp.pattern map's undeclared key found no room for its index")
+            .counter("interp.pattern map's undeclared keys lost to the walk")
+            .counter("interp.pattern map's undeclared keys left to the walk: a writer whose rows are visible had not recorded them")
             .counter("interp.seed chose a later, more selective declared key")
             .counter("interp.clause scan memo declined for a declared correlated key")
             .counter("interp.clause scan memo declined for a correlated key a constraint's markers serve")
@@ -42244,6 +44835,12 @@ impl Subsystem for GraphLayer {
             .counter("interp.a sought value that raised was left to the WHERE")
             .counter("graph.index range probes")
             .counter("graph.index range probe took a numeric bound")
+            .counter("graph.index range probe took a time's bound")
+            .counter("graph.index equality probe took a time")
+            .counter("graph.index equality probe took a value with no order")
+            .counter("graph.index equality probe of a value with no order declined: no index is declared on it")
+            .counter("graph.index equality probe of a value with no order declined: the index left a value out")
+            .counter("graph.composite probe of a value with no order declined: the index left a value out")
             .counter("graph.index range probe declined: the index holds the other numeric class")
             .counter("graph.index range probe took a window of a key's bounds")
             .counter("graph.index range window declined: bounds of two classes")
@@ -42262,11 +44859,13 @@ impl Subsystem for GraphLayer {
             .counter("interp.columnar id bound from the walk")
             .counter("interp.seed driven from an existence probe's constant end")
             .counter("interp.pipeline seed driven from the hop's table")
+            .counter("interp.pipeline seed sought by its key, not taken from its hop's table")
             .counter("interp.pipeline seed emptied by an edgeless type")
             .counter("interp.seed scan cut at the plain limit")
             .counter("interp.columnar projection walk cut at the plain limit")
             .counter("interp.matcher bound a hop end to its demand")
             .counter("interp.matcher bound a hop end from the label's cached columns")
+            .counter("interp.matcher held a hop end to the membership its walk began with")
             .counter("interp.stream matcher reused the bound start")
             .counter("interp.stage bound a whole-node output lean for its residual")
             .counter("interp.seed intersected a second declared key")
@@ -42276,12 +44875,15 @@ impl Subsystem for GraphLayer {
             .counter("interp.matcher bound a hop end bare")
             .counter("interp.label test outside the pattern bound its end from the record")
             .counter("interp.constant conjunct folded")
+            .counter("interp.a map's embedding was asked for once for its statement")
             .counter("interp.subquery hop evaluated column-at-a-time")
             .counter("interp.seed undeclared probe capped at the label")
             .counter("interp.count folded a multi-hop chain")
             .counter("interp.chain count folded into its projection")
             .counter("graph.constant end set resolved")
             .counter("graph.constant end set served from the memo")
+            .counter("graph.constant end set past the sets' bound was served and not kept")
+            .counter("graph.constant end sets let go of under memory pressure")
             .counter("interp.matcher bound a hop end from the resolved end set")
             .counter("interp.matcher bound a lean relationship")
             .counter("interp.matcher rejected a non-member hop end from membership")
@@ -42353,6 +44955,9 @@ impl Subsystem for GraphLayer {
             .counter("interp.columnar cached column restricted to the population")
             .counter("interp.columnar multi-label column read through its smallest label")
             .counter("graph.property column aligned")
+            .counter("graph.property column lined up by another: a reader waits for its turn")
+            .counter("graph.property column's copy not kept: its column was let go of")
+            .counter("graph.property column's copy not kept: its column is another since")
             .counter("graph.property column served aligned")
             .counter("graph.property column kept aligned")
             .counter("graph.property column aligned copy kept in step by a fold")
@@ -42364,6 +44969,12 @@ impl Subsystem for GraphLayer {
             .counter("interp.seed column filter walked over a seek")
             .counter("interp.subquery path reversed to its constant end")
             .counter("interp.path driven from its bound end")
+            // A lone hop's far end named by a unique key.
+            .counter("interp.a hop's far end was named by a unique key its row gives")
+            .counter("interp.a hop to an end whose map holds a null found nothing")
+            .counter("interp.a hop to an end no node is found nothing")
+            .counter("interp.full walk read only the edges to its known ends")
+            .counter("interp.a path between two nodes its row binds was walked by what its far end reaches")
             // Ledger L-2635: a hop's sought node, past its bound one.
             .counter("interp.a hop was driven from the node its seek names: fewer than the bound node's relationships")
             .counter("interp.a hop from a bound start was driven from the end its map or WHERE seeks")
@@ -42391,6 +45002,7 @@ impl Subsystem for GraphLayer {
             .counter("interp.stage's breaker found gone a property its seed bound by its presence")
             .counter("interp.a presence stand-in met in a statement's answer")
             .counter("graph.a write met a presence stand-in and was refused")
+            .counter("graph.a read at a pin an ENCRYPT ended was refused")
             .counter("interp.live projection carried back the labels read after it")
             .counter("interp.comprehension over a carry reads it by its properties alone")
             .counter("interp.columnar aggregate walked a selective seek instead of vectorising")
@@ -42403,7 +45015,10 @@ impl Subsystem for GraphLayer {
             .counter("interp.late projection re-materialised a carried node for a survivor")
             .counter("interp.late full carry hydrated eagerly")
             .counter("interp.pipeline bound-var predicate filtered by columns")
+            .counter("interp.pipeline a condition held for every id: no row was asked")
+            .counter("interp.pipeline a condition's rows asked a set of the ids it holds for")
             .counter("interp.pipeline bound-var predicate walked its whole label")
+            .counter("interp.pipeline a condition's columns gave up past their statement's room")
             .counter("interp.pipeline bound-var columns read from the label column")
             .counter("interp.seed column filter answered by its seek alone")
             .counter("interp.subquery operands ordered last")
@@ -42415,6 +45030,7 @@ impl Subsystem for GraphLayer {
             .counter("interp.columnar stage's survivor columns not all kept: each hydrated from its record")
             .counter("interp.pipeline optional admitted a nullable group key")
             .counter("interp.pipeline distinct WITH tail recognised at the top level")
+            .counter("interp.pipeline a DISTINCT ordered by the name of its item")
             .counter("interp.pipeline reduce declined: a column over budget")
             .counter("interp.pipeline reduce declined: a group key the column path cannot evaluate")
             .counter("interp.pipeline reduce declined: an aggregate argument the column path cannot evaluate")
@@ -42446,7 +45062,7 @@ impl Subsystem for GraphLayer {
             // Ledger L-2305: a column being gathered follows the commits
             // that land while it is read, and is kept in step with them.
             .counter("graph.property column gather noted before its first read")
-            .counter("graph.property column gather not noted: a commit was publishing")
+            .counter("graph.property column gather noted beside a commit still publishing")
             .counter("graph.property column gather carried past an untouching commit")
             .counter("graph.property column gather noted a commit's delta")
             .counter("graph.property column gather fell out of step")
@@ -42514,9 +45130,17 @@ impl Subsystem for GraphLayer {
             .counter("graph.merge recorded what it read between two bound nodes")
             .counter("graph.constraint marker given to its owner's own key before another value took it")
             .counter("interp.CALL IN TRANSACTIONS committed a batch")
+            .counter("interp.CALL IN TRANSACTIONS went on past a batch that failed")
+            .counter("interp.a batch read an entity of its row in its own transaction")
+            .counter("interp.a batch found an entity of its row gone, or no longer the session's to see")
             .counter("interp.CALL IN TRANSACTIONS ran a batch again after a conflict")
             .counter("interp.CALL IN TRANSACTIONS ran a batch again after a conflict as it ran")
+            .counter("interp.a batch waited to be tried again")
+            .counter("interp.a batch was not tried again: half the workers wait")
+            .counter("interp.a batch was not tried again: its statement's time for it was up")
             .counter("graph.a write found its target committed after its transaction began, and answered the conflict")
+            .counter("graph.a write to a graph that goes was refused")
+            .counter("graph.a file export of a graph that went was given up")
             .counter("interp.a statement met an entity another's commit took, and answered the conflict")
             .counter("interp.a read met an entity another's commit took, and was run again")
             .counter("interp.a read met an entity gone past its runs, and answered the conflict")
@@ -42557,8 +45181,12 @@ impl Subsystem for GraphLayer {
             .counter("graph.stats applied as a delta")
             .counter("graph.indexes created")
             .counter("graph.constraints created")
+            .counter("graph.constraint built over members whose value has no marker")
+            .counter("graph.constraint held a value it has no marker for")
             .counter("graph.vector queries")
             .counter("graph.fulltext queries")
+            .counter("graph.fulltext questions in the query language")
+            .counter("graph.fulltext documents read again for a phrase")
             .counter("graph.range index sidecars of a dropped index or an encrypted property removed")
             .counter("graph.range index sidecar removed: its index was dropped, its property encrypted or its graph shredded while it was written")
             .counter("graph.range index sidecar deferred: rows of this graph are in the tail")
@@ -42579,6 +45207,15 @@ impl Subsystem for GraphLayer {
             .counter("algo.graph reused within the statement")
             .counter("algo.graph reused across statements: nothing committed since its build")
             .counter("algo.graph kept for the next statement")
+            // Counted in algo/build_turn.rs.
+            .counter("algo.graph waited for another run's build of it")
+            .counter("algo.edges deleted as a projection was built left out")
+            // Counted in algo/kept_projections.rs.
+            .counter("algo.graph not kept: the projections kept leave no room for it")
+            .counter("algo.graph not kept: its graph committed while it was built")
+            .counter("algo.kept projection let go of for the room of another")
+            .counter("algo.kept projection let go of under memory pressure")
+            .counter("algo.kept projection let go of: its graph has committed since")
             .counter("algo.weights read in one gather")
             // Counted in algo/kernels.rs.
             .counter("algo.lcc directed runs")
@@ -42592,6 +45229,7 @@ impl Subsystem for GraphLayer {
             .counter("interp.columnar aggregate walked in batches its room holds: its columns were estimated past it")
             .counter("interp.columnar aggregate's whole walk gave up past its room: walked in batches")
             .counter("interp.columnar aggregate batch gave up past its room: halved")
+            .counter("interp.columnar walk asks for a turn: a column the cache holds was not served")
             .counter("interp.columnar walk declined: its columns gave up past its statement's room before")
             .counter("interp.columnar walk declined: the warm is gathering its column")
             .counter("interp.columnar walk gave up past its statement's room: the general path answers")
@@ -42654,6 +45292,10 @@ impl Subsystem for GraphLayer {
             .counter("graph.derived sidecar synced a chunk")
             // Counted in embed.rs.
             .counter("graph.embed calls the provider could not answer")
+            .counter("graph.embed answers not kept for the rest of their statement")
+            .counter("graph.embed times a statement held more vectors than it follows")
+            .counter("graph.vector searches refused for a vector of another space")
+            .counter("graph.vectors of two spaces not compared")
             .counter("graph.embed calls")
             // Counted in export.rs.
             .counter("graph.export id parts walked")
@@ -42687,6 +45329,8 @@ impl Subsystem for GraphLayer {
             .counter("interp.comprehension declined to group: its rows bind different variables")
             .counter("interp.comprehension memo cleared at its cap")
             .counter("interp.comprehension pinned walks cleared at their cap")
+            .counter("interp.comprehension pinned walk was not kept: its statement's share is for its rows")
+            .counter("interp.a run's memos were given up for its statement's rows")
             .counter("interp.a site read params other than its entry's and walked without its memo")
             .counter("interp.a site past the run's bound walked without its memo")
             .counter("interp.shortest path endpoint scan declined: label too large")
@@ -42719,6 +45363,10 @@ impl Subsystem for GraphLayer {
             .counter("interp.allShortestPaths bounded by its own BFS distance")
             .counter("interp.matcher bound a hop's relationships by a batched property read")
             .counter("interp.expansion skipped an edge its own predicate refuses")
+            .counter("graph.relationship properties read together from one record")
+            .counter("interp.the first aggregate of several was answered apart from what follows it")
+            .counter("interp.expansion asked a hop's relationships their own condition before their rows")
+            .counter("interp.expansion skipped a relationship its own condition refuses before its row")
             .counter("interp.hop end refused by the row's own binding before any read")
             .counter("interp.hop end reused the row's own binding")
             .counter("interp.expansion under the truncation limit, kept whole")
@@ -42748,10 +45396,55 @@ impl Subsystem for GraphLayer {
             .counter("interp.seed answered by a trigram index")
             .counter("interp.seed answered from an existence probe's end")
             .counter("interp.seed drove from the relationship partition")
+            .counter("interp.seed begun at a hop's few far ends")
+            .counter("interp.relationships read of a hop's few far ends")
+            .counter("interp.a hop's far ends had too many relationships to begin at them")
+            .counter("interp.pipeline declined for a condition that raised: the general plan judges its rows")
+            .counter("interp.pipeline a second stage was left whole: one of its conditions may raise an error")
+            .counter("interp.a hop's few far ends were left: a start's row is walked in parts")
             .counter("interp.recogniser claimed: a count from the label's statistics")
             .counter("interp.recogniser claimed: a relationship type histogram")
             .counter("interp.recogniser claimed: a columnar aggregate")
             .counter("interp.recogniser claimed: a columnar projection")
+            .counter("interp.recogniser claimed: a page in its index's order")
+            .counter("interp.records read for a page in its index's order")
+            .counter("interp.a page in its index's order was not taken: its index is not at hand")
+            .counter("interp.a page in its index's order was not taken: a bound on another key names fewer nodes")
+            .counter("interp.a page in its index's order was not taken: its index may lack a node of the range")
+            .counter("interp.a page in its index's order was not taken: it is all its range, or a range soon read")
+            .counter("interp.a page in its index's order was given up: too many nodes share a key")
+            .counter("interp.a page in its index's order was given up: too few of its nodes pass its condition")
+            .counter("interp.a page in its index's order was given up: a node it read had moved, twice")
+            .counter("interp.a page in its index's order was begun again: a node it read had moved")
+            .counter("interp.a page in its index's order asked for its stop as it looked through its keys")
+            .counter("interp.relationships sought by a declared index")
+            .counter("interp.relationships read that a declared index named")
+            .counter("interp.recognisers passed over for a declared index over relationships")
+            .counter("interp.a columnar stage left its relationships to a declared index")
+            .counter("graph.composites a seek fits were ordered by what they name")
+            .counter("graph.relationship index probed")
+            .counter("graph.relationship index built")
+            .counter("graph.relationship index carried forward")
+            .counter("graph.an index over relationships or of points was asked of the build thread")
+            .counter("graph.relationship index not made by a transaction that has written")
+            .counter("interp.nodes sought by a point index")
+            .counter("interp.nodes read that a point index named")
+            .counter("graph.point index probed")
+            .counter("interp.the clauses before a place that is sought were run apart")
+            .counter("graph.point index built")
+            .counter("graph.point index carried forward")
+            .counter("graph.point index let go of under memory pressure")
+            .counter("graph.point index names more than a seek is worth")
+
+            .counter("graph.an index was not folded: its stop came, or there was no room for its copy")
+            .counter("graph.point index not asked: it is not known what changed since the transaction began")
+            .counter("graph.relationship records read to make an index")
+            .counter("graph.relationship index let go of under memory pressure")
+            .counter("graph.relationship index kept: a statement took it after it was picked under memory pressure")
+            .counter("graph.relationship index names more than a seek is worth")
+            .counter("graph.relationship index not asked for a value with no order: it left one out")
+            .counter("graph.relationship index not asked: it is not known what changed since the transaction began")
+            .counter("graph.a transaction registered a type's relationships whole")
             .counter("interp.recogniser claimed: the columnar pipeline")
             .counter("interp.recogniser claimed: a vectorized hop filter count")
             .counter("interp.recogniser claimed: a vectorized hop top-k")
@@ -42791,8 +45484,14 @@ impl Subsystem for GraphLayer {
             .counter("interp.exists body's start is no seek of a few nodes: matched per row")
             .counter("interp.recognisers passed over for a seed that binds what the statement reads")
             .counter("interp.a path from a bound node registered no restriction")
+            .counter("interp.a start's values were worked out for its restriction")
+            .counter("interp.a start's values were too large to keep for its restriction")
             .counter("interp.a start sought by its map registered nothing: its site could not say whether it has a WHERE")
             .counter("interp.a binding was read again for what an earlier row wrote")
+            .counter("interp.an entity inside a value was read again for what the statement wrote")
+            .counter("interp.a value was looked through for what its statement wrote")
+            .counter("interp.a list was gone through for what its statement wrote")
+            .counter("interp.a list was copied for what its statement wrote")
             .counter("interp.a binding was read again for what its row wrote")
             .counter("interp.an entity was read again for what its clause wrote")
             .counter("interp.a writing clause's bindings are read by nothing after it")
@@ -42800,6 +45499,9 @@ impl Subsystem for GraphLayer {
             .counter("graph.props of one entity set as one write")
             .counter("graph.a map SET's null named no property: nothing removed, counted or named")
             .counter("graph.a SET left its entity as it was: nothing written")
+            .counter("graph.a write short of a required property was noted for its commit")
+            .counter("graph.a commit was refused: what it owed could not be read")
+            .counter("graph.a commit was refused: an entity it wrote lacks a required property")
             .counter("graph.props a constraint of their entity names were set one at a time")
             .counter("interp.MATCH path ordered by the rows it adds")
             .counter("interp.MATCH paths ordered to follow their joins")
@@ -42822,6 +45524,8 @@ impl Subsystem for GraphLayer {
             .counter("interp.exists body of two MATCHes joined into one path")
             .counter("interp.hop to a known end set skipped a start none of its ends reaches")
             .counter("interp.hop to a known end set read the near nodes its ends reach")
+            .counter("graph.nodes a set proved or refused noted for what it was told of them")
+            .counter("interp.a hop's carried ends without their label were many: the label is held whole")
             .counter("interp.hop's ends carried back from the known ends of the hop after it")
             .counter("interp.hop's ends carried back from the nodes a sparse type leaves from")
             .counter("interp.middle join built its far half once for a repeated end")
@@ -42834,6 +45538,7 @@ impl Subsystem for GraphLayer {
             .counter("interp.path driven from the end its WHERE names by id")
             .counter("interp.a start with no label was reached from its labelled end")
             .counter("interp.a hop was driven from its relationships: they are the smallest population")
+            .counter("interp.a relationship's start was not read: its end is not the pattern's")
             .counter("interp.a hop was not driven from its relationships: they are past a sixteenth of what its start walks")
             .counter("graph.a type's relationships are not held as a table: asked for")
             .counter("graph.a type's relationships are not held as a table: the admission gate is shut")
@@ -42847,6 +45552,7 @@ impl Subsystem for GraphLayer {
             .counter("interp.hop end pinned to the id the seed already carries")
             .counter("interp.hop end served from the statement's memo of its WHERE survivors")
             .counter("interp.hop end memo declined: its row's values are past its key's bound")
+            .counter("interp.hop end survivors were not kept: their statement's share is for its rows")
             .counter("interp.seed scan took a parallel aggregation's share")
             .counter("interp.creator date page declined: a message the index does not hold")
             .counter("interp.creator date page declined: a NaN among its dates")
@@ -42870,6 +45576,7 @@ impl Subsystem for GraphLayer {
             .counter("interp.agg group-key cols reused")
             .counter("interp.agg group-key props gathered")
             .counter("interp.agg top-k selected before projection")
+            .counter("interp.agg groups chosen by the clauses after their WITH before their properties were read")
             .counter("interp.search clauses run")
             .counter("interp.rerank candidate had no matrix of the query's dimension")
             .counter("interp.rerank maxsim calls")
@@ -42895,6 +45602,7 @@ impl Subsystem for GraphLayer {
             .counter("graph.composite probe folded a transaction's writes into its overlay")
             .counter("graph.a count folded a transaction's rows into what it kept of them")
             .counter("graph.a read settled behind a writer whose rows are visible")
+            .counter("graph.a transaction's looks are held from below its snapshot")
             .counter("graph.term index over an encrypted property not built")
             .counter("graph.term index incrementally maintained")
             .counter("graph.range index cache hit")
@@ -42905,13 +45613,11 @@ impl Subsystem for GraphLayer {
             .counter("graph.range index served from disk")
             .counter("graph.a view of a transaction's snapshot took a range index from its graph")
             .counter("graph.a view's range index was built: its graph holds none")
-            .counter("graph.a view's range index was built: its graph's holds a row it cannot order")
             .counter("graph.a view's range index was built: a writer of its graph did not settle")
             .counter("graph.a view's range index was built: its graph's log began after the snapshot")
             .counter("graph.a view's range index was built: its graph's log no longer reaches the snapshot")
             .counter("graph.a view's range index was built: its graph's property logs were forgotten meanwhile")
             .counter("graph.a view's range index was built: more changed than a build reads")
-            .counter("graph.a view's range index was built: a node read again holds a value it cannot order")
             .counter("graph.range index caught up")
             .counter("graph.range index fold left to the reader already folding")
             .counter("graph.range index catch-up publish lost, slot unchanged")
@@ -42932,6 +45638,7 @@ impl Subsystem for GraphLayer {
             .counter("graph.index-ordered topk left the bound's key class")
             .counter("graph.index-ordered topk declined (edge multiplicity)")
             .counter("graph.index-ordered topk declined (a tie of no integer)")
+            .counter("graph.index-ordered topk cut a long group of equal keys to its page")
             .counter("graph.anchored hierarchy collect ran")
             .counter("graph.anchored hierarchy collect declined (a named node has both labels)")
             .counter("graph.anchored hierarchy collect declined (a named node's walk goes on)")
@@ -42959,6 +45666,7 @@ impl Subsystem for GraphLayer {
             .counter("graph.adjacency log kept for an open transaction's snapshot")
             .counter("graph.a view of a transaction's snapshot took a trigram index from its graph")
             .counter("graph.a view of a transaction's snapshot took a term index from its graph")
+            .counter("graph.a view of a transaction's snapshot took a relationship term index from its graph")
             .counter("graph.a view's text index was built: its graph holds none")
             .counter("graph.a view's text index was built: a writer of its graph did not settle")
             .counter("graph.a view's text index was built: its graph's log began after the snapshot")
@@ -42974,6 +45682,7 @@ impl Subsystem for GraphLayer {
             .counter("graph.a view kept a table whose base its graph let go: within its part counted whole")
             .counter("graph.a view's memos of the tables it let go were retired")
             .counter("graph.a view left a hop to find whether its types have relationships")
+            .counter("graph.a hop was left to find whether its types have relationships: no counts yet")
             .counter("graph.a view's relationship count read its count store: a node is past the tables' bound")
             .counter("graph.a view's count store was built from the stored versions")
             .counter("graph.a view's label histogram was counted from the memberships it takes")
@@ -43020,18 +45729,25 @@ impl Subsystem for GraphLayer {
             .counter("graph.hop count estimated by sampling")
             .counter("graph.a pattern was beyond the restriction extractor")
             .counter("graph.predicate restrictions recorded")
-            .counter("graph.a transaction's restrictions reached their cap")
+            .counter("graph.a restriction past the cap held by the print of its values")
             .counter("graph.predicate restrictions recorded per row")
+            .counter("graph.a start was registered by its WHERE's equality")
             // Ledger L-2521: past the cap, a kept scan's rows register their
             // label whole.
             .counter("graph.a restriction of a label whole recorded past the cap")
             .counter("graph.a quiet graph's point below the horizon was read at the horizon")
             .counter("graph.snapshots pinned")
+            .counter("graph.snapshot pins ended by an ENCRYPT")
+            .counter("graph.pins refused for the graphs their realm's pins keep open")
             .counter("graph.snapshot read through a pinned view")
             .counter("graph.transaction replayed its changes at commit")
             .counter("graph.rel-driven seed walked the adjacency table")
             .counter("graph.rel-driven seed scanned the whole partition")
             .counter("graph.bfs forward trees built")
+            .counter("algo.a weight encrypted as the projection was built was refused")
+            .counter("graph.bfs forward tree past the trees' bound was served and not kept")
+            .counter("graph.bfs forward trees let go of for the room of another")
+            .counter("graph.bfs forward trees let go of under memory pressure")
             .counter("graph.adjacency unminted type yields no edges")
             .counter("graph.adjacency visit served by a table")
             .counter("graph.adjacency table build ended by a stop")
@@ -43073,7 +45789,12 @@ impl Subsystem for GraphLayer {
             .counter("graph.relationship property values not kept: too few to file")
             .counter("graph.relationship property values kept for the next statement")
             .counter("graph.relationship property values not kept: over budget")
+            .counter("graph.relationship property values not kept: no room beside their statement")
+            .counter("graph.relationship property values made into a column to keep")
+            .counter("graph.relationship property values let go of under memory pressure")
             .counter("graph.column record-gather split across the executor")
+            .counter("graph.column record-gather split, and read by its own thread alone")
+            .counter("graph.column gather's run not begun after one that failed")
             .counter("graph.column presence point-gather split across the executor")
             .counter("graph.relationship reads split across the executor")
             // Counted in pipeline.rs.
@@ -43112,6 +45833,23 @@ impl Subsystem for GraphLayer {
             .counter("interp.pipeline group fold kept serial: a site does not merge exactly")
             .counter("interp.pipeline group fold ran on the executor")
             .counter("interp.pipeline hop runs")
+            .counter("interp.pipeline first rows behind a set gathered")
+            .counter("interp.pipeline first rows behind a set gathered a part at a time")
+            .counter("interp.pipeline rows sorted for the first rows behind a set")
+            .counter("interp.pipeline first rows: no cost is known, every end is gathered")
+            .counter("interp.pipeline first rows: a gather of every end was reckoned at, in entries")
+            .counter("interp.pipeline first rows: a walk of the index was reckoned at, in entries")
+            .counter("interp.pipeline first rows: the ends were counted, the walk is by averages")
+            .counter("interp.pipeline first rows: the ends were sampled, the walk is by averages")
+            .counter("interp.pipeline first rows: no index is at hand")
+            .counter("interp.pipeline first rows: the walk was given up, every end is gathered")
+            .counter("interp.pipeline first rows: an end moved as the index was walked, every end is gathered")
+            .counter("interp.pipeline first rows behind a set by an index")
+            .counter("interp.pipeline rows made by a walk that was given up")
+            .counter("interp.pipeline first rows: an index was asked for, the gathers having paid for it")
+            .counter("interp.pipeline index-ordered topk had its index built within its statement")
+            .counter("interp.pipeline a carried set aggregated in its RETURN")
+            .counter("interp.pipeline ends read once for their conditions and their order")
             .counter("interp.pipeline aggregate runs")
             .counter("interp.pipeline multistage runs")
             .counter("interp.pipeline join runs")
@@ -43122,12 +45860,59 @@ impl Subsystem for GraphLayer {
             .counter("interp.pipeline index-ordered topk declined: a winner lacks the end's label")
             .counter("interp.dispatch run_multistage")
             .counter("interp.pipeline top-k batched")
+            .counter("interp.pipeline a stage's rows dropped by a condition before its last hop")
             .counter("interp.pipeline date window declined a bound it cannot rank")
             .counter("interp.pipeline ic3 datewindow")
             .counter("interp.pipeline agg batched")
             .counter("interp.pipeline anchored hierarchy collect served a prelude")
             .counter("interp.dispatch run_pipeline")
             .counter("interp.dispatch run_join")
+            .counter("pipeline.projections left unfused for the size they would come to")
+            .counter("graph.a follower's replay met an entity the store has lost")
+            .counter("graph.a gather whose statement was stopped ended: another gathers its columns")
+            .counter("graph.a gather whose statement was stopped ended: memory stood at the refusal line")
+            .counter("graph.a small undeclared range index build was handed to the build thread as its statement stopped")
+            .counter("graph.a statement stopped while it waited for its turn to gather")
+            .counter("interp.far ends given up: a set would take too much of its statement's memory")
+            .counter("interp.far ends not asked: a condition could raise an error")
+            .counter("interp.far ends known before their hops")
+            .counter("interp.far ends learnt from their condition")
+            .counter("interp.far ends not learnt: they would cost too much beside what they save")
+            .counter("interp.far ends carried back over their hop")
+            .counter("interp.far ends given up as they were carried back")
+            .counter("interp.rows made by a hop from its ends that was given up")
+            .counter("interp.a hop was made from its ends")
+            .counter("planner.rows counted no further than a cost's limit")
+            .counter("planner.rows of many nodes were counted by a stride")
+            .counter("planner.rows of a few nodes were counted in the store")
+            .counter("planner.a side road's allowance was spent")
+            .counter("planner.a cost's number was wrong by more than its margin")
+            .counter("interp.distinct rows not sorted: their keys would take too much of the statement's memory")
+            .counter("interp.distinct rows found by sorting")
+            .counter("interp.distinct rows found by one bit an id")
+            .counter("interp.join rows matched by sorting")
+            .counter("graph.a read of columns held waited for a commit to end")
+            .counter("graph.a read of columns held waited for a commit in vain")
+            .counter("graph.a read of columns held did not wait for a commit: half the workers wait")
+            // A commit older than the window takes its turn to walk the store
+            // (ledger L-2773).
+            .counter("graph.a commit waited for its turn to walk")
+            .counter("graph.a commit was stopped while it waited for its turn to walk")
+            .counter("graph.a commit was refused: half the workers wait, and it would have waited to walk")
+            .counter("graph.a statement waited for the warm's reading of its column long enough")
+            .counter("graph.a whole-label gather held more than one and a half times its estimate")
+            .counter("graph.a whole-label gather waited for another's of its column")
+            .counter("graph.a whole-label gather waited for nothing: half the workers wait")
+            .counter("graph.a whole-label gather waited for room beside the gathers in flight")
+            .counter("graph.range index built where the store held no file of it")
+            .counter("graph.range index sidecar refused: its label's members could not be read")
+            .counter("graph.range index sidecar's header read beside writes")
+            .counter("interp.materialising hop to an end that is no node matched nothing")
+            .counter("interp.pipeline scalar prelude declined: a path starts from its value")
+            .counter("interp.shortest path from or to a null found nothing")
+            .counter("interp.streamed hop to an end that is no node matched nothing")
+            .counter("interp.walk of a relationship list outside its written bounds matched nothing")
+            .counter("interp.walk of a relationship list that is none matched nothing")
             .counter("pipeline.chain rerooted by property statistics")
             .counter("pipeline.chain rerooted for selectivity")
             .counter("pipeline.ordering chosen by peak search")
@@ -43244,36 +46029,69 @@ impl Subsystem for GraphLayer {
             .counter("graph.relationship vector index incrementally maintained")
             .counter("graph.relationship vector index built by another worker")
             .counter("graph.relationship vector index built")
+            .counter("graph.relationship term index still current")
+            .counter("graph.relationship term index incrementally maintained")
+            .counter("graph.relationship term index built by another worker")
+            .counter("graph.relationship term index built")
             // Counted only in a build with the `commit-word-levers` feature,
             // which tells a measurement arm's commits and executors from the
             // served path's: `levers` names them.
             .counter("graph.commit published through its publishing count")
             .counter("graph.commit counted by one increment, a measurement arm")
-            .counter("graph.a follower's replay met an entity the store has lost")
-            .counter("graph.a gather whose statement was stopped ended: another gathers its columns")
-            .counter("graph.a gather whose statement was stopped ended: memory stood at the refusal line")
-            .counter("graph.a small undeclared range index build was handed to the build thread as its statement stopped")
-            .counter("graph.a statement stopped while it waited for its turn to gather")
-            .counter("graph.a statement waited for the warm's reading of its column long enough")
-            .counter("graph.a whole-label gather held more than one and a half times its estimate")
-            .counter("graph.a whole-label gather waited for another's of its column")
-            .counter("graph.a whole-label gather waited for nothing: half the workers wait")
-            .counter("graph.a whole-label gather waited for room beside the gathers in flight")
-            .counter("graph.range index built where the store held no file of it")
-            .counter("graph.range index sidecar refused: its label's members could not be read")
-            .counter("graph.range index sidecar's header read beside writes")
-            .counter("interp.materialising hop to an end that is no node matched nothing")
-            .counter("interp.pipeline scalar prelude declined: a path starts from its value")
-            .counter("interp.shortest path from or to a null found nothing")
-            .counter("interp.streamed hop to an end that is no node matched nothing")
-            .counter("interp.walk of a relationship list outside its written bounds matched nothing")
-            .counter("interp.walk of a relationship list that is none matched nothing")
             .counter("graph.executor handed out carrying its statement")
             .counter("graph.executor handed out without its statement, a measurement arm")
             .gate(
                 Gate::new(
                     "a null property is ABSENT, not stored",
                     Canary::new("d3-a-null-set-is-stored"),
+                ),
+            )
+            .gate(
+                Gate::new(
+                    "betweenness over an undirected projection is halved, whichever way the projection was made",
+                    Canary::new("d3-a-projection-from-rows-forgets-it-is-undirected"),
+                ),
+            )
+            .gate(
+                Gate::new(
+                    "what a configuration names is held to the session in every form it is written in",
+                    Canary::new("g2-a-map-of-properties-names-none"),
+                )
+                .and_canary(Canary::new("g2-an-unread-configuration-is-let-by")),
+            )
+            .gate(
+                Gate::new(
+                    "a result kept for every session is computed from what is committed",
+                    Canary::new("d3-a-transactions-own-writes-are-kept-in-a-result"),
+                )
+                .and_canary(Canary::new("d3-a-projection-forgets-the-writes-it-was-built-over")),
+            )
+            .gate(
+                Gate::new(
+                    "an approximate search for the nearest nodes is made for a call that asks for one and for no \
+                     other, finds nine in ten of the nearest, answers the same at any width and is refused where its \
+                     steps come to more than the ceiling",
+                    Canary::new("d3-knn-approximate-the-steps-of-the-rounds-are-not-added-up"),
+                )
+                .and_canary(Canary::new("d3-knn-approximate-is-called-exact"))
+                .and_canary(Canary::new("d3-knn-approximate-a-round-asks-no-neighbours"))
+                .and_canary(Canary::new("d3-knn-approximate-answers-under-the-cutoff"))
+                .and_canary(Canary::new("d3-knn-approximate-draws-are-counted-before-they-are-refused")),
+            )
+            .gate(
+                Gate::new(
+                    "the relationships an algorithm's `write` makes of its pairs are one write: all of them or none, \
+                     and what they would hold is asked before the first",
+                    Canary::new("d3-similarity-write-each-relationship-is-kept-by-itself"),
+                )
+                .and_canary(Canary::new("d3-similarity-write-what-it-makes-is-not-priced"))
+                .and_canary(Canary::new("d3-similarity-write-hears-no-stop"))
+                .and_canary(Canary::new("d3-similarity-write-rows-that-ask-the-same-share-one")),
+            )
+            .gate(
+                Gate::new(
+                    "an algorithm's summary counts the relationships of the projection it ran over",
+                    Canary::new("d3-a-summary-counts-another-projections-relationships"),
                 ),
             )
             .gate(
@@ -43290,6 +46108,27 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-a-relationship-to-a-newer-node-is-a-missing-node"))
                 .and_canary(Canary::new("d3-an-identity-adopted-by-a-newer-node-is-a-missing-node"))
                 .and_canary(Canary::new("d3-a-scoped-delete-of-a-newer-relationship-is-lost")),
+            )
+            .gate(
+                Gate::new(
+                    "an A* route is the cheapest whatever unit its weights are in, and a node that is nowhere is \
+                     refused by name",
+                    Canary::new("d3-an-astar-estimate-is-the-bare-distance"),
+                )
+                .and_canary(Canary::new("d3-an-astar-node-without-a-place-is-passed-over"))
+                .and_canary(Canary::new("d3-an-astar-reads-places-nothing-held")),
+            )
+            .gate(
+                Gate::new(
+                    "ArticleRank and eigenvector centrality are the Graph Data Science library's, and a sampled \
+                     betweenness sums over the sources it drew, each once",
+                    Canary::new("d3-an-article-rank-shares-as-page-rank-does"),
+                )
+                .and_canary(Canary::new("d3-an-article-ranks-mean-is-of-weights"))
+                .and_canary(Canary::new("d3-an-eigenvector-leaves-out-its-own-score"))
+                .and_canary(Canary::new("d3-a-weighted-eigenvector-is-not-shared-out"))
+                .and_canary(Canary::new("d3-a-sample-draws-a-source-twice"))
+                .and_canary(Canary::new("d3-a-sample-is-priced-as-every-source")),
             )
             .gate(
                 Gate::new(
@@ -43477,13 +46316,851 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-l2636-the-aggregate-walk-has-no-backstop"))
                 .and_canary(Canary::new("d3-l2636-a-batch-past-its-room-is-not-halved"))
                 .and_canary(Canary::new("d3-l2636-a-road-has-no-backstop"))
+                .and_canary(Canary::new("d3-a-stages-condition-is-refused-for-its-columns"))
                 .and_canary(Canary::new("d3-l2636-a-gathering-gives-up-inside-a-read-that-gives-up"))
                 .and_canary(Canary::new("d3-l2636-an-aggregate-walk-batched-for-its-room-is-not-counted"))
                 .and_canary(Canary::new("d3-l2636-a-gathering-given-up-is-not-counted"))
                 .and_canary(Canary::new("d3-l2636-a-refused-gather-is-not-counted"))
                 .and_canary(Canary::new("d3-l2636-a-pipelines-wrapped-refusal-is-not-its-give-up"))
                 .and_canary(Canary::new("d3-l2636-a-note-declines-a-gathering-that-fits"))
-                .and_canary(Canary::new("d3-l2636-the-estimate-ignores-its-measure")),
+                .and_canary(Canary::new("d3-l2636-the-estimate-ignores-its-measure"))
+                .and_canary(Canary::new("d3-a-gathers-charge-ends-with-its-reading"))
+                .and_canary(Canary::new("d3-a-walks-gather-is-given-back-before-its-columns-are-kept")),
+            )
+            .gate(
+                Gate::new(
+                    "a transaction told there was no such node beside a commit that was visible and not yet recorded \
+                     as it began makes no second one: its looks are held from below the lowest such commit",
+                    Canary::new("d3-a-look-is-held-from-the-snapshot"),
+                )
+                .and_canary(Canary::new("d3-the-settled-mark-is-the-last-commit-under-way"))
+                .and_canary(Canary::new("d3-the-settled-mark-reads-the-clock-last"))
+                .and_canary(Canary::new("d3-what-is-below-the-snapshot-counts-as-tested"))
+                .and_canary(Canary::new("d3-a-retired-delete-below-the-snapshot-is-forgotten"))
+                .and_canary(Canary::new("d3-a-compaction-refuses-every-old-range"))
+                .and_canary(Canary::new("d3-what-was-told-of-a-node-is-held-from-the-snapshot"))
+                .and_canary(Canary::new("d3-a-retired-delete-of-a-key-told-is-forgotten")),
+            )
+            .gate(
+                Gate::new(
+                    "a MERGE makes no second node of a key another transaction made meanwhile, however many keys its \
+                     transaction asked for, under however many labels, and however many nodes were committed beside \
+                     it; and a key it did not ask for refuses nothing (ledger L-2770)",
+                    Canary::new("d3-l2770-a-predicate-past-the-cap-is-let-go"),
+                )
+                .and_canary(Canary::new("d3-l2770-a-label-is-held-whole-in-place-of-its-keys"))
+                .and_canary(Canary::new("d3-l2770-a-key-past-the-cap-is-held-under-another-rows-label"))
+                .and_canary(Canary::new("d3-l2770-two-equal-dates-print-differently"))
+                .and_canary(Canary::new("d3-l2770-a-large-delta-is-not-tested"))
+                .and_canary(Canary::new("d3-l2770-a-commit-beside-the-rounds-is-not-seen")),
+            )
+            .gate(
+                Gate::new(
+                    "a commit whose transaction is older than the store's commit window is tested against the store \
+                     itself for what was changed meanwhile, one walk at a time for a tenant, wherever a seal or a \
+                     compaction has put it, and is stopped with its statement; none goes untested (ledger L-2773)",
+                    Canary::new("d3-l2773-an-old-commit-is-let-through-untested"),
+                )
+                .and_canary(Canary::new("d3-l2773-the-walk-loads-the-sealed-set-before-the-tail"))
+                .and_canary(Canary::new("d3-l2773-the-walk-counts-as-tested-what-came-as-it-ran"))
+                .and_canary(Canary::new("d3-l2773-a-node-that-was-labelled-since-is-no-phantom"))
+                .and_canary(Canary::new("d3-l2773-a-commit-past-its-last-round-is-let-through"))
+                .and_canary(Canary::new("d3-l2773-a-walk-holds-the-commit-latch"))
+                .and_canary(Canary::new("d3-l2773-an-old-commit-is-validated-twice"))
+                .and_canary(Canary::new("d3-l2774-what-is-compared-ahead-is-held-uncounted"))
+                .and_canary(Canary::new("d3-l2770-a-name-without-a-token-is-joined-first"))
+                .and_canary(Canary::new("d3-l2774-the-comparisons-ask-no-clock"))
+                .and_canary(Canary::new("d3-l2774-the-comparisons-and-the-deletes-have-a-budget-each"))
+                .and_canary(Canary::new("d3-l2774-a-comparison-speaks-for-a-later-version"))
+                .and_canary(Canary::new("d3-l2773-a-node-that-matched-already-is-a-phantom"))
+                .and_canary(Canary::new("d3-l2773-a-tenant-walks-twice-at-once"))
+                .and_canary(Canary::new("d3-l2773-a-commit-that-walks-hears-no-stop"))
+                .and_canary(Canary::new("d3-l2774-an-old-read-is-never-stale"))
+                .and_canary(Canary::new("d3-l2775-a-merge-is-not-held-to-what-is-read-after-it"))
+                .and_canary(Canary::new("d3-l2775-a-merges-found-node-may-stop-being-it")),
+            )
+            .gate(
+                Gate::new(
+                    "what a WHERE says of a hop's relationship alone is asked of the relationships before a row is \
+                     made of any, and changes nothing of the answer: an OPTIONAL MATCH keeps its null row, an error \
+                     is the WHERE's to raise, a condition that draws is drawn once, a transaction's commit is tested \
+                     against what it was, and a first hop's survivors serve no other condition (ledger L-2777)",
+                    Canary::new("d3-l2777-a-relationships-condition-waits-for-its-row"),
+                )
+                .and_canary(Canary::new("d3-l2777-a-condition-that-raises-refuses-its-relationship"))
+                .and_canary(Canary::new("d3-l2777-a-refused-relationship-is-not-in-the-read-set"))
+                .and_canary(Canary::new("d3-l2777-the-end-of-a-refused-relationship-is-not-in-the-read-set"))
+                .and_canary(Canary::new("d3-l2777-a-condition-that-draws-is-asked-at-the-hop"))
+                .and_canary(Canary::new("d3-l2777-a-first-hops-survivors-serve-another-condition"))
+                .and_canary(Canary::new("d3-l2777-a-writers-path-turned-round-is-not-asked")),
+            )
+            .gate(
+                Gate::new(
+                    "the properties a statement reads of a hop's relationships are taken from one read of each \
+                     record, and each is what its own read gives, whichever of them were kept before (ledger L-2777)",
+                    Canary::new("d3-l2777-each-property-reads-its-records-again"),
+                )
+                .and_canary(Canary::new("d3-l2777-what-the-first-property-lacks-is-read-for-all"))
+                .and_canary(Canary::new("d3-l2777-a-column-a-gather-lacks-reads-as-null")),
+            )
+            .gate(
+                Gate::new(
+                    "a statement that aggregates what its MATCHes bind and then works on those rows alone has its \
+                     first aggregate offered to the recognisers by itself, and answers as the general road does \
+                     (ledger L-2777)",
+                    Canary::new("d3-l2777-an-aggregate-over-an-aggregate-is-refused-whole"),
+                )
+                .and_canary(Canary::new("d3-l2777-the-first-aggregates-where-is-lost"))
+                .and_canary(Canary::new("d3-l2777-a-first-aggregate-reads-its-groups-whole")),
+            )
+            .gate(
+                Gate::new(
+                    "what a statement spends reading every relationship of a type, and reading nodes' rows no \
+                     adjacency table serves, is told by names of their own (ledger L-2782)",
+                    Canary::new("d3-l2782-a-population-is-told-as-a-table"),
+                )
+                .and_canary(Canary::new("d3-l2782-rows-read-with-no-table-are-told-as-a-table")),
+            )
+            .gate(
+                Gate::new(
+                    "the properties a statement reads of many nodes close together in a paged store are read from \
+                     one read of each record over the executor, a few small ones on one thread by a walk, and each \
+                     road answers alike: rows, order, ties and nulls (ledger L-2779)",
+                    Canary::new("d3-l2779-each-sort-key-walks-the-span-by-itself"),
+                )
+                .and_canary(Canary::new("d3-l2779-a-walk-that-will-decline-is-begun"))
+                .and_canary(Canary::new("d3-l2779-small-records-on-one-thread-are-gathered"))
+                .and_canary(Canary::new("d3-l2779-a-gathered-key-is-filed-under-anothers-name")),
+            )
+            .gate(
+                Gate::new(
+                    "a seek's rows are read from their records a batch at a time, over the executor, and answer as \
+                     rows read one at a time do: in the seek's order, a node that is gone left out, a record that does \
+                     not decode refusing only a statement that reaches it, a transaction's own writes and reads \
+                     as before (ledger L-2779)",
+                    Canary::new("d3-l2779-a-seeks-rows-are-read-one-at-a-time"),
+                )
+                .and_canary(Canary::new("d3-l2779-a-batchs-rows-are-handed-on-in-id-order"))
+                .and_canary(Canary::new("d3-l2779-a-limit-reads-the-most-at-once"))
+                .and_canary(Canary::new("d3-l2779-neither-net-notes-a-counted-row"))
+                .and_canary(Canary::new("d3-l2779-a-batchs-helpers-read-without-the-sessions-rights")),
+            )
+            .gate(
+                Gate::new(
+                    "a page read in a composite's order is the page ORDER BY gives: no node of the range left out, ties \
+                     by id, each record held to the key it was found by and to what its session may see, and nothing \
+                     read past the page (ledger L-2780)",
+                    Canary::new("d3-l2780-a-group-of-equal-keys-is-read-backwards"),
+                )
+                .and_canary(Canary::new("d3-l2780-a-node-the-index-leaves-out-is-not-missed"))
+                .and_canary(Canary::new("d3-l2780-a-date-is-taken-for-a-string"))
+                .and_canary(Canary::new("d3-l2780-a-moved-node-stays-on-its-page"))
+                .and_canary(Canary::new("d3-l2780-a-page-reads-past-its-end"))
+                .and_canary(Canary::new("d3-a-page-of-strings-alone-lacks-a-node-its-key-names"))
+                .and_canary(Canary::new("d3-l2780-a-page-is-ordered-by-what-its-session-may-not-read"))
+                .and_canary(Canary::new("d3-l2780-a-page-is-not-in-the-read-set"))
+                .and_canary(Canary::new("d3-l2780-a-zero-byte-ends-a-value"))
+                .and_canary(Canary::new("d3-l2780-a-page-asks-the-first-index-alone"))
+                .and_canary(Canary::new("d3-l2780-a-value-with-a-subquery-is-taken-for-a-constant")),
+            )
+            .gate(
+                Gate::new(
+                    "a page read in the order of a declared index is the sort's from either end, over one property or \
+                     several, whatever kinds stand in it and whatever nodes lack it",
+                    Canary::new("d3-a-page-has-its-kinds-as-the-index-files-them"),
+                )
+                .and_canary(Canary::new("d3-a-labels-page-forgets-the-nodes-that-lack-the-key"))
+                .and_canary(Canary::new("d3-a-page-ends-among-the-zeroes"))
+                .and_canary(Canary::new("d3-a-page-orders-the-zeroes-by-the-next-key"))
+                .and_canary(Canary::new("d3-a-page-counts-other-labels-nodes-for-its-own"))
+                .and_canary(Canary::new("d3-a-page-of-a-beginning-is-read-from-the-first-text"))
+                .and_canary(Canary::new("d3-a-page-is-looked-for-along-a-label-whose-nodes-a-list-names"))
+                .and_canary(Canary::new("d3-a-page-is-looked-for-along-a-label-where-a-bound-names-few"))
+                .and_canary(Canary::new("d3-a-bound-on-another-key-is-counted-to-a-fixed-end"))
+                .and_canary(Canary::new("d3-a-bound-on-another-key-is-counted-past-what-decides"))
+                .and_canary(Canary::new("d3-an-index-hidden-from-a-session-chooses-its-road"))
+                .and_canary(Canary::new("d3-a-composite-has-two-great-whole-numbers-under-one-key"))
+                .and_canary(Canary::new("d3-a-page-looks-through-its-keys-and-hears-no-stop"))
+                .and_canary(Canary::new("d3-a-view-reads-pages-its-graph-was-told-not-to")),
+            )
+            .gate(
+                Gate::new(
+                    "a declared index over a property of relationships gives a pattern the rows the walk of their type \
+                     gives, to a transaction what was there as it began, and to its commit what the walk would",
+                    Canary::new("d3-a-relationship-changed-since-a-transaction-began-is-missed"),
+                )
+                .and_canary(Canary::new("d3-a-relationship-index-takes-one-change-of-many"))
+                .and_canary(Canary::new("d3-a-columnar-stage-reads-a-type-past-its-index"))
+
+                .and_canary(Canary::new("d3-a-named-nodes-write-is-held-to-every-relationship"))
+                .and_canary(Canary::new("d3-everyone-folds-a-relationship-index-at-once"))
+                .and_canary(Canary::new("d3-a-view-seeks-by-an-index-that-was-dropped"))
+                .and_canary(Canary::new("d3-a-seek-of-relationships-registers-its-candidates-alone"))
+                .and_canary(Canary::new("d3-a-relationship-index-is-sought-over-an-encrypted-property"))
+                .and_canary(Canary::new("d3-a-relationship-index-asks-every-holder-of-its-property"))
+                .and_canary(Canary::new("d3-the-reclaim-is-not-told-of-a-relationship-index"))
+                .and_canary(Canary::new("d3-the-reclaim-takes-a-relationship-index-a-statement-holds"))
+                .and_canary(Canary::new("d3-a-shred-leaves-a-relationship-index"))
+                .and_canary(Canary::new("d3-a-relationship-index-in-the-making-outlives-a-shred"))
+                .and_canary(Canary::new("d3-a-statement-makes-the-index-its-thread-is-there-for"))
+                .and_canary(Canary::new("d3-a-relationship-index-made-across-a-refused-read-is-kept"))
+                .and_canary(Canary::new("d3-one-nodes-relationships-wait-for-the-index-of-all"))
+                .and_canary(Canary::new("d3-a-point-past-the-last-step-is-at-the-first"))
+                .and_canary(Canary::new("d3-a-reach-at-the-180th-meridian-ends-there"))
+                .and_canary(Canary::new("d3-a-point-that-moved-since-a-transaction-began-is-missed"))
+                .and_canary(Canary::new("d3-a-point-index-is-sought-where-no-point-is-an-answer"))
+                .and_canary(Canary::new("d3-a-measure-of-what-is-no-point-is-an-error"))
+                .and_canary(Canary::new("d3-a-measure-is-refused-by-its-signature"))
+                .and_canary(Canary::new("d3-a-shred-leaves-a-point-index"))
+                .and_canary(Canary::new("d3-every-row-is-asked-of-the-first-rows-place"))
+                .and_canary(Canary::new("d3-a-statement-is-cut-for-a-point-index-no-one-asks"))
+                .and_canary(Canary::new("d3-a-point-index-far-from-its-points-is-kept"))
+                .and_canary(Canary::new("d3-a-fold-of-an-index-hears-no-stop"))
+                .and_canary(Canary::new("d3-a-statement-folds-what-its-thread-is-there-for"))
+                .and_canary(Canary::new("d3-a-cache-a-shred-does-not-know-of-is-named"))
+                .and_canary(Canary::new("d3-a-shred-leaves-the-pins"))
+                .and_canary(Canary::new("d3-a-shred-leaves-what-a-gather-noted"))
+                .and_canary(Canary::new("d3-a-range-of-an-index-ends-before-its-bound")),
+            )
+            .gate(
+                Gate::new(
+                    "a MATCH of repeated paths holds for its commit where a path starts, every relationship that leaves a \
+                     node it stood at, and what it read and turned down",
+                    Canary::new("d3-paths-a-repeated-parts-first-node-is-not-the-start"),
+                )
+                .and_canary(Canary::new("d3-paths-a-start-that-says-nothing-is-not-held"))
+                .and_canary(Canary::new("d3-paths-a-condition-fixes-no-start"))
+                .and_canary(Canary::new("d3-paths-a-hop-of-a-length-is-held-by-its-end")),
+            )
+            .gate(
+                Gate::new(
+                    "COLLECT { .. }, and a COUNT { .. } over a UNION, is read whole by everything that reads an expression: \
+                     what a session may see and read of it, what it names, what it holds in memory; and a UNION in \
+                     it tells its rows apart as a statement's does",
+                    Canary::new("d3-collect-is-not-rewritten-for-access"),
+                )
+                .and_canary(Canary::new("d3-collect-reads-a-denied-property-as-absent"))
+                .and_canary(Canary::new("d3-collect-of-an-encrypted-value-is-plain"))
+                .and_canary(Canary::new("d3-collect-hides-the-names-it-reads-from-a-pin"))
+                .and_canary(Canary::new("d3-collect-is-passed-by-in-a-pin"))
+                .and_canary(Canary::new("d3-collect-touches-no-encrypted-property"))
+                .and_canary(Canary::new("d3-collect-walks-from-another-namespaces-node"))
+                .and_canary(Canary::new("d3-collect-reads-names-nobody-is-told-of"))
+                .and_canary(Canary::new("d3-collect-demands-nothing-of-its-row"))
+                .and_canary(Canary::new("d3-an-arm-of-a-count-may-write"))
+                .and_canary(Canary::new("d3-collect-union-keeps-equal-rows"))
+                .and_canary(Canary::new("d3-collect-union-tells-by-one-column"))
+                .and_canary(Canary::new("d3-collect-union-of-encrypted-values-is-no-use"))
+                .and_canary(Canary::new("d3-a-column-with-no-name-is-computed-from-nothing"))
+                .and_canary(Canary::new("d3-the-arms-of-a-collect-are-each-within-the-budget"))
+                .and_canary(Canary::new("d3-collect-keeps-its-values-uncounted"))
+                .and_canary(Canary::new("d3-collect-counts-a-node-as-its-place"))
+                .and_canary(Canary::new("d3-collect-union-remembers-uncounted")),
+            )
+            .gate(
+                Gate::new(
+                    "what a body looks for by a map is held to its transaction's commit, once however many rows run it, \
+                     and a label it only names is not",
+                    Canary::new("d3-what-a-body-looks-for-is-on-no-record"),
+                )
+                .and_canary(Canary::new("d3-a-body-holds-every-label-it-names"))
+                .and_canary(Canary::new("d3-a-body-registers-its-start-for-every-row"))
+                .and_canary(Canary::new("d3-a-start-of-a-value-worked-out-is-on-no-record"))
+                .and_canary(Canary::new("d3-a-bodys-start-is-worked-out-for-every-row"))
+                .and_canary(Canary::new("d3-a-bodys-start-keeps-its-values-uncharged")),
+            )
+            .gate(
+                Gate::new(
+                    "a table of every degree is built once the direct answers have cost as much, by one asker",
+                    Canary::new("d3-a-degree-table-is-bought-by-questions-and-not-by-rows"),
+                )
+                .and_canary(Canary::new("d3-the-direct-answers-pay-nothing"))
+                .and_canary(Canary::new("d3-a-statement-over-few-nodes-builds-for-all"))
+                .and_canary(Canary::new("d3-two-build-one-degree-table"))
+                .and_canary(Canary::new("d3-a-degree-table-is-bought-at-a-price-long-past"))
+                .and_canary(Canary::new("d3-a-statement-builds-the-degree-table-others-paid-for"))
+                .and_canary(Canary::new("d3-who-asks-for-a-degree-table-reads-for-nothing"))
+                .and_canary(Canary::new("d3-a-hops-count-by-direct-answers-hears-no-stop")),
+            )
+            .gate(
+                Gate::new(
+                    "a hop from a few nodes reads their relationships, and builds and gathers nothing of the others",
+                    Canary::new("d3-three-nodes-relationships-are-looked-for-among-all"),
+                )
+                .and_canary(Canary::new("d3-a-table-of-all-is-built-for-a-few-nodes"))
+                .and_canary(Canary::new("d3-a-table-of-all-is-built-to-price-an-order-nobody-takes"))
+                .and_canary(Canary::new("d3-a-few-nodes-named-before-their-hop-are-not-a-few"))
+                .and_canary(Canary::new("d3-a-nodes-relationships-are-counted-to-the-last")),
+            )
+            .gate(
+                Gate::new(
+                    "a hop to a few ends from a start left alone begins at the ends, by cost, in the walk's order",
+                    Canary::new("d3-a-hop-to-a-few-ends-reads-every-relationship"),
+                )
+                .and_canary(Canary::new("d3-the-few-ends-relationships-come-in-their-own-order"))
+                .and_canary(Canary::new("d3-a-relationship-between-two-of-the-few-is-met-twice"))
+                .and_canary(Canary::new("d3-ends-with-many-relationships-are-few"))
+                .and_canary(Canary::new("d3-the-key-of-the-far-end-is-not-asked"))
+                .and_canary(Canary::new("d3-a-store-just-opened-is-counted-whole-for-a-few-ends"))
+                .and_canary(Canary::new("d3-two-of-one-type-between-the-same-two-change-places"))
+                .and_canary(Canary::new("d3-a-start-walked-in-parts-is-taken-for-one-row"))
+                .and_canary(Canary::new("d3-a-hop-counts-a-graph-just-opened-for-its-types")),
+            )
+            .gate(
+                Gate::new(
+                    "an adjacency table is built once the hops without it have read as much of the store as its build",
+                    Canary::new("d3-an-adjacency-table-is-bought-by-questions-and-not-by-rows"),
+                )
+                .and_canary(Canary::new("d3-the-hops-without-a-table-pay-nothing"))
+                .and_canary(Canary::new("d3-an-adjacency-table-past-the-budget-is-begun-again-and-again")),
+            )
+            .gate(
+                Gate::new(
+                    "the nearest nodes are the nearest, by values that are there, and priced before they are read",
+                    Canary::new("d3-a-lacking-value-is-nothing"),
+                )
+                .and_canary(Canary::new("d3-a-lists-length-is-not-priced-when-it-is-known"))
+                .and_canary(Canary::new("d3-the-first-list-read-says-what-the-others-are"))
+                .and_canary(Canary::new("d3-the-nearest-nodes-are-on-no-meter")),
+            )
+            .gate(Gate::new(
+                "a walk of relationships reads no start of one whose end is not the pattern's",
+                Canary::new("d3-a-start-is-read-of-a-relationship-that-leads-elsewhere"),
+            ))
+            .gate(
+                Gate::new(
+                    "a row is judged by the values it is made of, and a label by the members it has",
+                    Canary::new("d3-a-row-is-judged-by-a-later-commits-values"),
+                )
+                .and_canary(Canary::new("d3-a-row-read-after-it-was-found-is-not-judged-again"))
+                .and_canary(Canary::new("d3-a-page-a-commit-took-a-row-from-is-given-short"))
+                .and_canary(Canary::new("d3-a-node-deleted-as-columns-are-lined-up-is-counted"))
+                .and_canary(Canary::new("d3-each-wait-for-a-commit-has-the-whole-price")),
+            )
+            .gate(
+                Gate::new(
+                    "a statement waits for a commit once, by the price of its walk, its clock and its stop",
+                    Canary::new("d3-a-statement-walks-at-once-beside-a-commit"),
+                )
+                .and_canary(Canary::new("d3-a-statement-waits-for-a-commit-again-and-again"))
+                .and_canary(Canary::new("d3-a-wait-for-a-commit-has-no-clock"))
+                .and_canary(Canary::new("d3-a-wait-for-a-commit-hears-no-stop"))
+                .and_canary(Canary::new("d3-every-worker-may-wait-for-a-commit")),
+            )
+            .gate(
+                Gate::new(
+                    "a column is lined up, and one let go of freed, with the column cache's lock let go",
+                    Canary::new("d3-a-copy-is-put-back-over-another-column"),
+                )
+                .and_canary(Canary::new("d3-a-column-is-lined-up-under-the-lock-again"))
+                .and_canary(Canary::new("d3-a-reader-that-waited-its-turn-lines-the-column-up-again"))
+                .and_canary(Canary::new("d3-a-reader-that-waits-its-turn-hears-no-stop"))
+                .and_canary(Canary::new("d3-the-turn-may-be-asked-for-under-the-columns-lock"))
+                .and_canary(Canary::new("d3-a-commit-frees-what-it-let-go-of-before-it-ends"))
+                .and_canary(Canary::new("d3-a-column-being-freed-is-counted-as-gone")),
+            )
+            .gate(
+                Gate::new(
+                    "how long a commit publishes is told, and what of it waited for the column cache's lock",
+                    Canary::new("d3-a-commit-is-timed-once-it-has-published"),
+                )
+                .and_canary(Canary::new("d3-a-direct-write-is-timed-a-row"))
+                .and_canary(Canary::new("d3-a-publishers-wait-for-the-column-cache-is-not-told")),
+            )
+            .gate(
+                Gate::new(
+                    "a statement refused with its columns cold is refused with them warm",
+                    Canary::new("d3-a-refusal-behind-a-false-is-lost-once-columns-are-held"),
+                )
+                .and_canary(Canary::new("d3-a-fold-over-held-columns-loses-a-refusal"))
+                .and_canary(Canary::new("d3-a-note-pending-is-told-as-not-held"))
+                .and_canary(Canary::new("d3-copies-lost-to-commits-are-told-as-not-held")),
+            )
+            .gate(
+                Gate::new(
+                    "a condition asked of the rows left alive has the columns it reads and no other",
+                    Canary::new("d3-a-later-condition-is-gathered-every-column"),
+                )
+                .and_canary(Canary::new("d3-a-later-condition-is-gathered-other-rows")),
+            )
+            .gate(
+                Gate::new(
+                    "whole columns copied for a statement, and conditions asked one node at a time, are told by name",
+                    Canary::new("d3-a-column-lined-up-is-told-as-nothing"),
+                )
+                .and_canary(Canary::new("d3-conditions-asked-one-node-at-a-time-are-told-as-nothing")),
+            )
+            .gate(
+                Gate::new(
+                    "why a held column was not lined up for a statement is told",
+                    Canary::new("d3-a-column-not-lined-up-is-told-without-its-reason"),
+                )
+                .and_canary(Canary::new("d3-a-column-behind-a-publishing-commit-is-told-as-not-held")),
+            )
+            .gate(
+                Gate::new(
+                    "a walk's members are judged by batches as one at a time: the same rows and the same errors",
+                    Canary::new("d3-a-batch-answers-for-an-error"),
+                )
+                .and_canary(Canary::new("d3-the-batches-heed-no-switch"))
+                .and_canary(Canary::new("d3-a-batch-ends-a-row-at-an-unknown"))
+                .and_canary(Canary::new("d3-a-batch-hides-what-is-of-the-statement"))
+                .and_canary(Canary::new("d3-a-column-held-back-has-its-label-judged-one-at-a-time"))
+                .and_canary(Canary::new("d3-what-is-judged-one-at-a-time-is-not-counted")),
+            )
+            .gate(
+                Gate::new(
+                    "a DISTINCT ordered by its items' names is ordered by what the columns hold",
+                    Canary::new("d3-a-distinct-is-ordered-by-the-node-its-column-hides"),
+                )
+                .and_canary(Canary::new("d3-a-distinct-by-its-items-name-is-left-to-the-rows")),
+            )
+            .gate(
+                Gate::new(
+                    "two nodes are alike by what they share, the best pairs asked for, priced and stoppable",
+                    Canary::new("d3-a-shared-neighbour-is-left-out-of-the-price"),
+                )
+                .and_canary(Canary::new("d3-a-stop-is-not-heard-inside-a-nodes-row"))
+                .and_canary(Canary::new("d3-the-rows-of-pairs-are-not-priced"))
+                .and_canary(Canary::new("d3-the-nodes-compared-are-on-no-meter"))
+                .and_canary(Canary::new("d3-a-bottomn-of-nought-hides-topn"))
+                .and_canary(Canary::new("d3-a-weighted-pair-shares-the-greater-weight")),
+            )
+            .gate(
+                Gate::new(
+                    "what a search of paths holds is on its statement's meter, and nothing it let go of",
+                    Canary::new("d3-paths-memory-a-kept-node-is-not-charged"),
+                )
+                .and_canary(Canary::new("d3-paths-memory-a-node-let-go-of-stays-charged"))
+                .and_canary(Canary::new("d3-paths-memory-gathered-relationships-are-not-charged"))
+                .and_canary(Canary::new("d3-paths-memory-a-searchs-tables-are-not-charged"))
+                .and_canary(Canary::new("d3-paths-memory-the-rows-of-the-paths-before-are-not-charged"))
+                .and_canary(Canary::new("d3-paths-memory-a-written-relationship-is-left-out")),
+            )
+            .gate(
+                Gate::new(
+                    "an algorithm's rows are on its statement's meter, and its source is the node that was named",
+                    Canary::new("d3-the-rows-of-an-algorithms-stream-are-on-no-meter"),
+                )
+                .and_canary(Canary::new("d3-a-source-node-goes-through-a-float")),
+            )
+            .gate(
+                Gate::new(
+                    "a row a CALL of an algorithm binds has room for its names and no more, is told at what it holds, and \
+                     is the row it always was; and PageRank is priced at the lists it keeps",
+                    Canary::new("d3-call-row-room-a-row-has-room-for-more-names"),
+                )
+                .and_canary(Canary::new("d3-call-row-room-a-row-is-told-at-half"))
+                .and_canary(Canary::new("d3-call-row-room-a-copys-names-are-the-other-way-about"))
+                .and_canary(Canary::new("d3-call-row-room-pagerank-is-priced-at-two-lists")),
+            )
+            .gate(Gate::new(
+                "what a column reads beside its aggregates is a column of its own, or the statement is refused whatever the \
+                 graph holds",
+                Canary::new("d3-a-column-reads-what-it-is-not-grouped-by"),
+            )
+            .and_canary(Canary::new("d3-a-column-of-a-body-reads-what-it-is-not-grouped-by"))
+            .and_canary(Canary::new("d3-a-name-from-around-a-body-is-refused"))
+            .and_canary(Canary::new("d3-a-name-a-body-makes-anew-passes-for-the-one-from-around"))
+            .and_canary(Canary::new("d3-a-name-from-around-is-gone-where-a-body-finds-nothing"))
+            .and_canary(Canary::new("d3-a-body-in-a-body-stands-on-the-outer-ones-names")))
+            .gate(
+                Gate::new(
+                    "a name chosen at run time does what the same name written does: in what a session may and what is \
+                     encrypted, for each row its own, and no more new ones than a bound",
+                    Canary::new("d3-names-of-the-first-row-serve-every-row"),
+                )
+                .and_canary(Canary::new("d3-a-drawn-name-is-drawn-once"))
+                .and_canary(Canary::new("d3-a-later-row-misses-what-an-earlier-one-wrote"))
+                .and_canary(Canary::new("d3-the-clauses-after-miss-what-named-rows-wrote"))
+                .and_canary(Canary::new("d3-a-chosen-names-row-reads-a-list-as-it-was"))
+                .and_canary(Canary::new("d3-chosen-names-are-added-without-bound"))
+                .and_canary(Canary::new("d3-two-unnamed-nodes-of-any-label-are-one"))
+                .and_canary(Canary::new("d3-a-match-that-names-nothing-is-one-row"))
+                .and_canary(Canary::new("d3-a-look-by-a-rows-name-is-on-no-record"))
+                .and_canary(Canary::new("d3-a-where-beside-a-rows-name-is-on-no-record"))
+                .and_canary(Canary::new("d3-a-merges-chosen-type-is-none"))
+                .and_canary(Canary::new("d3-a-hidden-session-makes-by-a-rows-name"))
+                .and_canary(Canary::new("d3-a-denied-property-is-written-by-a-rows-name"))
+                .and_canary(Canary::new("d3-a-denied-property-gives-a-name"))
+                .and_canary(Canary::new("d3-an-encrypted-value-gives-a-name"))
+                .and_canary(Canary::new("d3-an-encrypted-property-is-removed-by-a-rows-name"))
+                .and_canary(Canary::new("d3-a-plan-is-made-without-the-open-name")),
+            )
+            .gate(
+                Gate::new(
+                    "what a thread keeps for one statement's speed goes as the statement ends, what it folded of a \
+                     transaction's writes as that ends, and nothing is kept on a thread that nobody has looked at",
+                    Canary::new("d3-thread-memos-a-statements-end-leaves-them"),
+                )
+                .and_canary(Canary::new("d3-thread-memos-a-kept-thread-keeps-another-runs"))
+                .and_canary(Canary::new("d3-thread-memos-a-thread-local-nobody-looked-at"))
+                .and_canary(Canary::new("d3-thread-memos-an-idle-worker-keeps-a-transactions-folds"))
+                .and_canary(Canary::new("d3-thread-memos-a-transactions-folds-stay-past-its-commit")),
+            )
+            .gate(
+                Gate::new(
+                    "a statement keeps the last tree of a shortest path that its graph could not, for its rows from \
+                     the same start, until a relationship is written or it ends",
+                    Canary::new("d3-shortest-memory-2-every-row-walks-again"),
+                )
+                .and_canary(Canary::new("d3-shortest-memory-2-a-tree-from-before-a-write-serves"))
+                .and_canary(Canary::new("d3-shortest-memory-2-the-last-tree-stays-past-its-statement"))
+                .and_canary(Canary::new("d3-shortest-memory-2-a-tree-put-out-is-taken-for-the-statements")),
+            )
+            .gate(
+                Gate::new(
+                    "what a statement keeps for its own speed is on its meter, takes no more than three quarters of its \
+                     share and never has it refused; and a graph's sets of known hop ends are bounded and the reclaim's",
+                    Canary::new("d3-thread-memos-a-memo-takes-the-whole-share"),
+                )
+                .and_canary(Canary::new("d3-thread-memos-a-statement-is-refused-for-its-memo"))
+                .and_canary(Canary::new("d3-thread-memos-a-give-up-forgets-what-was-too-large"))
+                .and_canary(Canary::new("d3-thread-memos-what-a-row-still-reads-is-on-no-count"))
+                .and_canary(Canary::new("d3-thread-memos-known-ends-without-a-bound")),
+            )
+            .gate(
+                Gate::new(
+                    "the projections graph algorithms ran over are in the memory report, held to one bound for the \
+                     process by a sixteenth of its memory, and let go of under pressure, once their graph has committed \
+                     and for another's room, never of a realm that holds less than its part",
+                    Canary::new("d3-kept-projections-are-in-no-report"),
+                )
+                .and_canary(Canary::new("d3-kept-projections-stay-under-pressure"))
+                .and_canary(Canary::new("d3-kept-projections-are-taken-from-under-a-statement"))
+                .and_canary(Canary::new("d3-kept-projections-stand-past-their-commit"))
+                .and_canary(Canary::new("d3-kept-projections-have-a-bound-for-each-graph-alone"))
+                .and_canary(Canary::new("d3-kept-projections-a-busy-realm-pushes-out-a-quiet-one"))
+                .and_canary(Canary::new("d3-kept-projections-go-in-the-order-they-came"))
+                .and_canary(Canary::new("d3-kept-projections-one-nobody-is-served-takes-a-place"))
+                .and_canary(Canary::new("d3-kept-projections-take-a-quarter-of-the-memory")),
+            )
+            .gate(
+                Gate::new(
+                    "a graph algorithm runs over the graph as its statement has it: with what the statement committed \
+                     before, a batch of a CALL IN TRANSACTIONS among it, and never over one kept for a statement that \
+                     has ended",
+                    Canary::new("d3-an-algorithm-outside-a-statement-is-taken-for-its-last-ones"),
+                )
+                .and_canary(Canary::new("d3-a-batchs-algorithm-runs-over-the-batch-befores-graph")),
+            )
+            .gate(
+                Gate::new(
+                    "a graph algorithm's projection is on its statement's meter from before it is allocated, its reverse \
+                     too, up to the figure the byte ceiling is asked and to nobody's twice; its build hears a stop, is \
+                     made once for all who ask at once, and is the same for every session",
+                    Canary::new("d3-projection-build-charge-the-arrays-are-on-no-meter"),
+                )
+                .and_canary(Canary::new("d3-projection-build-charge-the-reverse-is-on-no-meter"))
+                .and_canary(Canary::new("d3-projection-build-charge-a-kept-one-stands-twice"))
+                .and_canary(Canary::new("d3-projection-build-charge-a-stop-is-not-heard-in-a-build"))
+                .and_canary(Canary::new("d3-projection-build-charge-an-edge-takes-anothers-weight"))
+                .and_canary(Canary::new("d3-projection-build-charge-the-third-goes-before-there-is-room"))
+                .and_canary(Canary::new("d3-projection-build-charge-the-newest-gives-its-place"))
+                .and_canary(Canary::new("d3-projection-build-charge-two-runs-build-the-same"))
+                .and_canary(Canary::new("d3-projection-build-charge-a-negative-weight-loses-its-sign"))
+                .and_canary(Canary::new("d3-projection-build-charge-rows-stand-as-they-came"))
+                .and_canary(Canary::new("d3-projection-build-charge-a-wait-ends-in-the-past"))
+                .and_canary(Canary::new("d3-projection-build-charge-an-encrypted-weight-counts-as-one"))
+                .and_canary(Canary::new("d3-projection-build-charge-a-call-is-held-only-as-it-begins"))
+                .and_canary(Canary::new("d3-projection-build-charge-a-holder-is-told-it-holds-none"))
+                .and_canary(Canary::new("d3-projection-build-charge-a-deleted-edge-weighs-one"))
+                .and_canary(Canary::new("d3-projection-build-charge-a-late-reverse-is-on-no-meter"))
+                .and_canary(Canary::new("d3-projection-build-charge-a-self-loop-stands-once"))
+                .and_canary(Canary::new("d3-projection-build-charge-a-projection-is-its-builders")),
+            )
+            .gate(
+                Gate::new(
+                    "the parsed statements the workers keep and the imported identities are in the memory report and on \
+                     the line by name, and under pressure the statements go before the block cache is cut, of who holds \
+                     the most and used longest ago, but none that runs",
+                    Canary::new("d3-caches-on-the-line-the-statements-are-unattributed"),
+                )
+                .and_canary(Canary::new("d3-caches-on-the-line-one-worker-stands-for-all"))
+                .and_canary(Canary::new("d3-caches-on-the-line-the-statements-stay-under-pressure"))
+                .and_canary(Canary::new("d3-caches-on-the-line-one-that-runs-is-let-go-of"))
+                .and_canary(Canary::new("d3-caches-on-the-line-every-realm-gives-alike"))
+                .and_canary(Canary::new("d3-caches-on-the-line-left-alone-while-memory-is-short"))
+                .and_canary(Canary::new("d3-caches-on-the-line-what-runs-stands-before-the-rest"))
+                .and_canary(Canary::new("d3-caches-on-the-line-a-few-hold-back-a-stop"))
+                .and_canary(Canary::new("d3-caches-on-the-line-spent-ones-are-asked-at-every-step")),
+            )
+            .gate(
+                Gate::new(
+                    "a grant of a right that came after the first eleven is stored where a version that does not know it \
+                     never looks, and is void, on the record and by name, once such a version has changed the catalogue; \
+                     a deny is not, and a right to come refuses no start",
+                    Canary::new("d3-later-rights-are-stored-where-older-versions-read"),
+                )
+                .and_canary(Canary::new("d3-later-rights-outlive-a-change-by-an-older-version"))
+                .and_canary(Canary::new("d3-later-rights-a-deny-goes-with-the-grants"))
+                .and_canary(Canary::new("d3-later-rights-a-change-revives-what-is-void"))
+                .and_canary(Canary::new("d3-later-rights-go-without-a-record"))
+                .and_canary(Canary::new("d3-later-rights-a-mark-of-one-who-knew-less-counts"))
+                .and_canary(Canary::new("d3-later-rights-a-right-to-come-stops-the-start"))
+                .and_canary(Canary::new("d3-later-rights-an-unknown-one-among-the-earlier-is-passed-over"))
+                .and_canary(Canary::new("d3-later-rights-a-row-taken-away-is-not-seen"))
+                .and_canary(Canary::new("d3-later-rights-members-moved-there-find-one"))
+                .and_canary(Canary::new("d3-later-rights-the-mark-is-of-before-the-change"))
+                .and_canary(Canary::new("d3-later-rights-a-mark-of-another-form-counts"))
+                .and_canary(Canary::new("d3-later-rights-the-next-right-stands-by-the-mark-before-it"))
+                .and_canary(Canary::new("d3-later-rights-one-to-come-stays-behind-at-a-first-encryption")),
+            )
+            .gate(
+                Gate::new(
+                    "a role the configuration file declares has what the file gives it and nothing of a stored role of its \
+                     name but a deny; the stored one is void, said at every start and listed as void, whole again once the \
+                     file has the name no more, and dropped by statement without the file's losing anything",
+                    Canary::new("d3-file-role-alone-the-files-role-takes-the-stored-grants"),
+                )
+                .and_canary(Canary::new("d3-file-role-alone-the-files-role-takes-the-stored-bindings"))
+                .and_canary(Canary::new("d3-file-role-alone-a-deny-is-void-too"))
+                .and_canary(Canary::new("d3-file-role-alone-one-of-the-whole-server-is-passed-by"))
+                .and_canary(Canary::new("d3-file-role-alone-another-realms-takes-it-too"))
+                .and_canary(Canary::new("d3-file-role-alone-it-is-not-said"))
+                .and_canary(Canary::new("d3-file-role-alone-a-void-grant-is-listed-as-enforced"))
+                .and_canary(Canary::new("d3-file-role-alone-one-is-given-to-be-void"))
+                .and_canary(Canary::new("d3-file-role-alone-a-drop-leaves-its-bindings"))
+                .and_canary(Canary::new("d3-file-role-alone-anybody-drops-it"))
+                .and_canary(Canary::new("d3-file-role-alone-a-revoke-misses-what-is-void"))
+                .and_canary(Canary::new("d3-file-role-alone-one-is-made-beside-the-servers"))
+                .and_canary(Canary::new("d3-file-role-alone-the-servers-takes-a-realms-grants"))
+                .and_canary(Canary::new("d3-file-role-alone-a-name-alone-comes-to-the-files"))
+                .and_canary(Canary::new("d3-file-role-alone-a-role-made-anew-has-the-old-ones-rights"))
+                .and_canary(Canary::new("d3-file-role-alone-a-void-grant-names-anybody"))
+                .and_canary(Canary::new("d3-file-role-alone-a-name-begins-a-line"))
+                .and_canary(Canary::new("d3-file-role-alone-a-drop-says-nothing-of-the-denies"))
+                .and_canary(Canary::new("d3-file-role-alone-a-tenant-is-not-told-what-takes-it-away"))
+                .and_canary(Canary::new("d3-file-role-alone-a-create-miscounts-what-went"))
+                .and_canary(Canary::new("d3-file-role-alone-a-role-is-made-anew-off-the-record"))
+                .and_canary(Canary::new("d3-file-role-alone-a-role-of-the-file-alone-loses-its-grants")),
+            )
+            .gate(
+                Gate::new(
+                    "what a statement decrypted of a property under AUDIT READS is on the record whatever it came to: \
+                     refused as one to run again, failed, or failed in another namespace, and whatever the catalogue \
+                     says of the property by then",
+                    Canary::new("d3-audit-reads-a-refused-runs-reads-are-dropped"),
+                )
+                .and_canary(Canary::new("d3-audit-reads-the-catalogue-afterwards-says-what-was-audited"))
+                .and_canary(Canary::new("d3-audit-reads-a-failed-read-of-another-namespace-is-dropped"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-of-a-lane-that-has-no-graph"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-of-a-row-already-dropped"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-at-an-earlier-hop"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-at-the-hop"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-of-every-node-of-a-label"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-of-paths-no-row-comes-to"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-before-a-projection"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-before-a-distinct"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-on-the-walk"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-ahead-of-a-comprehension"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-to-seek-a-body"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-to-seek-a-relationship"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-to-seek-a-place"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-to-turn-to-a-key"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-to-turn-to-an-id"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-to-turn-a-repeated-path"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-again-for-each-row"))
+                .and_canary(Canary::new("d3-an-embedding-is-asked-again-for-each-node"))
+                .and_canary(Canary::new("d3-a-refusal-names-a-parameter-of-the-engines-own"))
+                .and_canary(Canary::new("d3-names-are-gathered-to-tell-that-nothing-is-asked")),
+            )
+            .gate(
+                Gate::new(
+                    "a commit that had asked whether its graph goes before a drop's mark leaves nothing behind the drop that \
+                     can be read: at once where the store is encrypted, and past the purge where it is not",
+                    Canary::new("d3-drop-a-late-commit-is-written-in-the-clear"),
+                )
+                .and_canary(Canary::new("d3-drop-a-late-commits-rows-outlive-the-purge"))
+                .and_canary(Canary::new("d3-drop-the-clock-looks-at-no-unfinished-drop"))
+                .and_canary(Canary::new("d3-drop-its-rows-are-looked-for-before-who-stands-on-it"))
+                .and_canary(Canary::new("d3-drop-nobody-asks-who-stands-on-it"))
+                .and_canary(Canary::new("d3-drop-is-finished-while-something-stands-on-it"))
+                .and_canary(Canary::new("d3-databases-second-a-drop-asks-who-stands-under-its-locks")),
+            )
+            .gate(
+                Gate::new(
+                    "a statement stopped once batches of it have committed says that they stand, with a code no driver runs \
+                     again, one that fails by anything else says so too, with the failure's own, and an algorithm's write \
+                     that is stopped leaves nothing",
+                    Canary::new("d3-stopped-says-it-is-not-said"),
+                )
+                .and_canary(Canary::new("d3-databases-second-a-failure-says-nothing-of-its-batches"))
+                .and_canary(Canary::new("d3-databases-second-a-refused-result-says-all-was-committed"))
+                .and_canary(Canary::new("d3-databases-second-a-lost-race-says-all-was-committed"))
+                .and_canary(Canary::new("d3-stopped-says-its-code-is-one-to-run-again"))
+                .and_canary(Canary::new("d3-stopped-says-its-rows-are-not-counted"))
+                .and_canary(Canary::new("d3-stopped-says-an-algorithms-write-hears-no-stop")),
+            )
+            .gate(
+                Gate::new(
+                    "a vector search with what a provider embedded in another space than its index declares is refused, \
+                     both named: before a text is sent where the search says enough, and else by what was answered",
+                    Canary::new("d3-embed-space-ahead-is-not-asked"),
+                )
+                .and_canary(Canary::new("d3-embed-space-the-providers-word-is-not-asked-for"))
+                .and_canary(Canary::new("d3-embed-space-a-vector-loses-its-space"))
+                .and_canary(Canary::new("d3-embed-space-a-false-word-is-taken"))
+                .and_canary(Canary::new("d3-embed-space-every-vector-is-followed"))
+                .and_canary(Canary::new("d3-embed-space-vectors-of-two-are-compared"))
+                .and_canary(Canary::new("d3-embed-space-a-hybrid-searchs-text-is-sent-first")),
+            )
+            .gate(
+                Gate::new(
+                    "a duration added to a datetime in a named zone, or a truncation, leaves it at the zone's own offset, on its wall clock for a date unit and on the instant for a time unit",
+                    Canary::new("d3-a-date-unit-keeps-the-old-offset"),
+                )
+                .and_canary(Canary::new("d3-a-time-unit-keeps-the-old-offset"))
+                .and_canary(Canary::new("d3-a-truncated-datetime-keeps-the-old-offset")),
+            )
+            .gate(
+                Gate::new(
+                    "an instant converted to a named zone has the offset the zone has at the instant",
+                    Canary::new("d3-an-instant-is-read-as-a-wall-clock"),
+                ),
+            )
+            .gate(
+                Gate::new(
+                    "a wall clock a named zone has twice is at the offset it had, else at the earlier, and one it skips is later by what was skipped",
+                    Canary::new("d3-the-later-of-two-is-moved-back"),
+                )
+                .and_canary(Canary::new("d3-a-wall-clock-had-twice-is-the-later"))
+                .and_canary(Canary::new("d3-a-skipped-wall-clock-goes-back")),
+            )
+            .gate(
+                Gate::new(
+                    "LOAD CSV opens a file for each row that asks, once IMPORT is given; it tells every opening, reads one \
+                     file as one, charges a row before it is made, and is gone past by no ON ERROR",
+                    Canary::new("d3-a-csv-file-changes-under-its-statement"),
+                )
+                .and_canary(Canary::new("d3-a-csv-files-rows-are-charged-to-nobody"))
+                .and_canary(Canary::new("d3-a-refused-csv-file-is-not-told"))
+                .and_canary(Canary::new("d3-a-csv-record-holds-what-a-client-sent"))
+                .and_canary(Canary::new("d3-a-replay-reads-a-csv-file"))
+                .and_canary(Canary::new("d3-a-missing-csv-file-is-gone-past"))
+                .and_canary(Canary::new("d3-a-csv-file-in-an-exists-is-read"))
+                .and_canary(Canary::new("d3-a-csv-file-needs-no-right"))
+                .and_canary(Canary::new("d3-a-statement-run-again-reads-another-csv-file"))
+                .and_canary(Canary::new("d3-a-csv-file-left-behind-is-forgotten"))
+                .and_canary(Canary::new("d3-a-csv-file-left-behind-is-the-next-sessions"))
+                .and_canary(Canary::new("d3-another-namespaces-csv-needs-no-right")),
+            )
+            .gate(
+                Gate::new(
+                    "a MATCH of repeated paths is read whole by everything that reads a clause: what a session may see and \
+                     read of it, what its names are, what it calls, and that no stage takes it",
+                    Canary::new("d3-paths-a-name-it-binds-is-lost-to-a-later-where"),
+                )
+                .and_canary(Canary::new("d3-paths-a-name-it-reads-is-not-told"))
+                .and_canary(Canary::new("d3-paths-a-stage-takes-it"))
+                .and_canary(Canary::new("d3-paths-a-statement-holds-no-start-of-it"))
+                .and_canary(Canary::new("d3-paths-a-subquery-that-ends-in-it-has-no-columns"))
+                .and_canary(Canary::new("d3-paths-a-subquery-of-it-may-write"))
+                .and_canary(Canary::new("d3-paths-the-walk-is-not-told-what-a-session-sees"))
+                .and_canary(Canary::new("d3-paths-a-repeated-parts-condition-reads-a-denied-property"))
+                .and_canary(Canary::new("d3-paths-a-repeated-parts-condition-reads-an-encrypted-property"))
+                .and_canary(Canary::new("d3-paths-a-node-of-another-namespace-begins-one"))
+                .and_canary(Canary::new("d3-paths-a-repeated-parts-condition-is-no-expression-of-it")),
+            )
+            .gate(
+                Gate::new(
+                    "a MATCH of repeated paths answers every path the definition allows and no other, a selector the \
+                     shortest of them, and neither tells of a node or a relationship the session may not see",
+                    Canary::new("d3-paths-a-hidden-node-is-walked-over"),
+                )
+                .and_canary(Canary::new("d3-paths-a-hidden-relationship-is-walked-over"))
+                .and_canary(Canary::new("d3-paths-a-hidden-first-node-begins-one"))
+                .and_canary(Canary::new("d3-paths-a-relationship-is-walked-twice"))
+                .and_canary(Canary::new("d3-paths-the-paths-of-a-clause-share-a-relationship"))
+                .and_canary(Canary::new("d3-paths-a-longer-path-is-taken-beside-the-shortest"))
+                .and_canary(Canary::new("d3-paths-the-way-back-goes-over-the-way-out"))
+                .and_canary(Canary::new("d3-paths-a-list-is-left-turned-round"))
+                .and_canary(Canary::new("d3-paths-a-subquery-reads-a-name-beside-the-part"))
+                .and_canary(Canary::new("d3-paths-a-longer-way-is-left-out-for-a-node-that-asks-by-the-way"))
+                .and_canary(Canary::new("d3-paths-the-ways-back-leave-each-other-out"))
+                .and_canary(Canary::new("d3-paths-a-last-nodes-map-does-not-know-its-own-leg")),
+            )
+            .gate(
+                Gate::new(
+                    "shortestPath(..) and allShortestPaths(..) as an expression are searched between two nodes the row \
+                     binds and no others, for a session that may see every node, and a null end has no path",
+                    Canary::new("d3-shortest-expr-searches-for-an-unbound-end"),
+                )
+                .and_canary(Canary::new("d3-shortest-expr-gives-no-null-for-a-null-end"))
+                .and_canary(Canary::new("d3-shortest-expr-is-answered-to-a-session-that-sees-part"))
+                .and_canary(Canary::new("d3-shortest-expr-leaves-an-end-open-for-many-rows"))
+                .and_canary(Canary::new("d3-shortest-expr-walks-every-way-to-an-end-none-leads-to"))
+                .and_canary(Canary::new("d3-shortest-expr-looks-for-a-way-from-a-node-to-itself"))
+                .and_canary(Canary::new("d3-shortest-expr-walks-on-from-a-path-of-no-step")),
+            )
+            .gate(
+                Gate::new(
+                    "a shortest path with an upper bound is searched on its statement's meter and hears its stop, and the \
+                     trees kept for the next are bounded by their bytes and within the memory reclaim's reach",
+                    Canary::new("d3-shortest-memory-a-stop-waits-for-the-end-of-a-node"),
+                )
+                .and_canary(Canary::new("d3-shortest-memory-the-kept-trees-have-no-bound"))
+                .and_canary(Canary::new("d3-shortest-memory-a-tree-let-go-of-stays-counted"))
+                .and_canary(Canary::new("d3-shortest-memory-another-of-the-equal-paths"))
+                .and_canary(Canary::new("d3-shortest-memory-a-transactions-tree-is-kept")),
+            )
+            .gate(
+                Gate::new(
+                    "a MATCH that repeats a part or chooses among its paths is read as it is written",
+                    Canary::new("d3-paths-a-selector-is-read-over"),
+                )
+                .and_canary(Canary::new("d3-paths-the-condition-inside-a-paths-brackets-is-lost"))
+                .and_canary(Canary::new("d3-paths-a-choice-is-let-in-beside-another-path")),
+            )
+            .gate(
+                Gate::new(
+                    "a MATCH says how often a path may pass a node or a relationship, keeps that rule whatever else it \
+                     holds, and is refused where a path that may recur has no upper bound",
+                    Canary::new("d3-path-modes-a-repeatable-match-is-taken-for-a-plain-one"),
+                )
+                .and_canary(Canary::new("d3-path-modes-a-walk-without-an-end-is-read"))
+                .and_canary(Canary::new("d3-path-modes-a-group-without-an-end-is-called-bounded"))
+                .and_canary(Canary::new("d3-path-modes-two-in-one-match-are-read"))
+                .and_canary(Canary::new("d3-path-modes-a-star-is-read-beside-one")),
+            )
+            .gate(
+                Gate::new(
+                    "a path is walked over what its mode lets it pass again and nothing else, the paths of a MATCH share \
+                     what it lets them, and the row of a path is charged as it is made",
+                    Canary::new("d3-path-modes-a-walk-looks-back"),
+                )
+                .and_canary(Canary::new("d3-path-modes-repeatable-paths-share-nothing"))
+                .and_canary(Canary::new("d3-path-modes-a-third-path-goes-over-the-first"))
+                .and_canary(Canary::new("d3-path-modes-an-acyclic-path-comes-back-to-its-first-node"))
+                .and_canary(Canary::new("d3-path-modes-an-acyclic-path-passes-a-node-again"))
+                .and_canary(Canary::new("d3-path-modes-a-row-is-made-on-no-meter")),
+            )
+            .gate(
+                Gate::new(
+                    "a start its WHERE fixes by an equality is registered as one its map fixes is, and a node made or \
+                     changed meanwhile refuses the commit where it meets all the WHERE says of it alone and comes \
+                     before the end of the page it was read for (ledger L-2483)",
+                    Canary::new("d3-l2483-a-wheres-equality-registers-nothing"),
+                )
+                .and_canary(Canary::new("d3-l2483-the-rest-of-the-where-is-not-asked"))
+                .and_canary(Canary::new("d3-l2483-a-full-page-is-registered-without-its-end"))
+                .and_canary(Canary::new("d3-l2483-a-look-that-found-nothing-is-forgotten"))
+                .and_canary(Canary::new("d3-l2483-a-look-that-found-some-is-held"))
+                .and_canary(Canary::new("d3-l2483-a-count-of-none-is-forgotten"))
+                .and_canary(Canary::new("d3-l2483-a-look-the-clause-loop-ran-is-forgotten"))
+                .and_canary(Canary::new("d3-l2483-a-look-among-factors-is-forgotten"))
+                .and_canary(Canary::new("d3-l2483-a-writing-list-takes-its-roads-room")),
+            )
+            .gate(
+                Gate::new(
+                    "every relationship of a type is read from the side's untyped adjacency table where the type's \
+                     own is not held, as of the type's newest change, and a hop they only save work goes without them \
+                     rather than walk a large graph for them (ledger L-2781)",
+                    Canary::new("d3-l2781-a-population-walks-past-the-untyped-table"),
+                )
+                .and_canary(Canary::new("d3-l2781-a-population-is-read-from-a-stale-untyped-table"))
+                .and_canary(Canary::new("d3-l2781-a-population-holds-every-type-of-the-untyped-table"))
+                .and_canary(Canary::new("d3-l2781-a-hop-walks-a-large-graph-to-save-work")),
             )
             .gate(Gate::new(
                 "a survivor of the columnar stage gathered into a list is hydrated to what the clauses after it read \
@@ -43530,9 +47207,39 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-l2709-a-builds-guard-is-waited-at-uncounted"))
                 .and_canary(Canary::new("d3-l2709-a-small-build-waits-behind-a-large-one"))
                 .and_canary(Canary::new("d3-l2709-a-small-build-stopped-is-forgotten"))
+                .and_canary(Canary::new("d3-warm-each-index-reads-its-label-again"))
+                .and_canary(Canary::new("d3-warm-a-label-is-stamped-past-what-it-read"))
+                .and_canary(Canary::new("d3-warm-an-index-with-no-room-is-built-with-the-others"))
+                .and_canary(Canary::new("d3-warm-a-node-that-left-its-label-is-taken"))
+                .and_canary(Canary::new("d3-warm-a-start-says-nothing-of-how-far-it-is"))
+                .and_canary(Canary::new("d3-warm-a-part-of-a-label-is-lost"))
+                .and_canary(Canary::new("d3-warm-a-stop-of-one-part-is-not-the-labels"))
+                .and_canary(Canary::new("d3-warm-an-index-that-is-not-kept-is-built-for-ever"))
+                .and_canary(Canary::new("d3-warm-a-key-is-filed-under-another-node"))
                 .and_canary(Canary::new("d3-l2721-a-graph-asks-a-thread-unasked"))
                 .and_canary(Canary::new("d3-l2721-a-server-runs-the-build-thread-unasked")),
             )
+            .gate(
+                Gate::new(
+                    "an index from a file that did not count what it left out is built again in the background, with what \
+                     was written meanwhile, and one dropped and created again is built from the records",
+                    Canary::new("d3-recount-a-new-index-lacks-what-was-written-as-it-was-built"),
+                )
+                .and_canary(Canary::new("d3-recount-an-old-index-is-carried-over-the-new-one"))
+                .and_canary(Canary::new("d3-recount-an-earlier-files-count-is-taken-for-one"))
+                .and_canary(Canary::new("d3-recount-the-old-file-stays"))
+                .and_canary(Canary::new("d3-recount-a-refused-file-stays"))
+                .and_canary(Canary::new("d3-recount-an-index-given-up-is-tried-for-ever"))
+                .and_canary(Canary::new("d3-recount-an-index-given-up-is-not-told-of"))
+                .and_canary(Canary::new("d3-recount-a-composite-keeps-its-parts-old-count"))
+                .and_canary(Canary::new("d3-recount-a-dropped-index-stays-in-memory"))
+                .and_canary(Canary::new("d3-recount-no-server-builds-them-again")),
+            )
+            .gate(Gate::new(
+                "a read makes no name: a label, a type or a property nothing was made with is looked up, matches \
+                 nothing, and leaves the dictionary and the log as they were (ledger L-2771)",
+                Canary::new("d3-l2771-a-walk-makes-the-types-it-asks-for"),
+            ))
             .gate(Gate::new(
                 "the working set names every column kept since it was last listed, one a write retired before \
                  the listing among them, and tells the warm's keeps from a statement's (ledger L-2657)",
@@ -43559,7 +47266,66 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-l2701-a-stop-is-not-looked-at-between-a-labels-parts"))
                 .and_canary(Canary::new("d3-l2701-only-the-first-column-of-a-reading-is-named"))
                 .and_canary(Canary::new("d3-l2708-the-warm-reads-a-label-in-no-turn"))
+                .and_canary(Canary::new("d3-the-warm-does-not-know-what-is-asked-for"))
+                .and_canary(Canary::new("d3-the-warm-builds-every-fulltext-index-before-what-is-asked-for"))
+                .and_canary(Canary::new("d3-the-warm-pauses-while-somebody-wants-a-label"))
+                .and_canary(Canary::new("d3-the-warm-reads-the-label-it-would-have-read-next"))
                 .and_canary(Canary::new("d3-l2708-a-crowd-tired-of-the-warm-gathers-each-for-itself")),
+            )
+            .gate(
+                Gate::new(
+                    "a chain begins at the nodes its start's key names, unless its first hop's type has fewer \
+                     relationships than those are nodes, and the rows and their order are the same",
+                    Canary::new("d3-a-hops-table-takes-the-place-of-the-starts-key"),
+                )
+                .and_canary(Canary::new("d3-a-key-of-many-nodes-takes-the-place-of-a-hop-of-few")),
+            )
+            .gate(
+                Gate::new(
+                    "the groups the clauses after a WITH keep are chosen by its aggregates before a property of any \
+                     group is read, and are the groups, in the order, they keep of all; and an item that could raise \
+                     for a group left out still raises",
+                    Canary::new("d3-every-group-has-its-properties-read-for-a-page"),
+                )
+                .and_canary(Canary::new("d3-groups-are-chosen-before-their-where"))
+                .and_canary(Canary::new("d3-of-equal-groups-the-last-seen-is-kept"))
+                .and_canary(Canary::new("d3-the-groups-a-page-skips-are-not-kept"))
+                .and_canary(Canary::new("d3-a-sort-key-is-the-withs-though-a-column-has-its-name"))
+                .and_canary(Canary::new("d3-an-item-that-raises-is-left-out-with-its-group")),
+            )
+            .gate(
+                Gate::new(
+                    "a page written before the RETURN, after its WITH's WHERE or on a second WITH that carries its names, \
+                     is moved into the RETURN, and only where no item of the RETURN could raise for a row the page \
+                     leaves out",
+                    Canary::new("d3-a-row-the-page-left-out-raises"),
+                )
+                .and_canary(Canary::new("d3-a-page-on-a-second-with-reads-every-group"))
+                .and_canary(Canary::new("d3-a-name-given-anew-is-taken-for-the-old-one")),
+            )
+            .gate(
+                Gate::new(
+                    "a label's column is not walked where its files say the walk would be given up, and is where they \
+                     say it would not",
+                    Canary::new("d3-a-walk-that-will-be-given-up-is-begun"),
+                )
+                .and_canary(Canary::new("d3-a-walk-within-its-bytes-is-not-begun")),
+            )
+            .gate(
+                Gate::new(
+                    "a read whose columns the cache holds waits for a commit that publishes, and is served what the \
+                     commit wrote, instead of reading the nodes' records; one that would gain nothing by it, or is in a \
+                     transaction, does not wait",
+                    Canary::new("d3-a-part-of-a-label-does-not-wait-for-a-commit"),
+                )
+                .and_canary(Canary::new("d3-a-whole-label-does-not-wait-for-a-commit"))
+                .and_canary(Canary::new("d3-a-pipelines-nodes-do-not-wait-for-a-commit"))
+                .and_canary(Canary::new("d3-a-read-waits-for-columns-that-are-not-all-held"))
+                .and_canary(Canary::new("d3-a-transactions-read-waits-for-a-commit"))
+                .and_canary(Canary::new("d3-a-read-asks-again-for-a-column-declined-for-another-reason"))
+                .and_canary(Canary::new("d3-each-asking-copies-a-column-anew"))
+                .and_canary(Canary::new("d3-a-stopped-read-waits-for-a-commit"))
+                .and_canary(Canary::new("d3-a-store-is-counted-to-learn-how-long-to-wait")),
             )
             .gate(
                 Gate::new(
@@ -43570,6 +47336,10 @@ impl Subsystem for GraphLayer {
                     Canary::new("d3-l2708-every-statement-gathers-a-cold-column"),
                 )
                 .and_canary(Canary::new("d3-l2708-a-waiter-does-not-hear-its-stop"))
+                .and_canary(Canary::new("d3-a-column-held-and-not-served-is-read-in-no-turn"))
+                .and_canary(Canary::new("d3-a-presence-column-held-and-not-served-is-read-in-no-turn"))
+                .and_canary(Canary::new("d3-a-turn-for-a-column-held-names-no-column"))
+                .and_canary(Canary::new("d3-a-column-that-can-be-served-is-waited-for"))
                 .and_canary(Canary::new("d3-l2708-gathers-hold-together-what-they-like"))
                 .and_canary(Canary::new("d3-l2708-a-waiter-waits-for-every-gather-of-its-column"))
                 .and_canary(Canary::new("d3-l2708-a-refused-gather-reads-its-label-to-the-end"))
@@ -43578,6 +47348,9 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-l2708-a-gather-reads-on-through-its-servers-stop"))
                 .and_canary(Canary::new("d3-l2708-the-workers-do-not-say-their-server-stops"))
                 .and_canary(Canary::new("d3-l2708-every-worker-waits-for-one-gather"))
+                .and_canary(Canary::new("d3-the-standby-workers-do-not-count-among-those-that-may-wait"))
+                .and_canary(Canary::new("d3-nobody-stands-in-for-those-asleep-once-memory-is-short"))
+                .and_canary(Canary::new("d3-as-many-wait-while-memory-is-short"))
                 .and_canary(Canary::new("d3-l2708-a-waiter-looks-only-when-it-is-woken"))
                 .and_canary(Canary::new("d3-l2708-a-small-gather-waits-behind-a-large-one"))
                 .and_canary(Canary::new("d3-l2721-a-graph-takes-turns-unasked"))
@@ -43613,6 +47386,63 @@ impl Subsystem for GraphLayer {
                     Canary::new("d3-l2738-the-far-ends-degree-is-asked-of-the-start-alone"),
                 )
                 .and_canary(Canary::new("d3-l2738-the-starts-degree-is-asked-of-the-far-end-alone")),
+            )
+            .gate(
+                Gate::new(
+                    "a statement's one wait for another's gather of its column is counted once (ledger L-2767)",
+                    Canary::new("d3-l2767-a-wait-is-counted-at-every-look"),
+                ),
+            )
+            .gate(
+                Gate::new(
+                    "a parameter a client sent under a name the engine gives was overwritten and the answer wrong: no \
+                     variable, alias or parameter of a statement is such a name (ledger L-2764)",
+                    Canary::new("d3-l2764-a-hidden-name-can-be-written"),
+                ),
+            )
+            .gate(
+                Gate::new(
+                    "planning a statement takes work and memory in proportion to the statement, and a statement past the \
+                     bound of its check is refused, never answered (ledger L-2762)",
+                    Canary::new("d3-l2762-a-place-is-walked-again"),
+                )
+                .and_canary(Canary::new("d3-l2762-a-check-has-no-bound"))
+                .and_canary(Canary::new("d3-l2762-a-stopped-check-goes-on")),
+            )
+            .gate(
+                Gate::new(
+                    "rand() and randomUUID() are drawn where they are written, once for each row that asks, and no answer \
+                     that rests on one is kept for another row (ledger L-2760)",
+                    Canary::new("d3-l2760-a-condition-that-draws-is-judged-ahead-of-the-scan"),
+                )
+                .and_canary(Canary::new("d3-l2760-a-quantifier-that-draws-is-lifted-into-the-walk"))
+                .and_canary(Canary::new("d3-l2760-a-map-that-draws-is-sought-by"))
+                .and_canary(Canary::new("d3-l2760-a-page-that-draws-is-counted-twice"))
+                .and_canary(Canary::new("d3-l2760-an-exists-that-draws-is-kept-for-the-next-row"))
+                .and_canary(Canary::new("d3-l2760-a-comprehension-that-draws-is-kept-for-the-next-row"))
+                .and_canary(Canary::new("d3-l2760-a-drawn-key-is-drawn-again-as-it-is-output"))
+                .and_canary(Canary::new("d3-l2760-a-writers-drawn-key-is-drawn-again-as-it-is-output"))
+                .and_canary(Canary::new("d3-l2760-a-range-is-sought-by-a-draw"))
+                .and_canary(Canary::new("d3-l2760-a-merge-draws-again-to-create"))
+                .and_canary(Canary::new("d3-l2760-a-random-order-leaves-the-columns"))
+                .and_canary(Canary::new("d3-l2760-a-drawn-item-leaves-the-pipeline"))
+                .and_canary(Canary::new("d3-l2760-a-hidden-name-is-taken-twice"))
+                .and_canary(Canary::new("d3-l2760-a-named-random-order-leaves-the-stage"))
+                .and_canary(Canary::new("d3-l2760-every-thread-draws-from-one-seed")),
+            )
+            .gate(
+                Gate::new(
+                    "a start whose map has several keys is sought by the one that names the fewest nodes, whatever order \
+                     they are written in, and builds no index its reads have not paid for (ledger L-2755)",
+                    Canary::new("d3-l2755-a-broad-key-is-never-held-against-another"),
+                )
+                .and_canary(Canary::new("d3-l2755-a-declared-key-that-names-many-is-taken"))
+                .and_canary(Canary::new("d3-l2755-the-first-key-is-built-for-with-no-look"))
+                .and_canary(Canary::new("d3-l2755-a-restricted-session-takes-a-sample"))
+                .and_canary(Canary::new("d3-l2755-a-refused-build-ends-the-look"))
+                .and_canary(Canary::new("d3-l2755-a-map-with-no-room-is-looked-at-at-every-row"))
+                .and_canary(Canary::new("d3-l2755-the-key-kept-is-never-asked-again"))
+                .and_canary(Canary::new("d3-l2755-a-key-is-built-for-however-broad-it-looks")),
             )
             .gate(Gate::new(
                 "a MATCH keyed by a row's value on a key a uniqueness or key constraint's markers serve is sought a \
@@ -43661,6 +47491,19 @@ impl Subsystem for GraphLayer {
             )
             .gate(
                 Gate::new(
+                    "a gather split over the executor has runs left for a helper that comes free after it began, is \
+                     counted by who read it, and begins no run after one that failed",
+                    Canary::new("d3-a-gather-is-cut-into-one-run-a-thread"),
+                )
+                .and_canary(Canary::new("d3-a-gather-its-own-thread-read-alone-is-counted-helped"))
+                .and_canary(Canary::new("d3-a-stopped-gather-reads-its-runs-to-the-last"))
+                .and_canary(Canary::new("d3-a-run-given-no-slot-asks-for-none-again"))
+                .and_canary(Canary::new("d3-a-slot-given-later-is-not-given-back"))
+                .and_canary(Canary::new("d3-a-run-asks-again-for-more-slots-than-its-width"))
+                .and_canary(Canary::new("d3-each-question-of-a-run-counts-as-a-short-grant")),
+            )
+            .gate(
+                Gate::new(
                     "a composite's probe is laid over by the nodes its transaction wrote that hold its tuple now, and \
                      by no other the index orders (ledger L-2689)",
                     Canary::new("d3-l2689-a-composites-probe-takes-every-written-node"),
@@ -43680,6 +47523,14 @@ impl Subsystem for GraphLayer {
                  keys counts no row it has made, whatever commits beside it (ledger L-2687)",
                 Canary::new("d3-l2687-a-seek-that-finds-nothing-asks-its-labels-size"),
             ))
+            .gate(
+                Gate::new(
+                    "what a commit carried to a cached column enters it only on a thread whose view admits the \
+                     graph, and an ENCRYPT of the property lets go of the columns made of it",
+                    Canary::new("d3-a-carry-is-folded-under-any-view"),
+                )
+                .and_canary(Canary::new("d3-an-encrypt-leaves-the-columns-of-its-property")),
+            )
             .gate(
                 Gate::new(
                     "a property column the cache does not hold is told so with no lock, by slots that count the \
@@ -43735,6 +47586,17 @@ impl Subsystem for GraphLayer {
             )
             .gate(
                 Gate::new(
+                    "what a read of relationships' properties holds is on its statement's meter, and a column of them is \
+                     made to be kept only where the graph's budget and the statement have room for it",
+                    Canary::new("d3-kept-rel-filing-a-column-is-made-before-the-budget-is-asked"),
+                )
+                .and_canary(Canary::new("d3-kept-rel-filing-a-column-being-made-is-on-no-meter"))
+                .and_canary(Canary::new("d3-kept-rel-filing-what-was-gathered-stays-charged"))
+                .and_canary(Canary::new("d3-kept-rel-filing-the-statements-room-is-not-asked"))
+                .and_canary(Canary::new("d3-kept-rel-filing-what-is-kept-is-not-what-was-read")),
+            )
+            .gate(
+                Gate::new(
                     "the property-column cache's lock is taken one way, which counts it found held, marks the \
                      thread holding it, and lets no work the size of a column run under it but what the cache's \
                      code still does there; every fold is counted by its reader (ledger L-2626)",
@@ -43760,6 +47622,15 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-a-dying-statement-leaves-its-correction-unmade"))
                 .and_canary(Canary::new("d3-a-builders-capacity-is-charged"))
                 .and_canary(Canary::new("d3-a-builders-capacity-is-kept"))
+                .and_canary(Canary::new("d3-l2736-a-columns-slot-is-charged-at-half"))
+                .and_canary(Canary::new("d3-l2736-an-aligned-slot-is-charged-at-half"))
+                .and_canary(Canary::new("d3-l2736-a-lists-items-are-charged-at-half"))
+                .and_canary(Canary::new("d3-l2736-the-warm-sums-a-column-at-half"))
+                .and_canary(Canary::new("d3-l2778-the-reclaim-passes-over-the-relationship-values"))
+                .and_canary(Canary::new("d3-l2778-the-relationship-values-are-freed-under-their-lock"))
+                .and_canary(Canary::new("d3-l2778-an-encrypt-frees-the-relationship-values-under-their-lock"))
+                .and_canary(Canary::new("d3-l2778-the-report-leaves-the-relationship-values-out"))
+                .and_canary(Canary::new("d3-l2778-values-no-reader-may-be-served-are-kept-as-hot"))
                 .and_canary(Canary::new("d3-a-column-may-be-sized-under-the-columns-lock")),
             )
             .gate(
@@ -43780,6 +47651,74 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-a-copys-landing-drops-the-notes-landed-during-it"))
                 .and_canary(Canary::new("d3-a-merge-may-run-under-the-columns-lock"))
                 .and_canary(Canary::new("d3-a-fold-into-may-run-under-the-columns-lock")),
+            )
+            .gate(
+                Gate::new(
+                    "a whole-label gather begun as a commit of its graph publishes files its note, and its column is \
+                     kept in step with that commit; one whose commit had made its plan and wrote its column falls out \
+                     of step; and a note stamped below what the gather read is read again",
+                    Canary::new("d3-a-gather-beside-a-publishing-commit-files-no-note"),
+                )
+                .and_canary(Canary::new("d3-a-gather-its-commit-knew-nothing-of-stays-in-step"))
+                .and_canary(Canary::new("d3-a-gather-takes-every-later-step-for-a-later-commit")),
+            )
+            .gate(
+                Gate::new(
+                    "a road's cost is counted on the nodes in hand and told as what it is, measured, sampled or an \
+                     average; another road is taken only past the margin of the worse number and never beside one of no \
+                     known cost; and what a side road may spend ends",
+                    Canary::new("d3-a-guessed-cost-takes-the-measured-margin"),
+                )
+                .and_canary(Canary::new("d3-a-road-of-no-known-cost-is-taken"))
+                .and_canary(Canary::new("d3-a-sampled-count-is-told-as-measured"))
+                .and_canary(Canary::new("d3-an-overspent-allowance-goes-on-giving"))
+                .and_canary(Canary::new("d3-a-set-of-bits-forgets-where-it-begins")),
+            )
+            .gate(
+                Gate::new(
+                    "the nodes a hop may end at, learnt before it, only skip: every row and its order stand, none is \
+                     skipped whose condition could have failed or through an optional leg, and a way back that costs \
+                     more than it saves is left",
+                    Canary::new("d3-a-set-is-carried-back-the-wrong-way-round"),
+                )
+                .and_canary(Canary::new("d3-a-set-is-learnt-past-a-condition-that-could-fail"))
+                .and_canary(Canary::new("d3-a-set-is-carried-through-an-optional-leg"))
+                .and_canary(Canary::new("d3-the-way-back-is-walked-whatever-it-costs"))
+                .and_canary(Canary::new("d3-a-node-that-stands-twice-is-walked-to-once"))
+                .and_canary(Canary::new("d3-a-hop-from-its-ends-keeps-the-ends-order"))
+                .and_canary(Canary::new("d3-the-rows-of-a-hop-from-its-ends-pass-the-share"))
+                .and_canary(Canary::new("d3-an-allowance-pays-for-entries-alone")),
+            )
+            .gate(
+                Gate::new(
+                    "distinct rows and joined rows found by sorting their keys are those a tree of keys finds, each as \
+                     often and in its order, and keys that would take too much of a statement's memory are left to the \
+                     tree",
+                    Canary::new("d3-of-the-rows-with-one-key-the-last-is-kept"),
+                )
+                .and_canary(Canary::new("d3-a-key-held-in-the-tree-is-sorted-too"))
+                .and_canary(Canary::new("d3-a-sorted-join-gives-each-row-one-match"))
+                .and_canary(Canary::new("d3-a-sorted-join-hands-over-in-the-order-of-the-keys"))
+                .and_canary(Canary::new("d3-sorted-keys-pass-a-statements-share")),
+            )
+            .gate(
+                Gate::new(
+                    "a column takes notes of up to half its label where each carries the value written, and up to \
+                     an eighth of it to be read; past the eighth only in room the cache's budget has; a node made \
+                     with its value is one note, and what the notes take is charged to the column",
+                    Canary::new("d3-carried-values-are-held-to-an-eighth"),
+                )
+                .and_canary(Canary::new("d3-nodes-to-read-are-held-to-a-half"))
+                .and_canary(Canary::new("d3-a-column-takes-notes-past-half-its-label"))
+                .and_canary(Canary::new("d3-a-made-node-is-noted-to-be-read-too"))
+                .and_canary(Canary::new("d3-a-made-node-to-be-read-is-counted-twice"))
+                .and_canary(Canary::new("d3-the-notes-are-not-charged-to-the-cache"))
+                .and_canary(Canary::new("d3-a-carried-values-block-is-not-charged"))
+                .and_canary(Canary::new("d3-notes-past-an-eighth-need-no-room"))
+                .and_canary(Canary::new("d3-the-folded-notes-room-stays"))
+                .and_canary(Canary::new("d3-a-columns-list-of-notes-doubles"))
+                .and_canary(Canary::new("d3-a-gathers-list-of-notes-doubles"))
+                .and_canary(Canary::new("d3-a-gathers-notes-are-held-to-an-eighth")),
             )
             .gate(
                 Gate::new(
@@ -43864,6 +47803,18 @@ impl Subsystem for GraphLayer {
             )
             .gate(
                 Gate::new(
+                    "a vector search looks as hard as it is asked to: an exact one compares every vector as it is stored, \
+                     and a walk keeps as many as it was told",
+                    Canary::new("d3-search-effort-exact-walks-the-index"),
+                )
+                .and_canary(Canary::new("d3-search-effort-exact-trusts-the-codes"))
+                .and_canary(Canary::new("d3-search-effort-the-width-is-not-used"))
+                .and_canary(Canary::new("d3-search-effort-one-that-went-takes-a-place"))
+                .and_canary(Canary::new("d3-search-effort-the-first-pass-hears-no-stop"))
+                .and_canary(Canary::new("d3-search-effort-a-growing-list-is-charged-once")),
+            )
+            .gate(
+                Gate::new(
                     "a range index is persisted, and adopted at a restart, only over a sealed set its graph's tail \
                      is clear of, and its sidecar goes with the last declaration over its property",
                     Canary::new("d3-a-range-sidecars-set-is-read-before-its-tail"),
@@ -43923,9 +47874,395 @@ impl Subsystem for GraphLayer {
             )
             .gate(
                 Gate::new(
+                    "a constraint or index declared without a name stands beside every other rule, and IF NOT EXISTS \
+                     finds no other rule in its place",
+                    Canary::new("d3-a-made-up-name-another-rule-holds-is-taken-for-the-rule"),
+                )
+                .and_canary(Canary::new("d3-an-unnamed-constraint-is-named-without-its-scope"))
+                .and_canary(Canary::new("d3-an-unnamed-rules-name-does-not-tell-its-properties-apart"))
+                .and_canary(Canary::new("d3-a-made-up-name-is-refused-though-an-equivalent-rule-stands"))
+                .and_canary(Canary::new("d3-a-made-up-name-taken-since-the-decision-is-taken-for-the-rule")),
+            )
+            .gate(
+                Gate::new(
+                    "a required property is asked of what a transaction leaves: every write that leaves one missing is \
+                     noted, and its commit publishes nothing that lacks one",
+                    Canary::new("d3-a-commit-asks-nothing-it-owes"),
+                )
+                .and_canary(Canary::new("d3-a-label-given-notes-nothing"))
+                .and_canary(Canary::new("d3-a-required-property-is-refused-where-it-is-written"))
+                .and_canary(Canary::new("d3-what-a-commit-could-not-read-owes-nothing"))
+                .and_canary(Canary::new("d3-the-look-at-a-commit-hears-no-stop"))
+                .and_canary(Canary::new("d3-a-build-puts-its-misfits-off"))
+                .and_canary(Canary::new("d3-what-a-transaction-owes-is-not-in-its-total"))
+                .and_canary(Canary::new("d3-a-statements-notes-are-on-no-meter")),
+            )
+            .gate(
+                Gate::new(
+                    "a property type constraint holds every value of its property to its type: what stands as it is \
+                     declared, and what a transaction leaves at its commit",
+                    Canary::new("d3-a-commit-asks-no-type"),
+                )
+                .and_canary(Canary::new("d3-a-type-rules-row-leaves-its-type-out"))
+                .and_canary(Canary::new("d3-a-relationships-type-is-not-asked"))
+                .and_canary(Canary::new("d3-a-type-rule-is-made-over-data-that-breaks-it"))
+                .and_canary(Canary::new("d3-one-property-is-asked-for-two-types"))
+                .and_canary(Canary::new("d3-a-list-is-held-to-its-type-as-written"))
+                .and_canary(Canary::new("d3-a-vector-meets-no-type"))
+                .and_canary(Canary::new("d3-a-vector-of-integers-is-held-to-be-of-floats")),
+            )
+            .gate(
+                Gate::new(
+                    "two overlapping transactions make no two nodes of one value a uniqueness constraint covers, \
+                     a value that has no marker and one beside such a value included",
+                    Canary::new("d3-a-constraint-beside-an-odd-value-keeps-no-markers-and-holds-nothing"),
+                )
+                .and_canary(Canary::new("d3-a-constraint-beside-an-odd-value-keeps-no-markers"))
+                .and_canary(Canary::new("d3-a-value-without-a-marker-is-not-held"))
+                .and_canary(Canary::new("d3-an-upgrade-beside-an-odd-value-gives-no-markers"))
+                .and_canary(Canary::new("d3-a-declarations-window-is-served-the-list-from-before-it")),
+            )
+            .gate(
+                Gate::new(
+                    "a batch of CALL { .. } IN TRANSACTIONS reads its row's nodes in its own transaction, so what another \
+                     committed since the row was matched is not written over",
+                    Canary::new("d3-a-batch-stands-on-its-rows-as-they-were-matched"),
+                )
+                .and_canary(Canary::new("d3-a-batch-stands-on-what-its-lists-held"))
+                .and_canary(Canary::new("d3-a-node-hidden-since-is-shown-as-it-is-read-again"))
+                .and_canary(Canary::new("d3-a-batch-goes-on-with-what-a-deleted-node-held"))
+                .and_canary(Canary::new("d3-a-rolled-back-attempts-deletes-stand"))
+                .and_canary(Canary::new("d3-a-long-list-is-looked-through-past-its-statements-stop"))
+                .and_canary(Canary::new("d3-a-session-is-shown-its-own-write-as-it-was-before"))
+                .and_canary(Canary::new("d3-only-the-first-batched-call-is-asked-before-the-start"))
+                .and_canary(Canary::new("d3-a-batchs-number-is-drawn-again-where-its-clause-begins"))
+                .and_canary(Canary::new("d3-a-unions-arm-reads-its-row-as-the-first-found-it")),
+            )
+            .gate(
+                Gate::new(
+                    "SHOW INDEXES and SHOW CONSTRAINTS answer Neo4j's columns, and the statement each gives for a rule \
+                     makes that rule again, equal in every setting",
+                    Canary::new("d3-the-statement-that-makes-an-index-leaves-a-setting-out"),
+                )
+                .and_canary(Canary::new("d3-a-name-ends-early-in-the-statement-that-makes-its-index"))
+                .and_canary(Canary::new("d3-an-index-scored-another-way-is-said-to-be-made-again"))
+                .and_canary(Canary::new("d3-a-bare-listing-of-indexes-answers-a-yields-column")),
+            )
+            .gate(
+                Gate::new(
+                    "SHOW with a kind before CONSTRAINTS or INDEXES lists that kind alone, by Neo4j's names",
+                    Canary::new("d3-a-listing-of-one-kind-of-constraint-lists-them-all"),
+                )
+                .and_canary(Canary::new("d3-a-text-index-is-listed-under-a-name-of-engrams-own")),
+            )
+            .gate(
+                Gate::new(
+                    "db.schema.nodeTypeProperties() and db.schema.relTypeProperties() tell of what the session could \
+                     match, and a commit that rests on them is held to it",
+                    Canary::new("d3-a-schema-listing-tells-of-hidden-nodes"),
+                )
+                .and_canary(Canary::new("d3-a-schema-listing-tells-of-a-hidden-type"))
+                .and_canary(Canary::new("d3-a-schema-listing-tells-of-a-relationship-of-a-hidden-node"))
+                .and_canary(Canary::new("d3-a-schema-listing-of-nodes-is-held-to-no-commit"))
+                .and_canary(Canary::new("d3-a-schema-listing-of-relationships-is-held-to-no-commit")),
+            )
+            .gate(
+                Gate::new(
+                    "db.schema.visualization() tells of what the session could match, what it answers is taken for \
+                     nothing the graph stores, and a commit that rests on it is held to it",
+                    Canary::new("d3-a-made-up-node-is-told-as-a-stored-one"),
+                )
+                .and_canary(Canary::new("d3-a-made-up-node-is-a-node-of-the-graph"))
+                .and_canary(Canary::new("d3-a-schemas-picture-shows-a-hidden-label"))
+                .and_canary(Canary::new("d3-a-schemas-picture-shows-a-hidden-type"))
+                .and_canary(Canary::new("d3-a-schemas-picture-shows-a-relationship-of-a-hidden-end"))
+                .and_canary(Canary::new("d3-a-schemas-picture-shows-a-hidden-rule"))
+                .and_canary(Canary::new("d3-an-end-of-a-made-up-relationship-names-a-hidden-label"))
+                .and_canary(Canary::new("d3-a-schemas-picture-of-labels-is-held-to-no-commit"))
+                .and_canary(Canary::new("d3-a-schemas-picture-of-types-is-held-to-no-commit"))
+                .and_canary(Canary::new("d3-a-label-given-to-a-node-is-no-part-of-a-schemas-picture"))
+                .and_canary(Canary::new("d3-a-schemas-picture-of-labels-is-held-to-every-write"))
+                .and_canary(Canary::new("d3-each-end-of-a-made-up-relationship-reads-the-catalogue")),
+            )
+            .gate(
+                Gate::new(
+                    "SHOW PROCEDURES tells a session of no procedure its scope or its rights refuse it",
+                    Canary::new("d3-a-procedure-the-scope-refuses-is-listed"),
+                )
+                .and_canary(Canary::new("d3-a-whole-graph-procedure-is-listed-to-who-reads-a-part"))
+                .and_canary(Canary::new("d3-a-procedure-the-rights-refuse-is-listed")),
+            )
+            .gate(
+                Gate::new(
+                    "an OPTIONAL CALL keeps the row its body gave none for, with a null for each of its columns",
+                    Canary::new("d3-an-optional-call-drops-its-row"),
+                )
+                .and_canary(Canary::new("d3-an-optional-call-drops-its-row-as-it-streams")),
+            )
+            .gate(
+                Gate::new(
+                    "a hop's relationship has the values of its own, whatever a commit does between their reading and its ends'",
+                    Canary::new("d3-a-hops-values-are-joined-to-its-ends-by-place"),
+                ),
+            )
+            .gate(
+                Gate::new(
+                    "a column a CALL brings is a new name: over one that is held it is refused, a procedure's and a body's, at every nesting",
+                    Canary::new("d3-an-optional-calls-column-takes-a-held-name"),
+                )
+                .and_canary(Canary::new("d3-a-yield-takes-a-held-name"))
+                .and_canary(Canary::new("d3-a-body-does-not-know-what-it-imported"))
+                .and_canary(Canary::new("d3-an-unwind-takes-a-held-name"))
+                .and_canary(Canary::new("d3-a-bodys-new-name-hides-an-outer-one"))
+                .and_canary(Canary::new("d3-a-bodys-match-of-an-outer-name-is-refused")),
+            )
+            .gate(
+                Gate::new(
+                    "a function that puts an encrypted property's values beside others is held to the property's mode, in \
+                     every argument",
+                    Canary::new("d3-an-apoc-set-compares-an-encrypted-value"),
+                ),
+            )
+            .gate(
+                Gate::new(
+                    "a batch of CALL { .. } IN TRANSACTIONS that fails is undone whole and gone past as its ON ERROR says, \
+                     never past a denial, a stop, a refusal for memory or what would tell of what a session cannot see",
+                    Canary::new("d3-a-statement-goes-on-past-what-must-end-it"),
+                )
+                .and_canary(Canary::new("d3-a-restricted-session-is-told-of-others-row-by-row"))
+                .and_canary(Canary::new("d3-a-statement-goes-on-past-a-commit-whose-outcome-is-unknown"))
+                .and_canary(Canary::new("d3-a-batch-is-begun-behind-on-error-break"))
+                .and_canary(Canary::new("d3-a-failed-batchs-rows-are-kept"))
+                .and_canary(Canary::new("d3-an-errors-text-is-told-beside-an-encrypted-property"))
+                .and_canary(Canary::new("d3-on-error-continue-is-taken-with-no-transaction-to-undo")),
+            )
+            .gate(
+                Gate::new(
+                    "a point is stored as the list of its numbers with a mark behind it, and stored bytes that are no \
+                     value are an error that says why",
+                    Canary::new("d3-a-mark-of-a-newer-version-is-passed-over"),
+                )
+                .and_canary(Canary::new("d3-a-damaged-point-is-a-point"))
+                .and_canary(Canary::new("d3-a-point-is-stored-without-its-mark"))
+                .and_canary(Canary::new("d3-a-point-has-no-marker"))
+                .and_canary(Canary::new("d3-an-index-answers-for-the-points-it-left-out"))
+                .and_canary(Canary::new("d3-an-envelope-is-opened-however-deep"))
+                .and_canary(Canary::new("d3-the-change-feed-drops-what-it-cannot-read"))
+                .and_canary(Canary::new("d3-a-value-that-cannot-be-read-is-no-conflict")),
+            )
+            .gate(
+                Gate::new(
+                    "a range index is carried over its graph's writes whatever values beside those it orders its \
+                     property holds, answers as one built anew, and never says that it holds every value where it \
+                     does not",
+                    Canary::new("d3-one-value-out-of-order-has-the-index-built-after-every-write"),
+                )
+                .and_canary(Canary::new("d3-a-value-under-no-key-stays-under-its-old-one"))
+                .and_canary(Canary::new("d3-an-index-is-not-told-of-a-value-it-cannot-order"))
+                .and_canary(Canary::new("d3-a-views-index-is-not-told-of-a-value-it-cannot-order"))
+                .and_canary(Canary::new("d3-an-adopted-index-is-not-told-of-a-value-it-cannot-order"))
+                .and_canary(Canary::new("d3-a-range-of-times-reaches-into-another-kind"))
+                .and_canary(Canary::new("d3-a-zones-offset-is-left-out-of-the-key-sought"))
+                .and_canary(Canary::new("d3-an-index-file-is-read-under-another-zone-table"))
+                .and_canary(Canary::new("d3-an-earlier-index-files-count-is-believed")),
+            )
+            .gate(
+                Gate::new(
+                    "a boolean, a duration, a point or a list is sought by a declared index with the answer its label \
+                     gives, and by none that left such a value out",
+                    Canary::new("d3-an-index-is-asked-for-a-value-it-left-out"),
+                )
+                .and_canary(Canary::new("d3-an-index-is-built-of-itself-for-a-boolean"))
+                .and_canary(Canary::new("d3-equal-lists-have-two-keys"))
+                .and_canary(Canary::new("d3-an-encrypted-propertys-keys-stay-in-its-log"))
+                .and_canary(Canary::new("d3-a-digest-does-not-say-its-zone-table")),
+            )
+            .gate(
+                Gate::new(
+                    "what a start was fixed by is held to its commit, of whatever kind the value is and whichever \
+                     road looked for it",
+                    Canary::new("d3-the-commit-knows-numbers-and-strings-alone"),
+                )
+                .and_canary(Canary::new("d3-a-walk-registers-no-date-of-its-list"))
+                .and_canary(Canary::new("d3-a-turned-paths-value-is-not-registered"))
+                .and_canary(Canary::new("d3-a-booleans-index-puts-out-a-numbers")),
+            )
+            .gate(Gate::new(
+                "the ORDER BY of the RETURN a CALL body ends in is asked of the columns by the names they are returned \
+                 under, whatever the clauses after the CALL read of them",
+                Canary::new("d3-a-call-body-is-ordered-by-a-name-and-not-by-its-node"),
+            ))
+            .gate(
+                Gate::new(
+                    "a column of values is looked up in a constant list as the list is read item by item",
+                    Canary::new("d3-a-column-is-compared-with-each-item-of-its-list"),
+                )
+                .and_canary(Canary::new("d3-a-column-not-found-beside-a-null-is-false")),
+            )
+            .gate(
+                Gate::new(
+                    "a declared index over several properties answers an equality on its first two or more as its \
+                     label does, whatever kinds it holds and whatever a node lacks",
+                    Canary::new("d3-a-composite-leaves-out-a-node-that-lacks-a-key"),
+                )
+                .and_canary(Canary::new("d3-a-composite-has-one-and-one-point-nought-apart"))
+                .and_canary(Canary::new("d3-a-write-takes-a-node-that-lacks-a-key-out-of-its-composite"))
+                .and_canary(Canary::new("d3-a-composite-that-left-a-value-out-is-asked-for-one-by-its-digest"))
+                .and_canary(Canary::new("d3-an-owner-is-sought-by-the-index-the-catalogue-has-first"))
+                .and_canary(Canary::new("d3-a-flag-is-taken-to-name-as-few-as-a-string"))
+                .and_canary(Canary::new("d3-the-order-of-the-indexes-counts-hidden-nodes")),
+            )
+            .gate(
+                Gate::new(
+                    "a condition of a later stage is asked as soon as its names are bound, and the rows and their order \
+                     are those of asking it at the end",
+                    Canary::new("d3-a-stages-conditions-wait-for-its-last-hop"),
+                )
+                .and_canary(Canary::new("d3-a-stages-condition-is-asked-of-another-label"))
+                .and_canary(Canary::new("d3-a-stage-asks-one-name-alone"))
+                .and_canary(Canary::new("d3-a-condition-asked-alone-raises-for-a-row-there-is-not"))
+                .and_canary(Canary::new("d3-a-null-hides-the-error-beside-it")),
+            )
+            .gate(
+                Gate::new(
+                    "a row that one condition of a later stage, or of what follows a list made first, is null for is \
+                     still asked those that may raise, and raises as the general plan does",
+                    Canary::new("d3-a-null-of-a-stage-hides-the-error-beside-it"),
+                )
+                .and_canary(Canary::new("d3-a-row-a-condition-is-null-for-is-answered-with"))
+                .and_canary(Canary::new("d3-a-false-beside-an-error-stays-to-raise"))
+                .and_canary(Canary::new("d3-a-list-is-made-first-for-a-null-that-hides-an-error")),
+            )
+            .gate(
+                Gate::new(
+                    "a hop to an end a unique key of its row names reads the relationships to that end alone: the rows \
+                     of the walk, in its order",
+                    Canary::new("d3-a-hops-end-is-not-named-by-its-unique-key"),
+                )
+                .and_canary(Canary::new("d3-an-end-named-by-its-key-is-not-held-to-the-rest-of-its-map"))
+                .and_canary(Canary::new("d3-a-pair-across-two-windows-comes-out-of-the-walks-order"))
+                .and_canary(Canary::new("d3-the-full-walk-reads-every-edge-past-a-known-end"))
+                .and_canary(Canary::new("d3-a-hop-to-no-node-walks-its-start"))
+                .and_canary(Canary::new("d3-a-hop-to-a-null-key-walks-its-start"))
+                .and_canary(Canary::new("d3-a-path-between-two-bound-nodes-walks-all-its-start-holds"))
+                .and_canary(Canary::new("d3-the-middle-of-a-bound-path-is-not-held-to-its-label")),
+            )
+            .gate(
+                Gate::new(
+                    "a list a first clause collects is made first only where what follows reads it by IN alone and has \
+                     a road, and the rows are the general plan's",
+                    Canary::new("d3-a-list-is-made-first-for-any-reader"),
+                )
+                .and_canary(Canary::new("d3-a-list-is-made-first-past-its-limit"))
+                .and_canary(Canary::new("d3-a-list-is-made-for-a-rest-with-no-road"))
+                .and_canary(Canary::new("d3-a-list-of-lists-is-taken-for-a-plain-one"))
+                .and_canary(Canary::new("d3-an-empty-list-is-taken-for-none"))
+                .and_canary(Canary::new("d3-a-list-is-made-past-its-clauses-conditions"))
+                .and_canary(Canary::new("d3-a-list-is-made-of-what-its-session-may-not-see")),
+            )
+            .gate(
+                Gate::new(
+                    "a batch another session's commit undid is tried again for as long as its statement gives it, all \
+                     its batches together, and holds neither a snapshot nor more than half the workers while it waits",
+                    Canary::new("d3-a-batch-waits-with-its-snapshot-held"),
+                )
+                .and_canary(Canary::new("d3-every-batch-has-a-time-of-its-own"))
+                .and_canary(Canary::new("d3-a-batch-that-meets-no-conflict-spends-the-time-to-retry"))
+                .and_canary(Canary::new("d3-a-statement-that-may-wait-to-retry-takes-the-queues-locks"))
+                .and_canary(Canary::new("d3-an-entity-gone-is-looked-for-until-the-time-is-up"))
+                .and_canary(Canary::new("d3-every-worker-may-wait-to-try-a-batch-again"))
+                .and_canary(Canary::new("d3-a-server-says-no-bound-on-its-waits"))
+                .and_canary(Canary::new("d3-a-wait-to-retry-is-slept-out-past-a-stop"))
+                .and_canary(Canary::new("d3-a-time-to-retry-past-five-minutes-is-taken"))
+                .and_canary(Canary::new("d3-a-statement-that-waited-to-retry-is-run-again-whole")),
+            )
+            .gate(
+                Gate::new(
+                    "a hop held to a set of its ends is held to its commit for what the set was told: a node left out \
+                     for want of a label, one bound by the set alone, and one that comes to have the constant's key",
+                    Canary::new("d3-a-carried-end-without-its-label-is-not-noted"),
+                )
+                .and_canary(Canary::new("d3-many-carried-ends-without-their-label-hold-nothing"))
+                .and_canary(Canary::new("d3-an-end-bound-by-its-set-is-not-noted"))
+                .and_canary(Canary::new("d3-a-constant-ends-key-is-not-registered"))
+                .and_canary(Canary::new("d3-an-end-its-set-was-told-of-is-held-whole")),
+            )
+            .gate(
+                Gate::new(
+                    "a condition over a chunk is asked once an id, and each row by whether its id is among those it holds for",
+                    Canary::new("d3-a-conditions-rows-search-all-that-passed"),
+                )
+                .and_canary(Canary::new("d3-a-condition-that-holds-for-some-keeps-every-row"))
+                .and_canary(Canary::new("d3-a-hop-keeps-the-peers-it-cannot-go-on-from")),
+            )
+            .gate(
+                Gate::new(
+                    "what a server keeps for speed by a budget is sized from the memory it may use, each part beside the others",
+                    Canary::new("d3-the-block-cache-is-sized-by-no-ceiling"),
+                )
+                .and_canary(Canary::new("d3-the-columns-take-a-quarter-of-a-small-ceiling"))
+                .and_canary(Canary::new("d3-a-ceiling-named-sizes-no-block-cache")),
+            )
+            .gate(
+                Gate::new(
+                    "the forms of CALL { .. } IN TRANSACTIONS: its numbers read nothing of the graph, none at once is \
+                     refused, and no write of the statement's own stands before it",
+                    Canary::new("d3-a-batchs-number-reads-the-graph"),
+                )
+                .and_canary(Canary::new("d3-none-at-once-is-taken"))
+                .and_canary(Canary::new("d3-a-plain-call-that-writes-stands-before-a-batched-one")),
+            )
+            .gate(
+                Gate::new(
                     "two transactions that each MERGE one relationship between the same two bound nodes leave one",
                     Canary::new("d3-a-merge-records-nothing-of-the-relationships-it-found-none-between"),
                 ),
+            )
+            .gate(
+                Gate::new(
+                    "what a list, a map or a path holds is read as the statement has left it, as a variable is, at the \
+                     price of what was written and not of the list's length",
+                    Canary::new("d3-a-list-is-handed-on-as-it-was-gathered"),
+                )
+                .and_canary(Canary::new("d3-a-rows-list-is-read-as-its-clause-found-it"))
+                .and_canary(Canary::new("d3-a-list-is-gone-through-for-every-row"))
+                .and_canary(Canary::new("d3-a-merges-pattern-is-asked-of-the-row-as-it-was"))
+                .and_canary(Canary::new("d3-a-name-that-holds-a-node-is-marked-as-holding-none"))
+                .and_canary(Canary::new("d3-every-callers-parameter-is-taken-for-a-clients"))
+                .and_canary(Canary::new("d3-the-server-does-not-say-its-parameters-are-a-clients"))
+                .and_canary(Canary::new("d3-a-foreachs-name-keeps-what-the-rows-was-known-to-hold")),
+            )
+            .gate(
+                Gate::new(
+                    "an index built or taken from its file inside a transaction holds its label's committed members, the \
+                     transaction's own writes are laid over it, and a file written before that held is built again",
+                    Canary::new("d3-a-range-index-is-built-over-its-transactions-members"),
+                )
+                .and_canary(Canary::new("d3-a-text-index-is-built-over-its-transactions-members"))
+                .and_canary(Canary::new("d3-a-text-index-is-built-over-its-transactions-records"))
+                .and_canary(Canary::new("d3-a-fulltext-index-is-built-over-its-transactions-members"))
+                .and_canary(Canary::new("d3-a-fulltext-search-misses-its-transactions-writes"))
+                .and_canary(Canary::new("d3-a-fulltext-searchs-copy-is-on-no-meter"))
+                .and_canary(Canary::new("d3-a-labels-file-is-caught-up-over-a-transactions-members"))
+                .and_canary(Canary::new("d3-a-partitions-file-is-cut-to-a-transactions-members"))
+                .and_canary(Canary::new("d3-a-deleted-node-ends-a-shortest-path"))
+                .and_canary(Canary::new("d3-an-index-file-of-the-earlier-mark-is-taken")),
+            )
+            .gate(
+                Gate::new(
+                    "a walk holds its ends to the membership its label's columns were fetched beside, so a node given \
+                     the label while it is under way is not bound from them",
+                    Canary::new("d3-a-labelled-end-is-asked-of-the-label-as-it-stands"),
+                )
+                .and_canary(Canary::new("d3-an-unlabelled-end-is-asked-of-its-labels-as-they-stand")),
+            )
+            .gate(
+                Gate::new(
+                    "a kind of statement stopped for memory too often is refused for as long as it is told to wait, with \
+                     a code its driver runs again",
+                    Canary::new("d3-a-kind-stopped-too-often-is-told-that-it-is-at-fault"),
+                )
+                .and_canary(Canary::new("d3-a-kind-stopped-too-often-is-refused-past-its-wait")),
             )
             .gate(
                 Gate::new(
@@ -44047,6 +48384,24 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-l2730-a-named-end-forgets-an-existence-test"))
                 .and_canary(Canary::new("d3-l2730-a-named-end-hidden-from-the-workers")),
             )
+            .gate(
+                Gate::new(
+                    "a graph that is dropped keeps nothing its last statements read, takes no commit, and takes no \
+                     other graph with it",
+                    Canary::new("d3-a-graph-that-goes-takes-a-commit"),
+                )
+                .and_canary(Canary::new("d3-a-graph-that-goes-keeps-what-is-read-of-it"))
+                .and_canary(Canary::new("d3-a-drop-called-off-unmarks-the-one-beside-it"))
+                .and_canary(Canary::new("d3-an-export-outlives-its-graph"))
+                .and_canary(Canary::new("d3-a-drop-ends-what-stands-on-the-realms-other-graphs")),
+            )
+            .gate(
+                Gate::new(
+                    "an ENCRYPT ends the pins taken before it, and no pin is taken for longer than the longest",
+                    Canary::new("d3-a-pin-outlives-an-encrypt"),
+                )
+                .and_canary(Canary::new("d3-a-pin-is-taken-for-any-time")),
+            )
             .gate(Gate::new(
                 "an existence test that could find a path's start is asked of every start of a path with a hop, \
                  whichever of its nodes the path is walked from (ledger L-2732)",
@@ -44063,12 +48418,39 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-l2726-the-newest-of-a-node-carried-twice-once"))
                 .and_canary(Canary::new("d3-l2726-the-newest-cut-by-a-nodes-id"))
                 .and_canary(Canary::new("d3-l2726-the-newest-below-a-bound-of-their-own"))
+                .and_canary(Canary::new("d3-the-walk-of-an-index-hears-no-stop"))
+                .and_canary(Canary::new("d3-a-long-group-of-equal-keys-is-held-whole"))
+                .and_canary(Canary::new("d3-a-long-group-of-equal-keys-is-cut-as-it-was-met"))
                 .and_canary(Canary::new("d3-l2726-a-tree-walked-past-its-bound"))
                 .and_canary(Canary::new("d3-l2726-a-tree-without-the-node-it-is-named-for"))
                 .and_canary(Canary::new("d3-l2726-a-tree-without-a-walk-through-another"))
                 .and_canary(Canary::new("d3-l2726-a-trees-list-counted-as-a-set"))
                 .and_canary(Canary::new("d3-l2726-friends-newest-past-a-condition"))
                 .and_canary(Canary::new("d3-l2726-friends-newest-cut-by-another-key"))
+                .and_canary(Canary::new("d3-the-first-rows-behind-the-first-part-alone"))
+                .and_canary(Canary::new("d3-the-first-rows-over-a-relationship-twice"))
+                .and_canary(Canary::new("d3-the-first-rows-with-a-condition-that-is-not-told"))
+                .and_canary(Canary::new("d3-the-first-rows-cut-by-their-first-key"))
+                .and_canary(Canary::new("d3-the-first-rows-read-twice"))
+                .and_canary(Canary::new("d3-the-first-rows-sorted-again-and-again"))
+                .and_canary(Canary::new("d3-the-walk-stops-at-the-pages-last-row"))
+                .and_canary(Canary::new("d3-the-walk-gives-a-source-reached-twice-one-row"))
+                .and_canary(Canary::new("d3-the-walk-gives-a-place-to-another-label"))
+                .and_canary(Canary::new("d3-the-walk-goes-over-a-relationship-twice"))
+                .and_canary(Canary::new("d3-the-walk-minds-another-paths-relationships"))
+                .and_canary(Canary::new("d3-the-walk-says-nothing-of-an-end-that-lacks-the-key"))
+                .and_canary(Canary::new("d3-the-walk-reads-up-to-a-bound-and-not-to-it"))
+                .and_canary(Canary::new("d3-the-walk-hands-on-what-it-has-when-it-gives-up"))
+                .and_canary(Canary::new("d3-the-walk-passes-by-a-key-that-fails"))
+                .and_canary(Canary::new("d3-the-walk-keeps-an-end-that-moved"))
+                .and_canary(Canary::new("d3-the-walks-rows-stand-as-they-were-met"))
+                .and_canary(Canary::new("d3-the-gathers-pay-no-rent"))
+                .and_canary(Canary::new("d3-the-walk-is-taken-for-a-reader-not-shown-everything"))
+                .and_canary(Canary::new("d3-the-rows-of-a-walk-pass-the-share"))
+                .and_canary(Canary::new("d3-the-rows-of-a-walk-cost-nothing"))
+                .and_canary(Canary::new("d3-a-graph-keeps-the-names-it-was-paid-under"))
+                .and_canary(Canary::new("d3-a-set-aggregated-in-its-return-is-counted-as-it-was-reached"))
+                .and_canary(Canary::new("d3-a-set-aggregated-in-its-return-goes-by-the-general-plan"))
                 .and_canary(Canary::new("d3-l2726-a-message-of-one-of-its-creators"))
                 .and_canary(Canary::new("d3-l2726-a-window-of-its-last-bound"))
                 .and_canary(Canary::new("d3-l2726-a-company-twice-in-a-country-once"))
@@ -44126,6 +48508,56 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-l2742-a-far-half-forgets-the-rows-relationship")),
             )
             .gate(
+                Gate::new(
+                    "a result of `mutate` that was asked to stay is there after a restart, and its file goes with an \
+                     ENCRYPT of what it may be computed from, a DROP NAMESPACE or a shred, whenever one lands, and \
+                     with a crash between; it is served to whom a result in memory is, and what one identity keeps \
+                     is bounded",
+                    Canary::new("d3-a-kept-result-is-named-across-an-encrypt"),
+                )
+                .and_canary(Canary::new("d3-a-dropped-graph-keeps-a-result"))
+                .and_canary(Canary::new("d3-a-graph-that-goes-keeps-a-result"))
+                .and_canary(Canary::new("d3-a-refused-mutate-deletes-the-file-under-its-key"))
+                .and_canary(Canary::new("d3-the-sweep-takes-every-kept-result"))
+                .and_canary(Canary::new("d3-a-start-does-not-ask-what-is-encrypted-now"))
+                .and_canary(Canary::new("d3-an-opening-deletes-a-result-it-could-not-read"))
+                .and_canary(Canary::new("d3-a-result-on-disk-alone-is-anybodys-to-replace"))
+                .and_canary(Canary::new("d3-a-result-is-kept-from-rows-that-could-be-decrypted"))
+                .and_canary(Canary::new("d3-an-overwritten-result-comes-back-with-a-restart"))
+                .and_canary(Canary::new("d3-one-identity-keeps-any-number-of-results"))
+                .and_canary(Canary::new("d3-the-reclaim-takes-a-result-no-file-gives-again")),
+            )
+            .gate(
+                Gate::new(
+                    "what reads no name may stand beside an aggregate, whatever its shape, and what the walk of the names \
+                     doesn't see into is not taken for it",
+                    Canary::new("d3-a-constant-beside-an-aggregate-is-a-compound-key"),
+                )
+                .and_canary(Canary::new("d3-constants-before-an-aggregate-in-a-chain-are-a-compound-key"))
+                .and_canary(Canary::new("d3-a-name-in-a-map-projection-is-not-seen-beside-an-aggregate")),
+            )
+            .gate(
+                Gate::new(
+                    "a wait for an index ends as the index is built, as its time is up or as its statement is stopped, and \
+                     a name no index has is told as that",
+                    Canary::new("d3-an-index-in-its-build-is-told-as-built"),
+                )
+                .and_canary(Canary::new("d3-a-wait-for-an-index-hears-no-stop"))
+                .and_canary(Canary::new("d3-an-index-not-there-is-told-as-built")),
+            )
+            .gate(
+                Gate::new(
+                    "a name from around a body is there through all of it until the body makes it anew, over no row too, and \
+                     an encrypted property reached by one is held as by any other name",
+                    Canary::new("d3-a-with-in-a-body-lets-go-of-a-name-from-around"),
+                )
+                .and_canary(Canary::new("d3-a-name-handed-on-beside-an-aggregate-is-a-key"))
+                .and_canary(Canary::new("d3-a-name-made-anew-is-handed-on-from-around"))
+                .and_canary(Canary::new("d3-an-encrypted-value-handed-on-by-the-parser-is-no-key"))
+                .and_canary(Canary::new("d3-a-node-from-around-is-as-it-was-before-the-body-wrote"))
+                .and_canary(Canary::new("d3-names-are-handed-on-without-a-bound")),
+            )
+            .gate(
                 // Gate G4 (remediation plan §2 and H11): a tenant's runaway
                 // statement holds its engine worker no longer than that.
                 Gate::new(
@@ -44133,6 +48565,31 @@ impl Subsystem for GraphLayer {
                      ending, stops within a second of its flag",
                     Canary::new("g4-a-variable-length-expansion-never-reads-its-flag"),
                 ),
+            )
+            .gate(
+                Gate::new(
+                    "an embedding provider is asked with no lock held, and what it answers is measured before it is believed",
+                    Canary::new("d3-an-embedder-is-asked-with-locks-held"),
+                )
+                .and_canary(Canary::new("d3-an-embedders-vector-of-another-length-is-taken"))
+                .and_canary(Canary::new("d3-an-embedders-vectors-are-asked-for-past-the-share"))
+                .and_canary(Canary::new("d3-all-is-asked-of-an-embedder-before-its-length-is-known"))
+                .and_canary(Canary::new("d3-what-came-before-a-failure-is-asked-for-again"))
+                .and_canary(Canary::new("d3-one-batch-has-vectors-of-two-lengths")),
+            )
+            .gate(
+                Gate::new(
+                    "a statement asks an embedding provider for one text once, and what it was answered goes with it",
+                    Canary::new("d3-a-statement-run-again-sends-its-text-again"),
+                )
+                .and_canary(Canary::new("d3-what-a-statement-was-answered-outlives-it")),
+            )
+            .gate(
+                Gate::new(
+                    "the vector of an encrypted text is held to what the text is",
+                    Canary::new("d3-the-vector-of-an-encrypted-text-is-a-plain-value"),
+                )
+                .and_canary(Canary::new("d3-what-embedbatch-yields-of-an-encrypted-text-is-plain")),
             )
     }
 }
@@ -44189,6 +48646,70 @@ mod index_topk_tests {
         }
         let hc = g.type_token_peek("HAS_CREATOR").expect("HAS_CREATOR token");
         (g, persons, msgs, hc)
+    }
+
+    /// Swords, each made `at` a time and numbered `no` (none for one in a
+    /// thousand), and the one smith who made them all.
+    fn swords(made: impl Iterator<Item = (i64, i64)>) -> (Graph, u64, Vec<Msg>, u32) {
+        let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+        let smith = g.create_node(&["Smith".into()], &BTreeMap::new()).expect("a smith");
+        let mut all: Vec<Msg> = Vec::new();
+        for (at, no) in made {
+            let mut p = BTreeMap::from([("at".to_string(), Value::Int(at))]);
+            let numbered = no % 1_000 != 0;
+            if numbered {
+                p.insert("no".to_string(), Value::Int(no));
+            }
+            let sword = g.create_node(&["Sword".into()], &p).expect("a sword");
+            g.create_rel(sword, "MADE_BY", smith, &BTreeMap::new()).expect("made by");
+            all.push((sword, at, if numbered { no } else { i64::MAX }, smith));
+        }
+        let made_by = g.type_token_peek("MADE_BY").expect("a type made");
+        (g, smith, all, made_by)
+    }
+
+    /// THE WALK HEARS ITS STATEMENT'S STOP within 1,024 entries, though none of
+    /// them leads into the set and nothing else would ask.
+    #[test]
+    fn a_walk_that_finds_nothing_hears_its_stop() {
+        let (g, _, _, made_by) = swords((0..1_024).map(|i| (i, i)));
+        let walk = || {
+            g.index_ordered_topk_semijoin(
+                "at",
+                &engram_store::IndexKey::Int(5_000),
+                &Some(vec![made_by]),
+                Dir::Out,
+                &BTreeSet::new(),
+                "no",
+                20,
+                usize::MAX,
+            )
+        };
+        assert_eq!(walk().expect("run"), Some(Vec::new()), "the premise: it looks at each and finds none");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stopped = with_cancel(Some(stop), walk);
+        assert!(matches!(stopped, Err(GraphError::Cancelled)), "a walk past 1,024 entries heard no stop: {stopped:?}");
+    }
+
+    /// A HUNDRED THOUSAND EQUAL KEYS AT THE LAST PLACE: the page is the brute
+    /// force's, and no more than 4,096 past the page are held at once.
+    #[test]
+    fn a_long_group_of_equal_keys_is_ranked_a_part_at_a_time() {
+        const EQUAL: i64 = 100_000;
+        // Numbered in no order of theirs; five newer, and some older.
+        let equal = (1..=EQUAL).map(|i| (700, i * 7_919 % 100_003));
+        let (g, smith, all, made_by) = swords(equal.chain((1..=5).map(|i| (700 + i, 200_001 + i))).chain((1..=50).map(|i| (600, 300_001 + i))));
+        let of = BTreeSet::from([smith]);
+        for limit in [1, 5, 20, 3_000] {
+            let (got, c) = engram_observe::with_counters(|| {
+                g.index_ordered_topk_semijoin("at", &engram_store::IndexKey::Int(5_000), &Some(vec![made_by]), Dir::Out, &of, "no", limit, usize::MAX)
+            });
+            assert_eq!(got.expect("run"), Some(brute(&all, &of, 5_000, limit)), "the page of {limit} among equal keys is not the brute force's");
+            let cut = c.get("graph.index-ordered topk cut a long group of equal keys to its page").copied().unwrap_or(0);
+            // Up to the page's fifth place no key is equal to a hundred thousand others.
+            let due = if limit <= 5 { 0 } else { (EQUAL as u64 + 5 - limit as u64) / 4_096 };
+            assert_eq!(cut, due, "a long group of equal keys was held whole for a page of {limit}");
+        }
     }
 
     #[test]
@@ -44572,6 +49093,9 @@ mod cache_vintage_tests {
         /// Run once in `touch_after_commit`: after a commit's rows are
         /// visible, before what it changed is recorded.
         pub(super) static RECORDING_HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+        /// Run once in `settled_mark`: after the writers under way were looked
+        /// at, before the mark is answered.
+        pub(super) static SETTLING_HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
     }
 
     /// A read that sees a commit's rows while the commit is still recording
@@ -44783,6 +49307,43 @@ mod cache_vintage_tests {
         assert!(g.prop_column("Person", "nickname", false).is_none());
         p.published(g.now_ts());
         assert!(g.prop_column("Person", "nickname", false).is_none(), "served past a commit of its own graph");
+    }
+
+    /// The settled mark is below every commit whose rows can be visible and which has not
+    /// recorded, the lowest of them, and a commit that unwound between the two holds it no
+    /// more: a mark that stood still would refuse every later transaction's look beside
+    /// whatever was committed since.
+    #[test]
+    fn a_commit_that_unwound_does_not_hold_the_settled_mark() {
+        let g = with_a_kept_column();
+        let now = g.now_ts();
+        assert_eq!(g.settled_mark(), now, "nothing is under way");
+        let p = g.publishing();
+        assert_eq!(g.settled_mark(), now, "a commit not yet allocated has no row to be seen");
+        p.allocated(now);
+        assert_eq!(g.settled_mark(), now - 1, "one visible and not recorded");
+        let q = g.publishing();
+        q.allocated(now);
+        // Dropped with no end, as an unwind drops it.
+        drop(p);
+        assert_eq!(g.settled_mark(), now - 1, "the other of the two is under way still");
+        drop(q);
+        assert_eq!(g.settled_mark(), now, "none is under way");
+    }
+
+    /// A commit that lands after the writers under way were looked at is above the mark: the
+    /// look did not see it, and nothing says it has recorded.
+    #[test]
+    fn a_commit_that_lands_as_the_settled_mark_is_read_is_above_it() {
+        let g = with_a_kept_column();
+        let before = g.now_ts();
+        SETTLING_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|g: &Graph| {
+                g.create_node(&["Person".into()], &std::collections::BTreeMap::new()).expect("a node");
+            }))
+        });
+        assert_eq!(g.settled_mark(), before, "the mark passed a commit that was not looked for");
+        assert!(g.now_ts() > before, "the premise: a commit landed");
     }
 
     #[test]
@@ -45513,7 +50074,7 @@ mod a_fold_keeps_the_aligned_copy_in_step {
     /// What a copy aligned to as many members is charged, as
     /// `Graph::prop_column_aligned` charges it.
     fn charged(a: &[Value]) -> usize {
-        a.len() * 32 + a.iter().map(value_heap_bytes).sum::<usize>() + a.len() * 8
+        std::mem::size_of_val(a) + a.iter().map(value_heap_bytes).sum::<usize>() + a.len() * 8
     }
 
     /// Folds of every width, over members and columns of every density, and
@@ -45937,14 +50498,14 @@ mod label_reading_tests {
         assert!(again.iter().all(|c| *c == WarmedColumn::Held), "columns the cache holds were gathered again: {again:?}");
     }
 
-    /// TOO LITTLE ROOM: three columns of 120 KB and more ask for 300 KB. One
+    /// TOO LITTLE ROOM: three columns of 240 KB and more ask for 600 KB. One
     /// whose measured bytes pass it is left out unread. Where the figures
     /// said they fit and they do not, the last is given up as it grows past
     /// what the others leave, and they are kept. And two that do not fit
     /// together by the figures go one after the other.
     #[test]
     fn a_labels_columns_past_the_room_are_left_out_or_given_up_and_the_others_kept() {
-        const BUDGET: usize = 300_000;
+        const BUDGET: usize = 600_000;
         const PAST: &str = "graph.the warm stopped gathering a column past the property-column budget";
         let g = items(BUDGET);
         let asked = wants(&[("a", false, 1), ("x", false, 1), ("y", false, 1), ("b", false, BUDGET as u64 + 1)]);
@@ -45958,7 +50519,7 @@ mod label_reading_tests {
 
         let g = items(BUDGET);
         let read = records_read(|| {
-            let came = g.warm_label_columns_within_room("Item", &wants(&[("a", false, 160_000), ("x", false, 160_000)]), &|| false);
+            let came = g.warm_label_columns_within_room("Item", &wants(&[("a", false, 320_000), ("x", false, 320_000)]), &|| false);
             assert!(
                 matches!(came[..], [WarmedColumn::Kept(_), WarmedColumn::NoRoom | WarmedColumn::Kept(_)]),
                 "the first did not have the room: {came:?}"
@@ -45973,7 +50534,7 @@ mod label_reading_tests {
     #[test]
     fn a_stop_between_a_labels_parts_ends_the_reading_and_keeps_nothing() {
         // Parts of 1,024 members, three to the label.
-        let g = items(600_000);
+        let g = items(1_200_000);
         let asked = wants(&[("a", false, 0), ("c", false, 0), ("d", true, 0)]);
         let looks = std::cell::Cell::new(0);
         let read = records_read(|| {

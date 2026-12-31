@@ -22,8 +22,9 @@ use std::collections::BTreeSet;
 
 use crate::ast::{Expr, MapProjectionItem};
 use crate::stmt::{
-    Clause, NodePattern, OrderItem, PathPattern, Pattern, ProjItem, Projection, Query, RelPattern, RemoveItem,
-    Search, SearchFilter, SetItem, SingleQuery, SubqueryBody,
+    Clause, MatchPaths, NamePlace, NamedClause, NodePattern, OrderItem, PathGroup, PathMatch, PathPattern, PathSelector, PathSight, PathStep,
+    Pattern, ProjItem, Projection, Query, RelPattern, RemoveItem, RowsBody, Search, SearchFilter, SetItem,
+    SingleQuery, SubqueryBody,
 };
 
 /// The parameters a part of a statement names, and the path patterns it
@@ -97,17 +98,25 @@ impl Reads {
                 self.expr(source);
                 updates.iter().for_each(|u| self.clause(u));
             }
-            Clause::Use { namespace: _ } => {}
+            Clause::Use { namespace: _ } | Clause::Finish => {}
             Clause::CallSubquery {
                 query,
-                in_transactions: _,
-                rows_per_transaction,
+                batches,
                 imports: _,
+                optional: _,
             } => {
                 self.query(query);
-                self.opt(rows_per_transaction.as_ref());
+                batches.iter().flat_map(|b| b.exprs()).for_each(|e| self.expr(e));
             }
             Clause::Search(s) => self.search(s),
+            Clause::MatchPaths(m) => self.match_paths(m),
+            Clause::Named(n) => {
+                let NamedClause { clause, places, called: _ } = &**n;
+                for NamePlace { at: _, which: _, name, nth: _ } in places {
+                    self.expr(name);
+                }
+                self.clause(clause);
+            }
             Clause::CallProcedure {
                 name: _,
                 args,
@@ -123,6 +132,7 @@ impl Reads {
     fn search(&mut self, s: &Search) {
         let Search {
             optional: _,
+            on_relationships: _,
             var: _,
             kind: _,
             index: _,
@@ -204,6 +214,61 @@ impl Reads {
         }
     }
 
+    fn match_paths(&mut self, m: &MatchPaths) {
+        let MatchPaths {
+            optional: _,
+            paths,
+            where_,
+            seen,
+        } = m;
+        paths.iter().for_each(|p| self.path_match(p));
+        self.opt(where_.as_ref());
+        if let Some(PathSight { node, rel }) = seen {
+            node.iter().chain(rel).for_each(|(_, e)| self.expr(e));
+        }
+    }
+
+    fn path_match(&mut self, p: &PathMatch) {
+        let PathMatch {
+            var: _,
+            selector,
+            mode: _,
+            start,
+            steps,
+            where_,
+        } = p;
+        self.paths += 1;
+        match selector {
+            Some(PathSelector::Paths(k) | PathSelector::Lengths(k)) => self.expr(k),
+            None => {}
+        }
+        self.node(start);
+        for (step, node) in steps {
+            match step {
+                PathStep::Hop(r) => self.rel(r),
+                PathStep::Group(g) => self.path_group(g),
+            }
+            self.node(node);
+        }
+        self.opt(where_.as_ref());
+    }
+
+    fn path_group(&mut self, g: &PathGroup) {
+        let PathGroup {
+            start,
+            hops,
+            min: _,
+            max: _,
+            where_,
+        } = g;
+        self.node(start);
+        for (r, n) in hops {
+            self.rel(r);
+            self.node(n);
+        }
+        self.opt(where_.as_ref());
+    }
+
     fn node(&mut self, n: &NodePattern) {
         let NodePattern { var: _, labels: _, props } = n;
         self.opt(props.as_ref());
@@ -227,7 +292,7 @@ impl Reads {
     /// Adds what a subquery body reads.
     pub fn subquery(&mut self, b: &SubqueryBody) {
         match b {
-            SubqueryBody::Pattern { pattern, where_ } => {
+            SubqueryBody::Pattern { pattern, where_, bare: _ } => {
                 self.pattern(pattern);
                 self.opt(where_.as_ref());
             }
@@ -334,6 +399,10 @@ impl Reads {
                 }
             }
             Expr::ExistsSub(b) | Expr::CountSub(b) => self.subquery(b),
+            Expr::RowsSub(b) => {
+                let RowsBody { gives: _, query } = &**b;
+                self.query(query);
+            }
             Expr::PatternComp { path, filter, map } => {
                 self.path(path);
                 self.opt(filter.as_deref());

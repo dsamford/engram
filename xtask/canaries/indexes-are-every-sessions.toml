@@ -1,0 +1,205 @@
+# An index built inside a transaction is every session's: it holds the label's
+# committed members and their committed records, the transaction's own writes
+# are laid over it at each look, and a file written before that held is not
+# taken at a start.
+
+[[canary]]
+name = "d3-a-range-index-is-built-over-its-transactions-members"
+gate = "D3"
+what = "a label's range index is built over the label as the transaction that asked for it sees it, so once the transaction rolls back a seek misses a node that stands and a MERGE of its key makes a second one"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                let Ok(view) = self.members_committed(Some(l)) else {
+'''
+new = '''
+                let Ok(view) = self.members(Some(l)) else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_that_is_undone"
+fn = "a_range_index_built_in_an_undone_transaction_holds_every_node_of_its_label"
+expect = "nodes a MERGE leaves"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_is_every_sessions"
+fn = "a_range_index_built_in_a_transaction_that_rolls_back_holds_every_member"
+expect = "is answered wrong"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_is_every_sessions"
+fn = "a_composite_index_built_in_a_transaction_that_rolls_back_holds_every_member"
+expect = "is answered wrong"
+
+[[canary]]
+name = "d3-a-text-index-is-built-over-its-transactions-members"
+gate = "D3"
+what = "a label's text index is built over the label as the transaction that asked for it sees it, so once the transaction rolls back a CONTAINS misses a node that stands"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let view = self.members_committed(Some(label)).ok()?;
+'''
+new = '''
+        let view = self.members(Some(label)).ok()?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_is_every_sessions"
+fn = "a_text_index_built_in_a_transaction_that_rolls_back_holds_every_member"
+expect = "is answered wrong"
+
+[[canary]]
+name = "d3-a-text-index-is-built-over-its-transactions-records"
+gate = "D3"
+what = "an index's build asks for each node as the transaction that asked for the index sees it, so a node that transaction has deleted is left out of the index every session reads"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let bodies: Vec<Vec<u8>> = view.iter().map(|id| id.to_be_bytes().to_vec()).collect();
+'''
+new = '''
+        let stands = |id: &u64| self.node(*id).is_ok_and(|n| n.is_some());
+        let bodies: Vec<Vec<u8>> = view.iter().filter(stands).map(|id| id.to_be_bytes().to_vec()).collect();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_is_every_sessions"
+fn = "a_text_index_built_in_a_transaction_that_rolls_back_holds_every_member"
+expect = "is answered wrong"
+
+[[canary]]
+name = "d3-a-fulltext-index-is-built-over-its-transactions-members"
+gate = "D3"
+what = "a fulltext index is built over its labels as the transaction that asked for it sees them, so once the transaction rolls back a search misses a node that stands and finds one that is none of the label's"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            bodies.extend(self.members_committed(Some(l)).ok()?.iter());
+'''
+new = '''
+            bodies.extend(self.members(Some(l)).ok()?.iter());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_that_is_undone"
+fn = "a_text_index_built_in_an_undone_transaction_holds_the_nodes_of_its_label"
+expect = "full-text, the label put on another"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_is_every_sessions"
+fn = "a_fulltext_index_built_in_a_transaction_that_rolls_back_holds_every_member_and_no_other"
+expect = "is answered wrong"
+
+[[canary]]
+name = "d3-a-fulltext-search-misses-its-transactions-writes"
+gate = "D3"
+what = "a fulltext search inside a transaction is answered from the committed index alone, without what the transaction wrote before it"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let touched = self.txn_touched_ids(&prop_tokens, &label_tokens);
+        if touched.is_empty() {
+'''
+new = '''
+        let mut touched = self.txn_touched_ids(&prop_tokens, &label_tokens);
+        touched.clear();
+        if touched.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_is_every_sessions"
+fn = "a_statement_sees_its_own_writes_through_the_index_it_builds"
+expect = "fulltext, "
+
+[[canary]]
+name = "d3-a-labels-file-is-caught-up-over-a-transactions-members"
+gate = "D3"
+what = "a label's index file is caught up at its adoption over the label as the transaction that asked for it sees it, so a member that transaction has deleted is left out after its rollback"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            Some((_, name)) => match self.members_committed(Some(name)) {
+'''
+new = '''
+            Some((_, name)) => match self.members(Some(name)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_is_every_sessions"
+fn = "a_labels_file_caught_up_in_a_transaction_that_rolls_back_holds_every_member"
+expect = "lacks a node a rolled back transaction had deleted"
+
+[[canary]]
+name = "d3-a-partitions-file-is-cut-to-a-transactions-members"
+gate = "D3"
+what = "the partition's index file is cut to a label as the transaction that asked for it sees it, so a member that transaction has deleted is left out after its rollback"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                        let Ok(members) = self.members_committed(Some(l)) else {
+'''
+new = '''
+                        let Ok(members) = self.members(Some(l)) else {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_is_every_sessions"
+fn = "a_partitions_file_cut_to_a_label_in_a_transaction_that_rolls_back_holds_every_member"
+expect = "lacks a node a rolled back transaction had deleted"
+
+[[canary]]
+name = "d3-a-deleted-node-ends-a-shortest-path"
+gate = "D3"
+what = "an end of a shortest path sought by its key is taken from the committed index though the statement's own transaction has deleted the node, and the statement fails for a node it cannot read"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                if ids.len() == 1 && (!graph.in_txn_with_writes() || graph.node(ids[0])?.is_some()) {
+'''
+new = '''
+                if ids.len() == 1 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_is_every_sessions"
+fn = "a_node_the_transaction_deleted_is_no_end_of_a_shortest_path"
+
+[[canary]]
+name = "d3-an-index-file-of-the-earlier-mark-is-taken"
+gate = "D3"
+what = "an index file written before indexes were built over committed members alone is taken at a start, and serves an index that may lack a node for good"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+const BOUND_PARTS_SIDECAR_MAGIC: &[u8; 8] = b"ENGRIDYP";
+'''
+new = '''
+const BOUND_PARTS_SIDECAR_MAGIC: &[u8; 8] = b"ENGRIDWP";
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "an_index_built_in_a_transaction_is_every_sessions"
+fn = "a_labels_file_of_the_earlier_mark_is_built_again_and_replaced"
+expect = "an earlier build's file was taken"
+
+[[canary]]
+name = "d3-a-fulltext-searchs-copy-is-on-no-meter"
+gate = "D3"
+what = "a fulltext search inside a transaction that has written copies the lengths of every document of the index without charging its statement, so a statement past its share holds what no figure counts"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        let mut bytes = idx.docs_bytes() as u64;
+'''
+new = '''
+        let mut bytes = idx.docs_bytes() as u64 / 1_000;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_fulltext_search_is_charged_its_own_copy_of_the_index"
+fn = "a_search_beside_its_transactions_writes_is_charged_its_copy_of_the_index"
+expect = "is not on the statement's meter"

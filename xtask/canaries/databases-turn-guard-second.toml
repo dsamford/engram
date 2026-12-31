@@ -1,0 +1,140 @@
+[[canary]]
+name = "d3-databases-second-a-failure-says-nothing-of-its-batches"
+gate = "D3"
+what = "a statement fails by a client's error once batches of it have committed, and is told the error alone"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+            Some(took) if done.batches > 0 => match took.stands(done) {
+'''
+new = '''
+            Some(took) if done.batches == u64::MAX => match took.stands(done) {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statement_that_fails_says_which_of_its_batches_stand"
+fn = "one_that_breaks_a_constraint_says_so"
+expect = "it does not say that its batches stand"
+
+[[canary]]
+name = "d3-databases-second-a-refused-result-says-all-was-committed"
+gate = "D3"
+what = "a statement's result is larger than may wait for a PULL, and it says that all it wrote stands, though its last commit was not made"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let refused = run_result.is_err() || matches!(self.auth.result_hold, Some(Err(_)));
+'''
+new = '''
+        let refused = run_result.is_err();
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statement_that_fails_says_which_of_its_batches_stand"
+fn = "one_whose_result_is_too_large_says_so"
+expect = "it does not say that its batches stand"
+
+[[canary]]
+name = "d3-databases-second-a-lost-race-says-all-was-committed"
+gate = "D3"
+what = "a statement whose last commit lost its race says that its writes were committed, though its batches alone were"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        } else if refused && batches.batches > 0 {
+'''
+new = '''
+        } else if refused && batches.batches == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_statement_whose_batches_committed_is_never_run_again_whole"
+fn = "a_statement_whose_last_commit_loses_after_its_batches_committed_is_answered_as_committed_and_never_run_again"
+expect = "the answer does not say the statement took effect and that its batches alone stand"
+
+[[canary]]
+name = "d3-databases-second-a-build-serves-them-unasked"
+gate = "D3"
+what = "a build serves a namespace's databases though a portion of them is missing, and nobody asked for them by name"
+file = "crates/engram-bolt/src/server/databases.rs"
+old = '''
+        return on;
+    }
+    ALL_PORTIONS_ARE_IN
+}
+'''
+new = '''
+        return on;
+    }
+    !ALL_PORTIONS_ARE_IN
+}
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_test_build_serves_no_databases_unasked"
+fn = "a_build_with_the_seam_answers_as_one_without"
+expect = "a build serves other than what its portions say, and no test asked it to"
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_program_names_databases_and_reads_a_csv_file"
+fn = "a_database_is_made_and_listed_in_process_or_refused_as_not_in_this_build"
+expect = "a program's build serves databases though a part of them is missing"
+
+[[canary]]
+name = "d3-databases-second-a-harness-builds-with-them"
+gate = "D3"
+what = "the simulation may enable what turns the databases on, and a build of the whole workspace has every feature of its"
+file = "xtask/src/hygiene.rs"
+old = '''
+    if TESTS_ALONE.contains(&feature) {
+'''
+new = '''
+    if TESTS_ALONE.contains(&feature) && feature.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "hygiene::tests::what_turns_the_databases_on_is_no_harness_s"
+expect = "a build of engram-sim has what turns the databases on, and passed"
+
+[[canary]]
+name = "d3-databases-second-a-line-stands-ahead-of-the-question"
+gate = "D3"
+what = "the gate reads the last line of the question whether the databases are served, and not what stands ahead of it"
+file = "xtask/src/databases_whole.rs"
+old = '''
+    bolt.matches(REACHABLE).count() == 1 && code(bolt) == code(REACHABLE)
+'''
+new = '''
+    bolt.matches("    ALL_PORTIONS_ARE_IN\n}\n").count() == 1 || code(bolt) == code(REACHABLE)
+'''
+
+[[canary.must_fail]]
+package = "xtask"
+bin = "xtask"
+fn = "databases_whole::tests::while_a_portion_is_missing_the_statements_are_refused_first"
+expect = "a tree where they are run by a line ahead passed"
+
+[[canary]]
+name = "d3-databases-second-a-drop-asks-who-stands-under-its-locks"
+gate = "D3"
+what = "an administrative statement that drops a database walks every connection for what stands on the ones before it, with the list's locks held"
+file = "crates/engram-server/src/databases/drops.rs"
+old = '''
+        waiting.ended.contains(&(realm, number))
+'''
+new = '''
+        waiting.ended.contains(&(realm, number)) || {
+            drop(waiting);
+            self.nothing_stands_on(store, realm, number)
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "a_commit_that_had_asked_before_a_drop_leaves_nothing_readable_behind_it"
+fn = "what_still_stands_is_ended_by_the_maintenance_and_no_statement_asks_for_it"
+expect = "an administrative statement asked who stands while it held the list"

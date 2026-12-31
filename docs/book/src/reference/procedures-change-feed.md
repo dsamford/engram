@@ -57,7 +57,7 @@ The diagram shows a consumer's loop, and where it restarts when the server no lo
 | `labels` | a node's labels |
 | `type`, `start`, `end` | a relationship's type, and the `{elementId}` of each end |
 | `changed` | the names of the properties that changed |
-| `state` | `{before, after}`. Each is null when the entity did not exist then |
+| `state` | `{before, after}`. Each is null when the entity did not exist then. If a value can't be read, because a newer version wrote it or it is damaged, that state also has `unreadable`, a list of the properties' names |
 
 Neo4j's `commitTimestamp` is not given, because the store's clock moves with every tenant's commits.
 

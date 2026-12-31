@@ -72,12 +72,63 @@ impl Authenticator for Known {
 
 /// Every record taken.
 #[derive(Default)]
-struct Recorded(Mutex<Vec<AuditEvent>>);
+struct Recorded(Mutex<Vec<AuditEvent>>, Mutex<Vec<Filed>>);
+
+/// How a record of a CSV file was filed: the connection, the realm, who, and the
+/// share it was charged to.
+type Filed = (u64, Realm, Option<String>, engram_bolt::AuditShare);
 
 impl AuditSink for Recorded {
     fn record(&self, _: u64, _: Realm, _: Option<&Principal>, e: AuditEvent) -> Result<Option<AuditTicket>, AuditRefused> {
         self.0.lock().expect("lock").push(e);
         Ok(None)
+    }
+
+    fn record_charged(
+        &self,
+        connection: u64,
+        realm: Realm,
+        actor: Option<&Principal>,
+        charge: engram_bolt::Charge<'_>,
+        e: AuditEvent,
+    ) -> Result<Option<AuditTicket>, AuditRefused> {
+        if matches!(e, AuditEvent::Import(_)) {
+            let who = actor.map(|p| p.subject().to_string());
+            self.1.lock().expect("lock").push((connection, realm, who, charge.share));
+        }
+        self.record(connection, realm, actor, e)
+    }
+}
+
+/// A server's CSV directory, for a rig that has none: one file a graph, a
+/// record for each namespace's number.
+struct CsvOf;
+
+struct CsvText(Vec<u8>);
+
+impl engram_graph::csv_source::CsvSource for CsvOf {
+    fn open(
+        &self,
+        _: Realm,
+        ns: Namespace,
+        url: &str,
+    ) -> Result<Box<dyn engram_graph::csv_source::CsvFile>, engram_graph::csv_source::CsvRefusal> {
+        match url {
+            "people.csv" => Ok(Box::new(CsvText("x\n".repeat(ns.0 as usize).into_bytes()))),
+            _ => Err(engram_graph::csv_source::CsvRefusal::NoFile),
+        }
+    }
+}
+
+impl engram_graph::csv_source::CsvFile for CsvText {
+    fn identity(&self) -> engram_graph::csv_source::CsvIdentity {
+        engram_graph::csv_source::CsvIdentity { volume: 1, index: 1, bytes: 0, changed: 0 }
+    }
+    fn read(&mut self, into: &mut [u8]) -> Result<usize, engram_graph::csv_source::CsvRefusal> {
+        let n = into.len().min(self.0.len());
+        into[..n].copy_from_slice(&self.0[..n]);
+        self.0.drain(..n);
+        Ok(n)
     }
 }
 
@@ -235,6 +286,8 @@ impl Rig {
             .expect("seed parses");
         engram_graph::run_query(&other, &people, BTreeMap::new()).expect("seeded");
         other.set_export_sink(Some(Arc::new(KeptFiles(Arc::new(AtomicUsize::new(0))))));
+        other.set_csv_source(Some(Arc::new(CsvOf)));
+        graph.set_csv_source(Some(Arc::new(CsvOf)));
         let checkpoints = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&checkpoints);
         let exports = Arc::new(AtomicUsize::new(0));
@@ -320,6 +373,11 @@ impl Rig {
             .0
             .unwrap_or_else(|e| panic!("{q}: {e}"))
             .rows
+    }
+
+    /// How many openings of a CSV file are on the record, refused ones too.
+    fn csv_openings(&self) -> usize {
+        self.audit.0.lock().expect("lock").iter().filter(|e| matches!(e, AuditEvent::Import(_))).count()
     }
 
     fn denials(&self) -> Vec<String> {
@@ -429,6 +487,20 @@ fn forbidden(s: &mut BoltServer, q: &str, named: &str) {
     }
 }
 
+/// A refusal of `q` for want of DECRYPT on `property`, and for no other rule
+/// that would name it.
+fn undecrypted(s: &mut BoltServer, q: &str, property: &str) {
+    forbidden(s, q, property);
+    forbidden(s, q, "this session holds no DECRYPT on");
+}
+
+/// A LOGON refused because the identity may open no graph it asked for.
+fn opens_no_graph(rig: &Rig, who: &str, why: &str) {
+    let (code, m) = rig.session(who).err().unwrap_or_else(|| panic!("{who}: {why}"));
+    assert_eq!(code, "Neo.ClientError.Security.Unauthorized", "{who}: {m}");
+    assert!(m.contains("may not open the requested graph"), "{who} was refused for another reason: {m}");
+}
+
 fn int(v: i64) -> Vec<Vec<Value>> {
     vec![vec![Value::Int(v)]]
 }
@@ -472,6 +544,8 @@ fn case(action: Action, kind: ResourceKind) -> Option<Case> {
         (Action::Trace, K::Server) => c(trace_on_the_server, trace_denied_on_the_server),
         (Action::Export, K::Realm) => c(export_on_the_realm, export_denied_on_the_realm),
         (Action::Export, K::Namespace) => c(export_on_the_graph, export_denied_on_the_graph),
+        (Action::Import, K::Realm) => c(import_on_the_realm, import_denied_on_the_realm),
+        (Action::Import, K::Namespace) => c(import_on_the_graph, import_denied_on_the_graph),
         _ => None,
     }
 }
@@ -535,7 +609,7 @@ fn read_denied_on_the_realm() {
         &[("u", &["r", "d"], &[])],
     );
     // A deny of every graph binds none: the LOGON is refused.
-    assert!(rig.session("u").is_err(), "a principal denied its realm opens no graph in it");
+    opens_no_graph(&rig, "u", "a principal denied its realm opens no graph in it");
 }
 
 fn read_on_the_graph() {
@@ -548,7 +622,7 @@ fn read_denied_on_the_graph() {
         vec![allow("r", Action::Read, realm()), deny("d", Action::Read, graph())],
         &[("u", &["r", "d"], &[])],
     );
-    assert!(rig.session("u").is_err(), "a principal denied the graph does not open it");
+    opens_no_graph(&rig, "u", "a principal denied the graph does not open it");
 }
 
 fn read_on_a_label() {
@@ -762,8 +836,55 @@ fn execute_denied_on_a_procedure() {
         &[("u", &["r", "d"], &[])],
     );
     let mut s = rig.as_("u");
-    forbidden(&mut s, "CALL db.labels()", "db.labels");
+    forbidden(&mut s, "CALL db.labels()", "`db.labels`: EXECUTE on it is denied");
     assert!(!ok(&mut s, "CALL db.relationshipTypes()").is_empty(), "another procedure still answers");
+}
+
+/// `ai.text.embed` sends a text where `ai.text.embedBatch` sends a list of
+/// them: a deny on the procedure holds for the function, wherever in a
+/// statement it stands, and the function is not listed to who may not call it.
+/// Nobody else is asked anything new: their statement fails for want of a
+/// provider, which this graph has none of.
+#[test]
+fn a_deny_on_embedding_a_list_holds_for_embedding_one_text() {
+    for denied in [procedure("ai.text.embedbatch"), Resource::Server] {
+        let rig = Rig::new(
+            vec![
+                allow("r", Action::Read, graph()),
+                allow("r", Action::Write, graph()),
+                deny("d", Action::Execute, denied),
+            ],
+            &[("u", &["r", "d"], &[]), ("v", &["r"], &[])],
+        );
+        let (mut u, mut v) = (rig.as_("u"), rig.as_("v"));
+        for q in [
+            "RETURN ai.text.embed('a', 'p')",
+            "MATCH (n:Person) WHERE ai.text.embed(n.name, 'p') IS NULL RETURN n",
+            "MATCH (n:Person) RETURN COUNT { MATCH (m:Person) WHERE AI.Text.Embed(m.name, 'p') IS NULL }",
+            "MATCH (n:Person) SET n.v = ai.text.embed(n.name, 'p')",
+            "CALL ai.text.embedBatch(['a'], 'p') YIELD vector RETURN vector",
+        ] {
+            forbidden(&mut u, q, "ai.text.embed");
+            forbidden(&mut u, q, "EXECUTE on");
+            let (code, why) = run(&mut v, q).expect_err("THE CONTROL: there is no provider");
+            assert!(why.contains("no embedding provider"), "THE CONTROL: {q}: {code} {why}");
+        }
+        // A listing's tail sends nothing, whoever asks for it.
+        for q in [
+            "SHOW INDEXES YIELD name WHERE ai.text.embed(name, 'p') IS NULL",
+            "SHOW FUNCTIONS YIELD name RETURN [x IN [name] | AI.Text.Embed(x, 'p')] AS v",
+            "SHOW TRANSACTIONS YIELD username ORDER BY ai.text.embed(username, 'p')",
+        ] {
+            for s in [&mut u, &mut v] {
+                let (code, why) = run(s, q).expect_err("a listing's tail sends a text");
+                assert!(why.contains("sends nothing to an embedding provider"), "a listing's tail: {q}: {code} {why}");
+            }
+        }
+        let listed = "SHOW FUNCTIONS YIELD name WHERE name = 'ai.text.embed'";
+        assert!(ok(&mut u, listed).is_empty(), "a function that may not be called is listed");
+        assert_eq!(ok(&mut v, listed).len(), 1, "THE CONTROL: the function is listed");
+        assert_eq!(ok(&mut u, "RETURN size('abc')"), int(3), "no other function is held to it");
+    }
 }
 
 // DECRYPT and SEARCH
@@ -785,7 +906,7 @@ fn decrypt_denied_on_a_property() {
         ],
         &[("u", &["r", "d"], &[])],
     );
-    forbidden(&mut rig.as_("u"), "MATCH (n:Emp) RETURN n.salary", "salary");
+    undecrypted(&mut rig.as_("u"), "MATCH (n:Emp) RETURN n.salary", "salary");
 }
 
 fn search_on_a_property() {
@@ -805,7 +926,7 @@ fn search_denied_on_a_property() {
         ],
         &[("u", &["r", "d"], &[])],
     );
-    forbidden(&mut rig.as_("u"), "MATCH (n:Emp) WHERE n.email = 'eve@x' RETURN count(n)", "email");
+    undecrypted(&mut rig.as_("u"), "MATCH (n:Emp) WHERE n.email = 'eve@x' RETURN count(n)", "email");
 }
 
 // TRACE
@@ -843,6 +964,130 @@ const FILE_EXPORT: &str = "CALL engram.export.file('Person', 'people.jsonl') YIE
 /// holds namespace 2's data, so the EXPORT it needs is on namespace 2.
 const FILE_EXPORT_OF_NS2: &str =
     "CALL { USE NAMESPACE 2 CALL engram.export.file('Person', 'two.jsonl') YIELD rows RETURN rows } RETURN rows";
+
+/// `NS` has one record in its file, and `NS2` two.
+const CSV: &str = "LOAD CSV FROM 'people.csv' AS row RETURN count(row) AS n";
+const CSV_OF_NS2: &str = "CALL { USE NAMESPACE 2 LOAD CSV FROM 'people.csv' AS row RETURN count(row) AS n } RETURN n";
+
+/// Without IMPORT a session is told so and nothing of a file: one that is
+/// there, one that is not and what is no name are refused in the same words, at
+/// any nesting, and the refusal is on the record.
+fn csv_forbidden(rig: &Rig, who: &str) {
+    let before = rig.denials().iter().filter(|a| *a == "IMPORT").count();
+    let said = |q: &str| match run(&mut rig.as_(who), q) {
+        Ok(rows) => panic!("{q} was answered: {rows:?}"),
+        Err(e) => e,
+    };
+    let first = said(CSV);
+    assert!(first.0 == "Neo.ClientError.Security.Forbidden" && first.1.contains("IMPORT"), "{first:?}");
+    let asked = [
+        "LOAD CSV FROM 'none.csv' AS row RETURN count(row) AS n",
+        "LOAD CSV FROM '../../etc/passwd' AS row RETURN count(row) AS n",
+        "CALL engram.load.csv('people.csv') YIELD row RETURN count(row) AS n",
+        "UNWIND [1] AS i CALL { UNWIND [1] AS j CALL { LOAD CSV FROM 'people.csv' AS row RETURN count(row) AS n } RETURN n } RETURN n",
+    ];
+    for q in asked {
+        assert_eq!(said(q), first, "{q}: told another thing");
+    }
+    let refused = rig.denials().iter().filter(|a| *a == "IMPORT").count() - before;
+    assert_eq!(refused, asked.len() + 1, "a refusal is not on the record");
+    assert_eq!(rig.csv_openings(), 0, "a file was opened for a session without the right");
+}
+
+fn import_on_the_realm() {
+    let rig = Rig::new(
+        vec![allow("r", Action::Read, realm()), allow("w", Action::Write, realm()), allow("i", Action::Import, realm())],
+        &[("u", &["r", "i"], &[]), ("v", &["r", "w"], &[])],
+    );
+    csv_forbidden(&rig, "v");
+    forbidden(&mut rig.as_("v"), CSV_OF_NS2, "IMPORT");
+    assert_eq!(ok(&mut rig.as_("u"), CSV), int(1));
+    assert_eq!(ok(&mut rig.as_("u"), CSV_OF_NS2), int(2));
+    assert_eq!(rig.csv_openings(), 2, "each opening is on the record");
+    // One it has the right to and that is not there: said, and on the record.
+    let gone = run(&mut rig.as_("u"), "LOAD CSV FROM 'none.csv' AS row RETURN row").expect_err("no such file");
+    assert!(gone.1.contains("no readable file"), "{gone:?}");
+    assert_eq!(rig.csv_openings(), 3);
+}
+
+/// A file opened by a statement that did not come to its end, a panic's among
+/// them, is recorded as the next one on its thread begins, whoever's that is: as
+/// nobody's, under the realm whose file it was. The next session's principal is
+/// not said to have read another tenant's file, and its trail holds no word of it.
+#[test]
+fn a_csv_file_a_statement_left_behind_is_recorded_by_the_next_as_nobodys() {
+    let rig = Rig::new(
+        vec![allow("r", Action::Read, realm()), allow("i", Action::Import, realm())],
+        &[("u", &["r", "i"], &[])],
+    );
+    let theirs = Graph::new(Store::new(), Realm(7), NS);
+    theirs.set_csv_source(Some(Arc::new(CsvOf)));
+    // The engine asked past the server, as if the server had not lived to ask
+    // what it had opened. On this thread, where the session runs too.
+    let q = parse_statement("LOAD CSV FROM 'people.csv' AS row RETURN row").expect("parses");
+    engram_graph::run_query(&theirs, &q, BTreeMap::new()).expect("read");
+    assert_eq!(rig.csv_openings(), 0, "the premise");
+    // The next is of another realm, and opens a file of its own.
+    let mut u = rig.as_("u");
+    assert_eq!(ok(&mut u, CSV), int(1));
+    assert_eq!(rig.csv_openings(), 2, "an opening is on no record");
+    let filed = rig.audit.1.lock().expect("lock").clone();
+    let server = engram_bolt::AuditShare::Realm(engram_authz::SYSTEM_REALM);
+    assert_eq!(filed[0], (engram_bolt::NO_CONNECTION, Realm(7), None, server), "a file left behind is said to be another's");
+    assert_eq!((filed[1].1, filed[1].2.as_deref()), (REALM, Some("u")), "its own is its own");
+    let said: Vec<(String, String, bool)> = rig
+        .audit
+        .0
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter_map(|e| match e {
+            AuditEvent::Import(i) => Some((i.graph.0.clone(), i.ended.clone(), i.statement.0 == [0; 32])),
+            _ => None,
+        })
+        .collect();
+    let end = "read to its end";
+    let left = format!("left by a statement that did not come to its end: {end}");
+    assert_eq!(said, [("7/1".to_string(), left, true), ("1/1".to_string(), end.to_string(), false)]);
+    assert_eq!(ok(&mut u, "RETURN 1 AS n"), int(1));
+    assert_eq!(rig.csv_openings(), 2, "it is recorded once");
+}
+
+fn import_denied_on_the_realm() {
+    let rig = Rig::new(
+        vec![allow("r", Action::Read, graph()), allow("i", Action::Import, graph()), deny("d", Action::Import, realm())],
+        &[("u", &["r", "i", "d"], &[])],
+    );
+    csv_forbidden(&rig, "u");
+}
+
+fn import_on_the_graph() {
+    let rig = Rig::new(
+        vec![
+            allow("r", Action::Read, realm()),
+            allow("i", Action::Import, graph()),
+            allow("j", Action::Import, graph2()),
+            allow("x", Action::Export, realm()),
+        ],
+        &[("u", &["r", "i"], &[]), ("v", &["r", "x"], &[]), ("w", &["r", "i", "j"], &[])],
+    );
+    // EXPORT is another right.
+    csv_forbidden(&rig, "v");
+    assert_eq!(ok(&mut rig.as_("u"), CSV), int(1));
+    forbidden(&mut rig.as_("u"), CSV_OF_NS2, "IMPORT");
+    assert_eq!(ok(&mut rig.as_("w"), CSV_OF_NS2), int(2));
+    // It writes nothing: a session that may only read may use it, and what
+    // it may not write it may not write with it.
+    forbidden(&mut rig.as_("u"), "LOAD CSV FROM 'people.csv' AS row CREATE (:Person {name: row[0]})", "write");
+}
+
+fn import_denied_on_the_graph() {
+    let rig = Rig::new(
+        vec![allow("r", Action::Read, realm()), allow("i", Action::Import, realm()), deny("d", Action::Import, graph())],
+        &[("u", &["r", "i", "d"], &[])],
+    );
+    csv_forbidden(&rig, "u");
+}
 
 fn export_on_the_realm() {
     let rig = Rig::new(
@@ -1020,6 +1265,98 @@ fn a_deny_on_write_below_the_graph_is_enforced() {
     assert_eq!(rig.engine("MATCH (:Person {name: 'bob'})-[:KNOWS]->(m) RETURN m.name"), vec![vec![st("ann")]]);
 }
 
+/// APOC's procedures that write are `CALL`s by their words and writes by what they do: a role that reads is refused
+/// each, and so is a role that writes while its transaction or its statement is opened to read, with a `YIELD` and
+/// without one. Each is taken from the same role opened to write, which shows the call itself is a good one.
+#[test]
+fn apocs_procedures_that_write_are_refused_to_whoever_only_reads() {
+    let rig = Rig::new(
+        vec![allow("reader", Action::Read, graph()), allow("writer", Action::Read, graph()), allow("writer", Action::Write, graph())],
+        &[("reader", &["reader"], &[]), ("writer", &["writer"], &[])],
+    );
+    let everything = || {
+        (
+            rig.engine("MATCH (n) RETURN count(n), sum(size(labels(n))), sum(size(keys(n)))"),
+            rig.engine("MATCH ()-[r]->() RETURN count(r), sum(size(keys(r)))"),
+        )
+    };
+    let ends = "MATCH (a:Person {name: 'ann'}), (b:Person {name: 'bob'}) ";
+    let calls = [
+        ("CALL apoc.create.node(['Person'], {name: 'cy'})".to_string(), "node"),
+        (format!("{ends}CALL apoc.create.relationship(a, 'KNOWS', {{}}, b)"), "rel"),
+        (format!("{ends}CALL apoc.create.addLabels([a, b], ['Seen'])"), "node"),
+        ("CALL apoc.merge.node(['Person'], {name: 'dee'})".to_string(), "node"),
+        (format!("{ends}CALL apoc.merge.relationship(b, 'KNOWS', {{}}, {{}}, a)"), "rel"),
+    ];
+    let begin = |s: &mut BoltServer, mode: &str| {
+        let r = replies(&s.feed(&msg(0x11, vec![map(&[("mode", st(mode))])])).expect("begin"));
+        assert_eq!(r[0].0, 0x70, "BEGIN {mode}: {:?}", r[0].1);
+    };
+    for (call, column) in &calls {
+        for q in [format!("{call} YIELD {column} RETURN count({column}) AS n"), format!("{call} RETURN 1 AS n")] {
+            let before = everything();
+            forbidden(&mut rig.as_("reader"), &q, "write");
+
+            let mut writer = rig.as_("writer");
+            begin(&mut writer, "r");
+            let (code, m) = run(&mut writer, &q).expect_err("a write in a transaction opened to read");
+            assert_eq!(code, "Neo.ClientError.Statement.AccessMode", "{q}: {m}");
+            // The statement alone, with no transaction around it.
+            let r = replies(&writer.feed(&msg(0x10, vec![Pack::Value(st(&q)), map(&[]), map(&[("mode", st("r"))])])).expect("run"));
+            assert_eq!(r[0].0, 0x7F, "{q}: a write in read mode was accepted: {:?}", r[0].1);
+            assert_eq!(failure(&r[0].1).0, "Neo.ClientError.Statement.AccessMode", "{q}");
+            assert_eq!(replies(&writer.feed(&msg(0x0F, vec![])).expect("reset"))[0].0, 0x70, "RESET");
+            assert_eq!(everything(), before, "`{q}` was refused, and wrote");
+
+            begin(&mut writer, "w");
+            ok(&mut writer, &q);
+            assert_eq!(replies(&writer.feed(&msg(0x13, vec![])).expect("rollback"))[0].0, 0x70, "ROLLBACK");
+            assert_eq!(everything(), before, "`{q}` was rolled back, and stayed");
+        }
+    }
+    let before = everything();
+    ok(&mut rig.as_("writer"), &format!("{} YIELD node RETURN count(node) AS n", calls[0].0));
+    assert_ne!(everything(), before, "a role that writes makes the node");
+}
+
+/// A deny of EXECUTE on one of them refuses its call, however deep it stands, and nothing else: the same role writes
+/// what the call would have, and calls the others. And a role that may write one label alone may call one for that label.
+#[test]
+fn a_deny_of_execute_reaches_a_procedure_that_is_read_as_its_clause() {
+    let rig = Rig::new(
+        vec![
+            allow("writer", Action::Read, graph()),
+            allow("writer", Action::Write, graph()),
+            deny("no_making", Action::Execute, procedure("apoc.create.node")),
+            deny("no_calling", Action::Execute, Resource::Server),
+            allow("tagger", Action::Read, graph()),
+            allow("tagger", Action::Write, label("Tag")),
+        ],
+        &[("barred", &["writer", "no_making"], &[]), ("mute", &["writer", "no_calling"], &[]), ("tagger", &["tagger"], &[])],
+    );
+    let made = || rig.engine("MATCH (t:Tag) RETURN count(t)");
+    let mut barred = rig.as_("barred");
+    for q in [
+        "CALL apoc.create.node(['Tag'], {k: 1})",
+        "CALL apoc.create.node(['Tag'], {k: 1}) YIELD node RETURN node.k AS k",
+        "UNWIND [1] AS k CALL (k) { CALL apoc.create.node(['Tag'], {k: k}) YIELD node RETURN node } RETURN count(node) AS n",
+        "RETURN 1 AS n UNION ALL CALL apoc.create.node(['Tag'], {k: 1}) YIELD node RETURN node.k AS n",
+    ] {
+        for s in [&mut barred, &mut rig.as_("mute")] {
+            forbidden(s, q, "`apoc.create.node`: EXECUTE on it is denied");
+        }
+    }
+    assert_eq!(made(), int(0));
+    ok(&mut barred, "CREATE (:Tag {k: 1})");
+    ok(&mut barred, "CALL apoc.merge.node(['Tag'], {k: 2}) YIELD node RETURN node.k AS k");
+    assert_eq!(made(), int(2));
+
+    let mut tagger = rig.as_("tagger");
+    ok(&mut tagger, "CALL apoc.create.node(['Tag'], {k: 3}) YIELD node RETURN node.k AS k");
+    assert_eq!(made(), int(3));
+    forbidden(&mut tagger, "CALL apoc.create.node(['Person'], {k: 3}) YIELD node RETURN node.k AS k", "Person");
+}
+
 /// Deletes were writes: `DELETE` was never consulted, so a `DENY DELETE` did
 /// nothing (H3). A statement that deletes now needs DELETE; a WRITE on the
 /// graph gives it, as it always did, unless DELETE is denied; and DELETE with
@@ -1149,7 +1486,7 @@ fn a_procedure_needs_execute() {
     // A deny spelled `DB.Labels` bars `CALL db.labels()`, as the call is
     // resolved whatever its case.
     let mut shouty = rig.as_("shouty");
-    forbidden(&mut shouty, "CALL db.labels()", "db.labels");
+    forbidden(&mut shouty, "CALL db.labels()", "`db.labels`: EXECUTE on it is denied");
     assert!(!ok(&mut shouty, "CALL db.relationshipTypes()").is_empty(), "another procedure still answers");
     // A deny of EXECUTE bites wherever the call is.
     let mut barred = rig.as_("barred");
@@ -1159,7 +1496,7 @@ fn a_procedure_needs_execute() {
         "MATCH (n:Person) CALL { WITH n CALL db.labels() YIELD label RETURN label } RETURN label",
         "RETURN 1 AS x UNION CALL db.labels() YIELD label RETURN label AS x",
     ] {
-        forbidden(&mut barred, q, "db.labels");
+        forbidden(&mut barred, q, "`db.labels`: EXECUTE on it is denied");
     }
     assert!(!ok(&mut barred, "CALL db.relationshipTypes()").is_empty(), "another procedure still answers");
     assert!(rig.denials().iter().any(|a| a == "EXECUTE"), "the refusals are on the record: {:?}", rig.denials());
@@ -1200,7 +1537,7 @@ fn a_conditioned_grant_admits_only_matching_principals() {
     assert_eq!(ok(&mut rig.as_("hr"), people), int(2), "the condition holds");
     assert_eq!(ok(&mut rig.as_("red"), people), int(2), "an IN holds");
     for who in ["sales", "nobody", "both", "green"] {
-        assert!(rig.session(who).is_err(), "{who}: the condition does not hold, so nothing is granted and no graph opens");
+        opens_no_graph(&rig, who, "the condition does not hold, so nothing is granted and no graph opens");
     }
     let payroll = "MATCH (n:Payroll) RETURN count(n)";
     assert_eq!(ok(&mut rig.as_("high"), payroll), int(1), "the deny's condition does not hold");
@@ -1274,7 +1611,7 @@ fn the_change_feed_is_open_to_a_whole_graph_reader_and_refused_to_a_scoped_one()
     let mut scoped = rig.as_("scoped");
     forbidden(&mut scoped, &format!("CALL db.cdc.query('{cur}') YIELD id RETURN id"), "may read any property");
     let mut operator = rig.as_("operator");
-    forbidden(&mut operator, "CALL db.cdc.current()", "");
+    forbidden(&mut operator, "CALL db.cdc.current()", "bound to no graph");
 }
 
 /// The change feed under a scope that hides rows and denies no property (the
@@ -1360,6 +1697,56 @@ fn a_scoped_session_is_refused_an_export_by_name() {
         assert_eq!(ok(&mut whole, q), int(n), "{q}");
     }
     assert_eq!(rig.exports.load(Ordering::Relaxed), 4, "the files of every export answered");
+}
+
+/// A COMMIT runs under no session's scope, and tells a session no more of the constraint that refuses it than a
+/// statement on its own does: its name where `SHOW CONSTRAINTS` lists it to the session, and otherwise that a
+/// constraint refused the write. The code is one no driver runs again, nothing of the transaction stands, and the
+/// session goes on after a RESET.
+#[test]
+fn a_commit_a_constraint_refuses_tells_a_session_only_what_it_is_shown() {
+    let rig = Rig::new(
+        vec![
+            allow("reader", Action::Read, graph()),
+            allow("schema", Action::SchemaWrite, graph()),
+            allow("writer", Action::Write, graph()),
+            deny("no_ssn", Action::Read, property("ssn")),
+            allow("people", Action::Read, label("Person")),
+        ],
+        &[
+            ("owner", &["reader", "schema", "writer"], &[]),
+            ("props", &["reader", "writer", "no_ssn"], &[]),
+            ("rows", &["people", "writer"], &[]),
+        ],
+    );
+    let mut owner = rig.as_("owner");
+    ok(&mut owner, "MATCH (n:Person {name: 'ann'}) SET n:Audit");
+    ok(&mut owner, "CREATE CONSTRAINT has_ssn FOR (n:Person) REQUIRE n.ssn IS NOT NULL");
+    ok(&mut owner, "CREATE CONSTRAINT ref_type FOR (n:Audit) REQUIRE n.ref IS :: INTEGER");
+    let missing = ("CREATE (:Person {name: 'flo'})", "`Person`.`ssn` is required");
+    let mistyped = ("MATCH (n:Person {name: 'ann'}) SET n.ref = 'x'", "`Audit`.`ref` must be INTEGER");
+    const NOT_SHOWN: &str = "a constraint refused the write";
+    for (who, (q, named), shown) in [
+        ("owner", missing, true),
+        ("owner", mistyped, true),
+        ("props", missing, false),
+        ("rows", mistyped, false),
+    ] {
+        let want = format!("constraint violation: {}", if shown { named } else { NOT_SHOWN });
+        let mut s = rig.as_(who);
+        let alone = run(&mut s, q).expect_err("the constraint holds");
+        assert_eq!(replies(&s.feed(&msg(0x11, vec![map(&[])])).expect("begin"))[0].0, 0x70, "BEGIN");
+        ok(&mut s, q);
+        let r = replies(&s.feed(&msg(0x12, vec![])).expect("commit"));
+        assert_eq!(r[0].0, 0x7F, "the COMMIT of `{q}` must fail: {r:?}");
+        for (how, (code, message)) in [("a statement on its own", alone), ("a COMMIT", failure(&r[0].1))] {
+            assert_eq!(code, "Neo.ClientError.Schema.ConstraintValidationFailed", "{who}, {how}: `{q}`: {message}");
+            assert!(message.ends_with(&want), "{who}, {how}, was told otherwise than it is shown: `{q}`: {message}");
+        }
+        assert_eq!(replies(&s.feed(&msg(0x0F, vec![])).expect("reset"))[0].0, 0x70, "RESET");
+        assert_eq!(ok(&mut s, "MATCH (n:Person) RETURN count(n)"), int(2), "{who}: the session goes on: `{q}`");
+        assert_eq!(rig.engine("MATCH (n:Audit) RETURN n.ref"), vec![vec![Value::Null]], "{who}: `{q}`");
+    }
 }
 
 /// Every catalogue entry that may read any property of the graph
@@ -1634,7 +2021,9 @@ fn a_property_encrypted_during_an_as_of_transaction_is_withheld_from_its_next_st
         ColumnDef { mode: Mode::Randomized, keys: vec![k], audit_reads: false, state: ColumnPhase::Active },
     );
     rig.graph.set_columns(cat).expect("encrypt ssn");
-    forbidden(&mut s, q, "ssn");
+    let (code, m) = run(&mut s, q).expect_err("read in the clear after its encryption");
+    assert_eq!(code, "Neo.ClientError.Security.Forbidden", "{m}");
+    assert!(m.contains("ssn") && m.contains("holds no DECRYPT on"), "refused for another reason: {m}");
 }
 
 /// `engram.algo.result.list` lists only what `engram.algo.result.stream`

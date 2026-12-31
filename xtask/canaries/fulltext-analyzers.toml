@@ -1,0 +1,200 @@
+# The analyzers of full-text indexes: every reader of a document goes by the index's own, and a question by the one it
+# names.
+
+[[canary]]
+name = "d3-a-full-text-index-is-carried-on-by-the-default-analyzer"
+gate = "D3"
+what = "a full-text index is built by the analyzer it names and carried on by the default, so what is written later is found by other words"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                engram_store::term::document_at(&self.store, &self.nodes, &fields, snap.value.analyzer(), &body, read_at)
+'''
+new = '''
+                engram_store::term::document_at(&self.store, &self.nodes, &fields, Default::default(), &body, read_at)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "an_index_is_built_carried_on_and_scanned_by_its_analyzer"
+expect = "by english is answered otherwise than by a build anew"
+
+[[canary]]
+name = "d3-a-relationship-text-index-is-carried-on-by-the-default-analyzer"
+gate = "D3"
+what = "a full-text index over relationships is built by the analyzer it names and carried on by the default"
+file = "crates/engram-graph/src/fulltext_rel.rs"
+old = '''
+        let analyzer = snap.value.analyzer();
+'''
+new = '''
+        let analyzer = Analyzer::default();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "an_index_is_built_carried_on_and_scanned_by_its_analyzer"
+expect = "by english is answered otherwise than by a build anew"
+
+[[canary]]
+name = "d3-a-transactions-own-texts-are-read-by-the-default-analyzer"
+gate = "D3"
+what = "the texts a transaction wrote are laid over a full-text index as the default analyzer reads them, so its own searches miss them"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                                Some(Value::Str(text)) => Some(FieldContent::by(idx.analyzer(), text)),
+'''
+new = '''
+                                Some(Value::Str(text)) => Some(FieldContent::of(text)),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "an_index_is_built_carried_on_and_scanned_by_its_analyzer"
+expect = "english: a transaction misses its own page"
+
+[[canary]]
+name = "d3-a-full-text-index-is-kept-without-its-analyzer"
+gate = "D3"
+what = "a full-text index declared again by another analyzer shares its predecessor's place in the cache, and is answered from that one's words"
+file = "crates/engram-graph/src/fulltext_analyzers.rs"
+old = '''
+    (index.to_string(), names.to_vec(), Covered { props: props.to_vec(), analyzer })
+'''
+new = '''
+    (index.to_string(), names.to_vec(), Covered { props: props.to_vec(), analyzer: analyzer.min(Analyzer::default()) })
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "an_index_declared_again_is_not_answered_from_its_predecessors_words"
+expect = "answered from the words of the index before it"
+
+[[canary]]
+name = "d3-a-full-text-indexes-row-names-no-analyzer"
+gate = "D3"
+what = "the catalogue's row of a full-text index is the default's whatever analyzer it was declared with"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+            let by_default = *analyzer == Analyzer::default();
+'''
+new = '''
+            let by_default = *analyzer >= Analyzer::default();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "an_index_is_built_carried_on_and_scanned_by_its_analyzer"
+expect = "by english finds others"
+
+[[canary]]
+name = "d3-a-stop-word-in-a-phrase-leaves-no-place"
+gate = "D3"
+what = "a stop word in a phrase is left out of it, so its other words are looked for side by side"
+file = "crates/engram-store/src/term/asked.rs"
+old = '''
+        let gaps = (places.len() > words.len()).then(|| places.to_vec());
+'''
+new = '''
+        let gaps = (places.len() < words.len()).then(|| places.to_vec());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "an_index_is_built_carried_on_and_scanned_by_its_analyzer"
+expect = "`\"lord of rings\"` by english finds others"
+
+[[canary]]
+name = "d3-a-stem-needs-two-syllables-before-a-double-suffix"
+gate = "D3"
+what = "a suffix made of two is replaced only after two syllables, so relational is not cut to relat"
+file = "crates/engram-store/src/fulltext/porter.rs"
+old = '''
+    longest(&mut w, &DOUBLE, 0);
+'''
+new = '''
+    longest(&mut w, &DOUBLE, 1);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_full_text_analyzer_takes_a_text_apart_as_its_name_says"
+fn = "a_word_is_cut_to_its_stem_by_porters_rules"
+expect = "the stem of `relational`"
+
+[[canary]]
+name = "d3-a-full-text-questions-analyzer-is-passed-over"
+gate = "D3"
+what = "a full-text question that names an analyzer is read by the index's"
+file = "crates/engram-graph/src/fulltext_analyzers.rs"
+old = '''
+        ReadBy { documents, question: self.analyzer.unwrap_or(documents) }
+'''
+new = '''
+        ReadBy { documents, question: self.analyzer.map_or(documents, |_| documents) }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "a_question_names_an_analyzer_for_its_own_text"
+expect = "`foxes` by Some(\"english\") finds others"
+
+[[canary]]
+name = "d3-a-views-texts-are-read-by-the-default-analyzer"
+gate = "D3"
+what = "a transaction's view of its snapshot carries its graph's full-text index to it by the default analyzer"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                engram_store::term::document_at(&view.store, &view.nodes, &fields, snap.value.analyzer(), &body, ts)
+'''
+new = '''
+                engram_store::term::document_at(&view.store, &view.nodes, &fields, Default::default(), &body, ts)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "a_transactions_view_goes_by_the_analyzer_of_its_graphs_index"
+expect = "the view answers otherwise than its snapshot stood"
+
+[[canary]]
+name = "d3-a-scan-reads-its-texts-by-the-default-analyzer"
+gate = "D3"
+what = "a scan that answers a full-text question reads the documents by the default analyzer, whatever the index names"
+file = "crates/engram-graph/src/fulltext_ask.rs"
+old = '''
+                    let (freqs, len) = documents.by.documents.term_freqs(text);
+'''
+new = '''
+                    let (freqs, len) = Analyzer::default().term_freqs(text);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_index_is_built_carried_on_and_scanned_by_the_analyzer_it_names"
+fn = "an_index_is_built_carried_on_and_scanned_by_its_analyzer"
+expect = "by english is answered otherwise than by a scan"
+
+[[canary]]
+name = "d3-a-full-text-questions-analyzer-orders-nothing"
+gate = "D3"
+what = "a full-text question may take its analyzer from an encrypted property, and the ranking it answers by is computed from it"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+            let analyzer = (arg.name == "options" && sig.name.contains("fulltext"))
+'''
+new = '''
+            let analyzer = (arg.name == "options" && sig.name.is_empty())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_questions_analyzer_is_computed_from_no_encrypted_property"
+fn = "a_question_whose_analyzer_is_an_encrypted_value_is_refused_and_its_refusal_holds_no_value"
+expect = "an analyzer computed from an encrypted property"

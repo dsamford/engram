@@ -248,25 +248,14 @@ fn an_unrepresentable_predicate_falls_back_and_still_admits_its_phantom() {
     );
 }
 
-/// AN OVERSIZED DELTA skips the predicate pass rather than truncating it.
-///
-/// The window holds up to `COMMIT_WINDOW_CAP` entries, and every one the guard
-/// accepts costs a store read and a record decode UNDER THE COMMIT LATCH. Left
-/// unbounded that is a convoy at the one serialisation point this whole
-/// programme exists to clear, arriving as a latency collapse rather than a
-/// wrong answer — the harder kind to attribute.
-///
-/// Past the cap the pass is SKIPPED, not truncated. Truncating would check some
-/// predicates and silently not others while still reporting the commit as
-/// validated. Skipping loses the coverage honestly and leaves read-set
-/// validation, which is today's rule — coverage is what is allowed to degrade
-/// here, never soundness.
-///
-/// The observable consequence is that the phantom comes BACK, which is exactly
-/// what "coverage degraded" means and is asserted as such.
-#[test]
-fn an_oversized_delta_skips_the_pass_rather_than_truncating_it() {
-    let _serial = serial();
+/// A transaction that read the `P`s tagged 'x' and then writes, beside 4,200
+/// commits of a node each, one record apiece for its commit to test: over the
+/// 4,096 the commit latch may. `phantom`: before them one makes a second such
+/// `P`. Whether it committed, the predicate aborts and the commits tested before
+/// the latch meanwhile, and the `Total` it wrote with the tagged `P`s as they
+/// stand after.
+fn beside_more_than_the_latch_may_test(phantom: bool) -> (bool, u64, u64, String) {
+    use std::sync::atomic::Ordering::Relaxed;
     let store = Store::new();
     let t1 = graph_on(&store);
     let t2 = graph_on(&store);
@@ -280,35 +269,65 @@ fn an_oversized_delta_skips_the_pass_rather_than_truncating_it() {
     let (txn, seen) = run_in(&t1, txn, "MATCH (n:P {tag: 'x'}) RETURN n");
     assert_eq!(seen, 1);
 
-    // The phantom, plus enough concurrent commits to push the delta past the
-    // cap. The cap counts the node records the pass would read (ledger
-    // L-2451), one a statement here, so 4,200 statements are over 4,096.
-    stmt(&t2, "CREATE (:P {tag: 'x', n: 99})");
+    if phantom {
+        stmt(&t2, "CREATE (:P {tag: 'x', n: 99})");
+    }
     for i in 0..4_200i64 {
         stmt(&t2, &format!("CREATE (:Filler {{k: {i}}})"));
     }
 
-    let before = engram_store::PHANTOM_CONFLICTS.load(std::sync::atomic::Ordering::Relaxed);
+    let moved = || {
+        [
+            engram_store::PHANTOM_CONFLICTS.load(Relaxed),
+            engram_store::PRECISION_TESTED_BEFORE_THE_LATCH.load(Relaxed),
+        ]
+    };
+    let before = moved();
     let (txn, _) = run_in(&t1, txn, "MATCH (t:Total) SET t.v = 1");
-    let committed = t1.commit_owned(txn).is_ok();
-    let phantoms =
-        engram_store::PHANTOM_CONFLICTS.load(std::sync::atomic::Ordering::Relaxed) - before;
+    let committed = match t1.commit_owned(txn) {
+        Ok(()) => true,
+        Err(engram_graph::GraphError::TxnConflict) => false,
+        Err(e) => panic!("the commit failed otherwise than by a conflict: {e:?}"),
+    };
+    let after = moved();
+    let q = parse_statement("MATCH (t:Total), (n:P {tag: 'x'}) RETURN t.v AS v, count(n) AS n").expect("parse");
+    let fresh = graph_on(&store);
+    let stands = format!("{:?}", run_query(&fresh, &q, BTreeMap::new()).expect("what stands").rows);
+    (committed, after[0] - before[0], after[1] - before[1], stands)
+}
 
-    eprintln!(
-        "[precision locking] oversized delta: committed={committed}, \
-         predicate aborts={phantoms}"
-    );
-    assert_eq!(
-        phantoms, 0,
-        "the pass must be SKIPPED — an abort here means it ran anyway and the \
-         cap is not bounding the latched work it was added to bound"
-    );
-    assert!(
-        committed,
-        "and skipping means read-set validation stands alone, which is today's \
-         rule: the transaction commits, the phantom is admitted again, and the \
-         coverage loss is honest rather than hidden"
-    );
+/// A PHANTOM AMONG MORE COMMITS THAN THE LATCH MAY TEST REFUSES THE COMMIT.
+///
+/// Each committed record the guard examines costs a store read and a decode, and
+/// under the commit latch every writer of the store waits for it: the latch takes
+/// 4,096. Past that the records are tested before the latch, and only what is
+/// committed meanwhile is left to it. How much that is, is counted by
+/// `what_is_committed_between_a_round_and_the_latch_is_tested` in engram-store's
+/// `a_delta_over_the_bound_is_tested_before_the_latch.rs`: of five thousand rows
+/// each is looked at once with no latch held, where another can still commit, and
+/// the one row committed after them is the one look the latch makes.
+///
+/// Here the first of 4,201 is the phantom: one predicate abort, one commit tested
+/// before the latch, and nothing of the transaction's own stands.
+#[test]
+fn a_phantom_among_more_commits_than_the_latch_tests_refuses_the_commit() {
+    let _serial = serial();
+    let (committed, phantoms, tested_ahead, stands) = beside_more_than_the_latch_may_test(true);
+    assert!(!committed, "a phantom among 4,201 commits was let through: {phantoms} predicate aborts");
+    assert_eq!((phantoms, tested_ahead), (1, 1), "predicate aborts, commits tested before the latch");
+    assert_eq!(stands, "[[Int(0), Int(2)]]", "the refused transaction's write stands, or a `P` is missing");
+}
+
+/// THE CONTROL: as many commits that touch nothing the transaction read. It is
+/// tested before the latch as the other is, and commits: what refuses is the
+/// phantom and not how many committed beside it.
+#[test]
+fn as_many_commits_that_touch_nothing_it_read_refuse_nothing() {
+    let _serial = serial();
+    let (committed, phantoms, tested_ahead, stands) = beside_more_than_the_latch_may_test(false);
+    assert!(committed, "4,200 commits of another label refused it: {phantoms} predicate aborts");
+    assert_eq!((phantoms, tested_ahead), (0, 1), "predicate aborts, commits tested before the latch");
+    assert_eq!(stands, "[[Int(1), Int(1)]]", "its write does not stand, or there is a `P` nobody made");
 }
 
 /// The lever must reach the whole mechanism: with it OFF, nothing is even

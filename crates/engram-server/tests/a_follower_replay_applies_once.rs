@@ -62,10 +62,10 @@ impl Drop for Secrets {
 }
 
 /// Fern and Flynn are followers of realm 1 (two principals, so two records); Wendy writes realm 1 and is no
-/// follower. And the harness's `[tls]`.
+/// follower; Tad administers realm 1, on a password alone, and writes nothing. And the harness's `[tls]`.
 fn config(secrets: &Secrets) -> SecurityConfig {
     let mut text = String::from(
-        "[auth]\n\
+        "[auth]\nadmin_step_up = false\n\
          [[auth.role]]\nname = \"writer\"\n\
          [[auth.grant]]\nrole = \"writer\"\naction = \"read\"\nresource = \"realm:1\"\n\
          [[auth.grant]]\nrole = \"writer\"\naction = \"write\"\nresource = \"realm:1\"\n\
@@ -75,6 +75,7 @@ fn config(secrets: &Secrets) -> SecurityConfig {
         ("fern", "[\"writer\", \"follower:1\"]"),
         ("flynn", "[\"writer\", \"follower:1\"]"),
         ("wendy", "[\"writer\"]"),
+        ("tad", "[\"tenant_admin:1\"]"),
     ] {
         text.push_str(&format!(
             "[[auth.local]]\nsubject = \"{who}\"\nverifier = \"{}\"\nrealms = [1]\nroles = {roles}\n",
@@ -90,6 +91,7 @@ fn serve(security: SecurityConfig) -> SocketAddr {
 }
 
 fn serve_store(security: SecurityConfig, store: Store) -> SocketAddr {
+    engram_bolt::server::serve_databases_for_test(true);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let cfg = ServerConfig {
@@ -162,6 +164,16 @@ fn read_msg(sock: &mut Stream) -> (u8, Vec<Pack>) {
     }
 }
 
+thread_local! {
+    /// The message of the last failure this thread's test was sent.
+    static REFUSED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// What `asked` answered, or a panic with the refusal's code and message.
+fn granted<T>(what: &str, asked: Result<T, String>) -> T {
+    asked.unwrap_or_else(|code| panic!("{what}: {code}: {}", REFUSED.with(|r| r.borrow().clone())))
+}
+
 /// The failure's code, if `fields` are a FAILURE's.
 fn code_of(tag: u8, fields: Vec<Pack>) -> Option<String> {
     if tag != 0x7F {
@@ -169,7 +181,12 @@ fn code_of(tag: u8, fields: Vec<Pack>) -> Option<String> {
     }
     match fields.into_iter().next().map(|f| f.into_value()) {
         Some(Ok(Value::Map(m))) => match m.get("code") {
-            Some(Value::Str(c)) => Some(c.clone()),
+            Some(Value::Str(c)) => {
+                // Beside the panic of a test that fails for it: the code alone does not say why.
+                eprintln!("refused: {c}: {:?}", m.get("message"));
+                REFUSED.with(|r| *r.borrow_mut() = format!("{:?}", m.get("message")));
+                Some(c.clone())
+            }
             other => panic!("a failure with no code: {other:?}"),
         },
         _ => panic!("a failure with no metadata"),
@@ -232,11 +249,16 @@ fn run(sock: &mut Stream, q: &str) -> Result<Vec<Vec<Value>>, String> {
 
 /// BEGIN a replay of `seq` on `stream`: `Ok` when it opened, else its failure's code (the session reset).
 fn begin(sock: &mut Stream, stream: &str, seq: i64) -> Result<(), String> {
+    begin_on(sock, "neo4j", stream, seq)
+}
+
+/// [`begin`] on the database `db` of the session's namespace.
+fn begin_on(sock: &mut Stream, db: &str, stream: &str, seq: i64) -> Result<(), String> {
     let named: BTreeMap<String, Value> = [("stream".to_string(), s(stream)), ("seq".to_string(), Value::Int(seq))]
         .into_iter()
         .collect();
     let meta = BTreeMap::from([("engram.follower".to_string(), Value::Map(named))]);
-    sock.write_all(&msg(0x11, vec![map(&[("tx_metadata", Value::Map(meta))])])).expect("begin");
+    sock.write_all(&msg(0x11, vec![map(&[("tx_metadata", Value::Map(meta)), ("db", s(db))])])).expect("begin");
     let (tag, fields) = read_msg(sock);
     match code_of(tag, fields) {
         None => Ok(()),
@@ -284,7 +306,7 @@ fn two_copies_of_a_replay_of_schema_statements_apply_once() {
     commit(&mut fern).expect("the first copy commits");
     assert_eq!(commit(&mut second), Err(ALREADY_APPLIED.to_string()), "the second finds seq 3 applied at its commit");
     assert_eq!(begin(&mut second, "s", 3), Err(ALREADY_APPLIED.to_string()), "and a retry is told so at its BEGIN");
-    let named = run(&mut fern, "SHOW CONSTRAINTS").expect("the constraints");
+    let named = run(&mut fern, "SHOW CONSTRAINTS YIELD name").expect("the constraints");
     let kg = named.iter().filter(|r| r.first() == Some(&s("kg_req"))).count();
     assert_eq!(kg, 1, "the constraint stands once: {named:?}");
     // The constraint is built and enforced.
@@ -300,6 +322,37 @@ fn two_copies_of_a_replay_of_schema_statements_apply_once() {
     run(&mut second, plain).expect("queued: nothing of the first is committed yet");
     commit(&mut fern).expect("the first copy commits");
     assert_eq!(commit(&mut second), Err(ALREADY_APPLIED.to_string()), "a duplicate, not an existing constraint");
+}
+
+/// A replay in a second database of the namespace applies once there, and its record is that database's: the same
+/// seq of the same stream is unknown at home, and nothing it wrote is there.
+#[test]
+fn a_replay_in_a_second_database_is_recorded_there_alone() {
+    let secrets = Secrets::new();
+    let addr = serve(config(&secrets));
+    // Tad may read no graph, so that session is bound to none: the statement says which namespace.
+    granted("a database", run(&mut session(addr, "tad"), "CREATE DATABASE harbor ON GRAPH 1/1"));
+    let mut fern = session(addr, "fern");
+    granted("a replay opens in harbor", begin_on(&mut fern, "harbor", "h", 1));
+    granted("its write", run(&mut fern, "CREATE (:Replayed {seq: 1})"));
+    granted("it commits", commit(&mut fern));
+    assert_eq!(begin_on(&mut fern, "harbor", "h", 1), Err(ALREADY_APPLIED.to_string()), "a second delivery ran");
+    granted("a database's record of a replay is taken for its home's", begin(&mut fern, "h", 1));
+    assert_eq!(count(&mut fern, "MATCH (n:Replayed) RETURN count(n)"), 0, "a replay in a database wrote at home");
+    granted("the home's own seq 1", commit(&mut fern));
+    granted("the next opens", begin_on(&mut fern, "harbor", "h", 2));
+    assert_eq!(count(&mut fern, "MATCH (n:Replayed) RETURN count(n)"), 1);
+    granted("the next commits", commit(&mut fern));
+    // Closed to writes, it takes no record of a replay either, one that wrote nothing included.
+    granted("closed to writes", run(&mut session(addr, "tad"), "ALTER DATABASE harbor SET ACCESS READ ONLY ON GRAPH 1/1"));
+    granted("it opens", begin_on(&mut fern, "harbor", "h", 3));
+    assert_eq!(
+        commit(&mut fern),
+        Err("Neo.ClientError.General.WriteOnReadOnlyAccessDatabase".to_string()),
+        "a replay's record was written to a database closed to writes"
+    );
+    granted("opened to writes", run(&mut session(addr, "tad"), "ALTER DATABASE harbor SET ACCESS READ WRITE ON GRAPH 1/1"));
+    assert_eq!(begin_on(&mut fern, "harbor", "h", 3), Ok(()), "its seq was not recorded");
 }
 
 /// A write and a schema statement never share a transaction, as Neo4j types one, and the refusal carries Neo4j's

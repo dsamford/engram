@@ -128,6 +128,8 @@ pub(crate) fn reply(bytes: &[u8]) -> Result<Reply, Error> {
         payload.extend_from_slice(chunk);
         at += n;
     }
+    // On the caller's thread, whose stack is not ours to say. What is deep in a
+    // reply is a plan, in the end of a stream, and a session pulls none.
     let (tag, fields) = match Decoder::new(&payload).decode() {
         Ok(Pack::Struct { tag, fields }) => (tag, fields),
         Ok(_) => return Err(protocol("a bare value where a message belongs")),

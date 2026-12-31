@@ -83,11 +83,14 @@
  * A session, a result, a reader, a writer and an options object are one
  * conversation each. Any thread may use one, but one call at a time: a
  * second call that arrives while the first is running is refused at once
- * with `ENGRAM_ERR_BUSY`. It never waits, and it never races.
+ * with `ENGRAM_ERR_BUSY`. It never waits, and it never races. One call is
+ * made for just that moment: `engram_session_stop`.
  *
  * Statements run on the database's own threads, each with a stack of its
- * own. Your thread only carries the bytes in and out, so the library needs
- * no particular stack size from it.
+ * own. Yours carries the bytes in and out, and what it makes of them on the
+ * way takes stack: give a thread that calls the library at least 512 KiB.
+ * What takes the most is a parameter nested as deep as one may be, 62 lists
+ * or maps in one another; a deeper one is refused.
  *
  * Text and bytes
  * --------------
@@ -336,7 +339,7 @@ typedef uint64_t engram_server;
  * The ABI's minor version. Within one major version, a higher minor only
  * adds: a program built against a lower one runs unchanged.
  */
-#define ENGRAM_ABI_MINOR UINT32_C(1)
+#define ENGRAM_ABI_MINOR UINT32_C(2)
 
 /*
  * The longest label `engram_session_authenticate_from` takes for a
@@ -601,6 +604,50 @@ typedef uint64_t engram_server;
  */
 #define ENGRAM_LOG_DEBUG 3
 
+/* What an embedding function answers */
+
+/*
+ * It cannot answer now, and may later: the statement fails with an error
+ * that may be tried again. A function that filled in its vectors answers
+ * `ENGRAM_OK`.
+ */
+#define ENGRAM_EMBED_UNAVAILABLE 1
+
+/*
+ * It will not answer this, however often it is asked. So does any other
+ * number that is not `ENGRAM_OK`.
+ */
+#define ENGRAM_EMBED_REFUSED 2
+
+/*
+ * How many bytes an embedding function has for its reason.
+ */
+#define ENGRAM_EMBED_MESSAGE_BYTES UINT32_C(512)
+
+/* The credential of an embedding service, handed over */
+
+/*
+ * `engram_options_add_embed_provider`: none is handed over. The
+ * specification names a file for it, or the service wants none.
+ */
+#define ENGRAM_EMBED_KEY_NONE 0
+
+/*
+ * A static API key: what a `bearer` file holds.
+ */
+#define ENGRAM_EMBED_KEY_BEARER 1
+
+/*
+ * A capability key, 64 hex digits: what a `key` file holds.
+ */
+#define ENGRAM_EMBED_KEY_CAPABILITY 2
+
+/*
+ * The service secret a capability key is derived from, under the
+ * specification's `label`: what a `secret` file holds.
+ */
+#define ENGRAM_EMBED_KEY_SECRET 3
+
 /* Which way a relationship is followed */
 
 /*
@@ -629,6 +676,63 @@ typedef uint64_t engram_server;
  * The Apache Arrow IPC file format.
  */
 #define ENGRAM_FORMAT_ARROW 1
+
+/* What a statement changed */
+
+/*
+ * `engram_result_change`: nodes created.
+ */
+#define ENGRAM_CHANGE_NODES_CREATED UINT32_C(0)
+
+/*
+ * `engram_result_change`: nodes deleted.
+ */
+#define ENGRAM_CHANGE_NODES_DELETED UINT32_C(1)
+
+/*
+ * `engram_result_change`: relationships created.
+ */
+#define ENGRAM_CHANGE_RELATIONSHIPS_CREATED UINT32_C(2)
+
+/*
+ * `engram_result_change`: relationships deleted, those a detach took among them.
+ */
+#define ENGRAM_CHANGE_RELATIONSHIPS_DELETED UINT32_C(3)
+
+/*
+ * `engram_result_change`: writes of a property, a removal of one that was there among them.
+ */
+#define ENGRAM_CHANGE_PROPERTIES_SET UINT32_C(4)
+
+/*
+ * `engram_result_change`: labels nodes gained.
+ */
+#define ENGRAM_CHANGE_LABELS_ADDED UINT32_C(5)
+
+/*
+ * `engram_result_change`: labels nodes lost.
+ */
+#define ENGRAM_CHANGE_LABELS_REMOVED UINT32_C(6)
+
+/*
+ * `engram_result_change`: indexes made.
+ */
+#define ENGRAM_CHANGE_INDEXES_ADDED UINT32_C(7)
+
+/*
+ * `engram_result_change`: indexes dropped.
+ */
+#define ENGRAM_CHANGE_INDEXES_REMOVED UINT32_C(8)
+
+/*
+ * `engram_result_change`: constraints made.
+ */
+#define ENGRAM_CHANGE_CONSTRAINTS_ADDED UINT32_C(9)
+
+/*
+ * `engram_result_change`: constraints dropped.
+ */
+#define ENGRAM_CHANGE_CONSTRAINTS_REMOVED UINT32_C(10)
 
 /* The library's own counters */
 
@@ -798,7 +902,8 @@ typedef uint64_t engram_server;
 
 /*
  * A value of a type the statement cannot take there - a node passed
- * as a parameter, for one.
+ * as a parameter, text where a number belongs, a map stored as a
+ * property.
  */
 #define ENGRAM_ERR_TYPE 2005
 
@@ -813,15 +918,17 @@ typedef uint64_t engram_server;
 #define ENGRAM_ERR_INVALID_USAGE 2007
 
 /*
- * The graph refused it: a node deleted while it has relationships, a
- * value a property cannot hold. Or it was refused once what it wrote
- * took effect, which running it again would do again, whatever refused
- * it: the message says why, and what took effect.
+ * The graph refused it: a node, a relationship, an index or a
+ * constraint that is not there, or a function or procedure of APOC that
+ * failed. Or it was refused once what it wrote took effect, which
+ * running it again would do again, whatever refused it: the message
+ * says why, and what took effect.
  */
 #define ENGRAM_ERR_EXECUTION_FAILED 2008
 
 /*
- * A write a constraint refused.
+ * A write a constraint refused, or the delete of a node that still has
+ * relationships.
  */
 #define ENGRAM_ERR_CONSTRAINT_VIOLATION 2009
 
@@ -843,11 +950,23 @@ typedef uint64_t engram_server;
 #define ENGRAM_ERR_STATEMENT_TIMED_OUT 2012
 
 /*
- * A planner hint names an index the graph does not hold, or one the
- * session may not see. The statement was refused and nothing ran;
- * remove the hint or declare the index.
+ * A planner hint, or a wait for an index, names one the graph does not
+ * hold, or one the session may not see. For a hint the statement was
+ * refused and nothing ran; remove it or declare the index.
  */
 #define ENGRAM_ERR_INDEX_NOT_FOUND 2013
+
+/*
+ * The statement was stopped while it ran: from another thread, by
+ * TERMINATE TRANSACTIONS, or since a graph it stood on is served no
+ * more; the session goes on. The message says which. Nothing it wrote was
+ * kept, and a transaction it ran in is rolled back. But batches that a
+ * CALL { .. } IN TRANSACTIONS had committed stand, and the message says how
+ * many: such a statement is told so whatever stopped it, a close and the
+ * end of its session's right to go on among them. One that ran out of its
+ * time is `StatementTimedOut`.
+ */
+#define ENGRAM_ERR_STATEMENT_STOPPED 2014
 
 /* 3xxx: transactions */
 
@@ -864,7 +983,9 @@ typedef uint64_t engram_server;
 #define ENGRAM_ERR_TRANSACTION_START_FAILED 3002
 
 /*
- * The commit failed. Nothing was published.
+ * The commit failed. Nothing was published, or, where the message says
+ * that the write was not made durable, whether it stands is known only
+ * when the database is opened again.
  */
 #define ENGRAM_ERR_TRANSACTION_COMMIT_FAILED 3003
 
@@ -1006,6 +1127,34 @@ typedef uint64_t engram_server;
  */
 typedef void (*engram_log_callback)(void *user, int32_t level, const uint8_t *line, size_t len);
 
+/* ---- The embedding callback -------------------------------------------- */
+
+/*
+ * A function of yours that turns texts into vectors: see
+ * `engram_options_set_embedder`.
+ *
+ * `user` is the pointer you gave when you installed it, handed back unread.
+ * `texts` and `text_lens` are `count` pointers and `count` lengths, at least
+ * one: text `i` is `text_lens[i]` bytes of UTF-8 at `texts[i]`, with NO NUL
+ * after them. An empty text has the length 0 and a pointer that is not null
+ * and points at nothing to read. `vectors` has room for `vectors_len` floats,
+ * `count` times the dimension you installed it with: write vector `i` at `i`
+ * times the dimension, every coordinate of every vector, and return
+ * `ENGRAM_OK`. All of this memory is the library's and valid only until the
+ * function returns: free none of it and keep no pointer to it.
+ *
+ * A coordinate you leave unwritten, or that is not a finite number, fails
+ * the statement. To say that you cannot answer, return
+ * `ENGRAM_EMBED_UNAVAILABLE` or `ENGRAM_EMBED_REFUSED`, and write why to
+ * `message`, UTF-8 of at most `message_len` bytes, ended by a NUL where it
+ * is shorter. The reason goes to whoever ran the statement, over Bolt too.
+ *
+ * The function MUST return normally. Nothing may unwind out of it: a C++
+ * exception that leaves it, or a `longjmp` across it, is undefined
+ * behaviour. A callback written in Rust that panics ends the process.
+ */
+typedef int32_t (*engram_embed_callback)(void *user, const uint8_t *const *texts, const size_t *text_lens, size_t count, float *vectors, size_t vectors_len, uint8_t *message, size_t message_len);
+
 /* ---- The library ------------------------------------------------------- */
 
 /*
@@ -1031,7 +1180,7 @@ typedef void (*engram_log_callback)(void *user, int32_t level, const uint8_t *li
 ENGRAM_API uint32_t engram_abi_version(void);
 
 /*
- * The library's version, as text: for this release, `0.3.1`.
+ * The library's version, as text: for this release, `0.3.2`.
  *
  * `version` receives a pointer to it and `version_len` its length. The text
  * lives for as long as the library is loaded.
@@ -1278,6 +1427,14 @@ ENGRAM_API int32_t engram_error_free(engram_error error);
  *     on_fatal                 poison (the default) | abort
  *     handoff_spin             how many times a call looks for its reply before
  *                                its thread parks; 0 parks at once
+ *     embed_provider           an embedding service `ai.text.embed` asks, by its
+ *                                specification: see
+ *                                engram_options_add_embed_provider
+ *     embed_builtin            the folder of a model this build knows: `builtin`
+ *                                for `ai.text.embed`, computed in this process
+ *     embed_builtin_own        the same, of a model of your own
+ *     embed_builtin_length     with embed_builtin_own: how many numbers its
+ *                                vectors are cut to, where it says they may be
  *
  * Every other key is one of the database's settings, by its name -
  * `workers`, `row_budget`, `group_commit` and some eighty more. A key that
@@ -1321,6 +1478,103 @@ ENGRAM_API int32_t engram_options_set(
     size_t key_len,
     const uint8_t *value,
     size_t value_len,
+    engram_error *error_out);
+
+/*
+ * Have `ai.text.embed` and `ai.text.embedBatch` ask an embedding service
+ * outside the process, in every database opened with these options
+ * afterwards.
+ *
+ * `spec` is what the server takes as `--embed-provider`: `key=value` pairs
+ * with commas between, as in
+ * `name=docs,url=https://embed.example/v1,space=bge-m3@1,model=bge-m3,ca=ca.pem`.
+ * Its files are read during this call. A service that cannot be used is
+ * refused here, with `ENGRAM_ERR_BAD_OPTION_VALUE`; nothing is sent.
+ *
+ * EVERY TEXT a statement asks a vector for is sent to the host it names, over
+ * `https` verified against the authority in `ca`, or over `http` to this
+ * machine alone. No redirect is followed. Nothing but your program names one:
+ * there is no default, and no environment variable is read.
+ *
+ * `key` is the service's credential, of the kind `key_kind` says (an
+ * `ENGRAM_EMBED_KEY_*`); with `ENGRAM_EMBED_KEY_NONE` it is not read, and the
+ * specification names a file for it or the service wants none. The library
+ * keeps a copy of its own until the databases are closed and these options are
+ * freed, and writes it to no log and no error.
+ *
+ * Each call adds a service. Of one name the last given is kept, an embedding
+ * function of yours included. Without a key in memory,
+ * `engram_options_set` with the key `embed_provider` does the same.
+ *
+ * Safety
+ * ------
+ *
+ * `spec` and `key` are inputs of `spec_len` and `key_len` bytes (rule 1), but
+ * `key` of the kind `ENGRAM_EMBED_KEY_NONE`, which may be anything.
+ * `error_out` may be null (rule 3).
+ */
+ENGRAM_API int32_t engram_options_add_embed_provider(
+    engram_options options,
+    const uint8_t *spec,
+    size_t spec_len,
+    int32_t key_kind,
+    const uint8_t *key,
+    size_t key_len,
+    engram_error *error_out);
+
+/*
+ * Give the database a function of yours that turns text into vectors, or -
+ * with a null `callback` - take the one of that name away again.
+ *
+ * It is what `ai.text.embed(text, name)` and `ai.text.embedBatch` call, in
+ * every database opened with these options afterwards, on every graph of it,
+ * whether a statement comes from this process or over Bolt. `space` names
+ * what its vectors are comparable with, a model and its version say; a
+ * statement that asks for another is refused. `dimension` is how many
+ * coordinates each has, 1 to 4096. A name set twice keeps the last. A name
+ * that is empty, longer than 128 bytes or holds a control character is
+ * refused with `ENGRAM_ERR_BAD_OPTION_VALUE`, and so is `builtin`, the name of
+ * the library's own (`embed_builtin`).
+ *
+ * The function is called from threads the library owns, each with a stack of
+ * 8 MiB, never from one that runs a statement and never while the database
+ * holds a lock, and FROM SEVERAL AT ONCE: up to 64, as many as statements ask
+ * it. The texts of one `ai.text.embedBatch` may come in several calls. It may
+ * take its time. A statement that is ended meanwhile stops waiting; the call
+ * goes on, and what it answers is thrown away. While 16 such calls stand, or
+ * hold 64 MiB, the function is not called again.
+ *
+ * It may not call back into the database that calls it: every call on a
+ * session of that database but `engram_session_stop`, closing the session too,
+ * opening one and closing the database are refused with `ENGRAM_ERR_BUSY` from
+ * inside it, and nothing is done.
+ *
+ * What `user` points at may be freed once these options are freed or the
+ * name was taken away from them, and `engram_database_close` has answered
+ * `ENGRAM_OK` or `ENGRAM_ERR_POISONED` for every database opened with them:
+ * by then every call has returned and there is none after it. After
+ * `ENGRAM_ERR_CLOSE_INCOMPLETE` a call may still be running.
+ *
+ * Safety
+ * ------
+ *
+ * `name` and `space` are inputs of `name_len` and `space_len` bytes (rule
+ * 1). `callback`, if not null, must be a function that may be called from
+ * other threads, several at once, with `user` as its first argument, until
+ * what is said above has happened; that returns normally from every call (see
+ * `engram_embed_callback`); and that writes nothing outside the room it is
+ * given. `user` is passed back to it and is never read or written by the
+ * library; it may be null. `error_out` may be null (rule 3).
+ */
+ENGRAM_API int32_t engram_options_set_embedder(
+    engram_options options,
+    const uint8_t *name,
+    size_t name_len,
+    const uint8_t *space,
+    size_t space_len,
+    uint32_t dimension,
+    engram_embed_callback callback,
+    void *user,
     engram_error *error_out);
 
 /*
@@ -1457,6 +1711,11 @@ ENGRAM_API int32_t engram_database_health(
  *                                           no label: one row a counter. A
  *                                           counter kept as several labelled
  *                                           series is not in this report
+ *     metrics       text                    every counter, the labelled ones too, in
+ *                                           one row, as one text: what the
+ *                                           database's Prometheus listener
+ *                                           would answer. They are the
+ *                                           process's
  *     store         segments, tail_versions, durable_seq
  *     memory        adjacency_tables, adjacency_bytes, memberships,
  *                   membership_bytes, range_indexes, range_index_bytes,
@@ -1491,6 +1750,40 @@ ENGRAM_API int32_t engram_database_report(
     engram_database database,
     const uint8_t *name,
     size_t name_len,
+    engram_result *result_out,
+    engram_error *error_out);
+
+/*
+ * Back the paged database up to `directory`, which is absent or empty, while
+ * it runs: what `BACKUP STORE TO` does, and `engram_restore_paged` restores.
+ * Returns once the backup is whole. Statements go on meanwhile, on this
+ * handle's other threads; what commits after the cut isn't in it.
+ *
+ * Begun only where the directory's volume has room for the copy and the
+ * setting `backup_reserve_mb` beside it: unless set, the larger of a twentieth
+ * of that volume and 20 GiB. One backup runs at a time; another is refused with
+ * `ENGRAM_ERR_BUSY`. A close ends one that runs, with `ENGRAM_ERR_CLOSED`, and
+ * one that did not come to its end is taken by no restore.
+ *
+ * On a database that authenticates its sessions it is refused with
+ * `ENGRAM_ERR_NOT_OFFERED`: there a backup is a right, asked for in a session by
+ * `BACKUP STORE TO`. A database whose `storage` is `durable` is backed up by
+ * `engram_backup`.
+ *
+ * The result's one row is `engram_backup`'s, of the log the backup holds beside
+ * its segments. It is not read back, so `keys_unasked` is 0 and says nothing:
+ * `engram_verify_backup_with` asks.
+ *
+ * Safety
+ * ------
+ *
+ * `directory` is an input of `directory_len` bytes (rule 1). `result_out` is
+ * a required out-parameter (rule 2). `error_out` may be null (rule 3).
+ */
+ENGRAM_API int32_t engram_database_backup(
+    engram_database database,
+    const uint8_t *directory,
+    size_t directory_len,
     engram_result *result_out,
     engram_error *error_out);
 
@@ -1762,6 +2055,29 @@ ENGRAM_API int32_t engram_session_begin(
     engram_error *error_out);
 
 /*
+ * Begin a transaction that sees at least what each of `bookmarks` names:
+ * one encoded list of strings, the bookmarks other sessions or an earlier
+ * program were handed, or no bytes at all for none.
+ *
+ * Else it is `engram_session_begin`, with the same `flags`: on the graph as it
+ * is now, not as it was. A bookmark this database did not issue for the
+ * session's graph is refused with `ENGRAM_ERR_INVALID_BOOKMARK`, and no
+ * transaction is begun.
+ *
+ * Safety
+ * ------
+ *
+ * `bookmarks` is an input of `bookmarks_len` bytes (rule 1). `error_out` may
+ * be null (rule 3).
+ */
+ENGRAM_API int32_t engram_session_begin_after(
+    engram_session session,
+    uint32_t flags,
+    const uint8_t *bookmarks,
+    size_t bookmarks_len,
+    engram_error *error_out);
+
+/*
  * Commit the session's transaction: publish everything it wrote, at one
  * point, and return once that is durable.
  *
@@ -1797,6 +2113,63 @@ ENGRAM_API int32_t engram_session_commit(
  * `error_out` may be null (rule 3).
  */
 ENGRAM_API int32_t engram_session_rollback(engram_session session, engram_error *error_out);
+
+/*
+ * Stop the statement, the graph algorithm or the typed operation that is
+ * running on the session, from another thread.
+ *
+ * The one call on a session that may be made while another is running on it:
+ * it is never answered `ENGRAM_ERR_BUSY`, waits for nothing, and leaves a
+ * bookmark's text where it is. The call it stops comes back with
+ * `ENGRAM_ERR_STATEMENT_STOPPED` at the engine's next look: nothing it wrote
+ * was kept, but for batches a `CALL { .. } IN TRANSACTIONS` had committed,
+ * of which the message tells, and
+ * a transaction it ran in is rolled back and still owed its
+ * `engram_session_rollback`. The session goes on.
+ *
+ * `stopped` receives 1 if a statement was told to stop: its own call says what
+ * became of it, and one that was done by then answers as done. It receives 0
+ * if none was running, or it had been told already. One that was sent and has
+ * not begun is not running yet: to end a call whatever moment it is at, ask
+ * again until this says 1 or the call has returned. What runs is stopped, so
+ * a stop that comes late meets the next statement if that has begun. A session
+ * that was freed is refused with `ENGRAM_ERR_INVALID_HANDLE`.
+ *
+ * Safety
+ * ------
+ *
+ * `stopped` is a required out-parameter (rule 2). `error_out` may be null
+ * (rule 3).
+ */
+ENGRAM_API int32_t engram_session_stop(
+    engram_session session,
+    int32_t *stopped,
+    engram_error *error_out);
+
+/*
+ * Give what is run on the session from now on a time: `milliseconds` for each
+ * statement and each typed operation, and for each transaction from its
+ * beginning on. 0 takes it away again.
+ *
+ * Past it the statement is stopped with `ENGRAM_ERR_STATEMENT_TIMED_OUT`, and
+ * nothing it wrote is kept, but for batches a `CALL { .. } IN TRANSACTIONS`
+ * had committed. The engine looks ten times a second, so one may run about a
+ * tenth of a second over. It shortens the database's own `statement_timeout`
+ * and never lengthens it: with a longer one, a whole transaction has the
+ * database's. For one call, set it before and take it away after.
+ *
+ * Refused with `ENGRAM_ERR_TRANSACTION_STATE` while a transaction is open:
+ * its time was set as it was begun.
+ *
+ * Safety
+ * ------
+ *
+ * `error_out` may be null (rule 3).
+ */
+ENGRAM_API int32_t engram_session_set_timeout(
+    engram_session session,
+    uint64_t milliseconds,
+    engram_error *error_out);
 
 /*
  * Whether a transaction was begun on the session and has not been ended.
@@ -1906,6 +2279,28 @@ ENGRAM_API int32_t engram_result_column_name(
 ENGRAM_API int32_t engram_result_row_count(
     engram_result result,
     uint64_t *count,
+    engram_error *error_out);
+
+/*
+ * How many of one thing the statement changed: `which` is an
+ * `ENGRAM_CHANGE_*`.
+ *
+ * Counted as Neo4j counts them. A property is counted for each write of it,
+ * whatever was there. A statement in a transaction counts its own changes,
+ * whether the transaction then commits or not. A report changed nothing, and
+ * neither did a statement that only read. A number that names no change is
+ * refused with `ENGRAM_ERR_INVALID_ARGUMENT`.
+ *
+ * Safety
+ * ------
+ *
+ * `value` is a required out-parameter (rule 2). `error_out` may be null
+ * (rule 3).
+ */
+ENGRAM_API int32_t engram_result_change(
+    engram_result result,
+    uint32_t which,
+    uint64_t *value,
     engram_error *error_out);
 
 /*
@@ -2769,7 +3164,7 @@ ENGRAM_API int32_t engram_graph_node_set_properties(
 /*
  * Delete a node. With `detach` 1 its relationships go with it; with 0, a
  * node that still has relationships is refused
- * (`ENGRAM_ERR_EXECUTION_FAILED`). `found` receives 0 when there is no
+ * (`ENGRAM_ERR_CONSTRAINT_VIOLATION`). `found` receives 0 when there is no
  * such node.
  *
  * Safety
@@ -3190,9 +3585,10 @@ ENGRAM_API int32_t engram_server_free(engram_server server);
  * The operator's tools that need no running database: backup and restore,
  * dataset export and import, a password's verifier.
  *
- * Each works on a data directory that NO database has open: it takes the
+ * Each works on a data directory that no database has open: it takes the
  * directory's lock where it writes, and is refused while a database holds
- * it. Paths are text, like everything else: UTF-8, with a length.
+ * it. A backup only reads, so its database may be running. Paths are text, like
+ * everything else: UTF-8, with a length.
  *
  * What a tool did comes back as a result of one row, read like any other
  * and freed with `engram_result_free`.
@@ -3204,8 +3600,13 @@ ENGRAM_API int32_t engram_server_free(engram_server server);
  * verified before this returns.
  *
  * The result's one row is `entries`, `first_seq`, `last_seq`, `last_ts` -
- * the latest point the backup can be restored to - and `head`, the hash a
- * restore must reproduce.
+ * the latest point the backup can be restored to - `head`, the hash a
+ * restore must reproduce, `sealed`, whether it is of a database encrypted at
+ * rest, `authenticated`, whether its manifest was found to be the one written
+ * with it, by that database's keys: false for one in the clear, and where no
+ * keys were given; and `keys_unasked`, for how many generations of tenants' and
+ * graphs' keys a key manager did not answer, so that nobody could ask whether
+ * they open what is under them. Above 0, verify the backup again once it does.
  *
  * Safety
  * ------
@@ -3245,7 +3646,8 @@ ENGRAM_API int32_t engram_verify_backup(
  * data is refused.
  *
  * The result's one row is `entries`, `last_ts` - the point the directory
- * is at - and `wal`, the write-ahead log that was written.
+ * is at - `wal`, the write-ahead log that was written, and `authenticated` and
+ * `keys_unasked`, as `engram_backup` says them.
  *
  * Safety
  * ------
@@ -3261,6 +3663,136 @@ ENGRAM_API int32_t engram_restore(
     size_t data_dir_len,
     int32_t has_as_of,
     uint64_t as_of,
+    engram_result *result_out,
+    engram_error *error_out);
+
+/*
+ * `engram_backup`, for a database whose keys the security configuration of
+ * `options` names: the manifest of one that is encrypted at rest is
+ * authenticated under them. The keys are read and never written, so the
+ * database may be running. Nothing else of the options is read.
+ *
+ * Safety
+ * ------
+ *
+ * `data_dir` and `out` are inputs of their lengths (rule 1). `result_out` is a
+ * required out-parameter (rule 2). `error_out` may be null (rule 3).
+ */
+ENGRAM_API int32_t engram_backup_with(
+    engram_options options,
+    const uint8_t *data_dir,
+    size_t data_dir_len,
+    const uint8_t *out,
+    size_t out_len,
+    engram_result *result_out,
+    engram_error *error_out);
+
+/*
+ * `engram_verify_backup`, under the keys the security configuration of
+ * `options` names: its `[keys]`. Then `authenticated` says that the manifest is
+ * the one that was written with the backup. A directory `BACKUP STORE` wrote is
+ * verified too, every segment block by block.
+ *
+ * One value under each generation of each tenant's and graph's key is opened.
+ * THE KEYS OF ENCRYPTED PROPERTIES ARE NOT ASKED FOR: copy the keys after the
+ * backup, never before. A copy without a property's key passes here, and what is
+ * under that key can then be read by nobody.
+ *
+ * Safety
+ * ------
+ *
+ * `backup` is an input of its length (rule 1). `result_out` is a
+ * required out-parameter (rule 2). `error_out` may be null (rule 3).
+ */
+ENGRAM_API int32_t engram_verify_backup_with(
+    engram_options options,
+    const uint8_t *backup,
+    size_t backup_len,
+    engram_result *result_out,
+    engram_error *error_out);
+
+/*
+ * `engram_restore`, a backup of a database encrypted at rest opened with the
+ * keys the security configuration of `options` names: its `[keys]`, or, where it
+ * names none, the keystore at `DATA_DIR.keys`. Keys that aren't the backup's are
+ * refused before anything is written, but for the keys of encrypted properties,
+ * which are not asked for (`engram_verify_backup_with`). What the restored
+ * database's first open does with its keys, and why the original isn't to be
+ * opened again beside it, is said at `engram_restore_paged`.
+ *
+ * A backup in the clear, for a database whose configuration keeps its data
+ * encrypted, is refused unless `accept_unproved` is 1: nothing authenticates
+ * it, so whoever can write to where it is kept can have written it. The result's
+ * `authenticated` says whether the backup's manifest was proved by the keys.
+ *
+ * Safety
+ * ------
+ *
+ * `backup` and `data_dir` are inputs of their lengths (rule 1). `result_out` is a
+ * required out-parameter (rule 2). `error_out` may be null (rule 3).
+ */
+ENGRAM_API int32_t engram_restore_with(
+    engram_options options,
+    const uint8_t *backup,
+    size_t backup_len,
+    const uint8_t *data_dir,
+    size_t data_dir_len,
+    int32_t has_as_of,
+    uint64_t as_of,
+    int32_t accept_unproved,
+    engram_result *result_out,
+    engram_error *error_out);
+
+/*
+ * Restore `backup`, a directory `BACKUP STORE` wrote, into `paged_dir`, a
+ * directory that is absent or empty: what `storage` = `paged` then opens.
+ *
+ * `wal_dir` keeps the write-ahead log in a directory of its own, as the
+ * setting of that name does; no bytes at all for none. With `has_as_of` 1,
+ * the graph as it was at the commit timestamp `as_of`, refused where the
+ * backup's segments are newer.
+ *
+ * `options` name the security configuration the database was backed up under,
+ * as `engram_export_with` reads it, and nothing else of them is read: a backup
+ * of a database that is encrypted at rest opens only with its keys, which are
+ * read and never written. A backup holds no key: back the keystore up as well,
+ * and after the backup, since the keys of encrypted properties are not asked for
+ * (`engram_verify_backup_with`).
+ *
+ * Everything is verified before anything is put in place. The restored
+ * database's first open moves every tenant's data on to a fresh key, and an
+ * encrypted property takes no new value until its column key is rotated. DO
+ * NOT open the original again beside the restored one over the same keystore:
+ * both at once are refused, and one after the other they share the keys, so
+ * that a rotation owed, or keys destroyed, in one is so in both.
+ *
+ * The result's one row is `segments`, `entries`, `last_ts`, `wal`, the
+ * write-ahead log that was written, `authenticated`, and `keys_unasked`, as
+ * `engram_backup` says it.
+ *
+ * A backup in the clear, for a database whose configuration keeps its data
+ * encrypted, is refused unless `accept_unproved` is 1: nothing authenticates
+ * it, so whoever can write to where it is kept can have written it. The result's
+ * `authenticated` says whether the backup's manifest was proved by the keys.
+ *
+ * Safety
+ * ------
+ *
+ * `backup`, `paged_dir` and `wal_dir` are inputs of their lengths (rule 1).
+ * `result_out` is a required out-parameter (rule 2). `error_out` may be
+ * null (rule 3).
+ */
+ENGRAM_API int32_t engram_restore_paged(
+    engram_options options,
+    const uint8_t *backup,
+    size_t backup_len,
+    const uint8_t *paged_dir,
+    size_t paged_dir_len,
+    const uint8_t *wal_dir,
+    size_t wal_dir_len,
+    int32_t has_as_of,
+    uint64_t as_of,
+    int32_t accept_unproved,
     engram_result *result_out,
     engram_error *error_out);
 

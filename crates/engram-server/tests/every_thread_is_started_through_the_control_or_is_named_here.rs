@@ -39,9 +39,57 @@ const ALLOWED: &[(&str, usize, &str)] = &[
          thirty seconds after, its collector down (not joined: stated in known limits)",
     ),
     (
+        "engram-graph/src/column_check_steps_tests.rs",
+        1,
+        "a unit test's thread of a stack its size, compiled for tests alone and joined where it is started",
+    ),
+    (
+        "engram-graph/src/suffix_demands_tests.rs",
+        1,
+        "a unit test's thread of a stack its size, compiled for tests alone and joined by the test",
+    ),
+    (
+        "engram-graph/src/interp/match_paths_walk_tests.rs",
+        2,
+        "a unit test's threads, compiled for tests alone and each joined by the test that starts it: one that \
+         sets a statement's cancel flag, and one of a small stack",
+    ),
+    (
         "engram-bao/src/client.rs",
         1,
         "the OpenBao token renewal, which runs for the life of the process (stated in known limits)",
+    ),
+    (
+        "engram/src/database.rs",
+        1,
+        "the close itself, where the last handle went inside the database's own embedding function: the close waits \
+         for that function to return, so it can neither run on its thread nor be joined by the control it closes",
+    ),
+    (
+        "engram-graph/src/commit_ends_tests.rs",
+        2,
+        "a unit test's reader, and the commits it is held beside, compiled for tests alone and joined by the test",
+    ),
+    (
+        "engram-graph/src/column_lock_tests.rs",
+        4,
+        "a unit test's commits, held as they publish, and its readers beside them, compiled for tests alone: \
+         three are joined by the test that starts them, and one says that it has ended",
+    ),
+    (
+        "engram-graph/src/recount_tests.rs",
+        1,
+        "a unit test's other thread, compiled for tests alone and joined where it is started",
+    ),
+    (
+        "engram-graph/src/warm_ranges_tests.rs",
+        1,
+        "a unit test's writer, compiled for tests alone and joined where it is started",
+    ),
+    (
+        "engram-server/src/embed/parts_tests.rs",
+        1,
+        "a unit test's small embedding service, compiled for tests alone, which ends with the test's process",
     ),
     (
         "engram-capi/src/safe/log.rs",

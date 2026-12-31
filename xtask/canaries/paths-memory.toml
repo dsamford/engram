@@ -1,0 +1,111 @@
+# What a walk of repeated paths holds is its statement's, and a stop is heard while it gathers.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-paths-memory-a-kept-node-is-not-charged"
+gate = "D3"
+what = "a node a search reads and keeps in its links is on no meter"
+file = "crates/engram-graph/src/interp/match_paths/memory.rs"
+old = '''
+        self.reads.to(self.reads.bytes.saturating_add(bytes))
+'''
+new = '''
+        self.reads.to(self.reads.bytes.saturating_add(bytes.min(0)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_repeated_paths_walk_is_charged_what_it_holds"
+fn = "a_walk_is_charged_its_nodes_its_relationships_and_its_tables"
+expect = "is the statement's while it is kept"
+
+[[canary]]
+name = "d3-paths-memory-a-node-let-go-of-stays-charged"
+gate = "D3"
+what = "a walk that tells one path after another adds up the nodes of them all"
+file = "crates/engram-graph/src/interp/match_paths/memory.rs"
+old = '''
+        self.reads.less(bytes);
+'''
+new = '''
+        self.reads.less(bytes.min(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_repeated_paths_walk_is_charged_what_it_holds"
+fn = "a_walk_is_charged_its_nodes_its_relationships_and_its_tables"
+expect = "what a walk has let go of is given back"
+
+[[canary]]
+name = "d3-paths-memory-gathered-relationships-are-not-charged"
+gate = "D3"
+what = "the relationships of a node are gathered and no meter is told"
+file = "crates/engram-graph/src/interp/match_paths/memory.rs"
+old = '''
+        if next > PART {
+'''
+new = '''
+        if next > PART && next == usize::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_repeated_paths_walk_is_charged_what_it_holds"
+fn = "a_walk_is_charged_its_nodes_its_relationships_and_its_tables"
+expect = "are the statement's"
+
+[[canary]]
+name = "d3-paths-memory-a-searchs-tables-are-not-charged"
+gate = "D3"
+what = "the table of the nodes a search has met is on no meter"
+file = "crates/engram-graph/src/interp/match_paths/memory.rs"
+old = '''
+    (entries as u64).saturating_mul(2 * std::mem::size_of::<E>() as u64)
+'''
+new = '''
+    (entries as u64).min(0).saturating_mul(2 * std::mem::size_of::<E>() as u64)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_repeated_paths_walk_is_charged_what_it_holds"
+fn = "a_walk_is_charged_its_nodes_its_relationships_and_its_tables"
+expect = "a search's tables are the statement's"
+
+[[canary]]
+name = "d3-paths-memory-the-rows-of-the-paths-before-are-not-charged"
+gate = "D3"
+what = "the rows of a clause's paths walked so far are let off the meter while the next is walked"
+file = "crates/engram-graph/src/interp/match_paths.rs"
+old = '''
+            so_far = (next, holds);
+'''
+new = '''
+            so_far = (next, crate::stmt_memory::Charge::new());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_repeated_paths_walk_is_charged_what_it_holds"
+fn = "a_walk_is_charged_its_nodes_its_relationships_and_its_tables"
+expect = "the rows of the paths before are held beside a path"
+
+[[canary]]
+name = "d3-paths-memory-a-written-relationship-is-left-out"
+gate = "D3"
+what = "a walk in a transaction goes over none of the relationships the transaction made"
+file = "crates/engram-graph/src/interp/match_paths/memory.rs"
+old = '''
+                if let Some(e) = entry(body).filter(|e| *stands && wanted(e)) {
+'''
+new = '''
+                if let Some(e) = entry(body).filter(|e| !*stands && wanted(e)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "interp::match_paths::memory::tests::what_a_step_is_offered_has_the_transactions_own_writes"
+expect = "is what the node has"

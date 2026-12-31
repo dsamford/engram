@@ -106,7 +106,13 @@ This is the usual reason an index is not used. To check, run the statement with 
 
 Engram can keep an index for a key that you did not declare. It covers the pattern's smallest label, or the whole
 namespace when that label holds more than an eighth of the nodes. It is built on first use, for a label of 512 nodes
-or more. `--no-undeclared-map-seek` stops writing statements from using one. Declare an index for any key you rely on.
+or more. Declare an index for any key you rely on.
+
+**A map of several keys** in a writing statement, such as `MERGE (t:Tally {owner: $o, day: $d})`, is looked up by the
+key that names the fewest nodes, whatever order you write them in. Keys that have an index are asked first. An index
+for another key is built only once the statement has read as much as the build would cost, and a sample of the label
+says the key is narrower. `EXPLAIN` lists the keys, and `PROFILE` says which one was taken.
+`--no-undeclared-map-seek` walks the label instead, with the same rows in the same order.
 
 ### Composite indexes
 
@@ -115,8 +121,8 @@ CREATE INDEX person_city_name IF NOT EXISTS FOR (p:Person) ON (p.city, p.name);
 MATCH (p:Person {city: 'Oslo', name: 'Ann'}) RETURN p;
 ```
 
-One probe finds the pair. The composite is built from the indexes of its single keys, not from records. It holds
-tuples of strings only. When it cannot answer, the single keys are used. [Indexes](./indexes.md) has the details.
+One probe finds the pair. The composite is built from the indexes of its single keys, not from records. It
+also answers for its first two keys or more. When it cannot answer, the single keys are used. [Indexes](./indexes.md) has the details.
 
 ### Planner hints
 

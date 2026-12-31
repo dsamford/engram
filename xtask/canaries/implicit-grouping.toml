@@ -1,0 +1,114 @@
+# What an aggregating column reads beside its aggregates. The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-column-reads-what-it-is-not-grouped-by"
+gate = "D3"
+what = "a column that aggregates reads a variable no column groups by: answered from some row, and failed where there is none"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Expr::Var(v) => one.contains_key(v) || grouped(x),
+'''
+new = '''
+        Expr::Var(v) => one.contains_key(v) || grouped(x) || !proj.items.is_empty(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_that_aggregates_reads_what_it_groups_by"
+fn = "what_is_no_column_is_refused_whatever_the_graph_holds"
+expect = "RETURN n.a + count(*) AS x"
+
+[[canary]]
+name = "d3-a-column-of-a-body-reads-what-it-is-not-grouped-by"
+gate = "D3"
+what = "a column that aggregates is judged in the statement alone, and not in a CALL's body or a subquery expression"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    body_names::each_body(q, BTreeSet::new(), &mut columns_group_by_what_they_read)?;
+'''
+new = '''
+    if q.clauses.is_empty() {
+        body_names::each_body(q, BTreeSet::new(), &mut columns_group_by_what_they_read)?;
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_that_aggregates_reads_what_it_groups_by"
+fn = "what_is_no_column_is_refused_whatever_the_graph_holds"
+expect = "CALL { MATCH (n:P) RETURN n.a + count(*) AS x } RETURN x"
+
+[[canary]]
+name = "d3-a-name-from-around-a-body-is-refused"
+gate = "D3"
+what = "a body's column that aggregates is refused for a name from around, which is one value for all the body's rows"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Expr::Var(v) => one.contains_key(v) || grouped(x),
+'''
+new = '''
+        Expr::Var(v) => (one.contains_key(v) && v.is_empty()) || grouped(x),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_that_aggregates_reads_what_it_groups_by"
+fn = "a_name_from_around_a_body_is_one_value"
+expect = "a name from around, with nodes"
+
+[[canary]]
+name = "d3-a-name-a-body-makes-anew-passes-for-the-one-from-around"
+gate = "D3"
+what = "a name a body gives anew by a WITH is taken for the one from around it was called after, and answered from some row"
+file = "crates/engram-graph/src/interp/from_around.rs"
+old = '''
+                    None => left.remove(name),
+'''
+new = '''
+                    None => one.get(name).and_then(|from| left.insert(name.to_string(), from.clone())),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_that_aggregates_reads_what_it_groups_by"
+fn = "what_is_no_column_is_refused_whatever_the_graph_holds"
+expect = "WITH n, n.a AS i RETURN count(n) + i"
+
+[[canary]]
+name = "d3-a-name-from-around-is-gone-where-a-body-finds-nothing"
+gate = "D3"
+what = "a body's aggregate over no row stands on no name from around: refused by the data as a name nobody bound"
+file = "crates/engram-graph/src/interp/from_around.rs"
+old = '''
+    Ok(kept.names.iter().filter_map(|(name, came)| from.get(came).map(|v| (name.clone(), v.clone()))).collect())
+'''
+new = '''
+    Ok(kept.names.iter().filter(|(name, _)| name.is_empty()).filter_map(|(name, came)| from.get(came).map(|v| (name.clone(), v.clone()))).collect())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_that_aggregates_reads_what_it_groups_by"
+fn = "a_name_from_around_a_body_is_one_value"
+expect = "a name from around, empty"
+
+[[canary]]
+name = "d3-a-body-in-a-body-stands-on-the-outer-ones-names"
+gate = "D3"
+what = "a body that has nothing from around stands its aggregate over no row on what the body around it has"
+file = "crates/engram-graph/src/interp/from_around.rs"
+old = '''
+    Ok(Held(HELD.with(|h| h.replace(held))))
+'''
+new = '''
+    Ok(Held(HELD.with(|h| {
+        let was = h.borrow().clone();
+        h.replace(held.or(was))
+    })))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_that_aggregates_reads_what_it_groups_by"
+fn = "a_body_in_a_body_stands_on_its_own_names"
+expect = "an inner body stands on what the body around has"

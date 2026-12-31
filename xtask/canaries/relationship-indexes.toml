@@ -1,0 +1,202 @@
+# A declared index over a property of relationships names every one the walk of their type would find.
+
+[[canary]]
+name = "d3-a-columnar-stage-reads-a-type-past-its-index"
+gate = "D3"
+what = "the simplest question of a relationship's value, one hop between two nodes that are asked nothing, is answered by a walk of every relationship of its type though an index over the value is declared"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+    if matches!(plan.source, Source::Rels { .. }) && crate::interp::is_sought_for(graph, &prefix[0], &carried, params)? {
+'''
+new = '''
+    if carried.contains_key("") && crate::interp::is_sought_for(graph, &prefix[0], &carried, params)? {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_declared_index_over_relationships_answers_as_the_walk_does"
+fn = "an_index_over_relationships_answers_as_the_walk_does"
+expect = "built, 5: `MATCH ()-[r:LINK {p: V}]->() RETURN r.k AS k`"
+
+[[canary]]
+name = "d3-a-relationship-changed-since-a-transaction-began-is-missed"
+gate = "D3"
+what = "a transaction seeks a relationship by an index carried past its snapshot, and one that held the value as it began and holds another now is not among its candidates"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+            ids.extend(changed);
+'''
+new = '''
+            ids.extend(changed.into_iter().take(0));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_declared_index_over_relationships_answers_as_the_walk_does"
+fn = "a_transaction_finds_what_was_there_as_it_began"
+expect = "the index answers otherwise than the walk"
+
+[[canary]]
+name = "d3-a-named-nodes-write-is-held-to-every-relationship"
+gate = "D3"
+what = "a write that names the node its relationship begins at is sought by an index over the type, registers every relationship of the type, and is refused for a write at another node"
+file = "crates/engram-graph/src/interp/rel_seek.rs"
+old = '''
+    if known_end && graph.validates_reads() {
+'''
+new = '''
+    if known_end && graph.validates_reads() && graph.view_ts() == Some(0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_declared_index_over_relationships_answers_as_the_walk_does"
+fn = "a_write_from_a_node_that_is_named_is_held_to_its_relationships_alone"
+expect = "an index changed what a named node's write is held to"
+
+[[canary]]
+name = "d3-everyone-folds-a-relationship-index-at-once"
+gate = "D3"
+what = "every statement that seeks by an index much written to folds it for itself, each with a copy of the whole index in memory"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+        if turn.is_some() && !self.leaves_to_the_thread(index.len_at_most() as u64 / ROWS_TO_A_RECORD, wanted) {
+'''
+new = '''
+        if due && !self.leaves_to_the_thread(index.len_at_most() as u64 / ROWS_TO_A_RECORD, wanted) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_index_tests::one_at_a_time_folds_what_was_written_into_an_index"
+expect = "a second copy of an index was made beside another's fold of it"
+
+[[canary]]
+name = "d3-a-fold-of-an-index-hears-no-stop"
+gate = "D3"
+what = "a statement that folds an index of millions goes on to its end after its client is gone, and past the builds' stop"
+file = "crates/engram-graph/src/seek_builds.rs"
+old = '''
+            if !hold.goes_on(0, copy) {
+'''
+new = '''
+            if !hold.goes_on(0, copy) && copy == u64::MAX {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_index_tests::a_fold_that_is_stopped_leaves_the_index_as_it_was"
+expect = "a fold went on past its statement's stop"
+
+[[canary]]
+name = "d3-a-statement-folds-what-its-thread-is-there-for"
+gate = "D3"
+what = "a statement copies an index of millions to fold it, with a thread there to do it"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+        if turn.is_some() && !self.leaves_to_the_thread(index.len_at_most() as u64 / ROWS_TO_A_RECORD, wanted) {
+'''
+new = '''
+        if turn.is_some() && (!self.leaves_to_the_thread(index.len_at_most() as u64 / ROWS_TO_A_RECORD, wanted) || due) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "rel_index_tests::a_large_index_is_folded_by_the_thread_that_is_there_for_it"
+expect = "a statement folded a large index"
+
+[[canary]]
+name = "d3-a-view-seeks-by-an-index-that-was-dropped"
+gate = "D3"
+what = "a transaction's view, whose catalogue still has an index its graph has dropped, has the graph make it again and keep what nothing declares"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+            graph.relationship_indexes_enabled() && graph.hint_catalogue().is_ok_and(|c| c.is_over_relationships(ty, prop))
+'''
+new = '''
+            graph.relationship_indexes_enabled()
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_declared_index_over_relationships_answers_as_the_walk_does"
+fn = "a_transaction_finds_what_was_there_as_it_began"
+expect = "a view had an index made that its graph has no more"
+
+
+[[canary]]
+name = "d3-a-relationship-index-takes-one-change-of-many"
+gate = "D3"
+what = "an index over relationships is carried forward over the first of the relationships a statement wrote, and the rest that came to hold a value are not found by it"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+            changes.insert(body, key);
+'''
+new = '''
+            if changes.is_empty() {
+                changes.insert(body, key);
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_declared_index_over_relationships_answers_as_the_walk_does"
+fn = "an_index_over_relationships_answers_as_the_walk_does"
+expect = "the index answers otherwise than the walk"
+
+[[canary]]
+name = "d3-a-seek-of-relationships-registers-its-candidates-alone"
+gate = "D3"
+what = "a transaction that looked for a relationship by an index is held to those the index named, so a value another gives to one that was there refuses nothing"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+            self.note_rel_read(id);
+'''
+new = '''
+            let _ = id;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_declared_index_over_relationships_answers_as_the_walk_does"
+fn = "a_value_given_beside_a_look_refuses_its_commit"
+expect = "a look by the index was not held to its commit"
+
+[[canary]]
+name = "d3-a-relationship-index-is-sought-over-an-encrypted-property"
+gate = "D3"
+what = "an index over a relationship property that is encrypted is made of its sealed values by every statement that asks for one, and thrown away"
+file = "crates/engram-graph/src/rel_index.rs"
+old = '''
+        if self.view_ts().is_some() || self.is_encrypted_property(prop) {
+'''
+new = '''
+        if self.view_ts().is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_declared_index_over_relationships_answers_as_the_walk_does"
+fn = "an_encrypted_property_and_a_dropped_index_are_not_sought"
+expect = "an index was made of an encrypted property's sealed values"
+
+[[canary]]
+name = "d3-a-range-of-an-index-ends-before-its-bound"
+gate = "D3"
+what = "a bound that takes the value itself is sought as one that doesn't, so a relationship that holds the very value of a <= is not found"
+file = "crates/engram-graph/src/interp/index_page.rs"
+old = '''
+                BinOp::Le => hi = after,
+'''
+new = '''
+                BinOp::Le => hi = at,
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_declared_index_over_relationships_answers_as_the_walk_does"
+fn = "an_index_over_relationships_answers_as_the_walk_does"
+expect = "the index answers otherwise than the walk"

@@ -1,0 +1,40 @@
+# A column of values looked up in a constant list's sorted values, under a gate
+# of GraphLayer's. Every change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-column-is-compared-with-each-item-of-its-list"
+gate = "D3"
+what = "each value of a column is compared with each item of a constant list of numbers"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+                Value::List(items) if hashed.is_none() && n > items.len().ilog2() as usize => Some(items),
+'''
+new = '''
+                Value::List(items) if hashed.is_some() && n > items.len().ilog2() as usize => Some(items),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_is_looked_up_in_a_constant_list"
+fn = "a_column_is_looked_up_as_its_list_is_read"
+expect = "integers: looked up 0 needles"
+
+[[canary]]
+name = "d3-a-column-not-found-beside-a-null-is-false"
+gate = "D3"
+what = "a value not found in a list that holds a null is false, where it is not known"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+                            looked_up += 1;
+                            answer
+'''
+new = '''
+                            looked_up += 1;
+                            Value::Bool(matches!(answer, Value::Bool(true)))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_column_is_looked_up_in_a_constant_list"
+fn = "a_column_is_looked_up_as_its_list_is_read"
+expect = "integers and a null: looked up, apart from the general plan"

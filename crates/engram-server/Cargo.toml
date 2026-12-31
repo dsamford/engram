@@ -17,6 +17,8 @@ arrow-schema.workspace = true
 arrow-ipc.workspace = true
 engram-cypher.workspace = true
 engram-graph.workspace = true
+# The built-in embedder's model: bytes in, numbers out.
+engram-embed.workspace = true
 # The embedding providers' transport (D6): the same `ureq` over `rustls` with
 # `ring` the OpenBao client below uses (`rustls`, `ring` and `blake3` are
 # declared with it); `ring` also signs the capability token's HMAC, and
@@ -129,7 +131,11 @@ windows-sys = { version = "0.61", features = [
 # gains no crate; it declares the C library's functions and compiles no C.
 # Trusted with those two calls, in src/process_memory_macos.rs, the one file
 # of this crate `unsafe` is written in on macOS (`cargo xtask unsafe-fence`).
-[target.'cfg(target_os = "macos")'.dependencies]
+#
+# On every Unix, three constants of it: O_NOFOLLOW, O_NONBLOCK and, on Linux,
+# O_DIRECTORY, which differ by system, for the flags a CSV file and its folders
+# are opened with (src/csv_files.rs). No call is made through it there.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # The multi-worker server (ENGRAM_SERVER_WORKERS>1) shares one heap across worker
@@ -198,8 +204,9 @@ engram-graph = { workspace = true, features = ["race-hooks-for-test"] }
 # Gate G4's stall seam (ledger L-1731): a session's RUN and LOGON pass it with
 # the realm they act in, so the gate's canaries can slow one realm's alone.
 # It does nothing as built. Tests only, held out of every serving build by the
-# hygiene fence, as `race-hooks-for-test` is.
-engram-bolt = { workspace = true, features = ["stall-seam-for-test"] }
+# hygiene fence, as `race-hooks-for-test` is. And what a test of the databases
+# asks for them by, which no crate has but in its tests.
+engram-bolt = { workspace = true, features = ["stall-seam-for-test", "databases-for-test"] }
 # The seam that names a block cache's floor, for the test that a transient past
 # the memory ceiling's high-water mark does not refuse for ever (ledger
 # L-1976): its cache of a few megabytes is otherwise held whole by the 64 MiB

@@ -306,6 +306,8 @@ const CERTIFICATE_EXPIRED: u8 = 4;
 /// Dropped by the server's memory reclaim to relieve its memory (ledger
 /// L-2056); its stream answers why, with what it held.
 const MEMORY: u8 = 5;
+/// A graph its statement stood on went.
+const GRAPH_GONE: u8 = 6;
 
 /// One result's rows, shared by the stream that pulls them and the ledger
 /// that may release them before it does.
@@ -404,6 +406,7 @@ impl OpenResult {
                 "Neo.TransientError.General.MemoryPoolOutOfMemoryError",
                 "the result was dropped to relieve the server's memory; nothing of it is answered; retry",
             )),
+            GRAPH_GONE => Some(crate::statements::StopReason::GraphGone.failure()),
             _ => None,
         }
     }
@@ -441,6 +444,22 @@ impl OpenResult {
         drop(gone);
         self.give_back_memory();
         true
+    }
+
+    /// A graph the rows were read from goes: they are released, unless a
+    /// PULL is reading them now, whose next one finds the graph's mark.
+    /// Whether nothing of them is held any more.
+    pub(crate) fn its_graph_goes(&self) -> bool {
+        if self.released.load(Ordering::Acquire) != HELD {
+            return true;
+        }
+        match self.release(GRAPH_GONE, 0, true) {
+            Some(gone) => {
+                drop(gone);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Release the rows for `why` at `wall_ms`, unless a PULL is reading

@@ -1,0 +1,150 @@
+# What a full-text question holds, how it is ended, how many words it may
+# have, and the order its score is summed in, under gates of GraphLayer's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-full-text-questions-words-are-on-no-meter"
+gate = "D3"
+what = "a full-text search does not charge its statement what it holds for the question's words, so a statement past its share holds what no figure counts"
+file = "crates/engram-graph/src/fulltext_ask.rs"
+old = '''
+        charge.set(bytes).map_err(graph_err)
+'''
+new = '''
+        charge.set(bytes.min(1)).map_err(graph_err)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_search_is_charged_its_questions_words_and_hears_its_stop"
+fn = "a_question_of_many_words_is_refused_past_its_share_and_one_of_two_is_answered"
+expect = "is not refused past its share by name"
+
+[[canary]]
+name = "d3-a-full-text-search-tells-nothing-of-its-steps"
+gate = "D3"
+what = "a full-text search walks its postings without telling its caller, so a statement told to stop runs on"
+file = "crates/engram-store/src/term/question.rs"
+old = '''
+        if self.steps < Self::STEPS {
+'''
+new = '''
+        if self.steps < Self::STEPS << 20 {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_full_text_ranking_is_the_sum_over_every_word_as_written"
+fn = "a_search_ends_at_the_telling_its_caller_answers_with_an_error"
+expect = "80,000 postings and only"
+
+[[canary]]
+name = "d3-a-full-text-search-does-not-ask-for-its-stop"
+gate = "D3"
+what = "a full-text search tells its steps and nobody asks whether its statement was told to stop, so it runs on to its last posting"
+file = "crates/engram-graph/src/fulltext_ask.rs"
+old = '''
+        crate::cancel::check().map_err(graph_err)?;
+        charge.set(bytes).map_err(graph_err)
+'''
+new = '''
+        charge.set(bytes).map_err(graph_err)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_search_is_charged_its_questions_words_and_hears_its_stop"
+fn = "a_search_told_to_stop_ends_before_one_that_runs_whole"
+expect = "a search told to stop at a tenth ran on"
+
+[[canary]]
+name = "d3-a-repeated-word-is-summed-last-place-first"
+gate = "D3"
+what = "a question that repeats a word is summed from its last place to its first, so its scores differ in their last bits from the sum as written"
+file = "crates/engram-store/src/term/question.rs"
+old = '''
+                    order.sort_unstable_by_key(|&(at, _)| at);
+'''
+new = '''
+                    order.sort_unstable_by_key(|&(at, _)| std::cmp::Reverse(at));
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_full_text_ranking_is_the_sum_over_every_word_as_written"
+fn = "random_questions_are_ranked_as_the_sum_over_every_place_of_theirs"
+expect = "the ranking is not the sum over the question as written"
+
+[[canary]]
+name = "d3-the-full-text-procedure-takes-any-number-of-words"
+gate = "D3"
+what = "db.index.fulltext.queryNodes answers a question of more than 1,024 different words, where Neo4j refuses it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            crate::fulltext_ask::within_word_limit(&q, window.asks_by(def.as_ref()), sig.display)?;
+'''
+new = '''
+            crate::fulltext_ask::within_word_limit("", window.asks_by(def.as_ref()), sig.display)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_question_of_many_words_is_answered_by_its_road"
+fn = "neo4js_names_take_1024_different_words_and_engrams_own_take_any_number"
+expect = "1,025 different words are not refused by name by `CALL db.index"
+
+[[canary]]
+name = "d3-the-search-clause-takes-any-number-of-words"
+gate = "D3"
+what = "a FULLTEXT SEARCH answers a question of more than 1,024 different words, where Neo4j refuses it"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            crate::fulltext_ask::within_word_limit(&q, window.asks_by(def.as_ref()), "a FULLTEXT SEARCH")?;
+'''
+new = '''
+            crate::fulltext_ask::within_word_limit("", window.asks_by(def.as_ref()), "a FULLTEXT SEARCH")?;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_full_text_question_of_many_words_is_answered_by_its_road"
+fn = "neo4js_names_take_1024_different_words_and_engrams_own_take_any_number"
+expect = "1,025 different words are not refused by name by `MATCH"
+
+[[canary]]
+name = "d3-a-full-text-search-passes-removed-postings-untold"
+gate = "D3"
+what = "a full-text search passes the postings of removed documents without telling its caller, so a statement told to stop runs on through them"
+file = "crates/engram-store/src/term.rs"
+old = '''
+                // Those of removed documents, past the last that stands.
+                pace.steps(std::mem::take(&mut walked))?;
+'''
+new = '''
+                walked = 0;
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_full_text_ranking_is_the_sum_over_every_word_as_written"
+fn = "a_search_tells_the_postings_of_removed_documents_it_passes"
+expect = "postings of removed documents passed and only"
+
+[[canary]]
+name = "d3-a-library-full-text-search-is-held-to-neo4js-words"
+gate = "D3"
+what = "the library's full-text search goes by db.index.fulltext.queryNodes, so a passage of more than 1,024 different words is refused"
+file = "crates/engram/src/graph.rs"
+old = '''
+            "CALL engram.fulltext.search($index, $query) YIELD node, score RETURN node, score",
+'''
+new = '''
+            "CALL db.index.fulltext.queryNodes($index, $query) YIELD node, score RETURN node, score",
+'''
+
+[[canary.must_fail]]
+package = "engram"
+test = "a_library_full_text_search_takes_a_passage_of_any_length"
+fn = "a_passage_of_more_words_than_neo4js_procedure_takes_is_answered"
+expect = "a passage of 3,000 words by the library"

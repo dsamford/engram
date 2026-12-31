@@ -49,7 +49,7 @@ fn ok(g: &Graph, txn: GraphTxn, src: &str) -> GraphTxn {
 
 /// The names `SHOW {what}` lists, outside any transaction.
 fn shown(g: &Graph, what: &str) -> BTreeSet<String> {
-    run_stmt(g, &parse_any(&format!("SHOW {what}")).expect("parses"), BTreeMap::new())
+    run_stmt(g, &parse_any(&format!("SHOW {what} YIELD name")).expect("parses"), BTreeMap::new())
         .expect("show")
         .rows
         .into_iter()

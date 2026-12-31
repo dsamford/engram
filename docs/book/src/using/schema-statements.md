@@ -15,23 +15,53 @@ SHOW CONSTRAINTS
 
 | `SHOW INDEXES` column | |
 |---|---|
-| `name`, `type` | `RANGE`, `TRIGRAM`, `VECTOR`, `FULLTEXT` or `SPARSE` |
+| `name`, `type` | `RANGE`, `TEXT`, `POINT`, `VECTOR`, `FULLTEXT` or `SPARSE`. A trigram index is a `TEXT` index |
 | `entityType` | `NODE` or `RELATIONSHIP` |
 | `labelsOrTypes`, `properties` | a search index's filter properties follow the indexed one |
 | `state`, `populationPercent` | `ONLINE` and `100.0`. A constraint's index is `POPULATING` at `0.0` while the constraint is built |
-| `options` | the settings in force |
+| `indexProvider` | such as `range-1.0`. A text index's is `engram-trigram-1.0` |
 | `owningConstraint` | the constraint an index belongs to, else null |
+| `id`, `lastRead`, `readCount` | always null. Engram does not keep them |
+| with `YIELD *`: `trackedSince`, `options`, `failureMessage`, `createStatement` | `options` holds the settings in force, defaults included |
 
 | `SHOW CONSTRAINTS` column | |
 |---|---|
-| `name`, `type` | such as `UNIQUENESS`, `NODE_KEY`, `NODE_PROPERTY_EXISTENCE` |
+| `id` | always null |
+| `name`, `type` | such as `UNIQUENESS`, `NODE_KEY`, `NODE_PROPERTY_EXISTENCE`, `NODE_PROPERTY_TYPE` |
 | `entityType`, `labelsOrTypes`, `properties` | |
-| `ownedIndex`, `options` | the index of a uniqueness or key constraint. Null for an existence constraint |
-| `propertyType` | always null |
+| `ownedIndex` | the index of a uniqueness or key constraint, else null |
+| `propertyType` | the type a property type constraint asks for, else null |
+| with `YIELD *`: `options`, `createStatement` | |
 
-Put a type before `INDEXES` to list one kind: `SHOW VECTOR INDEXES`, `RANGE`,
-`FULLTEXT`, `TRIGRAM` or `ALL`. Neo4j's `TEXT`, `POINT` and `LOOKUP` are accepted
-and list nothing.
+**Read the columns by name**, not by place.
+
+### Copy a schema
+
+`createStatement` makes the same index or constraint again, with every setting that was given:
+
+```cypher
+SHOW CONSTRAINTS YIELD name, createStatement
+```
+
+```cypher
+SHOW INDEXES YIELD name, owningConstraint, createStatement WHERE owningConstraint IS NULL
+```
+
+Run what both return on an empty graph. The index of a constraint comes with its constraint.
+
+### One kind only
+
+Put the kind before the word: `SHOW VECTOR INDEXES`, `SHOW NODE KEY CONSTRAINTS`.
+
+| | kinds |
+|---|---|
+| `INDEXES` | `ALL`, `RANGE`, `TEXT` or `TRIGRAM`, `POINT`, `FULLTEXT`, `VECTOR`, `LOOKUP` |
+| `CONSTRAINTS` | `ALL`, `UNIQUE`, `KEY`, `EXIST`, `PROPERTY TYPE`, each also with `NODE` or `RELATIONSHIP` before it |
+
+`SHOW LOOKUP INDEXES` lists nothing, because Engram finds the nodes of a label without an index. For sparse indexes write
+`SHOW INDEXES WHERE type = 'SPARSE'`.
+
+### Filter the list
 
 Add `YIELD`, `WHERE` and `RETURN` to filter and reshape the list:
 
@@ -41,8 +71,8 @@ SHOW INDEXES YIELD name, type, labelsOrTypes, properties
   RETURN name, labelsOrTypes[0] AS label, properties AS props ORDER BY name
 ```
 
-Without a `RETURN`, you get the yielded columns. `YIELD *`, or a `WHERE` on its
-own, keeps them all. An unknown column is refused by name.
+Without a `RETURN`, you get the yielded columns. `YIELD *` gives all of them, and a `WHERE` on its
+own filters the ones a plain `SHOW` gives. An unknown column is refused by name.
 
 After `YIELD` you may use only `WITH`, `UNWIND` and `RETURN`, and nothing that
 reads the graph: no `MATCH`, `CALL` or update, no `EXISTS { }`, `COUNT { }` or
@@ -51,6 +81,19 @@ skip the checks a query gets.
 
 A session sees only the indexes and constraints on labels, types and properties it
 may see.
+
+### Functions, procedures and the shape of the graph
+
+```cypher
+SHOW FUNCTIONS YIELD name, signature, category WHERE category = 'Temporal' RETURN name, signature
+```
+
+```cypher
+SHOW PROCEDURES YIELD name, mode, signature WHERE name STARTS WITH 'db.' RETURN name, mode ORDER BY name
+```
+
+A session is shown the procedures it may call. For the properties of each label and type, and for a picture of the schema,
+see [`db.schema`](../reference/procedures-operations.md#dbschema).
 
 These list what the graph contains:
 
@@ -78,7 +121,7 @@ DROP CONSTRAINT person_id IF EXISTS
 
 `DROP INDEX` drops any kind of index you declared. One that belongs to a constraint is
 refused, saying so. Dropping a uniqueness or key constraint drops its index too. Without `IF EXISTS`, a missing name is refused with
-`Neo.ClientError.Statement.ExecutionFailed`.
+`Neo.DatabaseError.Schema.IndexDropFailed` or `ConstraintDropFailed`.
 
 ## When a rule or its name already exists
 
@@ -100,6 +143,7 @@ Checks run from top to bottom, and the first row that applies decides:
 | an index of that name, another rule | `IndexWithNameAlreadyExists` | `IndexWithNameAlreadyExists` | nothing | `IndexWithNameAlreadyExists` |
 | an equivalent rule under another name | nothing | `ConstraintAlreadyExists` | nothing | `IndexAlreadyExists` |
 | a uniqueness constraint where you create a key, or the reverse | `ConstraintAlreadyExists` | `ConstraintAlreadyExists` | — | — |
+| a constraint that holds the same property to another type | `ConstraintAlreadyExists` | `ConstraintAlreadyExists` | — | — |
 | a range index on the properties of the new uniqueness or key constraint | `IndexAlreadyExists` | `IndexAlreadyExists` | — | — |
 | a uniqueness or key constraint on the properties of the new range index | — | — | nothing | `ConstraintAlreadyExists` |
 
@@ -155,8 +199,8 @@ At `COMMIT`:
   `Neo.DatabaseError.Schema.ConstraintCreationFailed` and nothing of the
   transaction stands.
 - The right to change the schema is checked again.
-- A plain `DROP` of a missing name fails the commit with
-  `Neo.ClientError.Transaction.TransactionCommitFailed`.
+- A plain `DROP` found missing at the `COMMIT` is answered with
+  `Neo.DatabaseError.Schema.IndexDropFailed` or `ConstraintDropFailed`, and nothing of the transaction stands.
 
 **Waiting.** While a `COMMIT` is building a constraint, another session's `SHOW`
 does not list it. Another schema statement that names it, or a range index on its

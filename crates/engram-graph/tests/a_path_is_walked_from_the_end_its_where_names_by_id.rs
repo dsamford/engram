@@ -22,6 +22,7 @@ use morsel_exec::TestExec;
 const TURNED: &str = "interp.path driven from the end its WHERE names by id";
 const READ_WHOLE: &str = "graph.nodes materialised in full";
 const STOPPED: &str = "interp.parallel aggregation worker stopped: its path was turned round";
+const SPLIT: &str = "interp.stage aggregated its seed shares on the workers";
 
 type Params = [(&'static str, Value)];
 /// Rows in one order, or the refusal.
@@ -192,7 +193,12 @@ fn a_grouping_by_the_start_is_not_split_where_the_path_is_turned() {
     let (g, params) = graph(true);
     g.set_parallel_min_rows(2);
     g.set_exec(Some(Arc::new(TestExec(4))));
-    let q = "MATCH (a:L)-[:T]->(b:M) WHERE elementId(b) IN $xs RETURN a, sum(b.k) AS n";
+    // It counts, which the workers' parts do exactly. One that sums is not split at all,
+    // and would say nothing of the turn.
+    let split = "MATCH (a:L)-[:T]->(b:M) WHERE elementId(b) <> $x WITH a, count(b) AS n RETURN a.k AS k, n";
+    let (_, c) = traced(&g, split, &params);
+    assert_eq!(count(&c, SPLIT), 1, "the premise: such a stage is split where it is not turned: {c:#?}");
+    let q = "MATCH (a:L)-[:T]->(b:M) WHERE elementId(b) IN $xs WITH a, count(b) AS n RETURN a.k AS k, n";
     let (rows, written, c) = both(&g, q, &params);
     assert_eq!(count(&c, STOPPED), 0, "a worker was started: {c:#?}");
     assert_eq!(rows, written, "`{q}`");

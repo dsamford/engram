@@ -13,10 +13,20 @@ planned to go.
 | One process, with no clustering, replication or failover | Availability is "restart it". See [Availability](#availability-and-operations) |
 | No outside security test | Do not expose a server to a network you do not control. See [Security posture](./using/security.md) |
 | Memory is only partly divided between tenants | One tenant's load can still affect another's. See [Tenancy](#tenants-sharing-a-server) |
-| **Wrong answers:** `rand()` in a condition, a `MERGE` or a `LIMIT` | It can keep no rows, or the wrong share of them. See [Sampling with `rand()`](#sampling-with-rand) |
 | Not a Neo4j drop-in | Some Cypher is refused and the driver matrix is open. See [Cypher](#cypher) |
 | The default server is in memory | A restart loses everything unless you pass `--data-dir` or `--paged-dir`. See [Durability](#durability-per-mode) |
 | A default install keeps its unlock key on the data's disk | A stolen disk is readable. Configure [`[keys]`](reference/configuration-keys.md#keys) |
+
+## Answers that can surprise you
+
+| what can happen | what to do |
+|---|---|
+| **A row with nulls for a node that was just deleted.** A statement that only reads can find a node and read its properties a moment later. If another transaction deletes the node in between, the row can hold null for what was not read yet | Return a property that every node has, and skip rows where it is null. Or read in a transaction opened for reading, which sees one moment |
+| **One row can show two commits.** A read sent on its own has no snapshot. A commit that lands meanwhile can be seen by later rows and not by earlier ones, and two parts of one row can come from before and after it | For one moment throughout, open a transaction for reading. See [Isolation](./using/transactions-isolation.md) |
+| **A null can hide an error.** In `WHERE a AND b`, where `a` is null and `b` would fail, a row can be left out where an error would be right. No row is ever added by this | If the error matters, test for it by itself, or guard the value: `coalesce(n.x, 0) > 1 AND …`. See [Conditions](using/cypher-support-types.md#a-condition-can-guard-its-neighbour) |
+| **NaN in `DISTINCT` and in grouping.** Two nodes with NaN are two groups. One node's NaN that stands in several rows can count as one group or as several, depending on how the statement is run | Leave NaN out: `WHERE NOT isNaN(n.x)` |
+| **`ORDER BY` over several kinds of values** uses another order of kinds than Neo4j | Sort by the kind first, with a `CASE` of your own. Values of one kind sort as in Neo4j. [The order](using/cypher-support-types.md#order) |
+| **A plain read can end in a conflict beside many deletes.** The server runs it again up to eight times. Then it fails with `Neo.TransientError.Transaction.Outdated` | Run it again. The drivers' managed reads do that, and `session.run` does not |
 
 ## The detail pages
 
@@ -32,6 +42,7 @@ planned to go.
 
 | limit | consequence or workaround |
 |---|---|
+| An account needs something on the home database to log on, even if it only works in another one | Grant it a label nobody uses: `GRANT READ ON GRAPH 7/1 NODES Nothing TO clerks`. See [Several databases](./using/databases.md#who-may-do-what) |
 | A session that sees only some labels or types cannot use `shortestPath`, `MERGE`, `DETACH DELETE`, `SEARCH`, `CREATE CONSTRAINT`, or most procedures | Refused by name. A session denied any property cannot use `SEARCH` either. Server-wide procedures, `engram.snapshot.run` and the exports are allowed. [Detail](./known-limits-access.md#sessions-that-see-part-of-a-graph) |
 | Such a session's statements read more slowly | Every pattern is checked against what the session may see |
 | `DENY READ` on a property applies to every label | You cannot hide `salary` on one label only |
@@ -66,7 +77,7 @@ See [Limits on logins](./known-limits-access.md#limits-on-logins).
 
 | limit | consequence or workaround |
 |---|---|
-| **A syslog export can miss records**, at any retention | It happens when the collector is away across a restart of the server, or slower than the trail. They are not sent again, but the server's own chain keeps them. Export to a file as well: [what to do](./reference/configuration-audit.md#a-syslog-collector-can-miss-records). A fix is in work |
+| An export target that is out for very long loses the oldest records | They wait for it past their retention up to a bound, 64 MiB to 1 GiB by default. An `export_lost` record then names what went. [Detail](./reference/configuration-audit.md#what-waits-for-an-export) |
 | A kill, a crash or a power loss publishes no beacon | Records cut from the chain's end since the last beacon go unnoticed. [Detail](./known-limits-access.md#beacons) |
 | While the trail is stalled, about 640 source addresses can fill the share of clients not yet logged on | Other logins are refused until the trail drains |
 | With many tenants each keeping records waiting, later records of a tenant are refused under `fail_closed` | Each served tenant's first record has a place of its own |
@@ -116,6 +127,7 @@ See [Limits: encryption and keys](./known-limits-encryption.md).
 | No replication in service | A verifying replica exists as [a library primitive](./known-limits-engine.md#the-replica-primitive), with nothing around it |
 | Point-in-time restore of a paged store cannot go below its newest sealed commit | A `--data-dir` log restores to any commit since its last purge. See [Backup and restore](using/backup-restore.md#backup-and-restore) |
 | `BACKUP STORE` and scheduled backups need a paged store and authentication | Back up a `--data-dir` with `engram-server backup`. Without authentication, stop a paged server and copy its directories |
+| `restore --paged-dir` of an encrypted backup does not look for the keys itself | Name them in a file under `[keys]`, and give `--config`. See [Restore a paged backup](./using/backup-restore.md#restore-a-paged-backup) |
 | Every paged backup is a full copy | There is no incremental backup |
 | A backup of a plaintext directory carries no MAC | Its manifest cannot be authenticated |
 | Offline `export` and `import` refuse a paged directory | Use `engram.export.file` or the other [export procedures](./reference/procedures.md) on the running server |
@@ -151,65 +163,32 @@ remove `LOCK`.
 
 ## Cypher
 
-Engram passes 3,769 of 3,773 evaluated openCypher TCK scenarios. In three of the four failures the TCK expects a
+Engram passes 3,772 of 3,776 evaluated openCypher TCK scenarios. In three of the four failures the TCK expects a
 bare pattern used as a value to be refused, and Engram accepts it. The fourth differs on a time-zone database entry.
 
 ### Not supported
 
 | limit | consequence or workaround |
 |---|---|
-| No quantified path patterns or `SHORTEST k` | Use `-[:T*1..3]->`, `shortestPath` and `allShortestPaths` |
-| No `point()` values or spatial indexes | Store coordinates as numbers |
-| No `LOAD CSV` | Send rows as a parameter with `UNWIND`, or [import a dataset](./using/datasets.md) |
-| No property type constraints (`IS :: STRING`) | Uniqueness, existence and key constraints are supported |
-| No `SHOW PROCEDURES`, `SHOW FUNCTIONS`, `SHOW DATABASES` or `db.schema.*` | See [Cypher procedures](./reference/procedures.md) |
-| No `CREATE USER` or `CREATE DATABASE` | See [Administration](./using/administration.md) for roles and namespaces |
-| Five APOC functions, and no APOC procedures | `apoc.convert.toJson`, `fromJsonMap` and `fromJsonList`, and `apoc.coll.min` and `toSet` |
-| No relationship form of `SEARCH` | Call `db.index.vector.queryRelationships` |
+| Most `SHORTEST` searches try every path, a length at a time | Give an upper bound. [Which ones](./using/cypher-support-paths.md#what-makes-a-search-slow) |
+| No point index over relationships | [Point indexes](using/schema-indexes.md#point-indexes) are over nodes |
+| No `CREATE USER` | See [Administration](./using/administration.md) for roles and namespaces |
+| 45 APOC functions and five APOC procedures | [The list](./using/cypher-support-functions.md#apoc) |
 | Regular expressions have no backreferences, lookaround, atomic groups, possessive quantifiers or `\Q…\E` | Refused by name. A pattern compiling past 1 MiB is refused too. See [Regular expressions](./reference/regex.md) |
 | `(?i)` uses simple case folding | `ß` does not match `ss` |
 | Extended regex mode is refused only as `(?x)` | `(?ix)` is accepted, and ignores the spaces in a pattern. See [Regular expressions](./reference/regex.md#what-is-refused) |
-
-### Sampling with `rand()`
-
-**A condition that uses `rand()` can give a wrong answer, with no error.** On 86,481 nodes this should count about
-half of them, and has counted 0:
-
-```cypher
-MATCH (c:Person) WITH c WHERE rand() < 0.5 RETURN count(c);
-```
-
-A condition that names no variable is taken for a constant. It can be asked once for all rows, or twice for one row.
-Threads that work side by side also start `rand()` from the same seed. The cause was found by reading the code, and by
-the code it reaches these forms too:
-
-| form | what can go wrong |
-|---|---|
-| A drawn value to look nodes up by: `WHERE n.k = toInteger(rand() * 5)`, `IN`, ranges, `STARTS WITH`, `id()`, a map in the pattern | One value is looked up and another is tested |
-| `MERGE (n:L {k: toInteger(rand() * 5)})` | It can create a `k` that exists |
-| `SKIP` or `LIMIT` by `rand()`, under `ORDER BY` | A page can come short |
-| Grouping by a drawn value | The same group can be printed twice |
-| `rand()` over the relationships of a path, in `EXISTS`, or in a pattern comprehension | One draw can stand for several rows |
-| `rand()` on the first of two `MATCH` clauses | It is drawn for a pair of rows |
-
-`randomUUID()` is affected only where a drawn value is looked up.
-
-In the same test the condition was right in the `WHERE` of the `MATCH`, together with a condition on the node:
-
-```cypher
-MATCH (c:Person) WHERE c.name IS NOT NULL AND rand() < 0.5 RETURN count(c);
-```
-
-By the code, these are not affected: `rand()` in `RETURN`, `SET`, `CREATE`, `CASE`, `ORDER BY rand()`, and in list
-functions over plain lists. To be safe, draw in the client and send the value as a parameter.
 
 ### Indexes and search
 
 | limit | consequence or workaround |
 |---|---|
-| Full-text search has one analyzer, which splits on non-alphanumerics and lowercases | No stemming, stop words, synonyms, phrases, proximity, field boosts or fuzzy matching |
+| Full-text search has [seven analyzers](using/schema-search-indexes.md#analyzers), and stems English only | No other languages, synonyms, proximity or fuzzy matching |
+| **Full-text search over millions of texts beside steady writes can take minutes.** When more than 4,096 texts of an index have changed since the last search, the next search rebuilds the index first. With steady writes that can be every search | Search often enough that fewer change in between, load in batches while nobody searches, or keep the texts that change in an index of their own |
+| **Declaring a uniqueness constraint on tens of millions of nodes can take longer than 15 minutes** | Raise the statement's [time limit](./reference/configuration-limits.md#what-one-statement-may-take-in-limits) for it, and declare it before the load where you can |
 | An index keeps the scoring it was created with | An index with no recorded scoring uses term frequency. Drop and create it to change. BM25's `k1` (1.2) and `b` (0.75) are fixed |
-| Without an index, `MERGE` or `MATCH` on a map of several properties looks nodes up by the first one only | `MERGE (x:L {a: $a, id: row.id})` reads the whole label for each row when every node has the same `a`. Write the most selective property first, or declare an index on it |
+| A range index finds booleans, durations, points and lists by `=` and `IN` alone | They have no order. A range over one reads the whole label. [Detail](using/schema-indexes.md#range-indexes) |
+| An index on a relationship property serves patterns of one hop | A longer pattern reads the relationships from the nodes it starts at. [Detail](using/schema-indexes.md#on-relationships) |
+| `ORDER BY` uses an index's order only for a first page | Without a `LIMIT`, past 4,096 rows, or in a transaction that may write, every matching row is read and sorted. [Detail](using/schema-indexes.md#sorting) |
 | A trigram index covers one label and one string property of nodes | One non-string value under the property disables it. See [Trigram index](./reference/trigram-index.md) |
 | Trigram and sparse indexes are not persisted | They are built again at each start, or by the first query that needs them |
 | A vector index is persisted only beside a paged store | Otherwise it is built at each start |
@@ -220,43 +199,56 @@ functions over plain lists. To be safe, draw in the client and send the value as
 | limit | consequence or workaround |
 |---|---|
 | A statement estimated to need more than 3 MiB of stack is refused | For example, more than 57 `MATCH` clauses. [Table](./known-limits-engine.md#statement-size) |
-| `ORDER BY` over values of several types uses another order of types than Neo4j | Values of one type sort as in Neo4j. [The order](using/cypher-support-types.md#order) |
-| `round()` sends a negative number exactly half way away from zero | `round(-1.5)` is `-2.0`, where Neo4j gives `-1.0`. For Neo4j's answer write `floor(x + 0.5)` |
+| A bare node or relationship in a map projection, as in `a{.name, b}`, can be refused with `variable is not in scope`. In a few forms the node comes back without its properties, and without an error | Write `b: b`, as in `a{.name, b: b}`. A bare name that holds a plain value works |
+| Batches of `CALL { } IN n CONCURRENT TRANSACTIONS` run one after another | The statement is accepted, and is no faster |
+| A longer text with an aggregate in it, such as `RETURN n.city + '-' + toString(count(*))`, is refused | Work it out first: `WITH n.city AS a, count(*) AS c RETURN a + '-' + toString(c)` |
 | Durations have no order | `<` between two is null, and `ORDER BY` leaves them as ties. Sort by a number that fits your data, such as `d.days` |
 | A value built at run time may nest 128 deep | Refused by `MAX_VALUE_DEPTH` |
 | When one side of an `AND` or `OR` decides it, the other side is still evaluated unless it contains a subquery | An error about its value is ignored, so `true OR 1/0 = 1` is true. Any other error still ends the statement. See [A condition can guard its neighbour](using/cypher-support-types.md#a-condition-can-guard-its-neighbour) |
 | A managed transaction that keeps losing to other writers of the same records can give up | It ends with a `TransientError` when the driver's retry time is over. Send the write as one statement, or use a [shorter retry loop](./using/transactions-retries.md#a-retry-loop) |
 | Not every condition a transaction reads is protected against new matching rows | Two transactions that each check that a row is absent, then create it, can both commit for some forms. Use a uniqueness constraint. [The forms](./using/transactions-isolation.md#conditions-that-are-recorded) |
+| A uniqueness constraint on a relationship property can let one vector in twice | When two overlapping transactions store it. Constraints from before 0.3.2 can let in more. [Still open](./release-notes-0-3-2.md#still-open) |
 | A transaction beside a busy writer builds some of what it reads | Large reads cost more there. A graph keeps at most 16 past views. [Detail](./known-limits-engine.md#transactions-beside-a-busy-writer) |
 
 ### Graph algorithms
 
 | limit | consequence or workaround |
 |---|---|
-| A `mutate` result is not persisted and never refreshed | `stale` reports it. Use `write` to keep values, or run it again |
-| `stats` over a projection built from rows reports the `relationshipCount` of the whole stored graph | Use the count that [`engram.algo.project`](reference/procedures-algorithms.md#engramalgoproject) yields |
-| `betweenness` over an `'UNDIRECTED'` projection built from rows is not halved | Divide the scores by 2 to compare them with a stored undirected graph's |
+| A `mutate` result is never refreshed, and is lost at a restart unless you [keep](reference/procedures-algorithms.md#keep-a-result-over-a-restart) it | `stale` reports it. Run it again |
+| No `filtered` forms of the similarity algorithms, and no weighted betweenness | A weight given to `betweenness` changes nothing |
 | Every run recomputes | No incremental maintenance, and the planner does not use results |
-| No sampled betweenness, eigenvector centrality, ArticleRank, A\* or similarity algorithms | See [Graph algorithms](./architecture/graph-algorithms.md) for what exists |
+
+## Databases
+
+A namespace can hold [several databases](./using/databases.md).
+
+| limit | consequence or workaround |
+|---|---|
+| No aliases | A database has one name |
+| No query across databases | A statement reads one database. `USE` of another in a subquery or a part of a `UNION` is refused, and so are `graph.byName()` and `graph.byElementId()`. There are no composite databases |
+| One home for everybody | It is `neo4j`. It cannot be renamed, stopped, dropped or closed to writes |
+| Rights are written differently from Neo4j's | `ON GRAPH 7/1 DATABASE harbor`, not `ON GRAPH harbor`. Making databases comes with `tenant_admin`, not as a right of its own |
+| `OPTIONS`, `TOPOLOGY` and `DUMP DATA` are refused | — |
+| No backup of one database | A backup and a restore take the whole store |
+| A change feed says nothing of databases made, dropped, stopped or changed | Run those statements on the follower yourself |
 
 ## Embedding
 
 | limit | consequence or workaround |
 |---|---|
-| No call cancels a running statement | It ends by itself, at its row budget, or at the statement timeout (30 minutes by default). A close cancels it after a grace period |
+| No transaction on a second database in the library or C | Run single statements with `USE`, or use a server and a driver |
 | No streaming and no prepared statements | A result is whole before its first row. Parses are cached by text |
-| The C ABI carries no update counters | The Rust `Summary::counters` has them |
+| An embedding function of your own cannot be ended from outside | The statement stops waiting for it. A close waits until it returns |
 | No language bindings above the C ABI | Write one over `engram.h` |
 | `engram` and `engram-capi` are not on crates.io | Use a path or git dependency |
 | A program cannot open a session as a principal by assertion | Log on with credentials |
 | Client certificates do not authenticate an in-process session | They belong to a TLS handshake |
 | `Database::authenticate` is throttled by account only | A program relaying users should call `Database::authenticate_from` |
-| No memory ceiling for the process | Only the row budget bounds a statement. [Detail](./known-limits-engine.md#memory-in-an-embedded-database) |
+| No memory ceiling for the process, and none for what one statement holds | The row budget bounds its rows, a [time limit](./embedding/rust-api.md#limit-or-stop-a-statement) its length. [Detail](./known-limits-engine.md#memory-in-an-embedded-database) |
 | Databases in one process share counters, the log sink and the parallel CPU budget | They do not divide memory. Set `budget_memory_mb` on each |
 | The library sets no allocator | Install one yourself in a static musl build |
 | Two threads are not joined by a close | The OpenBao token renewal and a syslog audit exporter. [Detail](./known-limits-engine.md#threads-a-close-does-not-join) |
 | A panic in a statement is printed on standard error by the panic hook | The session ends and the database goes on |
-| The library's `backup` and `restore` take no keys | Restore an encrypted backup with the server's `restore --config` |
 | A keyed offline export leaves out encrypted columns | Export them through a session holding `DECRYPT` |
 
 ## Scale

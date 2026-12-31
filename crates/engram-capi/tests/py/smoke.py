@@ -175,6 +175,18 @@ u8p = ctypes.POINTER(ctypes.c_uint8)
 u64 = ctypes.c_uint64
 i32 = ctypes.c_int32
 size_t = ctypes.c_size_t
+# The host's embedding function, `engram_embed_callback`.
+EMBED = ctypes.CFUNCTYPE(
+    i32,
+    ctypes.c_void_p,
+    ctypes.POINTER(u8p),
+    ctypes.POINTER(size_t),
+    size_t,
+    ctypes.POINTER(ctypes.c_float),
+    size_t,
+    u8p,
+    size_t,
+)
 
 
 def load(path):
@@ -194,6 +206,10 @@ def load(path):
         "engram_error_free": (i32, [u64]),
         "engram_options_new": (i32, [out_u64, out_u64]),
         "engram_options_set": (i32, [u64, ctypes.c_char_p, size_t, ctypes.c_char_p, size_t, out_u64]),
+        "engram_options_set_embedder": (
+            i32,
+            [u64, ctypes.c_char_p, size_t, ctypes.c_char_p, size_t, ctypes.c_uint32, EMBED, ctypes.c_void_p, out_u64],
+        ),
         "engram_options_free": (i32, [u64]),
         "engram_database_open": (i32, [u64, out_u64, out_u64]),
         "engram_database_close": (i32, [u64, u64, out_u64]),
@@ -322,6 +338,44 @@ def rows(lib, result, encoding=0, max_rows=0, raw=None):
         chunks += 1
     check(lib.engram_result_free(result) == 0, "a result is freed")
     return out, chunks
+
+
+def embeds_in_python(lib):
+    """`ai.text.embed` asks a function written in Python."""
+
+    def embed(user, texts, lengths, count, vectors, vectors_len, message, message_len):
+        # ctypes answers 0, a success, where a function of ours raises: so
+        # nothing here may raise without being caught.
+        try:
+            for i in range(count):
+                text = ctypes.string_at(texts[i], lengths[i]).decode("utf-8")
+                if text == "no":
+                    reason = b"it says no\x00"
+                    ctypes.memmove(message, reason, len(reason))
+                    return 2
+                vectors[2 * i] = float(len(text))
+                vectors[2 * i + 1] = 1.0
+            return 0
+        except Exception:
+            return 2
+
+    # Kept until the database is closed: the library calls it until then.
+    callback = EMBED(embed)
+    options, db, session = u64(), u64(), u64()
+    call(lib, lib.engram_options_new, ctypes.byref(options))
+    call(lib, lib.engram_options_set_embedder, options, b"mine", 4, b"lengths@1", 9, 2, callback, None)
+    call(lib, lib.engram_database_open, options, ctypes.byref(db))
+    check(lib.engram_options_free(options) == 0, "options are freed")
+    call(lib, lib.engram_session_open, db, ctypes.byref(session))
+    decoded, _ = rows(lib, run(lib, session, "CALL ai.text.embedBatch(['four', 'no more'], 'mine') YIELD vector RETURN vector"))
+    check([vector_of(row[0]) for row in decoded] == [[4.0, 1.0], [7.0, 1.0]], "one vector for each text")
+    try:
+        run(lib, session, "RETURN ai.text.embed('no', 'mine')")
+        check(False, "a text the function refused was embedded")
+    except Failed as refused:
+        check("it says no" in refused.message, "the function's own reason")
+    check(lib.engram_session_close(session) == 0, "the session closes")
+    call(lib, lib.engram_database_close, db, 5000)
 
 
 def main():
@@ -478,6 +532,7 @@ def main():
 
     check(lib.engram_session_close(session) == 0, "the session closes")
     call(lib, lib.engram_database_close, db, 5000)
+    embeds_in_python(lib)
     check(lib.engram_library_live_handles(ctypes.byref(live)) == 0 and live.value == 0, "every handle was freed")
     print("smoke: OK (%d checks)" % checks)
 

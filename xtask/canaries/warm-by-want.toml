@@ -1,0 +1,80 @@
+# The working set's rebuild reads what statements ask for first, before and between the fulltext indexes, and pauses
+# only while nobody asks.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-the-warm-does-not-know-what-is-asked-for"
+gate = "D3"
+what = "a statement that finds its column cold is not noted, and the warm goes on in the files' order"
+file = "crates/engram-graph/src/gather_gate.rs"
+old = '''
+    if let Some((label, ..)) = keys.first().filter(|_| !warm.noted) {
+'''
+new = '''
+    if let Some((label, ..)) = keys.first().filter(|_| !warm.noted && keys.len() > 1_000) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "gather_gate_tests::a_label_is_wanted_for_a_minute_by_whoever_found_its_column_cold"
+expect = "a statement that asked for a cold column was not noted, once"
+
+[[canary]]
+name = "d3-the-warm-builds-every-fulltext-index-before-what-is-asked-for"
+gate = "D3"
+what = "every fulltext index is built before the first column, whoever waits for one"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+            between();
+            let cache = usize::from(*on_relationships);
+'''
+new = '''
+            if i >= owed.len() {
+                between();
+            }
+            let cache = usize::from(*on_relationships);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "warmset::tests::a_label_asked_for_is_read_before_the_fulltext_indexes"
+expect = "what a statement asked for was not read before the fulltext indexes"
+
+[[canary]]
+name = "d3-the-warm-pauses-while-somebody-wants-a-label"
+gate = "D3"
+what = "the warm stands still as long as a label took to read while statements ask for the next"
+file = "crates/engram-server/src/warmset.rs"
+old = '''
+    while left > 0 && !wanted() {
+'''
+new = '''
+    while left > 0 && (left > 1 || !wanted()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "warmset::tests::the_warm_gives_way_only_while_nobody_asks_for_what_is_left"
+expect = "the warm paused while a label was asked for"
+
+[[canary]]
+name = "d3-the-warm-reads-the-label-it-would-have-read-next"
+gate = "D3"
+what = "the label of the most members comes last, however many statements ask for it"
+file = "crates/engram-server/src/warmset.rs"
+old = '''
+        if unasked(label) == first && *asked > wanted[next] {
+'''
+new = '''
+        if unasked(label) == first && *asked > wanted[next].max(1 << 40) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "warmset::tests::a_label_asked_for_is_read_before_its_place"
+expect = "the label most asked for was not read next"

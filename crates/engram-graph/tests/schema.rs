@@ -235,8 +235,10 @@ fn if_not_exists_and_drop() {
     run(&g, "DROP CONSTRAINT c1");
     run(&g, "DROP CONSTRAINT c1 IF EXISTS");
     match try_run(&g, "DROP CONSTRAINT c1") {
-        Err(RunError::Graph(GraphError::SchemaConflict(_))) => {}
-        other => panic!("expected the conflict, got {other:?}"),
+        Err(RunError::Graph(GraphError::SchemaRefused(r))) => {
+            assert_eq!(r.code, engram_graph::SchemaRefusalCode::ConstraintDropFailed, "{r:?}")
+        }
+        other => panic!("expected the refusal, got {other:?}"),
     }
     // The dropped constraint stops constraining.
     run(&g, "CREATE (:A {k: 1}), (:A {k: 1})");
@@ -270,9 +272,9 @@ fn unknown_procedures_still_refuse_by_name() {
     // procedures refuse and the refusal NAMES the procedure — is unchanged.
     match try_run(
         &g,
-        "CALL db.schema.visualization() YIELD nodes RETURN nodes",
+        "CALL db.schema.nothing() YIELD nodes RETURN nodes",
     ) {
-        Err(RunError::Unsupported(w)) => assert!(w.contains("db.schema.visualization")),
+        Err(RunError::NoProcedure(w)) => assert!(w.contains("db.schema.nothing")),
         other => panic!("expected the named refusal, got {other:?}"),
     }
 }

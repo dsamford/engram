@@ -194,7 +194,14 @@ fn an_index_left_over_an_encrypted_property_is_neither_built_nor_served() {
         ("note", "CALL db.index.fulltext.queryNodes('notes', 'note') YIELD node RETURN count(node)".to_string()),
         ("tag", "CALL engram.sparse.search('lex', {`1`: 1.0}, 3) YIELD node RETURN count(node)".to_string()),
     ];
+    // THE CONTROL: the same three over properties that are not encrypted.
+    let plain = rig(None);
+    plain.ddl("CREATE VECTOR INDEX tagged FOR (d:Doc) ON d.v WITH [d.tag]");
+    plain.ddl("CREATE FULLTEXT INDEX notes FOR (d:Doc) ON EACH [d.note]");
+    plain.ddl("CREATE SPARSE INDEX lex FOR (d:Doc) ON (d.s) WITH [d.tag]");
+    load_docs(&plain, 12);
     for (prop, q) in &calls {
+        plain.ok(q);
         // Without DECRYPT: refused by name before anything is read.
         match r.as_(&[], q) {
             Err(RunError::Forbidden(m)) => {

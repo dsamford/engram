@@ -1,0 +1,58 @@
+# A condition over a chunk's rows, asked once an id, and each row of a set, under
+# a gate of GraphLayer's. Every change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-conditions-rows-search-all-that-passed"
+gate = "D3"
+what = "each row of a chunk is searched for among all the ids a condition holds for, and the ids go through a tree nothing charges"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+        self.sorted_distinct_ids.get()
+'''
+new = '''
+        self.sorted_distinct_ids.get() && self.columnar_scans.get() && self.row_budget() == Some(0)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chunks_ids_are_sorted_once_and_its_rows_ask_a_set"
+fn = "each_row_is_asked_by_its_id_among_those_a_condition_holds_for"
+expect = "some pass: the rows weren't asked so"
+
+[[canary]]
+name = "d3-a-condition-that-holds-for-some-keeps-every-row"
+gate = "D3"
+what = "a condition that holds for some of a chunk's ids is taken to hold for all, and no row is dropped"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+        if both.len() == asked.len() {
+'''
+new = '''
+        if !both.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chunks_ids_are_sorted_once_and_its_rows_ask_a_set"
+fn = "each_row_is_asked_by_its_id_among_those_a_condition_holds_for"
+expect = "some pass: through the list, the rows are apart"
+
+[[canary]]
+name = "d3-a-hop-keeps-the-peers-it-cannot-go-on-from"
+gate = "D3"
+what = "a hop held to the peers the next can close from keeps the others"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+            if closes.is_some_and(|c| !c.contains(peer)) {
+                return new_col.len();
+'''
+new = '''
+            if closes.is_some_and(|c| c.contains(peer)) {
+                return new_col.len();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_chunks_ids_are_sorted_once_and_its_rows_ask_a_set"
+fn = "a_hop_keeps_the_peers_the_next_can_close_from"
+expect = "a triangle: through the tree, the rows are apart"

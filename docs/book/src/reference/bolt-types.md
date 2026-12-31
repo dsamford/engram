@@ -7,6 +7,7 @@ depth. Use it when you write a client or when a value arrives in a form you did 
 |---|---|
 | a number, string, boolean, null, list or map | the PackStream value |
 | a date, time or duration | the Bolt structure your driver uses for it |
+| a point | your driver's point value |
 | a vector | a `Vector` on Bolt 6, or a list of numbers |
 | a node or relationship | its `elementId`, and look it up |
 
@@ -30,6 +31,7 @@ depth. Use it when you write a client or when a value arrives in a form you did 
 | datetime with a zone id | `DateTimeZoneId`, `69`, without the offset | yes |
 | local datetime | `LocalDateTime`, `64` | yes |
 | duration | `Duration`, `45` | yes |
+| point in a plane, in space | `Point2D`, `58`: srid, x, y. `Point3D`, `59`: srid, x, y, z | yes. A coordinate may be an integer |
 | `VECTOR` | on Bolt 6, `Vector`, `56`. On Bolt 5, a list of numbers | yes, as `Vector` |
 | `MATRIX` | a list of lists of floats | as a list |
 | `SPARSE` | a map of term to weight | as a map |
@@ -45,8 +47,7 @@ depth. Use it when you write a client or when a value arrives in a form you did 
 ### What Bolt does not carry
 
 - **A path is a list**, not a Bolt `Path`, so a driver does not build a path object from it.
-- **Points** (`58`, `59`) and `UnboundRelationship` (`72`) have reserved tags and no support. Sending one is
-  refused.
+- `UnboundRelationship` (`72`) is part of a Bolt `Path`. It is never sent, and refused from a client.
 - `UnsupportedType` (`3F`, Bolt 6) is never sent.
 
 ## What a client may send
@@ -54,8 +55,8 @@ depth. Use it when you write a client or when a value arrives in a form you did 
 ### Entities are refused
 
 A node, relationship or path in the parameters or extras, at any depth, is refused with
-`Neo.ClientError.Statement.TypeError`, as Neo4j does. So is a structure Engram has no value for, such as a point.
-Accepting one would let a client name an entity it may not see. Send its element id:
+`Neo.ClientError.Statement.TypeError`, as Neo4j does. So is a structure Engram has no value for.
+Accepting an entity would let a client name an entity it may not see. Send its element id:
 
 ```cypher
 MATCH (n) WHERE elementId(n) = $id RETURN n
@@ -80,6 +81,12 @@ id. A zone known only to a zone provider of an embedding program is refused here
 
 A structure with the wrong number of fields, or a field of the wrong type, is a
 [wire refusal](./errors-process.md#wire-refusals), and the connection closes.
+
+### Points
+
+The `srid` is 4326 or 4979 (WGS-84, with longitude as x and latitude as y) or 7203 or 9157 (Cartesian). The second of
+each pair has three coordinates. Another `srid`, or a coordinate that [`point()`](../using/cypher-support-types.md#points)
+refuses, such as a latitude past 90, is refused with `Neo.ClientError.Statement.ArgumentError`.
 
 ### Vectors
 

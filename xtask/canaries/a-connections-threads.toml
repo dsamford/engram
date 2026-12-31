@@ -1,0 +1,25 @@
+# A connection's threads end with it, and nothing it started stays.
+#
+# The change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-connection-leaves-a-thread-behind"
+gate = "D3"
+what = "each TLS connection starts a thread that stays until the database closes, so a server's threads grow with every connection it ever had"
+file = "crates/engram-server/src/tls.rs"
+old = '''
+    let registered = crate::control::Registered::new(ctl, id);
+    live.fetch_add(1, Ordering::Relaxed);
+'''
+new = '''
+    let registered = crate::control::Registered::new(ctl, id);
+    let kept = Arc::clone(ctl);
+    ctl.spawn("left-behind", move || while !kept.wait(Duration::from_secs(1)) {})?;
+    live.fetch_add(1, Ordering::Relaxed);
+'''
+
+[[canary.must_fail]]
+package = "engram-bench"
+test = "the_tenancy_arms_are_told_apart_by_what_fired"
+fn = "a_connection_point_is_told_apart_by_its_handshakes_and_held_to_its_cap"
+expect = "threads before a point, and idle"

@@ -56,6 +56,9 @@ fn s(v: &str) -> Value {
 /// `kind` of x, y or z by turns (no index), and a body.
 fn estate(precise: bool) -> Graph {
     let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+    // Past the cap a label is held whole, as it is past the room for the
+    // prints of values (ledger L-2770), which this does without filling.
+    g.set_restrictions_cap_for_test(10_000);
     counted(&g, "CREATE INDEX article_id FOR (n:Article) ON (n.cedarWhorl)", BTreeMap::new());
     let body = "t".repeat(300);
     for i in 0..ARTICLES {
@@ -206,9 +209,10 @@ fn a_list_past_the_cap_registers_the_label_whole() {
 }
 
 /// A START WITH A MAP registers its map, as it always did, and no list; and
-/// a list that holds a value a restriction cannot say is not taken.
+/// a list that holds a list is registered whole: the commit asks `=` of a list
+/// as of any value, and a node made with either refuses it.
 #[test]
-fn a_map_and_a_list_of_lists_are_as_they_were() {
+fn a_start_with_a_map_registers_no_list_and_a_list_of_lists_is_registered() {
     let g = estate(true);
     let src = "MATCH (a:Article {kind: 'x'}) WHERE a.cedarWhorl IN $list SET a.seen = 1 RETURN count(a) AS n";
     let (_, c, txn) = held(&g, src, list(vec![s("a-00003"), Value::Null]));
@@ -216,9 +220,11 @@ fn a_map_and_a_list_of_lists_are_as_they_were() {
     assert_eq!(count(&c, LIST_REGISTERED), 0, "{c:#?}");
 
     let nested = Value::List(vec![s("x")].into());
-    let (_, c, txn) = held(&g, BY_KIND, list(vec![nested, s("y")]));
+    let (_, c, txn) = held(&g, BY_KIND, list(vec![nested.clone(), s("y")]));
     g.rollback_owned(txn);
-    assert_eq!(count(&c, LIST_REGISTERED) + count(&c, REGISTERED), 0, "{c:#?}");
+    assert_eq!((count(&c, LIST_REGISTERED), count(&c, REGISTERED)), (1, 2), "{c:#?}");
+    assert!(aborted(true, BY_KIND, list(vec![nested.clone(), s("q")]), "CREATE (:Article {cedarWhorl: 'n', kind: ['x']})"));
+    assert!(!aborted(true, BY_KIND, list(vec![nested, s("q")]), "CREATE (:Article {cedarWhorl: 'n', kind: ['y']})"));
 }
 
 /// THE LISTS THAT NAME NOTHING: an empty list and a list of nulls are true

@@ -89,7 +89,7 @@ expect = "the walk holds"
 name = "g2-an-algorithm-reads-the-property-its-configuration-names"
 gate = "G2"
 what = "an algorithm procedure's configuration is not held to the scope, so a session that may not read `fee` ranks every node by it"
-file = "crates/engram-graph/src/interp.rs"
+file = "crates/engram-graph/src/algo/calls.rs"
 old = '''
             crate::access::hold_call(graph, sig, &[c])?;
 '''

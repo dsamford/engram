@@ -1,0 +1,385 @@
+# What an embedding service answers and where it points to, a specification that can't be used, and
+# the vectors of one statement: read within bounds, never repeated, asked for as there is room, and
+# compared only within one space. And `localhost`, which is this machine.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-embedding-services-answer-is-read-without-a-bound"
+gate = "D3"
+what = "a service that answers a vector without an end is read for as long as there is room for its bytes, and all of its numbers are held"
+file = "crates/engram-server/src/embed_answer.rs"
+old = '''
+                    if numbers.len() == MAX_DIMENSION {
+'''
+new = '''
+                    if numbers.len() == MAX_DIMENSION * 1_000_000 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "embed_answer::tests::an_answer_without_an_end_is_refused_where_it_passes_what_was_asked_for"
+expect = "an answer was read on past what was asked for"
+
+[[canary]]
+name = "d3-where-a-redirect-points-to-is-logged-as-it-stands"
+gate = "D3"
+what = "what a service says in the place of an address, which may repeat a text it was sent, is written to the log"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+    let (scheme, _) = location.split_once("://")?;
+'''
+new = '''
+    let (scheme, _) = location.split_once("://").unwrap_or(("http", location));
+    if scheme == "http" {
+        return Some(location);
+    }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_embedding_services_answer_is_read_within_its_bounds"
+fn = "a_redirect_is_followed_to_nobody_and_named_only_where_it_is_a_host"
+expect = "bare: "
+
+[[canary]]
+name = "d3-a-piece-of-a-credential-is-repeated"
+gate = "D3"
+what = "what follows a comma in a credential is taken for a key of the specification and stands in the refusal, and so in a log"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+                "part {} of an embedding provider's specification has a key that is none of its own (name, url, space, \
+'''
+new = '''
+                "part {}, `{k}`, of an embedding provider's specification has a key that is none of its own (name, url, space, \
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_embedding_services_answer_is_read_within_its_bounds"
+fn = "a_specification_is_told_by_its_place_and_its_numbers_are_whole"
+expect = "part 6"
+
+[[canary]]
+name = "d3-a-half-is-taken-for-a-number-of-requests"
+gate = "D3"
+what = "half a request in flight is taken for a number and is none, so the provider is never asked"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+        v.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| format!("`{k}` takes a whole number, at least 1"))
+'''
+new = '''
+        v.parse::<f64>().ok().filter(|n| *n > 0.0).map(|n| n as u32).ok_or_else(|| format!("`{k}` takes a whole number, at least 1"))
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_embedding_services_answer_is_read_within_its_bounds"
+fn = "a_specification_is_told_by_its_place_and_its_numbers_are_whole"
+expect = "was taken for a whole number"
+
+[[canary]]
+name = "d3-localhost-is-where-a-resolver-says"
+gate = "D3"
+what = "an OpenBao token, a client's secret or a text for this machine goes in clear to whatever machine a resolver says localhost is"
+file = "crates/engram-observe/src/address.rs"
+old = '''
+    match send(&format!("http://127.0.0.1{rest}"), Some(at.host)) {
+'''
+new = '''
+    match send(url, Some(at.host)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-observe"
+lib = true
+fn = "address::tests::localhost_is_asked_at_this_machines_own_addresses"
+expect = "a resolver is asked where localhost is"
+
+[[canary]]
+name = "d3-localhost-at-its-other-address-is-not-reached"
+gate = "D3"
+what = "a service on this machine that listens at ::1 alone is taken for one that is down"
+file = "crates/engram-observe/src/address.rs"
+old = '''
+        Err(e) if nobody(&e) => send(&format!("http://[::1]{rest}"), Some(at.host)),
+'''
+new = '''
+        Err(e) if nobody(&e) && rest.is_empty() => send(&format!("http://[::1]{rest}"), Some(at.host)),
+'''
+
+[[canary.must_fail]]
+package = "engram-observe"
+lib = true
+fn = "address::tests::localhost_is_asked_at_this_machines_own_addresses"
+expect = "a service at the other address isn't reached"
+
+[[canary.must_fail]]
+package = "engram-bao"
+test = "openbao_at_localhost_is_asked_on_this_machine"
+fn = "openbao_that_listens_at_the_other_address_alone_is_reached_by_its_own_name"
+expect = "an OpenBao at the other address isn't reached"
+
+[[canary]]
+name = "d3-openbao-is-told-another-host-than-its-own"
+gate = "D3"
+what = "an OpenBao that is served by its name is asked for the address it was found at"
+file = "crates/engram-bao/src/client.rs"
+old = '''
+            told.extend(host.map(|host| ("Host", host.to_string())));
+'''
+new = '''
+            told.extend(host.filter(|host| host.is_empty()).map(|host| ("Host", host.to_string())));
+'''
+
+[[canary.must_fail]]
+package = "engram-bao"
+test = "openbao_at_localhost_is_asked_on_this_machine"
+fn = "openbao_at_localhost_is_told_its_own_host"
+expect = "OpenBao was told another host than its own"
+
+[[canary]]
+name = "d3-an-identity-provider-is-told-another-host-than-its-own"
+gate = "D3"
+what = "an identity provider that is served by its name is asked for the address it was found at"
+file = "crates/engram-oidc/src/authenticator.rs"
+old = '''
+        Some(host) => asks.header("host", host),
+        None => asks,
+'''
+new = '''
+        Some(host) if host.is_empty() => asks.header("host", host),
+        _ => asks,
+'''
+
+[[canary.must_fail]]
+package = "engram-oidc"
+test = "an_identity_provider_at_localhost_is_asked_on_this_machine"
+fn = "a_provider_at_localhost_is_told_its_own_host"
+expect = "a provider was told another host than its own"
+
+[[canary]]
+name = "d3-an-embedding-service-is-told-another-host-than-its-own"
+gate = "D3"
+what = "an embedding service that is served by its name is asked for the address it was found at"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+            if let Some(host) = host {
+                req = req.header("host", host);
+'''
+new = '''
+            if let Some(host) = host.filter(|host| host.is_empty()) {
+                req = req.header("host", host);
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_embedding_services_answer_is_read_within_its_bounds"
+fn = "a_service_at_localhost_is_told_its_own_host"
+expect = "a service was told another host than its own"
+
+[[canary]]
+name = "d3-embed-space-vectors-of-two-are-compared"
+gate = "D3"
+what = "two vectors that two models answered are given a likeness, which means nothing"
+file = "crates/engram-graph/src/embed_spaces.rs"
+old = '''
+        (Some(a), Some(b)) if a != b => {
+'''
+new = '''
+        (Some(a), Some(b)) if a != b && a.is_empty() => {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_embedders_answer_one_statement_is_held_together"
+fn = "vectors_of_two_spaces_are_not_compared"
+expect = "vectors of two spaces were compared"
+
+[[canary]]
+name = "d3-embed-space-a-hybrid-searchs-text-is-sent-first"
+gate = "D3"
+what = "a hybrid search's text is sent before the search is refused for its space"
+file = "crates/engram-graph/src/embed_spaces.rs"
+old = '''
+            if let Some(asked) = ahead(graph, q, params) {
+'''
+new = '''
+            if let Some(asked) = ahead(graph, q, params).filter(|asked| asked.is_empty()) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_embedders_answer_one_statement_is_held_together"
+fn = "a_hybrid_search_in_another_space_sends_nothing"
+expect = "a text was sent for a hybrid search that is refused"
+
+[[canary]]
+name = "d3-all-is-asked-of-an-embedder-before-its-length-is-known"
+gate = "D3"
+what = "a provider that did not say how long its vectors are is asked for all of them at once, on no meter"
+file = "crates/engram-graph/src/embed.rs"
+old = '''
+    let first = if known.is_none() { ASKED_FIRST } else { texts.len() };
+'''
+new = '''
+    let first = if texts.is_empty() { ASKED_FIRST } else { texts.len() };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_embedders_answer_one_statement_is_held_together"
+fn = "once_the_length_is_known_no_more_is_asked_for_than_there_is_room_for"
+expect = "vectors were asked for past the share"
+
+[[canary]]
+name = "d3-one-batch-has-vectors-of-two-lengths"
+gate = "D3"
+what = "a batch is answered with vectors of two lengths, one from earlier in its statement"
+file = "crates/engram-graph/src/embed.rs"
+old = '''
+        if let Some(other) = lengths.find(|n| *n != first) {
+'''
+new = '''
+        if let Some(other) = lengths.find(|n| *n != first && *n == 0) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_embedders_answer_one_statement_is_held_together"
+fn = "one_batch_is_of_one_length_whenever_its_vectors_were_answered"
+expect = "a batch of vectors of two lengths"
+
+[[canary]]
+name = "d3-what-came-before-a-failure-is-asked-for-again"
+gate = "D3"
+what = "the vectors of a list whose later part failed are let go of, and their texts are sent and paid for again by the same statement"
+file = "crates/engram-graph/src/embed.rs"
+old = '''
+        let ended = ask(&*e, &wanted, space, &mut answered);
+'''
+new = '''
+        let ended = ask(&*e, &wanted, space, &mut answered);
+        if ended.is_err() {
+            answered.clear();
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_embedders_answer_one_statement_is_held_together"
+fn = "what_came_back_is_kept_though_a_later_part_fails"
+expect = "what was answered before a failure was asked for again"
+
+[[canary]]
+name = "d3-each-part-of-a-list-takes-the-rate"
+gate = "D3"
+what = "a list let through by its provider's rate is held to it again at each later request, and is refused after a part of it was sent and paid for"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+            from += chunk.len();
+'''
+new = '''
+            from += chunk.len();
+            let left = (texts.len() - from) as f64;
+            if !self.bucket.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(left, now) {
+                return Err(EmbedError::Unavailable(format!("`{}` is past its rate", s.name)));
+            }
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "embed::parts_tests::a_list_takes_the_rate_once"
+expect = "a list the rate lets through was refused"
+
+[[canary]]
+name = "d3-a-list-past-the-rate-is-begun"
+gate = "D3"
+what = "a list longer than its provider's rate is let through by its first part alone, so more is sent than the rate allows"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+            .take(texts.len() as f64, now)
+'''
+new = '''
+            .take(texts.len().min(first) as f64, now)
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "embed::parts_tests::a_list_takes_the_rate_once"
+expect = "a list past the rate was let through"
+
+[[canary]]
+name = "d3-each-part-of-a-list-takes-a-place"
+gate = "D3"
+what = "the place of a list among the requests in flight is given back after its first request, and another list takes it while this one goes on"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+        let _slot = Slot(&self.inflight);
+'''
+new = '''
+        drop(Slot(&self.inflight));
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "embed::parts_tests::a_list_keeps_its_place_to_its_end"
+expect = "a list gave its place away before its end"
+
+[[canary]]
+name = "d3-a-string-of-any-length-is-held"
+gate = "D3"
+what = "a name or a string without an end, where a service's answer should hold a number, is held whole, and again in the error, on no meter"
+file = "crates/engram-server/src/embed_answer.rs"
+old = '''
+            if self.long > MOST_OF_A_WORD && !self.passed_over.get() {
+'''
+new = '''
+            if self.long > MOST_OF_A_WORD * 1_000_000 && !self.passed_over.get() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "embed_answer::tests::a_string_without_an_end_is_refused_where_none_that_long_is_due"
+expect = "a string was read on past what may be due"
+
+[[canary]]
+name = "d3-a-request-may-hold-any-number-of-texts"
+gate = "D3"
+what = "a specification asks for any number of texts in one request, and what may be held of its answer grows with it"
+file = "crates/engram-server/src/embed.rs"
+old = '''
+    if batch > MOST_OF_A_BATCH {
+'''
+new = '''
+    if batch > MOST_OF_A_BATCH && kv.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "an_embedding_services_answer_is_read_within_its_bounds"
+fn = "a_specification_is_told_by_its_place_and_its_numbers_are_whole"
+expect = "a batch past the most was taken"
+
+[[canary]]
+name = "d3-lists-in-lists-without-an-end-are-remembered"
+gate = "D3"
+what = "a service's answer opens list within list without an end, and each is remembered until the answer is as long as it may be, on no meter"
+file = "crates/engram-server/src/embed_answer.rs"
+old = '''
+            if self.deep > DEEPEST {
+'''
+new = '''
+            if self.deep > DEEPEST * 1_000_000 {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "embed_answer::tests::digits_and_lists_without_an_end_are_refused_too"
+expect = "digits or lists without an end were read on"

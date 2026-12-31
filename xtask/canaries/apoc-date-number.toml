@@ -1,0 +1,73 @@
+# apoc.date.* and apoc.number.format. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-apoc-date-is-read-at-the-epochs-offset"
+gate = "D3"
+what = "a text is read at the offset its zone had in 1970, and not on its own day"
+file = "crates/engram-cypher/src/apoc/date.rs"
+old = '''
+            crate::eval::wall_in_zone(id, wall, after, around.zones).map(|(instant, _)| instant)
+'''
+new = '''
+            crate::eval::wall_in_zone(id, wall % 86_400, after, around.zones).map(|(instant, _)| instant + wall - wall % 86_400)
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "apocs_date_and_number_functions_answer_as_apoc_does"
+fn = "a_text_is_read_by_a_format"
+expect = "Europe/Paris"
+
+[[canary]]
+name = "d3-an-apoc-number-is-rounded-up-at-its-half"
+gate = "D3"
+what = "a number that is a half to the bit is rounded away from zero, and not to its even neighbour"
+file = "crates/engram-cypher/src/apoc/number.rs"
+old = '''
+    let text = if fits { short } else { format!("{v:.most$}") };
+'''
+new = '''
+    let text = if fits { short } else { format!("{:.most$}", v * (1.0 + 4.0 * f64::EPSILON)) };
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "apocs_date_and_number_functions_answer_as_apoc_does"
+fn = "a_number_is_written_by_a_pattern"
+expect = "0.125"
+
+[[canary]]
+name = "d3-an-apoc-dates-months-have-no-bound"
+gate = "D3"
+what = "months are carried into a year nobody bounds, and its days are counted past what a count can hold"
+file = "crates/engram-cypher/src/apoc/date.rs"
+old = '''
+        let y = y.checked_add(m.div_euclid(12)).filter(|y| y.unsigned_abs() <= YEAR_MAX)?;
+'''
+new = '''
+        let y = y.checked_add(m.div_euclid(12)).filter(|_| y.unsigned_abs() <= YEAR_MAX)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "apocs_date_and_number_functions_answer_as_apoc_does"
+fn = "a_field_of_eighteen_digits_is_out_of_bounds_or_read"
+expect = "overflow"
+
+[[canary]]
+name = "d3-an-apoc-dates-hundred-years-begin-on-no-day"
+gate = "D3"
+what = "a year of two digits that is eighty years ago is always that year, though the day is before eighty years ago"
+file = "crates/engram-cypher/src/apoc/date.rs"
+old = '''
+        ms = in_year(year + 100).ok_or_else(wrong)?;
+'''
+new = '''
+        ms = in_year(year).ok_or_else(wrong)?;
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "apocs_date_and_number_functions_answer_as_apoc_does"
+fn = "a_text_is_read_by_a_format"
+expect = "01.01.46"

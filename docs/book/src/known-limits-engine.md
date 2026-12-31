@@ -108,7 +108,8 @@ committed versions. See [Transactions](./using/transactions.md).
 ## Memory in an embedded database
 
 The memory governor belongs to the server binary, so nothing bounds an embedded database's process as a whole. The row
-budget is the only bound on a statement.
+budget bounds how many rows a statement builds, and not the memory they take: a few very large values, or one list that
+gathers everything, pass it.
 
 **What the binary's ceiling is.** The governor compares its ceiling with the memory the platform holds against the
 process:
@@ -128,8 +129,8 @@ limit, set `--memory-max-mb`, or `budget_memory_mb` in the library. The row budg
 statement caches then follow it. Without it, one statement can allocate past the enclosing limit before anything
 refuses it.
 
-**Several databases in one process.** Each sizes its budgets from the whole container, and holds its own 512 MiB
-property-column cache. Set `budget_memory_mb` and the column cache on each. The adjacency budget never goes below
+**Several databases in one process.** Each sizes its budgets from the whole container, its property-column
+cache too: a sixteenth of the memory, at most 1 GiB. Set `budget_memory_mb` and the column cache on each. The adjacency budget never goes below
 64 M entries (1.5 GiB at 24 bytes an entry), so for any figure of 24 GiB or less each database keeps that floor.
 `Options::row_budget` alone bounds statements and leaves the other two budgets as they were.
 
@@ -146,8 +147,8 @@ directory once the thread has ended.
 
 - **The OpenBao token renewal** runs for the life of the process once a database configured with OpenBao was opened.
 - **A syslog audit exporter** ends once its collector has taken every line. With the collector down, it ends thirty
-  seconds after it finds the trail stopped. Lines it still held are dropped and counted in
-  `engram_audit_export_dropped_total`. It looks for the stop between attempts, so one under way ends first, within ten
+  seconds after it finds the trail stopped. Lines it still held are counted in
+  `engram_audit_export_dropped_total`, and the next start sends them again from the chain. It looks for the stop between attempts, so one under way ends first, within ten
   seconds for each address, handshake and write. A name lookup is not cut short.
 
 ## Fast operators
@@ -184,10 +185,11 @@ These come from the current comparison, [Three engines at SF3 and SF10](./measur
 
 - **Sizes.** SF3 and SF10 were run, with FinBench at SF1 and SF10. SF30 and SF100 were not. Read throughput at SF10 is about
   half of what it is at SF3, with 3.3 times the data.
-- **Where Neo4j is faster.** Some short lookups (BI 5, IC7, IS3, and IC8 at SF10) and FinBench's transfer paths, and plain
-  writes from 64 clients. Engram's write rate stops growing between 32 and 64 clients there, and the cause is not known.
-- **Where PostgreSQL is faster.** Plain inserts, heavy BI joins (BI 8, 9, 11, 12, 15 and 17, and BI 16 at SF10), IC6, and FinBench's transfer
-  paths. Engram's common cost is interpretation for each row on short statements.
+- **Where Neo4j is faster.** BI 5, some Interactive queries (IC5, IC7, IS2 and IS3), FinBench's transfer paths, large batches of
+  keys, and most writes from 64 clients. Engram's rate on plain writes stops growing between 32 and 64 clients, and the cause is
+  not known.
+- **Where PostgreSQL is faster.** Most writes with many clients, heavy BI joins (BI 8, 9, 11, 12, 15 and 17, and BI 16 at SF10), IC3, IC5
+  and IC6, batches of keys, and FinBench's transfer paths. Engram's common cost is interpretation for each row on short statements.
 - **Two speeds.** BI 16 and BI 10 at SF10 each have two stable speeds that depend on the server's start. The cause is
   not known.
 - **First writes.** After a start at SF10, writes take about a second each for roughly the first 40 seconds. The cause

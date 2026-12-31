@@ -132,9 +132,11 @@ fn a_spec_that_cannot_be_used_is_refused_by_name() {
     let open = format!("name=p,url=http://10.0.0.5:8000/v1,space=s@1,model=m,bearer={}", bearer.path());
     let e = provider_from_spec(&open).err().expect("plain http off loopback");
     assert!(e.contains("neither https nor a loopback"), "{e}");
+    let near = open.replace("10.0.0.5:8000", "127.0.0.1:1");
+    assert!(provider_from_spec(&near).is_ok(), "THE CONTROL: the same on this machine");
     for (spec, says) in [
         ("name=p,url=https://pod:8443/v1,space=s@1,model=m", "no credential"),
-        ("name=p,url=http://127.0.0.1:1/v1,space=s@1,model=m,colour=red", "not an --embed-provider key"),
+        ("name=p,url=http://127.0.0.1:1/v1,space=s@1,model=m,colour=red", "part 5 of an embedding provider's specification"),
         ("name=p,url=http://127.0.0.1:1/v1,space=s@1,model=m,key=/a,bearer=/b", "at most one of"),
         ("url=http://127.0.0.1:1/v1,space=s@1,model=m", "needs `name=`"),
         ("name=p,url=http://127.0.0.1:1/v1,space=s@1,model=m,rate=0", "not a positive number"),
@@ -146,6 +148,9 @@ fn a_spec_that_cannot_be_used_is_refused_by_name() {
         .err()
         .expect("a bad key");
     assert!(e.contains("64 hex digits"), "{e}");
+    let good = TmpFile::new("goodkey", &"ab".repeat(32));
+    let with_it = format!("name=p,url=http://127.0.0.1:1/v1,space=s@1,model=m,key={}", good.path());
+    assert!(provider_from_spec(&with_it).is_ok(), "THE CONTROL: a key of 64 hex digits");
     let e = provider_from_spec(&format!(
         "name=p,url=https://pod:8443/v1,space=s@1,model=m,bearer={}",
         bearer.path()
@@ -401,6 +406,11 @@ fn the_circuit_opens_after_five_failures_and_a_client_error_does_not_count() {
 #[test]
 fn past_its_rate_a_call_fails_at_once() {
     let (_, p) = provider_from_spec("name=pod,url=http://127.0.0.1:9/v1,space=s@1,model=m,rate=2").expect("spec");
+    // THE CONTROL: within it the call is made, and fails for nobody being there.
+    match p.embed(&texts(&["a"]), None) {
+        Err(EmbedError::Unavailable(why)) => assert!(why.contains("did not answer"), "{why}"),
+        other => panic!("{other:?}"),
+    }
     match p.embed(&texts(&["a", "b", "c"]), None) {
         Err(EmbedError::Unavailable(why)) => assert!(why.contains("rate of 2"), "{why}"),
         other => panic!("{other:?}"),

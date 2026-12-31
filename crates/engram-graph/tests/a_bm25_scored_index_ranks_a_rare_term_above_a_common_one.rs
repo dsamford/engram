@@ -285,7 +285,7 @@ fn show_indexes_still_reports_a_fulltext_index_as_fulltext() {
     );
     let rows = run_stmt(
         &g,
-        &parse_any("SHOW INDEXES").expect("parses"),
+        &parse_any("SHOW INDEXES YIELD name, type").expect("parses"),
         BTreeMap::new(),
     )
     .expect("show")
@@ -306,5 +306,11 @@ fn a_query_matching_nothing_answers_nothing_rather_than_everything() {
         "CREATE FULLTEXT INDEX docs FOR (d:Doc) ON EACH [d.title]",
     );
     assert!(differential(&g, "supercalifragilistic").is_empty());
+    // Signs and no word: no question in the query language, which says so, and
+    // nothing to look for where a question is read as plain words.
+    let signs = BTreeMap::from([("q".to_string(), Value::Str("   ---   ".into()))]);
+    let refused = run_query(&g, &parse_statement(QUERY).expect("parses"), signs).expect_err("signs alone were answered");
+    assert!(refused.to_string().contains("the full-text query is not one"), "{refused}");
+    g.set_fulltext_query_language(false);
     assert!(differential(&g, "   ---   ").is_empty());
 }

@@ -6,6 +6,8 @@
 //!   nothing at all. A statement that waits for another's gather sleeps on its worker, so with no bound on them every
 //!   worker slept and nothing was answered until the gather ended.
 //! - A gather whose client has gone reads on and keeps its column, for those who wait and for the client's next try.
+//! - With standby workers more may wait than the workers' half: ten statements want one column and it is gathered once.
+//!   Once memory is short no more begin to wait than without them, and those asleep are stood in for.
 //! - But not through a stop of its server, which ends it: nobody waits any more, and a stop that waited for a label
 //!   of a million records would run past the time it is given.
 //!
@@ -38,7 +40,7 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 const ITEMS: i64 = 3_000;
 const THE_MOST: &str = "MATCH (n:Item) RETURN max(n.p) AS m";
 
-/// A database on `workers` engine workers, no lane and no standby worker, over loopback and the harness's TLS, with the
+/// A database on `workers` engine workers, no lane and no standby worker unless `cfg` says how many, over loopback and the harness's TLS, with the
 /// items and one `:Small`; and its graph, whose columns are gathered record by record.
 fn served(workers: usize) -> (Host, SocketAddr, Arc<Graph>) {
     served_with(workers, ServerConfig { gathers_in_turn: true, ..ServerConfig::default() })
@@ -52,7 +54,7 @@ fn served_with(workers: usize, cfg: ServerConfig) -> (Host, SocketAddr, Arc<Grap
         ServerConfig {
             workers,
             lane_workers: 0,
-            standby_workers: Some(0),
+            standby_workers: Some(cfg.standby_workers.unwrap_or(0)),
             security: Some(Arc::new(sec)),
             read_timeout: None,
             ..cfg
@@ -339,4 +341,176 @@ fn a_server_that_stops_ends_a_gather_that_reads_on() {
     assert!(report.complete(), "{report:?}");
     assert_eq!(kept(), before, "a gather read on through its server's stop");
     assert!(took < Duration::from_secs(15), "the stop took {took:?} once the gather was let go");
+}
+
+// ─── With standby workers ───────────────────────────────────────────────────
+
+/// Statements asleep on another's work now, in this process.
+fn asleep() -> u64 {
+    engram_graph::counters::STATEMENTS_WAITING.load(Ordering::Relaxed)
+}
+
+/// Six engine workers and 26 standby workers, whose statements take turns to gather.
+fn served_with_standby() -> (Host, SocketAddr, Arc<Graph>) {
+    served_with(6, ServerConfig { gathers_in_turn: true, standby_workers: Some(26), ..ServerConfig::default() })
+}
+
+/// Ten statements that want one cold column, the first of them held in its gather and the other nine asleep.
+struct Ten {
+    asking: Vec<Stream>,
+    /// Columns kept before the first began.
+    before: u64,
+    let_go: Arc<AtomicBool>,
+    all_asleep: bool,
+}
+
+fn ten_want_one_column(addr: SocketAddr, g: &Graph) -> Ten {
+    let mut asking: Vec<Stream> = (0..10).map(|_| open(addr, Duration::from_secs(90))).collect();
+    let let_go = Arc::new(AtomicBool::new(false));
+    let held = hold_a_gather(g, false, &let_go, &Arc::default());
+    let before = kept();
+    send_run(&mut asking[0], THE_MOST);
+    let was_held = within_30_s(|| held.load(Ordering::Acquire));
+    for sock in &mut asking[1..] {
+        send_run(sock, THE_MOST);
+    }
+    let all_asleep = was_held && within_30_s(|| asleep() == 9);
+    Ten { asking, before, let_go, all_asleep }
+}
+
+/// TEN STATEMENTS, ONE COLUMN, ONE GATHER: six workers and their standby workers, nine of them asleep, and a one-row seek
+/// answered meanwhile. Counted without the standby workers, three waited and six read the whole label for themselves.
+#[test]
+fn ten_statements_that_want_one_cold_column_gather_it_once() {
+    let _one = one_at_a_time();
+    let (host, addr, g) = served_with_standby();
+    let mut seeking = open(addr, Duration::from_secs(15));
+    // Asked once before anything is counted: a label of one node is read whole, and may keep a column of its own.
+    send_run(&mut seeking, "MATCH (s:Small {k: 7}) RETURN s.k AS k");
+    assert_eq!(integer(&mut seeking), Some(7), "the fixture: the seek is answered with nothing else running");
+    let mut ten = ten_want_one_column(addr, &g);
+    let slept = asleep();
+    send_run(&mut seeking, "MATCH (s:Small {k: 7}) RETURN s.k AS k");
+    let sought = integer(&mut seeking);
+    ten.let_go.store(true, Ordering::Release);
+    let answers: Vec<Option<i64>> = ten.asking.iter_mut().map(integer).collect();
+    let gathered = kept() - ten.before;
+    let columns = g.prop_columns_to_list();
+    drop((ten.asking, seeking, g));
+    let report = host.shutdown(Duration::from_secs(30));
+    assert!(ten.all_asleep, "of ten statements that want one column nine wait for the first, and {slept} did");
+    assert_eq!(sought, Some(7), "a one-row seek was not answered while nine statements slept");
+    assert_eq!(answers, vec![Some(ITEMS); 10], "a statement over the column was answered wrong");
+    assert_eq!(gathered, 1, "the column was gathered more than once, or another beside it: {columns:?}");
+    assert!(report.complete(), "{report:?}");
+}
+
+/// MEMORY GETS SHORT WHILE THEY SLEEP. Nine sleep and one gathers: all that are on duty. No standby worker is called then
+/// to add a statement, but one is for a sleeper, so a seek is answered; and a statement that comes now, with more asleep
+/// than half of the engine workers, waits for nobody.
+#[test]
+fn a_seek_is_answered_once_memory_is_short_and_no_more_begin_to_wait() {
+    /// Has the reclaim be at work, as the server's own governor would say, until it drops.
+    struct Short(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Short {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            let _ = self.1.take().map(std::thread::JoinHandle::join);
+            engram_graph::build_budget::RECLAIM_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+    let _one = one_at_a_time();
+    let (host, addr, g) = served_with_standby();
+    let mut seeking = open(addr, Duration::from_secs(15));
+    let mut late = open(addr, Duration::from_secs(15));
+    let mut ten = ten_want_one_column(addr, &g);
+    // Said again and again: a governor that finds memory at ease takes it back.
+    let over = Arc::new(AtomicBool::new(false));
+    let until = Arc::clone(&over);
+    let short = Short(
+        over,
+        Some(std::thread::spawn(move || {
+            while !until.load(Ordering::Acquire) {
+                engram_graph::build_budget::RECLAIM_ACTIVE.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })),
+    );
+    let is_short = within_30_s(engram_graph::memory_is_short);
+    send_run(&mut seeking, "MATCH (s:Small {k: 7}) RETURN s.k AS k");
+    let sought = integer(&mut seeking);
+    send_run(&mut late, THE_MOST);
+    let came_late = integer(&mut late);
+    ten.let_go.store(true, Ordering::Release);
+    let answers: Vec<Option<i64>> = ten.asking.iter_mut().map(integer).collect();
+    drop(short);
+    drop((ten.asking, seeking, late, g));
+    let report = host.shutdown(Duration::from_secs(30));
+    assert!(ten.all_asleep && is_short, "the fixture: nine sleep, and memory is short");
+    assert_eq!(
+        sought,
+        Some(7),
+        "with memory short nobody stood in for the workers asleep, and a seek was not answered"
+    );
+    assert_eq!(came_late, Some(ITEMS), "a statement began to wait beside nine while memory was short");
+    assert_eq!(answers, vec![Some(ITEMS); 10]);
+    assert!(report.complete(), "{report:?}");
+}
+
+/// THE FIRST ONE'S CLIENT LEAVES, and the nine that wait are answered from the column it gathers.
+#[test]
+fn nine_that_wait_are_answered_by_the_gather_whose_client_has_gone() {
+    let _one = one_at_a_time();
+    let (host, addr, g) = served_with_standby();
+    let let_go = Arc::new(AtomicBool::new(false));
+    let began = Arc::new(AtomicBool::new(false));
+    let held = hold_a_gather(&g, true, &let_go, &began);
+    let before = kept();
+    let mut leaving = open(addr, Duration::from_secs(60));
+    let mut waiting: Vec<Stream> = (0..9).map(|_| open(addr, Duration::from_secs(90))).collect();
+    send_run(&mut leaving, THE_MOST);
+    let has_begun = within_30_s(|| began.load(Ordering::Acquire));
+    for sock in &mut waiting {
+        send_run(sock, THE_MOST);
+    }
+    let all_asleep = within_30_s(|| asleep() == 9);
+    drop(leaving);
+    let was_stopped = within_30_s(|| held.load(Ordering::Acquire));
+    let_go.store(true, Ordering::Release);
+    let answers: Vec<Option<i64>> = waiting.iter_mut().map(integer).collect();
+    let gathered = kept() - before;
+    drop((waiting, g));
+    let report = host.shutdown(Duration::from_secs(30));
+    assert!(has_begun && all_asleep && was_stopped, "the fixture: nine wait for a gather whose client leaves");
+    assert_eq!(answers, vec![Some(ITEMS); 9]);
+    assert_eq!(gathered, 1, "a gather whose client had gone was begun again by those who waited for it");
+    assert!(report.complete(), "{report:?}");
+}
+
+/// A COMMIT LANDS WHILE THE COLUMN IS GATHERED. Those that waited look at the graph after it, and find it in the column.
+#[test]
+fn a_commit_that_lands_while_nine_wait_is_in_what_they_are_answered() {
+    let _one = one_at_a_time();
+    let (host, addr, g) = served_with_standby();
+    let mut writing = open(addr, Duration::from_secs(30));
+    let mut ten = ten_want_one_column(addr, &g);
+    send_run(&mut writing, &format!("CREATE (n:Item {{p: {}}}) RETURN n.p AS p", ITEMS + 1));
+    let wrote = integer(&mut writing);
+    ten.let_go.store(true, Ordering::Release);
+    let answers: Vec<Option<i64>> = ten.asking.iter_mut().map(integer).collect();
+    send_run(&mut writing, THE_MOST);
+    let afterwards = integer(&mut writing);
+    drop((ten.asking, writing, g));
+    let report = host.shutdown(Duration::from_secs(30));
+    assert!(ten.all_asleep, "the fixture: nine wait for the first");
+    assert_eq!(wrote, Some(ITEMS + 1), "the fixture: the commit landed while the column was gathered");
+    // The one that gathers may have read the label before the commit.
+    assert!(matches!(answers[0], Some(n) if n == ITEMS || n == ITEMS + 1), "{answers:?}");
+    assert_eq!(
+        answers[1..],
+        vec![Some(ITEMS + 1); 9],
+        "a statement that waited does not see a commit made before it looked"
+    );
+    assert_eq!(afterwards, Some(ITEMS + 1), "the column kept lacks a commit that landed while it was gathered");
+    assert!(report.complete(), "{report:?}");
 }

@@ -1,0 +1,114 @@
+# A walk's members judged by a batch at a time over the walk's own columns
+# (batch.rs, Batched).
+
+[[canary]]
+name = "d3-a-batch-answers-for-an-error"
+gate = "D3"
+what = "a condition that gives no boolean for a member still in question is taken for one that isn't true, and the statement answers where it is to raise"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+            let still = match answers.get(at).copied().flatten()? {
+'''
+new = '''
+            let still = match answers.get(at).copied().flatten().unwrap_or(Truth::False) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walks_members_are_judged_by_batches_as_one_at_a_time"
+fn = "drawn_conditions_give_the_same_rows_and_the_same_errors"
+expect = "by batches another answer"
+
+[[canary]]
+name = "d3-a-batch-hides-what-is-of-the-statement"
+gate = "D3"
+what = "a parameter that was not given, behind a condition no member passes, is not told, though each member asked by itself tells it"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        stages.iter().all(answered).then_some(Batched { stages })
+'''
+new = '''
+        stages.iter().take(1).all(answered).then_some(Batched { stages })
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walks_members_are_judged_by_batches_as_one_at_a_time"
+fn = "what_is_of_the_statement_is_hidden_by_no_false"
+expect = "by batches another answer"
+
+[[canary]]
+name = "d3-a-column-held-back-has-its-label-judged-one-at-a-time"
+gate = "D3"
+what = "one column that can't be served as a commit publishes has every condition asked of every member of the label"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                        plan.pred.as_ref().and_then(|pred| Batched::of(graph, pred, phase1_reads, &names, &scope));
+'''
+new = '''
+                        plan.pred.as_ref().filter(|_| !two_phase).and_then(|pred| Batched::of(graph, pred, phase1_reads, &names, &scope));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walks_members_are_judged_by_batches_as_one_at_a_time"
+fn = "a_column_held_back_by_a_commit_has_no_member_asked_by_itself"
+expect = "members were asked one at a time"
+
+[[canary]]
+name = "d3-a-batch-ends-a-row-at-an-unknown"
+gate = "D3"
+what = "a condition that is unknown ends a member as one that is false does, and what a later one raises for it is not told"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+                Truth::Unknown => false,
+            };
+            alive[kept] = alive[at];
+'''
+new = '''
+                Truth::Unknown => continue,
+            };
+            alive[kept] = alive[at];
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walks_members_are_judged_by_batches_as_one_at_a_time"
+fn = "a_condition_fails_for_the_members_it_failed_for"
+expect = "failed for other members"
+
+[[canary]]
+name = "d3-what-is-judged-one-at-a-time-is-not-counted"
+gate = "D3"
+what = "a filter asks every condition of every member of a label and no counter moves"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+                                one_at_a_time += 1;
+'''
+new = '''
+                                one_at_a_time += u64::from(plan.items.is_empty());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walks_members_are_judged_by_batches_as_one_at_a_time"
+fn = "what_is_of_the_statement_is_hidden_by_no_false"
+expect = "what was asked one at a time was not counted"
+
+[[canary]]
+name = "d3-the-batches-heed-no-switch"
+gate = "D3"
+what = "a walk's members are judged by batches whatever their switch says, and there is no way back by a flag"
+file = "crates/engram-graph/src/batch.rs"
+old = '''
+        if !graph.judged_by_batches_enabled() {
+'''
+new = '''
+        if !graph.judged_by_batches_enabled() && !graph.staged_conjuncts_enabled() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_walks_members_are_judged_by_batches_as_one_at_a_time"
+fn = "with_the_switch_off_each_member_is_asked_by_itself"
+expect = "judged by batches with the switch off"

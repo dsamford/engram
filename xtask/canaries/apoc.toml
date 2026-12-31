@@ -1,0 +1,113 @@
+# The APOC functions of their arguments alone. Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-an-apoc-list-is-built-before-it-is-charged"
+gate = "D3"
+what = "an APOC function that builds more than it is handed is charged only once it has built it"
+file = "crates/engram-cypher/src/apoc.rs"
+old = '''
+            weigh(a).saturating_add(weigh(b.iter().take(a.len()))).saturating_add(a.len().saturating_mul(2))
+'''
+new = '''
+            b.len()
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "apocs_list_and_map_functions_answer_as_apoc_does"
+fn = "each_is_charged_before_it_builds"
+expect = "apoc.coll.zip"
+
+[[canary]]
+name = "d3-an-apoc-set-tells-an-integer-from-its-float"
+gate = "D3"
+what = "an integer and the float it equals are two values of a set"
+file = "crates/engram-cypher/src/apoc.rs"
+old = '''
+        Value::Float(f) if *f == f.trunc() && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 => (2u8, *f as i64).hash(h),
+'''
+new = '''
+        Value::Float(f) if *f == f.trunc() && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 => (99u8, *f as i64).hash(h),
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "apocs_list_and_map_functions_answer_as_apoc_does"
+fn = "a_list_function_answers_as_apoc_does"
+expect = "apoc.coll.union"
+
+[[canary]]
+name = "d3-an-apoc-set-compares-an-encrypted-value"
+gate = "D3"
+what = "a function that puts an encrypted property's values beside others is let through for a mode that answers no equality"
+file = "crates/engram-graph/src/columns.rs"
+old = '''
+                    if compares {
+'''
+new = '''
+                    if compares && i > 1 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "column_encryption"
+fn = "a_randomized_column_answers_only_projection_and_is_null_through_any_expression"
+expect = "a RANDOMIZED value was compared"
+
+[[canary]]
+name = "d3-an-apoc-replacement-is-built-before-it-is-charged"
+gate = "D3"
+what = "apoc.text.replace is charged for the text it is handed, not for the far longer one it makes"
+file = "crates/engram-cypher/src/apoc/text.rs"
+old = '''
+            Some(bytes / TEXT_A_VALUE)
+'''
+new = '''
+            Some(bytes.min(text.len()) / TEXT_A_VALUE)
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "apocs_text_functions_answer_as_apoc_does"
+fn = "each_is_charged_before_it_builds"
+expect = "apoc.text.replace"
+
+[[canary]]
+name = "d3-an-apoc-text-passes-over-an-empty-match"
+gate = "D3"
+what = "an empty match that touches the last one is passed over, which Java gives"
+file = "crates/engram-cypher/src/apoc/text.rs"
+old = '''
+        if whole.is_empty() {
+            from += text[from..].chars().next().map_or(1, char::len_utf8);
+        }
+'''
+new = '''
+        if whole.is_empty() || from < text.len() {
+            from += text[from..].chars().next().map_or(1, char::len_utf8);
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "apocs_text_functions_answer_as_apoc_does"
+fn = "a_text_function_answers_as_apoc_does"
+expect = "apoc.text.replace"
+
+[[canary]]
+name = "d3-an-apoc-split-is-charged-for-its-text-alone"
+gate = "D3"
+what = "a text cut at every character is charged for its bytes, and not for the values it is cut into"
+file = "crates/engram-cypher/src/apoc/text.rs"
+old = '''
+                n = n.saturating_add(1 + s.len() / TEXT_A_VALUE);
+'''
+new = '''
+                n = n.saturating_add(s.len()).min(text.len() / TEXT_A_VALUE);
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "apocs_text_functions_answer_as_apoc_does"
+fn = "each_is_charged_before_it_builds"
+expect = "apoc.text.split"

@@ -1,0 +1,236 @@
+# A transaction older than the commit window is tested against the store itself
+# (ledger L-2773), under one gate of GraphSeam's.
+
+[[canary]]
+name = "d3-l2773-an-old-commit-is-let-through-untested"
+gate = "D3"
+what = "a commit whose transaction is older than the commit window walks the store and goes on whatever it finds, so a MERGE in a long transaction makes a second node of a key another made meanwhile (ledger L-2773)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        match store.changed_against(guard, snapshot_ts, tested_to, writes) {
+'''
+new = '''
+        match store.changed_against(guard, snapshot_ts, tested_to, writes).map(|_| None) {
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_transaction_older_than_the_window_is_tested_too"
+fn = "what_it_matches_refuses_it_wherever_the_row_has_gone"
+expect = "a row made 9 meanwhile"
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_merge_older_than_the_window_makes_no_second_node"
+fn = "a_merge_older_than_the_window_is_refused_for_a_key_another_made"
+expect = "committed beside a node another had made"
+
+[[canary]]
+name = "d3-l2773-the-walk-loads-the-sealed-set-before-the-tail"
+gate = "D3"
+what = "a commit walking the store loads the sealed set before it walks the tail, so a row sealed as it walks is seen in neither (ledger L-2773)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        let mut changed: Vec<LogicalKey> = Vec::new();
+        for shard in tail::ShardedTail::shards_under(lo) {
+            let mut from: Option<LogicalKey> = None;
+            loop {
+                guard.walks_on()?;
+                changed.clear();
+                let (looked, more) =
+                    self.inner.tail.changed_under(shard, lo, from.as_ref(), tested_to, WALK_LOOK_KEYS, &mut changed);
+                walked.0 += looked as u64;
+                if let Some(k) = changed.iter().find(|k| refuses(k)) {
+                    return Ok(Some(k.clone()));
+                }
+                self.span_window_edge();
+                match more {
+                    Some(k) => from = Some(k),
+                    None => break,
+                }
+            }
+        }
+        let sealed = self.inner.sealed.load_full();
+        let hi = key_successor(lo);
+'''
+new = '''
+        let sealed = self.inner.sealed.load_full();
+        let hi = key_successor(lo);
+        let mut changed: Vec<LogicalKey> = Vec::new();
+        for shard in tail::ShardedTail::shards_under(lo) {
+            let mut from: Option<LogicalKey> = None;
+            loop {
+                guard.walks_on()?;
+                changed.clear();
+                let (looked, more) =
+                    self.inner.tail.changed_under(shard, lo, from.as_ref(), tested_to, WALK_LOOK_KEYS, &mut changed);
+                walked.0 += looked as u64;
+                if let Some(k) = changed.iter().find(|k| refuses(k)) {
+                    return Ok(Some(k.clone()));
+                }
+                self.span_window_edge();
+                match more {
+                    Some(k) => from = Some(k),
+                    None => break,
+                }
+            }
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_transaction_older_than_the_window_is_tested_too"
+fn = "a_seal_in_the_middle_of_the_walk_hides_nothing"
+expect = "it was seen in neither place"
+
+[[canary]]
+name = "d3-l2773-the-walk-counts-as-tested-what-came-as-it-ran"
+gate = "D3"
+what = "a commit that walked the store takes the clock after the walk for what it tested, so a row committed as it walked, on a part it had passed, is never tested (ledger L-2773)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+            self.tested_to = up_to;
+'''
+new = '''
+            self.tested_to = self.store.now_ts().max(up_to);
+'''
+
+[[canary.must_fail]]
+package = "engram-store"
+test = "a_transaction_older_than_the_window_is_tested_too"
+fn = "what_is_committed_as_it_walks_is_tested"
+expect = "went unseen"
+
+[[canary]]
+name = "d3-l2773-a-node-that-was-labelled-since-is-no-phantom"
+gate = "D3"
+what = "a node given a label since a transaction began, and matching its predicates by it, is taken for one that matched before (ledger L-2773)"
+file = "crates/engram-graph/src/precision.rs"
+old = '''
+            ReadDemand::LABELS
+        } else {
+            ReadDemand::property(pid.0)
+'''
+new = '''
+            ReadDemand::NOTHING
+        } else {
+            ReadDemand::property(pid.0)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "precision::tests::a_node_that_matched_already_refuses_only_for_what_was_read_of_it"
+expect = "a node came to match since"
+
+[[canary]]
+name = "d3-l2773-a-node-that-matched-already-is-a-phantom"
+gate = "D3"
+what = "a node that matched before a transaction began is held against it for any change made of it since, so a long transaction beside a counter on a node it found never commits (ledger L-2773)"
+file = "crates/engram-graph/src/precision.rs"
+old = '''
+            (Some(was), Some(now)) => changed_between(&was, &now),
+'''
+new = '''
+            (Some(was), Some(now)) => changed_between(&was, &now).with(ReadDemand::LABELS),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "precision::tests::a_node_that_matched_already_refuses_only_for_what_was_read_of_it"
+expect = "taken for one that came to match"
+
+[[canary]]
+name = "d3-l2773-a-tenant-walks-twice-at-once"
+gate = "D3"
+what = "a second commit of a tenant walks the store beside its first, so one tenant with many long transactions takes every walk there is (ledger L-2773)"
+file = "crates/engram-graph/src/walk_turns.rs"
+old = '''
+            if line.walking.len() < self.most.load(Relaxed) && free(&tenant) && !passed {
+'''
+new = '''
+            if line.walking.len() < self.most.load(Relaxed) && !passed {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "walk_turns::tests::one_walks_for_a_tenant_and_so_many_across_them"
+expect = "a tenant walked twice at once"
+
+[[canary]]
+name = "d3-l2773-a-commit-that-walks-hears-no-stop"
+gate = "D3"
+what = "a COMMIT that walks the store does not hear its transaction timeout or its client, and holds its worker to the end (ledger L-2773)"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let committed = engram_graph::with_cancel(flag, || self.commit_resolved(graph, txn));
+'''
+new = '''
+        let committed = engram_graph::with_cancel(flag.filter(|_| false), || self.commit_resolved(graph, txn));
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_commit_that_walks_is_ended_by_its_deadline"
+fn = "a_commit_that_walks_is_ended_by_its_transactions_deadline"
+expect = "a COMMIT past its deadline was answered"
+
+[[canary]]
+name = "d3-l2774-an-old-read-is-never-stale"
+gate = "D3"
+what = "past the commit window a read is held to nothing that was changed of its node, so a long transaction commits on a value another has replaced (ledger L-2774)"
+file = "crates/engram-store/src/lib.rs"
+old = '''
+        guard.changed_since(store, key, self.at)
+'''
+new = '''
+        guard.changed_since(store, key, store.now_ts())
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_long_transaction_commits_beside_a_change_it_did_not_read"
+fn = "a_matched_node_refuses_for_what_was_read_of_it"
+expect = "the verdicts that are wrong"
+
+[[canary]]
+name = "d3-l2775-a-merge-is-not-held-to-what-is-read-after-it"
+gate = "D3"
+what = "a MERGE that finds its node is held to its pattern alone, so a statement that reads another property of the node commits on a value another session has replaced (ledger L-2775)"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        set_items_demand(on_match, &mut after);
+        start_read_demand(graph, Some(&after), path.start.var.as_deref(), &path.start.props)
+'''
+new = '''
+        set_items_demand(on_match, &mut after);
+        start_read_demand(graph, Some(&after), None, &path.start.props)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_long_transaction_commits_beside_a_change_it_did_not_read"
+fn = "a_merged_node_refuses_for_what_was_read_of_it"
+expect = "the verdicts that are wrong"
+
+[[canary]]
+name = "d3-l2775-a-merges-found-node-may-stop-being-it"
+gate = "D3"
+what = "a MERGE that finds its node is not held to the keys it found it by, so it commits although the node has another key by then and nothing of the pattern is there (ledger L-2775)"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        set_items_demand(on_match, &mut after);
+        start_read_demand(graph, Some(&after), path.start.var.as_deref(), &path.start.props)
+'''
+new = '''
+        set_items_demand(on_match, &mut after);
+        start_read_demand(graph, Some(&after), path.start.var.as_deref(), &None)
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_long_transaction_commits_beside_a_change_it_did_not_read"
+fn = "a_merged_node_refuses_for_what_was_read_of_it"
+expect = "the verdicts that are wrong"

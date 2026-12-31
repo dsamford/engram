@@ -55,7 +55,7 @@ with `k`. It does not match `ß` with `ss`. There is no locale.
 ## What is refused
 
 Java accepts some constructs that Engram cannot run. They are refused by name, with
-`Neo.ClientError.Statement.ArgumentError`, because reading them another way would match different strings without any
+`Neo.ClientError.Statement.SemanticError`, because reading them another way would match different strings without any
 sign of it.
 
 | refused | written |
@@ -69,14 +69,15 @@ sign of it.
 | comment groups, conditional groups | `(?#…)`, `(?(…)…)` |
 | extended mode | `(?x)` |
 
-A malformed pattern is refused too: a quantifier with nothing before it, such as `*` or `{2}`, or a brace that
+A malformed pattern is refused too: a quantifier with nothing before it, such as `*`, or a brace that
 is not a repetition, such as `a{foo}`. Write `a\\{foo\\}` for a literal brace.
 
 > **Known limit.** Extended mode is refused only when `x` is the first flag. `(?ix)` is accepted and turns it
 > on: spaces in the pattern are then ignored, and a `#` makes the pattern fail with `unclosed group`. Do not
 > combine `x` with other flags.
 
-One difference from Java: `a{2}{2}` is an error there and means `a{4}` here.
+A count with nothing to repeat counts nothing, as in Java: `a{2}{2}` is `a{2}`, and `{2}` alone matches the empty string.
+One difference from Java: a quantifier upon a quantifier, such as `a**` or `a{2}*`, is accepted here.
 
 ## Limits
 

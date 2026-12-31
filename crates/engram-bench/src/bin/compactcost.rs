@@ -104,6 +104,7 @@ fn main() {
 
     let (segs_in, bytes_in) = segment_bytes(&dir);
     let t_open = Instant::now();
+    engram_graph::Graph::give_the_store_its_keys();
     let (store, cache) = match Store::open_paged_dir(&dir, cache_mb << 20) {
         Ok(v) => v,
         Err(e) => {

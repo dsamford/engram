@@ -1,0 +1,95 @@
+# The records of a CSV file (`engram_cypher::csv`), under a gate of
+# the Cypher front end's.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-csv-files-mark-is-its-first-header"
+gate = "D3"
+what = "the byte order mark a CSV file begins with is part of its first field"
+file = "crates/engram-cypher/src/csv.rs"
+old = '''
+        self.pass_the_mark(piece, last);
+'''
+new = '''
+        let _ = (Self::pass_the_mark, &*piece);
+        self.mark = None;
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_csv_file_is_read_by_neo4js_rules"
+fn = "a_byte_order_mark_is_no_text"
+expect = "a mark"
+
+[[canary]]
+name = "d3-a-csv-quote-is-closed-by-the-next"
+gate = "D3"
+what = "two quotes in a quoted CSV field are its end and a fault, and not one quote"
+file = "crates/engram-cypher/src/csv.rs"
+old = '''
+                At::Quote if b == b'"' => {
+'''
+new = '''
+                At::Quote if b == b'"' && self.text.is_empty() => {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_csv_file_is_read_by_neo4js_rules"
+fn = "the_fields_are_neo4js"
+expect = "TextAfterQuote"
+
+[[canary]]
+name = "d3-a-csv-record-has-no-bound"
+gate = "D3"
+what = "a CSV record is as long as the file while its quote stays open"
+file = "crates/engram-cypher/src/csv.rs"
+old = '''
+        if self.text.len() + n > RECORD_BYTES_MAX {
+'''
+new = '''
+        if self.text.len() + n > usize::MAX / 2 {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_csv_file_is_read_by_neo4js_rules"
+fn = "a_quote_never_closed_costs_one_records_worth"
+expect = "held"
+
+[[canary]]
+name = "d3-a-csv-delimiter-in-two-pieces-is-text"
+gate = "D3"
+what = "a CSV delimiter of several bytes that two pieces share parts no field"
+file = "crates/engram-cypher/src/csv.rs"
+old = '''
+                    if ends && self.text[from..].ends_with(&self.delimiter) {
+'''
+new = '''
+                    if ends && n >= self.delimiter.len() && self.text[from..].ends_with(&self.delimiter) {
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_csv_file_is_read_by_neo4js_rules"
+fn = "the_pieces_a_file_comes_in_change_nothing"
+expect = "cut at"
+
+[[canary]]
+name = "d3-a-csv-fault-tells-no-line"
+gate = "D3"
+what = "a fault of a CSV record is told for the line the reader is at, and not for the one an open quote began on"
+file = "crates/engram-cypher/src/csv.rs"
+old = '''
+            At::Quoted | At::Escape => Err(CsvFault { line: self.opened, kind: CsvFaultKind::UnclosedQuote }),
+'''
+new = '''
+            At::Quoted | At::Escape => Err(self.fault(CsvFaultKind::UnclosedQuote)),
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+test = "a_csv_file_is_read_by_neo4js_rules"
+fn = "a_fault_is_told_with_its_line"
+expect = "UnclosedQuote"

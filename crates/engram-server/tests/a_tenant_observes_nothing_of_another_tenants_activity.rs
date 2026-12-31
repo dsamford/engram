@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use engram_authz::LimitConfig;
 use engram_bolt::{Decoder, Pack};
 use engram_cypher::Value;
 use engram_key::{Namespace, Realm};
@@ -101,9 +102,10 @@ fn lit(p: &Path) -> String {
 
 /// Two tenants, realm 7 (the default coordinate) and realm 8, each with an
 /// administrator and a user who can do nothing until that administrator
-/// grants it. The server serves TLS, as a deployment does, and the
-/// administrators grant over it with `admin_step_up` off.
-fn config(d: &Dirs) -> SecurityConfig {
+/// grants it; and realm 8 with as many users more as its long statements on
+/// `workers` workers take ([`holders`]). The server serves TLS, as a deployment
+/// does, and the administrators grant over it with `admin_step_up` off.
+fn config(d: &Dirs, workers: usize) -> SecurityConfig {
     let mut text = format!(
         "[auth]\nadmin_step_up = false\n\n\
          {}\n\
@@ -116,18 +118,47 @@ fn config(d: &Dirs) -> SecurityConfig {
         lit(&d.p("audit")),
         lit(&d.p("beacons/beacons")),
     );
+    let holders = holders(workers);
+    let holders = holders.iter().map(|who| (who.as_str(), "[8]", "[]"));
     for (who, realms, roles) in [
         ("tad", "[7]", "[\"tenant_admin:7\"]"),
         ("tess", "[8]", "[\"tenant_admin:8\"]"),
         ("alice", "[7]", "[]"),
-        ("bob", "[8]", "[]"),
-    ] {
+    ]
+    .into_iter()
+    .chain(holders)
+    {
         text.push_str(&format!(
             "[[auth.local]]\nsubject = \"{who}\"\nverifier = {}\nrealms = {realms}\nroles = {roles}\n",
             d.verifier(who)
         ));
     }
-    SecurityConfig::parse(&text).expect("the test configuration parses")
+    let sec = SecurityConfig::parse(&text).expect("the test configuration parses");
+    assert_eq!(sec.limits.limits, LimitConfig::default(), "the long statements are counted by the limits served by default");
+    sec
+}
+
+/// The long statements realm 8 holds the workers of a server of `workers` with:
+/// one a worker, up to as many as a realm may have running at once
+/// (`realm_concurrent_statements`). Past that the server refuses them, and no
+/// realm holds more workers than it admits statements.
+fn long_statements(workers: usize) -> usize {
+    match LimitConfig::default().realm_concurrent_statements as usize {
+        0 => workers,
+        most => workers.min(most),
+    }
+}
+
+/// Realm 8's users its long statements are spread over, `bob` first, who does
+/// all else realm 8 does: as many as it takes for none to run more at once than
+/// one principal may (`concurrent_statements`), which is fewer than a large host
+/// has workers.
+fn holders(workers: usize) -> Vec<String> {
+    let users = match LimitConfig::default().concurrent_statements as usize {
+        0 => 1,
+        most => long_statements(workers).div_ceil(most).max(1),
+    };
+    (1..=users).map(|n| if n == 1 { "bob".to_string() } else { format!("bob{n}") }).collect()
 }
 
 /// The engine workers every server here runs, on every host. While two
@@ -178,6 +209,10 @@ fn serve(sec: SecurityConfig, workers: usize) -> SocketAddr {
     let addr = listener.local_addr().expect("addr");
     let cfg = ServerConfig {
         workers,
+        // At the fixed count the pool is these and no more: a standby worker
+        // called for realm 7's session answers it whatever realm 8's share is.
+        // At the default count the server runs as it is served, with them.
+        standby_workers: (workers == WORKERS).then_some(0),
         security: Some(Arc::new(sec)),
         read_timeout: Some(READ_TIMEOUT),
         ..ServerConfig::default()
@@ -554,20 +589,23 @@ struct Neighbour {
 }
 
 impl Neighbour {
-    /// Start [`LONG`] on a connection of its own, and leave it running.
+    /// Start [`LONG`] on a connection of its own, and leave it running: each of
+    /// realm 8's [`holders`] in turn.
     fn start_long_statement(&mut self) {
         self.kinds.insert("long statement");
-        let mut c = self.session();
+        let holders = holders(self.workers);
+        let mut c = self.session_of(&holders[self.long.len() % holders.len()]);
         c.send(RUN, &[Pack::Value(s(LONG)), map(&[]), map(&[])]);
         c.send(PULL, &[map(&[("n", Value::Int(-1))])]);
         self.long.push(c);
     }
 
-    /// A long statement on each of the server's workers: all but one are
+    /// A long statement for each of the server's workers, as far as the realm may
+    /// ([`long_statements`]): all but one are
     /// realm 8's to run on while realm 7 is served, so the last waits — and a
     /// share that let one realm take every worker would leave realm 7 none.
     fn hold_the_workers(&mut self) {
-        for _ in 0..self.workers {
+        for _ in 0..long_statements(self.workers) {
             self.start_long_statement();
         }
         // Long enough for those that may run to be inside a worker.
@@ -603,14 +641,18 @@ impl Neighbour {
     }
 
     fn session(&self) -> Conn {
+        self.session_of("bob")
+    }
+
+    fn session_of(&self, who: &str) -> Conn {
         let (mut c, _) = Conn::open(self.addr);
         c.send(HELLO, &[map(&[])]);
         assert_eq!(tag_of(&c.recv()), SUCCESS, "the neighbour's HELLO");
         c.send(
             LOGON,
-            &[map(&[("scheme", s("basic")), ("principal", s("bob")), ("credentials", s("pw"))])],
+            &[map(&[("scheme", s("basic")), ("principal", s(who)), ("credentials", s("pw"))])],
         );
-        assert_eq!(tag_of(&c.recv()), SUCCESS, "bob logs on");
+        assert_eq!(tag_of(&c.recv()), SUCCESS, "{who} logs on");
         c
     }
 
@@ -751,6 +793,8 @@ const ALGORITHMS: &[(&str, &str)] = &[
     ("betweenness", "score"),
     ("scc", "componentId"),
     ("closeness", "score"),
+    ("articlerank", "score"),
+    ("eigenvector", "score"),
 ];
 
 /// Realm 7's fixed transcript. `between(i)` runs before step `i`.
@@ -947,9 +991,10 @@ fn transcript(addr: SocketAddr, between: &mut dyn FnMut(usize)) -> Vec<Received>
     a.log
 }
 
-/// The grants both runs start from, made the same way each time.
-fn setup(addr: SocketAddr) {
-    for (admin, user, realm) in [("tad", "alice", 7), ("tess", "bob", 8)] {
+/// The grants both runs start from, made the same way each time, on a server of
+/// `workers` engine workers.
+fn setup(addr: SocketAddr, workers: usize) {
+    for (admin, users, realm) in [("tad", vec!["alice".to_string()], 7), ("tess", holders(workers), 8)] {
         let (mut c, _) = Conn::open(addr);
         c.send(HELLO, &[map(&[])]);
         assert_eq!(tag_of(&c.recv()), SUCCESS);
@@ -963,9 +1008,11 @@ fn setup(addr: SocketAddr) {
             format!("CREATE ROLE {role} FOR REALM {realm}"),
             format!("GRANT READ ON REALM {realm} TO {role}"),
             format!("GRANT WRITE ON REALM {realm} TO {role}"),
-            format!("GRANT ROLE {role} TO USER '{user}'"),
         ] {
             Neighbour::ok(&mut c, &q);
+        }
+        for user in users {
+            Neighbour::ok(&mut c, &format!("GRANT ROLE {role} TO USER '{user}'"));
         }
         c.send(GOODBYE, &[]);
     }
@@ -1076,8 +1123,8 @@ fn describe(payload: &[u8]) -> String {
 /// and what the neighbour did meanwhile.
 fn run_once(tag: &str, busy: Busy, workers: usize) -> (Vec<Received>, Vec<&'static str>) {
     let d = Dirs::new(tag);
-    let addr = serve(config(&d), workers);
-    setup(addr);
+    let addr = serve(config(&d, workers), workers);
+    setup(addr, workers);
     let mut neighbour = Neighbour {
         addr,
         workers,
@@ -1216,8 +1263,8 @@ fn long_statements_change_nothing_a_tenant_is_sent(workers: usize) {
 #[test]
 fn hello_reveals_no_server_wide_connection_count() {
     let d = Dirs::new("hello");
-    let addr = serve(config(&d), WORKERS);
-    setup(addr);
+    let addr = serve(config(&d, WORKERS), WORKERS);
+    setup(addr, WORKERS);
     let hello_id = || {
         let (mut c, _) = Conn::open(addr);
         c.send(HELLO, &[map(&[])]);

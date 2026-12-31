@@ -18,7 +18,7 @@ write to rely on it.
 | a statement on its own that can write | runs as a transaction. The server re-runs it if it loses a race, with [one exception](./transactions-retries.md#a-write-that-cannot-see-its-node) |
 | a statement on its own that only reads | sees committed data, row by row. It may see part of a commit that lands while it runs |
 | an explicit transaction, before its first write | every statement that only reads sees the graph as it stood when the transaction began |
-| an explicit transaction, from its first write on | statements read the newest committed data, with the transaction's own writes on top. The first writing statement does so too |
+| an explicit transaction, from its first write on | statements read the newest committed data, with the transaction's own writes on top, but for a [vector search](./cypher-support-search.md#in-a-transaction). The first writing statement does so too |
 | `COMMIT` of a transaction that wrote | refused if another session changed what it read or wrote. Nothing is published |
 | `COMMIT` of a transaction that only read | succeeds |
 
@@ -105,18 +105,20 @@ other session sees them before the commit.
   [Schema changes in a transaction](./schema-statements.md#schema-changes-in-a-transaction).
 - **It cannot hold `CALL { } IN TRANSACTIONS`**, which commits as it goes.
 - **Its queries run on one thread.** Queries in an explicit transaction are not
-  split across workers. Graph algorithm calls in `stream`, `stats` or `mutate`
+  split across workers. Graph algorithm calls in `stream`, `stats` or (before the transaction's first write) `mutate`
   mode are, on a server with a query pool, which is the default. An algorithm's
   `write` mode is refused in an open transaction, because it commits separately.
 - **Keep it short, and do no network calls in it.** The longer it is open, the more
-  likely it is to lose a race, and the less a commit can check. See
-  [When checks are skipped](./transactions-isolation.md#when-the-check-is-skipped).
+  likely it is to lose a race, and the longer its commit can take. See
+  [A transaction older than the commit window](./transactions-isolation.md#a-transaction-older-than-the-commit-window).
 
 ## With --bulk-ingest
 
 A server in [bulk-ingest mode](./bulk-loading-bulk-ingest.md) gives none of this to
 a statement on its own. Such a statement publishes its writes as it runs, and is
-not checked or re-run. Do not serve concurrent traffic in that mode.
+not checked or re-run. An explicit transaction is still checked, but not protected from
+statements that run on their own beside it. Not even a uniqueness constraint protects
+writes from each other here. Use the mode only while nothing else writes.
 
 ## Next
 

@@ -1009,6 +1009,30 @@ impl Drop for AdvanceTold {
     }
 }
 
+/// Bytes that stand and are on no statement's meter ([`Holder::pass_on`]): in
+/// what the pool holds and what the server's governor and its reclaim read,
+/// until this is dropped.
+#[derive(Debug)]
+pub(crate) struct OnTheTotal {
+    sum: &'static AtomicU64,
+    sums: &'static RealmSums,
+    bytes: u64,
+}
+
+impl Drop for OnTheTotal {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let less = |s: u64| Some(s.saturating_sub(self.bytes));
+        let _ = self.sum.fetch_update(AcqRel, Acquire, less);
+        let _ = self.sums.bytes.fetch_update(AcqRel, Acquire, less);
+        if LENT_BY_CACHE.load(Relaxed) > 0 {
+            publish_borrowed_from_cache();
+        }
+    }
+}
+
 /// A vector's capacity at its first allocation, as `Vec` takes it: eight
 /// items of a byte, four of up to a kibibyte, else one (ledger L-2622).
 const fn first_capacity<T>() -> usize {
@@ -1163,10 +1187,11 @@ impl RefusalLines {
 
 /// Milliseconds since this process first asked. A direct clock read, as
 /// `algo::run::phase_clock` is: it decides only whether a refusal is
-/// written to the log, never an input to an answer, which is all the
-/// determinism lint guards.
+/// written to the log, and how long a batch is tried again where its
+/// statement gives a time for it, never an input to an answer, which is all
+/// the determinism lint guards.
 #[allow(clippy::disallowed_methods)]
-fn process_ms() -> u64 {
+pub(crate) fn process_ms() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     u64::try_from(EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -1293,6 +1318,58 @@ pub static GATHERINGS_DECLINED_BY_NOTE: [AtomicU64; 6] = [const { AtomicU64::new
 /// gathering no road gave up, a walk of relationships among them (ledger
 /// L-2636). Counted in [`STATEMENT_BOUND_REFUSALS`] too.
 pub static COLUMN_GATHERS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// What the gathers of columns that statements run hold now, in bytes: what
+/// they have read and not yet handed to who asked for it, whatever meter it is
+/// on. A gather of the warm's is not among them: it has no statement.
+pub static GATHERS_HELD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The most [`GATHERS_HELD_BYTES`] has stood at.
+pub static GATHERS_HELD_HIGHEST_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// WHAT A GATHER OF COLUMNS HOLDS, on its statement's meter from the first
+/// value to where it is handed over, and in [`GATHERS_HELD_BYTES`]: given back
+/// as this is dropped. A run of a split gather gave its charge back as it had
+/// read its ids, while its values stood waiting for the other runs' and to be
+/// joined and kept: a whole column of a label was then in the process and on
+/// nobody's meter, so the pool had room for the next statement's.
+#[derive(Debug, Default)]
+pub(crate) struct GatherHeld {
+    charge: Charge,
+    bytes: u64,
+}
+
+impl GatherHeld {
+    /// On the meter of the statement this thread runs, or carries.
+    pub(crate) fn new() -> GatherHeld {
+        GatherHeld::default()
+    }
+
+    /// Whether a meter counts it: what holds nothing for a statement is not
+    /// sized.
+    pub(crate) fn counting(&self) -> bool {
+        self.charge.counting()
+    }
+
+    /// It holds `bytes` in all; an error as [`Charge::set`]'s.
+    pub(crate) fn set(&mut self, bytes: u64) -> Result<(), RunError> {
+        if bytes >= self.bytes {
+            let more = bytes - self.bytes;
+            let now = GATHERS_HELD_BYTES.fetch_add(more, Relaxed).saturating_add(more);
+            GATHERS_HELD_HIGHEST_BYTES.fetch_max(now, Relaxed);
+        } else {
+            GATHERS_HELD_BYTES.fetch_sub(self.bytes - bytes, Relaxed);
+        }
+        self.bytes = bytes;
+        self.charge.set(bytes)
+    }
+}
+
+impl Drop for GatherHeld {
+    fn drop(&mut self) {
+        GATHERS_HELD_BYTES.fetch_sub(self.bytes, Relaxed);
+    }
+}
 
 /// Count a gathering of columns given up at its share on `road`
 /// ([`GATHER_ROADS`]).
@@ -1635,6 +1712,7 @@ impl Holder {
     /// [`Holder::named`] with no name: the tests' own holders, which no
     /// adapter names.
     #[cfg(test)]
+    #[track_caller]
     fn new(
         kind: HolderKind,
         sums: &'static RealmSums,
@@ -1643,10 +1721,16 @@ impl Holder {
         (stoppable, refusable): (bool, bool),
         flag: Arc<AtomicBool>,
     ) -> Arc<Holder> {
+        assert!(
+            METERED_TEST_RUNS.load(Acquire),
+            "a test makes a meter and did not take `stmt_memory::alone()` first: what its meter holds is in every \
+             other test's pool"
+        );
         Self::named(kind, sums, realm, storm_key, (stoppable, refusable), flag, None)
     }
 
     /// `Holder::new` (the tests' own holders), named by its adapter (`name`).
+    #[cfg_attr(test, track_caller)]
     fn named(
         kind: HolderKind,
         sums: &'static RealmSums,
@@ -1689,6 +1773,8 @@ impl Holder {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(h.id, Arc::downgrade(&h));
+        #[cfg(test)]
+        who_holds::made(h.id, realm);
         h
     }
 
@@ -1861,6 +1947,20 @@ impl Holder {
                 publish_borrowed_from_cache();
             }
         }
+    }
+
+    /// `bytes` of what it holds are its own no longer and stand still: off
+    /// what its share is judged by, and on its realm's sum and the process's
+    /// until what it answers is dropped.
+    fn pass_on(&self, bytes: u64) -> OnTheTotal {
+        let mut gone = 0;
+        let _ = self.held.fetch_update(AcqRel, Acquire, |h| {
+            gone = h.min(bytes);
+            Some(h - gone)
+        });
+        // It doesn't leave with a refused statement.
+        self.unleave(gone);
+        OnTheTotal { sum: self.sum(), sums: self.sums, bytes: gone }
     }
 
     /// Count `bytes` it holds as leaving ([`LEAVING_BYTES`]): the sum first,
@@ -2242,6 +2342,12 @@ impl Holder {
         // sizing is never refused (ledger L-2534's review).
         let judged = refusal_pool();
         let share = self.share_of(judged);
+        if self.held() <= share {
+            return Ok(());
+        }
+        // What this thread keeps for speed alone goes before anything is
+        // refused for want of its room.
+        crate::memo_held::give_up_where(|| self.refused_by_its_share_at(self.held(), pool_held()));
         let held = self.held();
         if held <= share {
             return Ok(());
@@ -2646,6 +2752,8 @@ std::thread_local! {
 
 impl Drop for Holder {
     fn drop(&mut self) {
+        #[cfg(test)]
+        who_holds::ended(self.id, self.held(), self.peak());
         REGISTRY[self.id as usize % SHARDS]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2699,6 +2807,24 @@ std::thread_local! {
     /// The read this thread runs, or runs part of, that gives up at its
     /// statement's share ([`give_up_at_share`]).
     static GIVING_UP: std::cell::RefCell<Option<Arc<GivingUp>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A statement's share is this many times what its threads' memories of
+/// comprehensions may hold together ([`remembered_bound`]): they are charged
+/// to nobody, since a list in one is in a row as well and would count twice.
+const REMEMBERED_SHARE_PART: u64 = 16;
+
+/// The most one thread's memory of comprehensions holds, and the least it may:
+/// where no share bounds its statement, the most.
+const REMEMBERED_MOST: u64 = 64 * MIB;
+const REMEMBERED_LEAST: u64 = MIB;
+
+/// What one of `threads` threads of the statement running here may keep of the
+/// answers its comprehensions gave, in bytes.
+pub(crate) fn remembered_bound(threads: usize) -> u64 {
+    current_share().map_or(REMEMBERED_MOST, |share| {
+        (share / REMEMBERED_SHARE_PART / threads.max(1) as u64).clamp(REMEMBERED_LEAST, REMEMBERED_MOST)
+    })
 }
 
 /// Note on the meter of the statement this thread runs, or runs part of,
@@ -2930,7 +3056,7 @@ fn install(meter: Option<Arc<Holder>>) -> Installed {
 /// Run `f` with `key` as what the statements it runs on this thread are
 /// keyed by for the storm rule: the adapter's hash of the session's
 /// principal and the statement's digest. A statement stopped for memory
-/// three times in a minute is refused for a minute in its own realm alone
+/// three times in a minute is refused for [`STORM_REFUSED_MS`] in its own realm alone
 /// ([`set_stormed`]), so a driver's retry loop cannot drive a storm of stops.
 pub fn with_storm_key<R>(key: u64, f: impl FnOnce() -> R) -> R {
     struct Restore(u64);
@@ -2957,6 +3083,22 @@ pub fn with_statement_name<R>(name: Option<Arc<StatementName>>, f: impl FnOnce()
     let _restore = Restore(NAME.with(|n| n.replace(name)));
     f()
 }
+
+/// How long a kind of statement stopped for memory three times in a minute is
+/// refused, and what its refusal says to wait: ten seconds.
+///
+/// LONG ENOUGH that nothing of its kind runs meanwhile, and a kind stopped
+/// again within the minute is refused again at once: one stop in ten seconds
+/// is what a client's loop can drive. SHORT ENOUGH that a driver's managed
+/// transaction outlasts it. The drivers wait 1 s before the first retry and
+/// twice as long before each next, a fifth more or less, and begin no retry
+/// once 30 s have passed (neo4j-driver-core 6.2.0,
+/// `lib/internal/transaction-executor.js`: `DEFAULT_INITIAL_RETRY_DELAY_MS`,
+/// `DEFAULT_RETRY_DELAY_MULTIPLIER`, `DEFAULT_RETRY_DELAY_JITTER_FACTOR`,
+/// `DEFAULT_MAX_RETRY_TIME_MS`). They try at about 0, 1, 3, 7, 15 and 31 s,
+/// the fifth between 12 and 18: past the ten seconds, with one more behind it.
+/// A minute outlasted all of them.
+pub const STORM_REFUSED_MS: u64 = 10_000;
 
 /// The (realm, storm key) pairs refused at their start for now, as the
 /// server publishes them ([`set_stormed`]), and how many there are, read
@@ -3015,6 +3157,7 @@ impl Drop for Entered {
             // evaluation tells the meter it ended, and one that unwound past
             // that leaves nothing charged to a statement that has ended.
             LISTS.with(|l| l.borrow_mut().take());
+            COPIES.with(|c| c.borrow_mut().take());
             // And what it buffered in its transaction: the transaction's own
             // holder counts it from here (ledger L-2069).
             BUFFERED.with(|b| b.borrow_mut().take());
@@ -3203,6 +3346,7 @@ pub(crate) fn enter(graph: &crate::Graph, stoppable: bool, refusable: bool) -> R
     // The lists its expressions build are told to its meter as they grow,
     // their growth and their advances too (ledger L-2622).
     engram_cypher::set_list_meter(list_meter);
+    engram_cypher::set_copy_meter(copy_meter);
     engram_cypher::set_list_growth(engram_cypher::ListGrowth {
         grew: list_grew,
         advance: list_advance,
@@ -3438,6 +3582,33 @@ impl Charge {
             m.shrink(by);
         }
         self.bytes -= by;
+    }
+
+    /// What it holds is its statement's no longer, and on the process's sum
+    /// until what this answers is dropped ([`Holder::pass_on`]).
+    pub(crate) fn pass_on(&mut self) -> Option<OnTheTotal> {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.meter.as_ref().map(|m| m.pass_on(bytes))
+    }
+
+    /// Hold `more` for a memo ([`crate::memo_held`]), and whether: not where
+    /// the statement would hold more than three quarters of its share with
+    /// it. Nothing is asked of the statement here, no refusal and no
+    /// checkpoint, since it goes on as well without the memo.
+    pub(crate) fn hold_for_a_memo(&mut self, more: u64) -> bool {
+        let Some(m) = &self.meter else {
+            return true;
+        };
+        if m.refusable && STATEMENT_POOL.load(Acquire) != 0 {
+            let share = m.share_of(refusal_pool());
+            if m.held().saturating_add(more) > share - share / 4 {
+                return false;
+            }
+        }
+        m.grow(more);
+        note_step(Step::Structure, more);
+        self.bytes = self.bytes.saturating_add(more);
+        true
     }
 
     /// Hold `bytes` in all: the meter moved by the difference, and the
@@ -3931,12 +4102,52 @@ std::thread_local! {
     /// What the evaluation running on this thread holds in the lists it
     /// builds, charged to the statement's meter ([`list_meter`]).
     static LISTS: std::cell::RefCell<Option<Charge>> = const { std::cell::RefCell::new(None) };
+    /// What it copied into the maps and lists it holds ([`copy_meter`]).
+    static COPIES: std::cell::RefCell<Option<Charge>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The bytes a list value is counted at: its place in its list. A string is
 /// told as one value per 64 bytes of it, which this counts at about what it
 /// holds.
 const LIST_VALUE_BYTES: u64 = std::mem::size_of::<engram_cypher::Value>() as u64;
+
+/// The bytes evaluations make between two tellings of the meter by what keeps
+/// their values ([`Made`]): under it nothing is worth a meter's atomics.
+const MADE_FROM: usize = 256 * 1024;
+
+/// What the items of a projection made, on the statement's meter for as long
+/// as this lives. An evaluation gives back what it was charged as it ends. A
+/// row that streams through a WITH is sized nowhere else, so a value each WITH
+/// made larger than the last was held uncounted; and a projection that makes
+/// all its rows before a clause takes them had none of them sized until then,
+/// so a list a row, each far under the share, stood past it many times over.
+///
+/// Only what an evaluation MADE: a value passed through is the rows' that
+/// brought it, which are charged where they came from.
+#[derive(Default)]
+pub(crate) struct Made {
+    bytes: u64,
+    /// Of `bytes`, what the meter was told.
+    told: u64,
+    /// Boxed: the walk that holds this is on the stack once a clause.
+    charge: Option<Box<Charge>>,
+}
+
+impl Made {
+    /// `evaluate`, and what its value holds of its own kept charged: the meter
+    /// told at every [`MADE_FROM`] bytes, so what is untold is under that.
+    pub(crate) fn keep<T>(&mut self, evaluate: impl FnOnce() -> Result<T, RunError>) -> Result<T, RunError> {
+        let _ = engram_cypher::take_evaluation_made();
+        let out = evaluate()?;
+        let made = engram_cypher::take_evaluation_made();
+        self.bytes = self.bytes.saturating_add(made as u64);
+        if self.bytes - self.told >= MADE_FROM as u64 {
+            self.told = self.bytes;
+            self.charge.get_or_insert_with(|| Box::new(Charge::new())).set(self.bytes)?;
+        }
+        Ok(out)
+    }
+}
 
 /// What `engram_cypher` tells of the list values the evaluation running on
 /// this thread holds — `range()`, comprehensions, concatenations, a list a
@@ -3947,9 +4158,25 @@ const LIST_VALUE_BYTES: u64 = std::mem::size_of::<engram_cypher::Value>() as u64
 /// held, as the evaluator's own allowance counts it; one kept in a row is
 /// counted again by that row's checkpoint. No meter on the thread, nothing.
 fn list_meter(values: usize) -> Result<(), engram_cypher::EvalError> {
-    LISTS.with(|l| {
+    let bytes = (values as u64).saturating_mul(LIST_VALUE_BYTES);
+    evaluation_holds(&LISTS, bytes)
+}
+
+/// The bytes the evaluation running on this thread copied into the maps and
+/// lists it holds (`engram_cypher::set_copy_meter`, ledger L-2762), charged
+/// as its lists are ([`list_meter`]), beside them.
+fn copy_meter(bytes: usize) -> Result<(), engram_cypher::EvalError> {
+    evaluation_holds(&COPIES, bytes as u64)
+}
+
+/// `bytes` in all of the evaluation running on this thread, held in `on`.
+fn evaluation_holds(
+    on: &'static std::thread::LocalKey<std::cell::RefCell<Option<Charge>>>,
+    bytes: u64,
+) -> Result<(), engram_cypher::EvalError> {
+    on.with(|l| {
         let mut l = l.borrow_mut();
-        if values == 0 {
+        if bytes == 0 {
             *l = None;
             return Ok(());
         }
@@ -3966,7 +4193,7 @@ fn list_meter(values: usize) -> Result<(), engram_cypher::EvalError> {
             return Ok(());
         }
         let charge = l.get_or_insert_with(Charge::new);
-        charge.set_as((values as u64).saturating_mul(LIST_VALUE_BYTES), Step::List).map_err(|e| match e {
+        charge.set_as(bytes, Step::List).map_err(|e| match e {
             RunError::StatementMemory { held_mb } => {
                 counted!("graph.a list an expression built past its statement's share was refused");
                 engram_cypher::EvalError::StatementMemory { held_mb }
@@ -5056,23 +5283,160 @@ pub fn with_statement_charge_for_test<R>(
     answer
 }
 
-/// A statement's meter of `realm` for a test of a place that charges it,
-/// run under [`with_meter`]: what its peak reads back.
+/// Held by the one test of this binary that has a meter, from before it makes
+/// one until the last is gone ([`alone`]).
 #[cfg(test)]
+static METERED_TESTS: Mutex<()> = Mutex::new(());
+
+/// Whether a test holds [`METERED_TESTS`]: a meter made while none does is
+/// refused (`Holder::new`), so a test that forgets it fails when it runs by
+/// itself, and not now and then in another test's place.
+#[cfg(test)]
+static METERED_TEST_RUNS: AtomicBool = AtomicBool::new(false);
+
+/// A test's hold of the process's figures ([`alone`]).
+#[cfg(test)]
+pub(crate) struct Alone {
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for Alone {
+    fn drop(&mut self) {
+        // Before the lock goes: a field is dropped after this.
+        METERED_TEST_RUNS.store(false, Release);
+    }
+}
+
+/// THE FIGURES A METER MOVES ARE THE PROCESS'S: the pool, the share's floor,
+/// and the sums every statement's bytes are in. A test that sets a pool of 8
+/// MiB and one of another module that holds one under a meter of its own spoil
+/// each other. So every test that makes a meter, in whatever module, takes this
+/// first and holds it to its end, the meters it made dropped before it.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn alone() -> Alone {
+    let held = METERED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    METERED_TEST_RUNS.store(true, Release);
+    Alone { _held: held }
+}
+
+/// A statement's meter of `realm` for a test of a place that charges it,
+/// run under [`with_meter`]: what its peak reads back. The test holds
+/// [`alone`].
+#[cfg(test)]
+#[track_caller]
 pub(crate) fn test_meter(realm: u32) -> Arc<Holder> {
     Holder::new(HolderKind::Statement, realm_sums(realm), realm, 0, (true, true), Arc::new(AtomicBool::new(false)))
+}
+
+/// WHO HOLDS WHAT, asked by name: each meter made in a test build is noted with
+/// the test whose thread made it and the line that did; when a test of the
+/// process-wide figures fails, every meter that stood then, or had ended within
+/// two seconds before, is printed beside the totals.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // a test build's own notes, timed by the clock: nothing replays them
+mod who_holds {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::panic::Location;
+    use std::sync::{Mutex, Once, PoisonError};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone)]
+    struct Maker {
+        test: String,
+        at: &'static Location<'static>,
+        realm: u32,
+        since: Instant,
+    }
+
+    static STANDING: Mutex<BTreeMap<u64, Maker>> = Mutex::new(BTreeMap::new());
+    /// A meter that ended: its number, its maker, when, what it held then and
+    /// the most it had held.
+    type Gone = (u64, Maker, Instant, u64, u64);
+    static GONE: Mutex<VecDeque<Gone>> = Mutex::new(VecDeque::new());
+    static HOOK: Once = Once::new();
+
+    #[track_caller]
+    pub(super) fn made(id: u64, realm: u32) {
+        HOOK.call_once(|| {
+            let before = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                before(info);
+                if std::thread::current().name().is_some_and(|n| n.starts_with("stmt_memory::")) {
+                    say();
+                }
+            }));
+        });
+        let test = std::thread::current().name().unwrap_or("<a thread without a name>").to_string();
+        let maker = Maker { test, at: Location::caller(), realm, since: Instant::now() };
+        STANDING.lock().unwrap_or_else(PoisonError::into_inner).insert(id, maker);
+    }
+
+    pub(super) fn ended(id: u64, held: u64, peak: u64) {
+        let maker = STANDING.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        let Some(maker) = maker else { return };
+        let mut gone = GONE.lock().unwrap_or_else(PoisonError::into_inner);
+        if gone.len() == 4_096 {
+            gone.pop_front();
+        }
+        gone.push_back((id, maker, Instant::now(), held, peak));
+    }
+
+    fn say() {
+        let me = std::thread::current().name().unwrap_or_default().to_string();
+        let now = Instant::now();
+        let standing = STANDING.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let gone = GONE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        eprintln!(
+            "WHO {me}: totals statements={} results={} transactions={} leaving={} advance={}",
+            super::statement_bytes(),
+            super::result_bytes(),
+            super::transaction_bytes(),
+            super::leaving_bytes(),
+            super::advance_bytes()
+        );
+        for (id, m) in standing {
+            let h = super::REGISTRY[id as usize % super::SHARDS]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&id)
+                .and_then(std::sync::Weak::upgrade);
+            let (held, peak, leaving) = h.as_ref().map_or((0, 0, 0), |h| {
+                (h.held(), h.peak(), h.leaving.load(std::sync::atomic::Ordering::Acquire))
+            });
+            let whose = if m.test == me { "own" } else { "FOREIGN" };
+            eprintln!(
+                "WHO   {whose} standing held={held} peak={peak} leaving={leaving} realm={} since={}ms test={} at={}:{}",
+                m.realm,
+                now.duration_since(m.since).as_millis(),
+                m.test,
+                m.at.file(),
+                m.at.line()
+            );
+        }
+        for (_, m, when, held, peak) in gone {
+            if peak > 0 && m.test != me && now.duration_since(when) < Duration::from_secs(2) {
+                eprintln!(
+                    "WHO   FOREIGN ended {}ms ago held={held} peak={peak} realm={} test={} at={}:{}",
+                    now.duration_since(when).as_millis(),
+                    m.realm,
+                    m.test,
+                    m.at.file(),
+                    m.at.line()
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Process-wide figures: the tests here move them under one lock.
-    static LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn a_charge_moves_its_meter_and_gives_its_bytes_back_when_dropped() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = Holder::new(HolderKind::Statement, realm_sums(7), 7, 0, (true, true), Arc::new(AtomicBool::new(false)));
         with_meter(Some(Arc::clone(&h)), || {
             let mut c = Charge::new();
@@ -5088,7 +5452,7 @@ mod tests {
 
     #[test]
     fn a_stop_takes_a_running_statement_and_never_one_committing() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let flag = Arc::new(AtomicBool::new(false));
         let h = Holder::new(HolderKind::Statement, realm_sums(7), 7, 0, (true, true), Arc::clone(&flag));
         with_meter(Some(Arc::clone(&h)), || {
@@ -5108,7 +5472,7 @@ mod tests {
 
     #[test]
     fn a_statement_past_its_share_is_refused_by_its_own_figure() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let floor = STATEMENT_SHARE_FLOOR.swap(MIB, Relaxed);
         let pool = STATEMENT_POOL.swap(MIB, Relaxed);
         let h = Holder::new(HolderKind::Statement, realm_sums(9), 9, 0, (true, true), Arc::new(AtomicBool::new(false)));
@@ -5131,7 +5495,7 @@ mod tests {
     /// not as a refusal, and as leaving nothing more than the first counted.
     #[test]
     fn a_statement_past_its_share_is_refused_once_however_many_of_its_workers_meet_it() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let floor = STATEMENT_SHARE_FLOOR.swap(MIB, Relaxed);
         let pool = STATEMENT_POOL.swap(MIB, Relaxed);
         let h = Holder::new(HolderKind::Statement, realm_sums(9), 9, 0, (true, true), Arc::new(AtomicBool::new(false)));
@@ -5178,7 +5542,7 @@ mod tests {
     /// the statement's, as before. With no meter, nothing bounds it.
     #[test]
     fn a_gathering_gives_up_for_its_room_only_where_no_read_around_it_does() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let floor = STATEMENT_SHARE_FLOOR.swap(MIB, Relaxed);
         let pool = STATEMENT_POOL.swap(MIB, Relaxed);
         let h = Holder::new(HolderKind::Statement, realm_sums(9), 9, 0, (true, true), Arc::new(AtomicBool::new(false)));
@@ -5204,7 +5568,7 @@ mod tests {
     /// nothing declines nothing.
     #[test]
     fn a_gathering_noted_as_given_up_declines_one_as_large_and_not_one_that_fits() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let floor = STATEMENT_SHARE_FLOOR.swap(MIB, Relaxed);
         let pool = STATEMENT_POOL.swap(MIB, Relaxed);
         let v = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<String>>();
@@ -5269,7 +5633,7 @@ mod tests {
     /// the refusal where it was not.
     #[test]
     fn a_finished_read_is_a_read_unless_it_holds_past_its_share() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let floor = STATEMENT_SHARE_FLOOR.swap(MIB, Relaxed);
         let pool = STATEMENT_POOL.swap(MIB, Relaxed);
         let h = Holder::new(HolderKind::Statement, realm_sums(9), 9, 0, (true, true), Arc::new(AtomicBool::new(false)));
@@ -5338,7 +5702,7 @@ mod tests {
     /// it is counted; no other error is, and an answer is answered.
     #[test]
     fn a_statements_error_leaves_as_itself_and_every_refusal_for_memory_is_counted_once() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let counts = || {
             [
                 STATEMENT_BOUND_REFUSALS.load(Relaxed),
@@ -5419,7 +5783,7 @@ mod tests {
     /// not, alike.
     #[test]
     fn a_wrapped_denial_is_answered_as_the_denial_it_is() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let counted = || [STATEMENT_BOUND_REFUSALS.load(Relaxed), OTHER_MEMORY_REFUSALS.load(Relaxed)];
         let by_graph = || {
             Err::<(), RunError>(RunError::Graph(crate::GraphError::Forbidden(
@@ -5475,7 +5839,7 @@ mod tests {
     /// statement held: it walks.
     #[test]
     fn a_read_that_gave_up_reached_what_it_held_and_not_what_its_statement_held_beside_it() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let floor = STATEMENT_SHARE_FLOOR.swap(MIB, Relaxed);
         let pool = STATEMENT_POOL.swap(MIB, Relaxed);
         let h = Holder::new(HolderKind::Statement, realm_sums(9), 9, 0, (true, true), Arc::new(AtomicBool::new(false)));
@@ -5515,7 +5879,7 @@ mod tests {
     /// the figure is nothing.
     #[test]
     fn a_displacement_gives_back_what_its_row_was_charged_and_charges_the_row_taking_its_place() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = Holder::new(HolderKind::Statement, realm_sums(9), 9, 0, (true, true), Arc::new(AtomicBool::new(false)));
         let (first, second, after) = with_meter(Some(Arc::clone(&h)), || {
             let mut heap = Charge::new();
@@ -5539,7 +5903,7 @@ mod tests {
     /// address.
     #[test]
     fn a_shared_value_is_charged_with_the_first_kept_row_holding_it_and_given_back_with_the_last() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = Holder::new(HolderKind::Statement, realm_sums(9), 9, 0, (true, true), Arc::new(AtomicBool::new(false)));
         let items: Arc<Vec<engram_cypher::Value>> = Arc::new((0..1000).map(engram_cypher::Value::Int).collect());
         let list = engram_cypher::Value::List(Arc::clone(&items));
@@ -5583,7 +5947,7 @@ mod tests {
     /// let go.
     #[test]
     fn a_shared_value_inside_a_shared_value_is_charged_inside_it_once_and_held_by_its_outer_value_alone() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = Holder::new(HolderKind::Statement, realm_sums(9), 9, 0, (true, true), Arc::new(AtomicBool::new(false)));
         let items: Arc<Vec<engram_cypher::Value>> = Arc::new((0..1000).map(engram_cypher::Value::Int).collect());
         let inner = engram_cypher::Value::List(Arc::clone(&items));
@@ -5621,7 +5985,7 @@ mod tests {
     /// leaves the values held with the charge.
     #[test]
     fn a_shared_value_a_kept_row_holds_is_not_sized_again() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = Holder::new(HolderKind::Statement, realm_sums(9), 9, 0, (true, true), Arc::new(AtomicBool::new(false)));
         let items: Arc<Vec<engram_cypher::Value>> = Arc::new((0..1000).map(engram_cypher::Value::Int).collect());
         let addr = Arc::as_ptr(&items) as usize;
@@ -5711,7 +6075,7 @@ mod tests {
     /// as it ends, releases them (the server's PULL).
     #[test]
     fn a_result_dropped_for_memory_gives_its_bytes_back_with_its_rows() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let sums = realm_sums(11);
         let h = Holder::new(HolderKind::Result, sums, 11, 0, (true, false), Arc::new(AtomicBool::new(false)));
         h.grow(5 * MIB);
@@ -5744,7 +6108,7 @@ mod tests {
     /// is counted; the session's next message is told what it held.
     #[test]
     fn a_transaction_is_stopped_only_while_idle_and_its_stop_lets_go_of_what_it_held() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let sums = realm_sums(13);
         let h = Holder::new(HolderKind::Transaction, sums, 13, 0, (true, false), Arc::new(AtomicBool::new(false)));
         let txn = TxnCharge(Some(Arc::clone(&h)));
@@ -5778,7 +6142,7 @@ mod tests {
     /// which the memory line names apart from the builds.
     #[test]
     fn a_build_on_a_statements_thread_is_added_to_its_figure_for_the_reclaim_alone() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = test_meter(14);
         let look = || holders().into_iter().find(|l| l.id == h.id).expect("the statement is a holder");
         with_meter(Some(Arc::clone(&h)), || {
@@ -5808,7 +6172,7 @@ mod tests {
     /// ceiling with the block cache still above its floor.
     #[test]
     fn the_reclaim_line_refuses_the_largest_past_their_share_first_only_as_far_as_its_need_and_none_within_it() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         // A pool of a byte: every statement's share is the floor, 12 MiB,
         // however many realms other tests' statements run in.
         let floor = STATEMENT_SHARE_FLOOR.swap(12 * MIB, Relaxed);
@@ -5860,7 +6224,7 @@ mod tests {
     /// charge gives it back whatever releases them.
     #[test]
     fn a_result_whose_rows_were_released_counts_nothing_and_no_stop_takes_it() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let sums = realm_sums(15);
         let h = Holder::new(HolderKind::Result, sums, 15, 0, (true, false), Arc::new(AtomicBool::new(false)));
         h.grow(4 * MIB);
@@ -5938,7 +6302,7 @@ mod tests {
     /// answered as the share's refusal, and nothing of it is left leaving.
     #[test]
     fn a_full_pool_refuses_the_larger_borrower_and_answers_the_smaller_that_sized_first() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let (large, small) = (query(41, true), query(41, true));
         let (mut at_large, mut at_small) = (place(&large), place(&small));
@@ -5969,7 +6333,7 @@ mod tests {
     /// judged without them, is answered.
     #[test]
     fn the_largest_borrower_a_stop_may_not_take_is_refused_at_its_own_next_sizing() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let (large, small) = (query(43, false), query(43, true));
         let (mut at_large, mut at_small) = (place(&large), place(&small));
@@ -6002,7 +6366,7 @@ mod tests {
     /// no one; the statements in flight borrow its 4 MiB past its share.
     #[test]
     fn a_borrower_past_its_share_is_answered_while_the_pool_is_not_full() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 2 * MIB);
         let idle = [query(44, true), query(44, true), query(44, true)];
         let borrower = query(44, true);
@@ -6031,7 +6395,7 @@ mod tests {
     /// the refused one holds, is not full, and nobody else is refused.
     #[test]
     fn a_borrower_refused_and_still_unwinding_spares_a_second_statement() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(12 * MIB, 4 * MIB);
         let (first, second, third) = (query(42, true), query(42, true), query(42, true));
         let (mut at_first, mut at_second, mut at_third) = (place(&first), place(&second), place(&third));
@@ -6060,7 +6424,7 @@ mod tests {
     /// sizing; the first realm's borrower is refused at its next sizing.
     #[test]
     fn a_realm_within_its_part_is_never_refused_for_another_realms_borrowing() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let (borrower, within) = (query(45, true), query(46, true));
         let (mut at_borrower, mut at_within) = (place(&borrower), place(&within));
@@ -6084,7 +6448,7 @@ mod tests {
     /// sizing, and the other answered at its own.
     #[test]
     fn within_one_realm_the_borrower_is_refused_and_not_the_statement_within_its_share() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let principal = |key: u64| {
             Holder::new(HolderKind::Statement, realm_sums(47), 47, key, (true, true), Arc::new(AtomicBool::new(false)))
@@ -6112,7 +6476,7 @@ mod tests {
     /// next sizing.
     #[test]
     fn a_writer_that_took_effect_is_no_candidate_and_the_next_largest_refusable_excess_is_refused() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(6 * MIB, 2 * MIB);
         let (reader, writer, sizing) = (query(48, true), query(48, false), query(48, true));
         let (mut at_reader, mut at_writer, mut at_sizing) = (place(&reader), place(&writer), place(&sizing));
@@ -6138,7 +6502,7 @@ mod tests {
     /// meter's drop when no end came.
     #[test]
     fn leaving_returns_to_nothing_after_a_self_refusal() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(MIB, MIB);
         let h = query(49, true);
         let mut at = place(&h);
@@ -6169,7 +6533,7 @@ mod tests {
     /// them.
     #[test]
     fn leaving_returns_to_nothing_when_a_refusal_races_a_normal_end() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         // The end lands between the refusal counting it as leaving and the
         // refusal's move: the move is lost.
@@ -6220,7 +6584,7 @@ mod tests {
     /// its bytes off leaving, the meter still a holder.
     #[test]
     fn leaving_returns_to_nothing_when_a_refused_statement_panics() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let (refused, sizing) = (query(51, true), query(51, true));
         refused.grow(7 * MIB);
@@ -6257,7 +6621,7 @@ mod tests {
     /// line refuses it alone; asked again, the other, past its share too.
     #[test]
     fn the_reclaim_line_refuses_the_largest_excess_first_and_not_the_largest_holder() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(1500 * MIB, MIB);
         let alone = query(53, true);
         let (crowded, idle_a, idle_b) = (query(54, true), query(54, true), query(54, true));
@@ -6290,7 +6654,7 @@ mod tests {
     /// alone, which leaves the pool holding less than it; asked again, no one.
     #[test]
     fn the_lines_first_move_refuses_the_largest_excess_past_the_whole_pool_and_no_one_within_it() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(2000 * MIB, MIB);
         let alone = query(57, true);
         let (crowded, idle_a, idle_b) = (query(58, true), query(58, true), query(58, true));
@@ -6329,7 +6693,7 @@ mod tests {
     /// pool's choice and the line's, asked for a mebibyte, are X alone.
     #[test]
     fn the_line_and_a_full_pool_refuse_as_the_pool_without_the_cache_room_would() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(2000 * MIB, MIB);
         let room = STATEMENT_POOL_CACHE_ROOM.swap(1000 * MIB, Relaxed);
         let read = REFUSAL_POOL.swap(0, Relaxed);
@@ -6367,7 +6731,7 @@ mod tests {
     /// sizing refuses X, as the pool without the room would.
     #[test]
     fn a_full_pools_largest_excess_is_refused_at_its_own_sizing_though_within_its_published_share() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(2000 * MIB, MIB);
         let room = STATEMENT_POOL_CACHE_ROOM.swap(1000 * MIB, Relaxed);
         let read = REFUSAL_POOL.swap(0, Relaxed);
@@ -6405,7 +6769,7 @@ mod tests {
     /// full; asked for as much as it may, one more.
     #[test]
     fn the_lines_first_move_refuses_for_the_need_at_most() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(1000 * MIB, MIB);
         let read = REFUSAL_POOL.swap(0, Relaxed);
         let runaways: Vec<Arc<Holder>> = (65..68).map(|realm| query(realm, true)).collect();
@@ -6436,7 +6800,7 @@ mod tests {
     /// give up: the other is refused, and the read goes on.
     #[test]
     fn a_read_gives_up_only_when_the_pool_is_full_and_its_statement_is_the_largest_excess() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let (other, reader) = (query(52, true), query(52, true));
         let mut at_other = place(&other);
@@ -6471,7 +6835,7 @@ mod tests {
     /// expression builds, each a step larger than any kept so far.
     #[test]
     fn the_largest_step_of_each_kind_is_kept() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = query(55, true);
         let was: Vec<u64> = LARGEST_STEP_BYTES.iter().map(|s| s.load(Relaxed)).collect();
         let structure = was[Step::Structure as usize] + MIB;
@@ -6554,7 +6918,7 @@ mod tests {
     /// before it, 6 MiB, one step from the winner's own and never nothing.
     #[test]
     fn a_move_lost_to_a_stop_of_another_kind_leaves_a_reading_of_the_same_meter() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         for lost in CAUSES {
             for won in CAUSES.into_iter().filter(|&c| c != lost) {
                 let h = query(58, true);
@@ -6586,7 +6950,7 @@ mod tests {
     /// it held when that move landed, never the 8 MiB the lost one read.
     #[test]
     fn a_move_that_lands_after_one_lost_to_a_commit_reports_its_own_reading() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         for first in CAUSES {
             for won in CAUSES {
                 let h = query(58, true);
@@ -6617,7 +6981,7 @@ mod tests {
     /// and nothing of it is left counted as leaving.
     #[test]
     fn an_end_the_moment_after_a_stops_move_answers_what_stopped_it() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         for by in CAUSES {
             let h = query(56, true);
             h.grow(5 * MIB);
@@ -6666,7 +7030,7 @@ mod tests {
     /// the winner did.
     #[test]
     fn a_stop_of_another_kind_that_moves_first_leaves_its_own_cause() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         for lost in CAUSES {
             for won in CAUSES.into_iter().filter(|&c| c != lost) {
                 let h = query(57, true);
@@ -6721,7 +7085,7 @@ mod tests {
     /// found itself the largest excess, and was refused in its place.
     #[test]
     fn a_statement_refused_at_its_own_sizing_has_left_the_pool_before_another_can_pass_it_over() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let (large, small) = (query(71, true), query(71, true));
         let (mut at_large, mut at_small) = (place(&large), place(&small));
@@ -6764,7 +7128,7 @@ mod tests {
     /// before the ranking, it was refused for memory the larger had left.
     #[test]
     fn a_sizing_judges_itself_on_the_pool_as_it_stands_once_the_ranking_is_done() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let (large, small) = (query(72, true), query(72, true));
         let (mut at_large, mut at_small) = (place(&large), place(&small));
@@ -6802,7 +7166,7 @@ mod tests {
     /// first had left.
     #[test]
     fn a_sizing_refuses_another_only_on_the_pool_as_it_stands_once_the_ranking_is_done() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(12 * MIB, 4 * MIB);
         let (first, second, third) = (query(73, true), query(73, true), query(73, true));
         let (mut at_first, mut at_second, mut at_third) = (place(&first), place(&second), place(&third));
@@ -6841,7 +7205,7 @@ mod tests {
     /// MiB, and the pool holds the 1 MiB left of it; at its end, nothing.
     #[test]
     fn a_statement_a_stop_has_taken_counts_in_the_pool_until_it_lets_go_or_ends() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let (large, small) = (query(74, true), query(74, true));
         let (mut at_large, mut at_small) = (place(&large), place(&small));
@@ -6911,7 +7275,7 @@ mod tests {
     /// leaving.
     #[test]
     fn a_statement_refused_at_its_own_sizing_and_then_stopped_is_counted_as_leaving_once() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let (large, small) = (query(75, true), query(75, true));
         let mut at_large = place(&large);
@@ -6956,7 +7320,7 @@ mod tests {
     /// stop, and its own sizing's refusal is counted once.
     #[test]
     fn a_statement_stopped_as_its_own_sizing_refuses_it_is_counted_as_leaving_once() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(8 * MIB, 4 * MIB);
         let result = Holder::new(HolderKind::Result, realm_sums(77), 77, 0, (true, true), Arc::new(AtomicBool::new(false)));
         result.grow(9 * MIB);
@@ -7009,7 +7373,7 @@ mod tests {
     /// back at the one after. A buffer under 256 KiB grows uncharged.
     #[test]
     fn a_growing_buffers_old_capacity_is_held_on_it_until_its_hold_has_passed() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         set_governed();
         let h = test_meter(78);
         let (small, grown, old) = with_meter(Some(Arc::clone(&h)), || {
@@ -7040,7 +7404,7 @@ mod tests {
     /// full, and the statement is refused with the buffer as it was.
     #[test]
     fn a_growing_buffer_past_its_statements_share_is_refused_before_it_grows() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         set_governed();
         let _pool = Pool::of(2 * MIB, MIB);
         let (large, small) = (query(79, true), query(79, true));
@@ -7082,7 +7446,7 @@ mod tests {
     /// let go of. Summed, they were charged a thousand times over.
     #[test]
     fn a_thousand_lists_in_a_row_hold_their_old_buffers_once() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         set_governed();
         let h = test_meter(81);
         with_meter(Some(Arc::clone(&h)), || {
@@ -7105,7 +7469,7 @@ mod tests {
     /// size the other let go of.
     #[test]
     fn two_lists_alive_at_once_hold_both_their_old_buffers() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         set_governed();
         let h = test_meter(82);
         with_meter(Some(Arc::clone(&h)), || {
@@ -7127,7 +7491,7 @@ mod tests {
     /// and nothing once the buffer has grown.
     #[test]
     fn a_growing_buffers_copy_is_an_advance_until_it_is_made() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         set_governed();
         let h = test_meter(83);
         let during = std::rc::Rc::new(std::cell::Cell::new(0i64));
@@ -7150,7 +7514,7 @@ mod tests {
     /// the end; and two threads of it, a thousand guards each, leave nothing.
     #[test]
     fn two_builders_of_one_statement_tell_their_own_advances() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = test_meter(84);
         let (mut a, mut b) = (AdvanceTold::to(Some(Arc::clone(&h))), AdvanceTold::to(Some(Arc::clone(&h))));
         for (which, told, sum) in [(0, 8, 8), (1, 5, 13), (0, 4, 9), (1, 1, 5), (0, 0, 1), (1, 0, 0)] {
@@ -7178,7 +7542,7 @@ mod tests {
     /// one correction of 1,000 bytes is counted.
     #[test]
     fn an_advance_left_told_comes_off_with_its_statement_as_a_correction() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let (n0, b0) = (ADVANCE_CORRECTIONS.load(Acquire), ADVANCE_CORRECTED_BYTES.load(Acquire));
         let h = test_meter(85);
         h.move_advance(1_000);
@@ -7192,7 +7556,7 @@ mod tests {
     /// refused; 1 MiB leaves the pool's reckoning, the old buffers stay in it.
     #[test]
     fn a_refused_statements_old_buffers_stay_counted_at_its_refusal() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = query(86, true);
         let mut at = place(&h);
         at.set(MIB).expect("within any share");
@@ -7230,6 +7594,7 @@ mod tests {
     /// give it back.
     #[test]
     fn with_no_governor_no_old_buffer_is_held() {
+        let _held = alone();
         let h = test_meter(87);
         drop(h.grew_where(512 * 1024, MIB, false));
         assert_eq!(h.held(), 0, "an old buffer was held where no governor gives it back");
@@ -7245,7 +7610,7 @@ mod tests {
     /// never out of what the pool holds.
     #[test]
     fn a_charge_in_advance_is_room_no_other_statement_is_granted() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(2 * MIB, MIB);
         let (ahead, other) = (query(88, true), query(88, true));
         let mut told = AdvanceTold::to(Some(Arc::clone(&ahead)));
@@ -7269,6 +7634,7 @@ mod tests {
     /// 1,024 items of nothing told all the same.
     #[test]
     fn a_kept_value_is_told_by_its_bytes_not_only_by_its_count() {
+        let _held = alone();
         let h = test_meter(89);
         let behind = with_meter(Some(Arc::clone(&h)), || {
             let mut kept = KeptCharge::new();
@@ -7301,7 +7667,7 @@ mod tests {
     /// new when it is taken over.
     #[test]
     fn a_handover_moves_a_charge_and_not_the_sum() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = test_meter(92);
         let (before, after, kept) = with_meter(Some(Arc::clone(&h)), || {
             let (mut a, mut b) = (KeptCharge::new(), KeptCharge::new());
@@ -7337,7 +7703,7 @@ mod tests {
     /// item may come to tell them.
     #[test]
     fn a_handover_tells_what_is_untold_past_a_step() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let h = test_meter(95);
         let (untold, told, kept) = with_meter(Some(Arc::clone(&h)), || {
             let (mut a, mut b) = (KeptCharge::new(), KeptCharge::new());
@@ -7357,7 +7723,7 @@ mod tests {
     /// go of after, the merge stood at 12 MiB and was refused.
     #[test]
     fn two_partials_of_four_tenths_of_a_share_are_answered() {
-        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = alone();
         let _pool = Pool::of(10 * MIB, 10 * MIB);
         let q = query(94, true);
         let merged = with_meter(Some(Arc::clone(&q)), || {

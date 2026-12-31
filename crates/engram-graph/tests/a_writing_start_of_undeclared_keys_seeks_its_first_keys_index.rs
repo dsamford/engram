@@ -1,5 +1,7 @@
 //! A writing statement's start whose map has several keys, none of them
-//! declared, is sought by its first key's undeclared index (ledger L-2480).
+//! declared, is sought by an undeclared key's index (ledger L-2480): its first
+//! key's, or the key's that names fewer (ledger L-2755, held in
+//! `a_map_of_several_keys_is_sought_by_the_narrowest.rs`).
 //!
 //! The matcher a writing statement takes (a MERGE, a MATCH that writes)
 //! found such a start by walking its label: a MERGE by a multi-key map with
@@ -34,10 +36,10 @@ use engram_graph::{Graph, GraphError, run_stmt};
 use engram_key::{Namespace, Realm};
 use engram_store::Store;
 
-const SOUGHT: &str = "interp.pattern map sought its first undeclared key's index";
-const LOST: &str = "interp.pattern map's first undeclared key lost to the walk";
+const SOUGHT: &str = "interp.pattern map sought an undeclared key's index";
+const LOST: &str = "interp.pattern map's undeclared keys lost to the walk";
 const UNSETTLED: &str =
-    "interp.pattern map's first undeclared key left to the walk: a writer whose rows are visible had not recorded them";
+    "interp.pattern map's undeclared keys left to the walk: a writer whose rows are visible had not recorded them";
 const WALKED: &str = "interp.seed walked its label";
 const BUILDS: &str = "graph.range index builds";
 const GETS: &str = "store.gets";

@@ -60,7 +60,8 @@ fn graph() -> Graph {
 /// The names a listing answers, in its order.
 fn names(rows: &[Vec<Value>]) -> Vec<String> {
     rows.iter()
-        .map(|r| match &r[0] {
+        // `id`, which is null, stands first.
+        .map(|r| match &r[1] {
             Value::Str(s) => s.clone(),
             other => panic!("a name column holding {other:?}"),
         })
@@ -120,18 +121,19 @@ fn show_indexes_names_nothing_the_session_cannot_see() {
         types: Visibility { only: None, hidden: set(&["COVERT"]) },
         denied_props: set(&["salary"]),
     });
-    let indexes = run(&g, Some(&denied), "SHOW INDEXES");
+    let indexes = run(&g, Some(&denied), "SHOW INDEXES YIELD *");
     assert_eq!(
         names(&indexes),
         ["c_person_id", "ix_full_bio", "ix_knows_since", "ix_person_name", "ix_tri_name", "ix_vec_person"],
         "an index over a hidden label, among several labels too, a hidden type or a denied property, \
          among several properties too, is not listed"
     );
-    let constraints = run(&g, Some(&denied), "SHOW CONSTRAINTS");
+    let constraints = run(&g, Some(&denied), "SHOW CONSTRAINTS YIELD *");
     assert_eq!(names(&constraints), ["c_knows_since", "c_person_id"]);
     for listing in [&indexes, &constraints] {
+        // Inside a text too: the statement that would make a rule names all it is over.
         for hidden in ["Secret", "COVERT", "salary"] {
-            assert!(!strings(listing).iter().any(|s| s == hidden), "`{hidden}` is named: {listing:?}");
+            assert!(!strings(listing).iter().any(|s| s.contains(hidden)), "`{hidden}` is named: {listing:?}");
         }
     }
 
@@ -219,9 +221,9 @@ fn show_indexes_hides_a_vector_filter_column_and_a_sparse_index_the_session_cann
         "a vector index whose filter column is denied, a sparse index over a hidden label, over a denied \
          property or with a denied filter column, is not listed"
     );
-    let indexes = run(&g, Some(&denied), "SHOW INDEXES");
+    let indexes = run(&g, Some(&denied), "SHOW INDEXES YIELD *");
     for hidden in ["Secret", "salary"] {
-        assert!(!strings(&indexes).iter().any(|s| s == hidden), "`{hidden}` is named: {indexes:?}");
+        assert!(!strings(&indexes).iter().any(|s| s.contains(hidden)), "`{hidden}` is named: {indexes:?}");
     }
     // Each hides by what it holds alone: denied `salary`, the sparse index
     // over `Secret` is listed; hiding `Secret`, every index over a person is.

@@ -1,0 +1,45 @@
+# The properties read of a hop's relationships come from one read of each record
+# (ledger L-2777).
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-l2777-each-property-reads-its-records-again"
+gate = "D3"
+what = "a statement that reads two properties of a hop's relationships reads each record twice"
+file = "crates/engram-graph/src/rel_prop_filing.rs"
+old = '''
+        let (gathered, of_the_gather) = self.column_entries_gather_held(ColumnFamily::Rels, names, &lacking)?;
+'''
+new = '''
+        let (mut gathered, mut of_the_gather) = (Vec::new(), Vec::new());
+        for name in names {
+            let (column, held) = self.column_entries_gather_held(ColumnFamily::Rels, std::slice::from_ref(name), &lacking)?;
+            gathered.extend(column);
+            of_the_gather.extend(held);
+        }
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hops_relationship_properties_are_read_from_one_record"
+fn = "each_record_is_read_once_for_both_properties"
+expect = "records read for 600 relationships' two properties"
+
+[[canary]]
+name = "d3-l2777-what-the-first-property-lacks-is-read-for-all"
+gate = "D3"
+what = "a property kept of fewer relationships than another takes the ones not read for absent"
+file = "crates/engram-graph/src/lib.rs"
+old = '''
+                } else if lacking != held.missing {
+'''
+new = '''
+                } else if lacking.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_hops_relationship_properties_are_read_from_one_record"
+fn = "what_each_property_lacks_is_read_whichever_was_kept"
+expect = "kept before"

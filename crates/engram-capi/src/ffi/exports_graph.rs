@@ -130,7 +130,7 @@ pub unsafe extern "C" fn engram_graph_node_set_properties(
 
 /// Delete a node. With `detach` 1 its relationships go with it; with 0, a
 /// node that still has relationships is refused
-/// (`ENGRAM_ERR_EXECUTION_FAILED`). `found` receives 0 when there is no
+/// (`ENGRAM_ERR_CONSTRAINT_VIOLATION`). `found` receives 0 when there is no
 /// such node.
 ///
 /// # Safety

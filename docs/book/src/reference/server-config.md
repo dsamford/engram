@@ -191,6 +191,7 @@ the boot report the missing ceiling, and `"production"` refuse it.
 | `constraint_epoch_cache` | `true` | `--no-constraint-epoch-cache` |
 | `expand_truncation` | `false`. **It changes answers** | `--expand-truncation` |
 | `bm25_by_default` | `true` | `--no-bm25-by-default` |
+| `fulltext_query_language` | `true` | `--fulltext-plain-words` sets it to `false` |
 
 ### Measurement levers
 
@@ -215,6 +216,8 @@ Each exists so that one mechanism can be measured against its own control. See
 | `exists_semi_seek` | `true` | `--no-exists-semi-seek` |
 | `sought_rows_from_columns` | `true` | `--no-sought-rows-from-columns` |
 | `trigram_indexes` | `true` | `--no-trigram-indexes` |
+| `relationship_indexes` | `true` | `--no-relationship-indexes` |
+| `composites_of_every_kind` | `true` | `--composites-of-strings-alone` sets it to `false` |
 | `bm25_scoring` | `true` | `--no-bm25` |
 | `planner_statistics` | `true` | `--no-planner-statistics` |
 | `hop_from_relationships` | `true` | `--no-hop-from-relationships` |
@@ -236,9 +239,21 @@ Each exists so that one mechanism can be measured against its own control. See
 | `whole_label_read_max` | `0`: the built-in 262,144, and not "no ceiling" | `--whole-label-read-max` |
 | `match_start_chunk` | `None`: the built-in 4,096 | `--match-start-chunk` |
 | `wide_column_mb` | `None`: the built-in 64 MiB | `--wide-column-mb` |
+| `index_order_page` | `true` | `--no-index-order-page` |
 | `agg_topk_before_project` | `true` | `--no-agg-topk` |
 | `const_projection_fold` | `true` | `--no-const-projection-fold` |
-| `prop_column_budget_mb` | `None`: the built-in 512 MiB. `Some(0)` turns the cache off | `--prop-column-budget-mb` |
+| `column_in_lookup` | `true` | `--no-column-in-lookup` |
+| `sorted_distinct_ids` | `true` | `--no-sorted-distinct-ids` |
+| `few_far_ends` | `true` | `--no-few-far-ends` |
+| `distinct_by_alias` | `true` | `--no-distinct-by-alias` |
+| `list_prelude` | `true` | `--no-list-prelude` |
+| `stage_conditions_early` | `true` | `--no-stage-conditions-early` |
+| `ordered_page_behind` | `true` | `--no-ordered-page-behind` |
+| `sorted_keys` | `true` | `--no-sorted-keys` |
+| `judged_by_batches` | `true` | `--no-judged-by-batches` |
+| `wait_by_price` | `true` | `--no-wait-by-price` |
+| `column_work_outside_lock` | `true` | `--no-column-work-outside-lock` |
+| `prop_column_budget_mb` | `None`: a sixteenth of the memory, at most 1 GiB. `Some(0)` turns the cache off | `--prop-column-budget-mb` |
 | `prop_column_round_members` | `None`: the built-in 65,536 | `--prop-column-round-members` |
 | `prop_column_epoch_currency` | `true` | `--no-prop-column-epoch-currency` |
 | `prop_column_restamp` | `false` | `--prop-column-restamp` |

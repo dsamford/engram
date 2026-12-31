@@ -125,6 +125,14 @@ fn a_chain_is_refused_at_every_length_for_what_it_is_refused_for_when_short() {
             "VariableTypeConflict",
         ),
         (
+            "a key that is no column of its own, beside an aggregate",
+            "MATCH (me:P)-[:K]->(you:P) RETURN <chain> AS v",
+            "me.age + count(*)",
+            1,
+            " + 0",
+            "AmbiguousAggregationExpression",
+        ),
+        (
             "a sum reused as a relationship",
             "WITH <chain> AS r MATCH ()-[r]->() RETURN r",
             "1 - 1",
@@ -152,14 +160,14 @@ fn a_chain_is_answered_at_every_length_as_it_is_when_short() {
     let cases = [
         (
             "one grouping key and an aggregate",
-            "MATCH (me:P)-[:K]->(you:P) RETURN <chain> AS v ORDER BY v",
+            "MATCH (me:P)-[:K]->(you:P) RETURN me.age AS mine, <chain> AS v ORDER BY v, mine",
             "me.age + count(*)",
             1,
             " + 0",
         ),
         (
             "an aggregate and then two grouping keys",
-            "MATCH (me:P)-[:K]->(you:P) RETURN <chain> AS v ORDER BY v",
+            "MATCH (me:P)-[:K]->(you:P) RETURN me.age AS mine, you.age AS yours, <chain> AS v ORDER BY v, mine, yours",
             "count(*) + me.age + you.age",
             2,
             " + 0",

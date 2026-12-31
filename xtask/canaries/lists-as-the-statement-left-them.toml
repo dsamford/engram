@@ -1,0 +1,145 @@
+# What a list, a map or a path holds is read as the statement has left it.
+
+[[canary]]
+name = "d3-a-list-is-handed-on-as-it-was-gathered"
+gate = "D3"
+what = "after a writing clause a row's list, map or path is handed to the clauses after with its nodes as they were gathered, without what the clause wrote to them"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                    let read = reads_more_than_identity(&demand, name, false);
+'''
+new = '''
+                    let read = reads_more_than_identity(&demand, name, false) && name.is_empty();
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_list_holds_is_read_as_the_statement_left_it"
+fn = "a_list_is_read_after_a_write_as_the_name_is"
+expect = "is not answered as"
+
+[[canary]]
+name = "d3-a-rows-list-is-read-as-its-clause-found-it"
+gate = "D3"
+what = "a CALL's body, a FOREACH or a SET item reads its row's list with its nodes as they stood when the clause began, so it writes over what an earlier row wrote"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if !holds_others(v) || !reads.iter().any(|r| r.of_name(name)) {
+'''
+new = '''
+            if !holds_others(v) || !reads.iter().any(|r| r.of_name(name)) || now > 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_list_holds_is_read_as_the_statement_left_it"
+fn = "a_second_write_is_made_from_the_firsts_value"
+expect = "a second write lost the first"
+
+[[canary]]
+name = "d3-a-list-is-gone-through-for-every-row"
+gate = "D3"
+what = "a list the rows of a writing clause share is gone through from end to end for each of them, whatever was written: a statement over a long list takes the square of its length"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        let written = if first { None } else { STATEMENT_WRITES.with(|w| w.borrow().since(self.at)) };
+'''
+new = '''
+        let written = if first || self.holds { None } else { STATEMENT_WRITES.with(|w| w.borrow().since(self.at)) };
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_list_holds_is_read_as_the_statement_left_it"
+fn = "a_long_list_costs_what_was_written_and_not_its_length"
+expect = "a row went through the whole list for what one row wrote"
+
+[[canary]]
+name = "d3-a-merges-pattern-is-asked-of-the-row-as-it-was"
+gate = "D3"
+what = "a MERGE's own pattern reads its row as the clause found it, without what an earlier row's items wrote, and matches what it should create"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        for reads in &pattern_reads {
+'''
+new = '''
+        for reads in pattern_reads.iter().skip(usize::MAX) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "what_a_list_holds_is_read_as_the_statement_left_it"
+fn = "a_second_write_is_made_from_the_firsts_value"
+expect = "a second write lost the first"
+
+[[canary]]
+name = "d3-a-name-that-holds-a-node-is-marked-as-holding-none"
+gate = "D3"
+what = "a name bound to a list or a map with a node in it is taken for one made of a client's parameters, and its node is read as it was gathered"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Expr::Var(v) => plain.contains(v),
+'''
+new = '''
+        Expr::Var(v) => plain.contains(v) || !v.is_empty(),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_of_a_clients_parameters_is_not_looked_through"
+fn = "what_may_hold_a_node_is_read_anew_beside_a_clients_rows"
+expect = "a node that a value held was not read anew"
+
+[[canary]]
+name = "d3-every-callers-parameter-is-taken-for-a-clients"
+gate = "D3"
+what = "a parameter a caller of the engine made is taken to hold no node, though it holds one the statement writes"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+        Expr::Param(p) => crate::params_are_a_clients() && !p.starts_with('\u{0}'),
+'''
+new = '''
+        Expr::Param(p) => (crate::params_are_a_clients() || !p.is_empty()) && !p.starts_with('\u{0}'),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_of_a_clients_parameters_is_not_looked_through"
+fn = "a_node_in_a_callers_parameter_is_read_anew"
+expect = "a node in a caller's parameter was not read anew"
+
+[[canary]]
+name = "d3-the-server-does-not-say-its-parameters-are-a-clients"
+gate = "D3"
+what = "the server runs a client's statement without saying whose its parameters are, so every row a client sends to be written is looked through for nodes, a long list in it to its end"
+file = "crates/engram-bolt/src/server.rs"
+old = '''
+        let run = || engram_graph::with_a_clients_params(|| self.run_traced_inner(graph, parsed, params, trace, query));
+'''
+new = '''
+        let run = || self.run_traced_inner(graph, parsed, params, trace, query);
+'''
+
+[[canary.must_fail]]
+package = "engram-bolt"
+test = "a_clients_rows_are_written_without_a_look_through_them"
+fn = "a_clients_rows_are_written_without_a_look_through_them"
+expect = "a client's rows were looked through for nodes"
+
+[[canary]]
+name = "d3-a-foreachs-name-keeps-what-the-rows-was-known-to-hold"
+gate = "D3"
+what = "a FOREACH whose variable has the name of one of its row's is taken to go over a client's values, though its items are lists of nodes, and a node in one is read as it was gathered"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+                let of_the_row = plain.iter().filter(|n| *n != var);
+'''
+new = '''
+                let of_the_row = plain.iter().filter(|n| !n.is_empty());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_map_of_a_clients_parameters_is_not_looked_through"
+fn = "what_may_hold_a_node_is_read_anew_beside_a_clients_rows"
+expect = "a node that a value held was not read anew"

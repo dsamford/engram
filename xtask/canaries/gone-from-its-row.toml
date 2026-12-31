@@ -67,12 +67,10 @@ gate = "D3"
 what = "a statement that deletes its nodes and returns them answers no row for them"
 file = "crates/engram-graph/src/interp.rs"
 old = '''
-                    swallow_missing(graph.delete_node(id, *detach))?;
-                }
+                delete_of_rows(graph, *detach, exprs, params, &rows)?;
 '''
 new = '''
-                    swallow_missing(graph.delete_node(id, *detach))?;
-                }
+                delete_of_rows(graph, *detach, exprs, params, &rows)?;
                 rows.clear();
 '''
 

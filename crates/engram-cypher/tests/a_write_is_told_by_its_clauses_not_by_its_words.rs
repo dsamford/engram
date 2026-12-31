@@ -82,6 +82,9 @@ const NOT_WRITES: &[&str] = &[
     "CALL { CREATE (:Inner) } IN TRANSACTIONS",
     "MATCH (n) CALL { WITH n SET n.x = 1 } RETURN n",
     "MATCH (n:Item) RETURN n",
+    "MATCH SHORTEST 2 (a)-[:R]->+(b) RETURN b",
+    "MATCH ALL SHORTEST PATHS (a)-[:R]->+(b) RETURN b",
+    "MATCH (a) ((x)-[r:R]->(y) WHERE x.set < y.set){2,5} (b) RETURN r",
 ];
 
 #[test]

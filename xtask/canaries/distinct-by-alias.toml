@@ -1,0 +1,39 @@
+# RETURN DISTINCT n.k AS k ORDER BY k, over a hop (pipeline.rs, distinct_over_chain).
+
+[[canary]]
+name = "d3-a-distinct-is-ordered-by-the-node-its-column-hides"
+gate = "D3"
+what = "in RETURN DISTINCT n.k AS n ORDER BY n.k the key is taken for the node's property, though n is the column there: a statement that has no answer gets one"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+    if orders_by_a_column_named_as_a_var(proj, false, is_bound) {
+        return None;
+'''
+new = '''
+    if orders_by_a_column_named_as_a_var(proj, false, is_bound) && chain.vars.is_empty() {
+        return None;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_distinct_is_ordered_by_the_names_of_its_items"
+fn = "a_column_hides_the_node_it_is_named_as"
+expect = "ordered by the node the column hides"
+
+[[canary]]
+name = "d3-a-distinct-by-its-items-name-is-left-to-the-rows"
+gate = "D3"
+what = "a DISTINCT over a hop ordered by an item's name is answered a row at a time, where the same one ordered by the item is answered in columns"
+file = "crates/engram-graph/src/pipeline.rs"
+old = '''
+            && proj.items.iter().any(|it| it.alias.as_ref() == Some(v)))
+'''
+new = '''
+            && proj.items.iter().any(|it| it.alias.as_ref() == Some(v) && it.expr == o.expr))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_distinct_is_ordered_by_the_names_of_its_items"
+fn = "drawn_statements_are_answered_as_the_general_plan_does"
+expect = "left to the general plan"

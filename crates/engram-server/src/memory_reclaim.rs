@@ -57,7 +57,8 @@
 //!   target.
 //!   Then the first tier, for what the refusals left, what costs
 //!   a re-read and no rebuild: the adjacency tables and label memberships
-//!   built for no statement and sought by none since, the block cache's
+//!   built for no statement and sought by none since, the parsed statements
+//!   the workers keep, but those that run, the block cache's
 //!   target down to its floor, the imported identities, and the index copies
 //!   the store loaded from its graphs' sidecars that nothing holds, every
 //!   tenant's. Then the running statements holding more than their share of
@@ -119,7 +120,7 @@
 //!   retryable error; at 97% any holder, without waiting; at 98% and rising,
 //!   every statement running. A statement is weighed with what the builds its
 //!   threads run reserved. A kind of statement stopped three times in a
-//!   minute is refused in its realm for the next minute ([`Storms`]). Only
+//!   minute is refused in its realm for ten seconds ([`Storms`]). Only
 //!   then, or while statements are refused for want of the pool with nothing
 //!   cold left, does the last tier go: the declared indexes no statement has
 //!   sought within the hot window, then hot structures of 64 MiB or more.
@@ -238,12 +239,15 @@ const STOP_FLOOR_BYTES: u64 = 64 * MIB;
 /// memory to go: one second.
 const STOP_WAIT: u64 = 10;
 
-/// Wakes in a minute, the storm rule's window and its refusal.
+/// Wakes in a minute, the storm rule's window.
 const MINUTE: u64 = 600;
 
 /// Stops of one kind of statement in its realm within a minute that have
-/// its kind refused for the next minute.
+/// its kind refused for [`STORM_REFUSED`].
 const STORM_STOPS: usize = 3;
+
+/// Wakes a kind is refused for: what its refusal tells the client to wait.
+const STORM_REFUSED: u64 = engram_graph::stmt_memory::STORM_REFUSED_MS * MINUTE / 60_000;
 
 /// Wakes after a reclaim step within which the block cache's target is not
 /// raised again: thirty seconds (ledger L-2055's second cycle, where the
@@ -593,7 +597,7 @@ fn first_tier_holds(
     });
     let unread = unread
         .iter()
-        .map(|(_, _, u)| u.adjacency.saturating_add(u.memberships))
+        .map(|(_, _, u)| u.adjacency.saturating_add(u.memberships).saturating_add(u.outdated))
         .fold(0u64, u64::saturating_add);
     let copies = store.persisted_unheld_copies().iter().map(|c| c.4).fold(0u64, u64::saturating_add);
     room.saturating_add(unread)
@@ -1158,6 +1162,87 @@ fn held_by_builds() -> u64 {
     b.bytes.max(b.measured)
 }
 
+/// What the builds in flight reserved and what was published since the
+/// governor's last sample: memory on its way that no sample shows yet.
+fn landing() -> u64 {
+    engram_graph::builds_in_flight().bytes.saturating_add(MEMORY_PUBLISHED_SINCE_SAMPLE.load(Acquire))
+}
+
+/// What the structures let go of and sought since held when they went; and
+/// between the restore line and the reclaim's target (`in_band`) every
+/// declared index pending its rebuild, sought or not.
+fn let_go_and_awaited(in_band: bool) -> u64 {
+    let declared = if in_band {
+        engram_graph::declared_pending_let_go_bytes()
+    } else {
+        engram_graph::declared_sought_let_go_bytes()
+    };
+    declared
+        .saturating_add(engram_graph::adjacency_sought_let_go_bytes())
+        .saturating_add(engram_graph::undeclared_sought_let_go_bytes())
+}
+
+/// The room of the block cache's that statements hold
+/// ([`engram_graph::stmt_memory::BORROWED_FROM_CACHE`]).
+fn borrowed_from_the_cache() -> u64 {
+    engram_graph::stmt_memory::BORROWED_FROM_CACHE.load(Acquire)
+}
+
+/// Whether a build or a statement runs, anywhere in the process: every
+/// statement's meter is asked.
+fn a_build_or_a_statement_runs() -> bool {
+    held_by_builds() > 0 || engram_graph::stmt_memory::holders().iter().any(|h| h.kind == HolderKind::Statement)
+}
+
+/// What the process holds beside a [`Reclaimer`]'s own graphs, store and
+/// cache, in the figures its sums are netted with and its raises leave room
+/// for. Every one is the process's, and read through the reclaimer: one test
+/// of a sum reads what it set, whatever the tests beside it hold.
+#[derive(Clone, Copy)]
+struct Beside {
+    /// [`held_by_statements`].
+    statements: fn() -> u64,
+    /// [`held_by_builds`].
+    builds: fn() -> u64,
+    /// [`landing`].
+    landing: fn() -> u64,
+    /// [`let_go_and_awaited`].
+    awaited: fn(bool) -> u64,
+    /// [`borrowed_from_the_cache`].
+    borrowed: fn() -> u64,
+    /// What statements that ended freed of what a cache let go of before
+    /// ([`engram_graph::take_let_go_freed`]): taken as it is read.
+    freed: fn() -> u64,
+    /// [`a_build_or_a_statement_runs`].
+    works: fn() -> bool,
+}
+
+impl Beside {
+    /// The process as it is: what a server's reclaim reads.
+    const PROCESS: Beside = Beside {
+        statements: held_by_statements,
+        builds: held_by_builds,
+        landing,
+        awaited: let_go_and_awaited,
+        borrowed: borrowed_from_the_cache,
+        freed: engram_graph::take_let_go_freed,
+        works: a_build_or_a_statement_runs,
+    };
+
+    /// Nothing beside it: a test's, whose sample of memory is a number of
+    /// its own.
+    #[cfg(test)]
+    const NOTHING: Beside = Beside {
+        statements: || 0,
+        builds: || 0,
+        landing: || 0,
+        awaited: |_| 0,
+        borrowed: || 0,
+        freed: || 0,
+        works: || false,
+    };
+}
+
 /// The descent's pause (ledger L-2055): the falls of the last steps, the
 /// deepest rung the descent has taken from since memory was last at the
 /// restore line, and whether it is paused there.
@@ -1250,9 +1335,10 @@ impl Descent {
 
 /// The storm rule (ledger L-2056): one kind of statement — its principal's
 /// and its digest's, as the adapter keys it — stopped for memory three
-/// times in a minute in its realm is refused there for the next minute, so
+/// times in a minute in its realm is refused there for [`STORM_REFUSED`], so
 /// a driver's retry loop cannot drive a storm of stops, and no tenant's
-/// stops change another tenant's answers. Counted in wakes.
+/// stops change another tenant's answers. Its stops are counted on: the next
+/// within a minute of the last two has it refused again. Counted in wakes.
 #[derive(Debug, Default)]
 pub(crate) struct Storms {
     stops: BTreeMap<(u32, u64), VecDeque<u64>>,
@@ -1274,7 +1360,7 @@ impl Storms {
         if stops.len() < STORM_STOPS || self.refused.contains_key(&(realm, key)) {
             return false;
         }
-        self.refused.insert((realm, key), wake + MINUTE);
+        self.refused.insert((realm, key), wake + STORM_REFUSED);
         self.publish();
         true
     }
@@ -1370,6 +1456,12 @@ pub(crate) struct Reclaimer {
     /// loaded for graphs not open are reached through it alone.
     store: Store,
     cache: Option<Arc<engram_store::paged::BlockCache>>,
+    /// What the rest of the process holds.
+    beside: Beside,
+    /// The workers' parsed statements ([`Reclaimer::with_statements`]).
+    statements: Option<Arc<engram_cypher::StatementCache>>,
+    /// The wake at which they last had no more to give.
+    statements_spent_at: Option<u64>,
     wakes: u64,
     /// The wake of the last step taken.
     last_step: Option<u64>,
@@ -1457,6 +1549,9 @@ pub(crate) struct Reclaimer {
     /// what statements ending after a cache's let-go freed since is pushed
     /// against it.
     last_sample: Option<(u64, u64, u64)>,
+    /// Who asks for memory freed a second ago or longer, where it is short
+    /// and nobody works.
+    handed_back: crate::handed_back::HandedBack,
 }
 
 /// Write the lines naming the largest statements in flight now, beside the
@@ -1813,6 +1908,8 @@ struct GaveWay {
     unread_in_grace_structures: u64,
     /// The unread pass's take, summed.
     unread_total: u64,
+    /// The workers' parsed statements.
+    by_statements: u64,
     /// What the block cache's cut evicted, and of it what readers held.
     by_cache: u64,
     by_cache_held: u64,
@@ -1827,7 +1924,11 @@ struct GaveWay {
 impl GaveWay {
     /// All it let go of.
     fn alone(&self) -> u64 {
-        self.unread_total.saturating_add(self.by_cache).saturating_add(self.by_identities).saturating_add(self.by_copies)
+        self.unread_total
+            .saturating_add(self.by_statements)
+            .saturating_add(self.by_cache)
+            .saturating_add(self.by_identities)
+            .saturating_add(self.by_copies)
     }
 }
 
@@ -1866,6 +1967,9 @@ impl Reclaimer {
             graphs,
             store,
             cache,
+            beside: Beside::PROCESS,
+            statements: None,
+            statements_spent_at: None,
             wakes: 0,
             last_step: None,
             calm: 0,
@@ -1896,7 +2000,51 @@ impl Reclaimer {
             spill_sample: None,
             spill_given: 0,
             last_sample: None,
+            handed_back: crate::handed_back::HandedBack::default(),
         }
+    }
+
+    /// The workers' parsed statements are its to let go of too: `cache` is
+    /// one of the caches that share their budget, and answers for them all.
+    pub(crate) fn with_statements(mut self, cache: Option<Arc<engram_cypher::StatementCache>>) -> Reclaimer {
+        self.statements = cache;
+        self
+    }
+
+    /// The parsed statements, where they may be asked for some now: not
+    /// within [`RESTORE_QUIET`] of a step that took all there were. Under
+    /// pressure that stays, what the workers send all the time would be let
+    /// go of at every step and parsed again before the next, by each of them.
+    /// While the 95% steps are in force they are asked all the same: a parse
+    /// again is less than a statement stopped.
+    fn statements_to_ask(&self) -> Option<&engram_cypher::StatementCache> {
+        let due =
+            self.pressed || self.statements_spent_at.is_none_or(|at| self.wakes.saturating_sub(at) >= RESTORE_QUIET);
+        self.statements.as_deref().filter(|_| due)
+    }
+
+    /// Lets go of `need` bytes of the parsed statements, or of all none that
+    /// runs holds: what went.
+    fn let_go_of_statements(&mut self, need: u64) -> u64 {
+        let Some(cache) = self.statements_to_ask() else {
+            return 0;
+        };
+        // Where those asked hold what runs, and gave less for it, more are
+        // asked: twice as much each time, until all were.
+        let mut ask = usize::try_from(need).unwrap_or(usize::MAX);
+        let mut went = 0u64;
+        loop {
+            went = went.saturating_add(cache.give_back(ask).1 as u64);
+            if went >= need || ask >= cache.held_together().1 {
+                break;
+            }
+            ask = ask.saturating_mul(2);
+        }
+        if went < need {
+            self.statements_spent_at = Some(self.wakes);
+        }
+        counters::MEMORY_RECLAIMED_STATEMENT_CACHE_BYTES.fetch_add(went, Relaxed);
+        went
     }
 
     /// One wake, a sample after the governor's: move the use epoch on, read
@@ -1950,6 +2098,7 @@ impl Reclaimer {
         if restored {
             self.descent.clear();
         }
+        self.ask_for_freed(rss, ceiling, restored);
         if !at_or_above(rss, ceiling, MEMORY_HIGH_WATER_PCT) {
             self.stopped_since_high = false;
         }
@@ -1988,6 +2137,19 @@ impl Reclaimer {
         }
     }
 
+    /// What was freed and stands in the process's memory still, asked for once
+    /// a second where memory is short, `restored` not holding or a let-go yet
+    /// to show, and nobody works ([`crate::handed_back`]).
+    fn ask_for_freed(&mut self, rss: u64, ceiling: u64, restored: bool) {
+        let let_go = self.unshown.steps.iter().filter(|s| s.counting).map(|s| s.at_ms).max();
+        let short = !restored || let_go.is_some();
+        // Looked at only while it matters: it asks every statement's meter.
+        let works = short && (self.beside.works)();
+        let asks = self.wakes.is_multiple_of(RECLAIM_EVERY);
+        let seen = crate::handed_back::Seen { short, works, let_go, rss, ceiling, asks };
+        self.handed_back.wake(seen);
+    }
+
     /// Read what a running spill and its pass's release will give back
     /// ([`spill_gauge`]), and push what spills and passes gave back since the
     /// last wake onto the chain of let-go the process's memory has yet to
@@ -1999,9 +2161,10 @@ impl Reclaimer {
         let reading = self.store.take_spill_reading();
         let gauge = spill_gauge(&reading, now_ms);
         let given = reading.given_back;
+        let beside = self.beside;
+        let now = || (rss, (beside.statements)(), (beside.builds)());
         if given > 0 {
-            let (rss_at, statements_at, building_at) =
-                self.spill_sample.unwrap_or_else(|| (rss, held_by_statements(), held_by_builds()));
+            let (rss_at, statements_at, building_at) = self.spill_sample.unwrap_or_else(now);
             self.spill_given += 1;
             self.unshown.push_given("a spill and its pass", self.spill_given, now_ms, rss_at, given, statements_at, building_at);
             counters::MEMORY_SPILL_GIVEN_BACK_MB.fetch_add(given / MIB, Relaxed);
@@ -2020,10 +2183,9 @@ impl Reclaimer {
         // What statements ending after a cache let go of what they held freed
         // since the last wake: pending until memory shows it, from that
         // wake's sample.
-        let freed = engram_graph::take_let_go_freed();
+        let freed = (beside.freed)();
         if freed > 0 {
-            let (rss_at, statements_at, building_at) =
-                self.last_sample.unwrap_or_else(|| (rss, held_by_statements(), held_by_builds()));
+            let (rss_at, statements_at, building_at) = self.last_sample.unwrap_or_else(now);
             self.spill_given += 1;
             self.unshown.push_given(
                 "statements ending after their let-go",
@@ -2036,7 +2198,7 @@ impl Reclaimer {
             );
         }
         let held = gauge.0.saturating_add(gauge.1);
-        let sample = (rss, held_by_statements(), held_by_builds());
+        let sample = now();
         if held > 0 {
             self.spill_since_ms.get_or_insert(now_ms);
             self.spill_sample = Some(sample);
@@ -2068,12 +2230,28 @@ impl Reclaimer {
         held
     }
 
+    /// What is left of `need` once the built-in embedder gave its model back, of
+    /// `gave` bytes. It counts as given for the next samples too, as what refused
+    /// statements held does: memory that has not shown it yet is asked for no
+    /// second time.
+    fn less_the_model(&mut self, rss: u64, need: u64, gave: u64) -> u64 {
+        if gave > 0 {
+            self.refused.push((rss, gave, 0));
+        }
+        need.saturating_sub(gave)
+    }
+
     /// A wake's reclaim at or past the reclaim line, `rss` held of `ceiling`,
     /// once a step is due: what is past the reclaim's target, less what
     /// earlier steps and refusals have yet to show fall, is reclaimed,
     /// statements first.
     fn reclaim_past_the_line(&mut self, rss: u64, ceiling: u64) {
-        let need = self.need(rss, ceiling);
+        // The built-in embedder's model before anything else: a call that asks
+        // for it reads it again within a second.
+        let need = match self.need(rss, ceiling) {
+            0 => 0,
+            need => self.less_the_model(rss, need, crate::built_in::let_go()),
+        };
         let spill = self.spill_pending(rss, ceiling);
         if spill > 0 {
             // What the spill held back of this step, wholly or in part: the
@@ -2132,7 +2310,8 @@ impl Reclaimer {
             // refused: the statements past their share are those it refused
             // from and the rest.
             let unread = self.unread_holdings();
-            let first_tier = first_tier_holds(self.cache.as_deref(), &unread, &self.store);
+            let parsed = self.statements_to_ask().map_or(0, |c| c.held_together().1 as u64);
+            let first_tier = first_tier_holds(self.cache.as_deref(), &unread, &self.store).saturating_add(parsed);
             let short = if engram_graph::stmt_memory::lends_cache_room() { need.saturating_sub(first_tier) } else { need };
             let (first, also_after) = if short > 0 {
                 self.refuse_statements_first(rss, ceiling, short, past.saturating_sub(runaways))
@@ -2525,8 +2704,8 @@ impl Reclaimer {
             w.samples += 1;
             w.lowest = w.lowest.min(rss);
         }
-        let statements_now = held_by_statements();
-        let building_now = held_by_builds();
+        let statements_now = (self.beside.statements)();
+        let building_now = (self.beside.builds)();
         let mut falls: Vec<(u64, bool)> = Vec::new();
         self.watched.retain(|w| {
             if w.samples < OBSERVE_SAMPLES {
@@ -2729,7 +2908,7 @@ impl Reclaimer {
                 if left == 0 {
                     break;
                 }
-                if !matches!(rung, ReclaimRung::Adjacency | ReclaimRung::Memberships) {
+                if !matches!(rung, ReclaimRung::Columns | ReclaimRung::Adjacency | ReclaimRung::Memberships) {
                     continue;
                 }
                 let got = take_unread(unread, *rung, left);
@@ -2743,8 +2922,12 @@ impl Reclaimer {
         if unread_total > 0 {
             counters::MEMORY_RECLAIMED_UNREAD_BYTES.fetch_add(unread_total, Relaxed);
         }
+        // The parsed statements next: one that went is parsed again the next
+        // time it is sent, and nothing is read for it.
+        let by_statements = if left > 0 { self.let_go_of_statements(left) } else { 0 };
+        left = left.saturating_sub(by_statements);
         let (mut by_cache, mut by_cache_held) = (0u64, 0u64);
-        // No cut, and no cut remembered, where the unread pass covered the
+        // No cut, and no cut remembered, where what went before covered the
         // need.
         if let Some(c) = self.cache.as_ref().filter(|_| left > 0) {
             let (resident, target, floor) = (c.resident_bytes() as u64, c.target_bytes() as u64, c.floor_bytes() as u64);
@@ -2800,6 +2983,7 @@ impl Reclaimer {
             unread_in_grace,
             unread_in_grace_structures,
             unread_total,
+            by_statements,
             by_cache,
             by_cache_held,
             by_identities,
@@ -2823,6 +3007,7 @@ impl Reclaimer {
             unread_in_grace,
             unread_in_grace_structures,
             unread_total,
+            by_statements,
             by_cache,
             by_cache_held,
             by_identities,
@@ -2842,14 +3027,18 @@ impl Reclaimer {
         let mut hot_adjacency = 0u64;
         let adjacency = ReclaimRung::LADDER.iter().position(|r| *r == ReclaimRung::Adjacency).unwrap_or(2);
         let mut probed = false;
-        let mut cold = by_cache.saturating_add(by_copies).saturating_add(unread_total);
+        // Parsed statements are something cold where they came to a megabyte:
+        // the few parsed again since the last step are no reason to wait with
+        // a stop, nor is any while the 95% steps are in force.
+        let parsed = if self.pressed || by_statements < MIB { 0 } else { by_statements };
+        let mut cold = by_cache.saturating_add(by_copies).saturating_add(unread_total).saturating_add(parsed);
         if left > 0 {
             let held = self.holdings();
             let deepest = self.descent.deepest();
             // What statements, held results and open transactions hold now,
             // less what this wake refused, which is going: whether stopping
             // them could cover what is still past the target.
-            let statements = held_by_statements().saturating_sub(self.refused_now);
+            let statements = (self.beside.statements)().saturating_sub(self.refused_now);
             let declared = ReclaimRung::LADDER.len() - 1;
             let within = |i: usize| deepest.is_some_and(|d| i <= d);
             // THE COLD PASS: every rung but the declared indexes', as far as
@@ -3009,7 +3198,8 @@ impl Reclaimer {
         // whole, so a step lets go of up to one structure past its need, and
         // counted short, the next step would ask again of what the platform
         // has yet to show fall (`pending`).
-        let alone = by_rung.iter().fold(by_cache.saturating_add(by_identities), |a, b| a.saturating_add(*b));
+        let beside = by_cache.saturating_add(by_identities).saturating_add(by_statements);
+        let alone = by_rung.iter().fold(beside, |a, b| a.saturating_add(*b));
         let number = counters::MEMORY_RECLAIM_STEPS.fetch_add(1, Relaxed) + 1;
         if alone == 0 {
             // Nothing left to let go of: said once in a run of such steps.
@@ -3052,7 +3242,7 @@ impl Reclaimer {
         engram_observe::log_line!(
             "[engram-server] {} memory reclaim step #{number} at {} MiB of {} MiB: let go of {} MB for the {} MB past \
              the reclaim target — block cache {} MB{cache}, imported identities {} MB, undeclared indexes {} MB, \
-             property columns {} MB, adjacency tables {} MB, label memberships {} MB, declared indexes {} MB{}{}{}{}{}",
+             property columns {} MB, adjacency tables {} MB, label memberships {} MB, declared indexes {} MB{}{}{}{}{}{}",
             crate::unix_ms_tag(),
             mb(rss),
             mb(ceiling),
@@ -3108,6 +3298,7 @@ impl Reclaimer {
                 String::new()
             },
             if by_hot > 0 { format!("; {} MB of it hot", mb(by_hot)) } else { String::new() },
+            if by_statements > 0 { format!("; statement caches {} MB", mb(by_statements)) } else { String::new() },
             if probed { "; a probe of a paused descent" } else { "" }
         );
         engram_graph::stmt_memory::RECLAIMED_BYTES.fetch_add(alone, Relaxed);
@@ -3117,7 +3308,7 @@ impl Reclaimer {
         for w in &mut self.watched {
             w.overlapped = true;
         }
-        let (statements_at, building_at) = (held_by_statements(), held_by_builds());
+        let (statements_at, building_at) = ((self.beside.statements)(), (self.beside.builds)());
         self.watched.push(Watched {
             number,
             rss_at: rss,
@@ -3211,7 +3402,7 @@ impl Reclaimer {
                 held / MIB,
                 victim.realm,
                 if victim.storm_key != 0 { format!(" (kind {:016x})", victim.storm_key) } else { String::new() },
-                if stormed { "; its kind was stopped three times in a minute and is refused in its realm for a minute" } else { "" }
+                if stormed { "; its kind was stopped three times in a minute and is refused in its realm for ten seconds" } else { "" }
             );
         }
         // And at EVERY stop, a line naming what it took by the connection
@@ -3311,21 +3502,19 @@ impl Reclaimer {
             counters::MEMORY_CACHE_RESTORES_HELD.fetch_add(1, Relaxed);
             return false;
         }
-        if held_by_statements() >= of_ceiling(ceiling, RESTORE_STATEMENTS_BP) {
+        if (self.beside.statements)() >= of_ceiling(ceiling, RESTORE_STATEMENTS_BP) {
             counters::MEMORY_CACHE_RESTORES_HELD.fetch_add(1, Relaxed);
             return false;
         }
         // Nor while statements hold room the cache lent them at their sizings
         // (ledger L-2534): a raise takes that room back first, and the next
         // sizing would cut the cache again for it.
-        if engram_graph::stmt_memory::BORROWED_FROM_CACHE.load(Acquire) > 0 {
+        if (self.beside.borrowed)() > 0 {
             counters::MEMORY_CACHE_RESTORES_HELD.fetch_add(1, Relaxed);
             return false;
         }
         let unfilled = c.room_to_fill_bytes() as u64;
-        let building = engram_graph::builds_in_flight()
-            .bytes
-            .saturating_add(MEMORY_PUBLISHED_SINCE_SAMPLE.load(Acquire));
+        let building = (self.beside.landing)();
         // Nor the room of the declared indexes the reclaim let go of that
         // statements have sought since (batch 3p, E1): memory the process
         // holds again as soon as their rebuild fits. Counted in, the cache
@@ -3341,14 +3530,7 @@ impl Reclaimer {
         // In the band every declared index pending counts, sought or not:
         // the maintenance thread rebuilds them held under the same target,
         // so they have the room first (ledger L-2430).
-        let declared = if in_band {
-            engram_graph::declared_pending_let_go_bytes()
-        } else {
-            engram_graph::declared_sought_let_go_bytes()
-        };
-        let sought = declared
-            .saturating_add(engram_graph::adjacency_sought_let_go_bytes())
-            .saturating_add(engram_graph::undeclared_sought_let_go_bytes());
+        let sought = (self.beside.awaited)(in_band);
         // Nor the room the largest rise of the memory besides the cache within
         // ten seconds, over the last ten minutes, took past the band between
         // the reclaim's target and its line (ledger L-2390): the cache filled
@@ -3471,7 +3653,23 @@ fn most_first(held: &[u64]) -> Vec<usize> {
 /// realm across its graphs the same way, each asked in turn, those holding
 /// most first, with a [`Carry`]: the step lets go of less than one structure
 /// past `want`. The bytes nothing else held that went.
+///
+/// At the columns' rung the projections kept of the algorithms go first: they
+/// are kept beside the graphs, those of views of the past among them, and are
+/// split across the realms where they are kept
+/// (`engram_graph::algo::reclaim_kept_projections`).
 fn take_from(held: &[(Weak<Graph>, Realm, Reclaimable)], rung: ReclaimRung, want: u64, pass: Pass) -> u64 {
+    let projections = match (rung, pass) {
+        (ReclaimRung::Columns, Pass::Cold) => engram_graph::algo::reclaim_kept_projections(want).alone,
+        (ReclaimRung::Columns, Pass::Warm) => engram_graph::algo::reclaim_warm_kept_projections(want).alone,
+        (ReclaimRung::Columns, Pass::Hot) => engram_graph::algo::reclaim_hot_kept_projections(want).alone,
+        _ => 0,
+    };
+    projections.saturating_add(take_from_graphs(held, rung, want.saturating_sub(projections), pass))
+}
+
+/// [`take_from`], of what the graphs themselves hold.
+fn take_from_graphs(held: &[(Weak<Graph>, Realm, Reclaimable)], rung: ReclaimRung, want: u64, pass: Pass) -> u64 {
     let at = |r: &Reclaimable| match pass {
         Pass::Cold => r.at(rung),
         Pass::Warm => r.warm_at(rung),
@@ -3728,8 +3926,14 @@ pub(crate) fn memory_reclaim_clause(cache: Option<&engram_store::paged::BlockCac
     }
 }
 
-/// Held by a unit test that sets the process's memory figures, and by one whose
-/// index builds they would judge.
+/// Held by a unit test that sets the process's memory figures: a ceiling, a
+/// pool, a share, the kinds of statement refused, or that memory is short. And
+/// by one they would judge: whose index is built, whose statement holds a
+/// mebibyte or more, the least share a test here sets, that asks for a standby
+/// worker, or that boots a server, which starts a reclaim of its own where a
+/// ceiling is set. A refusal at the reclaim line takes the largest
+/// statement of the process, whoever runs it, and is then not the one its test
+/// is about.
 #[cfg(test)]
 pub(crate) static MEMORY_FIGURES_SET: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -3797,7 +4001,7 @@ mod tests {
         // Half of what each heavy tenant holds: the water-fill takes each of
         // them down to the level of two memberships, and no light one.
         let need = u64::from(HEAVY) * 2 * HEAVY_MEMBERSHIP;
-        let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+        let mut reclaimer = alone_over(Arc::clone(&held), &store, None);
         let t = std::time::Instant::now();
         reclaimer.step(1 << 30, need, 1 << 30);
         let took = t.elapsed();
@@ -3930,6 +4134,18 @@ mod tests {
             .fold((0, 0), |(n, b), (_, _, count, bytes)| (n + count, b + bytes))
     }
 
+    /// What the built-in embedder gave back is not asked for once more by a sample
+    /// that does not show it yet, nor counted once it does.
+    #[test]
+    fn what_the_built_in_embedder_gave_is_asked_for_once() {
+        let store = Store::new();
+        let mut reclaimer = alone_over(holder(&store, 1), &store, None);
+        let need = reclaimer.need(800 * MIB, 1000 * MIB);
+        assert_eq!(reclaimer.less_the_model(800 * MIB, need, 30 * MIB), 20 * MIB);
+        assert_eq!(reclaimer.need(800 * MIB, 1000 * MIB), 20 * MIB, "what the model gave back is asked for again");
+        assert_eq!(reclaimer.need(770 * MIB, 1000 * MIB), 20 * MIB, "what a sample shows is counted twice");
+    }
+
     /// THE STORE-WIDE TAKE AT 10,000 TENANTS, AGAINST A STORE. A step asked
     /// for more than every tenant's copies hold together — what real
     /// pressure asks, the cache aside — lets go of every one of them, and
@@ -3945,7 +4161,7 @@ mod tests {
         let _ = seed_copies(&store, TENANTS, 3);
         let (copies, total) = unheld(&store);
         assert_eq!(copies, 3 * TENANTS as usize, "the fixture");
-        let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut reclaimer = alone_over(holder(&store, 1), &store, None);
         let t = std::time::Instant::now();
         reclaimer.step(1 << 40, total + 1, 1 << 40);
         let took = t.elapsed();
@@ -4010,7 +4226,7 @@ mod tests {
             "{said}"
         );
 
-        let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut reclaimer = alone_over(holder(&store, 1), &store, None);
         reclaimer.step(1 << 40, total + 1, 1 << 40);
         assert_eq!(store.persisted_held_for_adoption(), (0, 0), "a reclaim kept a file held for adoption");
         assert_eq!(index_copies_no_seek_holds(&store), crate::IndexCopies::default());
@@ -4039,7 +4255,7 @@ mod tests {
         // At least a byte for every tenant, and many copies' worth.
         let need = u64::from(TENANTS) * 2;
         assert!(need > copy * 4 && need < total / 4, "the fixture: a need of several copies, every tenant a share");
-        let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut reclaimer = alone_over(holder(&store, 1), &store, None);
         reclaimer.step(1 << 40, need, 1 << 40);
         let freed = total - unheld(&store).1;
         assert!(freed >= need, "the step let go of {freed} bytes, short of the {need} it needed");
@@ -4080,7 +4296,7 @@ mod tests {
         );
         let need = u64::from(TENANTS) * 2;
         assert!(need > membership * 4, "the fixture: a need of several memberships");
-        let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+        let mut reclaimer = alone_over(Arc::clone(&held), &store, None);
         reclaimer.step(1 << 40, need, 1 << 40);
         let gone = graphs.iter().filter(|g| g.reclaimable().memberships == 0).count() as u64;
         let freed = gone * membership;
@@ -4126,6 +4342,35 @@ mod tests {
         engram_graph::set_build_reserved_hook_for_test(None);
         assert_eq!(graphs[0].declared_let_go(), 0, "the graph still held was not rebuilt");
         assert_eq!(graphs[1].declared_let_go(), 1, "a graph let go of during the pass was rebuilt into");
+    }
+
+    /// A test's reclaimer, over `graphs`, `store` and `cache`: it reads
+    /// nothing of what the process holds beside them ([`Beside::NOTHING`]).
+    /// The tests beside it build at any time, and an index published while a
+    /// test had a ceiling set stays in the process's figure, as no governor
+    /// samples here: with either in it, a sum or a raise is another's. A test
+    /// of what one of those figures does gives it one of its own, or names
+    /// the one it reads of the process and says why.
+    fn alone_over(
+        graphs: crate::GraphCache,
+        store: &Store,
+        cache: Option<Arc<engram_store::paged::BlockCache>>,
+    ) -> Reclaimer {
+        let mut r = Reclaimer::new(graphs, store.clone(), cache);
+        r.beside = Beside::NOTHING;
+        r
+    }
+
+    /// Whether `figure` reads what `parts` add up to, all of it once: at one
+    /// of a thousand readings the parts stood the same before and after it.
+    /// A build beside this test moves the process's between two readings, and
+    /// not between every two.
+    fn adds_up(figure: impl Fn() -> u64, parts: impl Fn() -> u64) -> bool {
+        (0..1_000).any(|_| {
+            let before = parts();
+            let read = figure();
+            read == before && parts() == before
+        })
     }
 
     /// The engine's thresholds of the reclaim's new rule (ledger L-2055),
@@ -4372,7 +4617,7 @@ mod tests {
     #[test]
     fn a_pending_let_go_holds_back_no_growth_and_only_its_three_seconds_at_the_high_water_mark() {
         let store = Store::new();
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone_over(holder(&store, 1), &store, None);
         // A ceiling every percentage of which is whole bytes: the high-water mark exactly.
         let ceiling = 50_000 * MIB;
         let target = pct_of(ceiling, MEMORY_RECLAIM_TARGET_PCT);
@@ -4493,7 +4738,7 @@ mod tests {
     #[test]
     fn past_95_percent_builds_stop_and_background_work_pauses() {
         let store = Store::new();
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone_over(holder(&store, 1), &store, None);
         let ceiling = 1000 * MIB;
         r.recent = [960, 958, 955].iter().map(|m| m * MIB).collect();
         assert_eq!(r.press(955 * MIB, ceiling), Press::default(), "falling past 95%: no press");
@@ -4562,6 +4807,82 @@ mod tests {
     }
 
     /// A [`cut_cache`] whose step was taken with the process at `rss`.
+    /// THE PARSED STATEMENTS GIVE WAY BEFORE THE BLOCK CACHE, as many as the
+    /// need asks, but none that runs; what went is parsed again to the same
+    /// answer; and once they had no more to give they are left thirty
+    /// seconds.
+    #[test]
+    fn the_parsed_statements_give_way_first_and_are_parsed_again_to_the_same_answer() {
+        let _scale = small_scale();
+        let store = Store::new();
+        let g = Graph::new(store.clone(), Realm(1), Namespace(1));
+        run(&g, "UNWIND range(0, 9) AS i CREATE (:Boat {k: i})");
+        let caches = engram_cypher::StatementCache::new(64, 1 << 20).within(1 << 30).sharing(2);
+        let caches: Vec<Arc<engram_cypher::StatementCache>> = caches.into_iter().map(Arc::new).collect();
+        let text = |i: usize| format!("MATCH (n:Boat) WHERE n.k >= {i} RETURN count(n) AS n");
+        let ask = |i: usize| {
+            let (stmt, hit) = caches[i % 2].parse_reporting((1, 1), &text(i)).expect("parsed");
+            (engram_graph::run_stmt(&g, &stmt, BTreeMap::new()).expect("answered").rows, hit)
+        };
+        let first: Vec<_> = (0..8).map(|i| ask(i).0).collect();
+        assert!(ask(3).1, "the control: one kept is not parsed again");
+        let (kept, bytes) = caches[0].held_together();
+        assert_eq!(kept, 8, "the premise: every statement is kept");
+        let mut r = alone_over(holder(&store, 1), &store, None).with_statements(Some(Arc::clone(&caches[0])));
+        // For a byte, one of each cache at the most.
+        let gave = r.give_way(1 << 30, 1);
+        assert!(gave.by_statements > 0 && gave.left == 0, "the parsed statements stayed under pressure: {gave:?}");
+        assert!(caches[0].held_together().0 >= 6, "more went than the need asked for");
+        // For all there are, with one that runs.
+        let runs = caches[1].parse((1, 1), &text(3)).expect("parsed");
+        let counted = || counters::MEMORY_RECLAIMED_STATEMENT_CACHE_BYTES.load(Relaxed);
+        let before = counted();
+        let gave = r.give_way(1 << 30, 1 << 30);
+        assert!(gave.by_statements > 0 && gave.by_statements < bytes as u64, "{gave:?}");
+        assert!(counted() >= before + gave.by_statements, "what went is on no count");
+        assert_eq!(caches[0].held_together().0, 1, "one that runs is held still, and nothing else");
+        drop(runs);
+        for (i, answer) in first.iter().enumerate() {
+            let (again, hit) = ask(i);
+            assert_eq!((&again, hit), (answer, i == 3), "statement {i} after it went");
+        }
+        // Spent, they are left for thirty seconds.
+        r.wakes += RESTORE_QUIET - 1;
+        assert_eq!(r.give_way(1 << 30, 1 << 30).by_statements, 0, "they were asked again at the next step");
+        r.wakes += 1;
+        assert!(r.give_way(1 << 30, 1 << 30).by_statements > 0);
+        assert_eq!(caches[0].held_together(), (0, 0));
+    }
+
+    /// WHERE MEMORY IS REALLY SHORT the parsed statements are not left alone
+    /// for their thirty seconds, and what little they give then holds back no
+    /// stop; and where the realm holding most runs all of its own, another's
+    /// are asked for, and not taken for spent.
+    #[test]
+    fn the_parsed_statements_are_asked_past_what_runs_and_while_memory_is_short() {
+        let _scale = small_scale();
+        let store = Store::new();
+        let cache = Arc::new(engram_cypher::StatementCache::new(64, 1 << 20).within(1 << 30).sharing(1).remove(0));
+        let parse = |realm: u32, i: usize| {
+            cache.parse((realm, 1), &format!("MATCH (n:Boat {{k: {i}}}) RETURN n.k AS k")).expect("parsed")
+        };
+        let run: Vec<_> = (0..12).map(|i| parse(1, i)).collect();
+        (0..4).for_each(|i| drop(parse(2, i)));
+        let mut r = alone_over(holder(&store, 1), &store, None).with_statements(Some(Arc::clone(&cache)));
+        let gave = r.give_way(1 << 30, 1);
+        assert!(gave.by_statements > 0, "a realm that runs all it holds stood before one that runs nothing");
+        assert_eq!(r.statements_spent_at, None, "they were taken for spent with some left");
+        assert!(r.give_way(1 << 30, 1 << 30).by_statements > 0);
+        assert_eq!(cache.held_together().0, run.len(), "those that run are held still, and nothing else");
+
+        parse(2, 0);
+        assert_eq!(r.give_way(1 << 30, 1 << 30).by_statements, 0, "the premise: spent, they are left alone");
+        r.pressed = true;
+        r.step(8 << 30, 1 << 30, 8 << 30);
+        assert_eq!(cache.held_together().0, run.len(), "they were left alone while memory is short");
+        assert!(r.nothing_cold, "a few kilobytes of parsed statements hold back a stop");
+    }
+
     fn cut_cache_at(tag: &str, rss: u64) -> CutCache {
         let dir = std::env::temp_dir().join(format!("engram-restore-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4575,7 +4896,7 @@ mod tests {
         run(&Graph::new(store.clone(), Realm(1), Namespace(1)), "MATCH (n:A) RETURN count(n.s) AS n");
         let resident = cache.resident_bytes() as u64;
         assert!(resident > CUT_FLOOR as u64, "the fixture: the cache holds {resident} bytes, not past its floor");
-        let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), Some(Arc::clone(&cache)));
+        let mut reclaimer = alone_over(holder(&store, 1), &store, Some(Arc::clone(&cache)));
         reclaimer.last_step = Some(reclaimer.wakes);
         reclaimer.step(rss, CUT_BUDGET as u64, RESTORE_CEILING);
         assert_eq!(cache.target_bytes(), CUT_FLOOR, "the fixture: the step cut the cache's target to its floor");
@@ -4626,6 +4947,13 @@ mod tests {
         let _scale = small_scale();
         let mut c = cut_cache("statements");
         c.reclaimer.wakes = RESTORE_QUIET;
+        // What statements hold is the process's, raised here by a tenth of the
+        // ceiling. Else only a statement metered under a ceiling moves it, and
+        // the lock keeps every large one out: none comes near a tenth.
+        c.reclaimer.beside = Beside {
+            statements: held_by_statements,
+            ..Beside::NOTHING
+        };
         let tenth = of_ceiling(RESTORE_CEILING, RESTORE_STATEMENTS_BP);
         engram_graph::stmt_memory::STATEMENT_BYTES.fetch_add(tenth, Relaxed);
         let held = restores_held();
@@ -4675,6 +5003,15 @@ mod tests {
                 && at_or_under(rss, RESTORE_CEILING, MEMORY_RECLAIM_TARGET_PCT),
             "the fixture: 72% is between the lines"
         );
+        // Two figures are the process's, each raised here for one hold: what
+        // statements hold, and what the declared indexes pending take. More of
+        // either only holds a raise the more, and the raise asked for at the
+        // end reads neither.
+        c.reclaimer.beside = Beside {
+            statements: held_by_statements,
+            awaited: let_go_and_awaited,
+            ..Beside::NOTHING
+        };
         c.reclaimer.wakes = RESTORE_QUIET;
         c.reclaimer.band_calm = RESTORE_AFTER - 1;
         assert!(!c.reclaimer.band_raise(rss, RESTORE_CEILING, true), "raised before memory had stayed in the band 5 s");
@@ -4704,7 +5041,9 @@ mod tests {
         engram_graph::DECLARED_PENDING_LET_GO_BYTES.fetch_sub(room, Relaxed);
         assert!(!with_pending, "raised into the room of the declared indexes pending their rebuild");
         assert_eq!(c.cache.target_bytes(), CUT_FLOOR, "the cache's target moved where no raise was due");
-        // Settled, open, quiet, calm: one raise, of a step and no more.
+        // Settled, open, quiet, calm: one raise, of a step and no more, with
+        // nothing beside it.
+        c.reclaimer.beside = Beside::NOTHING;
         let in_band = counters::MEMORY_CACHE_TARGET_RESTORES_IN_BAND.load(Relaxed);
         assert!(
             c.reclaimer.band_raise(rss, RESTORE_CEILING, true),
@@ -4729,6 +5068,7 @@ mod tests {
     #[test]
     fn raises_in_the_band_stop_at_the_room_under_the_reclaims_target() {
         let _scale = small_scale();
+        let _neighbour = neighbour();
         let line = pct_of(RESTORE_CEILING, MEMORY_RECLAIM_TARGET_PCT);
         for (tag, rss) in [
             ("room-low", pct_of(RESTORE_CEILING, MEMORY_RESTORE_PCT) + MIB),
@@ -4736,6 +5076,7 @@ mod tests {
             ("room-high", line - 2 * MIB),
         ] {
             let mut c = cut_cache_at(tag, pct_of(RESTORE_CEILING, MEMORY_LOW_WATER_PCT));
+            c.reclaimer.beside = Beside::NOTHING;
             c.reclaimer.wakes = RESTORE_QUIET;
             c.reclaimer.band_calm = RESTORE_AFTER;
             let mut raises = 0;
@@ -4819,7 +5160,7 @@ mod tests {
         let store = Store::new();
         let ceiling = 1024 * MIB;
         let mut m = Model {
-            r: Reclaimer::new(holder(&store, 1), store.clone(), None),
+            r: alone_over(holder(&store, 1), &store, None),
             ceiling,
             budget: 512 * MIB,
             floor: 16 * MIB,
@@ -4860,113 +5201,24 @@ mod tests {
         assert_eq!(m.steps, after_first + 1, "the same larger rise, repeated, took a train of steps");
     }
 
-    /// What the rest of the process holds in the figures a restore outside the
-    /// band takes out of its room (`give_back`): the builds in flight, what
-    /// was published since the sample, and the declared indexes, adjacency
-    /// tables and undeclared indexes let go of and sought since. Each is
-    /// process-wide, so another test of this binary that builds or seeks
-    /// under a ceiling moves it, and a figure published with no governor
-    /// sampling stays until one does (ledger L-2448: two of the tests below
-    /// took them for 0 and read a restore 9,600 bytes short).
-    fn held_elsewhere() -> Elsewhere {
-        let builds = engram_graph::builds_in_flight();
-        Elsewhere {
-            builds: builds.builds,
-            reserved: builds.bytes,
-            published: MEMORY_PUBLISHED_SINCE_SAMPLE.load(Relaxed),
-            declared: engram_graph::declared_sought_let_go_bytes(),
-            adjacency: engram_graph::adjacency_sought_let_go_bytes(),
-            undeclared: engram_graph::undeclared_sought_let_go_bytes(),
-        }
-    }
-
-    /// The figures [`held_elsewhere`] reads, each as it read it.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Elsewhere {
-        builds: u64,
-        reserved: u64,
-        published: u64,
-        declared: u64,
-        adjacency: u64,
-        undeclared: u64,
-    }
-
-    impl Elsewhere {
-        /// What they take out of a restore's room, together.
-        fn bytes(self) -> u64 {
-            self.reserved
-                .saturating_add(self.published)
-                .saturating_add(self.declared)
-                .saturating_add(self.adjacency)
-                .saturating_add(self.undeclared)
-        }
-    }
-
-    impl std::fmt::Display for Elsewhere {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(
-                f,
-                "held elsewhere: {} bytes reserved by {} build(s) in flight, {} published since the sample, {} of \
-                 declared indexes, {} of adjacency tables and {} of undeclared indexes let go of and sought since",
-                self.reserved, self.builds, self.published, self.declared, self.adjacency, self.undeclared
-            )
-        }
-    }
-
-    /// The figures [`held_elsewhere`] read as a restore was asked, and before
-    /// its fixture was built.
-    #[derive(Clone, Copy, Debug)]
-    struct Held {
-        at_the_call: Elsewhere,
-        before_the_fixture: Elsewhere,
-    }
-
-    impl std::fmt::Display for Held {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "{}", self.at_the_call)?;
-            if self.before_the_fixture != self.at_the_call {
-                write!(f, "; they moved while the fixture was built, from {}", self.before_the_fixture)?;
-            }
-            Ok(())
-        }
-    }
-
-    /// `act` on the fixture `build` makes, given what the rest of the
-    /// process holds in a restore's room ([`held_elsewhere`]) once it is
-    /// built, which `act` leaves out of the room it sets; again, with a
-    /// fixture built anew, only while those figures moved between that read
-    /// and the one after `act`, never for what it answered, so the raise it
-    /// reads is the fixture's alone. The published and sought figures stay
-    /// with no governor to sample them; a reservation does not: one held,
-    /// steady, with no build in flight is a reservation never given back,
-    /// and fails here.
-    fn steady_while_held_elsewhere<F, T>(
-        mut build: impl FnMut() -> F,
-        mut act: impl FnMut(&mut F, u64) -> T,
-    ) -> (T, Held) {
-        for _ in 0..8 {
-            let before_the_fixture = held_elsewhere();
-            let mut fixture = build();
-            let at_the_call = held_elsewhere();
-            let out = act(&mut fixture, at_the_call.bytes());
-            if held_elsewhere() == at_the_call {
-                let held = Held { at_the_call, before_the_fixture };
-                assert!(
-                    at_the_call.reserved == 0 || at_the_call.builds > 0,
-                    "a build reservation is held with no build in flight ({held})"
-                );
-                return (out, held);
-            }
-        }
-        panic!("what the rest of the process holds in a restore's room moved under each of eight calls");
-    }
-
-    /// The room under the reclaim target, at `rss` with `unfilled` left to
-    /// the cache, less `kept` and what the rest of the process holds there.
-    fn room_less(rss: u64, unfilled: u64, kept: u64, elsewhere: u64) -> u64 {
+    /// The sample at which the room under the reclaim's target is `left`, with
+    /// `unfilled` left to the cache and `beside` on its way or awaited.
+    fn sample_leaving(left: u64, unfilled: u64, beside: u64) -> u64 {
         pct_of(RESTORE_CEILING, MEMORY_RECLAIM_TARGET_PCT)
-            .checked_sub(rss + unfilled + kept + elsewhere)
-            .unwrap_or_else(|| panic!("the rest of the process holds {elsewhere} bytes of the fixture's room"))
+            .checked_sub(left + unfilled + beside)
+            .expect("the fixture: the room is under the target")
+    }
+
+    /// What one restore raises a cut cache's target by, `tag`'s, with
+    /// `beside` as all the reclaimer reads beside it, at the sample `rss`
+    /// makes of the room the cache has still to fill.
+    fn raised_beside(tag: &str, beside: Beside, rss: impl Fn(u64) -> u64) -> u64 {
+        let mut c = cut_cache(tag);
+        c.reclaimer.wakes = RESTORE_QUIET;
+        c.reclaimer.beside = beside;
+        let rss = rss(c.cache.room_to_fill_bytes() as u64);
+        c.reclaimer.give_back(rss, RESTORE_CEILING);
+        (c.cache.target_bytes() - CUT_FLOOR) as u64
     }
 
     /// A RESTORE'S RAISE IS SHORTENED BY THE BUILDS IN FLIGHT AND THE INDEXES
@@ -4981,34 +5233,39 @@ mod tests {
     #[test]
     fn a_restores_raise_is_shortened_by_the_builds_in_flight_and_the_indexes_published_since_the_sample() {
         let _scale = small_scale();
-        let (room, published) = (256u64 << 10, 128u64 << 10);
-        let (raised, elsewhere) = steady_while_held_elsewhere(
-            || {
-                let mut c = cut_cache("building");
-                c.reclaimer.wakes = RESTORE_QUIET;
-                c
-            },
-            |c, elsewhere| {
-                let rss = 100 * MIB;
-                let unfilled = c.cache.room_to_fill_bytes() as u64;
-                // The published figure is the fixture's for the give-back, in
-                // place of what the rest of the process had published.
-                let was = MEMORY_PUBLISHED_SINCE_SAMPLE.swap(published, Relaxed);
-                let reserved = room_less(rss, unfilled, room + published, elsewhere.saturating_sub(was));
-                engram_graph::build_budget::DERIVED_BUILD_BYTES_RESERVED.fetch_add(reserved, Relaxed);
-                c.reclaimer.give_back(rss, RESTORE_CEILING);
-                let raised = (c.cache.target_bytes() - CUT_FLOOR) as u64;
-                engram_graph::build_budget::DERIVED_BUILD_BYTES_RESERVED.fetch_sub(reserved, Relaxed);
-                MEMORY_PUBLISHED_SINCE_SAMPLE.store(was, Relaxed);
-                raised
-            },
-        );
+        let _neighbour = neighbour();
+        const LANDING: u64 = 600 * MIB;
+        let room = 256u64 << 10;
         assert!(room < (CUT_BUDGET / RESTORE_STEP_DIVISOR as usize) as u64, "the fixture: the room left is under a step");
+        // What is on its way is a figure of the test's own: the builds beside it
+        // move the process's.
+        let on_its_way = Beside {
+            landing: || LANDING,
+            ..Beside::NOTHING
+        };
+        let raised = raised_beside("building", on_its_way, |unfilled| sample_leaving(room, unfilled, LANDING));
         assert_eq!(
             raised, room,
             "a restore with a build in flight and indexes published since the sample raised the cache's target by \
-             {raised} bytes, not the {room} they leave ({elsewhere})"
+             {raised} bytes, not the {room} they leave"
         );
+        // And the process's, which a server's reclaimer reads, is what the builds
+        // in flight reserved and what was published, both of them something here.
+        let published = 128u64 << 10;
+        MEMORY_PUBLISHED_SINCE_SAMPLE.fetch_add(published, Relaxed);
+        let parts = || engram_graph::builds_in_flight().bytes + MEMORY_PUBLISHED_SINCE_SAMPLE.load(Relaxed);
+        let (read, adds_up) = (landing(), adds_up(landing, parts));
+        MEMORY_PUBLISHED_SINCE_SAMPLE.fetch_sub(published, Relaxed);
+        assert!(read >= 4 * MIB + published, "the fixture: a build's 4 MiB or what was published is not in {read}");
+        assert!(adds_up, "what is on its way is not what the builds in flight reserved and what was published");
+    }
+
+    /// What the declared indexes, the adjacency tables and the undeclared
+    /// indexes let go of and sought since held, in the whole process.
+    fn sought_since() -> u64 {
+        engram_graph::declared_sought_let_go_bytes()
+            + engram_graph::adjacency_sought_let_go_bytes()
+            + engram_graph::undeclared_sought_let_go_bytes()
     }
 
     /// A RESTORE'S RAISE LEAVES THE ROOM OF THE DECLARED INDEXES STATEMENTS
@@ -5025,30 +5282,28 @@ mod tests {
     #[test]
     fn a_restores_raise_leaves_the_room_of_the_declared_indexes_statements_still_seek() {
         let _scale = small_scale();
+        let _neighbour = neighbour();
+        const SOUGHT: u64 = 600 * MIB;
         let left = 256u64 << 10;
-        let (raised, elsewhere) = steady_while_held_elsewhere(
-            || {
-                let mut c = cut_cache("sought");
-                c.reclaimer.wakes = RESTORE_QUIET;
-                c
-            },
-            |c, elsewhere| {
-                let rss = 100 * MIB;
-                let unfilled = c.cache.room_to_fill_bytes() as u64;
-                let sought = room_less(rss, unfilled, left, elsewhere);
-                engram_graph::DECLARED_SOUGHT_LET_GO_BYTES.fetch_add(sought, Relaxed);
-                c.reclaimer.give_back(rss, RESTORE_CEILING);
-                let raised = (c.cache.target_bytes() - CUT_FLOOR) as u64;
-                engram_graph::DECLARED_SOUGHT_LET_GO_BYTES.fetch_sub(sought, Relaxed);
-                raised
-            },
-        );
         assert!(left < (CUT_BUDGET / RESTORE_STEP_DIVISOR as usize) as u64, "the fixture: the room left is under a step");
+        // What is awaited is a figure of the test's own.
+        let sought = Beside {
+            awaited: |in_band| if in_band { 0 } else { SOUGHT },
+            ..Beside::NOTHING
+        };
+        let raised = raised_beside("sought", sought, |unfilled| sample_leaving(left, unfilled, SOUGHT));
         assert_eq!(
             raised, left,
             "a restore raised the cache's target by {raised} bytes into the room of declared indexes statements still \
-             seek, not the {left} bytes left beside them ({elsewhere})"
+             seek, not the {left} bytes left beside them"
         );
+        // And the process's, which a server's reclaimer reads, is what each kind
+        // sought since held, the declared indexes among them.
+        engram_graph::DECLARED_SOUGHT_LET_GO_BYTES.fetch_add(4 * MIB, Relaxed);
+        let (read, adds_up) = (let_go_and_awaited(false), adds_up(|| let_go_and_awaited(false), sought_since));
+        engram_graph::DECLARED_SOUGHT_LET_GO_BYTES.fetch_sub(4 * MIB, Relaxed);
+        assert!(read >= 4 * MIB, "the fixture: 4 MiB sought since are not in {read}");
+        assert!(adds_up, "what is awaited is not what the structures let go of and sought since held");
     }
 
     /// A RESTORE'S RAISE LEAVES THE ROOM OF THE ADJACENCY TABLES STATEMENTS
@@ -5062,29 +5317,28 @@ mod tests {
     #[test]
     fn a_restores_raise_leaves_the_room_of_the_adjacency_tables_statements_still_seek() {
         let _scale = small_scale();
+        let _neighbour = neighbour();
+        const SOUGHT: u64 = 600 * MIB;
         let left = 256u64 << 10;
-        let (raised, elsewhere) = steady_while_held_elsewhere(
-            || {
-                let mut c = cut_cache("sought-adjacency");
-                c.reclaimer.wakes = RESTORE_QUIET;
-                c
-            },
-            |c, elsewhere| {
-                let rss = 100 * MIB;
-                let unfilled = c.cache.room_to_fill_bytes() as u64;
-                let sought = room_less(rss, unfilled, left, elsewhere);
-                engram_graph::ADJACENCY_SOUGHT_LET_GO_BYTES.fetch_add(sought, Relaxed);
-                c.reclaimer.give_back(rss, RESTORE_CEILING);
-                let raised = (c.cache.target_bytes() - CUT_FLOOR) as u64;
-                engram_graph::ADJACENCY_SOUGHT_LET_GO_BYTES.fetch_sub(sought, Relaxed);
-                raised
-            },
-        );
+        assert!(left < (CUT_BUDGET / RESTORE_STEP_DIVISOR as usize) as u64, "the fixture: the room left is under a step");
+        // What is awaited is a figure of the test's own.
+        let sought = Beside {
+            awaited: |in_band| if in_band { 0 } else { SOUGHT },
+            ..Beside::NOTHING
+        };
+        let raised = raised_beside("sought-adjacency", sought, |unfilled| sample_leaving(left, unfilled, SOUGHT));
         assert_eq!(
             raised, left,
             "a restore raised the cache's target by {raised} bytes into the room of adjacency tables statements \
-             still seek, not the {left} bytes left beside them ({elsewhere})"
+             still seek, not the {left} bytes left beside them"
         );
+        // And the process's, which a server's reclaimer reads, is what each kind
+        // sought since held, the adjacency tables among them.
+        engram_graph::ADJACENCY_SOUGHT_LET_GO_BYTES.fetch_add(4 * MIB, Relaxed);
+        let (read, adds_up) = (let_go_and_awaited(false), adds_up(|| let_go_and_awaited(false), sought_since));
+        engram_graph::ADJACENCY_SOUGHT_LET_GO_BYTES.fetch_sub(4 * MIB, Relaxed);
+        assert!(read >= 4 * MIB, "the fixture: 4 MiB sought since are not in {read}");
+        assert!(adds_up, "what is awaited is not what the structures let go of and sought since held");
     }
 
     /// THE CACHE'S RESTORE IS HELD WHILE MEMORY RISES (ledger L-2085). Past
@@ -5131,6 +5385,7 @@ mod tests {
     #[test]
     fn a_restores_raise_keeps_room_for_the_largest_rise_of_the_last_ten_minutes_past_the_band() {
         let _scale = small_scale();
+        let _neighbour = neighbour();
         let mut c = cut_cache("transient");
         c.reclaimer.wakes = RESTORE_QUIET;
         let rss = 100 * MIB;
@@ -5178,7 +5433,7 @@ mod tests {
             r.note_transient(besides);
         }
         let store = Store::new();
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone_over(holder(&store, 1), &store, None);
         let ceiling = 1000 * MIB;
         // 800 MiB less 750: 50 MiB.
         let band = pct_of(ceiling, MEMORY_LOW_WATER_PCT) - pct_of(ceiling, MEMORY_RECLAIM_TARGET_PCT);
@@ -5237,7 +5492,7 @@ mod tests {
             r.note_besides(rss, cache);
         }
         let store = Store::new();
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone_over(holder(&store, 1), &store, None);
         for _ in 0..20 {
             wake(&mut r, 1000 * MIB, 500 * MIB);
         }
@@ -5282,7 +5537,7 @@ mod tests {
     #[test]
     fn a_cut_is_neither_a_peak_nor_a_rise_of_the_memory_besides_the_cache_on_the_line() {
         let store = Store::new();
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone_over(holder(&store, 1), &store, None);
         let ceiling = 100_000 * MIB;
         // The crossing: rss 10,000 MiB, the cache 4,000.
         r.note_besides_for_line(10_000 * MIB, 4_000 * MIB, ceiling, false);
@@ -5304,6 +5559,9 @@ mod tests {
         let _scale = small_scale();
         let mut c = cut_cache("not-the-reserve");
         c.reclaimer.wakes = RESTORE_QUIET;
+        // What is awaited is the process's, raised here by all the room: more
+        // of it leaves no room too.
+        c.reclaimer.beside.awaited = let_go_and_awaited;
         let rss = 100 * MIB;
         let unfilled = c.cache.room_to_fill_bytes() as u64;
         let sought = pct_of(RESTORE_CEILING, MEMORY_RECLAIM_TARGET_PCT) - rss - unfilled;
@@ -5495,11 +5753,13 @@ mod tests {
         assert_eq!(victim.id, 2, "an idle transaction holding most was not chosen: {victim:?}");
     }
 
-    /// A DIGEST STOPPED THREE TIMES IS REFUSED ONLY IN ITS OWN REALM, for a
-    /// minute: the same kind in another realm is not, and a minute on it is
-    /// refused no more.
+    /// A DIGEST STOPPED THREE TIMES IS REFUSED ONLY IN ITS OWN REALM, for as
+    /// long as its refusal says to wait: the same kind in another realm is
+    /// not, and after it it is refused no more. Stopped again within the
+    /// minute, it is refused again at once.
     #[test]
     fn a_digest_stopped_three_times_is_refused_only_in_its_own_realm() {
+        let _scale = small_scale();
         let mut s = Storms::default();
         let key = 0xfa3d_6243_70ca_ebed;
         assert!(!s.note_stop(1, key, 10));
@@ -5507,8 +5767,15 @@ mod tests {
         assert!(!s.note_stop(2, key, 25), "another realm's stop counted toward realm 1's");
         assert!(s.note_stop(1, key, 30), "a third stop in a minute did not refuse its kind");
         assert!(s.refused(1, key) && !s.refused(2, key), "refused in a realm it was not stopped in three times");
-        s.expire(30 + MINUTE);
-        assert!(!s.refused(1, key), "still refused a minute on");
+        s.expire(30 + STORM_REFUSED - 1);
+        assert!(s.refused(1, key), "refused for less than its refusal says to wait");
+        s.expire(30 + STORM_REFUSED);
+        assert!(!s.refused(1, key), "refused for longer than its refusal says to wait");
+        assert!(s.note_stop(1, key, 30 + STORM_REFUSED + 5), "stopped again within the minute, its kind ran on");
+        s.expire(30 + 2 * STORM_REFUSED + 5);
+        assert!(!s.refused(1, key));
+        s.expire(30 + STORM_REFUSED + 5 + MINUTE);
+        assert!(!s.note_stop(1, key, 40 + STORM_REFUSED + MINUTE), "a minute with no stop was not forgotten");
         engram_graph::stmt_memory::set_stormed(std::collections::BTreeSet::new());
     }
 
@@ -5523,7 +5790,7 @@ mod tests {
         let _scale = small_scale();
         let store = Store::new();
         let held = holder(&store, 4);
-        let mut r = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+        let mut r = alone_over(Arc::clone(&held), &store, None);
         let _ = take_restore_wanted();
         assert_eq!(engram_graph::declared_let_go_pending(), 0, "the fixture: nothing is pending");
         r.give_back(0, 1 << 30);
@@ -5574,7 +5841,7 @@ mod tests {
         run(&Graph::new(store.clone(), Realm(1), Namespace(1)), "MATCH (n:A) RETURN count(n.s) AS n");
         let held = holder(&store, 2);
         drop(held.lock().unwrap_or_else(|e| e.into_inner()).insert((Realm(1), Namespace(1)), Arc::clone(&g)));
-        let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), Some(Arc::clone(&cache)));
+        let mut reclaimer = alone_over(Arc::clone(&held), &store, Some(Arc::clone(&cache)));
         for round in 0..2u64 {
             let _ = g.warm();
             for _ in 0..1_000 {
@@ -5700,7 +5967,14 @@ mod tests {
         let max = MEMORY_MAX_MB.swap(1000, Relaxed);
         let result = engram_graph::stmt_memory::hold_result(&g, 2 * need, true, None);
         MEMORY_MAX_MB.store(max, Relaxed);
-        let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+        let mut reclaimer = alone_over(Arc::clone(&held), &store, None);
+        // What statements hold is the process's: a result held here raises it.
+        // Else only a statement metered under a ceiling moves it, and the lock
+        // keeps every large one out.
+        reclaimer.beside = Beside {
+            statements: held_by_statements,
+            ..Beside::NOTHING
+        };
         // No refusal for the pool seen since: the last tier is not due.
         reclaimer.refusals_seen = share_refusals();
         reclaimer.step(4 << 30, need, 8 << 30);
@@ -5749,7 +6023,7 @@ mod tests {
         assert!(before.columns > 0, "the fixture: the column read once is cold: {before:?}");
         assert!(before.declared_index > 0, "the fixture: the declared index is cold: {before:?}");
         let cold = |r: &Reclaimable| ReclaimRung::LADDER[..4].iter().map(|rung| r.at(*rung)).fold(0u64, u64::saturating_add);
-        let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+        let mut reclaimer = alone_over(Arc::clone(&held), &store, None);
         // No refusal for the pool seen since: the last tier is not due.
         reclaimer.refusals_seen = share_refusals();
         reclaimer.step(4 << 30, cold(&before), 8 << 30);
@@ -5846,7 +6120,14 @@ mod tests {
         MEMORY_MAX_MB.store(max, Relaxed);
         let let_go = engram_graph::counters::RECLAIM_HELD_LET_GO.load(Relaxed);
         let held_bytes = counters::MEMORY_RECLAIMED_HELD_BYTES.load(Relaxed);
-        let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+        let mut reclaimer = alone_over(Arc::clone(&held), &store, None);
+        // What statements hold is the process's: a result held here raises it.
+        // Else only a statement metered under a ceiling moves it, and the lock
+        // keeps every large one out.
+        reclaimer.beside = Beside {
+            statements: held_by_statements,
+            ..Beside::NOTHING
+        };
         // No refusal for the pool seen since: the last tier is not due.
         reclaimer.refusals_seen = share_refusals();
         reclaimer.step(rss, 1 << 40, ceiling);
@@ -5902,7 +6183,14 @@ mod tests {
         let max = MEMORY_MAX_MB.swap(1000, Relaxed);
         let result = engram_graph::stmt_memory::hold_result(&g, 2 * need, true, None);
         MEMORY_MAX_MB.store(max, Relaxed);
-        let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+        let mut reclaimer = alone_over(Arc::clone(&held), &store, None);
+        // What statements hold is the process's: a result held here raises it.
+        // Else only a statement metered under a ceiling moves it, and the lock
+        // keeps every large one out.
+        reclaimer.beside = Beside {
+            statements: held_by_statements,
+            ..Beside::NOTHING
+        };
         reclaimer.refusals_seen = share_refusals();
         // A refusal at the reclaim line, as the line counts one: both counts.
         STATEMENT_BOUND_REFUSALS.fetch_add(1, Relaxed);
@@ -5953,7 +6241,7 @@ mod tests {
         let _ = g.warm();
         drop(held.lock().unwrap_or_else(|e| e.into_inner()).insert((Realm(1), Namespace(1)), Arc::clone(&g)));
         assert_eq!(g.reclaim(ReclaimRung::DeclaredIndexes, u64::MAX).structures, 1, "the fixture: the index went");
-        let mut r = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+        let mut r = alone_over(Arc::clone(&held), &store, None);
         let _ = take_restore_wanted();
         let ceiling = 1000 * MIB;
         r.last_step = Some(0);
@@ -6050,7 +6338,7 @@ mod tests {
             let _swapped = crate::LOG_SINK_SWAPPED.lock().unwrap_or_else(|e| e.into_inner());
             let was =
                 engram_observe::log::set_sink(Some(Arc::clone(&lines) as Arc<dyn engram_observe::log::LogSink>));
-            let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+            let mut reclaimer = alone_over(Arc::clone(&held), &store, None);
             // Every test of this binary that takes a step holds the scale
             // lock, as this one does: the numbers taken while it holds it
             // are its own reclaimer's.
@@ -6201,7 +6489,7 @@ mod tests {
                 engram_observe::log::set_sink(Some(Arc::clone(&lines) as Arc<dyn engram_observe::log::LogSink>));
             let pool = engram_graph::stmt_memory::STATEMENT_POOL.swap(1, Relaxed);
             let floor = engram_graph::stmt_memory::STATEMENT_SHARE_FLOOR.swap(SHARE, Relaxed);
-            let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+            let mut reclaimer = alone_over(Arc::clone(&held), &store, None);
             let before = counters::MEMORY_RECLAIM_STEPS.load(Relaxed);
             // Just past the reclaim line: 51 MiB past the target, which the
             // large statement's list covers.
@@ -6327,7 +6615,7 @@ mod tests {
                 engram_observe::log::set_sink(Some(Arc::clone(&lines) as Arc<dyn engram_observe::log::LogSink>));
             let pool = engram_graph::stmt_memory::STATEMENT_POOL.swap(1, Relaxed);
             let floor = engram_graph::stmt_memory::STATEMENT_SHARE_FLOOR.swap(SHARE, Relaxed);
-            let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), None);
+            let mut reclaimer = alone_over(Arc::clone(&held), &store, None);
             // The first wake refuses the large statement at the line.
             reclaimer.reclaim_past_the_line(801 * MIB, 1000 * MIB);
             let first = lines.0.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -6514,7 +6802,7 @@ mod tests {
         let refusals = line_refusals();
         let (borrower, refused, target) = {
             let _pool = PoolFor::wake(1000 * MIB);
-            let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), Some(Arc::clone(&cache)));
+            let mut reclaimer = alone_over(Arc::clone(&held), &store, Some(Arc::clone(&cache)));
             reclaimer.reclaim_past_the_line(850 * MIB, 1000 * MIB);
             (scene.borrower(), line_refusals(), cache.target_bytes() as u64)
         };
@@ -6548,7 +6836,7 @@ mod tests {
         let refusals = line_refusals();
         let (borrower, refused, target) = {
             let _pool = PoolFor::wake(1000 * MIB);
-            let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), Some(Arc::clone(&cache)));
+            let mut reclaimer = alone_over(Arc::clone(&held), &store, Some(Arc::clone(&cache)));
             reclaimer.reclaim_past_the_line(850 * MIB, 1000 * MIB);
             (scene.borrower(), line_refusals(), cache.target_bytes() as u64)
         };
@@ -6589,7 +6877,7 @@ mod tests {
         let refusals = line_refusals();
         let (borrower, refused, target, resident) = {
             let _pool = PoolFor::wake(400 * MIB);
-            let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), Some(Arc::clone(&cache)));
+            let mut reclaimer = alone_over(Arc::clone(&held), &store, Some(Arc::clone(&cache)));
             reclaimer.reclaim_past_the_line(850 * MIB, 1000 * MIB);
             (scene.borrower(), line_refusals(), cache.target_bytes(), cache.resident_bytes())
         };
@@ -6635,7 +6923,7 @@ mod tests {
         let refusals = line_refusals();
         let (borrower, refused) = {
             let _pool = PoolFor::wake(1000 * MIB);
-            let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), Some(Arc::clone(&cache)));
+            let mut reclaimer = alone_over(Arc::clone(&held), &store, Some(Arc::clone(&cache)));
             reclaimer.reclaim_past_the_line(850 * MIB, 1000 * MIB);
             (scene.borrower(), line_refusals())
         };
@@ -6673,7 +6961,7 @@ mod tests {
         let refusals = line_refusals();
         let (borrower, refused, target, resident) = {
             let _pool = PoolFor::wake(1000 * MIB);
-            let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), Some(Arc::clone(&cache)));
+            let mut reclaimer = alone_over(Arc::clone(&held), &store, Some(Arc::clone(&cache)));
             reclaimer.reclaim_past_the_line(850 * MIB, 1000 * MIB);
             (scene.borrower(), line_refusals(), cache.target_bytes(), cache.resident_bytes())
         };
@@ -6706,7 +6994,7 @@ mod tests {
         let cache = warm_cache();
         let (max, rss) = (MEMORY_MAX_MB.swap(1000, Relaxed), MEMORY_RSS_MB.swap(100, Relaxed));
         let before = statement_cache_room_bytes();
-        let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), Some(Arc::clone(&cache)));
+        let mut reclaimer = alone_over(holder(&store, 1), &store, Some(Arc::clone(&cache)));
         for _ in 0..=RECLAIM_EVERY {
             reclaimer.wake();
         }
@@ -6716,6 +7004,49 @@ mod tests {
         assert!(copies > 0 && bytes > 0, "the fixture: the store holds no copy no seek holds");
         assert_eq!(unheld(&store), (copies, bytes), "the fixture: a wake took copies");
         assert_eq!(after.saturating_sub(before), cache_room_of(&cache), "the pool's room is not the cache's alone");
+    }
+
+    /// FREED MEMORY IS ASKED FOR BY THE RECLAIM'S WAKES, once memory is past
+    /// the restore line and nobody works, and not while somebody does. When
+    /// and how often is [`crate::handed_back`]'s, tested there. Whether
+    /// somebody works is the test's own to say, and the process's answer, which
+    /// a server's reclaimer reads, is asked apart: a build is work, and so is a
+    /// statement.
+    #[test]
+    fn freed_memory_is_asked_for_by_the_reclaims_wakes() {
+        let _scale = small_scale();
+        let store = Store::new();
+        // At each of a thousand readings, whatever else runs or ends meanwhile.
+        let always = || (0..1_000).all(|_| a_build_or_a_statement_runs());
+        let by_a_build = {
+            let _neighbour = neighbour();
+            always()
+        };
+        let (max, rss) = (MEMORY_MAX_MB.swap(1000, Relaxed), MEMORY_RSS_MB.swap(720, Relaxed));
+        let by_a_statement = {
+            let g = Arc::new(Graph::new(store.clone(), Realm(4_710), Namespace(1)));
+            let (release, statement) = park_statement(&g, 4_710, MIB);
+            let always = always();
+            drop(release);
+            (always, statement.join().expect("the statement's thread").is_ok())
+        };
+        // Three seconds of wakes, one of each second's to ask at.
+        let asked = |works: fn() -> bool| {
+            let mut reclaimer = alone_over(holder(&store, 1), &store, None);
+            reclaimer.beside.works = works;
+            (0..3 * RECLAIM_EVERY).any(|_| {
+                reclaimer.wake();
+                reclaimer.handed_back.ended()
+            })
+        };
+        let (beside_work, asked) = (asked(|| true), asked(|| false));
+        MEMORY_RSS_MB.store(rss, Relaxed);
+        MEMORY_MAX_MB.store(max, Relaxed);
+        let _ = take_restore_wanted();
+        assert!(asked, "no wake of the reclaim asked for freed memory");
+        assert!(!beside_work, "a wake of the reclaim asked for freed memory while somebody worked");
+        assert!(by_a_build, "a build that runs is not taken for work");
+        assert_eq!(by_a_statement, (true, true), "a statement that runs is not taken for work, or did not run on");
     }
 
     /// AN UNSHOWN GRANT IS CREDITED FOR A MINUTE AT MOST, NEVER FOR BLOCKS A
@@ -6796,7 +7127,10 @@ mod tests {
         let _ = cache.set_target_bytes(0);
         let floor = cache.target_bytes();
         let max = MEMORY_MAX_MB.swap(1000, Relaxed);
-        let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), Some(Arc::clone(&cache)));
+        let mut reclaimer = alone_over(holder(&store, 1), &store, Some(Arc::clone(&cache)));
+        // The room lent is the process's, set here: only a registered cache
+        // lends any, and one is registered under the lock alone.
+        reclaimer.beside.borrowed = borrowed_from_the_cache;
         let held_before = counters::MEMORY_CACHE_RESTORES_HELD.load(Relaxed);
         let lent = BORROWED_FROM_CACHE.swap(32 * MIB, Relaxed);
         let while_lent = reclaimer.raise_the_cache(100 * MIB, 1000 * MIB, false);
@@ -6812,6 +7146,83 @@ mod tests {
         assert!(held >= 1, "the restore's hold was not counted");
         assert!(once_repaid, "the fixture: the cache was not raised once the lent room was repaid");
         assert!(target_once_repaid > floor, "the fixture: the raise did not lift the target");
+    }
+
+    /// A CEILING OF 2 GiB WITH EVERYTHING FULL (ledger L-2778), at a 32nd: the
+    /// property columns at their default, a quarter; the relationship values as
+    /// much again beside them; the block cache a third, its floor a quarter of
+    /// that. A statement holds a mebibyte throughout.
+    ///
+    /// Beside an eighth of other memory the process stands at 95%: the cache's
+    /// room, which is a quarter of the ceiling, brings it under the line by
+    /// itself, and both kinds of values stay. Where other memory has taken that
+    /// room, the cache at its floor, the relationship values go, all that is
+    /// past the target, and the columns stay. No statement is refused in either.
+    ///
+    /// The process's memory is what the structures say they hold. So this does
+    /// not show what the allocator gives back and when, admission's refusals at
+    /// 90% while a step's fall is awaited, nor, with no structure here too small
+    /// or too lately read to go, how long full hot values hold off a step.
+    #[test]
+    fn a_small_ceiling_with_its_columns_and_relationship_values_full_gets_under_its_line() {
+        const CEILING: u64 = 64 * MIB;
+        const THIRD: usize = 21 << 20;
+        let _scale = small_scale();
+        for (other, cache_full) in [(8 * MIB, true), (26 * MIB, false)] {
+            let store = Store::new();
+            let held = holder(&store, 1);
+            let g = Arc::new(Graph::new(store.clone(), Realm(4_700), Namespace(1)));
+            drop(held.lock().unwrap_or_else(|e| e.into_inner()).insert((Realm(4_700), Namespace(1)), Arc::clone(&g)));
+            g.set_prop_column_budget((CEILING / 4) as usize);
+            // Four properties each, of 500 texts of 8 KiB: just under a quarter.
+            let long = "x".repeat(8 << 10);
+            let props = (0..4).map(|p| format!("p{p}: '{long}'")).collect::<Vec<_>>().join(", ");
+            run(&g, "CREATE (:Tonic)");
+            run(&g, &format!("MATCH (i:Tonic) UNWIND range(1, 500) AS e CREATE (:Item {{{props}}})-[:ABOUT {{{props}}}]->(i)"));
+            for p in 0..4 {
+                run(&g, &format!("MATCH (n:Item) WHERE n.p{p} > 'a' RETURN count(n)"));
+                run(&g, &format!("MATCH (:Tonic)<-[m:ABOUT]-(:Item) WHERE m.p{p} > 'a' RETURN count(m)"));
+            }
+            let cache = engram_store::paged::BlockCache::new(2 * THIRD);
+            cache.set_floor_bytes_for_test(THIRD / 4);
+            for i in 0..(THIRD >> 16) as u64 {
+                drop(cache.admit_for_test(9, i * 4096, 64 << 10));
+            }
+            if !cache_full {
+                let _ = cache.set_target_bytes(0);
+            }
+            let values = || {
+                let r = g.memory_report();
+                ((r.prop_column_bytes - r.rel_prop_bytes) as u64, r.rel_prop_bytes as u64)
+            };
+            let rss = || other + cache.resident_bytes() as u64 + g.memory_report().prop_column_bytes as u64;
+            let before = values();
+            assert!(before.0 > 12 * MIB && before.1 > 12 * MIB, "the fixture: both are full: {before:?}");
+            assert!(rss() > pct_of(CEILING, MEMORY_LOW_WATER_PCT) && rss() < CEILING, "the fixture: {} MiB of 64", rss() / MIB);
+            let max = MEMORY_MAX_MB.swap(CEILING / MIB, Relaxed);
+            let refusals = (line_refusals(), share_refusals());
+            let (after, ended) = {
+                let _pool = PoolFor::wake(6 * MIB);
+                let (release, statement) = park_statement(&g, 4_700, MIB);
+                let mut reclaimer = alone_over(Arc::clone(&held), &store, Some(Arc::clone(&cache)));
+                reclaimer.reclaim_past_the_line(rss(), CEILING);
+                let after = rss();
+                drop(release);
+                (after, statement.join().expect("the statement's thread"))
+            };
+            let refused = (line_refusals(), share_refusals());
+            MEMORY_MAX_MB.store(max, Relaxed);
+            let left = values();
+            assert!(after <= pct_of(CEILING, MEMORY_RECLAIM_TARGET_PCT), "one step left {} MiB of 64", after / MIB);
+            assert!(ended.is_ok(), "the statement was refused: {ended:?}");
+            assert_eq!(refused, refusals, "a statement was refused");
+            assert_eq!(left.0, before.0, "the relationship values stayed and the columns went: {before:?}, {left:?}");
+            if cache_full {
+                assert_eq!(left.1, before.1, "values went where the cache's room was enough");
+            } else {
+                assert!(left.1 < before.1 / 2, "the relationship values were not let go of: {before:?}, {left:?}");
+            }
+        }
     }
 
     /// WHERE THE FIRST TIER COVERS THE NEED, NO BORROWER IS REFUSED BEFORE IT
@@ -6843,7 +7254,7 @@ mod tests {
         let rss = 750 * MIB + 40 * MIB + copy_bytes / 2;
         let (borrower, refused, resident, left) = {
             let _pool = PoolFor::wake(1000 * MIB);
-            let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), Some(Arc::clone(&cache)));
+            let mut reclaimer = alone_over(Arc::clone(&held), &store, Some(Arc::clone(&cache)));
             reclaimer.reclaim_past_the_line(rss, 1000 * MIB);
             (scene.borrower(), line_refusals(), cache.resident_bytes(), unheld(&store))
         };
@@ -6883,7 +7294,7 @@ mod tests {
         let refusals = line_refusals();
         let (borrower, refused, resident) = {
             let _pool = PoolFor::wake(1000 * MIB);
-            let mut reclaimer = Reclaimer::new(Arc::clone(&held), store.clone(), Some(Arc::clone(&cache)));
+            let mut reclaimer = alone_over(Arc::clone(&held), &store, Some(Arc::clone(&cache)));
             reclaimer.reclaim_past_the_line(850 * MIB, 1000 * MIB);
             (scene.borrower(), line_refusals(), cache.resident_bytes())
         };
@@ -7019,7 +7430,7 @@ mod tests {
             let (refusals, short) = (line_refusals(), short_steps());
             let (look, refused, target, counted) = {
                 let _figures = Figures::wake(pool * MIB);
-                let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), Some(Arc::clone(&cache)));
+                let mut reclaimer = alone_over(holder(&store, 1), &store, Some(Arc::clone(&cache)));
                 reclaimer.reclaim_past_the_line(JUST_PAST, TWELFTH_CEILING);
                 (crowd.look(0), line_refusals() != refusals, cache.target_bytes() as u64, short_steps() - short)
             };
@@ -7064,7 +7475,7 @@ mod tests {
             let refusals = line_refusals();
             let (look, refused, kept) = {
                 let _figures = Figures::wake(pool);
-                let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), Some(Arc::clone(&cache)));
+                let mut reclaimer = alone_over(holder(&store, 1), &store, Some(Arc::clone(&cache)));
                 reclaimer.reclaim_past_the_line(JUST_PAST, TWELFTH_CEILING);
                 let now = line_refusals();
                 let kept = cache.target_bytes() == cache.budget_bytes() && cache.resident_bytes() == 512 << 20;
@@ -7105,7 +7516,7 @@ mod tests {
         let refusals = line_refusals();
         let (look, refused, target, ended) = {
             let _figures = Figures::wake(50 * MIB);
-            let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), Some(Arc::clone(&cache)));
+            let mut reclaimer = alone_over(holder(&store, 1), &store, Some(Arc::clone(&cache)));
             reclaimer.reclaim_past_the_line(JUST_PAST, TWELFTH_CEILING);
             let (look, refused, target) = (crowd.look(0), line_refusals() != refusals, cache.target_bytes() as u64);
             // Its next sizing, judged against the full pool.
@@ -7146,7 +7557,7 @@ mod tests {
         let refusals = line_refusals();
         let (first, second, target) = {
             let _figures = Figures::wake(pool * MIB);
-            let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), Some(Arc::clone(&cache)));
+            let mut reclaimer = alone_over(holder(&store, 1), &store, Some(Arc::clone(&cache)));
             reclaimer.reclaim_past_the_line(JUST_PAST, TWELFTH_CEILING);
             let first = (crowd.look(0), line_refusals() != refusals, reclaimer.pending(JUST_PAST, TWELFTH_CEILING));
             reclaimer.reclaim_past_the_line(JUST_PAST + 10 * MIB, TWELFTH_CEILING);
@@ -7194,7 +7605,7 @@ mod tests {
             let refusals = line_refusals();
             let (stopped, refused, kept, cut) = {
                 let _figures = Figures::wake(500 * MIB);
-                let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), Some(Arc::clone(&cache)));
+                let mut reclaimer = alone_over(holder(&store, 1), &store, Some(Arc::clone(&cache)));
                 reclaimer.reclaim_past_the_line(JUST_PAST, TWELFTH_CEILING);
                 let stopped = (0..borrowers as u64).filter(|&k| crowd.look(k).is_some_and(|l| l.stopped)).count();
                 let target = cache.target_bytes() as u64;
@@ -7247,7 +7658,7 @@ mod tests {
         let (refusals, short) = (line_refusals(), short_steps());
         let (look, refused, counted, at_floor) = {
             let _figures = Figures::wake(pool * MIB);
-            let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), Some(Arc::clone(&cache)));
+            let mut reclaimer = alone_over(holder(&store, 1), &store, Some(Arc::clone(&cache)));
             reclaimer.reclaim_past_the_line(JUST_PAST, TWELFTH_CEILING);
             let now = line_refusals();
             let at_floor = cache.resident_bytes() <= cache.floor_bytes();
@@ -7325,7 +7736,7 @@ mod tests {
                 })
             })
         };
-        let mut reclaimer = Reclaimer::new(holder(&store, 1), store.clone(), Some(Arc::clone(&cache)));
+        let mut reclaimer = alone_over(holder(&store, 1), &store, Some(Arc::clone(&cache)));
         start.wait();
         let mut by_reclaim = 0u64;
         for _ in 0..48 {
@@ -7360,6 +7771,56 @@ mod tests {
                 .put(&prefix, format!("k-{i:06}").as_bytes(), engram_store::StoredValue::Plain(vec![7; 100]))
                 .expect("put");
         }
+    }
+
+    /// A SERVER'S RECLAIMER READS THE PROCESS: made as a boot makes it, each
+    /// of its seven figures is read by the process's own function, and only a
+    /// test takes one that reads nothing. By the functions' addresses, so
+    /// that nothing the tests beside this one judge by is moved.
+    ///
+    /// That each function reads what it says is held where it is used:
+    /// - [`held_by_statements`] and [`let_go_and_awaited`] in the band:
+    ///   `a_cut_cache_climbs_back_while_memory_stays_between_the_restore_line_and_the_target`;
+    /// - [`held_by_builds`]: the premise of [`neighbour`];
+    /// - `landing`:
+    ///   `a_restores_raise_is_shortened_by_the_builds_in_flight_and_the_indexes_published_since_the_sample`;
+    /// - [`let_go_and_awaited`] under the restore line:
+    ///   `a_restores_raise_leaves_the_room_of_the_declared_indexes_statements_still_seek` and
+    ///   `a_restores_raise_leaves_the_room_of_the_adjacency_tables_statements_still_seek`;
+    /// - `borrowed_from_the_cache`:
+    ///   `the_restore_holds_while_statements_hold_room_the_cache_lent_them`;
+    /// - [`engram_graph::take_let_go_freed`]: engram-graph's `let_go_held`;
+    /// - `a_build_or_a_statement_runs`:
+    ///   `freed_memory_is_asked_for_by_the_reclaims_wakes`.
+    #[test]
+    fn a_servers_reclaimer_reads_what_the_process_holds() {
+        use std::ptr::fn_addr_eq;
+        let store = Store::new();
+        let beside = Reclaimer::new(holder(&store, 1), store.clone(), None).with_statements(None).beside;
+        let figures = [
+            ("what statements hold", fn_addr_eq(beside.statements, held_by_statements as fn() -> u64)),
+            ("what builds hold", fn_addr_eq(beside.builds, held_by_builds as fn() -> u64)),
+            ("what is on its way", fn_addr_eq(beside.landing, landing as fn() -> u64)),
+            ("what was let go of and is awaited", fn_addr_eq(beside.awaited, let_go_and_awaited as fn(bool) -> u64)),
+            ("the cache's room statements hold", fn_addr_eq(beside.borrowed, borrowed_from_the_cache as fn() -> u64)),
+            ("what ended statements freed", fn_addr_eq(beside.freed, engram_graph::take_let_go_freed as fn() -> u64)),
+            ("what runs", fn_addr_eq(beside.works, a_build_or_a_statement_runs as fn() -> bool)),
+        ];
+        for (what, is_the_process) in figures {
+            assert!(is_the_process, "a server's reclaimer does not read {what} of the process");
+        }
+    }
+
+    /// A reclaimer over no graph, that reads nothing beside it.
+    fn alone(store: &Store) -> Reclaimer {
+        alone_over(holder(store, 1), store, None)
+    }
+
+    /// Room held as a build of another test holds it, 4 MiB, until dropped.
+    fn neighbour() -> engram_graph::build_budget::Room {
+        let room = engram_graph::build_budget::hold_room(4 * MIB, MEMORY_RECLAIM_TARGET_PCT).expect("no ceiling here");
+        assert!(held_by_builds() >= 4 * MIB, "the premise: a build beside this one is in the process's figure");
+        room
     }
 
     /// A scratch directory of the test's own.
@@ -7482,7 +7943,7 @@ mod tests {
         assert_eq!(segments, 2, "the fixture: two resident segments");
         let dir = scratch("segments");
         let cache = Arc::new(engram_store::paged::BlockCache::new(1 << 20));
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone(&store);
         let ceiling = 50_000 * MIB;
         let target = pct_of(ceiling, MEMORY_RECLAIM_TARGET_PCT);
         let (within, past) = (target + bytes / 2, target + 3 * bytes);
@@ -7546,7 +8007,7 @@ mod tests {
         let bytes = store.resident_segment_bytes().1;
         let dir = scratch("converted");
         let cache = Arc::new(engram_store::paged::BlockCache::new(1 << 20));
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone(&store);
         let rss = pct_of(50_000 * MIB, 80);
 
         let pass = HeldPass::start_at(&store, &dir, &cache, false, 0, true);
@@ -7584,7 +8045,7 @@ mod tests {
         let bytes = store.resident_segment_bytes().1;
         let dir = scratch("failed");
         let cache = Arc::new(engram_store::paged::BlockCache::new(1 << 20));
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone(&store);
         let ceiling = 50_000 * MIB;
         let within = pct_of(ceiling, MEMORY_RECLAIM_TARGET_PCT) + bytes / 2;
         let pass = HeldPass::start(&store, &dir.join("no such directory"), &cache, false, 0);
@@ -7642,7 +8103,7 @@ mod tests {
         assert_eq!((anchors.log_entries, anchors.log_bytes), (log.held_entries(), log.held()), "the memory line's log");
         assert!(log.held_entries() >= 400, "the fixture: the log holds the writes");
         let bytes = store.resident_segment_bytes().1;
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone(&store);
         let rss = pct_of(50_000 * MIB, 80);
 
         let pass = HeldPass::start(&store, &dir, &cache, true, 0);
@@ -7656,6 +8117,7 @@ mod tests {
         assert_eq!(r.spill_now.1, log.held(), "records written while the spill runs went uncounted");
         let above = log.len() - boundary;
         let released = log.released();
+        let _neighbour = neighbour();
 
         pass.go();
         assert_eq!(pass.reached(), "installed");
@@ -7696,7 +8158,7 @@ mod tests {
         let (store, cache) = paged_with_two_segments(&dir);
         let log = store.log_bytes();
         let bytes = store.resident_segment_bytes().1;
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone(&store);
         let rss = pct_of(50_000 * MIB, 80);
 
         let pass = HeldPass::start(&store, &dir, &cache, true, window);
@@ -7756,7 +8218,7 @@ mod tests {
         written(&store, 200, 200);
         store.seal().expect("seal");
         let log = store.log_bytes();
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone(&store);
         let rss = pct_of(50_000 * MIB, 80);
 
         let pass = HeldPass::start(&store, &dir, &cache, true, window);
@@ -7795,7 +8257,7 @@ mod tests {
         let (store, cache) = paged_with_two_segments(&dir);
         let log = store.log_bytes();
         let bytes = store.resident_segment_bytes().1;
-        let mut r = Reclaimer::new(holder(&store, 1), store.clone(), None);
+        let mut r = alone(&store);
         let rss = pct_of(50_000 * MIB, 80);
         // A directory where the checkpoint writes the log's successor.
         let blocker = dir.join("engram.wal").with_extension("wal.rotating");

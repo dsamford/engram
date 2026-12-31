@@ -1,0 +1,19 @@
+# In a walk of relationships the end the pattern tests is read before a start it doesn't (interp.rs, RelHop::offer).
+
+[[canary]]
+name = "d3-a-start-is-read-of-a-relationship-that-leads-elsewhere"
+gate = "D3"
+what = "a walk of a type's relationships reads the record of every one's start before it looks whether the end has the pattern's label: for a few that lead there, the starts of all that lead elsewhere"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+            if self.end_constrained && !self.start_constrained {
+'''
+new = '''
+            if self.end_constrained && self.start_constrained {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_relationships_end_is_tested_before_its_start_is_read"
+fn = "a_start_is_read_only_of_a_relationship_that_ends_where_the_pattern_says"
+expect = "a start was read of a relationship that leads elsewhere"

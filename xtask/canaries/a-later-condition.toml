@@ -1,0 +1,38 @@
+# What a condition of a columnar predicate, asked of the few rows the ones before
+# it left, has gathered for it (vectorized.rs, chunk_hits).
+
+[[canary]]
+name = "d3-a-later-condition-is-gathered-every-column"
+gate = "D3"
+what = "every column the statement reads is copied for a condition that reads one, the long texts with the rest"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+        if !reads.contains(name) {
+'''
+new = '''
+        if !reads.contains(name) && view.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_later_condition_is_given_the_columns_it_reads"
+fn = "each_condition_has_its_own_columns_and_no_other"
+expect = "values of columns the condition doesn't read were copied"
+
+[[canary]]
+name = "d3-a-later-condition-is-gathered-other-rows"
+gate = "D3"
+what = "a condition is asked of the first rows of its batch and not of those the ones before it left"
+file = "crates/engram-graph/src/vectorized.rs"
+old = '''
+        gathered.insert(name.clone(), alive.iter().map(|&i| column[i].clone()).collect());
+'''
+new = '''
+        gathered.insert(name.clone(), (0..alive.len()).map(|i| column[i].clone()).collect());
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_later_condition_is_given_the_columns_it_reads"
+fn = "each_condition_has_its_own_columns_and_no_other"
+expect = "other rows than the general plan's"

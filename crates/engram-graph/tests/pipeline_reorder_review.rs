@@ -199,8 +199,8 @@ fn nothing_that_can_observe_a_row_is_rewritten() {
         "RETURN collect(p1.pk) AS n",
         // DISTINCT lifts no site at all.
         "RETURN DISTINCT count(*) AS n",
-        // A free pattern var beside the aggregate.
-        "RETURN count(*) + p1.pk AS n",
+        // A pattern var beside the aggregate, a column of its own as it must be.
+        "RETURN p1.pk AS k, count(*) + p1.pk AS n ORDER BY k",
         // A WITH BREAKER between the pattern and the RETURN: three clauses, so
         // the two-clause gate cannot match — and must not, since the WITH is a
         // row-producing boundary the rewrite reasons nothing about.

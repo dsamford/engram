@@ -1,0 +1,136 @@
+# A list a first clause collects, made first where an IN alone reads it, under a
+# gate of GraphLayer's. Every change builds without a warning, as CI builds.
+
+[[canary]]
+name = "d3-a-list-is-made-first-for-any-reader"
+gate = "D3"
+what = "a list is made first and put in as a parameter whatever reads it, not only an IN"
+file = "crates/engram-graph/src/pipeline/list_prelude.rs"
+old = '''
+        if !only_in_reads(rest, &column) {
+'''
+new = '''
+        if !only_in_reads(rest, &column) && rest.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_only_an_in_reads_is_made_first"
+fn = "a_list_anything_else_reads_is_left_to_the_general_plan"
+expect = "an IN a longer list: the road took a shape that isn't its own"
+
+[[canary]]
+name = "d3-a-list-is-made-first-past-its-limit"
+gate = "D3"
+what = "a list whose own row a LIMIT drops is made first all the same, and the rest answers rows where there are none"
+file = "crates/engram-graph/src/pipeline/list_prelude.rs"
+old = '''
+    if proj.limit.is_some() {
+'''
+new = '''
+    if proj.limit.is_some() && proj.items.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_only_an_in_reads_is_made_first"
+fn = "a_list_anything_else_reads_is_left_to_the_general_plan"
+expect = "no row of it: made first, the rows are apart"
+
+[[canary]]
+name = "d3-a-list-is-made-for-a-rest-with-no-road"
+gate = "D3"
+what = "a list is made first though the pipeline has no road for what follows it, and the general plan makes it again"
+file = "crates/engram-graph/src/pipeline/list_prelude.rs"
+old = '''
+    if !engram_observe::with_suppressed_trace(|| may_claim_pipeline(graph, &rest))? {
+'''
+new = '''
+    if !engram_observe::with_suppressed_trace(|| may_claim_pipeline(graph, &rest))? && rest.clauses.is_empty() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_only_an_in_reads_is_made_first"
+fn = "a_list_is_not_made_for_a_rest_with_no_road"
+expect = "a named path: a list was made for nothing"
+
+[[canary]]
+name = "d3-a-list-of-lists-is-taken-for-a-plain-one"
+gate = "D3"
+what = "a list whose values are lists is put in as a parameter"
+file = "crates/engram-graph/src/pipeline/list_prelude.rs"
+old = '''
+        other => crate::seek_kinds::is_a_time(other),
+'''
+new = '''
+        other => crate::seek_kinds::is_a_time(other) || matches!(other, Value::List(_)),
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_only_an_in_reads_is_made_first"
+fn = "a_list_of_lists_is_told_by_its_values"
+expect = "a list of lists was taken for a plain one"
+
+[[canary]]
+name = "d3-an-empty-list-is-taken-for-none"
+gate = "D3"
+what = "a list with nothing in it is taken for no list, and the statement left to the general plan after it was made"
+file = "crates/engram-graph/src/pipeline/list_prelude.rs"
+old = '''
+    matches!(v, Value::List(items) if items.iter().all(plain))
+'''
+new = '''
+    matches!(v, Value::List(items) if !items.is_empty() && items.iter().all(plain))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_only_an_in_reads_is_made_first"
+fn = "a_list_only_an_in_reads_is_made_first"
+expect = "none found: the road left its own shape"
+
+[[canary]]
+name = "d3-a-list-is-made-past-its-clauses-conditions"
+gate = "D3"
+what = "a list is made of every node its clause's pattern finds, past its conditions, and an IN holds for values the clause doesn't give"
+file = "crates/engram-graph/src/pipeline/list_prelude.rs"
+old = '''
+            Clause::Match { optional: false, pattern: pattern.clone(), where_: where_.clone() },
+'''
+new = '''
+            Clause::Match { optional: false, pattern: pattern.clone(), where_: where_.clone().filter(|_| q.clauses.is_empty()) },
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_only_an_in_reads_is_made_first"
+fn = "a_list_only_an_in_reads_is_made_first"
+expect = "an IN: made first, the rows are apart"
+
+# A session is held to what it may see twice: by the conditions its statement was
+# given, which stand in the clause the list is made of, and as that clause is run,
+# a statement again. Either alone keeps a hidden node's key out, so both go here.
+[[canary]]
+name = "d3-a-list-is-made-of-what-its-session-may-not-see"
+gate = "D3"
+what = "a list is made as by a session that sees all, and a restricted one learns from an IN that a node it may not see has a value"
+file = "crates/engram-graph/src/pipeline/list_prelude.rs"
+old = '''
+        crate::interp::run_query(graph, &engram_cypher::stmt::Query::Single(make), params.clone())
+'''
+new = '''
+        let mut make = make;
+        if let Some(Clause::Match { where_, .. }) = make.clauses.first_mut() {
+            *where_ = None;
+        }
+        let make = engram_cypher::stmt::Query::Single(make);
+        crate::access::with_access(None, || crate::interp::run_query(graph, &make, params.clone()))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_list_only_an_in_reads_is_made_first"
+fn = "a_hidden_nodes_key_does_not_stand_in_the_list"
+expect = "a hidden node's key stood in the list, made first true"

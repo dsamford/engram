@@ -1,0 +1,71 @@
+[[canary]]
+name = "d3-builtin-a-doubled-name-is-taken"
+gate = "D3"
+what = "a word or a tensor that stands in its file twice is taken as it stands there last"
+file = "crates/engram-embed/src/bounded.rs"
+old = '''
+            if all.insert(name, x).is_some() {
+'''
+new = '''
+            if all.insert(name, x).is_some() && N == 0 {
+'''
+
+[[canary.must_fail]]
+package = "engram-embed"
+test = "a_file_that_says_more_than_may_be_is_not_read_to_its_end"
+fn = "a_name_that_stands_twice_is_refused"
+expect = "was taken for a model"
+
+[[canary]]
+name = "d3-builtin-a-vector-of-nothing-passes"
+gate = "D3"
+what = "a model that makes a vector of nothing out of every text passes its check"
+file = "crates/engram-embed/src/model.rs"
+old = '''
+            if is.len() != self.length || !(0.999..=1.001).contains(&dot(&is, &is)) {
+'''
+new = '''
+            if is.len() != self.length || !(0.0..=1.001).contains(&dot(&is, &is)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-embed"
+test = "a_file_that_says_more_than_may_be_is_not_read_to_its_end"
+fn = "a_model_that_makes_nothing_of_a_text_fails_its_check"
+expect = "a model that gives a vector of nothing passed"
+
+[[canary]]
+name = "d3-builtin-a-tenant-takes-every-place"
+gate = "D3"
+what = "one tenant's calls take every place the built-in embedder has, and the others are sent away for as long as it likes"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+        calls + kept < most
+'''
+new = '''
+        calls + kept.saturating_sub(1) < most
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::no_tenant_has_every_place"
+expect = "one tenant's calls take every place there is"
+
+[[canary]]
+name = "d3-builtin-a-layer-more-is-left-out"
+gate = "D3"
+what = "a model whose folder puts its vectors through a layer that is not computed is used without it"
+file = "crates/engram-server/src/built_in.rs"
+old = '''
+    match parts.iter().find(|p| !known(&p.kind)) {
+'''
+new = '''
+    match parts.iter().find(|p| p.kind.is_empty() && !known(&p.kind)) {
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+lib = true
+fn = "built_in::tests::a_model_that_is_being_read_is_counted_and_not_waited_for"
+expect = "a model with a layer more was taken"

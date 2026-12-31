@@ -23,6 +23,7 @@ RETURN node.name, score ORDER BY score DESC LIMIT 10;
 | Procedure | Answers |
 |---|---|
 | `engram.algo.pageRank` | How important a node is by who points at it |
+| `engram.algo.articleRank`, `engram.algo.eigenvector` | Two more measures of importance |
 | `engram.algo.wcc` | Which nodes are joined, ignoring direction |
 | `engram.algo.scc` | Which nodes can reach each other, following direction |
 | `engram.algo.degree` | How many relationships a node has |
@@ -34,6 +35,9 @@ RETURN node.name, score ORDER BY score DESC LIMIT 10;
 | `engram.algo.betweenness` | How many shortest paths pass through a node |
 | `engram.algo.closeness` | How near a node is to all others |
 | `engram.algo.kShortestPaths` | The `k` cheapest routes between two nodes. `stream` only. |
+| `engram.algo.astar` | The cheapest route between two nodes that have a place. `stream` only. |
+| `engram.algo.nodeSimilarity` | Which nodes share neighbours |
+| `engram.algo.knn` | Which nodes have like values, or near vectors |
 
 Two pairs are easy to confuse:
 
@@ -62,8 +66,8 @@ that length.
 |---|---|---|
 | `stream` | One row per node, by ascending node id | Nothing |
 | `stats` | One summary row with a distribution | Nothing |
-| `mutate` | A receipt. The result is kept in memory under a name. | Nothing durable |
-| `write` | A receipt | A node property |
+| `mutate` | A receipt. The result is kept in memory under a name. | Nothing, or with `keep: true` a file |
+| `write` | A receipt | A node property. The two similarity algorithms write relationships |
 
 `stream` is not sorted by score, because scores can tie. Add `ORDER BY`.
 
@@ -93,7 +97,7 @@ started, and start again at zero when it does. They say nothing about other tena
 the server closed while unused, and opened again, goes on from its earlier count.
 
 `write` is refused inside an explicit transaction. There it would either read the transaction's own uncommitted writes,
-or hold its locks for the whole computation. Use `mutate` inside a transaction.
+or hold its locks for the whole computation. Inside a transaction use `mutate`, before the transaction's first write.
 
 ## Results are the same on every run
 
@@ -144,8 +148,8 @@ Weakly connected components are the same. For a query, `null` is the better answ
 default. The sentinel values appear in `stream` results.
 
 The directed clustering coefficient takes a node's in- and out-neighbours as one set. It counts the ordered pairs of
-them that a directed relationship joins, and divides by d(d - 1). Self-loops do not count, and parallel relationships
-count once.
+them that a directed relationship joins, and divides by d(d - 1). In this coefficient self-loops do not count, and
+parallel relationships count once.
 
 All six are checked against the specification's own graphs and published results.
 

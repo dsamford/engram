@@ -542,9 +542,9 @@ fn procedures_refuse_BY_NAME() {
     // property under test is unchanged: an unsupported procedure refuses and
     // the refusal NAMES it.
     let q =
-        parse_statement("CALL db.schema.visualization() YIELD nodes RETURN nodes").expect("parses");
+        parse_statement("CALL db.schema.nothing() YIELD nodes RETURN nodes").expect("parses");
     match run_query(&g, &q, BTreeMap::new()) {
-        Err(RunError::Unsupported(what)) => assert!(what.contains("db.schema.visualization")),
+        Err(RunError::NoProcedure(what)) => assert!(what.contains("db.schema.nothing")),
         other => panic!("expected the named refusal, got {other:?}"),
     }
 }
@@ -4627,21 +4627,34 @@ fn an_identity_equality_in_the_where_is_one_get() {
             vec![], // id() is an integer; a string never equals it
         ),
     ];
+    // The declared indexes are read from the catalogue by the first statement
+    // that asks a property for a value, and kept: one scan for the graph, of
+    // the catalogue's own rows, and the only one any of these makes.
+    let mut catalogue_reads = 0;
     for (q, params, expected) in cases {
         let (r, t) = engram_observe::with_trace(|| run_params(&g, q, params.clone()));
         assert_eq!(r.rows, expected, "{q}");
+        let of_the_catalogue =
+            t.counters().get("graph.planner hint catalogue read from the store").copied().unwrap_or(0);
+        catalogue_reads += of_the_catalogue;
         assert!(
             t.sometimes_hit()
                 .contains("interp.seed looked a node up by its id"),
             "the identity seek ran: {q}"
         );
-        assert_eq!(t.counters().get("store.scans"), None, "no scan: {q}");
+        assert_eq!(
+            t.counters().get("store.scans").copied().unwrap_or(0),
+            of_the_catalogue,
+            "no scan: {q} — {:?}",
+            t.counters()
+        );
         assert!(
             t.counters().get("store.gets").copied().unwrap_or(0) <= 3 * 2,
             "one get per id: {q} — {:?}",
             t.counters()
         );
     }
+    assert!(catalogue_reads <= 1, "the catalogue was read again: {catalogue_reads} times");
     // An equality whose other side reads the node itself is not a seek.
     let (r, t) = engram_observe::with_trace(|| {
         run(

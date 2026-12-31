@@ -465,13 +465,20 @@ pub const MAINTENANCE_POOLS: [&str; 6] = [
     "constraint-build-",
 ];
 
-/// The thread that builds a start's fulltext indexes and property columns
-/// once the server listens (ledger L-2657, L-2664): it starts with every
-/// server and ends once they are built, on an empty store within moments.
-const WARM_AFTER_LISTENING: &str = "warm-after-listening";
+/// The threads a start has that end by themselves, on an empty store within
+/// moments: the one that says how far the warm is, which sees at its next
+/// look, a tenth of a second at most, that the warm ended; the two that go on
+/// with what a stop left, the graphs' unique-constraint markers and the
+/// columns' and realms' own steps; the one that opens databases with files
+/// left; and the one that builds the fulltext indexes and property columns
+/// once the server listens (ledger L-2657, L-2664). One that still ran as the
+/// idle threads were counted would be gone at the next count, and hide a
+/// thread left behind.
+const ENDS_BY_ITSELF: [&str; 5] =
+    ["warm-progress", "marker-keying", "backfill-resume", "database-files", "warm-after-listening"];
 
-/// The longest a boot waits for that thread to end.
-const WARM_AFTER_LISTENING_WITHIN: Duration = Duration::from_secs(30);
+/// The longest a boot waits for them all to end.
+const ENDS_BY_ITSELF_WITHIN: Duration = Duration::from_secs(30);
 
 impl Server {
     /// Boot a server as `spec` says. Nothing is written to it yet, and its
@@ -535,9 +542,12 @@ impl Server {
             .map_err(|e| format!("the server did not boot: {e}"))?;
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
         let server = host.serve(listener).map_err(|e| format!("serve: {e}"))?;
-        let warming = host.control().join_named(WARM_AFTER_LISTENING, WARM_AFTER_LISTENING_WITHIN);
-        if !warming.is_empty() {
-            return Err(format!("still running {WARM_AFTER_LISTENING_WITHIN:?} after the server listened: {warming:?}"));
+        let by = Instant::now() + ENDS_BY_ITSELF_WITHIN;
+        for name in ENDS_BY_ITSELF {
+            let runs = host.control().join_named(name, by.saturating_duration_since(Instant::now()));
+            if !runs.is_empty() {
+                return Err(format!("still running {ENDS_BY_ITSELF_WITHIN:?} after the server listened: {runs:?}"));
+            }
         }
         Ok(Server {
             spec,

@@ -12,7 +12,7 @@ The full text is in `LICENSE` at the repository root.
 
 ## Dependencies
 
-There are 229 third-party packages in `Cargo.lock`, counting development dependencies and every target. All are
+There are 231 third-party packages in `Cargo.lock`, counting development dependencies and every target. All are
 permissively licensed, and none is copyleft.
 
 `cargo deny check` enforces this against a list of allowed licences in `deny.toml`: MIT, MIT-0, Apache-2.0, Apache-2.0

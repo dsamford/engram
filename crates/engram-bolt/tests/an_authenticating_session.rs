@@ -2450,8 +2450,12 @@ fn an_impersonation_request_is_refused_not_ignored() {
     assert_eq!(r[0].0, 0x7F, "a BEGIN on another database was accepted: {:?}", r[0].1);
     assert_eq!(code(&r[0].1), "Neo.ClientError.Database.DatabaseNotFound");
     reset(&mut w);
-    let r = run_with(&mut w, "CREATE (:ElsewhereDb)", &[("db", s_("system"))]);
+    let r = run_with(&mut w, "CREATE (:ElsewhereDb)", &[("db", s_("elsewhere"))]);
     assert_eq!(code(&r[0].1), "Neo.ClientError.Database.DatabaseNotFound");
+    reset(&mut w);
+    // `system` is there, and has no graph to write to.
+    let r = run_with(&mut w, "CREATE (:ElsewhereDb)", &[("db", s_("system"))]);
+    assert_eq!(code(&r[0].1), "Neo.ClientError.Statement.SemanticError");
     reset(&mut w);
     assert_eq!(count(&rig, "ElsewhereDb"), 0);
 

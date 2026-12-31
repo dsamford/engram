@@ -1,0 +1,59 @@
+# A hop to a few ends of a store just opened, and two relationships between the same two (interp/few_far_ends.rs);
+# and who asks the build thread for a degree table (degree_rent.rs).
+
+[[canary]]
+name = "d3-a-store-just-opened-is-counted-whole-for-a-few-ends"
+gate = "D3"
+what = "the first hop to a few ends after a store was opened makes the graph's counts to choose its road by, reading every key of the graph for a few dozen relationships"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if implied.is_none() && a_hop_from_a_start_left_alone(path) && !few_far_ends::counts_are_held(graph) {
+'''
+new = '''
+    if implied.is_some() && a_hop_from_a_start_left_alone(path) && !few_far_ends::counts_are_held(graph) {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_few_ends_of_a_store_just_opened"
+fn = "nothing_is_counted_to_begin_at_a_few_ends"
+expect = "every key of the graph was read for its counts"
+
+[[canary]]
+name = "d3-two-of-one-type-between-the-same-two-change-places"
+gate = "D3"
+what = "two relationships of one type between the same two nodes are handed on the later first, where the walk from their start gives them as they were made"
+file = "crates/engram-graph/src/interp/few_far_ends.rs"
+old = '''
+        found.sort_unstable_by_key(|f| (f.src, f.type_token, f.dst, f.rel));
+'''
+new = '''
+        found.sort_unstable_by_key(|f| (f.src, f.type_token, f.dst, u64::MAX - f.rel));
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_few_ends_of_a_store_just_opened"
+fn = "two_of_one_type_between_the_same_two_keep_their_order"
+expect = "in another order than the walk's"
+
+[[canary]]
+name = "d3-who-asks-for-a-degree-table-reads-for-nothing"
+gate = "D3"
+what = "the answer of the statement that asks the build thread for a degree table is read directly and is in no account"
+file = "crates/engram-graph/src/degree_rent.rs"
+old = '''
+                        counted!("graph.degree table asked of the build thread");
+                    }
+'''
+new = '''
+                        counted!("graph.degree table asked of the build thread");
+                    }
+                    return self.count_adjacent(node, dir, type_tokens);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_few_ends_of_a_store_just_opened"
+fn = "who_asks_for_a_degree_table_pays_for_its_own_answer"
+expect = "a direct answer was in no account"

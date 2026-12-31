@@ -37,6 +37,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("transactions", "a failed transaction published 0 of its nodes"),
     ("bulk_fetch", "200000 rows in"),
     ("server", "serving on bolt+s://127.0.0.1:"),
+    ("embedder", "The flour goes in before the oven is hot"),
 ];
 
 #[test]

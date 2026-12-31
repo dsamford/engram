@@ -1,0 +1,38 @@
+# A path of two hops between two nodes its row binds, walked by what the far
+# end reaches, under a gate of GraphLayer's.
+
+[[canary]]
+name = "d3-a-path-between-two-bound-nodes-walks-all-its-start-holds"
+gate = "D3"
+what = "the middle of a path between two bound nodes is not held to what the far end reaches, so everything the start holds is expanded again for each row"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    if !graph.bound_end_seek_enabled() || first.length.is_some() || second.length.is_some() || middle.props.is_some() {
+'''
+new = '''
+    if path.hops.len() == 2 || first.length.is_some() || second.length.is_some() || middle.props.is_some() {
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_between_two_bound_nodes_is_walked_by_what_its_far_end_reaches"
+fn = "what_the_start_holds_is_not_expanded_for_each_row"
+expect = "left == right"
+
+[[canary]]
+name = "d3-the-middle-of-a-bound-path-is-not-held-to-its-label"
+gate = "D3"
+what = "a node the far end reaches that lacks the middle's label is noted for being there and not for its labels, so another transaction that gives it the label before the commit leaves the commit standing on rows that changed"
+file = "crates/engram-graph/src/interp.rs"
+old = '''
+    graph.note_nodes_told(without, ReadDemand::LABELS.with(ReadDemand::EXISTS));
+'''
+new = '''
+    graph.note_nodes_told(without, ReadDemand::EXISTS);
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_path_between_two_bound_nodes_is_walked_by_what_its_far_end_reaches"
+fn = "a_path_made_before_the_commit_refuses_it"
+expect = "a label given to a middle on both"

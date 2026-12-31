@@ -1,0 +1,45 @@
+# Gate G2, for what a refused write says of the constraint that refused it: its label and
+# properties to a session `SHOW CONSTRAINTS` lists it to, and to any other that a constraint
+# refused the write.
+#
+# Each change builds without a warning, as CI builds.
+
+[[canary]]
+name = "g2-a-value-refused-names-a-constraint-the-listing-leaves-out"
+gate = "G2"
+what = "a write refused for a value that exists already names the constraint's label and properties to a session SHOW CONSTRAINTS leaves the constraint out for"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+    GraphError::ConstraintViolation(if crate::access::sees_constraint(def) {
+        format!("`{}`.(`{}`): a value already exists", def.label, def.props.join("`, `"))
+'''
+new = '''
+    GraphError::ConstraintViolation(if crate::access::sees_constraint(def) || !def.label.is_empty() {
+        format!("`{}`.(`{}`): a value already exists", def.label, def.props.join("`, `"))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_refused_write_names_only_a_constraint_the_session_is_shown"
+fn = "a_refusal_says_no_more_than_the_listing"
+expect = "a session that is not shown the constraint: `MATCH (n:Person {name: 'ann'}) SET n.ref = 'y'`"
+
+[[canary]]
+name = "g2-a-property-required-names-a-constraint-the-listing-leaves-out"
+gate = "G2"
+what = "a write refused for lacking a required property names the constraint's label and properties to a session SHOW CONSTRAINTS leaves the constraint out for"
+file = "crates/engram-graph/src/schema.rs"
+old = '''
+    GraphError::ConstraintViolation(if crate::access::sees_constraint(def) {
+        format!("`{}`.`{}` is required", def.label, def.props.join("`, `"))
+'''
+new = '''
+    GraphError::ConstraintViolation(if crate::access::sees_constraint(def) || !def.label.is_empty() {
+        format!("`{}`.`{}` is required", def.label, def.props.join("`, `"))
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+test = "a_refused_write_names_only_a_constraint_the_session_is_shown"
+fn = "a_refusal_says_no_more_than_the_listing"
+expect = "a session that is not shown the constraint: `MATCH (n:Person {name: 'ann'}) SET n.code = null`"

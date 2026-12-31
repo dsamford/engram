@@ -32,7 +32,9 @@
 //! 2. the range indexes the store loaded from the graph's sidecars that no
 //!    slot has adopted (the files stay), then undeclared range and composite
 //!    indexes, then the change feed's index of the graph's log by key;
-//! 3. cached property columns;
+//! 3. the projections algorithms ran over, every graph's and every view's
+//!    (`algo::kept_projections`), then cached property columns, and the
+//!    algorithms' results a file gives again;
 //! 4. adjacency tables;
 //! 5. label memberships, the all-nodes view kept;
 //! 6. declared indexes, last, each named in the log the first time.
@@ -319,7 +321,7 @@ pub(crate) fn stamp(at: &AtomicU64) {
 
 /// The use epoch a statement last sought what was stamped `stamp` in, 0
 /// for never.
-fn last_epoch(stamp: u64) -> u32 {
+pub(crate) fn last_epoch(stamp: u64) -> u32 {
     stamp as u32
 }
 
@@ -352,7 +354,7 @@ fn is_warm(stamp: u64) -> bool {
 
 /// The order a rung's structures go in: the largest bytes times epochs idle
 /// first.
-fn score(bytes: u64, stamp: u64) -> u128 {
+pub(crate) fn score(bytes: u64, stamp: u64) -> u128 {
     u128::from(bytes) * u128::from(idle_epochs(stamp).max(1))
 }
 
@@ -531,7 +533,7 @@ fn unread_state(stamp: u64, since: u64, grace: u64) -> Unread {
 
 /// Which pass of the reclaim may take a structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tier {
+pub(crate) enum Tier {
     /// Not sought by a statement within the hot window, nor warm.
     Cold,
     /// Not hot, and idle under one and a half times the period of its reads
@@ -547,14 +549,14 @@ enum Tier {
 
 /// Why a structure is under no tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kept {
+pub(crate) enum Kept {
     Small,
     Hot,
 }
 
 /// The tier a structure of `bytes` stamped `stamp` is under, or why it is
 /// under none. A hot membership is under none (`membership`).
-fn tier_of(bytes: u64, stamp: u64, membership: bool) -> Result<Tier, Kept> {
+pub(crate) fn tier_of(bytes: u64, stamp: u64, membership: bool) -> Result<Tier, Kept> {
     if bytes < RECLAIM_SMALL_FLOOR.load(Relaxed) {
         return Err(Kept::Small);
     }
@@ -578,7 +580,7 @@ fn declared_tier(tier: Result<Tier, Kept>) -> Result<Tier, Kept> {
 }
 
 /// Count a structure a step passed over.
-fn note_kept(kept: Kept) {
+pub(crate) fn note_kept(kept: Kept) {
     match kept {
         Kept::Small => counters::RECLAIM_KEPT_SMALL.fetch_add(1, Relaxed),
         Kept::Hot => counters::RECLAIM_KEPT_HOT.fetch_add(1, Relaxed),
@@ -588,7 +590,7 @@ fn note_kept(kept: Kept) {
 /// Count a structure of tier `found` a pass taking `tier` passed over: a
 /// warm one the cold pass left (ledger L-2398), and a HELD table the cold or
 /// the warm pass left (unit B), each time a pass leaves one.
-fn passed_over(found: Tier, tier: Tier) {
+pub(crate) fn passed_over(found: Tier, tier: Tier) {
     if found == Tier::Warm && tier == Tier::Cold {
         counters::RECLAIM_KEPT_WARM.fetch_add(1, Relaxed);
     }
@@ -655,7 +657,8 @@ pub struct Reclaimable {
     /// Declared range and composite indexes, those adopted from the
     /// graph's sidecars included.
     pub declared_index: u64,
-    /// Cached property columns.
+    /// Cached property columns, the relationship property values kept, and the
+    /// algorithms' results a file gives again.
     pub columns: u64,
     /// Adjacency tables.
     pub adjacency: u64,
@@ -686,7 +689,7 @@ pub struct Reclaimable {
 pub struct WarmReclaimable {
     /// Undeclared range and composite indexes.
     pub undeclared_index: u64,
-    /// Cached property columns.
+    /// Cached property columns, and the relationship property values kept.
     pub columns: u64,
     /// Adjacency tables.
     pub adjacency: u64,
@@ -801,6 +804,9 @@ pub struct UnreadReclaimable {
     /// Label memberships past their grace, in bytes; never the all-nodes
     /// view.
     pub memberships: u64,
+    /// Algorithm projections kept from before the graph's last commit, in
+    /// bytes: no statement is served one again, and they have no grace.
+    pub outdated: u64,
     /// Those within their grace, in bytes.
     pub in_grace: u64,
     /// How many are within their grace.
@@ -809,10 +815,12 @@ pub struct UnreadReclaimable {
 
 impl UnreadReclaimable {
     /// What the unread pass may take at `rung`: nothing but at the
-    /// adjacency and membership rungs.
+    /// adjacency and membership rungs, and the outdated projections at the
+    /// columns'.
     #[must_use]
     pub fn at(&self, rung: ReclaimRung) -> u64 {
         match rung {
+            ReclaimRung::Columns => self.outdated,
             ReclaimRung::Adjacency => self.adjacency,
             ReclaimRung::Memberships => self.memberships,
             _ => 0,
@@ -850,7 +858,7 @@ pub struct Reclaimed {
 }
 
 impl Reclaimed {
-    fn add(&mut self, bytes: u64, alone: bool) {
+    pub(crate) fn add(&mut self, bytes: u64, alone: bool) {
         self.freed = self.freed.saturating_add(bytes);
         if alone {
             self.alone = self.alone.saturating_add(bytes);
@@ -1340,6 +1348,7 @@ impl PropColumnCache {
             if let Some(e) = self.entries.remove(&key) {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
                 out.add(e.bytes as u64, true);
+                self.free_later(e);
                 counted!("graph.property column let go of under memory pressure");
             }
         }
@@ -1354,7 +1363,132 @@ impl PropColumnCache {
     }
 }
 
+impl crate::RelPropMemo {
+    /// The tier a property's values are under: a column's, but where the graph
+    /// has committed since they were read. No statement is served those any
+    /// more, and the next that asks drops them: cold, however lately read.
+    fn tier(kept: &crate::KeptRelProp, passed: bool) -> Result<Tier, Kept> {
+        tier_of(kept.bytes as u64, if passed { 0 } else { kept.hot_stamp }, false)
+    }
+
+    /// Everything kept, taken out for the caller to free once it has let go of
+    /// the memo ([`Graph::free_rel_props`]).
+    #[must_use]
+    pub(crate) fn emptied(&mut self) -> BTreeMap<u32, crate::KeptRelProp> {
+        self.bytes = 0;
+        std::mem::take(&mut self.cols)
+    }
+
+    /// [`PropColumnCache::shed`] of the relationship values kept (ledger
+    /// L-2778), a property at a time, and those it took out, which the caller
+    /// frees once it has let go of the memo ([`Graph::free_rel_props`]).
+    /// `passed`: the graph has committed since they were read.
+    #[must_use]
+    fn shed(&mut self, bytes: u64, tier: Tier, passed: bool) -> (Reclaimed, Vec<crate::KeptRelProp>) {
+        let mut out = Reclaimed::default();
+        let mut gone = Vec::new();
+        let mut order: Vec<(u32, u128)> = Vec::new();
+        for (pt, kept) in &self.cols {
+            match Self::tier(kept, passed) {
+                Ok(t) if t == tier => order.push((*pt, score(kept.bytes as u64, kept.hot_stamp))),
+                Ok(t) => passed_over(t, tier),
+                Err(why) => note_kept(why),
+            }
+        }
+        order.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (pt, _) in order {
+            if out.alone >= bytes {
+                break;
+            }
+            if self.cols.get(&pt).is_none_or(|kept| Arc::strong_count(&kept.values) > 1) {
+                continue;
+            }
+            if let Some(kept) = self.cols.remove(&pt) {
+                self.bytes = self.bytes.saturating_sub(kept.bytes);
+                out.add(kept.bytes as u64, true);
+                gone.push(kept);
+                counted!("graph.relationship property values let go of under memory pressure");
+            }
+        }
+        (out, gone)
+    }
+
+    /// What [`RelPropMemo::shed`](crate::RelPropMemo::shed) could take now, by
+    /// tier, into `r`.
+    fn sheddable_into(&self, r: &mut Reclaimable, passed: bool) {
+        for kept in self.cols.values().filter(|kept| Arc::strong_count(&kept.values) == 1) {
+            r.add(ReclaimRung::Columns, kept.bytes as u64, Self::tier(kept, passed));
+        }
+    }
+}
+
 impl Graph {
+    /// The relationship property values kept, and whether the graph has
+    /// committed since they were read, or is committing.
+    fn rel_props_kept(&self) -> (std::sync::MutexGuard<'_, crate::RelPropMemo>, bool) {
+        let now = self.cache_vintage();
+        let memo = self.rel_prop_memo.lock().unwrap_or_else(|e| e.into_inner());
+        let passed = now != Some(memo.at);
+        (memo, passed)
+    }
+
+    /// Free what was taken out of the relationship values kept, the memo let go
+    /// of first (ledger L-2778): gigabytes, millions of values each with a heap
+    /// of its own, and every reader of a relationship's property waits for the
+    /// memo.
+    pub(crate) fn free_rel_props<T>(&self, gone: T) {
+        #[cfg(test)]
+        REL_PROPS_FREED.with(|f| f.borrow_mut().push(self.rel_prop_memo.try_lock().is_ok()));
+        drop(gone);
+    }
+
+    /// The rung of the property columns: the relationship values kept between
+    /// statements first (ledger L-2778), which any commit of the graph lets go
+    /// of anyway, then the columns.
+    fn reclaim_columns(&self, bytes: u64, tier: Tier) -> Reclaimed {
+        let (mut memo, passed) = self.rel_props_kept();
+        let (mut out, gone) = memo.shed(bytes, tier, passed);
+        drop(memo);
+        self.free_rel_props(gone);
+        if out.alone < bytes {
+            let more = self.columns_lock().shed(bytes - out.alone, tier);
+            out.freed = out.freed.saturating_add(more.freed);
+            out.alone = out.alone.saturating_add(more.alone);
+            out.structures += more.structures;
+        }
+        if out.alone < bytes {
+            self.reclaim_kept_results(bytes, tier, &mut out);
+        }
+        out
+    }
+
+    /// The algorithms' results a file gives again (`algo::kept`), each one
+    /// structure, the largest bytes times epochs idle first. The next statement
+    /// that names one reads its file: the answer is the same. A result without
+    /// a file is nobody's to take, since only its algorithm gives it again.
+    fn reclaim_kept_results(&self, bytes: u64, tier: Tier, out: &mut Reclaimed) {
+        let mut results = self.algo_cache.borrow_mut();
+        let mut order: Vec<(u128, u64, String)> = Vec::new();
+        for (key, held, stamp) in results.read_again() {
+            match tier_of(held, stamp, false) {
+                Ok(t) if t == tier => order.push((score(held, stamp), held, key.clone())),
+                Ok(t) => passed_over(t, tier),
+                Err(kept) => note_kept(kept),
+            }
+        }
+        // Stable: equal scores keep the keys' order.
+        order.sort_by_key(|o| std::cmp::Reverse(o.0));
+        for (_, held, key) in order {
+            if out.alone >= bytes {
+                break;
+            }
+            if results.drop_key(&key) {
+                out.add(held, true);
+                counted!("graph.kept algorithm result let go of under memory pressure");
+            }
+        }
+    }
+
     /// What this graph holds that the server's memory reclaim may take now,
     /// by rung and tier: what no statement holds and no build is building,
     /// which letting go of would free. Nothing on a point-in-time view.
@@ -1413,6 +1547,12 @@ impl Graph {
                 }
             }
         }
+        for (_, bytes, stamp) in self.rel_indexes_alone() {
+            r.add(ReclaimRung::DeclaredIndexes, bytes, tier_of(bytes, stamp, false));
+        }
+        for (_, held, stamp) in self.point_indexes_alone() {
+            r.add(ReclaimRung::DeclaredIndexes, held, tier_of(held, stamp, false));
+        }
         // The change feed's index of the graph's log (`cdc::FeedKeys`), with
         // the undeclared indexes: built again by the next read that needs it.
         let feed = self.feed_keys_idle_bytes();
@@ -1420,6 +1560,13 @@ impl Graph {
             r.add(ReclaimRung::UndeclaredIndexes, feed, tier_of(feed, 0, false));
         }
         self.columns_lock().sheddable_into(&mut r);
+        {
+            let (memo, passed) = self.rel_props_kept();
+            memo.sheddable_into(&mut r, passed);
+        }
+        for (_, bytes, stamp) in self.algo_cache.borrow().read_again() {
+            r.add(ReclaimRung::Columns, bytes, tier_of(bytes, stamp, false));
+        }
         for slot in self.adj_tables.load().values() {
             if slot.try_enter_build().is_none() {
                 continue;
@@ -1442,6 +1589,16 @@ impl Graph {
         let snapshots = self.adj_snapshots_alone();
         if snapshots > 0 {
             r.add(ReclaimRung::Adjacency, snapshots, tier_of(snapshots, self.adj_cache_hot.load(Relaxed), false));
+        }
+        // The shortest paths' trees (`bfs_trees.rs`), one structure as those are.
+        let (trees, stamp) = self.bfs_trees_alone();
+        if trees > 0 {
+            r.add(ReclaimRung::Adjacency, trees, tier_of(trees, stamp, false));
+        }
+        // And the sets of a hop's known ends (`constant_ends.rs`), one too.
+        let (ends, stamp) = self.end_set_memo.borrow().alone();
+        if ends > 0 {
+            r.add(ReclaimRung::Adjacency, ends, tier_of(ends, stamp, false));
         }
         for (k, slot) in self.members_cache.load().iter() {
             if *k == ALL_NODES || slot.try_enter_build().is_none() {
@@ -1522,6 +1679,7 @@ impl Graph {
         if self.view_ts().is_some() {
             return r;
         }
+        r.outdated = self.outdated_projections();
         for slot in self.adj_tables.load().values() {
             if slot.try_enter_build().is_none() {
                 continue;
@@ -1569,6 +1727,11 @@ impl Graph {
             return Reclaimed::default();
         }
         let r = match rung {
+            // All of them, however little is asked for: none is of use.
+            ReclaimRung::Columns => {
+                let (n, alone) = self.let_go_of_outdated_projections();
+                Reclaimed { freed: alone, alone, structures: n as u64 }
+            }
             ReclaimRung::Adjacency => self.reclaim_unread_adjacency(bytes),
             ReclaimRung::Memberships => self.reclaim_unread_memberships(bytes),
             _ => return Reclaimed::default(),
@@ -1685,7 +1848,7 @@ impl Graph {
         }
         let r = match rung {
             ReclaimRung::UndeclaredIndexes => self.reclaim_undeclared_indexes(bytes, tier),
-            ReclaimRung::Columns => self.columns_lock().shed(bytes, tier),
+            ReclaimRung::Columns => self.reclaim_columns(bytes, tier),
             ReclaimRung::Adjacency => self.reclaim_adjacency(bytes, tier),
             ReclaimRung::Memberships => self.reclaim_memberships(bytes, tier),
             ReclaimRung::DeclaredIndexes => self.reclaim_declared_indexes(bytes, tier),
@@ -1913,9 +2076,51 @@ impl Graph {
         counted!("graph.adjacency snapshots let go of under memory pressure");
     }
 
+    /// The bytes of the shortest paths' trees nothing but the graph holds,
+    /// and when a statement last read one.
+    fn bfs_trees_alone(&self) -> (u64, u64) {
+        let trees = self.bfs_memo.borrow();
+        (trees.alone(), trees.hot_stamp())
+    }
+
+    /// The shortest paths' trees, let go of together where the pass's tier
+    /// is theirs, as the snapshots are. The next search walks again: the
+    /// answer is the same.
+    fn reclaim_bfs_trees(&self, tier: Tier, out: &mut Reclaimed) {
+        let (held, stamp) = self.bfs_trees_alone();
+        if held == 0 {
+            return;
+        }
+        match tier_of(held, stamp, false) {
+            Ok(t) if t == tier => {}
+            Ok(t) => return passed_over(t, tier),
+            Err(kept) => return note_kept(kept),
+        }
+        out.add(self.let_go_of_bfs_trees(), true);
+        counted!("graph.bfs forward trees let go of under memory pressure");
+    }
+
+    /// The sets of a hop's known ends, let go of together as the trees are.
+    /// The next hop to one asks the index again: the answer is the same.
+    fn reclaim_constant_ends(&self, tier: Tier, out: &mut Reclaimed) {
+        let (held, stamp) = self.end_set_memo.borrow().alone();
+        if held == 0 {
+            return;
+        }
+        match tier_of(held, stamp, false) {
+            Ok(t) if t == tier => {}
+            Ok(t) => return passed_over(t, tier),
+            Err(kept) => return note_kept(kept),
+        }
+        out.add(self.let_go_of_constant_ends(), true);
+        counted!("graph.constant end sets let go of under memory pressure");
+    }
+
     /// The fourth rung. First what a table, or one node's rows, makes again
     /// (ledger L-2286): the relationship populations, then the per-node
-    /// adjacency snapshots, each cache whole. Then the
+    /// adjacency snapshots, then the shortest paths' trees, then the sets of
+    /// a hop's known ends, each cache whole.
+    /// Then the
     /// adjacency tables of the pass's tier no statement,
     /// memo or view holds, the largest bytes times epochs idle first — on
     /// the HELD rung the largest period over rebuild time first, then the
@@ -1928,6 +2133,12 @@ impl Graph {
             self.reclaim_rel_populations(tier, &mut out);
             if out.alone < bytes {
                 self.reclaim_adj_snapshots(tier, &mut out);
+            }
+            if out.alone < bytes {
+                self.reclaim_bfs_trees(tier, &mut out);
+            }
+            if out.alone < bytes {
+                self.reclaim_constant_ends(tier, &mut out);
             }
         }
         let tables = self.adj_tables.load();
@@ -2043,40 +2254,69 @@ impl Graph {
     /// graph's sidecar goes with the store's copy, which would otherwise keep
     /// it in memory. Its seeks scan until it is built again. Each is named in
     /// the log the first time it goes.
+    ///
+    /// And the declared indexes over relationships (`rel_index`) and of points
+    /// (`point_index`), in one order with them. None of those is remembered for
+    /// the restore: no warm makes one, and the next seek of it does.
     fn reclaim_declared_indexes(&self, bytes: u64, tier: Tier) -> Reclaimed {
+        /// An index of this rung, by the cache it is in.
+        enum Declared {
+            Label(CachedIndex),
+            Relationships(crate::rel_index::RelIndexKey),
+            Points(u32),
+        }
         let mut out = Reclaimed::default();
-        let Some(declared) = self.declared_keys_read() else {
-            return out;
-        };
+        let declared = self.declared_keys_read();
         // (score, slot) for each declared index of the tier nothing else
         // holds, the store's copy of an adopted one aside.
-        let mut order: Vec<(u128, CachedIndex)> = Vec::new();
-        let mut consider = |held: u64, stamp: u64, index: CachedIndex| match declared_tier(tier_of(held, stamp, false)) {
+        let mut order: Vec<(u128, Declared)> = Vec::new();
+        let mut consider = |held: u64, stamp: u64, index: Declared| match declared_tier(tier_of(held, stamp, false)) {
             Ok(t) if t == tier => order.push((score(held, stamp), index)),
             Ok(_) => {}
             Err(kept) => note_kept(kept),
         };
         for (k, s) in self.range_cache.load().iter() {
-            if !declared.range.contains(k) || s.try_enter_build().is_none() {
+            if !declared.as_ref().is_some_and(|d| d.range.contains(k)) || s.try_enter_build().is_none() {
                 continue;
             }
             if let Some((held, true)) = s.load().map(|snap| self.range_held_beside_store(*k, &snap)) {
-                consider(held, s.hot_stamp(), CachedIndex::Range(*k));
+                consider(held, s.hot_stamp(), Declared::Label(CachedIndex::Range(*k)));
             }
         }
         for (k, s) in self.composite_cache.load().iter() {
-            if !declared.composite.contains(k) || s.try_enter_build().is_none() {
+            if !declared.as_ref().is_some_and(|d| d.composite.contains(k)) || s.try_enter_build().is_none() {
                 continue;
             }
             if let Some((held, true)) = s.load().map(|snap| composite_held(&snap)) {
-                consider(held, s.hot_stamp(), CachedIndex::Composite(k.clone()));
+                consider(held, s.hot_stamp(), Declared::Label(CachedIndex::Composite(k.clone())));
             }
+        }
+        for (key, held, stamp) in self.rel_indexes_alone() {
+            consider(held, stamp, Declared::Relationships(key));
+        }
+        for (prop, held, stamp) in self.point_indexes_alone() {
+            consider(held, stamp, Declared::Points(prop));
         }
         order.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, index) in order {
             if out.alone >= bytes {
                 break;
             }
+            let index = match index {
+                Declared::Label(index) => index,
+                Declared::Relationships(_) | Declared::Points(_) => {
+                    let gone = match index {
+                        Declared::Relationships(key) => self.let_go_of_rel_index(key),
+                        Declared::Points(prop) => self.let_go_of_point_index(prop),
+                        Declared::Label(_) => None,
+                    };
+                    if let Some(held) = gone {
+                        out.add(held, true);
+                        self.index_share.graph_held_moved(0, held);
+                    }
+                    continue;
+                }
+            };
             let gone = match &index {
                 CachedIndex::Range(k) => self.let_go_declared_range(*k).map(|held| (held, IndexSlot::Range(*k))),
                 CachedIndex::Composite(k) => self
@@ -2358,6 +2598,96 @@ mod let_go_list_tests {
             pending < HELD / 2,
             "an index built again as it was let go of is still counted as pending: {pending} of {HELD} bytes"
         );
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Of each time this thread freed relationship values, whether the memo
+    /// was free to be had ([`Graph::free_rel_props`]).
+    static REL_PROPS_FREED: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+mod rel_props_freed_tests {
+    use super::*;
+    use engram_cypher::parse_statement;
+    use engram_key::{Namespace, Realm};
+    use engram_store::Store;
+
+    fn run(g: &Graph, src: &str) {
+        let q = parse_statement(src).unwrap_or_else(|e| panic!("parse `{src}`: {e}"));
+        crate::run_query(g, &q, BTreeMap::new()).unwrap_or_else(|e| panic!("run `{src}`: {e}"));
+    }
+
+    /// EVERY WAY THE VALUES GO, the reclaim, a lowered budget, a read after a
+    /// commit, values read anew: they are freed with the memo let go of. Three
+    /// hundred of 8 KiB each, past the size a reclaim passes over.
+    #[test]
+    fn relationship_values_are_freed_with_the_memo_let_go_of() {
+        // No other test's ceiling: a metered read would leave the values hot.
+        let _alone = crate::stmt_memory::alone();
+        let g = Graph::new(Store::new(), Realm(1), Namespace(1));
+        let long = "x".repeat(8 << 10);
+        run(&g, &format!("CREATE (i:Tonic) WITH i UNWIND range(0, 299) AS e CREATE (:Article)-[:ABOUT {{text: '{long}', n: e}}]->(i)"));
+        let read = || run(&g, "MATCH (:Tonic)<-[m:ABOUT]-(:Article) WHERE m.text > 'a' RETURN count(m)");
+        let kept = || g.memory_report().rel_prop_bytes;
+        let freed = || REL_PROPS_FREED.with(|f| std::mem::take(&mut *f.borrow_mut()));
+        let _ = freed();
+        read();
+        assert!(kept() > 300 * long.len(), "the premise: the values are kept: {}", kept());
+        let took = g.reclaim(ReclaimRung::Columns, u64::MAX);
+        assert!(took.alone > 300 * long.len() as u64 && kept() == 0, "the premise: the reclaim took them: {took:?}");
+        assert_eq!(freed(), [true], "the reclaim freed the values while their readers waited");
+        read();
+        g.set_prop_column_budget(1 << 20);
+        assert_eq!((kept(), freed()), (0, vec![true]), "a lowered budget freed them while their readers waited");
+        g.set_prop_column_budget(1 << 30);
+        read();
+        run(&g, "CREATE (:Other)");
+        read();
+        assert!(kept() > 0);
+        assert_eq!(freed(), [true], "a read after a commit freed them while the others waited");
+    }
+
+    /// AN ENCRYPT, AND A REALM SHREDDED, drop what is kept in the clear, whatever
+    /// the size of it: with the memo let go of too.
+    #[test]
+    fn an_encrypt_and_a_shred_free_the_relationship_values_with_the_memo_let_go_of() {
+        use crate::{ColumnCatalog, ColumnDef, ColumnPhase};
+        use engram_crypto::column::Mode;
+        use engram_crypto::{KeyRing, KeyRingConfig, LocalCustodian, MemoryKeyTable, SystemKeyRng};
+        let rng = Arc::new(SystemKeyRng::new());
+        let ring = Arc::new(KeyRing::new(
+            Arc::new(LocalCustodian::new(vec![(1, [6; 32])], rng.clone())),
+            Arc::new(MemoryKeyTable::new()),
+            rng,
+            KeyRingConfig::default(),
+        ));
+        let store = Store::with_at_rest(engram_store::AtRest::new(Arc::clone(&ring), Arc::new(|| 1)));
+        let g = Graph::new(store, Realm(7), Namespace(1));
+        ring.provision(Realm(7), 1).expect("the tenant's key");
+        run(&g, "CREATE (i:Tonic) WITH i UNWIND range(0, 299) AS e CREATE (:Article)-[:ABOUT {text: 't', n: e}]->(i)");
+        let kept = || g.memory_report().rel_prop_bytes;
+        let freed = || REL_PROPS_FREED.with(|f| std::mem::take(&mut *f.borrow_mut()));
+
+        run(&g, "MATCH (:Tonic)<-[m:ABOUT]-(:Article) WHERE m.text > 'a' RETURN count(m)");
+        assert!(kept() > 0, "the premise: the values are kept");
+        let key = ring.create_column_key(Realm(7), 1).expect("a column key");
+        let mut catalog = ColumnCatalog::default();
+        catalog.columns.insert(
+            "text".into(),
+            ColumnDef { mode: Mode::Randomized, keys: vec![key], audit_reads: false, state: ColumnPhase::Active },
+        );
+        let _ = freed();
+        g.set_columns(catalog).expect("the property encrypted");
+        assert_eq!((kept(), freed()), (0, vec![true]), "an ENCRYPT freed the values while their readers waited");
+
+        run(&g, "MATCH (:Tonic)<-[m:ABOUT]-(:Article) WHERE m.n >= 0 RETURN count(m)");
+        assert!(kept() > 0, "the premise: values of another property are kept");
+        let _ = freed();
+        g.forget_all_cached();
+        assert_eq!((kept(), freed()), (0, vec![true]), "a shred freed the values while their readers waited");
     }
 }
 
