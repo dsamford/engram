@@ -121,7 +121,7 @@ commits go on beside it.
 
 | flag | when it compacts |
 |---|---|
-| `--compact-after N` | once there are N segments |
+| `--compact-after N` | once there are N segments, also while the store is only read |
 | `--compact-every S` | at least every S seconds while there is more than one segment, whatever the write volume |
 | `--compact-fold-percent P` | decides what is merged. Under P% of the newest full compaction's output (the base), only the segments sealed since are merged, and the base's file is left as it is. Past P%, everything is folded into a new base |
 

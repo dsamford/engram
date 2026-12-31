@@ -1007,7 +1007,7 @@ pub static LEVERS: &[Lever] = &[
     lever!(
         Bool,
         prop_column_restamp,
-        "Whether a commit that touched neither a cached property column's label nor its property advances that column's stamp instead of retiring it, which keeps columns of properties that have no change log valid across unrelated writes. With it off, a read that waits for a commit to end before it reads a cached column gains nothing by the wait, unless the property has a change log: the commit retires the column. Default off: it is the one cache-currency setting that could serve a stale column if a write path failed to report what it wrote."
+        "Whether a commit that touched neither a cached property column's label nor its property advances that column's stamp instead of retiring it, which keeps columns of properties that have no change log valid across unrelated writes. With it off, a read that waits for a commit to end before it reads a cached column gains nothing by the wait, unless the property has a change log: the commit retires the column. Default on."
     ),
     lever!(
         Bool,
@@ -1017,7 +1017,7 @@ pub static LEVERS: &[Lever] = &[
     lever!(
         OptUsize,
         prop_column_budget_mb,
-        "The property-column cache's size limit, in MiB. Default `none`, a quarter of the memory the process may use and at most 1,024; `0` turns the cache off."
+        "The property-column cache's size limit, in MiB. Default `none`, a sixteenth of the memory the process may use and at most 1,024; `0` turns the cache off."
     ),
     lever!(
         OptU64,

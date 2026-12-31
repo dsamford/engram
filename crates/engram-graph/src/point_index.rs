@@ -292,7 +292,7 @@ pub(crate) fn of_a_reach(at: &PointValue, reach: f64) -> Option<Vec<Area>> {
         return None;
     }
     if !at.srid().is_geographic() {
-        let reach = reach * (1.0 + OUT_BY);
+        let reach = reach * (1.0 + OUT_BY) + PointValue::LOST_IN_A_SQUARE;
         let about = |c: f64| ((c - reach).next_down().next_down(), (c + reach).next_up().next_up());
         return Some(vec![Area { of: at.srid(), x: about(at.x()), y: about(at.y()) }]);
     }
@@ -724,6 +724,32 @@ mod tests {
             }
         }
         assert!(held > 20_000 && out > 20_000, "the premise: {held} held and {out} not");
+    }
+
+    /// AT THE VERY REACH, on a plane and in space: a distance is rounded, up or down, and is nought between
+    /// two points so near that a square of theirs is less than any number. Whatever it says is no further
+    /// than the reach lies in the box, straight to a side of it too, where the box is as wide as the reach.
+    #[test]
+    fn a_reach_holds_what_is_measured_at_it() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15;
+        for n in 0..20_000_i32 {
+            // Every size there is, from what no square can hold to what none can again.
+            let size = 10f64.powi(n % 331 - 170);
+            let mut one = || (next(&mut seed) - 0.5) * size;
+            let middle = [[0.0; 3], [one(), one(), one()]][usize::from(n % 3 == 0)];
+            let aside = [[size, 0.0, 0.0], [0.0, -size, 0.0], [one(), one(), 0.0], [one(), one(), one()]][(n % 4) as usize];
+            for srid in [Srid::Cartesian, Srid::CartesianIn3d] {
+                let at = |c: [f64; 3]| PointValue::new(srid, &c[..srid.dimensions()]).expect("a point");
+                let (from, to) = (at(middle), at([middle[0] + aside[0], middle[1] + aside[1], middle[2] + aside[2]]));
+                let far = from.distance(&to).expect("one system");
+                let Some(areas) = of_a_reach(&from, far) else {
+                    assert!(far.is_infinite(), "no box for a reach of {far}");
+                    continue;
+                };
+                let is_in = |a: &Area| (a.x.0..=a.x.1).contains(&to.x()) && (a.y.0..=a.y.1).contains(&to.y());
+                assert!(areas.iter().any(is_in), "{} is {far} from {} and in no box of that reach", to.render(), from.render());
+            }
+        }
     }
 
     /// SOME POINTS AT THE END OF THE WORLD don't take the steps from the others: laid over ten thousand

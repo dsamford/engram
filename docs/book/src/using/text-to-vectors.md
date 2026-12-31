@@ -38,7 +38,11 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-`Cargo.toml` needs one dependency:
+```text
+Bread rises in a warm kitchen
+```
+
+The program expects an embedding service at the address in `url`. `Cargo.toml` needs one dependency:
 
 ```text
 [dependencies]

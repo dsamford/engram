@@ -18,5 +18,7 @@ disallowed-methods = [
     { path = "std::time::Instant::now", reason = "take time from Runtime::now() — a direct clock read is invisible to the simulation and makes the run unreproducible" },
     { path = "std::time::SystemTime::now", reason = "take time from Runtime::now()" },
     { path = "std::thread::spawn", reason = "D2 is single-threaded-per-shard; spawn cooperative tasks through Runtime::spawn" },
+    { path = "f64::hypot", reason = "a call of the C library that glibc 2.35 gave a new version, so a program built on such a system does not start on an older one, and the release is held to 2.34; take the root of the sum of the squares, as `point.distance()` does" },
+    { path = "f32::hypot", reason = "as f64::hypot" },
     { path = "std::thread::sleep", reason = "blocks the shard's thread and stops virtual time; use Runtime::sleep" },
 ]

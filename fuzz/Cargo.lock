@@ -614,6 +614,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-embed"
+version = "0.3.2"
+dependencies = [
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "engram-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -735,6 +745,7 @@ dependencies = [
  "engram-bolt",
  "engram-crypto",
  "engram-cypher",
+ "engram-embed",
  "engram-graph",
  "engram-key",
  "engram-keystore",

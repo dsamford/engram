@@ -256,7 +256,7 @@ Each exists so that one mechanism can be measured against its own control. See
 | `prop_column_budget_mb` | `None`: a sixteenth of the memory, at most 1 GiB. `Some(0)` turns the cache off | `--prop-column-budget-mb` |
 | `prop_column_round_members` | `None`: the built-in 65,536 | `--prop-column-round-members` |
 | `prop_column_epoch_currency` | `true` | `--no-prop-column-epoch-currency` |
-| `prop_column_restamp` | `false` | `--prop-column-restamp` |
+| `prop_column_restamp` | `true` | `--no-prop-column-restamp` |
 | `prop_column_fold` | `true`. Acts only with `prop_column_restamp` | `--no-prop-column-fold` |
 | `walk_note_age_ms` | `None`: the built-in ten minutes | `--walk-note-age-ms` |
 | `count_fold` | `true` | `--no-count-fold` |

@@ -31,7 +31,12 @@ durability while it runs. Use it when you can start the load again from the sour
    [engram-server] warmed in <ms> ms: <nodes> nodes, <out-edges> out-edges, …
    ```
 
-6. Create your indexes and constraints.
+6. Wait for the merge. A load leaves many segments, and every read asks each of them. From `--compact-after` (8) segments on,
+   the server merges them in the background soon after its start. The log says `paged compaction started by the segment count`,
+   and `paged-compacted in …, N segment(s) remain` when it is done. The merge writes the whole store once more, so the volume
+   needs the store's size free, and a margin. It is held to `--background-write-mb-per-sec` (64). While the server serves
+   nobody, `0` lets it write as fast as the volume can.
+7. Create your indexes and constraints.
 
 ## What changes
 

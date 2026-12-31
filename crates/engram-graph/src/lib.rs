@@ -8501,9 +8501,13 @@ pub struct Graph {
     /// sound only while EVERY write path that can invalidate the column is
     /// accounted for. The commit replay is accounted; the direct write path
     /// is accounted through [`Graph::note_direct_prop_write`]. A path that is
-    /// neither would revive a stale column silently, so this ships off and is
-    /// turned on per-run. Its differential is
-    /// `a_cached_column_answers_as_a_walk_under_random_writes`. A column kept
+    /// neither would revive a stale column silently: a debug build compares
+    /// each commit's report with what it wrote (`changed_and_not_reported`).
+    /// Off on a graph made by itself; a server and the library turn it on
+    /// unless told not to. Its differentials are
+    /// `a_cached_column_answers_as_a_walk_under_random_writes`,
+    /// `a_restamped_column_answers_as_the_store` and, through a server,
+    /// `a_cached_column_answers_as_a_walk_after_every_way_to_write`. A column kept
     /// so is in step with its label's members alone, so a reader takes the
     /// membership before the column and holds what it binds to that.
     prop_column_restamp: BoolCell,
@@ -10424,6 +10428,12 @@ impl TxnTouched {
             && self.stats.is_empty()
     }
 }
+
+/// The most changes a commit reports for a debug build to compare them with
+/// what it wrote (`Graph::changed_and_not_reported`): each node it wrote is
+/// read again as it was.
+#[cfg(debug_assertions)]
+const REPORTS_LOOKED_THROUGH: usize = 4_096;
 
 /// The labels and properties a commit touched: what its re-stamp of the
 /// property-column cache skips (`Graph::restamp_prop_columns`). Taken from
@@ -12936,6 +12946,11 @@ impl Graph {
         // Whether it wrote nothing a cached column is read from, judged from
         // its own write set before it commits (ledger L-2352).
         let leaves_columns = touched.is_empty() && inner.writes_all(|k| self.write_leaves_columns(k));
+        #[cfg(debug_assertions)]
+        {
+            let unsaid = self.changed_and_not_reported(&inner, &touched);
+            assert_eq!(unsaid, None, "a commit changed a node and did not report it, so a cached column would keep the old value");
+        }
         // Publishing until what it changed is recorded (`cache_vintage`).
         let publishing = wrote.then(|| self.publishing());
         let noted = |ts| {
@@ -14698,8 +14713,9 @@ impl Graph {
         self.prop_column_epoch_currency.set(on);
     }
 
-    /// Fix 93 (strategy O4): turn the commit-time re-stamp on. OFF by
-    /// default — see `Graph::restamp_prop_columns` for the soundness
+    /// Fix 93 (strategy O4): turn the commit-time re-stamp on or off. A
+    /// server and the library turn it on unless told not to; a graph made by
+    /// itself has it off. See `Graph::restamp_prop_columns` for the soundness
     /// argument it depends on. With it off a read that waits for a commit to end,
     /// for a column held (`commit_ends`), gains nothing by it but where the property
     /// has a change log: the commit retires the column.
@@ -15314,9 +15330,8 @@ impl Graph {
             parallel_min_rows: UsizeCell::new(256),
             parallel_fold_min_rows: UsizeCell::new(2),
             prop_column_epoch_currency: BoolCell::new(true),
-            // Fix 93 (O4): OFF until it has its own differential — see the
-            // field's doc for why a re-stamp is the one lever here that must
-            // not default on.
+            // Fix 93 (O4): off on a graph made by itself; what serves one turns
+            // it on (the field's doc).
             prop_column_restamp: BoolCell::new(false),
             prop_column_fold: BoolCell::new(true),
             whole_label_read_max: U64Cell::new(crate::batch::WHOLE_LABEL_READ_MAX),
@@ -26096,6 +26111,65 @@ impl Graph {
             return true;
         }
         prefix == self.index && key.get(at).is_some_and(|tag| INDEX_TAGS_THAT_LEAVE_COLUMNS.contains(tag))
+    }
+
+    /// What this commit changed of a node and did not report, named, if
+    /// anything: a label the node joined or left with no membership change
+    /// noted, or a property set or removed with no change of it noted. Debug
+    /// builds alone.
+    ///
+    /// A commit carries the cached columns it reports nothing of past itself
+    /// ([`Graph::restamp_plan`]), and goes by the report. So a write that
+    /// reports one of the things it changed and leaves out another would leave
+    /// a column with an old value and mark it current. Compared here with the
+    /// write set itself, whatever made it. A record written again as it was is
+    /// no change. Not asked of a commit that reports nothing: its columns are
+    /// retired. Nor of one that reports more than [`REPORTS_LOOKED_THROUGH`]
+    /// changes, nor where this thread may not read the graph's rows.
+    #[cfg(debug_assertions)]
+    fn changed_and_not_reported(&self, txn: &engram_store::Transaction, touched: &TxnTouched) -> Option<String> {
+        let reports = touched.labels.values().map(Vec::len).sum::<usize>() + touched.props.values().map(Vec::len).sum::<usize>();
+        if !self.prop_column_restamp.get()
+            || touched.is_empty()
+            || reports > REPORTS_LOOKED_THROUGH
+            || !self.carried_fold_admitted(P_LABELS.0)
+        {
+            return None;
+        }
+        let labels: std::collections::BTreeSet<(u32, u64)> =
+            touched.labels.iter().flat_map(|(lt, es)| es.iter().map(|(id, _)| (*lt, *id))).collect();
+        let props: std::collections::BTreeSet<(u32, u64)> =
+            touched.props.iter().flat_map(|(pt, cs)| cs.iter().map(|c| (*pt, c.id))).collect();
+        let looked = txn.for_each_pending_since_snapshot(&self.nodes, |body, before, after| {
+            let Ok(id) = <[u8; 8]>::try_from(body).map(u64::from_be_bytes) else {
+                return Ok(());
+            };
+            if before.as_deref() == after {
+                return Ok(());
+            }
+            let (Ok(was), Ok(now)) = (before.as_deref().map(Record::decode).transpose(), after.map(Record::decode).transpose()) else {
+                return Ok(());
+            };
+            let of = |rec: &Option<Record>| {
+                rec.as_ref().and_then(|r| decode_label_set(r.get(P_LABELS)).ok()).unwrap_or_default()
+            };
+            let (was_in, now_in) = (of(&was), of(&now));
+            for lt in was_in.iter().chain(&now_in) {
+                if was_in.contains(lt) != now_in.contains(lt) && !labels.contains(&(*lt, id)) {
+                    return Err(format!("node {id} joined or left the label of token {lt}"));
+                }
+            }
+            let changed = match (&was, &now) {
+                (Some(was), Some(now)) => changed_props(was, now),
+                (Some(rec), None) | (None, Some(rec)) => user_props(rec),
+                (None, None) => Vec::new(),
+            };
+            match changed.into_iter().find(|pt| !props.contains(&(*pt, id))) {
+                Some(pt) => Err(format!("node {id} had its property of token {pt} changed")),
+                None => Ok(()),
+            }
+        });
+        looked.ok().and_then(Result::err)
     }
 
     /// The plan of a commit that wrote nothing a cached column is read from,
@@ -46507,6 +46581,7 @@ impl Subsystem for GraphLayer {
                 .and_canary(Canary::new("d3-one-nodes-relationships-wait-for-the-index-of-all"))
                 .and_canary(Canary::new("d3-a-point-past-the-last-step-is-at-the-first"))
                 .and_canary(Canary::new("d3-a-reach-at-the-180th-meridian-ends-there"))
+                .and_canary(Canary::new("d3-a-reach-forgets-what-a-square-loses"))
                 .and_canary(Canary::new("d3-a-point-that-moved-since-a-transaction-began-is-missed"))
                 .and_canary(Canary::new("d3-a-point-index-is-sought-where-no-point-is-an-answer"))
                 .and_canary(Canary::new("d3-a-measure-of-what-is-no-point-is-an-error"))
@@ -46696,6 +46771,15 @@ impl Subsystem for GraphLayer {
                     Canary::new("d3-a-column-not-lined-up-is-told-without-its-reason"),
                 )
                 .and_canary(Canary::new("d3-a-column-behind-a-publishing-commit-is-told-as-not-held")),
+            )
+            .gate(
+                Gate::new(
+                    "a cached column carried past commits answers as a walk does after every way of writing",
+                    Canary::new("d3-a-set-of-several-properties-reports-one-alone"),
+                )
+                .and_canary(Canary::new("d3-a-label-added-is-not-reported"))
+                .and_canary(Canary::new("d3-a-commits-plan-leaves-out-the-properties-it-wrote"))
+                .and_canary(Canary::new("d3-a-server-with-nothing-set-retires-its-columns")),
             )
             .gate(
                 Gate::new(

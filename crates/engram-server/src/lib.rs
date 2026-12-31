@@ -4832,7 +4832,8 @@ pub struct ServerConfig {
     /// **8**. Compaction runs on a maintenance thread and holds the hot lock
     /// only to swap the result in ([`Store::compact`] is online); a read walks
     /// every segment newest-first, so the count is bounded to keep a point
-    /// read a handful of lookups.
+    /// read a handful of lookups. A paged store is held to it also while
+    /// nothing is written to it.
     pub compact_after_segments: usize,
     /// PAGED SERVING: spill sealed segments to `seg-<seq>.seg` files in this
     /// directory instead of compacting, so steady-state memory is bounded by
@@ -5701,10 +5702,15 @@ pub struct ServerConfig {
     /// drive it, so a FinBench query needs no rewriting.
     pub expand_truncation: bool,
 
-    /// Fix 93 (strategy O4): the commit-time RE-STAMP for property columns
-    /// whose property has no change log. Default FALSE — it is the one
-    /// currency lever that can revive a stale column if a write path is
-    /// unaccounted, so it is opt-in.
+    /// Whether a commit that touched neither a cached property column's label
+    /// nor its property carries the column past itself, where any commit of
+    /// the graph retired it unless its property has a change log. Default
+    /// **true**; `--no-prop-column-restamp` turns it off. It holds while every
+    /// write reports what it wrote: a transaction that changes a node and
+    /// does not say so would leave an old value to be served. Every way a
+    /// client writes is held to a walk's answer by
+    /// `a_cached_column_answers_as_a_walk_after_every_way_to_write`, and a
+    /// debug build compares each commit's report with what it wrote.
     pub prop_column_restamp: bool,
     /// Ledger L-2217: whether a commit that touched a cached property column
     /// notes the nodes it changed, read again into the column at its next
@@ -9031,8 +9037,7 @@ impl Default for ServerConfig {
             ordered_page_behind: true,
             path_estimate: false,
             expand_truncation: false,
-            // Fix 93 (O4): opt-in, see the field's doc.
-            prop_column_restamp: false,
+            prop_column_restamp: true,
             prop_column_fold: true,
             prop_column_budget_mb: None,
             walk_note_age_ms: None,
@@ -11554,6 +11559,10 @@ pub(crate) fn boot(
             // store had last been compacted.
             let mut last_compaction: Option<std::time::Instant> =
                 cadence_floor_from(compacted_before, compact_max_interval);
+            // How many segments there were as the last paged compaction this
+            // process started began: a store at rest is not merged again over
+            // as many, so one that failed is not begun at every tick.
+            let mut merged_from: Option<usize> = None;
             // Each graph's sealed set at the previous tick. Equal across two
             // ticks means that graph has SETTLED, which is the condition
             // §5.4's sidecar needs — see its use below.
@@ -11885,6 +11894,19 @@ pub(crate) fn boot(
                             {
                                 storage = true;
                             }
+                            // AND THE SEGMENT COUNT HAS TO REACH ONE TOO. It is
+                            // judged below, behind a seal or an ask, and a store
+                            // that is only read has neither: what a load left it
+                            // stood for good, however many segments, each asked
+                            // by every read.
+                            if !storage
+                                && store.segment_count() >= compact_after
+                                && merged_from != Some(store.segment_count())
+                                && warmed.load(Ordering::Acquire)
+                                && !compaction_running.load(Ordering::Acquire)
+                            {
+                                storage = true;
+                            }
                         }
                         if storage {
                             let beside = compaction_running.load(Ordering::Acquire);
@@ -12028,6 +12050,7 @@ pub(crate) fn boot(
                                     ),
                                 );
                                 last_compaction = Some(std::time::Instant::now());
+                                merged_from = Some(store.segment_count());
                                 // §5.2: the merge walks every adjacency and
                                 // membership row in key order anyway, and that
                                 // order IS the CSR — so the compaction emits

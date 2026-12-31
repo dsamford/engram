@@ -268,8 +268,8 @@ does not hold up writes.
   connections. Full-text indexes are built just after, and a query that needs one
   sooner waits for it. A vector index that declares no dimension and has no vector
   in a sample of its label is not built.
-- After that, each index catches up from the changes since it was last read. No
-  statement rebuilds it.
+- After that, each index catches up from the changes since it was last read. If very
+  many came since, the statement that needs it builds it again first.
 
 So after you declare an index on a large, busy label, run one query that uses it
 before your users do. `db.awaitIndexes` returns at once, because a declared index

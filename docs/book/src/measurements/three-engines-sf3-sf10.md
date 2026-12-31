@@ -1,8 +1,13 @@
 # Three engines at SF3 and SF10
 
-> **These figures are from a build made before 0.3.2**, taken on 28 and 29 December 2026. Later changes are not in them: some
-> queries have become faster since, and some slower. **0.3.2 itself has not been benchmarked.** The full benchmark on the released
-> version comes with 0.3.3.
+> **These figures are from a build made before 0.3.2**, taken on 28 and 29 December 2026. Later changes are not in them, and
+> **0.3.2 itself has not been fully benchmarked.** First runs, with other settings, show several Interactive queries much faster,
+> and some slower: BI 14, IC14 and others by 10 to 30%, and writing with 64 clients to the same few nodes by up to a third. The full comparison comes with 0.3.3.
+>
+> **Two defaults made Engram slow, in 0.3.1 as well, and both have changed.** A store that was loaded and then only read kept all
+> the pieces its load left. Now it is merged in the background. And cached columns were read again after every commit. Now they
+> stay. BI 17 at SF10 takes about 100 s on a merged store. On one with 113 pieces it did not finish in 15 minutes. While another
+> client writes, FinBench's tcr1 and tcr2 at SF1 take about 100 and 12 ms, where they took about 500 and 420.
 
 > This is not an LDBC Benchmark. This is not an implementation of an LDBC Benchmark. These are not LDBC Benchmark Results.
 > The workloads are derived from LDBC's published query texts and data generators, and were run with this project's own harness,

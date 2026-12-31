@@ -57,7 +57,7 @@ A fold is expensive: at SF3 it writes about 14 GB to absorb well under 1 GB of n
 
 | Trigger | Setting |
 |---|---|
-| Number of segments | `--compact-after`, 8 |
+| Number of segments, also while the store is only read | `--compact-after`, 8 |
 | Tombstones | more than 0.2 of the versions, with at least 4,096 versions |
 | Time since the last one | `--compact-every`, off by default |
 | A history purge | [see there](./commit-log-retention.md#history-purges) |

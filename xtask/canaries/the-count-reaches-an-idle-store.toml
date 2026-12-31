@@ -1,0 +1,20 @@
+# A paged store past its segment count is merged also while nothing is written
+# to it (engram-server, the maintenance pass).
+
+[[canary]]
+name = "d3-the-segment-count-waits-for-a-write"
+gate = "D3"
+what = "a store that is only read keeps every segment its load left"
+file = "crates/engram-server/src/lib.rs"
+old = '''
+                                && merged_from != Some(store.segment_count())
+'''
+new = '''
+                                && merged_from.is_some()
+'''
+
+[[canary.must_fail]]
+package = "engram-server"
+test = "compaction_cadence"
+fn = "the_segment_count_reaches_a_store_that_never_writes"
+expect = "a store that is only read kept the segments its load left"

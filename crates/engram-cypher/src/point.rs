@@ -73,6 +73,19 @@ impl Srid {
 /// The radius of the sphere distances on the Earth are taken along, in metres.
 const EARTH_RADIUS_METRES: f64 = 6_378_140.0;
 
+/// How long the line is that goes so far each way: the root of the sum of the
+/// squares, taken in the order of the coordinates. That is Neo4j's sum
+/// (`CRSCalculator.pythagoras`), so the last digit is its too, and so is what is
+/// past the range of a square: infinite from about 1.34e154 on, 0 below about
+/// 1.6e-162.
+///
+/// NOT `f64::hypot`, which is within a unit of the last digit of this and has
+/// neither end: it is a call of the C library, and one linked against glibc 2.35
+/// or a newer does not start on an older.
+fn length(ways: [f64; 3]) -> f64 {
+    ways.iter().map(|way| way * way).sum::<f64>().sqrt()
+}
+
 /// Why coordinates are no point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoPoint {
@@ -109,6 +122,10 @@ impl PointValue {
     /// The radius of the sphere distances on the Earth are taken along, in
     /// metres: with heights, one of the mean height above it.
     pub const EARTH_RADIUS_METRES: f64 = EARTH_RADIUS_METRES;
+
+    /// By less than this a distance on a plane or in space may be out because a
+    /// square is less than the least number, besides the rounding of its last digits.
+    pub const LOST_IN_A_SQUARE: f64 = 1e-150;
 
     /// The point of `srid` at `coordinates`: x and y, and z in a system of
     /// three. A longitude is an x, a latitude a y and a height a z.
@@ -299,9 +316,9 @@ impl PointValue {
     /// along a sphere's great circle, and with heights that at the mean of the
     /// two, and the climb.
     ///
-    /// NEVER NaN: no difference of two finite numbers is, nor a length of one.
-    /// Infinite where it is past the range of a number, as a product is, and only
-    /// there: no square is taken on the way that could be past it before.
+    /// NEVER NaN: no difference of two finite numbers is, nor a sum of squares.
+    /// Infinite where a square on the way is past the range of a number, and 0
+    /// between two points so near that theirs are less than any, as Neo4j's is.
     #[must_use]
     pub fn distance(&self, other: &PointValue) -> Option<f64> {
         if self.srid != other.srid {
@@ -312,7 +329,7 @@ impl PointValue {
             _ => 0.0,
         };
         if !self.srid.is_geographic() {
-            return Some((self.x - other.x).hypot(self.y - other.y).hypot(up));
+            return Some(length([self.x - other.x, self.y - other.y, up]));
         }
         let (south, north) = (self.y.to_radians(), other.y.to_radians());
         let half = |a: f64, b: f64| ((a - b).to_radians() / 2.0).sin();
@@ -322,7 +339,8 @@ impl PointValue {
         let haversine = (of_y * of_y + south.cos() * north.cos() * of_x * of_x).min(1.0);
         let mean = self.z.unwrap_or(0.0) / 2.0 + other.z.unwrap_or(0.0) / 2.0;
         let along = 2.0 * haversine.sqrt().asin() * (EARTH_RADIUS_METRES + mean);
-        Some(along.hypot(up))
+        // Without heights it is the arc as it is.
+        Some(if self.srid.dimensions() == 3 { length([along, up, 0.0]) } else { along })
     }
 
     /// Whether it is in the box from `low` to `high`, whose borders are the
@@ -574,7 +592,7 @@ mod tests {
             (Cartesian, vec![0.0, 0.0], vec![3.0, 4.0], 5.0, 0.0),
             (Cartesian, vec![2.3, 4.5], vec![1.1, 5.4], 1.5, 1e-12),
             (CartesianIn3d, vec![0.0, 0.0, 0.0], vec![2.0, 3.0, 6.0], 7.0, 1e-12),
-            (Cartesian, vec![1e200, 0.0], vec![-1e200, 0.0], 2e200, 0.0),
+            (Cartesian, vec![1e150, 0.0], vec![-1e150, 0.0], 2e150, 0.0),
             // A hundred metres up, whose arc is that much longer.
             (Wgs84In3d, vec![12.78, 56.7, 100.0], vec![12.79, 56.71, 100.0], 1_269.914_870_677_9, 1e-6),
             (Wgs84In3d, vec![12.78, 56.7, 100.0], vec![12.78, 56.7, 350.0], 250.0, 1e-9),
@@ -600,11 +618,11 @@ mod tests {
                 assert_eq!(p.within(&q, &q).is_some(), a == b, "a point of one system is in a box of another: {a:?} {b:?}");
             }
         }
-        // Past the range of a number it is infinite, and only there, whatever a square would be.
+        // Past the range of a number it is infinite, and already where a square is.
         let (far, back) = (at(Cartesian, &[1.7e308, 0.0]), at(Cartesian, &[-1.7e308, 0.0]));
         assert_eq!(far.distance(&back), Some(f64::INFINITY));
         let (a, b) = (at(CartesianIn3d, &[1e308, 0.0, 0.0]), at(CartesianIn3d, &[0.0, 1e308, 1e308]));
-        assert!(a.distance(&b).is_some_and(|d| near(d, 3f64.sqrt() * 1e308, 1e294)), "{:?}", a.distance(&b));
+        assert_eq!(a.distance(&b), Some(f64::INFINITY));
         // As far as numbers go, and never no number.
         let ends = [f64::MAX, -f64::MAX, 0.0];
         for x in ends {
@@ -617,6 +635,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// TO THE LAST DIGIT IT IS THE ROOT OF THE SUM OF THE SQUARES, as Neo4j's source takes it, and so it
+    /// is at both ends of what a square can hold. The numbers are reckoned from that, not measured there.
+    #[test]
+    fn a_distance_is_neo4js_to_the_last_digit() {
+        use Srid::{Cartesian, CartesianIn3d, Wgs84, Wgs84In3d};
+        for (to, is) in [
+            // A unit of the last digit more or less than the exact length, rounded, and than `f64::hypot`.
+            (vec![0.1, 0.1], 0.141_421_356_237_309_53),
+            (vec![0.1, 0.4], 0.412_310_562_561_766_1),
+            (vec![0.1, 1.5], 1.503_329_637_837_290_7),
+            (vec![0.1, 4.0], 4.001_249_804_748_512),
+            (vec![3.0, 4.0], 5.0),
+            (vec![2.0, 3.0, 6.0], 7.0),
+            // Where a square is past the range of a number, and just before.
+            (vec![1e154, 0.0], 1e154),
+            (vec![1.4e154, 0.0], f64::INFINITY),
+            (vec![-1e200, 0.0], f64::INFINITY),
+            (vec![0.0, 0.0, 1e200], f64::INFINITY),
+            // And where it is less than the least.
+            (vec![1e-150, 0.0], 1e-150),
+            (vec![1e-170, 0.0], 0.0),
+            (vec![0.0, -1e-170, 1e-170], 0.0),
+        ] {
+            let srid = if to.len() == 2 { Cartesian } else { CartesianIn3d };
+            let (from, to) = (at(srid, &[0.0; 3][..to.len()]), at(srid, &to));
+            assert_eq!((from.distance(&to), to.distance(&from)), (Some(is), Some(is)), "how far {} is", to.render());
+        }
+        // On the Earth without heights it is the arc and no root of its square; level, it is the arc as well.
+        let arc = |srid: Srid, up: &[f64]| {
+            let [a, b] = [[12.78, 56.7], [12.79, 56.71]].map(|c| at(srid, &[&c[..], up].concat()));
+            a.distance(&b)
+        };
+        assert_eq!(arc(Wgs84, &[]), arc(Wgs84In3d, &[0.0]), "a height of nought makes it another distance");
     }
 
     #[test]

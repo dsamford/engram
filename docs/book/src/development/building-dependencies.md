@@ -148,6 +148,8 @@ The bar is high. Before you propose one:
 LLVM exception), ISC, BSD-2-Clause, BSD-3-Clause, Unicode-3.0, CC0-1.0 and
 Zlib. It refuses a yanked version, a known advisory, a wildcard version, and any
 source but crates.io.
+One advisory is let through, with its reason in `deny.toml`: `chrono` is no longer maintained, and `arrow` and
+`parquet` still use it.
 
 ## In the source
 

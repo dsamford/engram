@@ -159,6 +159,10 @@ Not measured on this version yet. Each is on by default, and its switch turns it
 - A name that `CALL (x) { }` lists, and every name around `EXISTS`, `COUNT` or `COLLECT`, can be read anywhere in the body, also
   after a `WITH` that leaves it out.
 - `MERGE` on several properties looks nodes up by the most selective one.
+- A paged store with `--compact-after` segments or more is merged also while it is only read. The first start after a large load
+  therefore writes the store once more, in the background.
+- `--prop-column-restamp` is on by default: a commit no longer retires the cached columns it didn't touch.
+  `--no-prop-column-restamp` turns it off.
 - `--prop-column-budget-mb` counts the whole of what cached property columns use. If you set it, raise it: the release notes
   say by how much.
 - The default of `--prop-column-budget-mb` is a sixteenth of the memory the server may use, at most 1 GiB.

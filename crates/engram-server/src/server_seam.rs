@@ -341,6 +341,15 @@ impl Subsystem for ServerSeam {
             )
             .gate(
                 Gate::new(
+                    "a store that is only read is merged once it holds as many segments as may stay, not at every tick \
+                     where there is no room, and a merge cut short leaves the store as it was",
+                    Canary::new("d3-the-segment-count-waits-for-a-write"),
+                )
+                .and_canary(Canary::new("d3-an-idle-stores-merge-is-declined-at-every-tick"))
+                .and_canary(Canary::new("d3-a-cut-merges-file-is-left-in-the-directory")),
+            )
+            .gate(
+                Gate::new(
                     "a backup is taken beside its store and its log, and never into the directory of either",
                     Canary::new("d3-backup-beside-a-neighbour-is-taken-for-the-log"),
                 )

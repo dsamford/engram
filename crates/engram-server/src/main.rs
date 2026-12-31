@@ -640,18 +640,18 @@ OPTIONS:
                             that moved the column's own label or property
                             epoch. Exists for comparison: it shows what the
                             column cache is worth under a write stream.
-        --prop-column-restamp  A commit that touched neither a cached
-                            property column's label nor its property advances
-                            that column's stamp instead of retiring it, which
-                            keeps columns of properties with no change log
-                            current. Off by default: it is the one currency
-                            setting that can revive a stale column if a write
-                            path does not report what it wrote.
+        --no-prop-column-restamp  Any commit to a graph retires each of its
+                            cached property columns whose property has no
+                            change log, and the next statement reads the whole
+                            label again, instead of carrying the column past a
+                            commit that touched neither its label nor its
+                            property.
+        --prop-column-restamp  The default: such a commit carries the column.
         --no-prop-column-fold  A commit that touched a cached property
                             column's label or property retires the column,
                             instead of noting the nodes it changed for the
-                            column to read again. Exists for comparison; the
-                            fold acts only with --prop-column-restamp.
+                            column to read again. Exists for comparison; with
+                            --no-prop-column-restamp it changes nothing.
         --prop-column-budget-mb N  The property-column cache's byte budget in
                             MiB [default: a sixteenth of the memory it may
                             use, at most 1024]. The relationship property
@@ -1670,6 +1670,7 @@ const SERVE_FLAGS: &[(&str, Takes)] = &[
     ("--no-prop-column-epoch-currency", Takes::Nothing),
     ("--no-sorted-keys", Takes::Nothing),
     ("--prop-column-restamp", Takes::Nothing),
+    ("--no-prop-column-restamp", Takes::Nothing),
     ("--no-prop-column-fold", Takes::Nothing),
     ("--prop-column-budget-mb", Takes::Number),
     ("--walk-note-age-ms", Takes::Number),
@@ -2849,10 +2850,14 @@ fn main() -> std::io::Result<()> {
             "[engram-server] --no-prop-column-epoch-currency: any commit retires every cached property column (exists for comparison)"
         );
     }
+    cfg.prop_column_restamp =
+        on_unless_refused(&args, "--prop-column-restamp", "--no-prop-column-restamp", cfg.prop_column_restamp);
     if args.iter().any(|a| a == "--prop-column-restamp") {
-        cfg.prop_column_restamp = true;
+        eprintln!("[engram-server] --prop-column-restamp: the default now, and need not be given");
+    }
+    if !cfg.prop_column_restamp {
         eprintln!(
-            "[engram-server] --prop-column-restamp: a commit that touched neither a cached property column's label nor its property advances that column's stamp instead of retiring it"
+            "[engram-server] any commit retires the cached property columns whose property has no change log (--no-prop-column-restamp, or `prop_column_restamp = false`)"
         );
     }
     if args.iter().any(|a| a == "--no-prop-column-fold") {

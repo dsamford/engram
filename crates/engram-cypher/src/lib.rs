@@ -383,6 +383,7 @@ impl Subsystem for CypherFrontend {
                 .and_canary(Canary::new("d3-a-longitude-stays-past-the-meridian"))
                 .and_canary(Canary::new("d3-points-of-two-systems-are-one"))
                 .and_canary(Canary::new("d3-points-of-two-systems-have-a-distance"))
+                .and_canary(Canary::new("d3-a-distance-is-another-in-its-last-digit"))
                 .and_canary(Canary::new("d3-a-box-has-no-borders"))
                 .and_canary(Canary::new("d3-a-box-does-not-cross-the-meridian"))
                 .and_canary(Canary::new("d3-a-null-is-not-asked-for-first")),

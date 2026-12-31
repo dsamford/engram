@@ -205,6 +205,44 @@ fn a_point_index_answers_as_the_walk_does() {
     }
 }
 
+/// A POINT AT THE VERY RADIUS is found by `<=` and not by `<`, and the other way round a digit further and
+/// a digit less far, by the index as by the walk: where the last digit of its distance is rounded up, where
+/// it is rounded down, where the distance is a whole number, and where it is nought and the point another.
+#[test]
+fn a_point_exactly_at_the_radius_is_found_as_by_the_walk() {
+    let g = shops(&FORMS[2]);
+    let places: [(&[f64], f64); 9] = [
+        (&[3.0, 4.0], 5.0),
+        (&[-7.0, 0.0], 7.0),
+        (&[0.1, 0.1], 0.141_421_356_237_309_53),
+        (&[0.1, -0.4], 0.412_310_562_561_766_1),
+        (&[-0.1, 1.5], 1.503_329_637_837_290_7),
+        (&[4.0, 0.1], 4.001_249_804_748_512),
+        (&[1e-170, 0.0], 0.0),
+        (&[2.0, 3.0, 6.0], 7.0),
+        (&[0.0, 0.0, -1e-170], 0.0),
+    ];
+    let at = |c: &[f64]| {
+        let named: Vec<String> = ["x", "y", "z"].iter().zip(c).map(|(name, c)| format!("{name}: {c:?}")).collect();
+        format!("point({{{}}})", named.join(", "))
+    };
+    for (k, (place, _)) in (20_000..).zip(places) {
+        run(&g, &format!("CREATE (:Shop {{k: {k}, at: {}}})", at(place)));
+    }
+    for (k, (place, far)) in (20_000_i64..).zip(places) {
+        let from = at(&[0.0; 3][..place.len()]);
+        assert_eq!(run(&g, &format!("RETURN point.distance({}, {from}) AS d", at(place))), [[Value::Float(far)]], "how far {place:?} is");
+        for (op, reach, is) in [("<=", far, true), ("<", far, false), ("<", far.next_up(), true), ("<=", far.next_down(), false)] {
+            if reach < 0.0 {
+                continue;
+            }
+            let (rows, sought, _) = held(&g, &format!("MATCH (s:Shop) WHERE point.distance(s.at, {from}) {op} {reach:?} RETURN s.k"), "at the radius");
+            assert_eq!(sought, 1, "the premise: by the index, {place:?} {op} {reach:?}");
+            assert_eq!(rows.contains(&vec![Value::Int(k)]), is, "whether {place:?} is {op} {reach:?} away");
+        }
+    }
+}
+
 /// WHAT STANDS BEFORE A PLACE THAT IS SOUGHT is run by itself, and nobody can tell: an error of it is the
 /// statement's, in a row past the few too, and `*` shows every name there is, over no row as well. It is
 /// not cut off where no index will be asked for the rest.

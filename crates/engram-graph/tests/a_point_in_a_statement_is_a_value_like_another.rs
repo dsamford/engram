@@ -171,6 +171,8 @@ fn a_statement_makes_points_and_measures_between_them() {
         ("point({x: null})", Value::Null),
         ("point({X: 1.5, y: 2}) = $a", Value::Bool(true)),
         ("point.distance(point({x: 1.7e308, y: 0}), point({x: -1.7e308, y: 0}))", f(f64::INFINITY)),
+        ("point.distance(point({x: 1e200, y: 0}), point({x: 0, y: 0}))", f(f64::INFINITY)),
+        ("point.distance(point({x: 0.1, y: 0.1}), point({x: 0, y: 0}))", f(0.141_421_356_237_309_53)),
         ("$a.x", f(1.5)),
         ("$w.latitude", f(2.0)),
         ("$a.latitude", Value::Null),

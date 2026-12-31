@@ -205,7 +205,8 @@ Work down this list.
    `engram_store_span_rows_under_latches_total` shows it. The tail is sealed at the start and then every `--seal-after`
    versions. A lower value makes more segments and more compaction.
 5. **Are there many segments?** A point read looks through segments from the newest. `engram_store_segments` should stay
-   near `--compact-after` (default 8).
+   near `--compact-after` (default 8). A paged store with that many or more is merged in the background, also when it is only
+   read. After a large load, reads are faster once the log says `paged-compacted`.
 6. **Does it run in parallel?** See [Parallelism](#parallelism).
 
 ## "An algorithm is refused for its size"
@@ -283,6 +284,9 @@ cache](./tuning-memory.md#sizing-the-block-cache) still holds, and count twice t
 
 **Confirm.** After a few minutes the first counter stands still, and `property columns` on the memory line stays below
 the budget.
+
+**Beside large writes.** One commit that changes tens of thousands of nodes of a label with many cached columns takes longer to
+publish, up to about a second in our measurement, and readers of those columns wait for it. Smaller batches avoid that.
 
 ## "Short queries wait behind long ones"
 

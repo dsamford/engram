@@ -97,6 +97,25 @@ fn = "point::tests::a_distance_is_the_straight_line_or_the_great_circle"
 expect = "points of two systems have a distance"
 
 [[canary]]
+name = "d3-a-distance-is-another-in-its-last-digit"
+gate = "D3"
+what = "a distance is the exact length, rounded, and not the root of the sum of the squares that Neo4j takes, so of one pair of points in six the last digit is another, and at a radius written to it a row is there or not"
+file = "crates/engram-cypher/src/point.rs"
+old = '''
+    ways.iter().map(|way| way * way).sum::<f64>().sqrt()
+'''
+new = '''
+    let most = ways.iter().fold(f64::MIN_POSITIVE, |most: f64, way| most.max(way.abs()));
+    most * ways.iter().map(|way| (way / most) * (way / most)).sum::<f64>().sqrt()
+'''
+
+[[canary.must_fail]]
+package = "engram-cypher"
+lib = true
+fn = "point::tests::a_distance_is_neo4js_to_the_last_digit"
+expect = "how far point("
+
+[[canary]]
 name = "d3-a-box-has-no-borders"
 gate = "D3"
 what = "a point on the lower border of a box is not in it"

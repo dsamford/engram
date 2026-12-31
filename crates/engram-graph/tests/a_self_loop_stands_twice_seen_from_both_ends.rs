@@ -113,7 +113,7 @@ fn both_roads_answer_alike_where_a_self_loop_counts() {
 fn its_eigenvector_has_the_loop_twice_with_weights_and_without() {
     let g = graph();
     let until = ", tolerance: 1.0e-13, maxIterations: 100";
-    let of_length_one = |a: f64, b: f64| [a / a.hypot(b), b / a.hypot(b)];
+    let of_length_one = |a: f64, b: f64| [a / (a * a + b * b).sqrt(), b / (a * a + b * b).sqrt()];
     let whole = of_length_one(1.0 + 2.0f64.sqrt(), 1.0);
     let shared = of_length_one(3.0, 1.0);
     near(&stored(&g, "eigenvector", "score", "UNDIRECTED", until), &whole, "without weights, from the graph");

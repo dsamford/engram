@@ -191,3 +191,21 @@ package = "engram-graph"
 test = "a_point_index_answers_as_the_walk_of_the_label_does"
 fn = "a_point_index_answers_as_the_walk_does"
 expect = "a place given before: the point index answers otherwise than the walk"
+
+[[canary]]
+name = "d3-a-reach-forgets-what-a-square-loses"
+gate = "D3"
+what = "the box of a reach is as wide as the reach, where the distance of two points very near each other is nought: a point no further than the reach as the statement measures it is outside of the box it is looked for in"
+file = "crates/engram-graph/src/point_index.rs"
+old = '''
+        let reach = reach * (1.0 + OUT_BY) + PointValue::LOST_IN_A_SQUARE;
+'''
+new = '''
+        let reach = reach * (1.0 + OUT_BY) + PointValue::LOST_IN_A_SQUARE * 0.0;
+'''
+
+[[canary.must_fail]]
+package = "engram-graph"
+lib = true
+fn = "point_index::tests::a_reach_holds_what_is_measured_at_it"
+expect = "in no box of that reach"

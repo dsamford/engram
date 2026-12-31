@@ -823,14 +823,15 @@ jobs:
       - name: Build the availability gate's tests
         run: cargo test -p engram-server --test no_tenant_can_stall_or_lock_out_another --no-run
       # libtest exits 0 having run nothing when no test has the name, so the
-      # step must see all three tests pass.
+      # step must see as many tests pass as the file holds, and at least one.
       - name: No tenant stalls or locks out another on two CPUs
         run: |
           set -euo pipefail
           taskset -c 0,1 cargo test -p engram-server \
             --test no_tenant_can_stall_or_lock_out_another 2>&1 | tee two-cpus.log
-          grep -q 'test result: ok. 3 passed' two-cpus.log \
-            || { echo "the availability gate's three tests did not all run"; exit 1; }
+          tests=$(grep -c '^#\[test\]' crates/engram-server/tests/no_tenant_can_stall_or_lock_out_another.rs)
+          grep -q "test result: ok. ${tests:?} passed" two-cpus.log \
+            || { echo "the availability gate's $tests tests did not all run"; exit 1; }
 
   # Executed canaries (gate G10). Each entry in `xtask/canaries` is a change
   # to the code that must make the test it names fail: `cargo xtask canaries`

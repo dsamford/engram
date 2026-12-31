@@ -102,7 +102,7 @@ See [Pacing background writes](./cli-storage.md#pacing-background-writes).
 | flag | type | default | effect |
 |---|---|---|---|
 | `--seal-after N` | versions, at least 1 | `65536` | seal the write tail into an immutable segment at N versions. Reads of a non-empty tail take the latch writers hold |
-| `--compact-after N` | segments, at least 2 | `8` | compact the sealed segments once there are N. A read walks every segment, so this bounds a point read |
+| `--compact-after N` | segments, at least 2 | `8` | compact the sealed segments once there are N. A read walks every segment, so this bounds a point read. A paged store is held to it also while nothing is written |
 | `--compact-every S` | seconds, at least 1 | off | paged only: the longest time between compactions while there is more than one segment |
 | `--compact-fold-percent P` | percent | `25` | paged only: while the segments since the last full compaction hold less than P% of its bytes, merge them alone. Past it, fold everything into a new base. A history purge and tombstone density fold whatever the share. `0` folds every time |
 | `--background-write-mb-per-sec N` | MB/s, `0` = unpaced | `64` | paged only: the rate segments and sidecars are written at |
@@ -318,8 +318,8 @@ and is refused under `profile = "production"`.
 | `--no-wait-by-price` | a statement that meets a commit being published walks its label at once, instead of waiting for the commit at most as long as the walk would take |
 | `--no-column-work-outside-lock` | a column is lined up with its label's nodes, or freed, under the cache's lock, so every short read and commit of the graph waits |
 | `--no-prop-column-epoch-currency` | any commit retires every cached column, instead of only one that moved the column's own label or property |
-| `--prop-column-restamp` | off by default. A commit that touched neither a column's label nor its property advances its stamp. **It could keep a stale column if a write path did not report its writes** |
-| `--no-prop-column-fold` | a commit that touched a column retires it, instead of noting the nodes to read again. Acts only with `--prop-column-restamp`. Past [half of the label changed](../architecture/derived-structures-property-columns.md#when-a-column-is-still-retired), or an eighth where the values must be read, the column is retired either way |
+| `--no-prop-column-restamp` | every commit retires every cached column, so that beside a writer each query reads its labels again, instead of keeping the columns a commit did not touch. `--prop-column-restamp` names the default. Giving both is refused. See [what the tests cover](../architecture/derived-structures-property-columns.md#what-the-tests-cover) |
+| `--no-prop-column-fold` | a commit that touched a column retires it, instead of noting the nodes to read again. No effect with `--no-prop-column-restamp`. Past [half of the label changed](../architecture/derived-structures-property-columns.md#when-a-column-is-still-retired), or an eighth where the values must be read, the column is retired either way |
 | `--walk-note-age-ms N` | how long the server remembers that a column walk gave up at its statement's memory share. Default 600000, ten minutes. `0` keeps no note |
 
 ### Count and parallelism levers

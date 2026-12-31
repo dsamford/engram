@@ -227,13 +227,14 @@ to disk. `SHOW INDEXES` lists it, but `SHOW SPARSE INDEXES` is refused.
 
 ## Keeping up with writes
 
-All three catch up from the writes since they were last read. No statement
-rebuilds them. The first search after many writes does the catching up. A server
+A search takes in what changed since the last one. If very many changes came since, it
+builds the index again first, on its own thread. A server
 start builds vector and sparse indexes before it accepts connections, and full-text
 indexes just after. A search that needs one sooner waits until it is whole.
 
 **Over millions of texts, beside steady writes, that can take minutes.** When more than 4,096 texts of an index have changed since the last search, the next search rebuilds the index first. With steady writes that can be every search.
-Search often enough that fewer change in between, load in batches while nobody searches, or keep the texts that change in an index of their own.
+Search often enough that fewer change in between, load in batches while nobody searches, or keep the texts that change in an index of their own. A
+trigram index has the same bound.
 
 ## In the source
 

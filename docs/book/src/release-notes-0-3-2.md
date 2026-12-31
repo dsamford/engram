@@ -17,12 +17,13 @@ do any of these:**
 
 > **Two things to know first.**
 >
-> - **0.3.2 is not fully tested yet.** In the full test run on 30 December 2026, 11,630 tests passed and 3 failed. The three check
->   internal steps, not answers, and have been corrected. But updates of large databases have not been tried, and the newest parts,
+> - **0.3.2 is not fully tested yet.** The full test run of this version was still going when this trial was made.
+>   But updates of large databases have not been tried, and the newest parts,
 >   [several databases](./using/databases.md) above all, have seen little use.
 > - **0.3.2 has not been benchmarked.** The [published figures](./measurements/index.md) are of an earlier build, of
->   28 December, before the last changes. Some queries have become faster since, and some slower. The full benchmark comes with
->   0.3.3.
+>   28 December, before the last changes. Some queries have become much faster since, and some slower, by 10 to 30%.
+>   Writing with 64 clients to the same few nodes became slower by up to a third.
+>   The full benchmark comes with 0.3.3.
 >
 > Try it on a copy of your data before you rely on it.
 
@@ -215,6 +216,15 @@ in an arm of a `UNION`. Both are now refused before anything runs, as in Neo4j.
 
 ## Speed
 
+**Two defaults made Engram slow, and both have changed:**
+
+- A paged store that was loaded and then only read kept all the pieces its load left, and every read asked each of them. Now it is
+  [merged in the background](#updating).
+- Cached columns were read again after every commit, so queries beside a writer were slow. Now
+  [they stay](./architecture/derived-structures-property-columns.md#merging-commits-into-a-column). `--no-prop-column-restamp` goes
+  back. In our test a writer beside one reader committed 3% less often with it, which is within the noise of the test, while the
+  reader's query took 50 ms instead of 710.
+
 **A `MERGE` on several properties looks nodes up by the most selective one**, whatever order you write them in. So does a
 `MATCH` in a statement that writes. It used the first property written:
 
@@ -301,6 +311,8 @@ number has a new meaning. A stopped statement has a code of its own there, 2014.
 
 | | 0.3.1 | 0.3.2 |
 |---|---|---|
+| a paged store that has many segments, as after a large load, and is only read | stayed as it was, and every read asked each segment | is merged in the background after the start. This writes the store once more and needs its size free on the volume. If there is no room, nothing is merged and the log says so |
+| cached property columns beside a writer | every commit retired them all, unless `--prop-column-restamp` was given | a commit retires none it didn't touch. `--no-prop-column-restamp` goes back |
 | `--prop-column-budget-mb` | counted about half of what the cache used | counts all of it. [Raise yours](#updating) |
 | `round()` of a negative number exactly half way | away from zero: `round(-0.5)` is `-1.0` | up: `round(-0.5)` is `0.0` |
 | `split('abc', '')` | an empty string at each end | `['a', 'b', 'c']` |
@@ -322,7 +334,7 @@ number has a new meaning. A stopped statement has a code of its own there, 2014.
 | `engram_audit_export_dropped_total` | lines nobody sent again | lines still waiting at a stop, which the next start sends |
 | `seq` after an audit chain is quarantined beside a syslog target | goes on | can jump by up to 200,000. A `numbers_skipped` record says why |
 
-New metrics: `engram_memory_relationship_property_bytes`, `engram_audit_export_lost_total`, `engram_audit_export_unsent_bytes`,
+New metrics, among others: `engram_memory_relationship_property_bytes`, `engram_audit_export_lost_total`, `engram_audit_export_unsent_bytes`,
 `engram_audit_export_unsent_max_bytes`, `engram_store_precision_tested_before_the_latch_total`,
 `engram_store_precision_refused_after_rounds_total`, `engram_store_commits_that_walked_total` and
 `engram_store_records_walked_by_commits_total`. Gone: `engram_store_precision_skipped_over_the_cap_total`,
@@ -335,10 +347,17 @@ New metrics: `engram_memory_relationship_property_bytes`, `engram_audit_export_l
 0.3.2 opens the files of 0.3.1, and 0.3.1 opens them again after 0.3.2 has written. Both ways were tried on small test databases,
 in the clear and encrypted at rest. In 0.3.1 you reach the home database only.
 
+**The first start of a database that was loaded and only read merges it once.** The server writes the store again, in the background,
+and needs its size free on the volume. For 30 million nodes that took 20 minutes on a fast disk, and wrote 42 GB. The log says
+`paged-compacted in …` when it is done. If a large graph you loaded into 0.3.1 has been slow to read, this may be why.
+
 **Not tried:** databases of real size, databases with users and roles, one with an audit export, and 0.3.0. Nobody has yet
 updated a large database this way.
 
 **A role that was granted `IMPORT` keeps 0.3.1 from starting.** Revoke the grant before you go back.
+
+**0.3.1 does not start with a configuration file that has a key it doesn't know**, such as `[load_csv]` or
+`databases_per_namespace`, nor with `type_check = "refuse"`. Take those out before you go back.
 
 0.3.1 shows the new `export_lost` and `numbers_skipped` audit records as unknown and leaves them out of
 its exports. The chain still verifies. If the audit trail has an export, 0.3.2 may write such records, and 0.3.1 may then
